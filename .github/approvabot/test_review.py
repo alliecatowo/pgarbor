@@ -20,8 +20,8 @@ PR = {"number": 9, "state": "open", "merged": False, "draft": False,
 DIFF = {"base_commit": {"sha": BASE}, "commits": [{"sha": HEAD}], "total_commits": 1, "files": [
     {"filename": "example.py", "status": "modified", "additions": 1, "deletions": 1,
      "changes": 2, "patch": "@@ -1 +1 @@\n-value = 1\n+value = 2"}]}
-ENV = dict(PR="9", BASE_SHA=BASE, HEAD_SHA=HEAD,
-           GITHUB_REPOSITORY=review.REPO, GITHUB_EVENT_NAME="pull_request_target",
+ENV = dict(PR="9", BASE_SHA=BASE, HEAD_SHA=HEAD, CI_RUN="10",
+           GITHUB_REPOSITORY=review.REPO, GITHUB_EVENT_NAME="workflow_run",
            GITHUB_RUN_ATTEMPT="1",
            GITHUB_REPOSITORY_ID="123", TRUSTED_ID="123", GITHUB_REF="refs/heads/main",
            GITHUB_ACTOR="alliecatowo", GITHUB_WORKFLOW_SHA=BASE, GITHUB_SHA=BASE,
@@ -29,6 +29,12 @@ ENV = dict(PR="9", BASE_SHA=BASE, HEAD_SHA=HEAD,
            READ_TOKEN="example-only", RULE="fdrl_test", ACCOUNT="svac_test", WORKSPACE="wrkspc_test",
            ORG="00000000-0000-0000-0000-000000000000", ACTIONS_ID_TOKEN_REQUEST_TOKEN="example",
            ACTIONS_ID_TOKEN_REQUEST_URL="https://test.actions.githubusercontent.com/oidc?id=1")
+
+
+SIGNAL = dict(id=10, workflow_id=11, path=".github/workflows/pr-source.yml", run_attempt=1,
+              event="pull_request", status="completed", conclusion="success", head_sha=HEAD,
+              actor={"login": "alliecatowo"}, triggering_actor={"login": "alliecatowo"},
+              pull_requests=[PR], head_repository=REPO)
 
 
 class TestReview(unittest.TestCase):
@@ -41,12 +47,14 @@ class TestReview(unittest.TestCase):
         self.enterContext(patch.object(review, "call", side_effect=self.transport))
         self.pr = [deepcopy(PR) for _ in range(3)]
         self.diff = deepcopy(DIFF)
-        self.claims = dict(event_name="pull_request_target", repository=review.REPO,
+        self.claims = dict(event_name="workflow_run", repository=review.REPO,
                            repository_id="123", ref="refs/heads/main", workflow_ref=ENV["GITHUB_WORKFLOW_REF"],
                            workflow_sha=BASE, aud="https://api.anthropic.com", actor="alliecatowo")
         self.exchanges = 0
         self.bot_reviews = []
         self.messages = 0
+        self.signal = deepcopy(SIGNAL)
+        self.signal_blob = "c" * 40
         self.verdict = dict(schema_version="1.0", defensive_review_only=True, reviewed_head_sha=HEAD,
                             reviewed_base_sha=BASE, verdict="PASS", summary="Looks fine", findings=[])
 
@@ -55,6 +63,12 @@ class TestReview(unittest.TestCase):
             self.assertEqual(method, "GET")
             route = path.removeprefix("/repos/alliecatowo/pgarbor")
             metadata = {
+                "/actions/workflows/pr-source.yml": {"id": 11, "path": SIGNAL["path"], "state": "active"},
+                "/actions/runs/10": self.signal,
+                "/actions/runs/10/jobs?per_page=100": {"jobs": [dict(name="Check exact PR diff whitespace",
+                    conclusion="success", run_attempt=1, head_sha=HEAD)], "total_count": 1},
+                "/contents/.github/workflows/pr-source.yml?ref=" + BASE: {"sha": "c" * 40},
+                "/contents/.github/workflows/pr-source.yml?ref=" + HEAD: {"sha": self.signal_blob},
                 "": {"default_branch": "main", "id": 123},
                 "/branches/main": {"commit": {"sha": BASE}},
                 "/pulls/9/reviews?per_page=100": self.bot_reviews,
@@ -106,11 +120,23 @@ class TestReview(unittest.TestCase):
 
     def test_guards_precede_network(self):
         for key in ("PR", "HEAD_SHA", "BASE_SHA", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF",
-                    "GITHUB_ACTOR", "GITHUB_RUN_ATTEMPT",
+                    "GITHUB_ACTOR", "GITHUB_RUN_ATTEMPT", "CI_RUN",
                      "GITHUB_REPOSITORY_ID", "GITHUB_SHA"):
             with self.subTest(key=key):
                 self.assertRaises(ValueError, review.review, dict(ENV, **{key: "wrong"}))
         review.call.assert_not_called()
+
+    def test_invalid_signal_never_exchanges(self):
+        for override in ({"workflow_id": 5}, {"event": "push"}, {"path": "other"},
+                         {"head_sha": BASE}, {"run_attempt": 2}, {"pull_requests": []},
+                         {"actor": {"login": "someone"}}, {"conclusion": "failure"}):
+            with self.subTest(override=override):
+                self.signal = dict(SIGNAL, **override)
+                self.assertRaises(ValueError, review.review, ENV)
+        self.signal = deepcopy(SIGNAL)
+        self.signal_blob = "d" * 40
+        self.assertRaises(ValueError, review.review, ENV)
+        self.assertEqual((self.exchanges, self.messages), (0, 0))
 
     def test_wrong_issuer_claims_never_reach_exchange(self):
         expected = dict(self.claims)

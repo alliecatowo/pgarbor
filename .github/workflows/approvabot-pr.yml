@@ -1,29 +1,31 @@
 name: ApprovaBot PR review
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ['PR source check']
+    types: [completed]
 
 permissions: {}
 concurrency:
-  group: approvabot-owner-${{ github.event.pull_request.number }}
+  group: approvabot-owner-${{ github.event.workflow_run.pull_requests[0].number }}
   cancel-in-progress: false
 
 jobs:
   report:
     if: >-
-      github.event_name == 'pull_request_target' && github.run_attempt == 1 &&
+      github.event_name == 'workflow_run' && github.run_attempt == 1 &&
       github.repository == 'alliecatowo/pgarbor' && github.repository_id == vars.WIF_REPOSITORY_ID &&
       github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
       github.workflow_sha == github.sha &&
       github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
-      github.event.sender.login == 'alliecatowo' && github.event.pull_request.user.login == 'alliecatowo' &&
-      github.event.pull_request.author_association == 'OWNER' &&
-      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
-      github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == github.sha &&
-      github.event.pull_request.base.repo.id == github.repository_id &&
-      github.event.pull_request.head.repo.id == github.repository_id
+      github.event.workflow_run.path == '.github/workflows/pr-source.yml' &&
+      github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'alliecatowo' && github.event.workflow_run.triggering_actor.login == 'alliecatowo' &&
+      github.event.workflow_run.head_repository.id == github.repository_id &&
+      github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
+      github.event.workflow_run.pull_requests[0].base.sha == github.sha &&
+      github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
+      !github.event.workflow_run.pull_requests[1]
     outputs:
       report: ${{ steps.review.outputs.report }}
       head: ${{ steps.review.outputs.head }}
@@ -34,6 +36,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
       id-token: write
     steps:
       - name: Load adapter from the trusted default branch workflow revision
@@ -53,10 +56,11 @@ jobs:
       - name: Review the exact same-repository owner PR
         id: review
         env:
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
           READ_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
           TRUSTED_ID: ${{ vars.WIF_REPOSITORY_ID }}
           RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
@@ -67,20 +71,22 @@ jobs:
     needs: report
     if: >-
       needs.report.result == 'success' && needs.report.outputs.report != '' &&
-      github.event_name == 'pull_request_target' && github.run_attempt == 1 &&
+      github.event_name == 'workflow_run' && github.run_attempt == 1 &&
       github.repository == 'alliecatowo/pgarbor' && github.repository_id == vars.WIF_REPOSITORY_ID &&
       github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
       github.workflow_sha == github.sha &&
       github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
-      github.event.sender.login == 'alliecatowo' && github.event.pull_request.user.login == 'alliecatowo' &&
-      github.event.pull_request.author_association == 'OWNER' &&
-      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
-      github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == github.sha &&
-      github.event.pull_request.base.repo.id == github.repository_id &&
-      github.event.pull_request.head.repo.id == github.repository_id &&
-      needs.report.outputs.base == github.sha && needs.report.outputs.pr == github.event.pull_request.number &&
-      needs.report.outputs.head == github.event.pull_request.head.sha
+      github.event.workflow_run.path == '.github/workflows/pr-source.yml' &&
+      github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'alliecatowo' && github.event.workflow_run.triggering_actor.login == 'alliecatowo' &&
+      github.event.workflow_run.head_repository.id == github.repository_id &&
+      github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
+      github.event.workflow_run.pull_requests[0].base.sha == github.sha &&
+      github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
+      !github.event.workflow_run.pull_requests[1] &&
+      needs.report.outputs.base == github.sha && needs.report.outputs.pr == github.event.workflow_run.pull_requests[0].number &&
+      needs.report.outputs.head == github.event.workflow_run.head_sha
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -132,7 +138,7 @@ jobs:
               require(re.fullmatch("[1-9][0-9]{0,8}", pr))
               require(all(re.fullmatch("[0-9a-f]{40}", v) for v in (head, base)) and head != base)
               require(e["GITHUB_SHA"] == e["GITHUB_WORKFLOW_SHA"] == base)
-              require(e["GITHUB_EVENT_NAME"] == "pull_request_target" and e["GITHUB_RUN_ATTEMPT"] == "1")
+              require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
               require(e["GITHUB_ACTOR"] == "alliecatowo" and e["GITHUB_REF"] == "refs/heads/main")
               require(e["GITHUB_WORKFLOW_REF"] == "alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main")
               repo = api("")

@@ -65,10 +65,11 @@ def call(host, method, path, headers, body=None, limit=65536):
 
 def target(e):
     """Bind the owner, repository, workflow, base, PR and head before I/O."""
-    require(e["GITHUB_EVENT_NAME"] == "pull_request_target" and e["GITHUB_RUN_ATTEMPT"] == "1")
+    require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
     require(e["GITHUB_REPOSITORY"] == REPO and e["GITHUB_REPOSITORY_ID"] == e["TRUSTED_ID"])
     require(e["GITHUB_REF"] == "refs/heads/main" and e["GITHUB_ACTOR"] == "alliecatowo")
     require(e["GITHUB_WORKFLOW_REF"] == REPO + "/.github/workflows/approvabot-pr.yml@refs/heads/main")
+    require(re.fullmatch(r"[1-9][0-9]{0,18}", e["CI_RUN"]))
     number, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
     require(re.fullmatch(r"[1-9][0-9]{0,8}", number))
     require(head != base and all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (base, head)))
@@ -95,7 +96,7 @@ def exchange(e):
     require(isinstance(jwt, str) and jwt.count(".") == 2)
     raw_claims = jwt.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(raw_claims + "=" * (-len(raw_claims) % 4)), object_pairs_hook=unique)
-    expected = {"event_name": "pull_request_target", "repository": REPO,
+    expected = {"event_name": "workflow_run", "repository": REPO,
                 "repository_id": e["TRUSTED_ID"], "ref": "refs/heads/main",
                 "workflow_ref": e["GITHUB_WORKFLOW_REF"], "workflow_sha": e["BASE_SHA"],
                 "aud": "https://api.anthropic.com", "actor": "alliecatowo"}
@@ -148,8 +149,35 @@ def snapshot(client, e, number, head, base):
     require(0 < data["changed_files"] <= MAX_FILES)
     # Minimize data sent to the reviewer. Ignore title, body, labels and comments.
     return context_from_github_event(
-        "pull_request_target", REPO, {"pull_request": dict(data, title="", body="")}
+        "workflow_run", REPO, {"pull_request": dict(data, title="", body="")}
     )
+
+
+def check_signal(e, get):
+    identity = get('/actions/workflows/pr-source.yml')
+    run = get(f"/actions/runs/{int(e['CI_RUN'])}")
+    if (identity['path'] != '.github/workflows/pr-source.yml' or identity['state'] != 'active'
+            or run['workflow_id'] != identity['id'] or run['path'] != identity['path']
+            or str(run['id']) != e['CI_RUN'] or run['run_attempt'] != 1 or run['event'] != 'pull_request'
+            or run['conclusion'] != 'success' or run['status'] != 'completed'
+            or run['actor']['login'] != 'alliecatowo' or run['triggering_actor']['login'] != 'alliecatowo'
+            or run['head_sha'] != e['HEAD_SHA'] or len(run['pull_requests']) != 1
+            or run['head_repository']['full_name'] != REPO
+            or str(run['head_repository']['id']) != e['TRUSTED_ID']):
+        return False
+    pair = run['pull_requests'][0]
+    if (str(pair['number']) != e['PR'] or pair['head']['sha'] != e['HEAD_SHA']
+            or pair['base']['ref'] != 'main' or pair['base']['sha'] != e['BASE_SHA']):
+        return False
+    jobs = get(f"/actions/runs/{int(e['CI_RUN'])}/jobs?per_page=100")
+    if jobs['total_count'] != 1 or len(jobs['jobs']) != 1:
+        return False
+    job = jobs['jobs'][0]
+    if (job['name'] != 'Check exact PR diff whitespace' or job['conclusion'] != 'success'
+            or job['run_attempt'] != 1 or job['head_sha'] != e['HEAD_SHA']):
+        return False
+    path = '/contents/.github/workflows/pr-source.yml?ref='
+    return get(path + e['BASE_SHA'])['sha'] == get(path + e['HEAD_SHA'])['sha']
 
 
 def eligible(e):
@@ -159,6 +187,7 @@ def eligible(e):
                     {"Authorization": "Bearer " + e["READ_TOKEN"], "User-Agent": "ApprovaBot"},
                     limit=2097152)
 
+    require(check_signal(e, get))
     repo = get("")
     require(repo["default_branch"] == "main" and str(repo["id"]) == e["TRUSTED_ID"])
     require(get("/branches/main")["commit"]["sha"] == e["BASE_SHA"])
@@ -257,6 +286,6 @@ if __name__ == "__main__":
             print(f"base={result.base_sha}", file=stream)
 
     except FederationDenied as failure:
-        sys.exit(f"Anthropic federation refused the verified PR-target identity (HTTP {failure.args[0]}).")
+        sys.exit(f"Anthropic federation refused the verified post-PR identity (HTTP {failure.args[0]}).")
     except Exception:
         sys.exit("No verified report. Check the exact owner, revisions, diff limits and provider status.")
