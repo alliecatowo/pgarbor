@@ -1,0 +1,170 @@
+name: ApprovaBot PR review
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+concurrency:
+  group: approvabot-owner-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: >-
+      github.event_name == 'pull_request_target' && github.run_attempt == 1 &&
+      github.repository == 'alliecatowo/pgarbor' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha &&
+      github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
+      github.event.sender.login == 'alliecatowo' && github.event.pull_request.user.login == 'alliecatowo' &&
+      github.event.pull_request.author_association == 'OWNER' &&
+      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == github.sha &&
+      github.event.pull_request.base.repo.id == github.repository_id &&
+      github.event.pull_request.head.repo.id == github.repository_id
+    outputs:
+      report: ${{ steps.review.outputs.report }}
+      head: ${{ steps.review.outputs.head }}
+      base: ${{ steps.review.outputs.base }}
+      pr: ${{ steps.review.outputs.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Load adapter from the trusted default branch workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/approvabot
+      - name: Load the published ApprovaBot engine at an immutable revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: alliecatowo/claude-review-gate-action
+          ref: 6555ba789e34bfeca51a93dccd9e6047fba9cf51
+          path: engine
+          sparse-checkout: src/claude_review_gate
+          persist-credentials: false
+      - name: Review the exact same-repository owner PR
+        id: review
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          READ_TOKEN: ${{ github.token }}
+          TRUSTED_ID: ${{ vars.WIF_REPOSITORY_ID }}
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: python3 -I -B -S .github/approvabot/review.py
+  publish:
+    needs: report
+    if: >-
+      needs.report.result == 'success' && needs.report.outputs.report != '' &&
+      github.event_name == 'pull_request_target' && github.run_attempt == 1 &&
+      github.repository == 'alliecatowo/pgarbor' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha &&
+      github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
+      github.event.sender.login == 'alliecatowo' && github.event.pull_request.user.login == 'alliecatowo' &&
+      github.event.pull_request.author_association == 'OWNER' &&
+      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == github.sha &&
+      github.event.pull_request.base.repo.id == github.repository_id &&
+      github.event.pull_request.head.repo.id == github.repository_id &&
+      needs.report.outputs.base == github.sha && needs.report.outputs.pr == github.event.pull_request.number &&
+      needs.report.outputs.head == github.event.pull_request.head.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+      contents: read
+    steps:
+      - name: Publish a verified GitHub Actions review
+        shell: python3 -I -B -S {0}
+        env:
+          PR: ${{ needs.report.outputs.pr }}
+          HEAD_SHA: ${{ needs.report.outputs.head }}
+          BASE_SHA: ${{ needs.report.outputs.base }}
+          REPORT: ${{ needs.report.outputs.report }}
+          PUBLISH_TOKEN: ${{ github.token }}
+        run: |
+          import base64
+          import http.client
+          import json
+          import os
+          import re
+          import sys
+
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+
+          def api(path, data=None):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  headers = {"Authorization": "Bearer " + os.environ["PUBLISH_TOKEN"],
+                             "User-Agent": "ApprovaBot", "Accept": "application/vnd.github+json",
+                             "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"}
+                  conn.request("GET" if data is None else "POST", "/repos/alliecatowo/pgarbor" + path,
+                               body=None if data is None else json.dumps(data).encode(), headers=headers)
+                  response = conn.getresponse()
+                  require(response.status == 200)
+                  require('rel="next"' not in (response.getheader("Link") or ""))
+                  raw = response.read(2097153)
+                  require(len(raw) <= 2097152)
+                  return json.loads(raw)
+              finally:
+                  conn.close()
+
+
+          def publish(e):
+              pr, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
+              require(re.fullmatch("[1-9][0-9]{0,8}", pr))
+              require(all(re.fullmatch("[0-9a-f]{40}", v) for v in (head, base)) and head != base)
+              require(e["GITHUB_SHA"] == e["GITHUB_WORKFLOW_SHA"] == base)
+              require(e["GITHUB_EVENT_NAME"] == "pull_request_target" and e["GITHUB_RUN_ATTEMPT"] == "1")
+              require(e["GITHUB_ACTOR"] == "alliecatowo" and e["GITHUB_REF"] == "refs/heads/main")
+              require(e["GITHUB_WORKFLOW_REF"] == "alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main")
+              repo = api("")
+              require(repo["default_branch"] == "main" and str(repo["id"]) == e["GITHUB_REPOSITORY_ID"])
+              report = base64.b64decode(e["REPORT"], validate=True).decode()
+              require(0 < len(report.encode()) <= 12000 and "<!--" not in report)
+              require(f"PR #{pr} " in report and f"Head `{head}` on base `{base}`" in report)
+              marker = f"<!-- approvabot:{pr}:{base}:{head} -->"
+              path = f"/pulls/{pr}"
+              reviews = api(path + "/reviews?per_page=100")
+              require(isinstance(reviews, list))
+              if any(r["user"]["login"] == "github-actions[bot]" and r["commit_id"] == head
+                     and (r["body"] or "").startswith(marker) for r in reviews):
+                  return "Already reported"
+              main = api("/branches/main")
+              require(main["commit"]["sha"] == base)
+              live = api(path)
+              require(live["state"] == "open" and live["merged"] is False and live["number"] == int(pr))
+              require(live["base"]["ref"] == "main" and live["base"]["sha"] == base and live["head"]["sha"] == head)
+              require(live["draft"] is False and live["user"]["login"] == "alliecatowo" and live["author_association"] == "OWNER")
+              for side in ("head", "base"):
+                  require(live[side]["repo"]["full_name"] == "alliecatowo/pgarbor")
+                  require(str(live[side]["repo"]["id"]) == e["GITHUB_REPOSITORY_ID"])
+              body = marker + "\nAutomated review by ApprovaBot via GitHub Actions. Human review rules still apply.\n\n" + report
+              posted = api(path + "/reviews", {"event": "COMMENT", "commit_id": head, "body": body})
+              require(posted["commit_id"] == head and posted["user"]["login"] == "github-actions[bot]")
+              require(posted["state"] == "COMMENTED")
+              return "Automated comment recorded"
+
+
+          if __name__ == "__main__":
+              try:
+                  print(publish(os.environ))
+              except BaseException:
+                  sys.exit("Publication unconfirmed. Inspect review history before any further action.")
