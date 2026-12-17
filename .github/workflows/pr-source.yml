@@ -1,0 +1,40 @@
+name: PR source check
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  whitespace:
+    name: Check exact PR diff whitespace
+    if: >-
+      github.repository == 'alliecatowo/pgarbor' && github.actor == 'alliecatowo' &&
+      github.event.sender.login == 'alliecatowo' && github.event.pull_request.user.login == 'alliecatowo' &&
+      github.event.pull_request.author_association == 'OWNER' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.id == github.repository_id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Load the PR base revision without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the exact proposed patch without checking out the PR head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          GIT_TERMINAL_PROMPT: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR" =~ ^[1-9][0-9]*$ ]]
+          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]]
+          git fetch --no-tags https://github.com/alliecatowo/pgarbor.git "refs/pull/$PR/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]
+          git diff --no-ext-diff --no-textconv --check "$BASE_SHA...$HEAD_SHA" --
