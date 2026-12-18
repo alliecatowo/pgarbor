@@ -5,7 +5,16 @@
 INSERT, a duplicate-key error (23505) (`node demo/test-node.mjs`), and headless Chrome renders the demo page
 (`demo/web/index.html?run`).
 
+## Build requirements
+
+Use the pinned Rust toolchain and wasm-bindgen CLI version in the README. Serve
+the demo from localhost or HTTPS so Web Crypto is available. The Node smoke test
+requires a Node release with global Web Crypto and exercises role creation.
+
 ## Changes that made it compile and run
+
+- For the browser target, `pgarbor-wasm` enables `getrandom` 0.3's `wasm_js` feature
+  for the executor's `rand` 0.9 dependency. Native targets keep their platform backend.
 
 - `pgarbor-storage`: `fs2` is a non-wasm dependency; the `os` module (`OsFile`/`OsVfs`) and `Container::create/open`
   (real-FS convenience wrappers) are `cfg(not(wasm32))`. `Container::create_with/open_with` take any `Vfs`.
@@ -25,5 +34,5 @@ INSERT, a duplicate-key error (23505) (`node demo/test-node.mjs`), and headless 
   timeouts rely on the shimmed clock only.
 - `reflink`/branch file operations (`pgarbor-branches` `reflink.rs`, `libc`) are native-only paths and are not
   used by the in-memory database; branch file export from wasm is untested.
-- The `.wasm` is built unoptimised-for-size (about 13 MB); `wasm-opt` was not available and was not run.
+- The `.wasm` is built unoptimised-for-size (about 15 MiB); `wasm-opt` was not available and was not run.
 - The oracle test corpus is native-only; wasm numerics have not been run against it.
