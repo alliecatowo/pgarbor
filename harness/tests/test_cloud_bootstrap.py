@@ -34,7 +34,7 @@ def setup_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
         '  exit 0\n'
         'fi\n'
         'if [[ "$2" == --show-prefix ]]; then exit 0; fi\n'
-        'if [[ "$2" == --short && "${MOCK_MISSING_HEAD:-}" == yes ]]; then exit 1; fi\n'
+        'if [[ "$2" != --show-prefix && "${MOCK_MISSING_HEAD:-}" == yes ]]; then exit 1; fi\n'
         'if [[ "${1:-}" == rev-parse ]]; then printf "abc123\\n"; exit 0; fi\n'
         'exit 70\n'
     )
@@ -175,3 +175,11 @@ def test_checkout_without_head_never_runs_setup(tmp_path):
     assert result.returncode != 0
     assert "complete checkout" in result.stderr
     assert not Path(env["BOOTSTRAP_MARKER"]).exists()
+
+def test_invalid_staged_head_can_be_retried(tmp_path):
+    repo, _, env = setup_fixture(tmp_path)
+    env["MOCK_MISSING_HEAD"] = "yes"
+    assert invoke(env, tmp_path).returncode != 0
+    assert not repo.exists()
+    del env["MOCK_MISSING_HEAD"]
+    assert invoke(env, tmp_path).returncode == 0

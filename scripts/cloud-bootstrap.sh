@@ -38,6 +38,11 @@ else
     printf 'PGArbor clone completed without the required setup files; its temporary files were removed. Retry or choose another PGARBOR_REPO path.\n' >&2
     exit 1
   fi
+  if ! (cd "$stage/checkout" && git rev-parse --verify HEAD >/dev/null 2>&1 &&
+        prefix=$(git rev-parse --show-prefix) && [ -z "$prefix" ]); then
+    printf 'Clone has no valid Git root or commit. Retry with a complete checkout.\n' >&2
+    exit 1
+  fi
   if path_exists "$repo"; then
     printf 'PGArbor target %s appeared during clone; preserving it and discarding the temporary checkout. Set PGARBOR_REPO to another path and retry.\n' "$repo" >&2
     exit 1
