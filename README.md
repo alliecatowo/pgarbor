@@ -8,7 +8,8 @@ it checks that compatibility by running the same tests against a pinned, real Po
 > PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
 > networks. Avoid production workloads. Packages are not yet published to crates.io, npm or PyPI.
 >
-> Known limitation: [branch export and detach on macOS](https://github.com/alliecatowo/pgarbor/issues/25).
+> Branch export and detach without overwrite require a filesystem that supports atomic exclusive
+> rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
 
 ## What exists today
 

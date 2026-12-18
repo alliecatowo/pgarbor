@@ -178,17 +178,23 @@ impl Vfs for OsVfs {
         std::fs::rename(from, to)
     }
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "android"))] {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))] {
             use std::os::unix::ffi::OsStrExt;
             let src = std::ffi::CString::new(from.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
             let dst = std::ffi::CString::new(to.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
             // SAFETY: both paths are valid NUL-terminated strings for the call duration.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let rc = unsafe { libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) };
+            // RENAME_EXCL must be enforced by the filesystem. Propagate errors
+            // rather than retrying with a racy existence check and rename.
+            #[cfg(target_os = "macos")]
+            // SAFETY: src and dst are live NUL-terminated strings for this call.
+            let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
             if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))] {
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))] {
             let _ = (from, to);
             Err(io::Error::new(io::ErrorKind::Unsupported, "atomic no-replace rename unsupported on this platform"))
         }

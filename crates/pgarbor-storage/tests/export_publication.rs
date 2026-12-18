@@ -95,3 +95,46 @@ fn cleanup_holds_ownership_until_unlink_for_drop_abort_and_failed_publish() {
     assert_eq!(b.finish(PageId::NONE).unwrap_err().sqlstate.code(), "58P02");
     assert_eq!(vfs.inner.read_bytes(dest).unwrap(), b"other owner");
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[test]
+fn os_concurrent_publication_has_one_winner_and_preserves_the_loser() {
+    use std::{fs, io::ErrorKind, sync::Barrier, thread};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("shared.pga");
+    let paths = [temp.path().join("a.tmp"), temp.path().join("b.tmp")];
+    let start = Barrier::new(2);
+    for (id, path) in paths.iter().enumerate() {
+        fs::write(path, [id as u8]).unwrap();
+    }
+    let results = thread::scope(|scope| {
+        let workers = paths.each_ref().map(|path| {
+            scope.spawn(|| {
+                start.wait();
+                pgarbor_storage::OsVfs.rename_noreplace(path, &dest)
+            })
+        });
+        workers.map(|worker| worker.join().unwrap())
+    });
+    let winner = results.iter().position(Result::is_ok).expect("one publisher");
+    let loser = 1 - winner;
+    assert_eq!(results[loser].as_ref().unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&dest).unwrap(), [winner as u8]);
+    assert!(!paths[winner].try_exists().unwrap());
+    assert_eq!(fs::read(&paths[loser]).unwrap(), [loser as u8]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[test]
+fn os_publication_refuses_a_dangling_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source.tmp");
+    let dest = temp.path().join("out.pga");
+    std::fs::write(&src, b"source").unwrap();
+    std::os::unix::fs::symlink("missing", &dest).unwrap();
+    let err = pgarbor_storage::OsVfs.rename_noreplace(&src, &dest).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_link(dest).unwrap(), Path::new("missing"));
+    assert_eq!(std::fs::read(src).unwrap(), b"source");
+}
