@@ -1,6 +1,9 @@
 name: Rust workspace tests
 
 on:
+  push:
+    branches: [main]
+  workflow_dispatch:
   pull_request:
     branches: [main]
     paths:
@@ -16,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: engine-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: engine-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   workspace:
