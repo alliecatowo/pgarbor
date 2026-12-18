@@ -269,3 +269,29 @@ fn current_setting_tracks_live_deferrable_not_the_session_default() {
         s.simple_query(end).expect("finish");
     }
 }
+
+#[test]
+fn maintenance_transaction_guards_preserve_ordinary_operations() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE guard_t(id int); CREATE INDEX guard_i ON guard_t(id)").expect("setup");
+    for sql in ["CLUSTER", "DROP /* comment */ INDEX CoNcUrReNtLy IF EXISTS guard_i"] {
+        s.simple_query("BEGIN").expect("begin");
+        let err = s.simple_query(sql).expect_err("prohibited inside transaction");
+        assert_eq!(err.sqlstate.code(), "25001", "{sql}");
+        assert_eq!(s.txn_status(), pgarbor::TxnStatus::Failed);
+        s.simple_query("ROLLBACK").expect("rollback");
+    }
+    s.simple_query("BEGIN; CLUSTER guard_t USING guard_i; DROP INDEX guard_i; COMMIT").expect("ordinary maintenance");
+}
+
+#[test]
+fn concurrent_drop_rejects_implicit_blocks_but_not_quoted_index_names() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(r#"CREATE TABLE t(x int); CREATE INDEX "concurrently" ON t(x); CREATE INDEX i ON t(x)"#).expect("setup");
+    s.simple_query(r#"BEGIN; DROP INDEX "concurrently"; COMMIT"#).expect("ordinary quoted name");
+    let err = s.simple_query("SELECT 1; DROP INDEX CONCURRENTLY i").expect_err("implicit block");
+    assert_eq!(err.sqlstate.code(), "25001");
+    s.simple_query("DROP INDEX CONCURRENTLY i").expect("standalone statement");
+}
