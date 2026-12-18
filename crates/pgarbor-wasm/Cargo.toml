@@ -12,3 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pgarbor = { workspace = true }
 wasm-bindgen = "=0.2.129"
+
+# Enable browser entropy for rand 0.9 in pgarbor-exec. Keep native RNGs unchanged.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }

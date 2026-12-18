@@ -8,8 +8,7 @@ it checks that compatibility by running the same tests against a pinned, real Po
 > PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
 > networks. Avoid production workloads. Packages are not yet published to crates.io, npm or PyPI.
 >
-> Known limitations include [branch export and detach on macOS](https://github.com/alliecatowo/pgarbor/issues/25)
-> and [building the browser demo](https://github.com/alliecatowo/pgarbor/issues/26).
+> Known limitation: [branch export and detach on macOS](https://github.com/alliecatowo/pgarbor/issues/25).
 
 ## What exists today
 
@@ -69,7 +68,7 @@ console.log(c.exec('SELECT 1 AS one').rows);        // [ [ '1' ] ]
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.129 --locked
-demo/build.sh                                      # builds demo/web/pkg (about 13 MB wasm, unoptimised)
+demo/build.sh                                      # builds demo/web/pkg (about 15 MiB wasm, unoptimised)
 node demo/test-node.mjs                            # SELECT / CREATE / INSERT / duplicate key under Node
 python3 -m http.server -d demo/web 8000            # then open http://localhost:8000
 ```

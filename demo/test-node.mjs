@@ -20,4 +20,8 @@ r = run("INSERT INTO t VALUES (1,'dup')");
 assert.strictEqual(r.ok, false);
 assert.strictEqual(r.error.sqlstate, '23505');
 assert.strictEqual(run('SELECT count(*) FROM t').results[0].rows[0][0], '2');
+// Exercise the browser entropy backend used by the executor's SCRAM salt.
+const role = run("CREATE ROLE wasm_fixture PASSWORD 'demo-only-fixture'");
+assert.ok(role.ok, role.error?.message);
+assert.strictEqual(role.results[0].tag, 'CREATE ROLE');
 console.log('wasm node smoke OK');
