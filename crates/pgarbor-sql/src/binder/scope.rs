@@ -680,12 +680,35 @@ fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<Ty
     }
 }
 
-/// Whole-row reference `t` (attnum 0) to a relation item visible by name.
+/// The scan's physical tuple stores NULL in virtual slots. Use the namespace expressions
+/// already bound for this alias, and keep dropped slots aligned with the composite rowtype.
+/// A null-extended row from an outer join must stay NULL even if a generated expression
+/// returns a constant. Real rows with only NULL fields still have a tableoid.
+fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
+    use crate::ir::{CaseArm, CaseExpr, NullTest, RowExpr};
+
+    let args = item.columns.iter().map(|c| {
+        if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
+    }).collect();
+    let names = item.columns.iter().map(|c| c.name.clone()).collect();
+    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty);
+    let identity = BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID);
+    let missing = NullTest { arg: identity, is_null: true, row_semantics: false };
+    let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
+    let case = CaseExpr {
+        arg: None,
+        arms: vec![CaseArm { cond, result: BoundExpr::null(ty) }],
+        default: Some(Box::new(row)),
+    };
+    BoundExpr::new(ExprKind::Case(Box::new(case)), ty)
+}
+
+/// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
 pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<ResolvedColumn>> {
     let Some((level, ii)) = find_rel_item(b, None, name, pos)? else {
         return Ok(None);
     };
-    let (rt, alias, ty) = {
+    let (rt, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
         let rt = match item.rt_index {
@@ -702,12 +725,21 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = whole_row_type(b, entry, pos)?;
-        (rt, item.alias.clone().unwrap_or_default(), ty)
+        let (expr, origin) = match &entry.kind {
+            RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {
+                (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table: *oid, attnum: 0 }))
+            }
+            _ => (BoundExpr::column(0, rt, 0, ty), None),
+        };
+        (rt, item.alias.clone().unwrap_or_default(), expr, origin)
     };
-    let expr = BoundExpr::column(0, rt, 0, ty);
     let refs = vec![ColumnRef { levels_up: 0, rt_index: rt, attnum: 0, pos: 0 }];
     let found = Found { level, expr, refs, display: (alias, name.to_string()) };
-    finalize(b, found, pos).map(Some)
+    let resolved = finalize(b, found, pos)?;
+    if let Some(origin) = origin {
+        b.scope_mut()?.virtual_origins.push((resolved.expr.clone(), origin));
+    }
+    Ok(Some(resolved))
 }
 
 /// PG `errorMissingRTE`: a table name that exists but is not visible here is 42P01 "invalid

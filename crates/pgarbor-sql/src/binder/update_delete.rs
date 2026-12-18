@@ -196,13 +196,14 @@ fn returning_old_new(e: PgError) -> PgError {
 // ---------------------------------------------------------------------------------------------
 
 fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
-    let (target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
+    let (mut target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
     // `open_target_table` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
     let from = match &u.from {
         Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_from_clause(b, items)?,
         None => Vec::new(),
     };
     let assignments = bind_assignments(b, &u.assignments, &target, target_rt)?;
+    super::target_table::bind_update_defaults(b, &mut target, &assignments)?;
     let where_ = match &u.selection {
         Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,

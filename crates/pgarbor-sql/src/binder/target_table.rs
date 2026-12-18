@@ -247,6 +247,34 @@ pub fn target_range_entry(b: &mut Binder, rel: &Relation, alias: Option<&str>, k
     Ok(entry)
 }
 
+/// UPDATE opens its target without defaults. Bind only DEFAULT markers in the SET list,
+/// before view rewriting maps their attnums and overlays any view defaults on the base.
+pub(super) fn bind_update_defaults(
+    b: &mut Binder,
+    target: &mut TargetTable,
+    assignments: &[crate::ir::Assignment],
+) -> Result<()> {
+    for assignment in assignments {
+        let values = match &assignment.value.kind {
+            ExprKind::Row(row) => row.args.as_slice(),
+            _ => std::slice::from_ref(&assignment.value),
+        };
+        for value in values {
+            let ExprKind::SetToDefault { attnum } = value.kind else { continue };
+            let env = b.env;
+            let rel = env.snapshot().relation(target.oid).ok_or_else(|| PgError::internal("UPDATE target vanished"))?;
+            let c = rel.column(attnum).ok_or_else(|| PgError::internal("UPDATE default column vanished"))?;
+            if c.generated.is_some() {
+                continue;
+            }
+            let tc = target.columns.iter_mut().find(|tc| tc.attnum == attnum)
+                .ok_or_else(|| PgError::internal("missing UPDATE target column"))?;
+            tc.default = column_default(b, rel, c)?;
+        }
+    }
+    Ok(())
+}
+
 /// Effective default of one live column: IDENTITY -> `nextval(seq)`, otherwise the stored default;
 /// both assignment-coerced to the column type (PG `build_column_default`). `None` = no default.
 fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<BoundExpr>> {
