@@ -77,6 +77,57 @@ def test_transaction_status_lifecycle(tmp_path):
     assert ei.value.sqlstate == "08003"
 
 
+def test_transaction_status_commit_paths_and_savepoint_recovery(tmp_path):
+    import pgarbor
+
+    path = str(tmp_path / "txnend.pga")
+    conn = pgarbor.connect(path)
+    conn.execute("CREATE TABLE t(id int primary key)")
+    # COMMIT of a healthy block: intrans -> idle, row persisted
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO t VALUES (1)")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INTRANS
+    assert conn.execute("COMMIT").statusmessage == "COMMIT"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    # COMMIT of a failed block rolls back (PG reports tag ROLLBACK) and returns to idle
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO t VALUES (2)")
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert ei.value.sqlstate == "23505"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INERROR
+    assert conn.execute("COMMIT").statusmessage == "ROLLBACK"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    # ROLLBACK TO SAVEPOINT recovers a failed block: inerror -> intrans
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO t VALUES (3)")
+    conn.execute("SAVEPOINT a")
+    with pytest.raises(pgarbor.Error):
+        conn.execute("INSERT INTO t VALUES (3)")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INERROR
+    assert conn.execute("ROLLBACK TO SAVEPOINT a").statusmessage == "ROLLBACK"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INTRANS
+    conn.execute("COMMIT")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    # an error later in a multi-statement string leaves the explicit block failed
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.execute("BEGIN; INSERT INTO t VALUES (4); SELECT 1/0")
+    assert ei.value.sqlstate == "22012"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INERROR
+    conn.execute("ROLLBACK")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    conn.close()
+
+    # data integrity: only the committed rows survive a reopen
+    with pgarbor.connect(path, create=False) as conn:
+        assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+        assert conn.execute("SELECT id FROM t ORDER BY id").fetchall() == [("1",), ("3",)]
+    # leaving the context manager closes the session; status must raise, not report a state
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.transaction_status
+    assert ei.value.sqlstate == "08003"
+
+
 def test_transaction_status_surfaces_ffi_error(tmp_path, monkeypatch):
     import pgarbor
 
