@@ -123,6 +123,7 @@ impl ExecTxn for MemTxn {
     fn lock_relation(&mut self, _relid: RelId, _mode: LockMode, _policy: WaitPolicy) -> Result<bool> {
         Ok(true)
     }
+    fn ensure_rewrite_snapshot(&self) -> Result<()> { Ok(()) }
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }

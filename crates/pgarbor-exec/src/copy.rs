@@ -971,6 +971,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     }
     perm::require_relation_privilege(&cx.se, td.oid, acl_mode::INSERT, &attnums)?;
     check_endpoint(cx, c)?;
+    // Acquire the writer lock before consuming input, so a stale binding can retry.
+    if !cx.txn.lock_relation(table.oid, pgarbor_core::locks::LockMode::RowExclusive, pgarbor_core::WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&table.name));
+    }
 
     let spec = build_spec(table, &attnums)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {

@@ -79,6 +79,8 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// Check after locking the entire rewrite set and before any mutation.
+    fn ensure_rewrite_snapshot(&self) -> Result<()>;
     /// `pg_advisory_*` family (core `locks::advisory`). `wait = false` = the `pg_try_*` forms.
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool>;
     fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult>;
@@ -194,9 +196,20 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
         self.txn().check_not_failed()?;
         match self.txn_mut().lock_relation(relid, mode, policy)? {
-            pgarbor_core::AcquireResult::Acquired { .. } => Ok(true),
+            pgarbor_core::AcquireResult::Acquired { .. } => {
+                if mode == LockMode::RowExclusive
+                    && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?
+                {
+                    return Err(crate::error::catalog_retry());
+                }
+                Ok(true)
+            }
             pgarbor_core::AcquireResult::NotAvailable => Ok(false),
         }
+    }
+
+    fn ensure_rewrite_snapshot(&self) -> Result<()> {
+        if self.txn().snapshot_matches_head(None)? { Ok(()) } else { Err(crate::error::catalog_retry()) }
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
