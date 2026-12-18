@@ -925,13 +925,13 @@ pub fn bind_maintenance_options(
     // Unimplemented output and locking options come after the table and column lookups, as PG's vacuum() does
     // them after ExecVacuum has checked the option values; a missing relation is still reported as 42P01.
     if verbose && !only_database_stats {
-        return Err(PgError::unimplemented("EXE-39", "VERBOSE output of VACUUM / ANALYZE"));
+        return Err(PgError::unimplemented("SQL-41", "VERBOSE output of VACUUM / ANALYZE"));
     }
     if skip_locked {
-        return Err(PgError::unimplemented("EXE-39", "SKIP_LOCKED"));
+        return Err(PgError::unimplemented("SQL-41", "SKIP_LOCKED"));
     }
     if vacuum && analyze {
-        return Err(PgError::unimplemented("EXE-39", "VACUUM ANALYZE (column statistics collection)"));
+        return Err(PgError::unimplemented("SQL-41", "VACUUM ANALYZE (column statistics collection)"));
     }
     let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
     Ok(BoundStatement::Maintenance { kind, targets })

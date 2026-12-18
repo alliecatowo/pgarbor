@@ -178,10 +178,13 @@
     "EXEC-17"
    ],
    "files": [
-    "crates/pgarbor-exec/src/eval_call.rs"
+    "crates/pgarbor-exec/src/eval_call.rs",
+    "crates/pgarbor-exec/src/plfunc.rs",
+    "crates/pgarbor-exec/src/spi.rs",
+    "crates/pgarbor-exec/src/txn.rs"
    ],
    "model_tier": "haiku",
-   "summary": "[north-star] Function and operator calls, ANY/ALL over arrays, row comparison; exec-owned vs catalog vs builtin routing.",
+   "summary": "[north-star] Function and operator calls, ANY/ALL over arrays, row comparison; exec-owned vs catalog vs builtin routing. Includes procedural function dispatch, SPI and subtransaction adapters.",
    "spec": "Implement per the module and function doc comments of the file EXACTLY (they are the contract: PG 18.6 messages, SQLSTATEs, oracle-verified values and fixtures). Replace every `Err(PgError::unimplemented(\"EXE-06\", ...))` body of the file with a real implementation; do not change any signature, pub item, `// CONTRACT` item, other file, Cargo.toml or dependency; no todo!/unimplemented!/panic!/unwrap/expect on user-derived data (use PgError constructors from `crate::error` for executor errors and the lower layers' constructors for theirs). You CANNOT compile or run anything: write simple, explicit Rust, re-read every function once for borrow/ownership/type errors, and use only APIs whose definitions you have READ in the files under `reads` or in the dependency sources (~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/, PostgreSQL reference in ~/develop/reference/postgres-18: cite paths in comments, never copy code). Remove `#[allow(unused_variables)]` from functions you implement. Add unit tests in a `#[cfg(test)] mod tests` at the bottom of the file using `crate::memtxn::MemTxn` as the transaction and `pgarbor_catalog::testing` for catalogs; tests that need other not-yet-implemented leases are marked `#[ignore = \"needs <LEASE>\"]`. Implement per module docs. `pgarbor_types::func::implementation(oid)` returns `FuncHandle`; call with `handle.call(&args, &ctx)`. `FuncCtx` fields: env, io, session, arg_types, result_type, collation. Build `ExecSessionContext::new(&cx.se, &*cx.txn)` inside `with_func_ctx`. For External procs check `crate::session_fns::handles(handle.proc)` first and call `session_fns::call(ex, handle.proc, &args, &arg_types)`; otherwise `handle.call`. Cache handles in `ex.rt.funcs`. Unit tests: `int4pl` (oid 177) through an `Op`, strict NULL short circuit, `x = ANY(array)` three-valued cases from the docs, row comparison with NULLs.",
    "reads": [
     "contracts/crates/pgarbor-exec.md",
