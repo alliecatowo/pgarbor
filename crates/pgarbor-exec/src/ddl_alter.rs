@@ -29,7 +29,7 @@
 //! one-column scope named `value` of the domain's base type (`tabledesc::columns_to_input_refs` turns it
 //! into `InputRef(0)`), mirroring the binding recipe of `eval_cast` (module docs there).
 use pgarbor_catalog::model::types::TypeDef;
-use pgarbor_catalog::{CatalogTxn, DropBehavior};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, RelKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
@@ -37,16 +37,17 @@ use pgarbor_sql::binder::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::ir::{AlterAction, AlterRelKeyword, BoundExpr};
 use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
 use crate::context::{EngineServices, ExecContext};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::eval;
+use crate::index_maint;
 use crate::result::ExecResult;
-use crate::rowstore::HeapCursor;
+use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
-use crate::tabledesc::{columns_to_input_refs, table_desc, TableDesc};
+use crate::tabledesc::{build_table_desc, columns_to_input_refs, table_desc, TableDesc};
 
 /// Execute one non-table ALTER statement (module docs).
 pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResult> {
@@ -113,6 +114,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::RenameEnumValue { ty, old, new } => {
             let ty = *ty;
             run_plain(cx, |d| d.rename_enum_value(ty, old, new))?;
+            rename_stored_enum_label(cx, ty, old, new)?;
         }
         AlterAction::DomainDefault { domain, default } => {
             let domain = *domain;
@@ -323,6 +325,93 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, sql: &str) -> Result<
     let parsed = parse_expr_text(sql)?;
     let bound = bind_expr(&mut b, &parsed, ExprCtx::check())?;
     columns_to_input_refs(bound)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALTER TYPE ... RENAME VALUE over stored rows
+// ---------------------------------------------------------------------------------------------
+
+/// Visit each reachable type once, including domains, arrays and composite fields.
+fn type_reaches_enum(env: &dyn TypeEnv, ty: Oid, enum_oid: Oid) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(current) = pending.pop() {
+        if current == enum_oid {
+            return true;
+        }
+        if current == 0 || !seen.insert(current) {
+            continue;
+        }
+        if let Some(info) = env.type_info(current) {
+            if info.typtype == b'd' {
+                pending.push(info.basetype);
+            }
+            if info.elem != 0 {
+                pending.push(info.elem);
+            }
+        }
+        if let Some(fields) = env.composite_fields(current) {
+            pending.extend(fields.iter().filter(|f| !f.dropped).map(|f| f.type_id.oid));
+        }
+    }
+    false
+}
+
+/// `RENAME VALUE` data step. Stored enum values are label text (`pgarbor_types::enum_type` module
+/// docs), unlike PG's pg_enum OIDs, so rows written before the rename would keep a label that no
+/// longer exists and fail on output with 22P03. Rewrite every stored `old` of the enum to `new` in
+/// each table column whose type reaches the enum, then rebuild the indexes of every changed table.
+/// No constraint is re-checked: PG never revisits rows on a rename.
+fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new: &str) -> Result<()> {
+    let env = cx.se.env.clone();
+    let tables: Vec<(Oid, Vec<(usize, Oid)>)> = env
+        .snapshot()
+        .data()
+        .relations
+        .values()
+        .filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))
+        .map(|r| {
+            let slots: Vec<(usize, Oid)> = r
+                .columns
+                .iter()
+                .filter(|c| !c.dropped && c.attnum >= 1 && type_reaches_enum(&env, c.type_id.oid, enum_oid))
+                .map(|c| ((c.attnum - 1) as usize, c.type_id.oid))
+                .collect();
+            (r.oid, slots)
+        })
+        .filter(|(_, slots)| !slots.is_empty())
+        .collect();
+
+    for (table, slots) in tables {
+        let td = build_table_desc(&cx.se, table)?;
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut *cx);
+        let mut cursor = HeapCursor::new(table);
+        let mut counter: u32 = 0;
+        let mut changed_any = false;
+        while let Some((rowid, mut row)) = cursor.next(&mut ex, &td, None)? {
+            ex.tick(&mut counter)?;
+            let mut changed = false;
+            for &(slot, col_ty) in &slots {
+                if let Some(v) = row.get_mut(slot) {
+                    changed |= enum_type::rename_stored_label(&env, col_ty, enum_oid, old, new, v)?;
+                }
+            }
+            if changed {
+                rowstore::write_row(&mut ex, &td, rowid, &row)?;
+                changed_any = true;
+            }
+        }
+        if changed_any {
+            for idx in &td.indexes {
+                rowstore::delete_relation_data(&mut ex, idx.oid)?;
+            }
+            for idx in &td.indexes {
+                index_maint::build_index(&mut ex, &td, idx)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
