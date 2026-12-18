@@ -316,6 +316,21 @@ impl Txn {
         Ok(())
     }
 
+    /// After locking a relation, check that the statement can still use its
+    /// snapshot. A rewrite needs a fresh scan. A writer only needs a current
+    /// catalog binding, even when unrelated data changed on this branch.
+    pub fn snapshot_matches_head(&self, key: Option<&[u8]>) -> Result<bool> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
+        let head = fresh_head(self)?;
+        if head.snapshot.commit_seq() == snapshot.commit_seq {
+            return Ok(true);
+        }
+        match key {
+            Some(key) => Ok(head.tree.get(key)? == snapshot.tree.get(key)?),
+            None => Ok(false),
+        }
+    }
+
     /// Lock a data-tree key (module docs).
     pub fn lock_key(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LockOutcome> {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));

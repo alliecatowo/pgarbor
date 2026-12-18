@@ -113,7 +113,6 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         }
         AlterAction::RenameEnumValue { ty, old, new } => {
             let ty = *ty;
-            run_plain(cx, |d| d.rename_enum_value(ty, old, new))?;
             rename_stored_enum_label(cx, ty, old, new)?;
         }
         AlterAction::DomainDefault { domain, default } => {
@@ -364,7 +363,7 @@ fn type_reaches_enum(env: &dyn TypeEnv, ty: Oid, enum_oid: Oid) -> bool {
 /// No constraint is re-checked: PG never revisits rows on a rename.
 fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new: &str) -> Result<()> {
     let env = cx.se.env.clone();
-    let tables: Vec<(Oid, Vec<(usize, Oid)>)> = env
+    let mut tables: Vec<(Oid, Vec<(usize, Oid)>)> = env
         .snapshot()
         .data()
         .relations
@@ -381,6 +380,18 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
         })
         .filter(|(_, slots)| !slots.is_empty())
         .collect();
+
+    // Keep the dependency set stable through the rewrite. Waiting for a writer
+    // could leave this statement scanning a snapshot from before its commit.
+    tables.sort_unstable_by_key(|(oid, _)| *oid);
+    for (oid, _) in &tables {
+        use pgarbor_core::{locks::LockMode, WaitPolicy};
+        if !cx.txn.lock_relation(*oid, LockMode::ShareRowExclusive, WaitPolicy::Block)? {
+            return Err(crate::error::relation_lock_not_available(&oid.to_string()));
+        }
+    }
+    cx.txn.ensure_rewrite_snapshot()?;
+    run_plain(cx, |d| d.rename_enum_value(enum_oid, old, new))?;
 
     for (table, slots) in tables {
         let td = build_table_desc(&cx.se, table)?;

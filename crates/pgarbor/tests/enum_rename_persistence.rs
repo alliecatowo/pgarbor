@@ -54,3 +54,58 @@ fn enum_rename_rows_and_index_survive_database_reopen() {
     s.close();
     db.close().unwrap();
 }
+
+#[test]
+fn enum_rename_rejects_concurrent_writes_before_changing_any_table() {
+    let db = Database::in_memory().unwrap();
+    let mut writer = session(&db, "main");
+    let mut ddl = session(&db, "main");
+    setup(&mut writer);
+    execute(&mut writer, "CREATE TABLE other(v mood)");
+    execute(&mut writer, "BEGIN");
+    execute(&mut writer, "INSERT INTO other VALUES ('ok')");
+    execute(&mut ddl, "SET lock_timeout = '100ms'");
+    let rename = "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'";
+    let error = ddl.simple_query(rename).unwrap_err();
+    assert_eq!(error.sqlstate.code(), "55P03");
+    assert_eq!(labels(&mut ddl)[0][0], Datum::Text("ok".into()));
+    execute(&mut writer, "COMMIT");
+    execute(&mut ddl, rename);
+    assert_eq!(rows(&mut ddl, "SELECT v FROM other"), vec![vec![Datum::Text("fine".into())]]);
+    assert_eq!(labels(&mut ddl)[0][0], Datum::Text("fine".into()));
+}
+
+#[test]
+fn stale_snapshot_cannot_write_the_retired_label() {
+    let db = Database::in_memory().unwrap();
+    let mut writer = session(&db, "main");
+    let mut ddl = session(&db, "main");
+    setup(&mut writer);
+    execute(&mut writer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(labels(&mut writer).len(), 3);
+    execute(&mut ddl, "SET lock_timeout = '100ms'");
+    execute(&mut ddl, "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'");
+    let error = writer.simple_query("INSERT INTO moods VALUES (4,'ok')").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "40001");
+    execute(&mut writer, "ROLLBACK");
+    assert_eq!(labels(&mut ddl).len(), 3);
+}
+
+#[test]
+fn copy_from_holds_the_writer_lock_until_commit() {
+    let db = Database::in_memory().unwrap();
+    let mut writer = session(&db, "main");
+    let mut ddl = session(&db, "main");
+    setup(&mut writer);
+    execute(&mut writer, "BEGIN");
+    writer.set_copy_channel(Some(Box::new(pgarbor::MemChannel {
+        input: Some(b"4\tok\n".to_vec()), output: Vec::new(),
+    })));
+    execute(&mut writer, "COPY moods FROM STDIN");
+    execute(&mut ddl, "SET lock_timeout = '100ms'");
+    let rename = "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'";
+    assert_eq!(ddl.simple_query(rename).unwrap_err().sqlstate.code(), "55P03");
+    execute(&mut writer, "COMMIT");
+    execute(&mut ddl, rename);
+    assert_eq!(labels(&mut ddl)[3][0], Datum::Text("fine".into()));
+}
