@@ -5,57 +5,216 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PGArbor in the browser</title>
 <style>
-  body { font: 15px/1.4 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
-  textarea { width: 100%; height: 9rem; font: 14px/1.4 ui-monospace, monospace; box-sizing: border-box; }
-  button { margin: .5rem 0; padding: .4rem 1rem; }
-  table { border-collapse: collapse; margin: .5rem 0; }
-  th, td { border: 1px solid #8886; padding: .2rem .6rem; text-align: left; }
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .25rem; }
+  .hint { color: color-mix(in srgb, CanvasText 75%, Canvas); }
+  .warning { border-left: .25rem solid #b66b00; padding: .5rem .75rem; background: color-mix(in srgb, #b66b00 10%, transparent); }
+  .controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0 .5rem; }
+  .preset-control { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
+  label { display: block; font-weight: 600; margin-bottom: .25rem; }
+  select, button { min-height: 2.75rem; padding: .55rem .8rem; font: inherit; }
+  select { max-width: 100%; }
+  button { cursor: pointer; }
+  button:disabled, select:disabled { cursor: not-allowed; opacity: .65; }
+  textarea { display: block; width: 100%; min-height: 14rem; font: 14px/1.5 ui-monospace, monospace; box-sizing: border-box; padding: .75rem; }
+  :focus-visible { outline: 3px solid #2684ff; outline-offset: 2px; }
+  #out { overflow-x: auto; }
+  table { border-collapse: collapse; margin: .75rem 0 .25rem; }
+  th, td { border: 1px solid #8886; padding: .35rem .65rem; text-align: left; }
   th { background: #8882; }
   .null { color: #888; font-style: italic; }
-  .tag { color: #080; } .err { color: #b00; white-space: pre-wrap; }
+  .tag { color: light-dark(#076627, #8beaab); }
+  .err { color: light-dark(#b00, #ff9999); white-space: pre-wrap; }
+  .status { min-height: 1.5em; }
+  [hidden] { display: none !important; }
+  @media (max-width: 34rem) {
+    body { margin: 1rem auto; }
+    .controls, .preset-control { align-items: stretch; }
+    .preset-control, .preset-control > div { width: 100%; }
+    .preset-control label, .preset-control select, .preset-control button { width: 100%; }
+    #run { width: 100%; min-height: 3rem; }
+    textarea { min-height: 12rem; font-size: 16px; }
+  }
 </style>
 </head>
 <body>
 <h1>PGArbor <small id="ver"></small></h1>
-<p>In-memory PGArbor compiled to WebAssembly. Everything runs locally in this tab; reload to reset. Ctrl+Enter runs.</p>
-<textarea id="sql" spellcheck="false">CREATE TABLE t(id int PRIMARY KEY, name text);
+<p class="warning"><strong>Pre-alpha:</strong> Use sample data only. Reloading clears this in-memory PostgreSQL-compatible database.</p>
+
+<div id="load-error" class="err" role="alert" hidden>
+  <p><strong>The WebAssembly demo could not start.</strong> Check that this page is served from localhost or HTTPS and that the <code>demo/web/pkg</code> files are available, then retry.</p>
+  <button id="retry" type="button">Retry loading</button>
+</div>
+<p id="status" class="status" role="status" aria-live="polite">Loading the database engine…</p>
+
+<div class="controls">
+  <div class="preset-control">
+    <div>
+      <label for="preset">SQL preset</label>
+      <select id="preset" disabled>
+        <option value="">Choose a preset…</option>
+        <option value="starter">Create and query a sample table</option>
+        <option value="error">Trigger a duplicate-key error</option>
+        <option value="transaction">Try an explicit transaction</option>
+      </select>
+    </div>
+    <button id="load-preset" type="button" disabled>Load preset</button>
+  </div>
+  <button id="run" type="button" disabled>Run SQL</button>
+</div>
+<p class="hint" id="preset-hint">Loading a preset replaces the SQL without running it.</p>
+<label for="sql">SQL editor</label>
+<textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" disabled>CREATE TABLE t(id int PRIMARY KEY, name text);
 INSERT INTO t VALUES (1, 'alpha'), (2, NULL);
-SELECT * FROM t ORDER BY id;</textarea><br>
-<button id="run" disabled>Run</button>
-<div id="out"></div>
+SELECT * FROM t ORDER BY id;</textarea>
+<p class="hint" id="keyboard-hint">Keyboard: press Ctrl+Enter (or ⌘+Enter on Mac) to run.</p>
+<div id="out" aria-live="polite"></div>
+
 <script type="module">
-import init, { exec, version } from './pkg/pgarbor_wasm.js';
-const out = document.getElementById('out'), sql = document.getElementById('sql'), run = document.getElementById('run');
-function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
-function render(doc) {
+const out = document.getElementById('out');
+const sql = document.getElementById('sql');
+const run = document.getElementById('run');
+const preset = document.getElementById('preset');
+const loadPreset = document.getElementById('load-preset');
+const status = document.getElementById('status');
+const loadError = document.getElementById('load-error');
+const retry = document.getElementById('retry');
+const version = document.getElementById('ver');
+const keyboardHint = document.getElementById('keyboard-hint');
+const initialSql = sql.value;
+const presets = {
+  starter: initialSql,
+  error: "INSERT INTO t VALUES (1, 'duplicate');",
+  transaction: "BEGIN;\nINSERT INTO t VALUES (3, 'inside transaction');\nSELECT * FROM t ORDER BY id;\nCOMMIT;",
+};
+let loadedSql = initialSql;
+let wasm = null;
+let loading = false;
+const autoRun = new URLSearchParams(location.search).has('run');
+let autoRunDone = false;
+
+if (navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches) {
+  keyboardHint.textContent = 'Touch tip: tap the editor to write SQL, then tap Run SQL.';
+}
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function setControlsEnabled(enabled) {
+  sql.disabled = !enabled;
+  run.disabled = !enabled;
+  preset.disabled = !enabled;
+  loadPreset.disabled = !enabled;
+}
+
+function render(doc, transactionStatus) {
   out.replaceChildren();
+  const failedExplicitTransaction = transactionStatus === 'E';
+  if (!['I', 'T', 'E'].includes(transactionStatus)) {
+    throw new Error('Transaction status unavailable. Check your changes before retrying.');
+  }
   if (!doc.ok) {
-    const e = doc.error;
-    out.append(el('div', `ERROR ${e.sqlstate}: ${e.message}` + (e.detail ? `\nDETAIL: ${e.detail}` : '') + (e.hint ? `\nHINT: ${e.hint}` : ''), 'err'));
+    const error = doc.error ?? {};
+    const message = `ERROR ${error.sqlstate ?? 'unknown'}: ${error.message ?? 'The SQL request failed.'}`
+      + (error.detail ? `\nDETAIL: ${error.detail}` : '')
+      + (error.hint ? `\nHINT: ${error.hint}` : '');
+    out.append(element('div', message, 'err'));
+    const guidance = failedExplicitTransaction
+      ? 'This explicit transaction is aborted. Run ROLLBACK before retrying; you do not need to reload the page.'
+      : 'This failed run did not leave the session in an aborted transaction. Correct the SQL and run it again; no reset is needed.';
+    out.append(element('p', guidance, 'hint'));
+    status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL failed; the session is ready for another run.';
     return;
   }
-  for (const r of doc.results) {
-    if (r.columns.length) {
-      const t = el('table'), head = el('tr');
-      for (const c of r.columns) head.append(el('th', c.name));
-      t.append(head);
-      for (const row of r.rows) {
-        const tr = el('tr');
-        for (const v of row) tr.append(v === null ? el('td', 'NULL', 'null') : el('td', v));
-        t.append(tr);
+
+  for (const result of doc.results ?? []) {
+    if (result.columns?.length) {
+      const table = element('table');
+      const head = element('tr');
+      for (const column of result.columns) head.append(element('th', column.name));
+      table.append(head);
+      for (const row of result.rows ?? []) {
+        const tr = element('tr');
+        for (const value of row) tr.append(value === null ? element('td', 'NULL', 'null') : element('td', String(value)));
+        table.append(tr);
       }
-      out.append(t);
+      out.append(table);
     }
-    out.append(el('div', r.tag + (r.columns.length ? ` (${r.rows.length} rows)` : ''), 'tag'));
+    out.append(element('div', result.tag + (result.columns?.length ? ` (${result.rows.length} rows)` : ''), 'tag'));
+  }
+  status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL completed.';
+}
+
+async function loadEngine() {
+  if (loading) return;
+  loading = true;
+  setControlsEnabled(false);
+  loadError.hidden = true;
+  status.textContent = 'Loading the database engine…';
+  try {
+    const module = await import('./pkg/pgarbor_wasm.js');
+    await module.default();
+    wasm = module;
+    version.textContent = 'PG ' + module.version();
+    status.textContent = 'Ready. SQL runs in this tab only.';
+    setControlsEnabled(true);
+    if (autoRun && !autoRunDone) {
+      autoRunDone = true;
+      runSql();
+    }
+  } catch (error) {
+    wasm = null;
+    loadError.hidden = false;
+    status.textContent = 'The database engine did not load.';
+    console.error('PGArbor WebAssembly initialization failed:', error);
+  } finally {
+    loading = false;
   }
 }
-const go = () => render(JSON.parse(exec(sql.value)));
-await init();
-document.getElementById('ver').textContent = 'PG ' + version();
-run.disabled = false;
-run.addEventListener('click', go);
-if (new URLSearchParams(location.search).has('run')) go();
-sql.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) go(); });
+
+function runSql() {
+  if (!wasm) return;
+  try {
+    const response = wasm.exec(sql.value);
+    const transactionStatus = wasm.transaction_status();
+    render(JSON.parse(response), transactionStatus);
+  } catch (error) {
+    out.replaceChildren(element('div', `The demo could not process this response: ${error.message}`, 'err'));
+    status.textContent = 'The demo could not display the result.';
+  }
+}
+
+function loadSelectedPreset() {
+  const text = presets[preset.value];
+  if (text === undefined) return;
+  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this preset? The preset will only be loaded; it will not run.')) {
+    preset.value = '';
+    return;
+  }
+  sql.value = text;
+  loadedSql = text;
+  preset.value = '';
+  out.replaceChildren();
+  status.textContent = 'Preset loaded. Choose Run SQL when ready.';
+  sql.focus();
+}
+
+run.addEventListener('click', runSql);
+loadPreset.addEventListener('click', loadSelectedPreset);
+retry.addEventListener('click', loadEngine);
+sql.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    runSql();
+  }
+});
+
+await loadEngine();
 </script>
 </body>
 </html>
