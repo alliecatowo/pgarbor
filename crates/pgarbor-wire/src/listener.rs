@@ -11,8 +11,9 @@
 //!   code 2, see harness-02).
 //! * `Unix{dir, port}` (cfg(unix)): path `<dir>/.s.PGSQL.<port>`. Path longer than 107 bytes:
 //!   `58030` `Unix-domain socket path "<path>" is too long (maximum 107 bytes)`. If the file exists:
-//!   try `UnixStream::connect`; success -> `58030` `could not bind {path}: address in use`; failure
-//!   (stale) -> remove it. Bind, `set_permissions(mode = unix_socket_mode)`, non-blocking.
+//!   preserve non-sockets and symlinks. A successful socket probe reports address in use.
+//!   Remove only a socket that refuses connection and still has the same device and inode.
+//!   Bind, `set_permissions(mode = unix_socket_mode)`, non-blocking. Use a private directory.
 //!   On non-unix targets: `0A000` `Unix-domain sockets are not supported on this platform`.
 //! * `port == 0` for a Unix listener means "use the first TCP listener's actual port, or 5432".
 //!
@@ -167,11 +168,28 @@ fn bind_unix(dir: &std::path::Path, port: u16, mode: u32, spec: &ListenAddr) -> 
     if path.as_os_str().as_bytes().len() > 107 {
         return Err(io_error(format!("Unix-domain socket path \"{}\" is too long (maximum 107 bytes)", path.display())));
     }
-    if path.exists() {
-        if UnixStream::connect(&path).is_ok() {
-            return Err(io_error(format!("could not bind {}: address in use", path.display())));
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let inspect = || std::fs::symlink_metadata(&path);
+    let inspect_error = |e| io_error(format!("could not inspect {}: {e}", path.display()));
+    match inspect() {
+        Ok(original) => {
+            if !original.file_type().is_socket() {
+                return Err(io_error(format!("could not bind {}: path is not a socket", path.display())));
+            }
+            match UnixStream::connect(&path) {
+                Ok(_) => return Err(io_error(format!("could not bind {}: address in use", path.display()))),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(e) => return Err(inspect_error(e)),
+            }
+            // A failed probe does not authorize removing a replacement entry.
+            let current = inspect().map_err(inspect_error)?;
+            if !current.file_type().is_socket() || current.dev() != original.dev() || current.ino() != original.ino() {
+                return Err(io_error(format!("could not bind {}: socket changed during probe", path.display())));
+            }
+            std::fs::remove_file(&path).map_err(|e| io_error(format!("could not remove stale socket {}: {e}", path.display())))?;
         }
-        std::fs::remove_file(&path).map_err(|e| io_error(format!("could not remove stale socket {}: {e}", path.display())))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(inspect_error(e)),
     }
     let listener = UnixListener::bind(&path).map_err(|e| io_error(format!("could not bind {}: {e}", path.display())))?;
     let setup = (|| -> std::io::Result<()> {
@@ -231,6 +249,45 @@ mod tests {
         let error = bind_all(&cfg).err().expect("long Unix path must fail");
         assert_eq!(error.sqlstate.code(), "58030");
         assert!(error.message.contains("maximum 107 bytes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bind_preserves_non_socket_paths() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let dir = fixture.path();
+        let cfg = ServerConfig::loopback("main").with_unix(dir, 65431);
+        let path = dir.join(".s.PGSQL.65431");
+        std::fs::write(&path, b"keep").expect("create ordinary file");
+        let err = bind_all(&cfg).err().expect("file must block bind");
+        assert_eq!(err.sqlstate.code(), "58030");
+        assert_eq!(std::fs::read(&path).expect("original file"), b"keep");
+        std::fs::remove_file(&path).expect("clear fixture");
+        symlink("missing", &path).expect("create dangling link");
+        let err = bind_all(&cfg).err().expect("link must block bind");
+        assert_eq!(err.sqlstate.code(), "58030");
+        assert_eq!(std::fs::read_link(&path).expect("original link"), PathBuf::from("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bind_preserves_active_socket_and_links_to_stale_sockets() {
+        use std::os::unix::net::UnixListener;
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let dir = fixture.path();
+        let cfg = ServerConfig::loopback("main").with_unix(dir, 65431);
+        let path = dir.join(".s.PGSQL.65431");
+        let live = UnixListener::bind(&path).expect("bind live socket");
+        let err = bind_all(&cfg).err().expect("active socket must block bind");
+        assert!(err.message.contains("address in use"));
+        drop(live);
+        let old = dir.join("old");
+        std::fs::rename(&path, &old).expect("move stale socket");
+        std::os::unix::fs::symlink(&old, &path).expect("link stale socket");
+        let err = bind_all(&cfg).err().expect("link must block bind");
+        assert_eq!(err.sqlstate.code(), "58030");
+        assert_eq!(std::fs::read_link(&path).expect("preserved link"), old);
     }
 
     #[cfg(unix)]
