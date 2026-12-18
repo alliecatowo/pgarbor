@@ -103,10 +103,16 @@ def retry_main(argv=None):
     if out == original or (out.exists() and any(out.iterdir())):
         p.error("output directory must be fresh and distinct from the original run")
     prior = {}
-    for line in results.read_text().splitlines():
-        if line.strip():
+    for number, line in enumerate(results.read_bytes().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
             rec = json.loads(line)
-            prior[rec["case_id"]] = rec
+            if not isinstance(rec["case_id"], str) or not isinstance(rec["outcome"], str):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            p.error(f"invalid original result at {results} line {number}")
+        prior[rec["case_id"]] = rec
     absent = [c for c in wanted if c not in prior]
     if absent:
         p.error("case not in original results: " + ", ".join(absent))

@@ -134,6 +134,16 @@ def test_retry_keeps_original_and_records_both(tmp_path, monkeypatch):
     assert rec["retry"]["outcome"] == "PASS" and rec["retry"]["timeout_seconds"] == 60
 
 
+def test_retry_identifies_bad_record_before_execution(tmp_path, monkeypatch, capsys):
+    import pytest
+    orig, binary, _, calls = retry_setup(tmp_path, monkeypatch, [HANG_RECORD, {}])
+    with pytest.raises(SystemExit):
+        embedded.main(["retry", "--binary", str(binary), "--original", str(orig),
+                       "--out", str(tmp_path / "retry"), "--case", "smoke.slow"])
+    assert "line 2" in capsys.readouterr().err
+    assert not calls
+
+
 def test_retry_rejects_unbounded_or_unknown_selection(tmp_path, monkeypatch):
     import pytest
     original, binary, _, calls = retry_setup(tmp_path, monkeypatch, [HANG_RECORD])
