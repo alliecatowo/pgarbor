@@ -49,6 +49,42 @@ def test_timeout_never_counts_as_pass(tmp_path, monkeypatch):
     assert result["outcome"] == "HANG" and result["executed"]
 
 
+TYP25 = {"severity": "ERROR", "sqlstate": "0A000",
+         "message": 'time zone "Europe/London" is not supported by PGArbor yet',
+         "detail": "pgarbor-unimplemented: TYP-25"}
+
+
+def respond(monkeypatch, payload):
+    import json
+    monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw:
+        SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""))
+
+
+def test_typ25_output_error_is_unsupported_not_harness_error(tmp_path, monkeypatch):
+    # Issue #16: the bridge now reports an output-function 0A000 as that statement's error.
+    case, ref, out = fixture(tmp_path, monkeypatch)
+    observed = ref.to_json(); observed["endpoint"] = "target"
+    observed["steps"][0]["results"] = [{"kind": "error", "columns": [], "rows": [],
+                                        "command_tag": None, "error": TYP25}]
+    respond(monkeypatch, {"transcript": observed})
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "UNSUPPORTED" and result["executed"]
+    assert result["signature"]["sqlstate"] == "0A000"
+    assert result["signature"]["unimplemented_lease"] == "TYP-25"
+
+
+def test_bridge_failure_stays_harness_error_even_with_0a000(tmp_path, monkeypatch):
+    # A whole-run bridge failure is infrastructure: no transcript, never PASS or UNSUPPORTED.
+    case, _, out = fixture(tmp_path, monkeypatch)
+    for bridge_error in ("expected value at line 1 column 1",
+                         dict(TYP25, message="embedded bridge step kind is not supported by PGArbor yet",
+                              detail="pgarbor-unimplemented: CLI-10")):
+        respond(monkeypatch, {"bridge_error": bridge_error})
+        result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+        assert result["outcome"] == "HARNESS_ERROR" and not result["executed"]
+        assert result["reason"] == "embedded_transport_error"
+
+
 def test_process_abort_retains_stderr(tmp_path, monkeypatch):
     case, _, out = fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw:
