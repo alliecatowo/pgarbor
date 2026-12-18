@@ -125,9 +125,15 @@ class OracleReuseTest(unittest.TestCase):
         self.assertIn("DateStyle=ISO,MDY", flags)
         self.assertIn("-e POSTGRES_INITDB_ARGS=--encoding=UTF8", run)
 
+    def oracle_version_checks(self):
+        _, start, body = self.text.partition("check_oracle_version() {")
+        self.assertTrue(start, "cloud-setup.sh is missing check_oracle_version")
+        checks, end, _ = body.partition("# --- 5.")
+        self.assertTrue(end, "cloud-setup.sh is missing the section 5 boundary after version checks")
+        return checks
+
     def test_each_successful_port_reports_its_own_version(self):
-        self.assertIn("# --- 5.", self.text.split("check_oracle_version() {", 1)[1])
-        checks = self.text.split("check_oracle_version() {", 1)[1].split("# --- 5.", 1)[0]
+        checks = self.oracle_version_checks()
         for runtime in ("fake_runtime", ""):
             for later in ("18.6", "refused"):
                 with self.subTest(runtime=runtime, later=later):
@@ -162,7 +168,7 @@ check_oracle_version() {
         statuses maps port -> server_version, or "refused" for a failed port. Returns stdout
         lines tagged OK:/WARN:/FAIL: in emission order.
         """
-        checks = self.text.split("check_oracle_version() {", 1)[1].split("# --- 5.", 1)[0]
+        checks = self.oracle_version_checks()
         driver = """
 set -euo pipefail
 PG_IMAGE=stub PG_WANT=18.6
