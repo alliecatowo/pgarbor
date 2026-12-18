@@ -50,6 +50,10 @@ pub trait ExecTxn: KvWrite {
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
+    /// Live transaction mode, or None for adapters that only expose the session setting.
+    fn transaction_deferrable(&self) -> Option<bool> {
+        None
+    }
     /// Poll cancel / terminate / statement timeout (57014 / FATAL 57P01). Call at least once per
     /// 1024 rows in every loop that can run long.
     fn check_interrupts(&self) -> Result<()>;
@@ -151,6 +155,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn is_read_only(&self) -> bool {
         self.txn().is_read_only()
+    }
+    fn transaction_deferrable(&self) -> Option<bool> {
+        Some(self.txn().is_deferrable())
     }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()
