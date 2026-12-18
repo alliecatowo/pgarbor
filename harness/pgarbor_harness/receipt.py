@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,11 +42,8 @@ PYTEST_NO_TESTS = 5
 # conservative character set; anything else is counted in failed_tests_omitted.
 MAX_FAILED_NAMES = 25
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_.:/()\[\] -]{1,160}")
-# cargo's right-aligned status lines; a test printing "Running x" unindented is ignored.
-_CARGO_TARGET = re.compile(r"^\s+(?:Running (?:.+ )?\((.+)\)|Running (\S+)|Doc-tests (\S+))\s*$")
 _CARGO_RESULT_FAILED = re.compile(r"^test result: FAILED\.")
 _CARGO_LISTED = re.compile(r"^    (\S.*?)\s*$")
-_CARGO_HASH = re.compile(r"-[0-9a-f]{8,}$")
 _PYTEST_SHORT = re.compile(r"^=+ short test summary info =+$")
 _PYTEST_FAILED = re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$")
 
@@ -114,63 +112,38 @@ def parse_counts(suite: str, output: str) -> dict[str, int] | None:
     }
 
 
-def _cargo_target(line: str) -> str | None:
-    m = _CARGO_TARGET.match(line)
-    if m is None:
-        return None
-    if m.group(3):
-        return "doc:" + m.group(3)
-    name = (m.group(1) or m.group(2)).replace("\\", "/").rsplit("/", 1)[-1]
-    name = name[:-4] if name.endswith(".exe") else name
-    return _CARGO_HASH.sub("", name)
-
-
 def _cargo_failures(output: str) -> list[str]:
-    """Names from libtest's final ``failures:`` list directly above ``test result: FAILED``.
+    """Use libtest names only. Never persist text from Cargo target headers.
 
-    That list is printed after all captured output, so it is reliable even with
-    --nocapture, where a test's own prints split the inline ``test x ... FAILED`` line.
+    After captured stdout starts there is no reliable boundary between target
+    headers and printed text. Trust the final failing list, and keep earlier
+    names only when also announced before the first failure dump. The receipt
+    counts unidentifiable failures as omitted.
     """
     lines = output.splitlines()
-    names: list[str] = []
-    target = None
-    # A test can print a convincing failures list. Do not retain intermediate
-    # lists within a binary, or accept target changes in captured stdout.
-    current: list[str] = []
-    in_capture = False
+    announced: set[str] = set()
+    earlier: list[str] = []
+    last: list[str] = []
+    before_dump = True
     for i, line in enumerate(lines):
-        if line.startswith("---- ") and line.endswith(" stdout ----"):
-            in_capture = True
-        found = _cargo_target(line)
-        if found is not None and in_capture:
-            # Do not let a printed Cargo status commit an imitated list or
-            # contribute text to the real target name. A new binary starts
-            # with libtest's own test-count header.
-            j = i + 1
-            while j < len(lines) and not lines[j].strip():
-                j += 1
-            if j >= len(lines) or not re.fullmatch(r"running \d+ tests?", lines[j]):
-                continue
-            in_capture = False
-        if found is not None:
-            names.extend(current)
-            current = []
-            target = found
-        elif line.startswith("test result: "):
-            current = []
-            if not _CARGO_RESULT_FAILED.match(line):
-                continue
-            j = i - 1
-            while j >= 0 and not lines[j].strip():
-                j -= 1
-            block: list[str] = []
-            while j >= 0 and (m := _CARGO_LISTED.match(lines[j])):
-                block.append(m.group(1))
-                j -= 1
-            if j >= 0 and lines[j].strip() == "failures:":
-                current = [f"{target}: {n}" if target else n for n in reversed(block)]
-    names.extend(current)
-    return names
+        if line == "failures:" or line.startswith("---- "):
+            before_dump = False
+        if before_dump and line.startswith("test ") and line.endswith(" ... FAILED"):
+            announced.add(line[5:-len(" ... FAILED")])
+        if not _CARGO_RESULT_FAILED.match(line):
+            continue
+        earlier.extend(name for name in last if name in announced)
+        last = []
+        j = i - 1
+        while j >= 0 and not lines[j].strip():
+            j -= 1
+        block: list[str] = []
+        while j >= 0 and (m := _CARGO_LISTED.match(lines[j])):
+            block.append(m.group(1))
+            j -= 1
+        if j >= 0 and lines[j] == "failures:":
+            last = list(reversed(block))
+    return earlier + last
 
 
 def _pytest_failures(output: str) -> list[str]:
@@ -258,7 +231,15 @@ def make_receipt(
     if git_state(root, runner) != (rev, dirty):
         raise ReceiptError("HEAD or the worktree changed while the suite ran; no receipt written")
     counts = parse_counts(suite, result.output)
-    names, omitted = failed_tests(suite, result.output)
+    # Live test prints interleave with runner output, including the initial
+    # list of tests. Keep counts only when capture is disabled.
+    uncaptured = (
+        ("--nocapture" in extra or "--no-capture" in extra
+         or os.environ.get("RUST_TEST_NOCAPTURE", "0") != "0")
+        if suite == "rust" else
+        ("-s" in extra or "--capture=no" in extra)
+    )
+    names, omitted = ([], 0) if uncaptured else failed_tests(suite, result.output)
     if counts is not None and counts["failed"] > len(names) + omitted:
         omitted = counts["failed"] - len(names)  # never let an unnamed failure vanish
     receipt = {
