@@ -41,7 +41,7 @@ const VIRTUAL_REL_ROWS: f64 = 100.0;
 /// Row estimate of a set-returning function (PG `prorows` default for SRFs).
 const SRF_ROWS: f64 = 1000.0;
 const CPU_TUPLE_COST: f64 = 0.01;
-const CPU_OPERATOR_COST: f64 = 0.0025;
+pub(crate) const CPU_OPERATOR_COST: f64 = 0.0025;
 const SEQ_PAGE_COST: f64 = 1.0;
 const RANDOM_PAGE_COST: f64 = 4.0;
 const CPU_INDEX_TUPLE_COST: f64 = 0.005;
@@ -99,6 +99,17 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
         ScanSource::WorkTable { .. } => Ok(opts.default_table_rows),
         ScanSource::OneRow => Ok(1.0),
     }
+}
+
+/// Fixed-width output uses the catalog length. Keep the existing eight-byte
+/// estimate for variable-length and unknown types until statistics are available.
+pub(crate) fn output_width(columns: &[crate::plan::OutCol]) -> u32 {
+    columns.iter().fold(0u32, |bytes, column| {
+        let size = pgarbor_types::catalog_data::builtin_type(column.ty.oid)
+            .filter(|ty| ty.len > 0)
+            .map_or(8, |ty| ty.len as u32);
+        bytes.saturating_add(size)
+    })
 }
 
 /// Estimated rows of a scan after its own quals (`table_rows * selectivity(quals)`, at least 1).
