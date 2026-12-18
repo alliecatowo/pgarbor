@@ -331,3 +331,58 @@ fn serializable_write_skew_pivot_fails_at_second_commit() {
     let err = b.commit().err().expect("the pivot must be canceled at commit");
     assert_eq!(err.sqlstate.code(), "40001");
 }
+
+#[test]
+fn index_delete_preserves_snapshot_and_read_only_guards() {
+    let (_v, e) = new_engine();
+    let s = session(&e, "main");
+    let mut t = begin(&e, &s, IsolationLevel::ReadCommitted);
+    let err = t.kv("DELETE").delete_without_existence_read(b"idx").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "XX000");
+    t.rollback().unwrap();
+    let opts = TxnOptions { kind: TxnKind::Explicit, isolation: IsolationLevel::ReadCommitted, read_only: true, deferrable: false };
+    let mut ro = e.begin(&s, &opts).unwrap();
+    ro.begin_statement().unwrap();
+    let err = ro.kv("DELETE").delete_without_existence_read(b"idx").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "25006");
+    ro.rollback().unwrap();
+}
+
+#[test]
+fn index_delete_checks_concurrent_replacement_in_repeatable_read() {
+    let (_v, e) = new_engine();
+    let (sa, sb) = (session(&e, "main"), session(&e, "main"));
+    let mut seed = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    put(&mut seed, b"idx", b"before");
+    seed.commit().unwrap();
+    let mut reader = begin(&e, &sb, IsolationLevel::RepeatableRead);
+    assert_eq!(get(&mut reader, b"idx"), Some(b"before".to_vec()));
+    let mut writer = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    put(&mut writer, b"idx", b"after");
+    writer.commit().unwrap();
+    let err = reader.kv("DELETE").delete_without_existence_read(b"idx").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "40001");
+    reader.rollback().unwrap();
+    let mut check = begin(&e, &sa, IsolationLevel::ReadCommitted);
+    assert_eq!(get(&mut check, b"idx"), Some(b"after".to_vec()));
+}
+
+#[test]
+fn index_delete_supports_savepoint_rollback_and_commit() {
+    let (_v, e) = new_engine();
+    let s = session(&e, "main");
+    let mut seed = begin(&e, &s, IsolationLevel::ReadCommitted);
+    put(&mut seed, b"idx", b"old");
+    seed.commit().unwrap();
+    let mut t = begin(&e, &s, IsolationLevel::ReadCommitted);
+    t.begin_statement().unwrap();
+    t.savepoint("s").unwrap();
+    t.kv("DELETE").delete_without_existence_read(b"idx").unwrap();
+    assert_eq!(get(&mut t, b"idx"), None);
+    t.rollback_to_savepoint("s").unwrap();
+    assert_eq!(get(&mut t, b"idx"), Some(b"old".to_vec()));
+    t.kv("DELETE").delete_without_existence_read(b"idx").unwrap();
+    assert!(committed(t.commit().unwrap()));
+    let mut check = begin(&e, &s, IsolationLevel::ReadCommitted);
+    assert_eq!(get(&mut check, b"idx"), None);
+}

@@ -62,6 +62,19 @@ impl<'t> TxnKv<'t> {
         Ok(())
     }
 
+    /// Delete a key without materializing its previous value when the caller does not need the
+    /// existence result. The normal write protocol (including TXN-09's fresh-head outcome check),
+    /// serializable read/write tracking, and overlay bookkeeping still apply.
+    pub fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
+        self.prepare_write(key, true)?;
+        self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
+        ssi_write(&*self.txn, key)?;
+        self.txn.overlay.delete(key)?;
+        self.note_write();
+        Ok(())
+    }
+
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
     fn prepare_write(&mut self, key: &[u8], lock: bool) -> Result<()> {
         self.txn.check_not_failed()?;

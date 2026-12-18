@@ -25,6 +25,27 @@ fn select_one_and_ddl_dml_metadata() {
 }
 
 #[test]
+fn deleting_rows_removes_unique_and_secondary_index_entries() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE delete_idx(id int primary key, k int unique, payload text); CREATE INDEX delete_payload ON delete_idx(payload); INSERT INTO delete_idx VALUES (1,10,'gone'),(2,20,'stay')",
+    )
+    .expect("setup");
+
+    assert_eq!(s.simple_query("DELETE FROM delete_idx WHERE id = 1").expect("delete")[0].result.tag(), "DELETE 1");
+    assert_eq!(s.simple_query("INSERT INTO delete_idx VALUES (3,10,'new')").expect("reuse unique key")[0].result.tag(), "INSERT 0 1");
+    match &s.simple_query("SELECT id FROM delete_idx WHERE payload = 'gone'").expect("secondary index read")[0].result {
+        StatementResult::Rows { rows, .. } => assert!(rows.is_empty()),
+        other => panic!("expected rows: {other:?}"),
+    }
+    match &s.simple_query("SELECT id FROM delete_idx WHERE payload = 'new'").expect("new secondary entry")[0].result {
+        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Int4(3)]]),
+        other => panic!("expected rows: {other:?}"),
+    }
+}
+
+#[test]
 fn whole_string_parse_and_implicit_rollback() {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");

@@ -68,6 +68,11 @@ pub trait ExecTxn: KvWrite {
     /// id just returned by [`ExecTxn::alloc_rowids`], or a brand-new index entry of such a row's
     /// non-unique index): no key lock, no outcome check (core `TxnKv::put_fresh`).
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    /// Delete a key when the caller does not need to know whether it existed. Adapters may avoid
+    /// reading/materializing the old value while preserving the write protocol.
+    fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
+        self.delete(key).map(|_| ())
+    }
 
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
@@ -172,6 +177,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         TxnKv::put_fresh(self, key, value)
+    }
+    fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
+        TxnKv::delete_without_existence_read(self, key)
     }
 
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
