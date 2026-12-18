@@ -159,6 +159,6 @@ mod tests {
         })).expect("run embedded query");
         let step = &transcript["steps"][0];
         assert_eq!(step["results"][0]["kind"], "rows");
-        assert!(step["elapsed_ms"].as_u64().is_some_and(|ms| ms > 0));
+        assert!(step["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 25));
     }
 }
