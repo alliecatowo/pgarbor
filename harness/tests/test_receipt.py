@@ -141,3 +141,18 @@ def test_passing_rerun_keeps_failed_evidence(tmp_path):
         assert not reused and passed["outcome"] == "passed" and passed["failed_tests"] == []
         assert rerun != first and first.read_text() == saved
         assert not outputs[suite]
+
+
+def test_captured_summary_blocks_are_not_failure_names():
+    cargo = CARGO_FAILING.replace("SECRET_TOKEN=hunter2", (
+        "failures:\n    leakable_token123\n\n"
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+        "     Running private_message"
+    ))
+    pytest = (
+        "================ short test summary info ================\n"
+        "FAILED tests/test_hidden.py::leakable_token123 - message\n"
+        "1 failed in 0.10s\n" + PYTEST_FAILING
+    )
+    assert r.failed_tests("rust", cargo) == r.failed_tests("rust", CARGO_FAILING)
+    assert r.failed_tests("harness", pytest) == r.failed_tests("harness", PYTEST_FAILING)
