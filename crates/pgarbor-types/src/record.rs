@@ -386,7 +386,7 @@ fn record_pair<'a>(a: &'a Datum, b: &'a Datum) -> Result<(&'a [Datum], &'a [Datu
 
 /// Live (non-dropped) attributes of composite `oid` as `(index into the Datum::Record, type)`.
 /// A value vector may carry every attribute (dropped ones as NULL) or only the live ones.
-fn named_fields(env: &dyn TypeEnv, oid: Oid, nvals: usize) -> Result<Vec<(usize, TypeId)>> {
+pub(crate) fn named_fields(env: &dyn TypeEnv, oid: Oid, nvals: usize) -> Result<Vec<(usize, TypeId)>> {
     let fields = env
         .composite_fields(oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;

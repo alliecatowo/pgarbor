@@ -187,14 +187,10 @@ fn rename_label_in(
             Ok(changed)
         }
         Datum::Record(vals) => {
-            let Some(fields) = env.composite_fields(ty) else {
-                return Ok(false);
-            };
+            // Use the record codec's mapping for full and compact dropped-column layouts.
             let mut changed = false;
-            for (v, f) in vals.iter_mut().zip(fields.iter()) {
-                if !f.dropped {
-                    changed |= rename_label_in(env, f.type_id.oid, enum_oid, old, new, v, depth + 1)?;
-                }
+            for (slot, field) in crate::record::named_fields(env, ty, vals.len())? {
+                changed |= rename_label_in(env, field.oid, enum_oid, old, new, &mut vals[slot], depth + 1)?;
             }
             Ok(changed)
         }
@@ -550,6 +546,13 @@ mod tests {
     const MOOD_DOMAIN: Oid = MOOD + 1;
 
     impl TypeEnv for RenamedMoodEnv {
+        fn composite_fields(&self, ty: Oid) -> Option<Arc<[crate::context::CompositeField]>> {
+            use crate::context::CompositeField;
+            (ty == 4_000_000_002).then(|| vec![
+                CompositeField { name: "gone".into(), type_id: TypeId::of(crate::oids::TEXT), dropped: true },
+                CompositeField { name: "m".into(), type_id: TypeId::of(MOOD), dropped: false },
+            ].into())
+        }
         fn type_info(&self, oid: Oid) -> Option<registry::TypeInfo> {
             if oid == MOOD_DOMAIN {
                 let mut info = MoodEnv.type_info(MOOD)?;
@@ -628,10 +631,17 @@ mod tests {
         assert!(!rename_stored_label(&env, crate::oids::TEXT, MOOD, "ok", "fine", &mut text).unwrap());
         assert_eq!(text, label("ok"));
 
-        // Records without composite metadata are left alone rather than guessed at.
         let mut rec = Datum::Record(vec![label("ok")]);
-        assert!(!rename_stored_label(&env, 4_000_000_001, MOOD, "ok", "fine", &mut rec).unwrap());
+        assert!(rename_stored_label(&env, 4_000_000_001, MOOD, "ok", "fine", &mut rec).is_err());
         assert_eq!(rec, Datum::Record(vec![label("ok")]));
+        for mut values in [vec![label("ok")], vec![Datum::Null, label("ok")]] {
+            let mut rec = Datum::Record(values.clone());
+            assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut rec).unwrap());
+            *values.last_mut().unwrap() = label("fine");
+            assert_eq!(rec, Datum::Record(values));
+        }
+        let mut invalid = Datum::Record(vec![]);
+        assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut invalid).is_err());
     }
 
     #[test]
