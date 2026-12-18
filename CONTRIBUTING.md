@@ -1,0 +1,40 @@
+# Contributing to PGArbor
+
+Thanks for your interest. PGArbor is pre-release and maintained by one person, so
+small, focused pull requests with a clear description are the easiest to review.
+
+## Before you start
+
+- Search [existing issues](https://github.com/alliecatowo/pgarbor/issues) first. For anything larger
+  than a bug fix, open an issue to discuss the approach before writing code.
+- Security problems go through [SECURITY.md](SECURITY.md), not public issues.
+- By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Development setup
+
+You need the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it automatically). [mise](https://mise.jdx.dev/) is optional.
+
+```sh
+git clone https://github.com/alliecatowo/pgarbor.git
+cd pgarbor
+cargo build --workspace
+cargo test --locked --workspace --no-fail-fast
+```
+
+The compatibility harness in `harness/` compares results against a pinned PostgreSQL 18; see the README and `docs/` for how to run it. Please do not edit recorded expectations to make a case pass.
+
+## Making a change
+
+1. Fork the repository and branch from `main`.
+2. Keep the change focused; unrelated clean-ups belong in a separate PR.
+3. Add or update tests for behaviour you change.
+4. Run the checks above locally. CI runs the same checks and must pass before merge.
+5. Update documentation in the same PR when behaviour or usage changes.
+6. Open a pull request and fill in the template.
+
+Commit messages should say what changed and why. [Conventional Commits](https://www.conventionalcommits.org/)
+prefixes (`fix:`, `feat:`, `docs:`, `ci:`) are welcome but not required.
+
+## Licence
+
+PGArbor is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion is dual-licensed as above, without any additional terms or conditions.
