@@ -156,6 +156,66 @@ check_oracle_version() {
                     self.assertEqual(result.stdout.count("WARN:"), 1)
                     self.assertEqual(result.stdout.count("FAIL:"), int(later == "refused"))
 
+    def run_oracle_loops(self, runtime, statuses):
+        """Run the real section-4 loops with oracle_container/oracle_native stubbed per port.
+
+        statuses maps port -> server_version, or "refused" for a failed port. Returns stdout
+        lines tagged OK:/WARN:/FAIL: in emission order.
+        """
+        checks = self.text.split("check_oracle_version() {", 1)[1].split("# --- 5.", 1)[0]
+        driver = """
+set -euo pipefail
+PG_IMAGE=stub PG_WANT=18.6
+ok() { echo "OK:$*"; }
+warn() { echo "WARN:$*"; }
+fail() { echo "FAIL:$*"; }
+fake_runtime() { :; }
+oracle_container() {
+    local var="STATUS_$1"
+    ORACLE_STATUS=""
+    if [ "${!var}" = refused ]; then return 1; fi
+    ORACLE_STATUS="${!var}"
+}
+oracle_native() { oracle_container "$1"; }
+check_oracle_version() {
+""" + checks
+        env = {"PATH": "/usr/bin:/bin", "RT": runtime,
+               "ORACLE_PORTS": " ".join(statuses)}
+        env.update({f"STATUS_{p}": v for p, v in statuses.items()})
+        result = subprocess.run(["bash", "-c", driver], capture_output=True, text=True,
+                                env=env, timeout=5, check=True)
+        return [l for l in result.stdout.splitlines() if l.split(":", 1)[0] in ("OK", "WARN", "FAIL")]
+
+    def test_version_warnings_are_independent_per_port(self):
+        for runtime in ("fake_runtime", ""):
+            with self.subTest(runtime=runtime, case="later port mismatched"):
+                lines = self.run_oracle_loops(runtime, {"54319": "18.6", "54318": "17.4"})
+                warns = [l for l in lines if l.startswith("WARN:")]
+                self.assertEqual(len(warns), 1, lines)
+                self.assertIn("oracle on 54318 reports '17.4'", warns[0])
+
+            with self.subTest(runtime=runtime, case="both ports mismatched"):
+                lines = self.run_oracle_loops(runtime, {"54319": "17.4", "54318": "16.2"})
+                warns = [l for l in lines if l.startswith("WARN:")]
+                self.assertEqual(len(warns), 2, lines)
+                self.assertIn("oracle on 54319 reports '17.4'", warns[0])
+                self.assertIn("oracle on 54318 reports '16.2'", warns[1])
+
+            with self.subTest(runtime=runtime, case="warning precedes later failure"):
+                lines = self.run_oracle_loops(runtime, {"54319": "17.4", "54318": "refused"})
+                tags = [l.split(":", 1)[0] for l in lines]
+                self.assertEqual(tags, ["OK", "WARN", "FAIL"], lines)
+                self.assertIn("54319", lines[0])
+                self.assertIn("oracle on 54319 reports '17.4'", lines[1])
+                self.assertIn("on 54318", lines[2])
+
+            with self.subTest(runtime=runtime, case="version suffix boundary"):
+                lines = self.run_oracle_loops(
+                    runtime, {"54319": "18.6 (Debian 18.6-1.pgdg24.04+1)", "54318": "18.61"})
+                warns = [l for l in lines if l.startswith("WARN:")]
+                self.assertEqual(len(warns), 1, lines)
+                self.assertIn("oracle on 54318 reports '18.61'", warns[0])
+
     def test_other_paths_use_the_shared_config(self):
         self.assertIn('"${PG_SERVER_FLAGS[@]}"', self.text.split("oracle_native()", 1)[1])
         self.assertIn("${ORACLE_FAIL_REASON:-", self.text)
