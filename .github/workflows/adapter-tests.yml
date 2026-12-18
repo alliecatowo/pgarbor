@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/approvabot/**'
       - '.github/workflows/approvabot-pr.yml'
+      - '.github/workflows/pr-source.yml'
       - '.github/workflows/adapter-tests.yml'
 
 permissions:
