@@ -188,3 +188,161 @@ def test_rust_inventory_keeps_production_after_test_module(tmp_path):
     path = _write(tmp_path, "crates/probe/src/a.rs", sample)
     markers, _ = scan_file(path, "crates/probe/src/a.rs")
     assert [(m.lease_id, m.line) for m in markers] == [("STO-01", 1), ("STO-02", 8)]
+
+
+# --- amendment 0057: dynamic feature descriptions -------------------------------------------
+
+SECRET = "s3cr3t_ident"  # appears only inside dynamic expressions; must never be inventoried
+FMT = "format" + BANG
+
+
+def test_rust_dynamic_format_and_variable_markers(tmp_path: Path) -> None:
+    from pgarbor_factory.inventory import DYNAMIC_WHAT
+
+    src = (
+        f'fn a(n: &str) -> PgError {{ PgError::{U}("CAT-13", {FMT}("method {{}}", n)) }}\n'
+        f"fn b({SECRET}: String) -> PgError {{ PgError::{U}(\"CAT-48\", {SECRET}) }}\n"
+        f"fn c(p: &Proc) -> PgError {{ PgError::{U}(\"CAT-48\", p.{SECRET}.clone()) }}\n"
+        f'fn d() -> PgError {{ PgError::{U}("SQL-01", "literal") }}\n'
+    )
+    p = _write(tmp_path, "crates/pgarbor-x/src/d.rs", src)
+    markers, forbidden = scan_file(p, "crates/pgarbor-x/src/d.rs")
+    assert forbidden == []
+    rel = "crates/pgarbor-x/src/d.rs"
+    assert DYNAMIC_WHAT == "<dynamic>"
+    assert markers == [
+        Marker(rel, 1, "CAT-13", DYNAMIC_WHAT),
+        Marker(rel, 2, "CAT-48", DYNAMIC_WHAT),
+        Marker(rel, 3, "CAT-48", DYNAMIC_WHAT),
+        Marker(rel, 4, "SQL-01", "literal"),
+    ]
+
+
+def test_rust_dynamic_marker_nested_and_multiline(tmp_path: Path) -> None:
+    from pgarbor_factory.inventory import DYNAMIC_WHAT
+
+    src = (
+        "fn f() -> Result<(), PgError> {\n"                                    # 1
+        "    if x {\n"                                                          # 2
+        f"        return Err(wrap(PgError::{U}(\n"                             # 3
+        '            "EXE-20",\n'                                               # 4
+        f'            {FMT}("offset `{{}}` on {{}}, \\"{{}}\\"", {SECRET}(a, b), g(c), "q"),\n'
+        "        )));\n"                                                        # 6
+        "    }\n"                                                               # 7
+        f"    Err(PgError::{U}(\n"                                              # 8
+        '        "EXE-39",\n'                                                   # 9
+        '        "REINDEX \\"x\\"",\n'                                          # 10
+        "    ))\n"                                                              # 11
+        "}\n"
+    )
+    p = _write(tmp_path, "crates/pgarbor-exec/src/n.rs", src)
+    markers, _ = scan_file(p, "crates/pgarbor-exec/src/n.rs")
+    assert [(m.line, m.lease_id, m.what) for m in markers] == [
+        (3, "EXE-20", DYNAMIC_WHAT),
+        (8, "EXE-39", 'REINDEX "x"'),
+    ]
+
+
+def test_rust_dynamic_marker_in_cfg_test_scopes_excluded(tmp_path: Path) -> None:
+    from pgarbor_factory.inventory import DYNAMIC_WHAT
+
+    src = (
+        "mod outer {\n"                                                          # 1
+        f"    fn p(w: String) -> PgError {{ PgError::{U}(\"TYP-45\", w) }}\n"  # 2
+        "    #[cfg(test)]\n"                                                     # 3
+        "    mod tests {\n"                                                      # 4
+        f'        fn t() {{ PgError::{U}("CAT-01", {FMT}("{{}}", {SECRET})); }}\n'
+        "        mod deeper {\n"                                                 # 6
+        f"            fn u() {{ PgError::{U}(\"CAT-02\", {SECRET}); }}\n"       # 7
+        "        }\n"                                                            # 8
+        "    }\n"                                                                # 9
+        f'    fn q() -> PgError {{ PgError::{U}("TYP-46", {FMT}("{{}}", 1)) }}\n'
+        "}\n"
+        "#[cfg(test)]\n"                                                         # 12
+        f"pub mod t2 {{ fn v() {{ PgError::{U}(\"CAT-03\", {SECRET}); }} }}\n"  # 13
+    )
+    p = _write(tmp_path, "crates/pgarbor-types/src/t.rs", src)
+    markers, forbidden = scan_file(p, "crates/pgarbor-types/src/t.rs")
+    assert forbidden == []
+    assert [(m.line, m.lease_id, m.what) for m in markers] == [
+        (2, "TYP-45", DYNAMIC_WHAT),
+        (10, "TYP-46", DYNAMIC_WHAT),
+    ]
+
+
+def test_rust_dynamic_requires_literal_valid_lease_id(tmp_path: Path) -> None:
+    src = (
+        f"fn a(l: &str, w: String) -> PgError {{ PgError::{U}(l, w) }}\n"
+        f'fn b(w: String) -> PgError {{ PgError::{U}("bad-1", w) }}\n'
+        f'fn c(w: String) -> PgError {{ PgError::{U}("EXE-1", w) }}\n'
+        f"fn d() -> PgError {{ PgError::{U}(\"EXE-06\", ) }}\n"
+        f"pub fn {U}(lease: &str, what: impl Into<String>) -> PgError {{ todo() }}\n"
+    )
+    p = _write(tmp_path, "crates/pgarbor-common/src/e.rs", src)
+    markers, _ = scan_file(p, "crates/pgarbor-common/src/e.rs")
+    assert markers == []
+
+
+def test_rust_raw_byte_what_is_dynamic_missing_arg_ignored(tmp_path: Path) -> None:
+    src = (
+        f'fn a() -> PgError {{ PgError::{U}( "STO-03", r"{SECRET}") }}\n'
+        f'fn b() -> PgError {{ PgError::{U}("STO-03", r#"{SECRET}"#) }}\n'
+        f'fn c() -> PgError {{ PgError::{U}("STO-03") }}\n'
+        f'fn d(l: &str) -> PgError {{ PgError::{U}(l, "text") }}\n'
+        f'fn e() -> PgError {{ PgError::{U}("STO-03", from_utf8(b"{SECRET}")) }}\n'
+    )
+    p = _write(tmp_path, "crates/pgarbor-storage/src/r.rs", src)
+    markers, _ = scan_file(p, "crates/pgarbor-storage/src/r.rs")
+    assert [(m.line, m.lease_id, m.what) for m in markers] == [
+        (1, "STO-03", "<dynamic>"),
+        (2, "STO-03", "<dynamic>"),
+        (5, "STO-03", "<dynamic>"),
+    ]
+    assert all(SECRET not in m.what for m in markers)
+
+
+def test_rust_dynamic_marker_in_comment_still_counts(tmp_path: Path) -> None:
+    from pgarbor_factory.inventory import DYNAMIC_WHAT
+
+    src = (
+        f"//! `Err(PgError::{U}(\"CAT-37\", {FMT}(\"system relation {{{SECRET}}}\")))`.\n"
+        f"// PgError::{U}(\"CAT-37\", {SECRET})\n"
+    )
+    p = _write(tmp_path, "crates/pgarbor-catalog/src/u.rs", src)
+    markers, _ = scan_file(p, "crates/pgarbor-catalog/src/u.rs")
+    assert [(m.line, m.lease_id, m.what) for m in markers] == [
+        (1, "CAT-37", DYNAMIC_WHAT),
+        (2, "CAT-37", DYNAMIC_WHAT),
+    ]
+
+
+def test_inventory_never_leaks_dynamic_values(tmp_path: Path) -> None:
+    import json
+
+    src = (
+        f'fn a() {{ PgError::{U}("CLI-26", {FMT}("dump {{}} [{{}}]", {SECRET}.len(), x)); }}\n'
+        f"fn b() {{ PgError::{U}(\n  \"CLI-26\",\n  {SECRET}\n); }}\n"
+    )
+    _write(tmp_path, "crates/pgarbor-cli/src/dump.rs", src)
+    doc = inventory(tmp_path)
+    assert doc["total"] == 2
+    assert doc["by_lease"] == {"CLI-26": 2}
+    assert [(m["line"], m["what"]) for m in doc["markers"]] == [(1, "<dynamic>"), (2, "<dynamic>")]
+    text = json.dumps(doc)
+    assert SECRET not in text
+    assert "dump" not in text.replace("crates/pgarbor-cli/src/dump.rs", "")
+
+
+def test_delta_counts_dynamic_markers_per_occurrence(tmp_path: Path) -> None:
+    two = (
+        f"fn a(w: String) -> PgError {{ PgError::{U}(\"SQL-13\", w) }}\n"
+        f'fn b(n: &str) -> PgError {{ PgError::{U}("SQL-13", {FMT}("agg {{n}}")) }}\n'
+    )
+    one = f'fn b(n: &str) -> PgError {{ PgError::{U}("SQL-13", {FMT}("aggregate {{n}}")) }}\n'
+    r1, r2 = tmp_path / "before", tmp_path / "after"
+    _write(r1, "crates/pgarbor-sql/src/agg.rs", two)
+    _write(r2, "crates/pgarbor-sql/src/agg.rs", one)
+    d = delta(inventory(r1), inventory(r2))
+    assert (d["total_before"], d["total_after"]) == (2, 1)
+    assert d["closed_by_lease"] == {"SQL-13": 1}
+    assert d["new_markers"] == []
