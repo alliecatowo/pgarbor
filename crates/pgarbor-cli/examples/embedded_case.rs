@@ -41,6 +41,7 @@ fn result(s: &Session, r: &StatementResult) -> Result<std::result::Result<Value,
 // TypeId is re-exported by pgarbor for embedded callers.
 fn pgarbor_types_id(oid: u32, typmod: i32) -> pgarbor::TypeId { pgarbor::TypeId { oid, typmod } }
 fn observation(s: &mut Session, index: usize, name: &str, kind: &str, sql: &str) -> Result<Value> {
+    let start = std::time::Instant::now();
     let mut results=Vec::new();let mut bridge_error=None;
     let out=s.simple_query_raw_with(sql, |session, statement_result| {
         match result(session,statement_result) {
@@ -56,7 +57,7 @@ fn observation(s: &mut Session, index: usize, name: &str, kind: &str, sql: &str)
     for statement in &out.statements {for n in &statement.notices {notices.push(error(n));}}
     for n in &out.error_notices {notices.push(error(n));}
     if let Some(e)=&out.error {results.push(error_result(e));}
-    Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":0}))
+    Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":start.elapsed().as_millis()}))
 }
 fn run(req: Value) -> Result<Value> {
     let db=Database::in_memory()?;
@@ -148,5 +149,16 @@ mod tests {
         assert!(run(json!({"id":"t"})).is_err());
         assert!(run(json!({"id":"t","steps":[{"kind":"sql","session":"a"}]})).is_err());
         assert!(run(json!({"id":"t","steps":[{"kind":"copy","session":"a"}]})).is_err());
+    }
+
+    #[test]
+    fn timed_query_records_work_in_its_own_step() {
+        let transcript = run(json!({
+            "id": "elapsed",
+            "steps": [sql("a", "SELECT pg_sleep(0.030)")]
+        })).expect("run embedded query");
+        let step = &transcript["steps"][0];
+        assert_eq!(step["results"][0]["kind"], "rows");
+        assert!(step["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 25));
     }
 }
