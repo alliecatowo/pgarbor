@@ -120,6 +120,19 @@ pub struct RawStatement {
 }
 
 impl RawStatement {
+    /// The sqlparser DROP AST cannot represent CONCURRENTLY. Recover the modifier
+    /// from this statement alone for the pre-bind transaction check.
+    pub fn drops_index_concurrently(&self) -> Result<bool> {
+        if !matches!(self.as_ast(), Some(Statement::Drop { object_type: sqlparser::ast::ObjectType::Index, .. })) {
+            return Ok(false);
+        }
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &self.text)
+            .tokenize_with_location()
+            .map_err(|_| PgError::internal("could not tokenize parsed DROP INDEX"))?;
+        Ok(is_concurrent_index_drop(&tokens))
+    }
+
+
     /// Completion tags for syntax distinctions intentionally shared by bound session statements.
     pub fn session_completion_tag(&self) -> Option<&'static str> {
         if let Parsed::Extra(ExtraStatement::TransactionModes { kind: crate::extra_stmt::TxnCommandKind::StartTransaction, .. }) =
@@ -730,15 +743,21 @@ fn strip_like_options(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     toks.into_iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t).collect()
 }
 
+fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
+    let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    ["DROP", "INDEX", "CONCURRENTLY"].iter().all(|word| {
+        matches!(words.next().map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    })
+}
+
 /// `DROP INDEX CONCURRENTLY [IF EXISTS] name`: sqlparser 0.63 has no `CONCURRENTLY` here. The keyword is
 /// removed (the drop itself is the same operation). PG's `DropCommand` rejects the multi-name and
 /// `CASCADE` forms with 0A000, which is raised here from the tokens.
 fn strip_drop_index_concurrently(toks: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    if word(0).as_deref() != Some("DROP") || word(1).as_deref() != Some("INDEX") || word(2).as_deref() != Some("CONCURRENTLY") {
+    if !is_concurrent_index_drop(&toks) {
         return Ok(toks);
     }
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let mut depth = 0usize;
     for &i in &sig[3..] {
         match &toks[i].token {

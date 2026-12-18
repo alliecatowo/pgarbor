@@ -193,6 +193,9 @@ impl Session {
                 _ => return Err(pgarbor_core::error::in_failed_transaction()),
             }
         } else {
+            if raw.drops_index_concurrently()? {
+                self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
+            }
             if statement_needs_snapshot(raw) {
                 self.live_txn()?.begin_statement()?;
             }
@@ -212,6 +215,9 @@ impl Session {
 
         match &statement {
             BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
+                self.prevent_in_transaction_block("CLUSTER")?
+            }
             BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, .. } => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
