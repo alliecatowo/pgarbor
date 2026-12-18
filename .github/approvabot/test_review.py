@@ -5,6 +5,7 @@ import base64
 import json
 from pathlib import Path
 import socket
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -100,6 +101,105 @@ class TestReview(unittest.TestCase):
         return dict(type="message", role="assistant", model=review.MODEL, stop_reason="end_turn",
                     content=[dict(type="text", text=json.dumps(self.verdict))],
                     usage=dict(input_tokens=800, output_tokens=90))
+
+    def check_failure(self, stage, env=ENV):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            summary = Path(tmp) / "summary"
+            runtime = dict(env, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary))
+            with patch.object(review.resource, "setrlimit"), self.assertRaises(SystemExit) as failure:
+                review.main(runtime)
+            self.assertEqual(failure.exception.code, "No verified report. Stage: " + stage)
+            self.assertFalse(output.exists())
+            self.assertFalse(summary.exists())
+
+    def test_stage_engine(self):
+        with patch.object(review, "verify_engine", side_effect=ValueError("private path")):
+            self.check_failure("engine")
+        review.call.assert_not_called()
+
+    def test_stage_target(self):
+        self.check_failure("target", dict(ENV, PR="private"))
+        review.call.assert_not_called()
+
+    def test_stage_signal(self):
+        self.signal_blob = "d" * 40
+        self.check_failure("signal")
+        self.assertEqual(self.exchanges, 0)
+
+    def test_stage_snapshot(self):
+        self.pr[0]["draft"] = True
+        self.check_failure("snapshot")
+        self.assertEqual(self.exchanges, 0)
+
+    def test_stage_patch(self):
+        del self.diff["files"][0]["patch"]
+        self.check_failure("patch")
+        self.assertEqual(self.exchanges, 0)
+
+    def test_stage_oversized(self):
+        self.diff["files"][0]["patch"] += "x" * review.MAX_PATCH_BYTES
+        self.check_failure("patch-size")
+        self.assertEqual(self.exchanges, 0)
+
+    def test_stage_prompt(self):
+        with patch("claude_review_gate.prompts.build_user_prompt", return_value="PRIVATE KEY-----"):
+            self.check_failure("prompt")
+        self.assertEqual(self.exchanges, 0)
+
+    def test_stage_federation(self):
+        with patch.object(review, "exchange", side_effect=review.FederationDenied("private token")):
+            self.check_failure("federation")
+        self.assertEqual(self.messages, 0)
+
+    def test_stage_freshness(self):
+        self.pr[1]["head"]["sha"] = BASE
+        self.check_failure("pre-request-snapshot")
+        self.assertEqual(self.messages, 0)
+
+    def test_stage_provider(self):
+        def fail_provider(host, method, path, *args, **kwargs):
+            if path == "/v1/messages":
+                raise RuntimeError("provider diagnostic")
+            return self.transport(host, method, path, *args, **kwargs)
+        review.call.side_effect = fail_provider
+        self.check_failure("provider")
+
+    def test_stage_verdict(self):
+        self.verdict["reviewed_base_sha"] = HEAD
+        self.check_failure("verdict")
+
+    def test_stage_final_snapshot(self):
+        self.pr[2]["head"]["sha"] = BASE
+        self.check_failure("post-request-snapshot")
+        self.assertEqual(self.messages, 1)
+
+    def test_stage_render(self):
+        with patch.object(review, "report", side_effect=ValueError("private source")):
+            self.check_failure("render")
+
+    def test_stage_usage(self):
+        def bad_usage(*args, **kwargs):
+            reply = self.transport(*args, **kwargs)
+            if "usage" in reply:
+                reply["usage"]["output_tokens"] = "private"
+            return reply
+        review.call.side_effect = bad_usage
+        self.check_failure("usage")
+
+    def test_stage_output(self):
+        with patch.object(Path, "write_text", side_effect=OSError("private path")):
+            self.check_failure("output")
+
+    def test_verified_output_stays_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            summary = Path(tmp) / "summary"
+            with patch.object(review.resource, "setrlimit"):
+                review.main(dict(ENV, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary)))
+            result = dict(row.split("=", 1) for row in output.read_text().splitlines())
+            self.assertEqual(base64.b64decode(result.pop("report"), validate=True), summary.read_bytes())
+            self.assertEqual(result, {"pr": "9", "head": HEAD, "base": BASE})
 
     def test_clean(self):
         self.assertIn("Clean", review.report(*review.review(ENV)))
