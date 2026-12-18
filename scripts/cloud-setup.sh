@@ -174,11 +174,19 @@ oracle_native() {  # oracle_native <port>  (PGDG apt + initdb; needs root)
   ORACLE_STATUS="$(PGPASSWORD="$PG_PASS" "$PGBIN/psql" -h 127.0.0.1 -p "$port" -U postgres -tAc 'show server_version' 2>/dev/null || echo '?')"
 }
 
+check_oracle_version() {
+  case "$ORACLE_STATUS" in
+    "$PG_WANT"|"$PG_WANT "*) ;;
+    *) warn "oracle on $1 reports '$ORACLE_STATUS', corpus was recorded on PG $PG_WANT: results are not oracle-grade" ;;
+  esac
+}
+
 if [ -n "$RT" ]; then
   if $RT pull -q "$PG_IMAGE" >/dev/null 2>&1; then
     for p in $ORACLE_PORTS; do
       if oracle_container "$p"; then
         ok "PG via $RT on 127.0.0.1:$p, server_version $ORACLE_STATUS"
+        check_oracle_version "$p"
       else
         fail "container oracle on $p: ${ORACLE_FAIL_REASON:-not healthy (see: $RT logs)}"
       fi
@@ -190,16 +198,12 @@ else
   for p in $ORACLE_PORTS; do
     if oracle_native "$p"; then
       ok "PG via PGDG apt on 127.0.0.1:$p, server_version $ORACLE_STATUS"
+      check_oracle_version "$p"
     else
       fail "no container runtime and PGDG apt PG18 failed on $p (apt.postgresql.org not allowlisted?)"
     fi
   done
 fi
-case "$ORACLE_STATUS" in
-  "") ;;  # last oracle was refused or unhealthy: already reported as FAIL above
-  "$PG_WANT"*) ;;
-  *) warn "oracle reports '$ORACLE_STATUS', corpus was recorded on PG $PG_WANT: results are not oracle-grade" ;;
-esac
 
 # --- 5. PostgreSQL source reference (REL_18_6) ----------------------------------------------
 say "PG source reference"

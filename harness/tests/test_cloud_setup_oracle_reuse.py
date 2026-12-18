@@ -125,6 +125,37 @@ class OracleReuseTest(unittest.TestCase):
         self.assertIn("DateStyle=ISO,MDY", flags)
         self.assertIn("-e POSTGRES_INITDB_ARGS=--encoding=UTF8", run)
 
+    def test_each_successful_port_reports_its_own_version(self):
+        self.assertIn("# --- 5.", self.text.split("check_oracle_version() {", 1)[1])
+        checks = self.text.split("check_oracle_version() {", 1)[1].split("# --- 5.", 1)[0]
+        for runtime in ("fake_runtime", ""):
+            for later in ("18.6", "refused"):
+                with self.subTest(runtime=runtime, later=later):
+                    driver = """
+set -euo pipefail
+PG_IMAGE=stub PG_WANT=18.6 ORACLE_PORTS="54319 54318"
+ok() { :; }
+warn() { echo "WARN:$*"; }
+fail() { echo "FAIL:$*"; }
+fake_runtime() { :; }
+oracle_container() {
+    ORACLE_STATUS=""
+    if [ "$1" = 54319 ]; then ORACLE_STATUS=17.4; return 0; fi
+    if [ "$LATER" = refused ]; then return 1; fi
+    ORACLE_STATUS="$LATER"
+}
+oracle_native() { oracle_container "$1"; }
+check_oracle_version() {
+""" + checks
+                    result = subprocess.run(
+                        ["bash", "-c", driver], capture_output=True, text=True,
+                        env={"PATH": "/usr/bin:/bin", "RT": runtime, "LATER": later},
+                        timeout=5, check=True,
+                    )
+                    self.assertIn("WARN:oracle on 54319 reports '17.4'", result.stdout)
+                    self.assertEqual(result.stdout.count("WARN:"), 1)
+                    self.assertEqual(result.stdout.count("FAIL:"), int(later == "refused"))
+
     def test_other_paths_use_the_shared_config(self):
         self.assertIn('"${PG_SERVER_FLAGS[@]}"', self.text.split("oracle_native()", 1)[1])
         self.assertIn("${ORACLE_FAIL_REASON:-", self.text)
