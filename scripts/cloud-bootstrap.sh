@@ -79,5 +79,9 @@ if [ -n "$published_id" ]; then
   fi
   rm -- .pgarbor-bootstrap-id
 fi
-printf 'Running PGArbor setup from %s (commit %s)\n' "$PWD" "$(git rev-parse --short HEAD)"
+if ! commit=$(git rev-parse --short HEAD 2>/dev/null) || ! prefix=$(git rev-parse --show-prefix) || [ -n "$prefix" ]; then
+  printf 'PGArbor target %s is not the root of a Git checkout with a commit. Set PGARBOR_REPO to a complete checkout.\n' "$PWD" >&2
+  exit 1
+fi
+printf 'Running PGArbor setup from %s (commit %s)\n' "$PWD" "$commit"
 exec bash scripts/cloud-setup.sh
