@@ -36,6 +36,19 @@ _PYTEST_SUMMARY = re.compile(r"\bin \d+(?:\.\d+)?s\b")
 _PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)\b")
 PYTEST_NO_TESTS = 5
 
+# Failing test names are kept so a flaky failure can be isolated after reruns pass.
+# Only names are kept (never messages or captured output), bounded and restricted to a
+# conservative character set; anything else is counted in failed_tests_omitted.
+MAX_FAILED_NAMES = 25
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_.:/()\[\] -]{1,160}")
+# cargo's right-aligned status lines; a test printing "Running x" unindented is ignored.
+_CARGO_TARGET = re.compile(r"^\s+(?:Running (?:.+ )?\((.+)\)|Running (\S+)|Doc-tests (\S+))\s*$")
+_CARGO_RESULT_FAILED = re.compile(r"^test result: FAILED\.")
+_CARGO_LISTED = re.compile(r"^    (\S.*?)\s*$")
+_CARGO_HASH = re.compile(r"-[0-9a-f]{8,}$")
+_PYTEST_SHORT = re.compile(r"^=+ short test summary info =+$")
+_PYTEST_FAILED = re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$")
+
 
 class ReceiptError(Exception):
     pass
@@ -101,6 +114,71 @@ def parse_counts(suite: str, output: str) -> dict[str, int] | None:
     }
 
 
+def _cargo_target(line: str) -> str | None:
+    m = _CARGO_TARGET.match(line)
+    if m is None:
+        return None
+    if m.group(3):
+        return "doc:" + m.group(3)
+    name = (m.group(1) or m.group(2)).replace("\\", "/").rsplit("/", 1)[-1]
+    name = name[:-4] if name.endswith(".exe") else name
+    return _CARGO_HASH.sub("", name)
+
+
+def _cargo_failures(output: str) -> list[str]:
+    """Names from libtest's final ``failures:`` list directly above ``test result: FAILED``.
+
+    That list is printed after all captured output, so it is reliable even with
+    --nocapture, where a test's own prints split the inline ``test x ... FAILED`` line.
+    """
+    lines = output.splitlines()
+    names: list[str] = []
+    target = None
+    for i, line in enumerate(lines):
+        found = _cargo_target(line)
+        if found is not None:
+            target = found
+        elif _CARGO_RESULT_FAILED.match(line):
+            j = i - 1
+            while j >= 0 and not lines[j].strip():
+                j -= 1
+            block: list[str] = []
+            while j >= 0 and (m := _CARGO_LISTED.match(lines[j])):
+                block.append(m.group(1))
+                j -= 1
+            if j >= 0 and lines[j].strip() == "failures:":
+                names.extend(f"{target}: {n}" if target else n for n in reversed(block))
+    return names
+
+
+def _pytest_failures(output: str) -> list[str]:
+    names: list[str] = []
+    in_summary = False
+    for line in output.splitlines():
+        if _PYTEST_SHORT.match(line):
+            in_summary = True
+        elif in_summary and (m := _PYTEST_FAILED.match(line)):
+            # Parameter IDs may be derived from private fixture inputs. Keep
+            # the test location only, even when the parameter looks harmless.
+            names.append(m.group(1).partition("[")[0])
+        elif in_summary and (line.startswith("=") or _PYTEST_SUMMARY.search(line)):
+            in_summary = False
+    return names
+
+
+def failed_tests(suite: str, output: str) -> tuple[list[str], int]:
+    """Return (bounded, sanitized failing test names, number of names omitted)."""
+    raw = _cargo_failures(output) if suite == "rust" else _pytest_failures(output)
+    kept: list[str] = []
+    omitted = 0
+    for name in dict.fromkeys(raw):
+        if len(kept) < MAX_FAILED_NAMES and _SAFE_NAME.fullmatch(name):
+            kept.append(name)
+        else:
+            omitted += 1
+    return kept, omitted
+
+
 def classify(suite: str, returncode: int, counts: dict[str, int] | None) -> str:
     if returncode == 0 or (suite == "harness" and returncode == PYTEST_NO_TESTS):
         if counts is None:
@@ -156,6 +234,9 @@ def make_receipt(
     if git_state(root, runner) != (rev, dirty):
         raise ReceiptError("HEAD or the worktree changed while the suite ran; no receipt written")
     counts = parse_counts(suite, result.output)
+    names, omitted = failed_tests(suite, result.output)
+    if counts is not None and counts["failed"] > len(names) + omitted:
+        omitted = counts["failed"] - len(names)  # never let an unnamed failure vanish
     receipt = {
         "schema": SCHEMA,
         "suite": suite,
@@ -166,6 +247,8 @@ def make_receipt(
         "exit_code": result.returncode,
         "outcome": classify(suite, result.returncode, counts),
         "counts": counts,
+        "failed_tests": names,
+        "failed_tests_omitted": omitted,
         "duration_seconds": round(max(elapsed, 0.0), 3),
         # Raw output is not stored: a failing test may print secrets from the environment.
         "output_sha256": hashlib.sha256(result.output.encode("utf-8", "replace")).hexdigest(),
@@ -197,6 +280,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     note = " (existing receipt, not rerun)" if reused else ""
     print(f"{receipt['suite']} @ {receipt['revision']}: {receipt['outcome']} "
           f"{receipt['counts']} in {receipt['duration_seconds']}s -> {path}{note}")
+    for name in receipt.get("failed_tests") or ():
+        print(f"  failed: {name}")
+    if receipt.get("failed_tests_omitted"):
+        print(f"  ({receipt['failed_tests_omitted']} more failing names omitted)")
     return 0 if receipt["outcome"] == "passed" else 1
 
 
