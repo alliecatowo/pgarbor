@@ -4,9 +4,12 @@
 relational database written in Rust. It aims for behavioral compatibility with PostgreSQL 18, and
 it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.6.
 
-> **Status: pre-alpha.** The examples below exercise embedded SQL through the C, Python, Node,
-> and WebAssembly interfaces. The SQL engine, PostgreSQL wire server, and CLI are experimental,
-> and PostgreSQL compatibility is still in progress. Nothing is published to crates.io, npm, or PyPI.
+> **Pre-alpha.** The embedded SQL engine, PostgreSQL wire server and CLI are experimental.
+> PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
+> networks. Avoid production workloads. Packages are not yet published to crates.io, npm or PyPI.
+>
+> Known limitations include [branch export and detach on macOS](https://github.com/alliecatowo/pgarbor/issues/25)
+> and [building the browser demo](https://github.com/alliecatowo/pgarbor/issues/26).
 
 ## What exists today
 
