@@ -108,6 +108,23 @@ mod tests {
         assert_eq!(quote_literal("it's").expect("quote literal"), "'it''s'");
         assert_eq!(quote_literal("a\\b").expect("quote literal"), "E'a\\\\b'");
     }
+
+    #[test]
+    fn refusal_names_every_blocker_and_keeps_unsupported_exit() {
+        let blockers = vec!["public.items_id_seq (sequence)".to_owned(), "public.item_view (view)".to_owned()];
+        let err = refuse(&blockers);
+        assert_eq!(err.exit, crate::exit::Exit::UNSUPPORTED);
+        assert_eq!(err.exit.code(), 8);
+        assert_eq!(err.sqlstate.as_deref(), Some("0A000"));
+        assert!(err.message.contains("2 unsupported objects"), "{}", err.message);
+        assert!(err.message.contains("public.items_id_seq (sequence)"), "{}", err.message);
+        assert!(err.message.contains("public.item_view (view)"), "{}", err.message);
+        assert!(err.detail.as_deref().is_some_and(|d| d.starts_with("pgarbor-unimplemented: CLI-26")));
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("rerun dump")));
+        assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
+        assert_eq!(relkind_name("S"), "sequence");
+        assert_eq!(typtype_name("e"), "enum");
+    }
 }
 
 
@@ -126,22 +143,45 @@ fn text_rows(session: &mut pgarbor::Session, sql: &str) -> CliResult<Vec<Vec<Opt
 fn required(row: &[Option<String>], slot: usize) -> CliResult<&str> {
     row.get(slot).and_then(|v|v.as_deref()).ok_or_else(||CliError::internal("missing dump catalog field"))
 }
-fn refuse(what: &str) -> CliError {CliError::from(PgError::unimplemented("CLI-26",format!("dump of {what}")))}
+/// One refusal naming every blocker (`schema.object (kind)[: reason]`). Stays 0A000 (exit 8).
+fn refuse(blockers: &[String]) -> CliError {
+    let plural=if blockers.len()==1 {""} else {"s"};
+    CliError::from(PgError::unimplemented("CLI-26",format!("dump of {} unsupported object{plural} [{}]",blockers.len(),blockers.join("; ")))
+        .with_hint("nothing was written; drop or replace the listed objects (for example use a plain integer column instead of serial) and rerun dump, or back up the database file itself while no writer has it open"))
+}
+fn relkind_name(kind: &str) -> &'static str {
+    match kind {"r"=>"table","i"=>"index","S"=>"sequence","v"=>"view","m"=>"materialized view","c"=>"composite type","f"=>"foreign table","p"=>"partitioned table","I"=>"partitioned index",_=>"relation"}
+}
+fn typtype_name(kind: &str) -> &'static str {
+    match kind {"e"=>"enum","d"=>"domain","r"=>"range","m"=>"multirange",_=>"type"}
+}
+fn qualified_name(schema: &str, name: &str) -> CliResult<String> {Ok(format!("{}.{}",quote_ident(schema)?,quote_ident(name)?))}
 
 // The supported inventory is deliberately checked before publishing any bytes. A database
 // containing unsupported objects gets 0A000, never a deceptively successful partial dump.
+// Blockers are collected across the whole inventory so one refusal lists all of them.
 fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,usize,u64)> {
     let relations=text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relacl, c.relowner, c.relpersistence, c.reloptions, c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY c.oid")?;
+    let mut blockers:Vec<String>=Vec::new();
     for r in &relations {
-        if !matches!(required(r,3)?,"r"|"i") {return Err(refuse("non-table/index relations"));}
-        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if required(r,3)?=="i" {"n"} else {"d"} {return Err(refuse("custom ownership, persistence, options or replica identity"));}
-        if required(r,4)?=="t" || required(r,5)?=="t" || r.get(6).is_some_and(Option::is_some) {return Err(refuse("row security or custom relation privileges"));}
+        let kind=required(r,3)?;let object=qualified_name(required(r,1)?,required(r,2)?)?;let what=relkind_name(kind);
+        if !matches!(kind,"r"|"i") {blockers.push(format!("{object} ({what})"));continue;}
+        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if kind=="i" {"n"} else {"d"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
+        if required(r,4)?=="t" || required(r,5)?=="t" || r.get(6).is_some_and(Option::is_some) {blockers.push(format!("{object} ({what}): row security or custom relation privileges"));}
     }
-    for (sql,kind) in [
-        ("SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND t.typtype IN ('e','d','r','m')","user-defined types"),
-        ("SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema')","user-defined routines"),
-        ("SELECT objoid FROM pg_description WHERE objoid >= 16384","user object comments"),
-    ] {if !text_rows(s,sql)?.is_empty(){return Err(refuse(kind));}}
+    for t in text_rows(s,"SELECT n.nspname, t.typname, t.typtype FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND t.typtype IN ('e','d','r','m') ORDER BY n.nspname, t.typname")? {
+        blockers.push(format!("{} ({})",qualified_name(required(&t,0)?,required(&t,1)?)?,typtype_name(required(&t,2)?)));
+    }
+    for p in text_rows(s,"SELECT n.nspname, p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY n.nspname, p.proname")? {
+        blockers.push(format!("{} (routine)",qualified_name(required(&p,0)?,required(&p,1)?)?));
+    }
+    for d in text_rows(s,"SELECT objoid FROM pg_description WHERE objoid >= 16384 ORDER BY objoid")? {
+        let oid=required(&d,0)?;
+        match relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid)) {
+            Some(r)=>blockers.push(format!("{} ({}): comment",qualified_name(required(r,1)?,required(r,2)?)?,relkind_name(required(r,3)?))),
+            None=>blockers.push(format!("object oid {oid} (comment)")),
+        }
+    }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
@@ -155,8 +195,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
         let mut defs=Vec::new();let mut names=Vec::new();
         for col in columns {
-            if !required(&col,4)?.is_empty() || !required(&col,5)?.is_empty(){return Err(refuse("identity/generated columns"));}
-            let name=required(&col,0)?.to_owned();let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
+            let name=required(&col,0)?.to_owned();
+            if !required(&col,4)?.is_empty() || !required(&col,5)?.is_empty(){blockers.push(format!("{qualified}.{} (column): identity/generated column",quote_ident(&name)?));}
+            let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
             if let Some(default)=col.get(3).and_then(|v|v.as_deref()){def.push_str(" DEFAULT ");def.push_str(default);}
             if required(&col,2)?=="t" {
                 let expected=format!("NOT NULL {}",quote_ident(&name)?);
@@ -171,12 +212,17 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         // Deferrable/non-enforced constraints have no faithful reload path yet.
         for c in constraint_rows {
             if required(&c,5)?=="n" {continue;}
-            if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" {return Err(refuse("deferred/unvalidated constraints"));}
+            if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is deferrable or not validated",quote_ident(required(&c,0)?)?));continue;}
             constraints.push(format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?));
         }
         for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
-        if names.is_empty() {return Err(refuse("zero-column tables"));}
+        if names.is_empty() {blockers.push(format!("{qualified} (table): zero-column table"));continue;}
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always:Vec::new()});
+    }
+    if !blockers.is_empty() {
+        let mut seen=std::collections::HashSet::new();
+        blockers.retain(|b|seen.insert(b.clone()));
+        return Err(refuse(&blockers));
     }
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
