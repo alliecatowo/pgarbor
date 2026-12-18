@@ -57,6 +57,7 @@ use pgarbor_types::catalog_data::{CastContext, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::PlannerState;
+use crate::cost;
 use crate::logical::{LogicalScan, ScanSource};
 use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
@@ -71,10 +72,6 @@ const SEQ_PAGE_COST: f64 = 1.0;
 const RANDOM_PAGE_COST: f64 = 4.0;
 /// PG `DEFAULT_EQ_SEL`.
 const DEFAULT_EQ_SEL: f64 = 0.005;
-/// Row estimate of a virtual catalog relation (cost module docs).
-const VIRTUAL_ROWS: f64 = 100.0;
-/// Average width estimate per column in bytes.
-const WIDTH_PER_COLUMN: u32 = 8;
 
 /// Comparison of a qual against one key column, normalized to `key OP value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,14 +535,6 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Base row count: virtual relations a fixed size, tables the planner hint or the default.
-fn base_rows(st: &PlannerState, oid: Oid, is_virtual: bool) -> f64 {
-    if is_virtual {
-        return VIRTUAL_ROWS;
-    }
-    st.ctx.table_rows.get(&oid).copied().unwrap_or(st.ctx.options.default_table_rows)
-}
-
 fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
@@ -571,9 +560,9 @@ fn virtual_eq_filters(quals: &[BoundExpr], rt: u32) -> Vec<(i16, BoundExpr)> {
 }
 
 /// Sequential scan node over `scan`.
-fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: Vec<OutCol>, vars: Vec<BoundExpr>, base: f64) -> PlanNode {
+fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: Vec<OutCol>, vars: Vec<BoundExpr>, base: f64) -> Result<PlanNode> {
     let ncols = out.len();
-    let width = (ncols as u32).saturating_mul(WIDTH_PER_COLUMN);
+    let width = cost::output_width(&out);
     let pages = (base * f64::from(width) / 8192.0).max(1.0);
     let node = SeqScan {
         table: table.clone(),
@@ -583,8 +572,11 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     };
     let mut n = st.new_node(NodeKind::SeqScan(node), out);
     n.vars = vars;
-    n.est = estimate(base, base * CPU_TUPLE_COST + pages * SEQ_PAGE_COST, width);
-    n
+    // Read and filter every input row, but only emit the estimated matches.
+    let rows = cost::estimate_scan_rows(st, scan)?;
+    let cpu = CPU_TUPLE_COST + scan.quals.len() as f64 * cost::CPU_OPERATOR_COST;
+    n.est = estimate(rows, base * cpu + pages * SEQ_PAGE_COST, width);
+    Ok(n)
 }
 
 /// Index scan node over `idx` with the chosen match (or none: an ordered full index scan).
@@ -602,7 +594,7 @@ fn index_scan_node(
 ) -> PlanNode {
     let direction = dir.unwrap_or(ScanDirection::Forward);
     let ncols = out.len();
-    let width = (ncols as u32).saturating_mul(WIDTH_PER_COLUMN);
+    let width = cost::output_width(&out);
     let index = IndexRef {
         oid: idx.oid,
         name: idx.name.clone(),
@@ -677,11 +669,11 @@ pub fn choose_scan(
         .enumerate()
         .map(|(i, c)| BoundExpr::column(0, rt, (i + 1) as i16, c.ty))
         .collect();
-    let base = base_rows(st, table.oid, is_virtual);
+    let base = if is_virtual { cost::VIRTUAL_REL_ROWS } else { cost::table_rows(st, scan)? };
     let quals = &scan.quals;
 
     if is_virtual {
-        let width = (ncols as u32).saturating_mul(WIDTH_PER_COLUMN);
+        let width = cost::output_width(&out);
         let node = VirtualScan {
             table: table.clone(),
             eq_filters: virtual_eq_filters(quals, rt),
@@ -689,12 +681,14 @@ pub fn choose_scan(
         };
         let mut n = st.new_node(NodeKind::VirtualScan(node), out);
         n.vars = vars;
+        // Virtual relations retain their fixed cardinality. Applying table
+        // selectivity here also changes which side of catalog joins builds.
         n.est = estimate(base, base * CPU_TUPLE_COST, width);
         return Ok(n);
     }
 
     if !st.ctx.options.enable_indexscan {
-        return Ok(seq_scan_node(st, scan, table, out, vars, base));
+        return seq_scan_node(st, scan, table, out, vars, base);
     }
 
     let env: &CatalogEnv = st.ctx.env;
@@ -737,7 +731,7 @@ pub fn choose_scan(
 
     match best {
         Some((_, idx, m, dir)) => Ok(index_scan_node(st, scan, table, idx, m, dir, out, vars, base)),
-        None => Ok(seq_scan_node(st, scan, table, out, vars, base)),
+        None => seq_scan_node(st, scan, table, out, vars, base),
     }
 }
 

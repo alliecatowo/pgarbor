@@ -329,6 +329,9 @@ impl<'a> Builder<'a> {
             // Project / Filter are not shown: their child is rendered in their place and their
             // sub-plan blocks move onto the child.
             let mut inner = self.build_node(input, rel, heading, track)?;
+            // The visible node represents the output of the folded operation.
+            // Keep the projection width and post-filter cardinality.
+            inner.cost = Some(node.est);
             let mut children = init_blocks;
             children.append(&mut inner.children);
             children.extend(sub_blocks);

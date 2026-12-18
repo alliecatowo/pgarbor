@@ -147,7 +147,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     let exprs = subplan::process_sublinks_in(st, simplified)?;
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
-    let width = (exprs.len() as u32).saturating_mul(8);
+    let width = cost::output_width(&outs);
     // Ordering of the input that survives the projection (keys that are output expressions).
     let ordering = map_ordering(&child.ordering, &p.exprs, &p.exprs);
     let child_est = child.est;
@@ -479,9 +479,9 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Output width estimate of a node with `lp`'s slots (8 bytes per slot).
+/// Output width estimate of a node with `lp`'s slots using catalog lengths where available.
 fn width_of(lp: &LogicalPlan) -> u32 {
-    (lp.out.len() as u32).saturating_mul(8)
+    cost::output_width(&lp.out)
 }
 
 /// Estimated rows of a leaf scan after its (processed) quals.
