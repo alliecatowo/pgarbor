@@ -41,6 +41,72 @@ def test_create_insert_select_error_reopen(tmp_path):
     conn.close()
 
 
+def test_transaction_status_lifecycle(tmp_path):
+    import pgarbor
+
+    conn = pgarbor.connect(str(tmp_path / "txn.pga"))
+    conn.execute("CREATE TABLE t(id int primary key)")
+    # before BEGIN
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE == "idle"
+    # a failed autocommit statement does not leave a transaction open
+    with pytest.raises(pgarbor.Error):
+        conn.execute("SELECT 1/0")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    # after BEGIN
+    conn.execute("BEGIN")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INTRANS == "intrans"
+    conn.execute("INSERT INTO t VALUES (1)")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INTRANS
+    # after a failed statement inside the block
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.execute("INSERT INTO t VALUES (1)")
+    assert ei.value.sqlstate == "23505"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INERROR == "inerror"
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.execute("SELECT 1")
+    assert ei.value.sqlstate == "25P02"
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_INERROR
+    # after ROLLBACK
+    conn.execute("ROLLBACK")
+    assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == ("0",)
+    # after close
+    conn.close()
+    with pytest.raises(pgarbor.Error) as ei:
+        conn.transaction_status
+    assert ei.value.sqlstate == "08003"
+
+
+def test_transaction_status_surfaces_ffi_error(tmp_path, monkeypatch):
+    import pgarbor
+
+    with pgarbor.connect(str(tmp_path / "txnerr.pga")) as conn:
+        lib = pgarbor._load()
+        # pga_txn_status returns 0 on error; the accessor must raise, never map 0 to a state.
+        monkeypatch.setattr(lib, "pga_txn_status", lambda session: 0)
+        with pytest.raises(pgarbor.Error):
+            conn.transaction_status
+        # unexpected non-zero codes are rejected explicitly too
+        monkeypatch.setattr(lib, "pga_txn_status", lambda session: ord("X"))
+        with pytest.raises(pgarbor.Error) as ei:
+            conn.transaction_status
+        assert ei.value.sqlstate == "XX000"
+        monkeypatch.undo()
+        assert conn.transaction_status == pgarbor.TRANSACTION_STATUS_IDLE
+
+
+def test_transaction_status_unknown_session_raises(tmp_path):
+    import pgarbor
+
+    with pgarbor.connect(str(tmp_path / "txnbad.pga")) as conn:
+        bogus = pgarbor.Connection(conn._db, (1 << 63) | 0x5EED)
+        with pytest.raises(pgarbor.Error) as ei:
+            bogus.transaction_status
+        assert ei.value.sqlstate == "08003"  # engine: invalid session handle
+        bogus._session = 0  # never close the real db handle through the bogus wrapper
+        bogus._db = 0
+
+
 def test_branches(tmp_path):
     import pgarbor
 
