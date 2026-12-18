@@ -27,43 +27,63 @@ pub fn run(ctx: &mut Ctx, args: &ShellArgs) -> CliResult<Exit> {
     let target = paths::resolve_target(args.file.as_deref(), &args.target)?;
     let spec = open::OpenSpec { read_only: args.read_only, ..open::OpenSpec::existing() };
     let db = open::open_database(&target.db_path, &spec)?;
-    let branch = paths::bind_branch(&db, &target)?;
-    let mut session = db.session(&branch, SessionOptions {
+    let branch = match paths::bind_branch(&db, &target) {
+        Ok(branch) => branch,
+        Err(error) => { let _ = db.close(); return Err(error); }
+    };
+    let mut session = match db.session(&branch, SessionOptions {
         user: args.user.clone(),
         database: args.database.clone(),
         application_name: "pgarbor shell".to_string(),
         ..SessionOptions::default()
-    }).map_err(CliError::from)?;
+    }) {
+        Ok(session) => session,
+        Err(error) => { let _ = db.close(); return Err(CliError::from(error)); }
+    };
 
-    let result = if let Some(sql) = &args.command {
-        run_script(ctx, &mut session, sql, crate::cli::FormatArg::Table, false)
+    let result = run_mode(ctx, args, &mut session, &branch, interactive);
+    close_after(result, || {
+        session.close();
+        db.close().map_err(CliError::from)
+    })
+}
+
+fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, interactive: bool) -> CliResult<Exit> {
+    if let Some(sql) = &args.command {
+        Ok(run_script(ctx, session, sql, crate::cli::FormatArg::Table, false))
     } else if let Some(path) = &args.script {
-        match std::fs::read_to_string(path) {
-            Ok(text) => run_script(ctx, &mut session, &text, crate::cli::FormatArg::Table, false),
+        Ok(match std::fs::read_to_string(path) {
+            Ok(text) => run_script(ctx, session, &text, crate::cli::FormatArg::Table, false),
             Err(e) => {
                 let err = CliError::io(&format!("could not read {}", path.display()), &e);
                 let status = err.exit;
                 err.render(ctx);
                 status
             }
-        }
+        })
     } else if interactive {
-        interactive_loop(ctx, &mut session, &args.database, &branch)?
+        interactive_loop(ctx, session, &args.database, branch)
     } else {
         let mut text = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut text) {
             let err = CliError::io("could not read stdin", &e);
             let status = err.exit;
             err.render(ctx);
-            session.close();
-            let _ = db.close();
             return Ok(status);
         }
-        run_script(ctx, &mut session, &text, crate::cli::FormatArg::Table, false)
-    };
-    session.close();
-    db.close().map_err(CliError::from)?;
-    Ok(result)
+        Ok(run_script(ctx, session, &text, crate::cli::FormatArg::Table, false))
+    }
+}
+
+/// Always run `close` after the shell body finished, even when the body failed. The body's error
+/// takes precedence; a close error is reported only when the body succeeded.
+fn close_after(result: CliResult<Exit>, close: impl FnOnce() -> CliResult<()>) -> CliResult<Exit> {
+    let closed = close();
+    match (result, closed) {
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Ok(exit), Ok(())) => Ok(exit),
+    }
 }
 
 fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli::FormatArg, continue_on_error: bool) -> Exit {
@@ -193,5 +213,27 @@ mod tests {
         assert_eq!(prompt(SplitState::InDollarQuote("tag".into()), "db", "b", TxnStatus::Idle, true), "db[b]...$# ");
         assert_eq!(prompt(SplitState::InBlockComment(1), "db", "b", TxnStatus::Idle, true), "db[b]...*# ");
         assert_eq!(prompt(SplitState::InParen(1), "db", "b", TxnStatus::Idle, true), "db[b]...(# ");
+    }
+
+    #[test]
+    fn close_runs_even_when_loop_fails_and_loop_error_wins() {
+        let mut closed = false;
+        let result = close_after(Err(CliError::failure("stdin went away")), || { closed = true; Err(CliError::new(Exit::CORRUPT, "close failed")) });
+        assert!(closed, "session/database close must run when the loop returns an error");
+        let error = result.err();
+        assert_eq!(error.as_ref().map(|e| e.exit), Some(Exit::FAILURE));
+        assert_eq!(error.map(|e| e.message), Some("stdin went away".to_string()));
+    }
+
+    #[test]
+    fn close_error_is_reported_after_successful_loop() {
+        let mut closed = false;
+        let result = close_after(Ok(Exit::OK), || { closed = true; Err(CliError::new(Exit::CORRUPT, "close failed")) });
+        assert!(closed);
+        assert_eq!(result.err().map(|e| e.exit), Some(Exit::CORRUPT));
+        let mut closed = false;
+        let result = close_after(Ok(Exit::FAILURE), || { closed = true; Ok(()) });
+        assert!(closed);
+        assert_eq!(result.ok(), Some(Exit::FAILURE));
     }
 }
