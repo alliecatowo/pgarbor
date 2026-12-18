@@ -4,10 +4,12 @@
 relational database written in Rust. It aims for behavioral compatibility with PostgreSQL 18, and
 it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.6.
 
-> **Status: pre-alpha, not usable yet.** The storage, transaction, branching, type and catalog
-> layers are implemented and unit-tested. The SQL front end, planner, executor, wire protocol
-> and CLI are still being designed or are queued for implementation. You cannot run `psql`
-> against PGArbor yet. Nothing here is published to crates.io, npm or PyPI.
+> **Pre-alpha.** The embedded SQL engine, PostgreSQL wire server and CLI are experimental.
+> PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
+> networks. Avoid production workloads. Packages are not yet published to crates.io, npm or PyPI.
+>
+> Known limitations include [branch export and detach on macOS](https://github.com/alliecatowo/pgarbor/issues/25)
+> and [building the browser demo](https://github.com/alliecatowo/pgarbor/issues/26).
 
 ## What exists today
 
@@ -20,8 +22,8 @@ it checks that compatibility by running the same tests against a pinned, real Po
 | Transactions: snapshots, savepoints, row locks, deadlock detection, sequences | `pgarbor-core` | implemented (SERIALIZABLE runs as REPEATABLE READ; known gap) |
 | Types: numeric, date/time, json/jsonb, arrays, regex, aggregates, … | `pgarbor-types` | implemented |
 | Catalog: `pg_catalog`, `information_schema`, DDL, dependencies, ACLs | `pgarbor-catalog` | implemented |
-| SQL parser/binder, planner, executor, embedded API | `pgarbor-sql`, `-plan`, `-exec`, `pgarbor` | in design |
-| PG wire protocol server, CLI | `pgarbor-wire`, `pgarbor-cli` | in design |
+| SQL parser/binder, planner, executor, embedded API | `pgarbor-sql`, `-plan`, `-exec`, `pgarbor` | experimental |
+| PG wire protocol server, CLI | `pgarbor-wire`, `pgarbor-cli` | experimental |
 
 ## Language bindings and WebAssembly
 
