@@ -119,7 +119,7 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
 pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
     for idx in &td.indexes {
         if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
-            ex.txn().delete(&e.key)?;
+            ex.txn().delete_without_existence_read(&e.key)?;
         }
     }
     Ok(())
