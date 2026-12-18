@@ -306,6 +306,11 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             match setting.to_ascii_lowercase().as_str() {
                 "transaction_isolation" => return Ok(Datum::Text(ex.txn().isolation().as_pg_str().to_string())),
                 "transaction_read_only" => return Ok(Datum::Text(on_off(ex.txn().is_read_only()))),
+                "transaction_deferrable" => {
+                    if let Some(flag) = ex.txn().transaction_deferrable() {
+                        return Ok(Datum::Text(on_off(flag)));
+                    }
+                }
                 _ => {}
             }
             match ex.se().guc.get(setting) {

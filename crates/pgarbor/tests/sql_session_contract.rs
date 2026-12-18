@@ -249,3 +249,23 @@ fn stored_config_settings_and_text_search_config_are_validated() {
         other => panic!("expected rows: {other:?}"),
     }
 }
+
+#[test]
+fn current_setting_tracks_live_deferrable_not_the_session_default() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    for (start, end, expected) in [
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "COMMIT", "on"),
+        ("BEGIN", "ROLLBACK", "off"),
+        ("BEGIN ISOLATION LEVEL READ COMMITTED DEFERRABLE", "ROLLBACK", "on"),
+        ("BEGIN NOT DEFERRABLE", "COMMIT", "off"),
+    ] {
+        s.simple_query(start).expect("begin");
+        let show = s.simple_query("SHOW transaction_deferrable").expect("show");
+        let query = s.simple_query("SELECT current_setting('transaction_deferrable'), current_setting('TRANSACTION_DEFERRABLE', true)").expect("read flag");
+        let flag = Datum::Text(expected.into());
+        assert!(matches!(&show[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![flag.clone()]]));
+        assert!(matches!(&query[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![flag.clone(), flag.clone()]]), "{start}: {:?}", query[0].result);
+        s.simple_query(end).expect("finish");
+    }
+}
