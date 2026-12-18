@@ -46,6 +46,9 @@ pub struct ScriptSplitter {
     start_line: u64,
     copy_data: Option<Vec<u8>>,
     copy_sql: Option<String>,
+    /// SQL that followed `COPY ... FROM stdin;` on the same line, with its line number.
+    /// Like psql, it runs after the COPY data block is terminated.
+    copy_tail: Option<(String, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,20 +126,27 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     (semis, state, depth, meaningful)
 }
 
+/// True only for `COPY <table> [(cols)] FROM STDIN ...`. Words inside parentheses (column
+/// lists, `COPY (query) TO ...` subqueries, option lists) are ignored, and the first
+/// top-level `FROM`/`TO` decides the direction, so `COPY (SELECT * FROM stdin) TO stdout`
+/// is not mistaken for COPY input.
 fn copy_from_stdin(sql: &str) -> bool {
     let mut clean = String::new();
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
+    let mut depth = 0u32;
     let mut state = LexState::Normal;
     while i < chars.len() {
         match &mut state {
             LexState::Normal => {
                 if chars[i] == '-' && chars.get(i + 1) == Some(&'-') { state = LexState::LineComment; i += 2; }
-                else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') { state = LexState::Block(1); i += 2; }
+                else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') { state = LexState::Block(1); clean.push(' '); i += 2; }
                 else if chars[i] == '\'' { state = LexState::Single(false); clean.push(' '); i += 1; }
                 else if chars[i] == '"' { state = LexState::Double; clean.push(' '); i += 1; }
-                else if chars[i] == '$' { if let Some(tag) = dollar_delimiter(&chars, i) { state = LexState::Dollar(tag.clone()); clean.push(' '); i += tag.len(); } else { clean.push(chars[i]); i += 1; } }
-                else { clean.push(chars[i]); i += 1; }
+                else if chars[i] == '$' { if let Some(tag) = dollar_delimiter(&chars, i) { state = LexState::Dollar(tag.clone()); clean.push(' '); i += tag.len(); } else { if depth == 0 { clean.push(chars[i]); } i += 1; } }
+                else if chars[i] == '(' { depth = depth.saturating_add(1); clean.push(' '); i += 1; }
+                else if chars[i] == ')' { depth = depth.saturating_sub(1); clean.push(' '); i += 1; }
+                else { if depth == 0 { clean.push(chars[i]); } i += 1; }
             }
             LexState::Single(_) => { if chars[i] == '\'' { if chars.get(i + 1) == Some(&'\'') { i += 2; } else { state = LexState::Normal; i += 1; } } else { i += 1; } }
             LexState::Double => { if chars[i] == '"' { if chars.get(i + 1) == Some(&'"') { i += 2; } else { state = LexState::Normal; i += 1; } } else { i += 1; } }
@@ -146,7 +156,11 @@ fn copy_from_stdin(sql: &str) -> bool {
         }
     }
     let words: Vec<String> = clean.split_whitespace().map(|w| w.to_ascii_uppercase()).collect();
-    words.first().is_some_and(|w| w == "COPY") && words.windows(2).any(|w| w[0] == "FROM" && w[1] == "STDIN")
+    if !words.first().is_some_and(|w| w == "COPY") { return false; }
+    match words.iter().position(|w| w == "FROM" || w == "TO") {
+        Some(at) => words[at] == "FROM" && words.get(at + 1).is_some_and(|w| w == "STDIN"),
+        None => false,
+    }
 }
 
 impl ScriptSplitter {
@@ -160,7 +174,13 @@ impl ScriptSplitter {
                 let text = match self.copy_sql.take() { Some(text) => text, None => String::new() };
                 self.buf.clear();
                 self.item_no += 1;
-                return Ok(vec![ScriptItem { kind: ItemKind::CopyFromStdin { data: bytes }, text, line: self.start_line, index: self.item_no }]);
+                let mut items = vec![ScriptItem { kind: ItemKind::CopyFromStdin { data: bytes }, text, line: self.start_line, index: self.item_no }];
+                if let Some((tail, tail_line)) = self.copy_tail.take() {
+                    self.buf = tail;
+                    self.start_line = tail_line;
+                    items.extend(self.drain_statements());
+                }
+                return Ok(items);
             }
             data.extend_from_slice(line.as_bytes());
             return Ok(Vec::new());
@@ -176,6 +196,12 @@ impl ScriptSplitter {
         }
         if self.buf.is_empty() { self.start_line = self.line_no; }
         self.buf.push_str(line);
+        Ok(self.drain_statements())
+    }
+
+    /// Emits every complete statement in `buf`. On `COPY ... FROM stdin` it switches to
+    /// data mode and keeps the rest of the line in `copy_tail`, so nothing is dropped.
+    fn drain_statements(&mut self) -> Vec<ScriptItem> {
         let (semis, _, _, _) = lex(&self.buf);
         let mut items = Vec::new();
         let mut consumed_chars = 0usize;
@@ -185,10 +211,24 @@ impl ScriptSplitter {
             if meaningful {
                 let sql = prefix.trim().to_owned();
                 if copy_from_stdin(&sql) {
+                    let chars: Vec<char> = self.buf.chars().collect();
+                    let before_copy = chars.iter().take(consumed_chars).filter(|c| **c == '\n').count()
+                        + prefix.chars().take_while(|c| c.is_whitespace()).filter(|c| *c == '\n').count();
+                    let through_semi = chars.iter().take(semi + 1).filter(|c| **c == '\n').count();
+                    let rest: String = chars.iter().skip(semi + 1).collect();
+                    let tail_gap = rest.chars().take_while(|c| c.is_whitespace()).filter(|c| *c == '\n').count();
+                    let tail = rest.trim_start().to_owned();
+                    // A comment-only tail is dropped, as before, so a later `\meta` line still
+                    // starts at an empty buffer.
+                    let (_, state, _, meaningful) = lex(&tail);
+                    self.copy_tail = if !meaningful && !matches!(state, LexState::Block(_)) { None } else {
+                        Some((tail, self.start_line.saturating_add((through_semi + tail_gap) as u64)))
+                    };
+                    self.start_line = self.start_line.saturating_add(before_copy as u64);
                     self.copy_sql = Some(sql);
                     self.buf.clear();
                     self.copy_data = Some(Vec::new());
-                    return Ok(items);
+                    return items;
                 }
                 self.item_no += 1;
                 let line = self.start_line.saturating_add(self.buf.chars().take(semi).filter(|c| *c == '\n').count() as u64);
@@ -204,7 +244,7 @@ impl ScriptSplitter {
             self.buf = remainder.trim_start().to_owned();
             self.start_line = self.start_line.saturating_add(removed_newlines + leading_newlines);
         }
-        Ok(items)
+        items
     }
 
     pub fn finish(&mut self) -> Result<Vec<ScriptItem>, CliError> {
@@ -269,6 +309,86 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "COPY t FROM stdin");
         assert_eq!(items[0].kind, ItemKind::CopyFromStdin { data: b"a\tb\n".to_vec() });
+    }
+
+    #[test]
+    fn statements_after_copy_from_stdin_on_same_line_run_after_the_data() {
+        let items = split_script("COPY t FROM stdin; select 1; select 2;\n1\n\\.\nselect 3;\n").expect("valid COPY");
+        let kinds: Vec<_> = items.iter().map(|i| (i.kind.clone(), i.text.as_str(), i.line, i.index)).collect();
+        assert_eq!(kinds, vec![
+            (ItemKind::CopyFromStdin { data: b"1\n".to_vec() }, "COPY t FROM stdin", 1, 1),
+            (ItemKind::Statement, "select 1", 1, 2),
+            (ItemKind::Statement, "select 2", 1, 3),
+            (ItemKind::Statement, "select 3", 4, 4),
+        ]);
+    }
+
+    #[test]
+    fn comment_only_copy_tail_does_not_block_following_meta() {
+        let items = split_script("COPY t FROM stdin; -- load\n1\n\\.\n\\echo done\n").expect("valid COPY");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].kind, ItemKind::Meta);
+        assert_eq!(items[1].text, "\\echo done");
+    }
+
+    #[test]
+    fn copy_tail_keeps_an_unfinished_block_comment() {
+        let items = split_script("COPY t FROM stdin; /* note\n1\n\\.\ncontinued */ SELECT 2;\n").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].text, "/* note\ncontinued */ SELECT 2");
+        assert!(split_script("COPY t FROM stdin; /* note\n1\n\\.\n").is_err());
+    }
+
+    #[test]
+    fn two_copy_headers_preserve_both_payloads_and_the_last_statement() {
+        let script = "COPY a FROM stdin; COPY b FROM stdin; SELECT '雪';\nα\n\\.\nβ\n\\.\n";
+        let items = split_script(script).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind, ItemKind::CopyFromStdin { data: "α\n".as_bytes().to_vec() });
+        assert_eq!(items[1].kind, ItemKind::CopyFromStdin { data: "β\n".as_bytes().to_vec() });
+        assert_eq!(items[2].text, "SELECT '雪'");
+    }
+
+    #[test]
+    fn copy_tail_with_open_statement_continues_after_data() {
+        let items = split_script("COPY t FROM stdin; select\n1\n\\.\n2;\n").expect("valid COPY");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, ItemKind::CopyFromStdin { data: b"1\n".to_vec() });
+        assert_eq!(items[1].kind, ItemKind::Statement);
+        assert_eq!(items[1].text, "select\n2");
+    }
+
+    #[test]
+    fn copy_to_is_not_copy_input_even_when_stdin_appears() {
+        let script = "COPY (SELECT * FROM stdin WHERE true) TO stdout;\n\
+                      COPY (select 'from stdin' from t) TO STDOUT;\n\
+                      COPY t TO stdout /* FROM stdin */;\n\
+                      select 4;\n";
+        let items = split_script(script).expect("COPY TO needs no data block");
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|i| i.kind == ItemKind::Statement));
+        assert_eq!(items[0].text, "COPY (SELECT * FROM stdin WHERE true) TO stdout");
+        assert_eq!(items[3].text, "select 4");
+        assert_eq!(items[3].line, 4);
+    }
+
+    #[test]
+    fn multiline_copy_with_column_and_option_lists_still_reads_data() {
+        let items = split_script("select 1;\nCOPY t (a, b)\nFROM STDIN WITH (FORMAT csv);\n1,2\n\\.\nselect 3;\n")
+            .expect("valid COPY");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].kind, ItemKind::CopyFromStdin { data: b"1,2\n".to_vec() });
+        assert_eq!(items[1].text, "COPY t (a, b)\nFROM STDIN WITH (FORMAT csv)");
+        assert_eq!((items[1].line, items[1].index), (2, 2));
+        assert_eq!((items[2].text.as_str(), items[2].line, items[2].index), ("select 3", 6, 3));
+    }
+
+    #[test]
+    fn unterminated_copy_data_reports_the_copy_line() {
+        let err = split_script("select 1; select\n2; COPY t FROM stdin;\n1\n").expect_err("missing \\.");
+        assert_eq!(err.exit, crate::exit::Exit::DATA_ERR);
+        assert!(err.message.contains("unterminated COPY data block"));
+        assert!(err.detail.as_deref().is_some_and(|detail| detail.contains("line 2")));
     }
 
     #[test]
