@@ -41,3 +41,103 @@ def test_receipt_is_scoped_to_command_and_revision(tmp_path):
     assert not run("two")[2]
     head = "b" * 40
     assert not run("one")[2] and len(calls) == 3
+
+
+CARGO_FAILING = """\
+     Running unittests src/lib.rs (target/debug/deps/pgarbor_exec-0123456789abcdef)
+running 3 tests
+test scan::tests::ok ... ok
+test scan::tests::flaky_order ... FAILED
+test scan::tests::ignored ... ignored
+
+failures:
+
+---- scan::tests::flaky_order stdout ----
+Running a sub-process
+test leaked::from_output ... FAILED
+SECRET_TOKEN=hunter2
+
+failures:
+    scan::tests::flaky_order
+
+test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests pgarbor_core
+running 1 test
+test src/lib.rs - parse (line 12) ... FAILED
+
+failures:
+
+failures:
+    src/lib.rs - parse (line 12)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+"""
+
+PYTEST_FAILING = """\
+tests/test_a.py F.
+FAILED tests/test_printed.py::not_a_summary - printed by a test
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_flaky[case-1] - AssertionError: SECRET_TOKEN=hunter2
+ERROR tests/test_b.py - ImportError: boom
+FAILED tests/test_a.py::test_bad[$(id)] - nope
+FAILED tests/test_c.py::test_slow - AssertionError: finished in 2s
+========================= 3 failed, 1 passed, 1 error in 0.10s =========================
+"""
+
+
+def test_failing_names_are_kept_and_sanitized():
+    assert r.failed_tests("rust", CARGO_FAILING) == (
+        ["pgarbor_exec: scan::tests::flaky_order", "doc:pgarbor_core: src/lib.rs - parse (line 12)"], 0)
+    assert r.failed_tests("harness", PYTEST_FAILING) == (
+        ["tests/test_a.py::test_flaky", "tests/test_b.py", "tests/test_a.py::test_bad", "tests/test_c.py::test_slow"], 0)
+    many = "failures:\n" + "".join(f"    t{i}\n" for i in range(r.MAX_FAILED_NAMES + 3))
+    names, omitted = r.failed_tests("rust", many + "\ntest result: FAILED. 0 passed; 28 failed;")
+    assert len(names) == r.MAX_FAILED_NAMES and omitted == 3
+    assert r.failed_tests("rust", "test result: ok. 1 passed; 0 failed; 0 ignored;") == ([], 0)
+
+
+def test_cargo_nocapture_output_neither_hides_nor_fakes_names():
+    head = "     Running unittests src/lib.rs (target/debug/deps/pgarbor_exec-0123456789abcdef)\n"
+    tail = "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    split = head + "running 1 test\ntest scan::flaky ... about to fail\nFAILED\n\nfailures:\n    scan::flaky\n"
+    assert r.failed_tests("rust", split + tail) == (["pgarbor_exec: scan::flaky"], 0)
+    printed = head + "Running tokenAbC123\ntest fake_name ... FAILED\ntest real::t ... FAILED\n"
+    names = r.failed_tests("rust", printed + "\nfailures:\n    real::t\n" + tail)
+    assert names == (["pgarbor_exec: real::t"], 0)
+
+
+def test_unnamed_failures_are_counted_as_omitted(tmp_path):
+    def runner(argv, cwd):
+        if argv[0] == "git":
+            return r.RunResult(0, "d" * 40 if argv[1] == "rev-parse" else "")
+        return r.RunResult(101, "test result: FAILED. 3 passed; 2 failed; 0 ignored;")
+
+    rec = r.make_receipt("rust", out_dir=tmp_path, runner=runner)[1]
+    assert rec["failed_tests"] == [] and rec["failed_tests_omitted"] == 2
+
+
+def test_passing_rerun_keeps_failed_evidence(tmp_path):
+    outputs = {"rust": [CARGO_FAILING, "test result: ok. 2 passed; 0 failed; 1 ignored;"],
+               "harness": [PYTEST_FAILING, "3 passed in 0.10s"]}
+
+    def runner(argv, cwd):
+        if argv[0] == "git":
+            return r.RunResult(0, "c" * 40 if argv[1] == "rev-parse" else "")
+        suite = "rust" if argv[0] == "cargo" else "harness"
+        out = outputs[suite].pop(0)
+        return r.RunResult(0 if "passed in" in out or "test result: ok" in out else 1, out)
+
+    for suite in ("rust", "harness"):
+        first, rec, _ = r.make_receipt(suite, out_dir=tmp_path / "a", runner=runner)
+        saved = first.read_text()
+        assert rec["outcome"] == "failed" and rec["failed_tests"]
+        assert "case-1" not in saved and "$(id)" not in saved
+        assert "hunter2" not in saved and "printed by a test" not in saved
+        assert "leaked" not in saved and "not_a_summary" not in saved and "sub-process" not in saved
+        # Same command and revision: reused, never rerun or overwritten.
+        assert r.make_receipt(suite, out_dir=tmp_path / "a", runner=runner)[1] == rec
+        rerun, passed, reused = r.make_receipt(suite, out_dir=tmp_path / "b", runner=runner)
+        assert not reused and passed["outcome"] == "passed" and passed["failed_tests"] == []
+        assert rerun != first and first.read_text() == saved
+        assert not outputs[suite]
