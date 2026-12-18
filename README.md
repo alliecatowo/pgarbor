@@ -19,7 +19,7 @@ it checks that compatibility by running the same tests against a pinned, real Po
 | Single `.pga` file storage: CoW B+tree, dual superblock, crash recovery | `pgarbor-storage` | implemented, unit + property tests |
 | Deterministic fault injection (torn writes, lost fsync, ENOSPC) | `pgarbor-fault` | implemented |
 | Branches: create/delete/rename/reset, handles, detach/export, reflink | `pgarbor-branches` | implemented |
-| Transactions: snapshots, savepoints, row locks, deadlock detection, sequences | `pgarbor-core` | implemented (SERIALIZABLE runs as REPEATABLE READ; known gap) |
+| Transactions: snapshots, savepoints, row locks, deadlock detection, sequences | `pgarbor-core` | implemented with serializable conflict detection (experimental) |
 | Types: numeric, date/time, json/jsonb, arrays, regex, aggregates, … | `pgarbor-types` | implemented |
 | Catalog: `pg_catalog`, `information_schema`, DDL, dependencies, ACLs | `pgarbor-catalog` | implemented |
 | SQL parser/binder, planner, executor, embedded API | `pgarbor-sql`, `-plan`, `-exec`, `pgarbor` | experimental |
@@ -85,8 +85,13 @@ python3 -m http.server -d demo/web 8000            # then open http://localhost:
   by hand.
 - `tests/apps/` holds unmodified client fixture apps (sqlx, node-postgres, Drizzle, Prisma)
   that pass against PostgreSQL 18 and will be pointed at PGArbor.
-- Unsupported behavior returns SQLSTATE `0A000` with a `pgarbor-unimplemented:` detail. It
-  never silently returns wrong results.
+- Explicitly unsupported operations use SQLSTATE `0A000` with a `pgarbor-unimplemented:` detail.
+  Some supported queries still produce results that differ from PostgreSQL. Check the
+  differential results for the operations your application uses.
+- The embedded SQL tests cover a write-skew example. Two transactions each see two people
+  on duty and take a different person off duty. Under REPEATABLE READ both can commit.
+  Under SERIALIZABLE one commit fails with SQLSTATE `40001`. Retry the entire transaction
+  and recheck the business rule. This test covers one schedule, not full PostgreSQL parity.
 
 ```sh
 cd harness
