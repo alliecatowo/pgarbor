@@ -237,16 +237,15 @@ mod tests {
     #[test]
     fn stale_unix_socket_is_removed_before_binding() {
         use std::os::unix::net::UnixListener;
-        let dir = std::env::temp_dir().join(format!("pgarbor-wir18-{}-{}", std::process::id(), std::thread::current().name().unwrap_or("test")));
-        std::fs::create_dir_all(&dir).expect("create test directory");
+        // Keep the socket name short even when TMPDIR is long on macOS.
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let dir = fixture.path();
         let path = dir.join(".s.PGSQL.65431");
         let stale = UnixListener::bind(&path).expect("create stale socket");
         drop(stale);
-        let cfg = ServerConfig::loopback("main").with_unix(&dir, 65431);
+        let cfg = ServerConfig::loopback("main").with_unix(dir, 65431);
         let listeners = bind_all(&cfg).expect("stale socket is replaced");
         assert!(path.exists());
         drop(listeners);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 }
