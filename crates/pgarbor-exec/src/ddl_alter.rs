@@ -355,23 +355,26 @@ fn rename_enum_scalar_default(
     }
 
     let mut expr = parse_expr_text(sql)?;
-    let root = strip_nested(&mut expr);
-    let changed = match root {
-        Expr::Cast {
+    let mut changed = false;
+    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |node| {
+        if let Expr::Cast {
             expr,
             data_type: DataType::Custom(name, _),
             ..
-        } if name.0.last().and_then(|part| part.as_ident()).is_some_and(|part| {
-            if part.quote_style.is_some() {
-                part.value == enum_name
-            } else {
-                part.value.eq_ignore_ascii_case(enum_name)
+        } = node {
+            let matches = name.0.last().and_then(|part| part.as_ident()).is_some_and(|part| {
+                if part.quote_style.is_some() {
+                    part.value == enum_name
+                } else {
+                    part.value.eq_ignore_ascii_case(enum_name)
+                }
+            });
+            if matches {
+                changed |= literal(strip_nested(expr), old, new);
             }
-        }) => {
-            literal(strip_nested(expr), old, new)
         }
-        _ => false,
-    };
+        std::ops::ControlFlow::<()>::Continue(())
+    });
     Ok(changed.then(|| expr.to_string()))
 }
 

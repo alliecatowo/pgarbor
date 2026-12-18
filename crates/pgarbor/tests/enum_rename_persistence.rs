@@ -159,3 +159,16 @@ fn enum_rename_default_rolls_back_and_quotes_labels() {
     execute(&mut s, "INSERT INTO states DEFAULT VALUES");
     assert_eq!(rows(&mut s, "SELECT v FROM states"), vec![vec![Datum::Text("ok".into())]]);
 }
+
+#[test]
+fn enum_rename_updates_typed_literals_in_expression_defaults_only() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('ok','sad')");
+    execute(&mut s, "CREATE TABLE choices(a mood DEFAULT COALESCE('ok'::mood,'sad'::mood), \
+        b mood DEFAULT CASE WHEN true THEN 'ok'::mood ELSE 'sad'::mood END, note text DEFAULT 'ok')");
+    execute(&mut s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'new'");
+    execute(&mut s, "INSERT INTO choices DEFAULT VALUES");
+    assert_eq!(rows(&mut s, "SELECT a,b,note FROM choices"),
+        vec![vec![Datum::Text("new".into()), Datum::Text("new".into()), Datum::Text("ok".into())]]);
+}
