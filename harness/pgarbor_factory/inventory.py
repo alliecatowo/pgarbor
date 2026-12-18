@@ -4,8 +4,13 @@ Lease FAC-03.
 
 Markers (exact syntactic forms the skeletons use):
   * Rust: ``PgError::unimplemented("<LEASE-ID>", "<what>")`` — regex
-    ``PgError::unimplemented\\(\\s*"([A-Z][A-Z0-9]{1,9}-\\d{2,3})"\\s*,\\s*"((?:[^"\\\\]|\\\\.)*)"``
+    ``PgError::unimplemented\\(\\s*"([A-Z][A-Z0-9]{1,9}-\\d{2,3})"\\s*,\\s*``
+    ``(?:"((?:[^"\\\\]|\\\\.)*)"|(?=[^\\s")]))`` (group 2 is None for a dynamic argument)
     (may span lines: run over the whole file text, compute line numbers from match.start()).
+    Amendment 0057: when the lease ID is a valid string literal but ``<what>`` is not a string
+    literal (``format!(..)``, a variable, a call, ...), the call still counts as a marker and
+    its ``what`` is the fixed placeholder ``DYNAMIC_WHAT`` (``"<dynamic>"``). The expression
+    text is never copied into the inventory. A non-literal lease ID is never counted.
   * Python: ``NotImplementedError("<LEASE-ID>: <what>")`` — regex
     ``NotImplementedError\\(\\s*"([A-Z][A-Z0-9]{1,9}-\\d{2,3}):\\s*([^"]*)"``.
 Scanned trees: ``crates/**/*.rs`` and ``harness/**/*.py`` (skip ``target/``, ``.venv/``,
@@ -39,9 +44,13 @@ from typing import Any
 from pgarbor_factory.gitutil import GitError, head_sha
 
 FORMAT = "pgarbor-inventory/1"
+# Stable stand-in for a non-literal feature description (amendment 0057).
+DYNAMIC_WHAT = "<dynamic>"
 
+# Only capture a complete string argument. A quoted prefix may start a method chain.
 _RUST_MARKER_RE = re.compile(
-    r'PgError::unimplemented\(\s*"([A-Z][A-Z0-9]{1,9}-\d{2,3})"\s*,\s*"((?:[^"\\]|\\.)*)"'
+    r'PgError::unimplemented\(\s*"([A-Z][A-Z0-9]{1,9}-\d{2,3})"\s*,\s*'
+    r'(?:"((?:[^"\\]|\\.)*)"(?=\s*[,)])|(?=[^\s,)]))'
 )
 _PY_MARKER_RE = re.compile(r'NotImplementedError\(\s*"([A-Z][A-Z0-9]{1,9}-\d{2,3}):\s*([^"]*)"')
 _RUST_FORBIDDEN_RE = re.compile(r"(?<![A-Za-z0-9_])(todo|unimplemented|panic)!\(")
@@ -124,7 +133,8 @@ def _scan_rust(text: str, rel: str) -> tuple[list[Marker], list[dict[str, Any]]]
     # Constructor examples in cfg(test) modules are test data, not production stubs.
     production = _without_rust_test_modules(text)
     markers = [
-        Marker(rel, _line_of(production, m.start()), m.group(1), _UNESCAPE_RE.sub(r"\1", m.group(2)))
+        Marker(rel, _line_of(production, m.start()), m.group(1),
+               DYNAMIC_WHAT if m.group(2) is None else _UNESCAPE_RE.sub(r"\1", m.group(2)))
         for m in _RUST_MARKER_RE.finditer(production)
     ]
     forbidden: list[dict[str, Any]] = []
