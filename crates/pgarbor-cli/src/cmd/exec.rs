@@ -19,6 +19,9 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
     if args.command.is_some() && args.script.is_some() {
         return Err(CliError::usage("-c and -f cannot be used together"));
     }
+    if args.single_transaction && args.continue_on_error {
+        return Err(CliError::usage("--single-transaction and --continue-on-error cannot be used together"));
+    }
 
     let sql = if let Some(command) = &args.command {
         command.clone()
@@ -103,9 +106,6 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     } else {
                         crate::render::print_error(ctx, &item.text, &error)?;
                     }
-                    if args.single_transaction {
-                        break;
-                    }
                     if !args.continue_on_error { break; }
                 }
             }
@@ -150,5 +150,15 @@ mod tests {
         let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
         let error = run(&mut ctx, &args).err();
         assert!(error.map(|e| e.exit == Exit::USAGE).unwrap_or(false));
+    }
+
+    #[test]
+    fn rejects_single_transaction_with_continue_on_error() {
+        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1/0; select 2".into()), script: None, continue_on_error: true, single_transaction: true, format: FormatArg::Table, read_only: false };
+        let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
+        let error = run(&mut ctx, &args).err();
+        assert_eq!(error.as_ref().map(|e| e.exit), Some(Exit::USAGE));
+        let message = error.map(|e| e.message).unwrap_or_default();
+        assert!(message.contains("--single-transaction") && message.contains("--continue-on-error"), "{message}");
     }
 }
