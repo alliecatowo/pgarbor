@@ -15,11 +15,23 @@ import os
 import sys
 from pathlib import Path
 
-__all__ = ["connect", "Connection", "Cursor", "Error", "version"]
+__all__ = ["connect", "Connection", "Cursor", "Error", "version",
+           "TRANSACTION_STATUS_IDLE", "TRANSACTION_STATUS_INTRANS", "TRANSACTION_STATUS_INERROR"]
 
 PGA_OPEN_CREATE = 1
 PGA_OPEN_READONLY = 2
 PGA_OPEN_MEMORY = 4
+
+# Values of Connection.transaction_status (PostgreSQL ReadyForQuery 'I' / 'T' / 'E').
+TRANSACTION_STATUS_IDLE = "idle"        # not inside a transaction block
+TRANSACTION_STATUS_INTRANS = "intrans"  # inside a transaction block (after BEGIN)
+TRANSACTION_STATUS_INERROR = "inerror"  # inside a failed transaction block
+
+_TXN_STATUS = {
+    ord("I"): TRANSACTION_STATUS_IDLE,
+    ord("T"): TRANSACTION_STATUS_INTRANS,
+    ord("E"): TRANSACTION_STATUS_INERROR,
+}
 
 
 class Error(Exception):
@@ -77,6 +89,7 @@ def _load():
     lib.pga_exec_json.restype = ctypes.c_void_p  # keep the raw pointer so we can free it
     lib.pga_string_free.argtypes = [ctypes.c_void_p]
     lib.pga_txn_status.argtypes = [u64]
+    lib.pga_txn_status.restype = ctypes.c_int  # 'I', 'T' or 'E'; 0 on error
     lib.pga_branch_create.argtypes = [u64, c_str, c_str]
     lib.pga_branch_delete.argtypes = [u64, c_str]
     lib.pga_branch_list.argtypes = [u64]
@@ -156,6 +169,29 @@ class Connection:
 
     def execute(self, sql: str) -> Cursor:
         return self.cursor().execute(sql)
+
+    @property
+    def transaction_status(self) -> str:
+        """Current transaction state of the session.
+
+        Returns one of:
+
+        * ``TRANSACTION_STATUS_IDLE`` (``"idle"``): not in a transaction block.
+        * ``TRANSACTION_STATUS_INTRANS`` (``"intrans"``): inside a transaction block (after ``BEGIN``).
+        * ``TRANSACTION_STATUS_INERROR`` (``"inerror"``): inside a failed transaction block.
+
+        Raises :class:`Error` with SQLSTATE ``08003`` if the connection is closed, and the engine's
+        error if ``pga_txn_status`` reports failure (returns 0).
+        """
+        if self._session == 0:
+            raise Error("08003", "connection is closed")
+        code = _load().pga_txn_status(self._session)
+        if code == 0:
+            raise _last_error()
+        try:
+            return _TXN_STATUS[code]
+        except KeyError:
+            raise Error("XX000", f"unexpected transaction status code {code!r} from pga_txn_status") from None
 
     def create_branch(self, name: str, from_branch: str = "main") -> None:
         if _load().pga_branch_create(self._db, name.encode(), from_branch.encode()) != 0:
