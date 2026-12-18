@@ -88,7 +88,7 @@ FAILED tests/test_c.py::test_slow - AssertionError: finished in 2s
 
 def test_failing_names_are_kept_and_sanitized():
     assert r.failed_tests("rust", CARGO_FAILING) == (
-        ["pgarbor_exec: scan::tests::flaky_order", "doc:pgarbor_core: src/lib.rs - parse (line 12)"], 0)
+        ["scan::tests::flaky_order", "src/lib.rs - parse (line 12)"], 0)
     assert r.failed_tests("harness", PYTEST_FAILING) == (
         ["tests/test_a.py::test_flaky", "tests/test_b.py", "tests/test_a.py::test_bad", "tests/test_c.py::test_slow"], 0)
     many = "failures:\n" + "".join(f"    t{i}\n" for i in range(r.MAX_FAILED_NAMES + 3))
@@ -101,10 +101,10 @@ def test_cargo_nocapture_output_neither_hides_nor_fakes_names():
     head = "     Running unittests src/lib.rs (target/debug/deps/pgarbor_exec-0123456789abcdef)\n"
     tail = "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
     split = head + "running 1 test\ntest scan::flaky ... about to fail\nFAILED\n\nfailures:\n    scan::flaky\n"
-    assert r.failed_tests("rust", split + tail) == (["pgarbor_exec: scan::flaky"], 0)
+    assert r.failed_tests("rust", split + tail) == (["scan::flaky"], 0)
     printed = head + "Running tokenAbC123\ntest fake_name ... FAILED\ntest real::t ... FAILED\n"
     names = r.failed_tests("rust", printed + "\nfailures:\n    real::t\n" + tail)
-    assert names == (["pgarbor_exec: real::t"], 0)
+    assert names == (["real::t"], 0)
 
 
 def test_unnamed_failures_are_counted_as_omitted(tmp_path):
@@ -156,3 +156,15 @@ def test_captured_summary_blocks_are_not_failure_names():
     )
     assert r.failed_tests("rust", cargo) == r.failed_tests("rust", CARGO_FAILING)
     assert r.failed_tests("harness", pytest) == r.failed_tests("harness", PYTEST_FAILING)
+
+
+def test_cargo_target_header_and_test_count_inside_capture_are_not_names():
+    output = CARGO_FAILING.replace("SECRET_TOKEN=hunter2", (
+        "failures:\n    private_case\n\n"
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+        "     Running private_target\n\nrunning 1 test"
+    ))
+    assert r.failed_tests("rust", output) == (
+        ["scan::tests::flaky_order", "src/lib.rs - parse (line 12)"], 0)
+    assert r.failed_tests("rust", output.split("   Doc-tests")[0]) == (
+        ["scan::tests::flaky_order"], 0)
