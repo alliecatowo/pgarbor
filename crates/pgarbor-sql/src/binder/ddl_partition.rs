@@ -258,7 +258,7 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             _ => break,
         }
     }
-    Err(at(PgError::unimplemented("SQL-06", "non-constant partition bound expressions"), pos))
+    Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos))
 }
 
 /// `FOR VALUES ...` / `DEFAULT` against the parent's partition key (PG `transformPartitionBound`).

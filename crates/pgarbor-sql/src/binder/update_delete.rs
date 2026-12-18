@@ -334,7 +334,7 @@ fn reject_indirected_target(name: &ObjectName) -> Result<()> {
         Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::SUBSCRIPT_TARGET_MARKER
     );
     if marked {
-        return Err(PgError::unimplemented("SQL-14", "subscript or field assignment in UPDATE"));
+        return Err(PgError::unimplemented("SQL-28", "subscript or field assignment in UPDATE"));
     }
     Ok(())
 }

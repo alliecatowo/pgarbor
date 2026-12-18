@@ -243,7 +243,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
     let name: String = qn.name.clone();
     if let Some(construct) = name.strip_prefix(crate::parser::XML_UNSUPPORTED_MARKER) {
-        let err = PgError::unimplemented("SQL-10", format!("{} (XML) expression", construct.to_ascii_uppercase()));
+        let err = PgError::unimplemented("SQL-12", format!("{} (XML) expression", construct.to_ascii_uppercase()));
         return Err(diag::with_position(err, pos));
     }
     let schema: Option<&str> = qn.schema.as_deref();
@@ -1061,7 +1061,7 @@ fn check_argument_collations(b: &Binder, f: &Function, args: &[BoundArg]) -> Res
 pub(super) fn builtin_collation_name(oid: Oid) -> Result<&'static str> {
     pgarbor_catalog::builtin::builtin_collation(oid)
         .map(|c| c.name)
-        .ok_or_else(|| PgError::unimplemented("SQL-43", "collation name display for this collation"))
+        .ok_or_else(|| PgError::unimplemented("SQL-12", "collation name display for this collation"))
 }
 
 /// Position of the `COLLATE` clause of call argument `index`, when that argument is written

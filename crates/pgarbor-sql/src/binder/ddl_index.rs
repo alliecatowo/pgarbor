@@ -305,7 +305,7 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
     let oid = b.env.collation_oid(qn.schema_str(), &qn.name).map_err(|e| at(e, qn.pos))?;
     if b.env.collation_info(oid).is_some_and(|c| !c.deterministic) {
-        return Err(at(PgError::unimplemented("SQL-14", "indexes with a nondeterministic collation"), qn.pos));
+        return Err(at(PgError::unimplemented("SQL-32", "indexes with a nondeterministic collation"), qn.pos));
     }
     Ok(oid)
 }

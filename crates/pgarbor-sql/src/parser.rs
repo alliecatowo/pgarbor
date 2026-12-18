@@ -206,7 +206,7 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
                     "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
                 )
             } else {
-                PgError::unimplemented("SQL-35", "CREATE SCHEMA with schema elements")
+                PgError::unimplemented("SQL-01", "CREATE SCHEMA with schema elements")
             };
             return Err(match src.char_pos(toks[at].span.start) {
                 Some(pos) => err.with_position(pos),
@@ -2356,7 +2356,7 @@ fn reject_json_query_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
                 };
                 if clause {
                     let fname = bare_word(&toks[name].token).unwrap_or_default();
-                    let err = PgError::unimplemented("SQL-10", format!("{fname} with PASSING, WRAPPER, QUOTES, ON ERROR or ON EMPTY clauses"));
+                    let err = PgError::unimplemented("SQL-01", format!("{fname} with PASSING, WRAPPER, QUOTES, ON ERROR or ON EMPTY clauses"));
                     return Err(match src.char_pos(toks[name].span.start) {
                         Some(pos) => err.with_position(pos),
                         None => err,
@@ -2398,7 +2398,7 @@ fn reject_json_constructor_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> R
                         _ => false,
                     };
                     if clause {
-                        let err = PgError::unimplemented("SQL-10", "JSON() constructor with FORMAT or UNIQUE KEYS clauses");
+                        let err = PgError::unimplemented("SQL-01", "JSON() constructor with FORMAT or UNIQUE KEYS clauses");
                         return Err(match src.char_pos(toks[sig[k]].span.start) {
                             Some(pos) => err.with_position(pos),
                             None => err,
@@ -2426,7 +2426,7 @@ fn reject_json_array_subquery(toks: &[TokenWithSpan], src: &SourceMap) -> Result
             continue;
         }
         if matches!(word(k + 2).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE")) {
-            let err = PgError::unimplemented("SQL-10", "JSON_ARRAY with a subquery argument");
+            let err = PgError::unimplemented("SQL-01", "JSON_ARRAY with a subquery argument");
             return Err(match src.char_pos(toks[sig[k]].span.start) {
                 Some(pos) => err.with_position(pos),
                 None => err,
@@ -3778,7 +3778,7 @@ fn conflict_element(
         return Ok(());
     }
     if !matches!(parser.peek_token().token, Token::EOF) {
-        let err = PgError::unimplemented("SQL-27", "ON CONFLICT inference element with an operator class or ordering");
+        let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with an operator class or ordering");
         return Err(match src.char_pos(toks[first].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -5072,7 +5072,7 @@ fn reject_using_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if !matches!(toks[alias].token, Token::Word(_)) {
             continue;
         }
-        let err = PgError::unimplemented("SQL-18", "JOIN USING with a join alias");
+        let err = PgError::unimplemented("SQL-01", "JOIN USING with a join alias");
         return Err(match src.char_pos(toks[as_at].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -5093,7 +5093,7 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
         let Some(current) = next_significant(toks, i + 1) else { continue };
         let Some(of) = next_significant(toks, current + 1) else { continue };
         if word(current, "CURRENT") && word(of, "OF") {
-            return Err(PgError::unimplemented("SQL-28", "WHERE CURRENT OF cursor"));
+            return Err(PgError::unimplemented("SQL-01", "WHERE CURRENT OF cursor"));
         }
     }
     Ok(())
@@ -5118,7 +5118,7 @@ fn reject_returning_with_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         }
         let Some(first) = next_significant(toks, open + 1) else { continue };
         if word(first, "OLD") || word(first, "NEW") {
-            let err = PgError::unimplemented("SQL-28", "RETURNING WITH (OLD AS ..., NEW AS ...)");
+            let err = PgError::unimplemented("SQL-01", "RETURNING WITH (OLD AS ..., NEW AS ...)");
             return Err(match src.char_pos(toks[with].span.start) {
                 Some(pos) => err.with_position(pos),
                 None => err,
@@ -5153,7 +5153,7 @@ fn reject_xml_syntax(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             None
         };
         if let Some((pos_tok, what)) = at {
-            let err = PgError::unimplemented("TYP-42", what);
+            let err = PgError::unimplemented("SQL-01", what);
             return Err(match src.char_pos(toks[pos_tok].span.start) {
                 Some(pos) => err.with_position(pos),
                 None => err,
@@ -5183,7 +5183,7 @@ fn reject_cte_search_cycle(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()
             }
             _ => continue,
         };
-        let err = PgError::unimplemented("SQL-46", what);
+        let err = PgError::unimplemented("SQL-01", what);
         return Err(match src.char_pos(toks[sig[k]].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -5203,7 +5203,7 @@ fn reject_alter_constraint(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()
     }
     for k in 2..sig.len().saturating_sub(1) {
         if word(k).as_deref() == Some("ALTER") && word(k + 1).as_deref() == Some("CONSTRAINT") {
-            let err = PgError::unimplemented("SQL-33", "ALTER TABLE ALTER CONSTRAINT");
+            let err = PgError::unimplemented("SQL-01", "ALTER TABLE ALTER CONSTRAINT");
             return Err(match src.char_pos(toks[sig[k + 1]].span.start) {
                 Some(pos) => err.with_position(pos),
                 None => err,
@@ -5244,7 +5244,7 @@ fn reject_typed_table(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         k += 2;
     }
     if word(k).as_deref() == Some("OF") {
-        let err = PgError::unimplemented("SQL-30", "CREATE TABLE OF type (typed tables)");
+        let err = PgError::unimplemented("SQL-01", "CREATE TABLE OF type (typed tables)");
         return Err(match src.char_pos(toks[sig[k]].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -5711,14 +5711,14 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = domain_optional_as(&toks);
     let toks = domain_null_constraints(&toks);
     if let Some(at) = procedure_set_clause(&toks) {
-        let err = PgError::unimplemented("SQL-37", "CREATE PROCEDURE with a SET clause");
+        let err = PgError::unimplemented("SQL-01", "CREATE PROCEDURE with a SET clause");
         return Err(match src.char_pos(toks[at].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
         });
     }
     if let Some(at) = begin_atomic_body(&toks) {
-        let err = PgError::unimplemented("SQL-37", "BEGIN ATOMIC function and procedure bodies");
+        let err = PgError::unimplemented("SQL-01", "BEGIN ATOMIC function and procedure bodies");
         return Err(match src.char_pos(toks[at].span.start) {
             Some(pos) => err.with_position(pos),
             None => err,
@@ -5727,10 +5727,10 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = create_procedure_as_function(&toks);
     let toks = quoted_language_as_identifier(&toks);
     if parameter_privilege_statement(&toks) {
-        return Err(PgError::unimplemented("SQL-39", "GRANT or REVOKE on a configuration parameter"));
+        return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a configuration parameter"));
     }
     if type_privilege_statement(&toks) {
-        return Err(PgError::unimplemented("SQL-39", "GRANT or REVOKE on a type or domain"));
+        return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a type or domain"));
     }
     if let Some(name) = non_column_privilege_with_columns(&toks) {
         return Err(pgarbor_common::PgError::new(
@@ -5740,7 +5740,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     }
     match language_privilege_statement(&toks) {
         Some(Err(e)) => return Err(e),
-        Some(Ok(())) => return Err(PgError::unimplemented("SQL-39", "GRANT or REVOKE on a language")),
+        Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
     let toks = json_table_default_paths(&toks);

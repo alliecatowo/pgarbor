@@ -548,7 +548,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     }
     check_updatable(&info, &[DmlKind::Insert], false, &modified)?;
     if ins.on_conflict.is_some() {
-        return Err(PgError::unimplemented("SQL-27", "INSERT ... ON CONFLICT on a view"));
+        return Err(PgError::unimplemented("SQL-25", "INSERT ... ON CONFLICT on a view"));
     }
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);

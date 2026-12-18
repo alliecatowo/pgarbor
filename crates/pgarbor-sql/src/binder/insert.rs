@@ -86,7 +86,7 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
             let reads = bound.range_table.first().is_some_and(|e| e.access.select || !e.access.select_cols.is_empty());
             let wco = super::rls::target_wcos(b, rel, super::rls::RlsCmd::Insert, reads)?;
             if !wco.is_empty() && matches!(&bound.on_conflict, Some(oc) if matches!(oc.action, crate::ir::ConflictAction::DoUpdate { .. })) {
-                return Err(PgError::unimplemented("SQL-27", "INSERT ... ON CONFLICT DO UPDATE on a table with row-level security"));
+                return Err(PgError::unimplemented("SQL-26", "INSERT ... ON CONFLICT DO UPDATE on a table with row-level security"));
             }
             bound.target.wco.extend(wco);
         }
