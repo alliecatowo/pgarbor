@@ -93,6 +93,13 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
 impl Session {
     /// Simple Query message (module docs).
     pub fn simple_query_raw(&mut self, sql: &str) -> SimpleQueryOutput {
+        self.simple_query_raw_with(sql, |_, _| Ok(()))
+    }
+
+    /// Run a result-output check before advancing to the next statement or committing this one.
+    /// Output errors become the statement ErrorResponse, matching wire query behavior.
+    pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
+    where F: FnMut(&Session, &StatementResult) -> Result<()> {
         self.set_activity(BackendState::Active, Some(sql));
         let mut out = SimpleQueryOutput {
             statements: Vec::new(),
@@ -109,14 +116,17 @@ impl Session {
             Ok(statements) if statements.is_empty() => {
                 let notices = self.take_notices();
                 let param_status = self.guc.take_reported_changes();
-                out.statements.push(StatementOutput { result: StatementResult::Empty, notices, param_status });
+                match check_output(self, &StatementResult::Empty) {
+                    Ok(()) => out.statements.push(StatementOutput { result: StatementResult::Empty, notices, param_status }),
+                    Err(error) => self.fail_query(&mut out, StepFailure { error, notices }),
+                }
             }
             // Step 4: one implicit block when the string has several statements.
             Ok(statements) => {
                 let implicit = statements.len() > 1;
                 let count = statements.len();
                 for (index, raw) in statements.iter().enumerate() {
-                    match self.run_query_statement(raw, implicit, index + 1 == count) {
+                    match self.run_query_statement(raw, implicit, index + 1 == count, &mut check_output) {
                         Ok(output) => out.statements.push(output),
                         Err(failure) => {
                             // Step 4f: the remaining statements are skipped.
@@ -141,6 +151,7 @@ impl Session {
         raw: &RawStatement,
         implicit: bool,
         last: bool,
+        check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
     ) -> std::result::Result<StatementOutput, StepFailure> {
         // 4b: Idle -> Started.
         if let Err(error) = self.ensure_txn() {
@@ -155,6 +166,11 @@ impl Session {
             Ok(output) => output,
             Err(error) => return Err(StepFailure { error, notices: Vec::new() }),
         };
+        // Validate output while the statement is active, before commit and before later statements run.
+        if let Err(error) = check_output(self, &output.result) {
+            let notices = std::mem::take(&mut output.notices);
+            return Err(StepFailure { error, notices });
+        }
         // 4e: the last statement ends the implicit block and commits the autocommit transaction before
         // its output is returned. For other statements `finish_command` only acts on `Started`, which a
         // COMMIT/ROLLBACK in the middle of the string leaves behind as `Idle` (a new transaction then
