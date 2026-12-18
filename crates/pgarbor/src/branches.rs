@@ -10,6 +10,7 @@
 //! | `delete_branch(name, force)` | `engine.delete_branch(&BranchRef::name(name), &DeleteOptions::default(), &BranchAdminOptions{force, caller: None})` (the default branch cannot be deleted) |
 //! | `rename_branch(old, new)` | `engine.rename_branch` |
 //! | `reset_branch(name, target, force)` | `engine.reset_branch(.., &ResetTarget, &ResetOptions, &BranchAdminOptions)`; also drops the catalog cache entries nobody can reach? (not needed: cache is content-addressed) |
+//! | `reset_branch_with_recovery(name, target, recovery, force)` | same, with `ResetOptions{recovery_snapshot}`: snapshot + reset in one validated write |
 //! | `restore_branch(name_or_id, new_name)` / `purge_deleted()` | `engine.restore_branch`, `engine.purge_deleted(&PurgeFilter::All)` |
 //! | `create_snapshot(branch, label)` / `drop_snapshot` | `engine.branches().create_snapshot/drop_snapshot` |
 //! | `set_default_branch(name)` | `branches().set_default` |
@@ -138,12 +139,22 @@ impl Database {
     /// Replace the data of branch `name` with `target`'s (BRANCH-06). 55006 while other sessions use
     /// it unless `force`, which terminates them.
     pub fn reset_branch(&self, name: &str, target: ResetTarget, force: bool) -> Result<BranchInfo> {
-        let report = self.inner.engine.reset_branch(
-            &BranchRef::name(name),
-            &target,
-            &ResetOptions::default(),
-            &admin(force),
-        )?;
+        self.reset_branch_with_recovery(name, target, None, force)
+    }
+
+    /// [`Database::reset_branch`] that, when `recovery_snapshot` is `Some(label)`, also keeps the old
+    /// head as a recovery snapshot `label` in the SAME directory write. The target, the label
+    /// (syntax, uniqueness, per-branch limit) and the busy-branch check are all validated first, so
+    /// a failed reset leaves both the snapshot list and the branch head unchanged.
+    pub fn reset_branch_with_recovery(
+        &self,
+        name: &str,
+        target: ResetTarget,
+        recovery_snapshot: Option<&str>,
+        force: bool,
+    ) -> Result<BranchInfo> {
+        let opts = ResetOptions { recovery_snapshot: recovery_snapshot.map(str::to_string) };
+        let report = self.inner.engine.reset_branch(&BranchRef::name(name), &target, &opts, &admin(force))?;
         info_of(self, &report.branch)
     }
 
