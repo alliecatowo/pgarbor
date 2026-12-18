@@ -316,3 +316,35 @@ fn concurrent_drop_rejects_implicit_blocks_but_not_quoted_index_names() {
     assert_eq!(err.sqlstate.code(), "25001");
     s.simple_query("DROP INDEX CONCURRENTLY i").expect("standalone statement");
 }
+
+#[test]
+fn serializable_rejects_write_skew_allowed_by_repeatable_read() {
+    for (level, remaining) in [("REPEATABLE READ", 0), ("SERIALIZABLE", 1)] {
+        let db = Database::in_memory().expect("create");
+        let mut a = db.session("main", SessionOptions::default()).expect("session a");
+        let mut b = db.session("main", SessionOptions::default()).expect("session b");
+        a.simple_query("CREATE TABLE duty(id int PRIMARY KEY, active boolean); INSERT INTO duty VALUES (1,true),(2,true)")
+            .expect("seed");
+        let count = "SELECT count(*) FROM duty WHERE active";
+        for session in [&mut a, &mut b] {
+            session.simple_query(&format!("BEGIN ISOLATION LEVEL {level}")).expect("begin");
+            match &session.simple_query(count).expect("read")[0].result {
+                StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Int8(2)]]),
+                other => panic!("expected initial count: {other:?}"),
+            }
+        }
+        a.simple_query("UPDATE duty SET active = false WHERE id = 1").expect("first update");
+        b.simple_query("UPDATE duty SET active = false WHERE id = 2").expect("second update");
+        a.simple_query("COMMIT").expect("commit a");
+        let second = b.simple_query("COMMIT");
+        if level == "SERIALIZABLE" {
+            assert_eq!(second.unwrap_err().sqlstate.code(), "40001");
+        } else {
+            second.expect("commit b");
+        }
+        match &a.simple_query(count).expect("read final count")[0].result {
+            StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Int8(remaining)]]),
+            other => panic!("expected final count: {other:?}"),
+        }
+    }
+}
