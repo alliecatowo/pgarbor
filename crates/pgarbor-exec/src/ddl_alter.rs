@@ -327,6 +327,54 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, sql: &str) -> Result<
 }
 
 // ---------------------------------------------------------------------------------------------
+fn rename_enum_scalar_default(
+    sql: &str,
+    enum_name: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<String>> {
+    use sqlparser::ast::{DataType, Expr, Value};
+
+    fn strip_nested(mut expr: &mut Expr) -> &mut Expr {
+        loop {
+            match expr {
+                Expr::Nested(inner) => expr = inner,
+                _ => return expr,
+            }
+        }
+    }
+    fn literal(expr: &mut Expr, old: &str, new: &str) -> bool {
+        match expr {
+            Expr::Value(value) if matches!(&value.value, Value::SingleQuotedString(s) if s == old) =>
+            {
+                value.value = Value::SingleQuotedString(new.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut expr = parse_expr_text(sql)?;
+    let root = strip_nested(&mut expr);
+    let changed = match root {
+        Expr::Cast {
+            expr,
+            data_type: DataType::Custom(name, _),
+            ..
+        } if name.0.last().and_then(|part| part.as_ident()).is_some_and(|part| {
+            if part.quote_style.is_some() {
+                part.value == enum_name
+            } else {
+                part.value.eq_ignore_ascii_case(enum_name)
+            }
+        }) => {
+            literal(strip_nested(expr), old, new)
+        }
+        _ => false,
+    };
+    Ok(changed.then(|| expr.to_string()))
+}
+
 // ALTER TYPE ... RENAME VALUE over stored rows
 // ---------------------------------------------------------------------------------------------
 
@@ -392,6 +440,56 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
     }
     cx.txn.ensure_rewrite_snapshot()?;
     run_plain(cx, |d| d.rename_enum_value(enum_oid, old, new))?;
+
+    // Defaults and fast ADD COLUMN values are stored separately from row tuples. Keep their
+    // typed scalar enum constants in sync too, so later INSERT DEFAULT VALUES and old short
+    // tuples remain valid after the catalog label is renamed.
+    let enum_name = env
+        .type_info(enum_oid)
+        .map(|info| info.name.to_string())
+        .unwrap_or_default();
+    let mut changed_relations = Vec::new();
+    let snapshot = env.snapshot();
+    for relation in snapshot.data().relations.values() {
+        if !relation.columns.iter().any(|c| !c.dropped && c.type_id.oid == enum_oid) {
+            continue;
+        }
+        let mut updated = relation.clone();
+        let mut changed = false;
+        for (column, next) in relation.columns.iter().zip(updated.columns.iter_mut()) {
+            if column.dropped || column.type_id.oid != enum_oid {
+                continue;
+            }
+            if let Some(default) = &mut next.default {
+                if let Some(sql) =
+                    rename_enum_scalar_default(&default.expr.sql, &enum_name, old, new)?
+                {
+                    default.expr.sql = sql;
+                    changed = true;
+                }
+            }
+            // missing_value is already the type's output representation, and only belongs to
+            // this typed column. Compare the complete value, never substrings.
+            if column.missing_value.as_deref() == Some(old) {
+                next.missing_value = Some(new.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            changed_relations.push((relation.oid, updated));
+        }
+    }
+    if !changed_relations.is_empty() {
+        run_plain(cx, |ddl| {
+            for (oid, updated) in changed_relations {
+                ddl.update_relation(oid, |relation| {
+                    *relation = updated;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+    }
 
     for (table, slots) in tables {
         let td = build_table_desc(&cx.se, table)?;

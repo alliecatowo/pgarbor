@@ -109,3 +109,53 @@ fn copy_from_holds_the_writer_lock_until_commit() {
     execute(&mut ddl, rename);
     assert_eq!(labels(&mut ddl)[3][0], Datum::Text("fine".into()));
 }
+
+#[test]
+fn enum_rename_updates_scalar_column_default() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('ok', 'sad')");
+    execute(&mut s, "CREATE TABLE moods(value mood DEFAULT 'ok', note text DEFAULT 'ok')");
+    execute(&mut s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'new'");
+    execute(&mut s, "INSERT INTO moods DEFAULT VALUES");
+    assert_eq!(
+        rows(&mut s, "SELECT value, note FROM moods"),
+        vec![vec![Datum::Text("new".into()), Datum::Text("ok".into())]]
+    );
+}
+
+#[test]
+fn enum_rename_updates_fast_add_column_missing_value() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('ok', 'sad')");
+    execute(&mut s, "CREATE TABLE moods(id int)");
+    execute(&mut s, "INSERT INTO moods VALUES (1), (2)");
+    execute(
+        &mut s,
+        "ALTER TABLE moods ADD COLUMN value mood DEFAULT 'ok'",
+    );
+    execute(&mut s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'new'");
+    assert_eq!(
+        rows(&mut s, "SELECT value FROM moods ORDER BY id"),
+        vec![
+            vec![Datum::Text("new".into())],
+            vec![Datum::Text("new".into())]
+        ]
+    );
+}
+
+#[test]
+fn enum_rename_default_rolls_back_and_quotes_labels() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('ok','sad')");
+    execute(&mut s, "CREATE TABLE states(v mood DEFAULT 'ok')");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'it''s fine'");
+    execute(&mut s, "INSERT INTO states DEFAULT VALUES");
+    assert_eq!(rows(&mut s, "SELECT v FROM states"), vec![vec![Datum::Text("it's fine".into())]]);
+    execute(&mut s, "ROLLBACK");
+    execute(&mut s, "INSERT INTO states DEFAULT VALUES");
+    assert_eq!(rows(&mut s, "SELECT v FROM states"), vec![vec![Datum::Text("ok".into())]]);
+}
