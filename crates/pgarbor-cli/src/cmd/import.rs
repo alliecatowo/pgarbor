@@ -1,6 +1,6 @@
 //! `pgarbor import` (lease CLI-28): run a SQL script / dump into a branch.
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use pgarbor::{SessionOptions, StatementResult};
@@ -15,17 +15,11 @@ use crate::reports::{ImportReport, ScriptErrorJson};
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter};
 
 pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
+    if args.single_transaction && args.continue_on_error {
+        return Err(CliError::usage("--single-transaction and --continue-on-error cannot be used together"));
+    }
     let target = paths::resolve_target(None, &args.target)?;
-    let mut spec = OpenSpec::existing();
-    spec.create = args.create;
-    spec.initial_branch = target.branch.clone().unwrap_or_else(|| "main".to_string());
-    let db = open::open_database(&target.db_path, &spec)?;
-    let branch = paths::bind_branch(&db, &target)?;
-    let mut session = db.session(&branch, SessionOptions {
-        application_name: "pgarbor import".to_string(),
-        ..SessionOptions::default()
-    }).map_err(CliError::from)?;
-
+    // Open the input before the database so a bad input path never creates a database file.
     let input: Box<dyn BufRead> = if args.input == Path::new("-") {
         Box::new(BufReader::new(std::io::stdin()))
     } else {
@@ -37,6 +31,38 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
         Box::new(BufReader::new(file))
     };
 
+    let mut spec = OpenSpec::existing();
+    spec.create = args.create;
+    spec.initial_branch = target.branch.clone().unwrap_or_else(|| "main".to_string());
+    let db = open::open_database(&target.db_path, &spec)?;
+    let branch = match paths::bind_branch(&db, &target) {
+        Ok(branch) => branch,
+        Err(error) => { let _ = db.close(); return Err(error); }
+    };
+    let mut session = match db.session(&branch, SessionOptions {
+        application_name: "pgarbor import".to_string(),
+        ..SessionOptions::default()
+    }) {
+        Ok(session) => session,
+        Err(error) => { let _ = db.close(); return Err(CliError::from(error)); }
+    };
+
+    let result = import_items(ctx, args, &mut session, &branch, input);
+    session.close();
+    let close_result = db.close().map_err(CliError::from);
+    match (result, close_result) {
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Ok(exit), Ok(())) => Ok(exit),
+    }
+}
+
+fn plural(n: u64, word: &str) -> String {
+    if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+}
+
+fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session, branch: &str,
+                input: Box<dyn BufRead>) -> CliResult<Exit> {
     let mut splitter = ScriptSplitter::new();
     let mut statements_run = 0u64;
     let mut copy_rows = 0u64;
@@ -48,6 +74,7 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
         if let Some(e) = out.error { return Err(CliError::from(e)); }
     }
 
+    let mut script_controls_transaction = false;
     let mut process = |item: ScriptItem, session: &mut pgarbor::Session, ctx: &mut Ctx,
                        statements_run: &mut u64, copy_rows: &mut u64, errors: &mut Vec<ScriptErrorJson>,
                        failed: &mut bool| -> CliResult<bool> {
@@ -64,6 +91,10 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
                 let out = session.simple_query_raw(&item.text);
+                // Explicit transaction boundaries invalidate a count of durable statements.
+                if (out.status.byte() == b'I') == args.single_transaction {
+                    script_controls_transaction = true;
+                }
                 if copying { session.set_copy_channel(None); }
                 if let Some(e) = out.error {
                     errors.push(ScriptErrorJson { statement: item.index, line: item.line,
@@ -93,33 +124,54 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
         if n == 0 { break; }
         let items = splitter.push_line(&line)?;
         for item in items {
-            if !process(item, &mut session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
+            if !process(item, &mut *session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
         }
         if stop { break; }
     }
     if !stop {
         for item in splitter.finish()? {
-            if !process(item, &mut session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
+            if !process(item, &mut *session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
         }
     }
+    let mut rollback_failed = false;
     if args.single_transaction {
-        if failed || stop {
-            let _ = session.simple_query_raw("ROLLBACK");
-        } else {
+        if !failed && !stop {
             let out = session.simple_query_raw("COMMIT");
             committed = out.error.is_none();
             if let Some(e) = out.error {
                 errors.push(ScriptErrorJson { statement: statements_run + 1, line: 1,
                     sqlstate: e.sqlstate.code().to_string(), message: e.message.clone() });
                 failed = true;
-                let _ = session.simple_query_raw("ROLLBACK");
+            }
+        }
+        if failed || stop {
+            if let Some(e) = session.simple_query_raw("ROLLBACK").error {
+                rollback_failed = true;
+                errors.push(ScriptErrorJson { statement: statements_run + 1, line: 1,
+                    sqlstate: e.sqlstate.code().to_string(), message: e.message.clone() });
             }
         }
     } else { committed = !failed; }
     if ctx.json {
-        ctx.emit_json(&ImportReport { branch, statements_run, copy_rows, errors, committed })?;
+        ctx.emit_json(&ImportReport { branch: branch.to_string(), statements_run, copy_rows, errors, committed })?;
+    } else if failed {
+        let summary = if rollback_failed {
+            format!("import failed: rollback failed on branch \"{branch}\". Check its contents before retrying.")
+        } else if script_controls_transaction {
+            format!("import failed: {} completed on branch \"{branch}\". Check the script's transaction boundaries and saved data before retrying.",
+                    plural(statements_run, "statement"))
+        } else if args.single_transaction {
+            format!("import failed: rolled back, no statements were applied to branch \"{branch}\"")
+        } else {
+            format!("import failed: {} applied to branch \"{branch}\", {} failed; \
+                     check saved data before retrying. Use --single-transaction for atomic imports",
+                    plural(statements_run, "statement"), errors.len())
+        };
+        let _ = writeln!(ctx.err, "{summary}");
+        let _ = ctx.err.flush();
     } else if !ctx.quiet {
-        ctx.out_line(&format!("imported {statements_run} statements, {copy_rows} rows copied into branch \"{branch}\""));
+        ctx.out_line(&format!("imported {}, {} copied into branch \"{branch}\"",
+                              plural(statements_run, "statement"), plural(copy_rows, "row")));
     }
     Ok(if failed { Exit::FAILURE } else { Exit::OK })
 }
