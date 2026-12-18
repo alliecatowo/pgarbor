@@ -37,7 +37,7 @@ const DEFAULT_UNK_SEL: f64 = 0.005;
 const NOT_EQ_SEL: f64 = 0.995;
 const DEFAULT_NUM_DISTINCT: f64 = 200.0;
 /// Row estimate of a virtual catalog relation without a row-count hint.
-const VIRTUAL_REL_ROWS: f64 = 100.0;
+pub(crate) const VIRTUAL_REL_ROWS: f64 = 100.0;
 /// Row estimate of a set-returning function (PG `prorows` default for SRFs).
 const SRF_ROWS: f64 = 1000.0;
 const CPU_TUPLE_COST: f64 = 0.01;

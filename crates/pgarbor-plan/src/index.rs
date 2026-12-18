@@ -669,7 +669,7 @@ pub fn choose_scan(
         .enumerate()
         .map(|(i, c)| BoundExpr::column(0, rt, (i + 1) as i16, c.ty))
         .collect();
-    let base = cost::table_rows(st, scan)?;
+    let base = if is_virtual { cost::VIRTUAL_REL_ROWS } else { cost::table_rows(st, scan)? };
     let quals = &scan.quals;
 
     if is_virtual {
