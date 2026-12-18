@@ -134,11 +134,32 @@ def _cargo_failures(output: str) -> list[str]:
     lines = output.splitlines()
     names: list[str] = []
     target = None
+    # A test can print a convincing failures list. Do not retain intermediate
+    # lists within a binary, or accept target changes in captured stdout.
+    current: list[str] = []
+    in_capture = False
     for i, line in enumerate(lines):
+        if line.startswith("---- ") and line.endswith(" stdout ----"):
+            in_capture = True
         found = _cargo_target(line)
+        if found is not None and in_capture:
+            # Do not let a printed Cargo status commit an imitated list or
+            # contribute text to the real target name. A new binary starts
+            # with libtest's own test-count header.
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j >= len(lines) or not re.fullmatch(r"running \d+ tests?", lines[j]):
+                continue
+            in_capture = False
         if found is not None:
+            names.extend(current)
+            current = []
             target = found
-        elif _CARGO_RESULT_FAILED.match(line):
+        elif line.startswith("test result: "):
+            current = []
+            if not _CARGO_RESULT_FAILED.match(line):
+                continue
             j = i - 1
             while j >= 0 and not lines[j].strip():
                 j -= 1
@@ -147,7 +168,8 @@ def _cargo_failures(output: str) -> list[str]:
                 block.append(m.group(1))
                 j -= 1
             if j >= 0 and lines[j].strip() == "failures:":
-                names.extend(f"{target}: {n}" if target else n for n in reversed(block))
+                current = [f"{target}: {n}" if target else n for n in reversed(block)]
+    names.extend(current)
     return names
 
 
@@ -156,6 +178,8 @@ def _pytest_failures(output: str) -> list[str]:
     in_summary = False
     for line in output.splitlines():
         if _PYTEST_SHORT.match(line):
+            # A captured print can imitate an earlier short summary.
+            names.clear()
             in_summary = True
         elif in_summary and (m := _PYTEST_FAILED.match(line)):
             # Parameter IDs may be derived from private fixture inputs. Keep
