@@ -19,6 +19,16 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 PG_IMAGE="docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
 PG_PASS="oracle"
 PG_WANT="18.6"
+# BEGIN oracle-fixture: single source for the oracle config; it feeds docker run, the reuse
+# id and oracle_native. The password is deliberately not part of the id (throwaway value).
+PG_SERVER_FLAGS=(TimeZone=UTC "DateStyle=ISO,MDY" IntervalStyle=postgres extra_float_digits=1
+  autovacuum=off lc_messages=C.UTF-8 max_connections=200 fsync=off synchronous_commit=off
+  full_page_writes=off)
+PG_INITDB_ARGS="--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8"
+PG_TZ="UTC"
+PG_AUTH_METHOD="trust"
+PG_SHM_SIZE="256m"
+# END oracle-fixture
 PG_SRC_DIR="${PGARBOR_PG_SOURCE:-$HOME/develop/reference/postgres-18}"
 ORACLE_PORTS="${ORACLE_PORTS:-54319 54318}"
 STATE_DIR="$HOME/.local/state/pgarbor-setup"
@@ -108,15 +118,29 @@ ORACLE_STATUS=""
 oracle_container() {  # oracle_container <port>  (sets ORACLE_STATUS)
   local port="$1" name="pgarbor-oracle-$1"
   [ "$port" = 54319 ] && name="pgarbor-harness-pg18"
-  if ! $RT inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
+  ORACLE_STATUS=""; ORACLE_FAIL_REASON=""
+  # Fixture identity = image digest + everything fixed at create time (see the oracle-fixture
+  # block near the top). Stored as a label; a running container must carry the same id.
+  local sum_cmd="sha256sum"
+  command -v sha256sum >/dev/null 2>&1 || sum_cmd="shasum -a 256"
+  local want_id have flag_args=() f
+  want_id="$(printf '%s|%s|%s|TZ=%s|%s|%s' "$PG_IMAGE" "${PG_SERVER_FLAGS[*]}" "$PG_INITDB_ARGS" \
+    "$PG_TZ" "$PG_AUTH_METHOD" "$PG_SHM_SIZE" | $sum_cmd | cut -c1-16)"
+  for f in "${PG_SERVER_FLAGS[@]}"; do flag_args+=(-c "$f"); done
+  if $RT inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
+    have="$($RT inspect -f '{{.Config.Image}}|{{index .Config.Labels "pgarbor.oracle.fixture"}}' "$name" 2>/dev/null || true)"
+    if [ "$have" != "$PG_IMAGE|$want_id" ]; then
+      ORACLE_FAIL_REASON="running $name does not match the requested fixture (want '$PG_IMAGE|$want_id', have '$have'); not reused, remove it with: $RT rm -f $name"
+      printf '   %s\n' "$ORACLE_FAIL_REASON" >&2
+      return 1
+    fi
+  else
     $RT rm -f "$name" >/dev/null 2>&1 || true
-    $RT run -d --name "$name" -p "127.0.0.1:$port:5432" --shm-size=256m \
-      -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_HOST_AUTH_METHOD=trust \
-      -e "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8" \
-      -e TZ=UTC "$PG_IMAGE" \
-      -c TimeZone=UTC -c DateStyle='ISO, MDY' -c IntervalStyle=postgres -c extra_float_digits=1 \
-      -c autovacuum=off -c lc_messages=C.UTF-8 -c max_connections=200 \
-      -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null || return 1
+    $RT run -d --name "$name" -p "127.0.0.1:$port:5432" --shm-size="$PG_SHM_SIZE" \
+      --label "pgarbor.oracle.fixture=$want_id" \
+      -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_HOST_AUTH_METHOD="$PG_AUTH_METHOD" \
+      -e "POSTGRES_INITDB_ARGS=$PG_INITDB_ARGS" \
+      -e "TZ=$PG_TZ" "$PG_IMAGE" "${flag_args[@]}" >/dev/null || return 1
   fi
   for _ in $(seq 1 60); do
     $RT exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1
@@ -142,11 +166,19 @@ oracle_native() {  # oracle_native <port>  (PGDG apt + initdb; needs root)
     rm -f "$STATE_DIR/pwfile"
   fi
   if ! "$PGBIN/pg_isready" -q -h 127.0.0.1 -p "$port"; then
-    "$PGBIN/pg_ctl" -D "$d" -l "$STATE_DIR/pg-$port.log" -w -t 60 start -o \
-      "-p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories=$STATE_DIR -c TimeZone=UTC -c DateStyle=ISO,MDY -c IntervalStyle=postgres -c extra_float_digits=1 -c autovacuum=off -c lc_messages=C.UTF-8 -c fsync=off -c synchronous_commit=off -c full_page_writes=off" \
+    local opts="-p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories=$STATE_DIR" f
+    for f in "${PG_SERVER_FLAGS[@]}"; do opts+=" -c $f"; done
+    "$PGBIN/pg_ctl" -D "$d" -l "$STATE_DIR/pg-$port.log" -w -t 60 start -o "$opts" \
       >/dev/null || return 1
   fi
   ORACLE_STATUS="$(PGPASSWORD="$PG_PASS" "$PGBIN/psql" -h 127.0.0.1 -p "$port" -U postgres -tAc 'show server_version' 2>/dev/null || echo '?')"
+}
+
+check_oracle_version() {
+  case "$ORACLE_STATUS" in
+    "$PG_WANT"|"$PG_WANT "*) ;;
+    *) warn "oracle on $1 reports '$ORACLE_STATUS', corpus was recorded on PG $PG_WANT: results are not oracle-grade" ;;
+  esac
 }
 
 if [ -n "$RT" ]; then
@@ -154,8 +186,9 @@ if [ -n "$RT" ]; then
     for p in $ORACLE_PORTS; do
       if oracle_container "$p"; then
         ok "PG via $RT on 127.0.0.1:$p, server_version $ORACLE_STATUS"
+        check_oracle_version "$p"
       else
-        fail "container oracle on $p not healthy (see: $RT logs)"
+        fail "container oracle on $p: ${ORACLE_FAIL_REASON:-not healthy (see: $RT logs)}"
       fi
     done
   else
@@ -165,15 +198,12 @@ else
   for p in $ORACLE_PORTS; do
     if oracle_native "$p"; then
       ok "PG via PGDG apt on 127.0.0.1:$p, server_version $ORACLE_STATUS"
+      check_oracle_version "$p"
     else
       fail "no container runtime and PGDG apt PG18 failed on $p (apt.postgresql.org not allowlisted?)"
     fi
   done
 fi
-case "$ORACLE_STATUS" in
-  "$PG_WANT"*) ;;
-  *) warn "oracle reports '$ORACLE_STATUS', corpus was recorded on PG $PG_WANT: results are not oracle-grade" ;;
-esac
 
 # --- 5. PostgreSQL source reference (REL_18_6) ----------------------------------------------
 say "PG source reference"
