@@ -12,7 +12,10 @@ fn error(e: &PgError) -> Value {
         "internal_position":e.internal_position.map(|p|p.to_string()),"internal_query":e.internal_query,"context":e.context,"schema_name":e.schema,
         "table_name":e.table,"column_name":e.column,"datatype_name":e.datatype,"constraint_name":e.constraint})
 }
-fn result(s: &Session, r: &StatementResult) -> Result<Value> {
+fn error_result(e: &PgError) -> Value {
+    json!({"kind":"error","columns":[],"rows":[],"command_tag":null,"error":error(e),"param_type_oids":null})
+}
+fn result(s: &Session, r: &StatementResult) -> Result<std::result::Result<Value,PgError>> {
     let mut v = json!({"kind":"command","columns":[],"rows":[],"command_tag":r.tag(),"error":null,"param_type_oids":null});
     match r {
         StatementResult::Empty => {v["kind"]=json!("empty");v["command_tag"]=Value::Null;},
@@ -25,7 +28,7 @@ fn result(s: &Session, r: &StatementResult) -> Result<Value> {
                 let mut values = Vec::new();
                 if row.len()!=columns.len() {return Err(PgError::internal("row/descriptor width mismatch"));}
                 for (c,value) in columns.iter().zip(row) {
-                    let bytes=s.encode_value(pgarbor_types_id(c.type_oid,c.type_mod),value,FormatCode::Text)?;
+                    let bytes=match s.encode_value(pgarbor_types_id(c.type_oid,c.type_mod),value,FormatCode::Text) {Ok(bytes)=>bytes,Err(e)=>return Ok(Err(e))};
                     values.push(match bytes {None=>Value::Null,Some(b)=>match String::from_utf8(b) {Ok(text)=>json!(text),Err(e)=>json!({"hex":e.into_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>()})}});
                 }
                 encoded.push(values);
@@ -33,16 +36,26 @@ fn result(s: &Session, r: &StatementResult) -> Result<Value> {
             v["rows"]=json!(encoded);
         }
     }
-    Ok(v)
+    Ok(Ok(v))
 }
 // TypeId is re-exported by pgarbor for embedded callers.
 fn pgarbor_types_id(oid: u32, typmod: i32) -> pgarbor::TypeId { pgarbor::TypeId { oid, typmod } }
 fn observation(s: &mut Session, index: usize, name: &str, kind: &str, sql: &str) -> Result<Value> {
-    let out=s.simple_query_raw(sql);
-    let mut results=Vec::new();let mut notices=Vec::new();
-    for statement in &out.statements {results.push(result(s,&statement.result)?);for n in &statement.notices {notices.push(error(n));}}
+    let mut results=Vec::new();let mut bridge_error=None;
+    let out=s.simple_query_raw_with(sql, |session, statement_result| {
+        match result(session,statement_result) {
+            Ok(Ok(value)) => {results.push(value);Ok(())}
+            Ok(Err(error)) => Err(error),
+            Err(error) => {bridge_error=Some(error.clone());Err(error)}
+        }
+    });
+    if let Some(error)=bridge_error {return Err(error);}
+    // Command completion can still fail at commit after the encoder ran.
+    results.truncate(out.statements.len());
+    let mut notices=Vec::new();
+    for statement in &out.statements {for n in &statement.notices {notices.push(error(n));}}
     for n in &out.error_notices {notices.push(error(n));}
-    if let Some(e)=&out.error {results.push(json!({"kind":"error","columns":[],"rows":[],"command_tag":null,"error":error(e),"param_type_oids":null}));}
+    if let Some(e)=&out.error {results.push(error_result(e));}
     Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":0}))
 }
 fn run(req: Value) -> Result<Value> {
@@ -73,4 +86,67 @@ fn main() {
         Err(e)=>json!({"bridge_error":e.to_string()}),
     };
     println!("{response}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sql(session: &str, sql: &str) -> Value { json!({"kind":"sql","session":session,"sql":sql}) }
+    fn errors(t: &Value) -> Vec<Value> {
+        t["steps"].as_array().into_iter().flatten()
+            .flat_map(|s| s["results"].as_array().cloned().unwrap_or_default())
+            .filter(|r| r["kind"]=="error").collect()
+    }
+
+    #[test]
+    fn unsupported_zone_output_keeps_typ25_in_transcript() {
+        let t = run(json!({"id":"t","steps":[
+            sql("a","SET TIME ZONE 'Europe/London'"),
+            sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS london"),
+            sql("a","SET TIME ZONE 'UTC'"),
+            sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS utc")]}))
+            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+        let errs=errors(&t);
+        assert_eq!(errs.len(),1,"{t}");
+        assert_eq!(errs[0]["error"]["sqlstate"],"0A000","{t}");
+        assert_eq!(errs[0]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+        assert_eq!(t["steps"][3]["results"][0]["rows"],json!([["2001-07-01 12:00:00+00"]]),"{t}");
+    }
+
+    #[test]
+    fn comment_only_input_returns_empty_response() {
+        let t=run(json!({"id":"t","steps":[sql("a","-- comment")]})).unwrap();
+        assert_eq!(t["steps"][0]["results"][0]["kind"],"empty");
+    }
+
+    #[test]
+    fn output_error_ends_simple_query_results() {
+        let t=run(json!({"id":"t","steps":[sql("a",
+            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT timestamptz '2001-01-01 00:00+00'; SELECT 2 AS two")]}))
+            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+        let results=t["steps"][0]["results"].as_array().cloned().unwrap_or_default();
+        let kinds:Vec<_>=results.iter().map(|r|r["kind"].clone()).collect();
+        assert_eq!(kinds,vec![json!("command"),json!("rows"),json!("error")],"{t}");
+        assert_eq!(results[2]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+    }
+
+    #[test]
+    fn output_error_skips_following_statement_and_prevents_commit() {
+        let t=run(json!({"id":"t","setup":"CREATE TABLE marker(id int)","steps":[
+            sql("a","SET TIME ZONE 'Europe/London'"),sql("a","BEGIN"),
+            sql("a","SELECT timestamptz '2001-07-01 12:00:00+00'; INSERT INTO marker VALUES (1)"),
+            sql("a","COMMIT"),sql("a","SELECT count(*) AS n FROM marker")]}))
+            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+        assert_eq!(t["steps"][2]["txn_status"],"E","{t}");
+        assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+        assert_eq!(t["steps"][3]["results"][0]["command_tag"],"ROLLBACK","{t}");
+        assert_eq!(t["steps"][4]["results"][0]["rows"],json!([["0"]]),"{t}");
+    }
+
+    #[test]
+    fn malformed_request_is_still_a_bridge_error() {
+        assert!(run(json!({"id":"t"})).is_err());
+        assert!(run(json!({"id":"t","steps":[{"kind":"sql","session":"a"}]})).is_err());
+        assert!(run(json!({"id":"t","steps":[{"kind":"copy","session":"a"}]})).is_err());
+    }
 }
