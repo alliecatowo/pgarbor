@@ -346,3 +346,15 @@ def test_delta_counts_dynamic_markers_per_occurrence(tmp_path: Path) -> None:
     assert (d["total_before"], d["total_after"]) == (2, 1)
     assert d["closed_by_lease"] == {"SQL-13": 1}
     assert d["new_markers"] == []
+
+
+def test_rust_string_prefix_does_not_disclose_dynamic_text(tmp_path: Path) -> None:
+    src = (
+        f'PgError::{U}("CAT-01", "{SECRET}".to_owned());\n'
+        f'PgError::{U}("CAT-01", "{SECRET}" + suffix);\n'
+        f'PgError::{U}("CAT-01", "{SECRET}" /* comment */ .trim());\n'
+        f'PgError::{U}("CAT-01", "visible"  ,);\n'
+    )
+    rel = "crates/probe/src/prefix.rs"
+    markers, _ = scan_file(_write(tmp_path, rel, src), rel)
+    assert [m.what for m in markers] == ["<dynamic>"] * 3 + ["visible"]

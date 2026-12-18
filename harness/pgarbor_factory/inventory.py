@@ -47,11 +47,10 @@ FORMAT = "pgarbor-inventory/1"
 # Stable stand-in for a non-literal feature description (amendment 0057).
 DYNAMIC_WHAT = "<dynamic>"
 
-# Group 2 is the literal feature text; it is None for a dynamic argument, which is recognized
-# only by its first character (anything except whitespace, a quote or the closing paren).
+# Only capture a complete string argument. A quoted prefix may start a method chain.
 _RUST_MARKER_RE = re.compile(
     r'PgError::unimplemented\(\s*"([A-Z][A-Z0-9]{1,9}-\d{2,3})"\s*,\s*'
-    r'(?:"((?:[^"\\]|\\.)*)"|(?=[^\s")]))'
+    r'(?:"((?:[^"\\]|\\.)*)"(?=\s*[,)])|(?=[^\s,)]))'
 )
 _PY_MARKER_RE = re.compile(r'NotImplementedError\(\s*"([A-Z][A-Z0-9]{1,9}-\d{2,3}):\s*([^"]*)"')
 _RUST_FORBIDDEN_RE = re.compile(r"(?<![A-Za-z0-9_])(todo|unimplemented|panic)!\(")
