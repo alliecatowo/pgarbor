@@ -54,6 +54,29 @@ fn sql_snapshot_reset_restores_prior_rows() {
 }
 
 #[test]
+fn failed_reset_with_recovery_snapshot_changes_nothing_and_label_can_be_retried() {
+    // Issue #24: the recovery snapshot used to be committed before the reset target was validated.
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE saved(id int); INSERT INTO saved VALUES (1)"));
+    ok(c.run(&["branch","snapshot","create","main","before","--db",path(&c.db)]));
+    json_ok(c.sql("main","INSERT INTO saved VALUES (2)"));
+    let snapshots_before=json_ok(c.run(&["--json","branch","snapshot","list","main","--db",path(&c.db)]));
+    let branches_before=json_ok(c.run(&["--json","branch","list","--db",path(&c.db)]));
+    let failed=c.run(&["branch","reset","main","--to-snapshot","missing","--recovery-snapshot","rescue","--yes","--db",path(&c.db)]);
+    assert!(!failed.status.success(),"reset to a missing snapshot must fail");
+    assert_eq!(json_ok(c.run(&["--json","branch","snapshot","list","main","--db",path(&c.db)])),snapshots_before);
+    assert_eq!(json_ok(c.run(&["--json","branch","list","--db",path(&c.db)])),branches_before);
+    assert_eq!(c.rows("main","SELECT id FROM saved ORDER BY id"),json!([[1],[2]]));
+
+    let report=json_ok(c.run(&["--json","branch","reset","main","--to-snapshot","before","--recovery-snapshot","rescue","--yes","--db",path(&c.db)]));
+    assert_eq!(report["recovery_snapshot"],"rescue");
+    assert_eq!(c.rows("main","SELECT id FROM saved ORDER BY id"),json!([[1]]));
+    let snapshots=json_ok(c.run(&["--json","branch","snapshot","list","main","--db",path(&c.db)]));
+    let rescue=snapshots["snapshots"].as_array().unwrap().iter().find(|s|s["label"]=="rescue").cloned();
+    assert_eq!(rescue.map(|s|s["kind"].clone()),Some(json!("reset_recovery")));
+}
+
+#[test]
 fn branch_export_reopens_as_standalone_sql_database() {
     let c=Cli::new(); c.init();
     json_ok(c.sql("main","CREATE TABLE exported(id int); INSERT INTO exported VALUES (99)"));

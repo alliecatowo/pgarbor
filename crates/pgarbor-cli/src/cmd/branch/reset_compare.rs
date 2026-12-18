@@ -5,12 +5,14 @@
 //! `specify exactly one of --to-snapshot, --to-branch, --to-parent`. Mapping to
 //! `pgarbor_branches::ResetTarget::{Snapshot, Branch(BranchRef::name), Parent}`.
 //! 1. `confirm::require(ctx, yes, "reset branch \"x\" to <target>: all changes since are discarded")`.
-//! 2. `--recovery-snapshot L`: FIRST `db.create_snapshot(name, L)` (the Database API's `reset_branch`
-//!    takes no `ResetOptions`; two commits, snapshot first so a failure never loses data). Without it
-//!    the old head becomes garbage at the next compaction - print that as a note on stderr unless
+//! 2. `--recovery-snapshot L` is passed to the reset itself (`ResetOptions::recovery_snapshot`), so the
+//!    snapshot and the reset are one validated write: a missing target, duplicate label or busy
+//!    branch leaves the snapshot list and head unchanged and the same label can be retried. Without
+//!    it the old head becomes garbage at the next compaction - print that as a note on stderr unless
 //!    `--quiet`.
-//! 3. `db.reset_branch(name, target, args.force)` (55006 when other sessions use the branch and no
-//!    `--force`: exit 4 with hint `pass --force to end those sessions or stop the server`).
+//! 3. `db.reset_branch_with_recovery(name, target, L?, args.force)` (55006 when other sessions use
+//!    the branch and no `--force`: exit 4 with hint `pass --force to end those sessions or stop the
+//!    server`).
 //! 4. Output: the resulting branch row; human `reset branch "x" to snapshot "s" (head commit N)`;
 //!    `--json`: [`crate::reports::BranchRow`] plus `"recovery_snapshot"` as a wrapper
 //!    `{"branch": <row>, "recovery_snapshot": "L" | null}`.
@@ -73,11 +75,9 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
 
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::existing())?;
-    if let Some(label) = &args.recovery_snapshot {
-        db.create_snapshot(&args.name, label).map_err(CliError::from)?;
-    }
+    // One validated write: a bad target, duplicate label or busy branch leaves no snapshot behind.
     let info = db
-        .reset_branch(&args.name, target, args.force)
+        .reset_branch_with_recovery(&args.name, target, args.recovery_snapshot.as_deref(), args.force)
         .map_err(|error| {
             let mut cli = CliError::from(error);
             if cli.sqlstate.as_deref() == Some("55006") {
