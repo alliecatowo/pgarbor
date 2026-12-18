@@ -154,6 +154,13 @@ pub(crate) struct GucSaved {
     pub(crate) masked: Option<(String, GucSource)>,
 }
 
+/// Dotted settings are not catalog slots, but use the same transaction stack.
+#[derive(Debug, Default)]
+struct Placeholder {
+    value: String,
+    reset: String,
+}
+
 /// Interior state of [`GucTable`].
 #[derive(Debug, Default)]
 pub struct GucInner {
@@ -164,7 +171,7 @@ pub struct GucInner {
     pub(crate) reported: Vec<(String, String)>,
     pub(crate) superuser: bool,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
-    pub(crate) placeholders: Vec<(String, String)>,
+    placeholders: std::collections::BTreeMap<String, Placeholder>,
 }
 
 /// The table (module docs).
@@ -213,7 +220,10 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
             check_custom_name(name)?;
-            placeholder_put(inner, name, value.to_string());
+            inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
+                value: value.to_string(),
+                reset: value.to_string(),
+            });
             return Ok(());
         }
         let idx = lookup(inner, name)?;
@@ -232,8 +242,8 @@ impl GucTable {
     pub fn show(&self, name: &str) -> Result<String> {
         let inner = self.inner.borrow();
         if find_def(name).is_none() {
-            if let Some(v) = placeholder_get(&inner, name) {
-                return Ok(v);
+            if let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
+                return Ok(slot.value.clone());
             }
         }
         let idx = lookup(&inner, name)?;
@@ -248,7 +258,7 @@ impl GucTable {
         if is_placeholder_name(name) {
             check_custom_name(name)?;
             let value = values.join(", ");
-            placeholder_put(inner, name, value.clone());
+            assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
         let idx = lookup(inner, name)?;
@@ -266,8 +276,9 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
             check_custom_name(name)?;
-            placeholder_put(inner, name, String::new());
-            return Ok(String::new());
+            let value = inner.placeholders.get(&name.to_ascii_lowercase()).map(|p| p.reset.clone()).unwrap_or_default();
+            assign_placeholder(inner, name, value.clone(), scope);
+            return Ok(value);
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
@@ -282,6 +293,11 @@ impl GucTable {
     pub fn reset_all(&self) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
+        // Even a local value equal to its reset value may mask a prior SET.
+        let resets: Vec<_> = inner.placeholders.iter().map(|(name, p)| (name.clone(), p.reset.clone())).collect();
+        for (name, value) in resets {
+            assign_placeholder(inner, &name, value, GucScope::Session);
+        }
         for idx in 0..inner.slots.len() {
             let def = inner.slots[idx].def;
             // PG ResetAllOptions: only SET-able contexts, only values set in this session, and not
@@ -347,12 +363,11 @@ impl GucTable {
                 if !entry.local {
                     continue;
                 }
-                let idx = lookup(inner, &entry.name)?;
                 let (value, source) = match entry.masked {
                     Some(masked) => masked,
                     None => (entry.value, entry.source),
                 };
-                put(inner, idx, value, source);
+                restore_value(inner, &entry.name, value, source)?;
             }
         } else {
             let entries = std::mem::take(&mut inner.saved);
@@ -502,14 +517,12 @@ fn check_custom_name(name: &str) -> Result<()> {
         .with_detail("Custom parameter names must be two or more simple identifiers separated by dots."))
 }
 
-fn placeholder_get(inner: &GucInner, name: &str) -> Option<String> {
-    inner.placeholders.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
-}
-
-fn placeholder_put(inner: &mut GucInner, name: &str, value: String) {
-    match inner.placeholders.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        Some(slot) => slot.1 = value,
-        None => inner.placeholders.push((name.to_ascii_lowercase(), value)),
+fn assign_placeholder(inner: &mut GucInner, name: &str, value: String, scope: GucScope) {
+    let key = name.to_ascii_lowercase();
+    let slot = inner.placeholders.entry(key.clone()).or_default();
+    let prior = (slot.value.clone(), GucSource::Session);
+    if record_assignment(&mut inner.saved, inner.levels.len(), key, prior, scope) {
+        slot.value = value;
     }
 }
 
@@ -841,8 +854,16 @@ fn put(inner: &mut GucInner, idx: usize, value: String, source: GucSource) {
 
 /// Undo one saved entry: the slot gets back its prior value and source.
 fn restore(inner: &mut GucInner, entry: GucSaved) -> Result<()> {
-    let idx = lookup(inner, &entry.name)?;
-    put(inner, idx, entry.value, entry.source);
+    restore_value(inner, &entry.name, entry.value, entry.source)
+}
+
+fn restore_value(inner: &mut GucInner, name: &str, value: String, source: GucSource) -> Result<()> {
+    if let Some(slot) = inner.placeholders.get_mut(name) {
+        slot.value = value;
+    } else {
+        let idx = lookup(inner, name)?;
+        put(inner, idx, value, source);
+    }
     Ok(())
 }
 
@@ -859,37 +880,43 @@ fn savepoint_index(inner: &GucInner, name: &str) -> Result<usize> {
 /// Record and apply an assignment at the current level (PG `set_config_option` + `push_old_value`).
 /// Outside any transaction a session assignment is permanent; `SET LOCAL` has no lasting effect.
 fn assign(inner: &mut GucInner, idx: usize, value: String, source: GucSource, scope: GucScope) {
-    let level = inner.levels.len();
+    let slot = &inner.slots[idx];
+    let prior = (slot.value.clone(), slot.source);
+    if record_assignment(&mut inner.saved, inner.levels.len(), slot.def.name.to_string(), prior, scope) {
+        put(inner, idx, value, source);
+    }
+}
+
+/// Save the prior value for rollback. A local assignment outside a transaction is a no-op.
+fn record_assignment(saved: &mut Vec<GucSaved>, level: usize, name: String, prior: (String, GucSource), scope: GucScope) -> bool {
     if level > 0 {
-        let name = inner.slots[idx].def.name.to_string();
-        let prior = (inner.slots[idx].value.clone(), inner.slots[idx].source);
-        let found = inner.saved.iter().position(|e| e.level == level && e.name == name);
+        let found = saved.iter().position(|e| e.level == level && e.name == name);
         match (found, scope) {
             (Some(i), GucScope::Session) => {
                 // Session value wins over an earlier SET LOCAL at this level: commit keeps it.
-                let e = &mut inner.saved[i];
+                let e = &mut saved[i];
                 e.local = false;
                 e.masked = None;
             }
             (Some(i), GucScope::Local) => {
                 // First SET LOCAL after a SET masks the session value; later ones change nothing.
-                let e = &mut inner.saved[i];
+                let e = &mut saved[i];
                 if !e.local {
                     e.local = true;
                     e.masked = Some(prior);
                 }
             }
             (None, GucScope::Session) => {
-                inner.saved.push(GucSaved { name, value: prior.0, source: prior.1, level, local: false, masked: None });
+                saved.push(GucSaved { name, value: prior.0, source: prior.1, level, local: false, masked: None });
             }
             (None, GucScope::Local) => {
-                inner.saved.push(GucSaved { name, value: prior.0, source: prior.1, level, local: true, masked: None });
+                saved.push(GucSaved { name, value: prior.0, source: prior.1, level, local: true, masked: None });
             }
         }
     } else if scope == GucScope::Local {
-        return;
+        return false;
     }
-    put(inner, idx, value, source);
+    true
 }
 
 /// Undo every entry at `level` or above (ROLLBACK TO), newest first.
@@ -1173,7 +1200,54 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
+    fn custom_local_setting_reverts_to_known_empty_placeholder() -> Result<()> {
+        let table = GucTable::new(true);
+        table.at_txn_start()?;
+        table.set("app.Flag", &["x".into()], GucScope::Local)?;
+        assert_eq!(table.show("APP.flag")?, "x");
+        table.at_txn_end(true)?;
+        assert_eq!(table.show("app.flag")?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_settings_follow_savepoint_and_session_scope() -> Result<()> {
+        let table = GucTable::new(true);
+        table.set("app.key", &["outer".into()], GucScope::Session)?;
+        table.at_txn_start()?;
+        table.set("App.Key", &["saved".into()], GucScope::Session)?;
+        table.at_savepoint("s")?;
+        table.reset("app.key", GucScope::Session)?;
+        table.at_rollback_to("s")?;
+        assert_eq!(table.show("app.key")?, "saved");
+        table.set("APP.KEY", &["local".into()], GucScope::Local)?;
+        table.at_release("s")?;
+        assert_eq!(table.show("app.key")?, "local");
+        table.at_txn_end(true)?;
+        assert_eq!(table.show("app.key")?, "saved");
+        table.at_txn_start()?;
+        table.set("app.key", &["discard".into()], GucScope::Session)?;
+        table.at_txn_end(false)?;
+        assert_eq!(table.show("app.key")?, "saved");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_reset_all_restores_startup_values_and_rolls_back() -> Result<()> {
+        let table = GucTable::new(true);
+        table.apply_startup("app.mode", "startup", GucSource::Client)?;
+        table.set("app.mode", &["session".into()], GucScope::Session)?;
+        table.at_txn_start()?;
+        table.reset_all()?;
+        assert_eq!(table.show("app.mode")?, "startup");
+        table.at_txn_end(false)?;
+        assert_eq!(table.show("app.mode")?, "session");
+        assert_eq!(table.reset("app.mode", GucScope::Session)?, "startup");
+        assert!(table.take_reported_changes().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn set_show_and_session_abort() {
         let table = GucTable::new(true);
         table.set("work_mem", &["4MB".to_string()], GucScope::Session).expect("set");
@@ -1185,7 +1259,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
     fn set_local_reverts_at_commit() {
         let table = GucTable::new(true);
         table.at_txn_start().expect("begin");
@@ -1196,7 +1269,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
     fn set_then_set_local_commit_keeps_session_value() {
         let table = GucTable::new(true);
         table.at_txn_start().expect("begin");
@@ -1207,7 +1279,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
     fn savepoint_rollback_restores_inner_change() {
         let table = GucTable::new(true);
         table.at_txn_start().expect("begin");
@@ -1219,7 +1290,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
     fn set_errors_match_pg() {
         let table = GucTable::new(true);
         let e = table.set("foo", &["1".to_string()], GucScope::Session).expect_err("unknown");
@@ -1232,7 +1302,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-01"]
     fn application_name_reports_cleaned_value() {
         let table = GucTable::new(true);
         table.set("application_name", &["x y".to_string()], GucScope::Session).expect("set");
