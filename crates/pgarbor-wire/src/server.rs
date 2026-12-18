@@ -10,7 +10,7 @@
 //! ## `Server::start`
 //! 1. `cfg.validate()?`; `Shared::new(db, cfg)`;
 //! 2. `listener::bind_all(&shared.config)?` (all-or-nothing);
-//! 3. one thread per listener running `listener::accept_loop` (names `pgarbor-accept-N`); an
+//! 3. one thread per listener running `listener::accept_with_cleanup` (names `pgarbor-accept-N`); an
 //!    accept-loop error is printed to stderr and requests stop of the whole server;
 //! 4. return `Server` holding the join handles, resolved TCP addresses and Unix socket paths.
 //!
@@ -89,11 +89,14 @@ impl Server {
             if let Some(path) = listener.unix_path() { unix_paths.push(path); }
         }
         let mut accept_threads = Vec::with_capacity(listeners.len());
-        for (index, listener) in listeners.into_iter().enumerate() {
+        // Capture all identities before any thread starts. If spawning fails,
+        // dropping the remaining guards also cleans up unstarted listeners.
+        let cleanup: Vec<_> = listeners.iter().map(crate::listener::SocketCleanup::capture).collect();
+        for (index, (listener, guard)) in listeners.into_iter().zip(cleanup).enumerate() {
             let thread_shared = Arc::clone(&shared);
             let name = format!("pgarbor-accept-{}", index + 1);
             match std::thread::Builder::new().name(name).spawn(move || {
-                if let Err(error) = crate::listener::accept_loop(Arc::clone(&thread_shared), listener) {
+                if let Err(error) = crate::listener::accept_with_cleanup(Arc::clone(&thread_shared), listener, guard) {
                     eprintln!("pgarbor-wire: accept loop failed: {error}");
                     thread_shared.request_stop();
                 }
@@ -102,7 +105,6 @@ impl Server {
                 Err(error) => {
                     shared.request_stop();
                     for handle in accept_threads { let _ = handle.join(); }
-                    for path in &unix_paths { let _ = std::fs::remove_file(path); }
                     return Err(PgError::new(pgarbor_common::SqlState::INTERNAL_ERROR,
                         format!("could not start listener thread: {error}")));
                 }

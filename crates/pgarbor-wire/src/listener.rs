@@ -103,10 +103,55 @@ pub fn bind_all(cfg: &ServerConfig) -> Result<Vec<BoundListener>> {
     Ok(bound)
 }
 
+// Capture before spawning threads. A server can be stopped or its socket
+// replaced before the new accept thread gets its first time slice.
+pub(crate) struct SocketCleanup {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_socket().then(|| (meta.dev(), meta.ino()))
+}
+
+impl SocketCleanup {
+    #[cfg(unix)]
+    pub(crate) fn capture(listener: &BoundListener) -> Option<Self> {
+        let path = listener.unix_path()?;
+        let identity = socket_identity(&path)?;
+        Some(Self { path, identity })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn capture(_: &BoundListener) -> Option<Self> { None }
+}
+
+#[cfg(unix)]
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        if socket_identity(&self.path) == Some(self.identity) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Run the accept loop for one listener on the current thread (module docs). Returns when the
 /// server is stopping.
 pub fn accept_loop(shared: Arc<Shared>, listener: BoundListener) -> Result<()> {
-    let created_unix_path = listener.unix_path();
+    let cleanup = SocketCleanup::capture(&listener);
+    accept_with_cleanup(shared, listener, cleanup)
+}
+
+pub(crate) fn accept_with_cleanup(
+    shared: Arc<Shared>,
+    listener: BoundListener,
+    _cleanup: Option<SocketCleanup>,
+) -> Result<()> {
     while !shared.is_stopping() {
         let accepted = if let Some((tcp, _)) = listener.tcp.as_ref() {
             match tcp.accept() {
@@ -150,9 +195,6 @@ pub fn accept_loop(shared: Arc<Shared>, listener: BoundListener) -> Result<()> {
         let worker_shared = Arc::clone(&shared);
         let _ = thread::Builder::new().name(format!("pgarbor-conn-{id}"))
             .spawn(move || crate::connection::serve_connection(worker_shared, stream, permit));
-    }
-    if let Some(path) = created_unix_path {
-        let _ = std::fs::remove_file(path);
     }
     Ok(())
 }

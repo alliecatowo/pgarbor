@@ -13,7 +13,6 @@ fn server() -> (Server, std::net::SocketAddr) {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn startup_reports_server_version_and_simple_query_works() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
@@ -24,7 +23,6 @@ fn startup_reports_server_version_and_simple_query_works() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn extended_query_accepts_a_parameter() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
@@ -34,7 +32,6 @@ fn extended_query_accepts_a_parameter() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn extended_protocol_recovers_after_an_error() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
@@ -44,7 +41,6 @@ fn extended_protocol_recovers_after_an_error() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn cancel_interrupts_a_long_statement() {
     let (server, addr) = server();
     let client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
@@ -68,7 +64,6 @@ fn cancel_interrupts_a_long_statement() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn ssl_request_is_refused_with_n() {
     let (_server, addr) = server();
     let mut socket = TcpStream::connect(addr).expect("connect");
@@ -80,7 +75,6 @@ fn ssl_request_is_refused_with_n() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn protocol_30_and_32_backend_keys_have_the_negotiated_lengths() {
     use std::io::{Read, Write};
     let (server, addr) = server();
@@ -109,7 +103,6 @@ fn protocol_30_and_32_backend_keys_have_the_negotiated_lengths() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn several_clients_connect_in_parallel() {
     let (server, addr) = server();
     let joins: Vec<_> = (0..8).map(|_| std::thread::spawn(move || {
@@ -120,7 +113,6 @@ fn several_clients_connect_in_parallel() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn shutdown_unblocks_an_idle_client() {
     let (server, addr) = server();
     let _client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
@@ -130,7 +122,6 @@ fn shutdown_unblocks_an_idle_client() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn server_url_encodes_credentials_and_brackets_ipv6() {
     let db = Database::in_memory().expect("test database");
     let cfg = ServerConfig::loopback("main").with_tcp("::1", 0);
@@ -142,7 +133,6 @@ fn server_url_encodes_credentials_and_brackets_ipv6() {
 }
 
 #[test]
-#[ignore = "needs API-04..API-12 and engine"]
 fn bind_failure_returns_error_without_stopping_existing_server() {
     let (server, addr) = server();
     let db = Database::in_memory().expect("test database");
@@ -157,4 +147,26 @@ fn bind_failure_returns_error_without_stopping_existing_server() {
     assert!(error.message.contains("address in use"));
     assert_eq!(server.tcp_addr(), Some(addr));
     server.shutdown().expect("shutdown");
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_preserves_replacements_and_removes_owned_socket() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir_in("/tmp").expect("socket directory");
+    let cfg = ServerConfig::loopback("main")
+        .with_unix(dir.path(), 65431)
+        .with_unix(dir.path(), 65432)
+        .with_unix(dir.path(), 65433);
+    let db = Database::in_memory().expect("test database");
+    let server = Server::start(db, cfg).expect("test server");
+    let paths = server.unix_paths();
+    std::fs::remove_file(&paths[0]).expect("unlink first socket");
+    std::fs::write(&paths[0], b"keep").expect("write replacement");
+    std::fs::remove_file(&paths[1]).expect("unlink second socket");
+    let _replacement = UnixListener::bind(&paths[1]).expect("replacement socket");
+    server.shutdown().expect("shutdown");
+    assert_eq!(std::fs::read(&paths[0]).expect("replacement file"), b"keep");
+    assert!(paths[1].exists(), "replacement socket was removed");
+    assert!(!paths[2].exists(), "original socket was not cleaned up");
 }
