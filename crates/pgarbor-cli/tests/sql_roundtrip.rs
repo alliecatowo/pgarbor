@@ -57,11 +57,31 @@ fn copy_import_stream_preserves_rows() {
 #[test]
 fn unsupported_dump_inventory_never_publishes_partial_file() {
     let c=Cli::new();c.init();
-    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE SEQUENCE unsupported"));
+    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE SEQUENCE unsupported; CREATE SEQUENCE also_unsupported"));
     let dump=c.dir.path().join("must-not-exist.sql");
     let output=c.run(&["dump",path(&c.db),"--output",path(&dump)]);
     code(&output,8);
     assert!(!dump.exists(),"partial dump was published");
+    let stderr=String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("public.unsupported (sequence)"),"{stderr}");
+    assert!(stderr.contains("public.also_unsupported (sequence)"),"{stderr}");
+    assert!(!stderr.contains("public.supported"),"{stderr}");
+    assert!(stderr.contains("hint:"),"{stderr}");
+}
+
+#[test]
+fn serial_column_dump_refusal_names_its_sequence() {
+    let c=Cli::new();c.init();
+    json_ok(c.sql("main","CREATE TABLE items(id serial PRIMARY KEY, label text)"));
+    let output=c.run(&["--json","dump",path(&c.db),"--output",path(&c.dir.path().join("serial.sql"))]);
+    code(&output,8);
+    let stderr=String::from_utf8_lossy(&output.stderr);
+    let error:serde_json::Value=serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(error["error"]["exit_code"],8);
+    assert_eq!(error["error"]["sqlstate"],"0A000");
+    assert!(error["error"]["message"].as_str().unwrap().contains("public.items_id_seq (sequence)"),"{stderr}");
+    assert!(error["error"]["hint"].as_str().is_some_and(|h|h.contains("serial")),"{stderr}");
 }
 
 #[test]
