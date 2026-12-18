@@ -1,5 +1,11 @@
 # PGArbor
 
+[![Rust workspace tests](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/engine.yml)
+[![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver)](https://github.com/alliecatowo/pgarbor/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange)
+![Packages: not yet published](https://img.shields.io/badge/packages-not%20yet%20published-lightgrey)
+
 **PostgreSQL without the server.** PGArbor is a work-in-progress, single-file, branch-native
 relational database written in Rust. It aims for behavioral compatibility with PostgreSQL 18, and
 it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.6.
