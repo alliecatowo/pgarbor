@@ -168,3 +168,19 @@ def test_cargo_target_header_and_test_count_inside_capture_are_not_names():
         ["scan::tests::flaky_order", "src/lib.rs - parse (line 12)"], 0)
     assert r.failed_tests("rust", output.split("   Doc-tests")[0]) == (
         ["scan::tests::flaky_order"], 0)
+
+
+def test_uncaptured_receipts_omit_names(tmp_path, monkeypatch):
+    def runner(argv, cwd):
+        if argv[0] == "git":
+            return r.RunResult(0, "e" * 40 if argv[1] == "rev-parse" else "")
+        return r.RunResult(1, CARGO_FAILING if argv[0] == "cargo" else PYTEST_FAILING)
+
+    for suite, flags in (("rust", ["--", "--nocapture"]), ("harness", ["-s"]),
+                         ("harness", ["--capture=no"]), ("rust", ["--", "--no-capture"])):
+        rec = r.make_receipt(suite, flags, out_dir=tmp_path, runner=runner)[1]
+        assert rec["failed_tests"] == []
+        assert rec["failed_tests_omitted"] == rec["counts"]["failed"] > 0
+    monkeypatch.setenv("RUST_TEST_NOCAPTURE", "1")
+    rec = r.make_receipt("rust", out_dir=tmp_path, runner=runner)[1]
+    assert rec["failed_tests"] == [] and rec["failed_tests_omitted"] == 2

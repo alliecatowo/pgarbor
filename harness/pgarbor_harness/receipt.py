@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -230,7 +231,15 @@ def make_receipt(
     if git_state(root, runner) != (rev, dirty):
         raise ReceiptError("HEAD or the worktree changed while the suite ran; no receipt written")
     counts = parse_counts(suite, result.output)
-    names, omitted = failed_tests(suite, result.output)
+    # Live test prints interleave with runner output, including the initial
+    # list of tests. Keep counts only when capture is disabled.
+    uncaptured = (
+        ("--nocapture" in extra or "--no-capture" in extra
+         or os.environ.get("RUST_TEST_NOCAPTURE", "0") != "0")
+        if suite == "rust" else
+        ("-s" in extra or "--capture=no" in extra)
+    )
+    names, omitted = ([], 0) if uncaptured else failed_tests(suite, result.output)
     if counts is not None and counts["failed"] > len(names) + omitted:
         omitted = counts["failed"] - len(names)  # never let an unnamed failure vanish
     receipt = {
