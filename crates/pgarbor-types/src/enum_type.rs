@@ -130,6 +130,74 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     Ok(output(ctx, ty, d)?.into_bytes())
 }
 
+/// Deepest domain/array/composite nesting followed by [`rename_stored_label`].
+const MAX_RENAME_NESTING: u32 = 64;
+
+/// `ALTER TYPE ... RENAME VALUE` for stored data. PG stores the pg_enum OID, so a rename never touches
+/// rows; this engine stores the label text (module docs), so every stored value of enum `enum_oid`
+/// equal to `old` must become `new`, or reading it fails with 22P03. `d` is a value of type `ty`;
+/// domains, arrays and composite fields are followed. Returns whether `d` changed.
+// CONTRACT
+pub fn rename_stored_label(
+    env: &dyn TypeEnv,
+    ty: Oid,
+    enum_oid: Oid,
+    old: &str,
+    new: &str,
+    d: &mut Datum,
+) -> Result<bool> {
+    rename_label_in(env, ty, enum_oid, old, new, d, 0)
+}
+
+fn rename_label_in(
+    env: &dyn TypeEnv,
+    ty: Oid,
+    enum_oid: Oid,
+    old: &str,
+    new: &str,
+    d: &mut Datum,
+    depth: u32,
+) -> Result<bool> {
+    if depth > MAX_RENAME_NESTING {
+        return Err(PgError::internal("enum label rename: type nesting too deep"));
+    }
+    if d.is_null() {
+        return Ok(false);
+    }
+    if ty == enum_oid {
+        return match d {
+            Datum::Text(s) if s.as_str() == old => {
+                *s = new.to_owned();
+                Ok(true)
+            }
+            _ => Ok(false),
+        };
+    }
+    let info = env.type_info(ty);
+    if let Some(i) = info.as_ref().filter(|i| i.typtype == b'd') {
+        return rename_label_in(env, i.basetype, enum_oid, old, new, d, depth + 1);
+    }
+    match d {
+        Datum::Array(a) => {
+            let elem = info.as_ref().map(|i| i.elem).filter(|&e| e != 0).unwrap_or(a.elem);
+            let mut changed = false;
+            for item in a.items.iter_mut() {
+                changed |= rename_label_in(env, elem, enum_oid, old, new, item, depth + 1)?;
+            }
+            Ok(changed)
+        }
+        Datum::Record(vals) => {
+            // Use the record codec's mapping for full and compact dropped-column layouts.
+            let mut changed = false;
+            for (slot, field) in crate::record::named_fields(env, ty, vals.len())? {
+                changed |= rename_label_in(env, field.oid, enum_oid, old, new, &mut vals[slot], depth + 1)?;
+            }
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Enum type OID of a call: the actual type of argument 0 (PG `get_fn_expr_argtype(0)`).
 fn enum_type_of(ctx: &FuncCtx) -> Result<Oid> {
     match ctx.arg_types.first() {
@@ -469,6 +537,111 @@ mod tests {
         assert_eq!(enum_larger(&[label("happy"), label("sad")], &ctx).unwrap(), label("happy"));
         assert_eq!(enum_eq(&[label("ok"), label("ok")], &ctx).unwrap(), Datum::Bool(true));
         assert_eq!(enum_ne(&[label("ok"), label("sad")], &ctx).unwrap(), Datum::Bool(true));
+    }
+
+    /// `mood` after `ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'` (same pg_enum OID and sort order),
+    /// plus a domain `mood_d` over it.
+    struct RenamedMoodEnv;
+
+    const MOOD_DOMAIN: Oid = MOOD + 1;
+
+    impl TypeEnv for RenamedMoodEnv {
+        fn composite_fields(&self, ty: Oid) -> Option<Arc<[crate::context::CompositeField]>> {
+            use crate::context::CompositeField;
+            (ty == 4_000_000_002).then(|| vec![
+                CompositeField { name: "gone".into(), type_id: TypeId::of(crate::oids::TEXT), dropped: true },
+                CompositeField { name: "m".into(), type_id: TypeId::of(MOOD), dropped: false },
+            ].into())
+        }
+        fn type_info(&self, oid: Oid) -> Option<registry::TypeInfo> {
+            if oid == MOOD_DOMAIN {
+                let mut info = MoodEnv.type_info(MOOD)?;
+                info.oid = MOOD_DOMAIN;
+                info.name = Cow::Borrowed("mood_d");
+                info.typtype = b'd';
+                info.basetype = MOOD;
+                return Some(info);
+            }
+            MoodEnv.type_info(oid)
+        }
+        fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
+            MoodEnv.type_by_name(schema, typname)
+        }
+        fn enum_labels(&self, oid: Oid) -> Option<Arc<[EnumLabel]>> {
+            (oid == MOOD).then(|| {
+                vec![
+                    EnumLabel { oid: 16385, label: "sad".to_string(), sort_order: 1.0 },
+                    EnumLabel { oid: 16386, label: "fine".to_string(), sort_order: 2.0 },
+                    EnumLabel { oid: 16387, label: "happy".to_string(), sort_order: 3.0 },
+                ]
+                .into()
+            })
+        }
+    }
+
+    #[test]
+    fn stored_value_reads_back_after_rename_value() {
+        let env = RenamedMoodEnv;
+        let cfg = IoConfig::default();
+        let ctx = IoCtx::new(&env, &cfg);
+        let ty = TypeId::of(MOOD);
+
+        // A row written before the rename holds the old label: reading it is the reported 22P03.
+        let mut stored = label("ok");
+        let err = output(&ctx, ty, &stored).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+
+        // The rename rewrites the stored value; it then reads as the new label and keeps its position.
+        assert!(rename_stored_label(&env, MOOD, MOOD, "ok", "fine", &mut stored).unwrap());
+        assert_eq!(output(&ctx, ty, &stored).unwrap(), "fine");
+        assert_eq!(cmp_labels(&env, MOOD, label_of(&stored).unwrap(), "sad").unwrap(), Ordering::Greater);
+        assert_eq!(cmp_labels(&env, MOOD, label_of(&stored).unwrap(), "happy").unwrap(), Ordering::Less);
+
+        // Other labels and NULL are untouched.
+        let mut other = label("sad");
+        assert!(!rename_stored_label(&env, MOOD, MOOD, "ok", "fine", &mut other).unwrap());
+        assert_eq!(other, label("sad"));
+        let mut null = Datum::Null;
+        assert!(!rename_stored_label(&env, MOOD, MOOD, "ok", "fine", &mut null).unwrap());
+
+        // Invalid input still fails after the rename: the old name and unknown names are 22P02.
+        for bad in ["ok", "meh", "FINE"] {
+            let err = input(&ctx, ty, bad).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::INVALID_TEXT_REPRESENTATION);
+            assert_eq!(err.message, format!("invalid input value for enum mood: \"{bad}\""));
+        }
+        assert_eq!(input(&ctx, ty, "fine").unwrap(), label("fine"));
+    }
+
+    #[test]
+    fn rename_stored_label_follows_domains_arrays_and_records() {
+        let env = RenamedMoodEnv;
+
+        let mut via_domain = label("ok");
+        assert!(rename_stored_label(&env, MOOD_DOMAIN, MOOD, "ok", "fine", &mut via_domain).unwrap());
+        assert_eq!(via_domain, label("fine"));
+
+        // An array whose type is unknown to the env falls back to the array's element OID.
+        let mut arr = mood_array(&["ok", "sad", "ok"]);
+        assert!(rename_stored_label(&env, 4_000_000_000, MOOD, "ok", "fine", &mut arr).unwrap());
+        assert_eq!(arr, mood_array(&["fine", "sad", "fine"]));
+
+        // Plain text that happens to equal the old label is not an enum value.
+        let mut text = label("ok");
+        assert!(!rename_stored_label(&env, crate::oids::TEXT, MOOD, "ok", "fine", &mut text).unwrap());
+        assert_eq!(text, label("ok"));
+
+        let mut rec = Datum::Record(vec![label("ok")]);
+        assert!(rename_stored_label(&env, 4_000_000_001, MOOD, "ok", "fine", &mut rec).is_err());
+        assert_eq!(rec, Datum::Record(vec![label("ok")]));
+        for mut values in [vec![label("ok")], vec![Datum::Null, label("ok")]] {
+            let mut rec = Datum::Record(values.clone());
+            assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut rec).unwrap());
+            *values.last_mut().unwrap() = label("fine");
+            assert_eq!(rec, Datum::Record(values));
+        }
+        let mut invalid = Datum::Record(vec![]);
+        assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut invalid).is_err());
     }
 
     #[test]
