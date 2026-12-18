@@ -46,10 +46,13 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
                "steps": [dict(s.payload, kind=s.kind, session=s.session) for s in case.steps]}
     start = time.monotonic()
     record["executed"] = True
+    record["timeout_seconds"] = timeout
     try:
         proc = subprocess.run([str(binary)], input=json.dumps(request), text=True,
                               capture_output=True, timeout=timeout, cwd=root)
     except subprocess.TimeoutExpired:
+        # Keep the elapsed time so a slow-but-finite case can be told apart on retry (#43).
+        record["duration_ms"] = int((time.monotonic() - start) * 1000)
         return verdict("HANG", "embedded_process_timeout")
     record["duration_ms"] = int((time.monotonic() - start) * 1000)
     if proc.returncode:
@@ -69,7 +72,81 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
                 diffs=[d.to_json() for d in result.diffs[:10]])
 
 
+MAX_RETRY_TIMEOUT = 300.0
+MAX_RETRY_CASES = 10
+
+
+def retry_main(argv=None):
+    """Diagnostic only: rerun named cases from a finished campaign with a longer, bounded
+    timeout. The original results.jsonl is read, never written; retry records carry the
+    original outcome and elapsed time beside the retry outcome. Not a campaign result."""
+    p = argparse.ArgumentParser(prog="embedded retry", description=retry_main.__doc__)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--original", type=Path, required=True,
+                   help="output directory of the original campaign (contains results.jsonl)")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--case", action="append", required=True, dest="cases")
+    p.add_argument("--timeout", type=float, default=60)
+    args = p.parse_args(argv)
+    if not 0 < args.timeout <= MAX_RETRY_TIMEOUT:
+        p.error(f"--timeout must be in (0, {MAX_RETRY_TIMEOUT:g}] seconds")
+    wanted = list(dict.fromkeys(args.cases))
+    if len(wanted) > MAX_RETRY_CASES:
+        p.error(f"at most {MAX_RETRY_CASES} cases per diagnostic retry")
+    root = Path(__file__).resolve().parents[3]
+    binary = args.binary.resolve()
+    original = args.original.resolve()
+    out = args.out.resolve()
+    results = original / "results.jsonl"
+    if not results.is_file():
+        p.error(f"original results not found: {results}")
+    if out == original or (out.exists() and any(out.iterdir())):
+        p.error("output directory must be fresh and distinct from the original run")
+    prior = {}
+    for line in results.read_text().splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            prior[rec["case_id"]] = rec
+    absent = [c for c in wanted if c not in prior]
+    if absent:
+        p.error("case not in original results: " + ", ".join(absent))
+    corpus = {c.id: c for c in load_corpus(root / "tests/cases", root).cases}
+    absent = [c for c in wanted if c not in corpus]
+    if absent:
+        p.error("case not in corpus: " + ", ".join(absent))
+    for name in ("transcripts", "errors"):
+        (out / name).mkdir(parents=True, exist_ok=True)
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    records = []
+    with (out / "retry.jsonl").open("w") as log:
+        for case_id in wanted:  # sequential: no contention inflating the elapsed time
+            try:
+                retry = run_case(corpus[case_id], binary, root, out, args.timeout)
+            except Exception as e:
+                retry = dict(case_id=case_id, executed=False, outcome="HARNESS_ERROR", reason=repr(e))
+            orig = prior[case_id]
+            record = {"case_id": case_id, "diagnostic_retry": True,
+                      "original": {k: orig.get(k) for k in
+                                   ("outcome", "reason", "duration_ms", "timeout_seconds")},
+                      "retry": retry}
+            log.write(json.dumps(record) + "\n"); log.flush()
+            records.append(record)
+    summary = dict(kind="embedded diagnostic retry; not campaign evidence", binary=str(binary),
+                   binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                   original=str(results), timeout_seconds=args.timeout,
+                   cases={r["case_id"]: {"original": r["original"]["outcome"],
+                                         "retry": r["retry"]["outcome"]} for r in records})
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    return 0 if all(r["retry"]["outcome"] == "PASS" for r in records) else 1
+
+
 def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["retry"]:
+        return retry_main(argv[1:])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
