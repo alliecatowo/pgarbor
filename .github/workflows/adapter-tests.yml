@@ -1,0 +1,44 @@
+name: Offline ApprovaBot tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/approvabot/**'
+      - '.github/workflows/approvabot-pr.yml'
+      - '.github/workflows/adapter-tests.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adapter-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Load only the proposed adapter and workflows
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: |
+            .github/approvabot
+            .github/workflows
+          persist-credentials: false
+      - name: Load the same immutable engine as the trusted workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: alliecatowo/claude-review-gate-action
+          ref: 6555ba789e34bfeca51a93dccd9e6047fba9cf51
+          path: engine
+          sparse-checkout: src/claude_review_gate
+          persist-credentials: false
+      - name: Check the engine revision and run the simulated review and publisher
+        run: |
+          pin="$(sed -n 's/^ *ref: \([0-9a-f]\{40\}\)$/\1/p' .github/workflows/approvabot-pr.yml)"
+          test "$(git -C engine rev-parse HEAD)" = "$pin"
+          test -f .github/approvabot/test_review.py
+          test -f .github/approvabot/test_publish.py
+          python3 -I -B -S -m unittest discover -v -s .github/approvabot
