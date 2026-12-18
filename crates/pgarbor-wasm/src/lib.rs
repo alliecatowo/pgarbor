@@ -85,6 +85,13 @@ pub fn exec(sql: &str) -> String {
     exec_to_json(sql)
 }
 
+/// PostgreSQL ReadyForQuery status of the demo session. Returns I (idle),
+/// T (transaction), E (failed transaction), or ? if the engine is unavailable.
+#[wasm_bindgen]
+pub fn transaction_status() -> String {
+    char::from(session().and_then(ffi::txn_status).unwrap_or(b'?')).to_string()
+}
+
 /// Engine version reported by PGArbor (PostgreSQL compatibility target).
 #[wasm_bindgen]
 pub fn version() -> String {
@@ -94,6 +101,21 @@ pub fn version() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_batch_requires_rollback() {
+        assert_eq!(transaction_status(), "I");
+        exec_to_json("BEGIN");
+        assert_eq!(transaction_status(), "T");
+        assert!(exec_to_json("SELECT 1/0").contains("22012"));
+        assert_eq!(transaction_status(), "E");
+        exec_to_json("ROLLBACK");
+        assert_eq!(transaction_status(), "I");
+        assert!(exec_to_json("BEGIN; SELECT 1/0").contains("22012"));
+        assert_eq!(transaction_status(), "E");
+        exec_to_json("ROLLBACK");
+        assert_eq!(transaction_status(), "I");
+    }
 
     #[test]
     fn native_roundtrip() {
