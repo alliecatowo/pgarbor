@@ -199,22 +199,29 @@ def eligible(e):
                    and (r["body"] or "").startswith(marker) for r in reviews)
 
 
-def review(e):
+def review(e, stage=lambda label: None):
     from claude_review_gate.prompts import build_system_prompt, build_user_prompt
     from claude_review_gate.sanitize import redact_secrets
     from claude_review_gate.verdict import parse_and_validate_verdict
 
+    stage("target")
     number, head, base = target(e)
+    stage("signal")
     if not eligible(e):
         return None
+    stage("snapshot")
     client = github(e, number, head, base)
     ctx = snapshot(client, e, number, head, base)
-    diff, _, _ = client.get_compare_diff(
+    stage("patch")
+    diff, reason, _ = client.get_compare_diff(
         REPO, base, head, max_files=MAX_FILES, max_diff_bytes=MAX_PATCH_BYTES,
         expected_changed_files=ctx.changed_files, expected_additions=ctx.additions,
         expected_deletions=ctx.deletions,
     )
+    if diff is None and reason == "DIFF_TOO_LARGE":
+        stage("patch-size")
     require(diff and diff.coverage_verified)
+    stage("prompt")
     prompt = build_user_prompt(ctx, diff)
     require(redact_secrets(prompt) == prompt and "PRIVATE KEY-----" not in prompt)
     system = build_system_prompt() + (
@@ -225,8 +232,11 @@ def review(e):
                "messages": [{"role": "user", "content": prompt}]}
     body = json.dumps(payload, separators=(",", ":")).encode()
     require(len(body) <= 24000)
+    stage("federation")
     token = exchange(e)
+    stage("pre-request-snapshot")
     require(snapshot(client, e, number, head, base) == ctx)
+    stage("provider")
     reply = call("api.anthropic.com", "POST", "/v1/messages",
                  {"Authorization": "Bearer " + token, "anthropic-version": "2026-10-21",
                   "Content-Type": "application/json"}, body)
@@ -234,6 +244,7 @@ def review(e):
     require(reply["stop_reason"] == "end_turn" and len(reply["content"]) == 1)
     block = reply["content"][0]
     require(block["type"] == "text")
+    stage("verdict")
     obj = json.loads(block["text"], object_pairs_hook=unique)
     require(obj["reviewed_head_sha"] == head and obj["reviewed_base_sha"] == base)
     result = parse_and_validate_verdict(
@@ -242,8 +253,10 @@ def review(e):
     )
     require(result.exact_head_verified and not result.rejected_findings_count)
     require(result.reason_code in ("APPROVED", "BLOCKING_FINDINGS", "CHANGES_REQUESTED"))
+    stage("usage")
     n, m = reply["usage"]["input_tokens"], reply["usage"]["output_tokens"]
     require(type(n) is int and type(m) is int and 0 < n <= 32000 and 0 < m <= OUTPUT_LIMIT)
+    stage("post-request-snapshot")
     require(snapshot(client, e, number, head, base) == ctx)
     return result, n, m
 
@@ -266,26 +279,37 @@ def report(result, n, m):
     return "\n\n".join(lines) + "\n"
 
 
-if __name__ == "__main__":
+def main(e):
+    # Only fixed labels from this trusted adapter may reach failure logs.
+    current = "engine"
+
+    def stage(label):
+        nonlocal current
+        current = label
+
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         verify_engine(Path("engine/src/claude_review_gate"))
-        checked = review(os.environ)
+        checked = review(e, stage)
         if checked is None:
             print("Already reviewed this exact pair.")
             sys.exit(0)
         result, inputs, outputs = checked
+        stage("render")
         summary = report(result, inputs, outputs)
         require(len(summary.encode()) <= 12000)
-        Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
+        stage("output")
+        Path(e["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
         # Encode the bounded summary as data for the separate publisher.
-        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+        with Path(e["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             print("report=" + base64.b64encode(summary.encode()).decode(), file=stream)
             print(f"pr={result.pr_number}", file=stream)
             print(f"head={result.reviewed_head_sha}", file=stream)
             print(f"base={result.base_sha}", file=stream)
 
-    except FederationDenied as failure:
-        sys.exit(f"Anthropic federation refused the verified post-PR identity (HTTP {failure.args[0]}).")
     except Exception:
-        sys.exit("No verified report. Check the exact owner, revisions, diff limits and provider status.")
+        sys.exit(f"No verified report. Stage: {current}")
+
+
+if __name__ == "__main__":
+    main(os.environ)
