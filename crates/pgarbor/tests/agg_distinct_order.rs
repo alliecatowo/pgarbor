@@ -106,3 +106,24 @@ fn distinct_evaluates_a_volatile_argument_once_per_row() {
         ["{2,1}4"]
     );
 }
+
+/// A DISTINCT aggregate has no collation-specific sort of its own to lose: whatever collation the
+/// argument carries, its order is the order `ORDER BY` gives the same expression.
+#[test]
+fn distinct_order_matches_order_by_under_any_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE w(c text COLLATE \"C\", p text COLLATE \"POSIX\", d text)");
+    execute(&mut s, "INSERT INTO w SELECT x, x, x FROM (VALUES ('b'),('A'),('a'),('B'),('é'),('b')) v(x)");
+
+    for arg in ["c", "p", "d", "d COLLATE \"C\"", "d COLLATE \"POSIX\"", "d COLLATE \"default\""] {
+        let distinct = text(&mut s, &format!("SELECT string_agg(DISTINCT {arg}, ',') FROM w"));
+        let ordered = text(
+            &mut s,
+            &format!("SELECT string_agg(x, ',' ORDER BY x) FROM (SELECT DISTINCT {arg} AS x FROM w) q"),
+        );
+        assert_eq!(distinct, ordered, "{arg}");
+        // Code point order, which is what PostgreSQL 18 gives for "C" and "POSIX".
+        assert_eq!(distinct, ["A,B,a,b,é"], "{arg}");
+    }
+}
