@@ -121,16 +121,17 @@ pub fn call_user_function(
     let config = apply_proconfig(cx, &f)?;
     // A volatile function's statements see everything written so far, including by the calling
     // statement; stable and immutable ones read with the caller's view.
-    let caller_view = if f.volatility == FuncVolatility::Volatile { cx.stmt.view.take() } else { None };
+    let caller_view = cx.stmt.view.clone();
+    if f.volatility == FuncVolatility::Volatile {
+        cx.stmt.view = None;
+    }
     let out = match f.language {
         LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
         LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
         LANG_INTERNAL | LANG_C => Err(PgError::unimplemented("EXE-06", "internal language functions")),
         _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
     };
-    if caller_view.is_some() {
-        cx.stmt.view = caller_view;
-    }
+    cx.stmt.view = caller_view;
     restore_proconfig(cx, config)?;
     out
 }

@@ -116,3 +116,17 @@ fn cte_columns_report_their_source_table() {
     assert_eq!(origins(&mut s, "WITH u AS (UPDATE t SET v = v RETURNING *) SELECT * FROM u"), expected);
     assert_eq!(origins(&mut s, "WITH c AS (SELECT * FROM t) SELECT id, v FROM c"), expected);
 }
+
+#[test]
+fn merge_rejects_a_row_the_statement_already_wrote() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, SETUP);
+    let err = s
+        .simple_query(
+            "WITH d AS (UPDATE t SET v = 1 WHERE id = 1 RETURNING id) \
+             MERGE INTO t USING d ON t.id = d.id WHEN MATCHED THEN DELETE",
+        )
+        .expect_err("row written twice");
+    assert_eq!(err.sqlstate.code(), "21000");
+    assert_eq!(ints(&mut s, "SELECT v FROM t ORDER BY id"), vec![vec![100], vec![200]]);
+}

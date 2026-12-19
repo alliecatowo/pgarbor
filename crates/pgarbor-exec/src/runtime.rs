@@ -326,6 +326,10 @@ impl PlanStream {
         let saved = cx.stmt.view.replace(view);
         let out = self.fetch_rows(cx, max_rows);
         cx.stmt.view = saved;
+        // A finished stream reads nothing more: stop collecting before-images for it.
+        if self.done {
+            self.view = None;
+        }
         out
     }
 

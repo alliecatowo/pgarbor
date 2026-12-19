@@ -222,6 +222,7 @@ impl Overlay {
         }
         while self.undo.len() > mark {
             let Some(rec) = self.undo.pop() else { break };
+            self.preserve(&rec.key);
             match rec.prev {
                 None => self.remove_entry(&rec.key),
                 Some(prev) => {
@@ -266,6 +267,12 @@ impl Overlay {
 
     /// Drop everything (rollback).
     pub fn clear(&mut self) {
+        if !self.views.is_empty() {
+            let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
+            for key in keys {
+                self.preserve(&key);
+            }
+        }
         self.map.clear();
         self.undo.clear();
         self.bytes = 0;
@@ -607,5 +614,20 @@ mod tests {
         assert_eq!(err.message, "boom");
         assert!(it.next().is_none());
         assert!(it.next().is_none());
+    }
+    #[test]
+    fn views_keep_their_contents_across_rollback_and_clear() {
+        let mut o = Overlay::new();
+        o.set_logging(true).unwrap();
+        o.put(b"kept", b"1").unwrap();
+        let mark = o.mark();
+        o.put(b"kept", b"2").unwrap();
+        o.put(b"new", b"3").unwrap();
+        let view = o.open_view();
+        o.rollback_to(mark).unwrap();
+        assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
+        assert_eq!(o.view_get(&view, b"new"), Some(Some(b"3".to_vec())));
+        o.clear();
+        assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
     }
 }
