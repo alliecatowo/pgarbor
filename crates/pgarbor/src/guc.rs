@@ -78,6 +78,8 @@ const NO_RESET_ALL: &[&str] = &[
     "role",
     "session_authorization",
     "is_superuser",
+    "session_authorization_oid",
+    "role_oid",
     "transaction_read_only",
     "transaction_deferrable",
     "transaction_isolation",
@@ -268,6 +270,16 @@ impl GucTable {
         let value = validate_value(def, &inner.slots[idx].value, &text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
+    }
+
+    /// Assignment of an `Internal` parameter by the session layer: no validation, but saved on the
+    /// stack like `SET` so that transaction and savepoint ends restore it.
+    pub(crate) fn set_internal(&self, name: &str, value: &str, scope: GucScope) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        assign(inner, idx, value.to_string(), GucSource::Session, scope);
+        Ok(())
     }
 
     /// `RESET name` / `SET name TO DEFAULT`.
