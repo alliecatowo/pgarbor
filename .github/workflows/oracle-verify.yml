@@ -1,0 +1,198 @@
+name: Oracle Verify & Disposable psql Smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'harness/pgarbor_harness/oracle/**'
+      - 'harness/smoke/**'
+      - '.github/workflows/oracle-verify.yml'
+  schedule:
+    # Weekly drift check against the pinned PostgreSQL 18.6 oracle digest (manual-first).
+    - cron: "17 6 * * 1"
+
+# Strictly read-only token posture: zero secrets, no write/publish permissions, no privileged
+# containers, and strictly loopback-only network bindings.
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  PGARBOR_CONTAINER_RUNTIME: docker
+  PG_IMAGE: docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+  PG_IMAGE_DIGEST: sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+  EXPECTED_FINGERPRINT_SHA256: a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2
+
+jobs:
+  oracle-and-psql-smoke:
+    name: Pinned PG 18.6 Oracle Fingerprint & Disposable psql Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Show repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Install uv
+        run: pipx install uv==0.13.7
+
+      - name: Sync harness environment (frozen)
+        working-directory: harness
+        run: uv sync --frozen
+
+      - name: Start ephemeral pinned PG 18.6 oracle (non-privileged, loopback-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/oracle
+          docker pull "${PG_IMAGE}"
+          docker rm -f pgarbor-harness-pg18 >/dev/null 2>&1 || true
+          # Hardened ephemeral container:
+          #   - --rm (no persistent container or named data volume)
+          #   - --security-opt no-new-privileges (never --privileged)
+          #   - -p 127.0.0.1:54319:5432 (loopback binding only, never 0.0.0.0)
+          docker run -d --rm \
+            --name pgarbor-harness-pg18 \
+            --security-opt no-new-privileges \
+            -p 127.0.0.1:54319:5432 \
+            -e POSTGRES_PASSWORD=oracle \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8" \
+            -e TZ=UTC \
+            --shm-size=256m \
+            "${PG_IMAGE}" \
+            -c TimeZone=UTC \
+            -c "DateStyle=ISO, MDY" \
+            -c IntervalStyle=postgres \
+            -c extra_float_digits=1 \
+            -c autovacuum=off \
+            -c lc_messages=C.UTF-8 \
+            -c max_connections=200 \
+            -c fsync=off \
+            -c synchronous_commit=off \
+            -c full_page_writes=off
+
+      - name: Verify live oracle fingerprint matches recorded tests/expected/** (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd harness
+            # Initialize template DB and verify via Docker-compatible OracleContainer/OraclePool.
+            uv run python - <<'PY'
+          import json
+          from pathlib import Path
+          from pgarbor_harness.oracle.pool import OraclePool
+          from pgarbor_harness.oracle import fingerprint
+
+          pool = OraclePool()
+          try:
+              pool.start()
+              doc, sha = fingerprint.verify_live(pool.container)
+              print(f"live_fingerprint_sha256={sha}")
+              out = Path("..") / "artifacts" / "oracle" / "live-fingerprint.json"
+              out.write_text(json.dumps({"sha256": sha, "fingerprint": doc}, indent=2) + "\n", encoding="utf-8")
+          finally:
+              pool.close()
+          PY
+            uv run python -m pgarbor_harness oracle status --json \
+              | tee "${GITHUB_WORKSPACE}/artifacts/oracle/oracle-status.json"
+            uv run python -m pgarbor_harness oracle fingerprint --json \
+              | tee "${GITHUB_WORKSPACE}/artifacts/oracle/oracle-fingerprint.json"
+          )
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          expected_fp = os.environ["EXPECTED_FINGERPRINT_SHA256"]
+          expected_digest = os.environ["PG_IMAGE_DIGEST"]
+
+          status = json.loads(Path("artifacts/oracle/oracle-status.json").read_text(encoding="utf-8"))
+          fp_doc = json.loads(Path("artifacts/oracle/oracle-fingerprint.json").read_text(encoding="utf-8"))
+
+          assert status.get("ok") is True, f"oracle status not ok: {status}"
+          assert status.get("drift") == [], f"oracle drift detected: {status['drift']}"
+          assert status.get("image_digest") == expected_digest, (
+              f"image_digest mismatch: {status.get('image_digest')} != {expected_digest}"
+          )
+          live_sha = fp_doc.get("sha256")
+          assert live_sha == expected_fp, (
+              f"live oracle fingerprint {live_sha} != recorded {expected_fp}"
+          )
+
+          checked = 0
+          mismatched = []
+          for p in sorted(Path("tests/expected").rglob("*.json")):
+              ref = json.loads(p.read_text(encoding="utf-8")).get("reference") or {}
+              checked += 1
+              if ref.get("fingerprint_sha256") != expected_fp or ref.get("image_digest") != expected_digest:
+                  mismatched.append((str(p), ref))
+
+          assert checked > 0, "no recorded expected files found under tests/expected"
+          assert not mismatched, f"recorded expected fingerprint drift in {len(mismatched)} file(s): {mismatched[:5]}"
+          print(f"Verified live PG 18.6 oracle fingerprint {live_sha} against {checked} recorded expected files.")
+          PY
+
+          # Enforce read-only invariant: CI must never modify tests/expected/**.
+          test -z "$(git status --porcelain tests/expected)"
+
+      - name: Build pgarbor CLI binary
+        run: cargo build --locked -p pgarbor-cli
+
+      - name: Run disposable psql smoke against loopback pgarbor serve
+        shell: bash
+        run: |
+          set -euo pipefail
+          WRAPPER="${RUNNER_TEMP}/psql-disposable"
+          cat > "${WRAPPER}" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec docker run --rm -i \
+            --security-opt no-new-privileges \
+            --network host \
+            docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336 \
+            psql "$@"
+          EOF
+          chmod +x "${WRAPPER}"
+
+          PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor" \
+          PSQL_BIN="${WRAPPER}" \
+            bash harness/smoke/psql_smoke.sh 2>&1 | tee artifacts/oracle/psql-smoke.log
+
+      - name: Run psycopg wire smoke against loopback pgarbor serve
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd harness
+            PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor" \
+              uv run python smoke/wire_smoke.py 2>&1 \
+              | tee "${GITHUB_WORKSPACE}/artifacts/oracle/wire-smoke.log"
+          )
+
+      - name: Stop ephemeral oracle container
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f pgarbor-harness-pg18 >/dev/null 2>&1 || true
+
+      - name: Upload oracle verification and psql smoke receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oracle-verify-receipts
+          path: artifacts/oracle/
+          retention-days: 14

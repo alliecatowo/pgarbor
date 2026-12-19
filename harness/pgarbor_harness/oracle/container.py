@@ -66,7 +66,11 @@ DATA_VOLUME = f"{config.HARNESS_CONTAINER_NAME}-data"
 FORBIDDEN_CONTAINER_NAME = "pgarbor-oracle"
 
 #: podman/docker stderr fragments meaning "no such container" / "no such volume".
-_NO_SUCH_CONTAINER: tuple[str, ...] = ("no such container", "no container with name or id")
+_NO_SUCH_CONTAINER: tuple[str, ...] = (
+    "no such container",
+    "no container with name or id",
+    "no such object",
+)
 _NO_SUCH_VOLUME: tuple[str, ...] = ("no such volume", "no volume with name")
 
 
@@ -81,6 +85,21 @@ def runtime() -> str:
         return config.container_runtime()
     except RuntimeError as e:
         raise OracleError(str(e)) from e
+
+
+def is_docker(rt: Optional[str] = None) -> bool:
+    """True when the selected container CLI is Docker (rather than Podman)."""
+    name = Path(rt if rt is not None else runtime()).name.lower()
+    return name == "docker" or name.startswith("docker.")
+
+
+def _normalize_mount_opts(opts: str, *, docker: bool) -> str:
+    """Drop SELinux ``:Z``/``:z`` mount flags on Docker (unsupported on Docker Desktop/macOS
+    and unnecessary on standard Docker hosts); preserve exact Podman mount options."""
+    if not docker or not opts:
+        return opts
+    parts = [p for p in opts.split(",") if p and p not in ("Z", "z")]
+    return ",".join(parts)
 
 #: Signature of the command runner (injectable for tests): argv -> CompletedProcess.
 #: The optional ``input_text`` keyword carries stdin and is passed only by ``exec_psql``.
@@ -107,16 +126,28 @@ class ContainerSpec:
     data_volume: str = DATA_VOLUME
 
     def run_argv(self) -> list[str]:
-        """Exact ``podman run`` (or docker run) argv per the module docstring (implemented: frozen)."""
-        argv = [runtime(), "run", "-d", "--name", self.name,
-                "-p", f"127.0.0.1:{self.host_port}:5432",
-                "-e", f"POSTGRES_PASSWORD={config.PG_SUPERUSER_PASSWORD}",
-                "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-                "-e", f"POSTGRES_INITDB_ARGS={self.initdb_args}",
-                "-e", "TZ=UTC",
-                "-v", f"{self.data_volume}:/var/lib/postgresql"]
+        """Exact ``podman run`` (or hardened ``docker run``) argv per the module docstring.
+
+        Never exposes ports outside ``127.0.0.1`` and never passes ``--privileged``.
+        Under Docker, adds ``--security-opt no-new-privileges`` and strips SELinux ``:Z``
+        mount flags; under Podman, preserves the exact legacy argv contract.
+        """
+        rt = runtime()
+        docker = is_docker(rt)
+        argv = [rt, "run", "-d", "--name", self.name]
+        if docker:
+            argv += ["--security-opt", "no-new-privileges"]
+        argv += [
+            "-p", f"127.0.0.1:{self.host_port}:5432",
+            "-e", f"POSTGRES_PASSWORD={config.PG_SUPERUSER_PASSWORD}",
+            "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+            "-e", f"POSTGRES_INITDB_ARGS={self.initdb_args}",
+            "-e", "TZ=UTC",
+            "-v", f"{self.data_volume}:/var/lib/postgresql",
+        ]
         for host, cont, opts in self.mounts:
-            argv += ["-v", f"{host}:{cont}:{opts}"]
+            mount_opts = _normalize_mount_opts(opts, docker=docker)
+            argv += ["-v", f"{host}:{cont}:{mount_opts}"] if mount_opts else ["-v", f"{host}:{cont}"]
         argv += ["--shm-size=256m", self.image]
         for k, v in [*self.server_gucs.items(), *PERF_SERVER_FLAGS]:
             argv += ["-c", f"{k}={v}"]
@@ -124,8 +155,10 @@ class ContainerSpec:
 
 
 def regress_mounts(regress_dir: Path, regress_out: Path) -> tuple[tuple[str, str, str], ...]:
-    """Identical-path mounts for the regress suite (implemented)."""
+    """Identical-path mounts for the regress suite (omits SELinux ``,Z`` under Docker)."""
     rd, ro = str(regress_dir.resolve()), str(regress_out.resolve())
+    if is_docker():
+        return ((rd, rd, "ro"), (ro, ro, "rw"))
     return ((rd, rd, "ro,Z"), (ro, ro, "rw,Z"))
 
 
@@ -176,10 +209,60 @@ class OracleContainer:
         return any(n in err for n in needles)
 
     def _create(self) -> None:
-        """Pull the pinned image if it is absent locally, then ``podman run`` the spec."""
-        if self._run([runtime(), "image", "exists", self.spec.image]).returncode != 0:
-            self._require_ok(self._run([runtime(), "pull", self.spec.image]), "podman pull")
-        self._require_ok(self._run(self.spec.run_argv()), "podman run")
+        """Pull the pinned image if it is absent locally, then run the spec.
+
+        Docker lacks Podman's ``image exists`` subcommand, so Docker checks local image
+        presence with ``docker image inspect <image>``.
+        """
+        rt = runtime()
+        check_argv = (
+            [rt, "image", "inspect", self.spec.image]
+            if is_docker(rt)
+            else [rt, "image", "exists", self.spec.image]
+        )
+        if self._run(check_argv).returncode != 0:
+            self._require_ok(self._run([rt, "pull", self.spec.image]), f"{rt} pull")
+        self._require_ok(self._run(self.spec.run_argv()), f"{rt} run")
+
+    def _extract_image_digest(self, obj: dict) -> Optional[str]:
+        """Return the container image's verified ``sha256:...`` digest.
+
+        Podman provides ``ImageDigest`` directly on ``container inspect``. Docker omits
+        ``ImageDigest`` and stores the local image ID in ``Image``; in that case inspect
+        the image and extract the digest from ``RepoDigests`` (or Podman ``Digest``).
+        """
+        digest = obj.get("ImageDigest")
+        if isinstance(digest, str) and digest:
+            return digest
+        image_ref = obj.get("Image")
+        if not isinstance(image_ref, str) or not image_ref:
+            return None
+        proc = self._run([runtime(), "image", "inspect", image_ref])
+        if proc.returncode != 0:
+            return None
+        try:
+            img_data = json.loads(proc.stdout or "")
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(img_data, list) or not img_data or not isinstance(img_data[0], dict):
+            return None
+        img_obj = img_data[0]
+        repo_digests = img_obj.get("RepoDigests") or []
+        digests: list[str] = []
+        if isinstance(repo_digests, list):
+            for entry in repo_digests:
+                if isinstance(entry, str) and "@" in entry:
+                    _, candidate = entry.rsplit("@", 1)
+                    if candidate.startswith("sha256:"):
+                        digests.append(candidate)
+        if digests:
+            if config.PG_IMAGE_DIGEST in digests:
+                return config.PG_IMAGE_DIGEST
+            return digests[0]
+        img_digest = img_obj.get("Digest")
+        if isinstance(img_digest, str) and img_digest.startswith("sha256:"):
+            return img_digest
+        return None
 
     def _probe(self) -> bool:
         """One readiness probe: pg_isready over TCP, then SELECT 1 over TCP, both inside the
@@ -229,11 +312,11 @@ class OracleContainer:
                 host_port = None
         mounts = tuple(m["Destination"] for m in (obj.get("Mounts") or [])
                        if isinstance(m, dict) and isinstance(m.get("Destination"), str))
-        digest = obj.get("ImageDigest")
+        digest = self._extract_image_digest(obj)
         return ContainerStatus(
             exists=True,
             running=bool(state.get("Running")),
-            image_digest=digest if isinstance(digest, str) else None,
+            image_digest=digest,
             host_port=host_port,
             mounts=mounts,
             raw_inspect=obj,

@@ -1,0 +1,281 @@
+name: WASM demo and embedded corpus
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/**'
+      - 'include/**'
+      - 'bindings/**'
+      - 'demo/**'
+      - 'harness/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'include/**'
+      - 'bindings/**'
+      - 'demo/**'
+      - 'harness/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+# Strictly read-only token posture: no secrets, no package publishing, no privileged containers,
+# and no non-loopback network listeners.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  wasm-demo:
+    name: WASM demo build & Node smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Show repository toolchain
+        run: rustup show active-toolchain
+      - name: Add the wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Install pinned wasm-bindgen-cli 0.2.129
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! wasm-bindgen --version 2>/dev/null | grep -q '0\.2\.129'; then
+            cargo install wasm-bindgen-cli --version 0.2.129 --locked
+          fi
+          wasm-bindgen --version
+
+      - name: Build WASM demo and run Node smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh demo/build.sh
+          node demo/test-node.mjs
+
+      - name: Record WASM size and SHA-256 receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/wasm
+          {
+            echo "git_sha=${GITHUB_SHA}"
+            echo "wasm_bindgen=$(wasm-bindgen --version)"
+            echo "node=$(node --version)"
+            echo "wasm_bytes=$(wc -c < demo/web/pkg/pgarbor_wasm_bg.wasm)"
+            ls -la demo/web/pkg
+            sha256sum demo/web/pkg/pgarbor_wasm_bg.wasm demo/web/pkg/pgarbor_wasm.js
+          } | tee artifacts/wasm/wasm-receipt.txt
+
+      - name: Upload WASM receipt artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wasm-demo-receipt
+          path: artifacts/wasm/wasm-receipt.txt
+          retention-days: 14
+
+  harness-offline:
+    name: Offline harness & embedded differential gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Show repository toolchain
+        run: rustup show active-toolchain
+
+      - name: Install uv
+        run: pipx install uv==0.13.7
+
+      - name: Python binding tests against the built libpgarbor_ffi
+        run: |
+          set -euo pipefail
+          cargo build --locked -p pgarbor-ffi
+          cd bindings/python
+          PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" uv run --no-project --with pytest python -m pytest tests -v
+
+      - name: Sync harness environment (frozen)
+        working-directory: harness
+        run: uv sync --frozen
+
+      - name: Run harness selftest, corpus validation, and pytest
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python -m pgarbor_harness selftest
+          uv run python -m pgarbor_harness cases validate
+          uv run pytest -o addopts="" -v
+
+      - name: Build embedded_case differential runner binary
+        run: cargo build --locked -p pgarbor-cli --example embedded_case
+
+      - name: Run embedded differential corpus and enforce safety/floor gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/artifacts/embedded-ci"
+          rm -rf "${OUT_DIR}"
+
+          # pgarbor_harness.runner.embedded exits 0 only when 100% of selected cases PASS;
+          # exit 1 means non-PASS cases remain (expected during pre-alpha) while the run
+          # itself completed. Any other non-zero exit code is a runner failure.
+          set +e
+          (
+            cd harness
+            uv run python -m pgarbor_harness.runner.embedded \
+              --binary "${GITHUB_WORKSPACE}/target/debug/examples/embedded_case" \
+              --out "${OUT_DIR}" \
+              --jobs 4 \
+              --timeout 60
+          )
+          EMBED_RC=$?
+          set -e
+
+          if [ "${EMBED_RC}" -ne 0 ] && [ "${EMBED_RC}" -ne 1 ]; then
+            echo "ERROR: embedded runner exited unexpectedly with code ${EMBED_RC}" >&2
+            exit "${EMBED_RC}"
+          fi
+
+          python3 - "${OUT_DIR}" "${EMBED_RC}" <<'PY'
+          import json
+          import os
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          embed_rc = int(sys.argv[2])
+          summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+          records = [
+              json.loads(line)
+              for line in (out_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+
+          counts = Counter(r["outcome"] for r in records)
+          outcome_by_case = {r["case_id"]: r["outcome"] for r in records}
+          xx_unexpected_transcript = Counter()
+          xx_expected_pass_transcript = Counter()
+          xx_unexpected_cases = []
+          xx_expected_pass_cases = []
+          xx_bridge = Counter()
+          for record in records:
+              case_id = record["case_id"]
+              outcome = outcome_by_case[case_id]
+              tpath = out_dir / "transcripts" / f"{case_id}.json"
+              if tpath.is_file():
+                  tr = json.loads(tpath.read_text(encoding="utf-8"))
+                  case_xx = []
+                  for step in tr.get("setup", []) + tr.get("steps", []):
+                      for result in step.get("results", []):
+                          err = result.get("error") or {}
+                          code = err.get("sqlstate", "")
+                          if isinstance(code, str) and code.startswith("XX"):
+                              case_xx.append(code)
+                  if case_xx:
+                      if outcome == "PASS":
+                          xx_expected_pass_transcript.update(case_xx)
+                          xx_expected_pass_cases.append(case_id)
+                      else:
+                          xx_unexpected_transcript.update(case_xx)
+                          xx_unexpected_cases.append(case_id)
+              bridge_err = record.get("bridge_error")
+              if isinstance(bridge_err, dict):
+                  code = bridge_err.get("sqlstate", "")
+                  if isinstance(code, str) and code.startswith("XX"):
+                      xx_bridge[code] += 1
+
+          gate = {
+              "runner_exit_code": embed_rc,
+              "selected": summary["selected"],
+              "invalid_files": summary["invalid_files"],
+              "elapsed_seconds": summary["elapsed_seconds"],
+              "binary_sha256": summary["binary_sha256"],
+              "outcomes": dict(sorted(counts.items())),
+              "pass_rate_selected_pct": round(100.0 * counts["PASS"] / max(summary["selected"], 1), 2),
+              "unexpected_target_xx_transcript_errors": dict(sorted(xx_unexpected_transcript.items())),
+              "unexpected_target_xx_cases": sorted(xx_unexpected_cases),
+              "expected_pass_xx_transcript_errors": dict(sorted(xx_expected_pass_transcript.items())),
+              "expected_pass_xx_cases": sorted(xx_expected_pass_cases),
+              "target_xx_bridge_errors": dict(sorted(xx_bridge.items())),
+          }
+          (out_dir / "gate-summary.json").write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(gate, indent=2))
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("### Embedded Differential Gate\n\n")
+                  fh.write(f"- Selected: `{gate['selected']}` (runner exit `{embed_rc}`; exit 1 means non-PASS cases remain)\n")
+                  fh.write(f"- PASS: `{counts['PASS']}` (`{gate['pass_rate_selected_pct']}%`, floor `>= 3400`)\n")
+                  fh.write(f"- MISMATCH: `{counts['MISMATCH']}`, UNSUPPORTED: `{counts['UNSUPPORTED']}`\n")
+                  fh.write(f"- CRASH: `{counts['CRASH']}`, CORRUPTION: `{counts['CORRUPTION']}`, HANG: `{counts['HANG']}`, UNEXPECTED_ACCEPTANCE: `{counts['UNEXPECTED_ACCEPTANCE']}`\n")
+                  fh.write(
+                      f"- Unexpected (non-PASS) target XX-class errors: "
+                      f"transcript=`{sum(xx_unexpected_transcript.values())}`, bridge=`{sum(xx_bridge.values())}`\n"
+                  )
+                  fh.write(
+                      f"- Expected (PG 18.6-matched PASS) XX-class errors (informational): "
+                      f"`{sum(xx_expected_pass_transcript.values())}` across `{len(xx_expected_pass_cases)}` PASS case(s)\n"
+                  )
+
+          failures = []
+          if summary["invalid_files"] != 0:
+              failures.append(f"invalid_files={summary['invalid_files']} (expected 0)")
+          for forbidden in ("CRASH", "CORRUPTION", "HANG", "UNEXPECTED_ACCEPTANCE"):
+              if counts[forbidden] != 0:
+                  failures.append(f"{forbidden}={counts[forbidden]} (expected 0)")
+          if sum(xx_unexpected_transcript.values()) != 0 or sum(xx_bridge.values()) != 0:
+              failures.append(
+                  f"unexpected (non-PASS) target XX-class errors detected: "
+                  f"transcript={dict(xx_unexpected_transcript)} ({sorted(xx_unexpected_cases)[:10]}), "
+                  f"bridge={dict(xx_bridge)}"
+              )
+          if counts["PASS"] < 3400:
+              failures.append(f"PASS={counts['PASS']} below required floor 3400")
+
+          if failures:
+              for msg in failures:
+                  print(f"GATE FAILURE: {msg}", file=sys.stderr)
+              sys.exit(1)
+          print("Embedded differential gate PASSED.")
+          PY
+
+      - name: Upload embedded differential summary artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: embedded-differential-summary
+          path: |
+            artifacts/embedded-ci/summary.json
+            artifacts/embedded-ci/gate-summary.json
+            artifacts/embedded-ci/results.jsonl
+          retention-days: 14

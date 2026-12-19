@@ -9,13 +9,21 @@ const { default: init, exec, version } = await import(join(dir, 'pgarbor_wasm.js
 await init({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
 
 const run = (sql) => JSON.parse(exec(sql));
-console.log('engine', version());
+const ver = version();
+console.log('engine', ver);
+assert.strictEqual(ver, '18.6');
+
 let r = run('SELECT 1 AS one');
+assert.strictEqual(r.ok, true);
 assert.deepStrictEqual(r.results[0].rows, [['1']]);
+
 assert.ok(run('CREATE TABLE t(id int primary key, n text)').ok);
 assert.strictEqual(run("INSERT INTO t VALUES (1,'a'),(2,NULL)").results[0].tag, 'INSERT 0 2');
+
 r = run('SELECT id, n FROM t ORDER BY id');
+assert.strictEqual(r.ok, true);
 assert.deepStrictEqual(r.results[0].rows, [['1', 'a'], ['2', null]]);
+
 r = run("INSERT INTO t VALUES (1,'dup')");
 assert.strictEqual(r.ok, false);
 assert.strictEqual(r.error.sqlstate, '23505');
@@ -24,4 +32,12 @@ assert.strictEqual(run('SELECT count(*) FROM t').results[0].rows[0][0], '2');
 const role = run("CREATE ROLE wasm_fixture PASSWORD 'demo-only-fixture'");
 assert.ok(role.ok, role.error?.message);
 assert.strictEqual(role.results[0].tag, 'CREATE ROLE');
+
+r = run('SELEC 1');
+assert.strictEqual(r.ok, false);
+assert.strictEqual(r.error.sqlstate, '42601');
+r = run('SELECT count(*) FROM t');
+assert.strictEqual(r.ok, true);
+assert.strictEqual(r.results[0].rows[0][0], '2');
+
 console.log('wasm node smoke OK');

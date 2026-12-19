@@ -84,10 +84,16 @@ class Target(Protocol):  # CONTRACT
 
 
 def has_capabilities(target: Target, required: list[str]) -> list[str]:
-    """Return the required capabilities the target lacks ("*" grants all) (implemented)."""
+    """Return the required capabilities the target lacks.
+
+    ``"*"`` grants every capability except those explicitly excluded via ``"-<name>"``
+    entries in ``target.capabilities()``. When ``"*"`` is absent, ``target.capabilities()``
+    acts as an explicit allow-list.
+    """
     caps = target.capabilities()
     if "*" in caps:
-        return []
+        excluded = {c[1:] for c in caps if c.startswith("-") and len(c) > 1}
+        return [c for c in required if c in excluded]
     return [c for c in required if c not in caps]
 
 
@@ -346,11 +352,14 @@ class PgarborTarget:
         self._live: dict[str, CaseEnv] = {}   #: unreleased cases, keyed by case db name
 
     def capabilities(self) -> frozenset[str]:
-        """``{"*"}`` when nothing is missing, else ALL_KNOWN_CAPABILITIES minus the missing
-        ones (implemented)."""
+        """``{"*"}`` when nothing is missing, else ``{"*"}`` with ``"-<name>"`` exclusions
+        for each entry in ``missing_capabilities`` (preserving wildcard semantics across the
+        full corpus without collapsing ``"*"`` into ``ALL_KNOWN_CAPABILITIES``)."""
         if not self.missing_capabilities:
             return frozenset({"*"})
-        return ALL_KNOWN_CAPABILITIES - self.missing_capabilities
+        if "*" in self.missing_capabilities:
+            return frozenset()
+        return frozenset({"*", *(f"-{cap.lstrip('-')}" for cap in self.missing_capabilities if cap)})
 
     def start(self) -> None:
         """mkdir work_dir; check the binary exists and is executable (TargetStartError)."""
@@ -561,11 +570,14 @@ class DsnTarget:
         self._started = False
 
     def capabilities(self) -> frozenset[str]:
-        """The configured capabilities. ``"*"`` expands to every known capability except
-        ``server-restart``: this adapter cannot restart the server, so restart cases must be
-        BLOCKED unless the caller lists the capability explicitly."""
+        """The configured capabilities. ``"*"`` grants every capability except
+        ``server-restart`` (encoded as ``"-server-restart"``): this adapter cannot restart
+        the server, so restart cases must be BLOCKED unless the caller lists
+        ``server-restart`` explicitly."""
         if "*" in self._caps:
-            return ALL_KNOWN_CAPABILITIES - {"server-restart"}
+            if "server-restart" in self._caps:
+                return self._caps
+            return self._caps | frozenset({"-server-restart"})
         return self._caps
 
     def start(self) -> None:
@@ -670,7 +682,9 @@ class DsnTarget:
                         raise
 
 
-#: Every capability name used by the corpus. Adding one is a harness amendment.
+#: Legacy baseline capability subset retained for backward compatibility.
+#: Wildcard (``"*"``) targets use ``"-<name>"`` exclusions in ``has_capabilities`` rather
+#: than expanding against this subset, because the corpus defines 400+ capability names.
 ALL_KNOWN_CAPABILITIES: frozenset[str] = frozenset({
     "create-table", "insert", "select", "update", "delete", "transactions", "savepoints",
     "multi-session", "extended-protocol", "copy", "server-restart", "sequences", "indexes",
