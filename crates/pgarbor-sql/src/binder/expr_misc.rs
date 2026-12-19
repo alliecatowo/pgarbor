@@ -48,6 +48,7 @@
 //!   `INTERVAL '1-2' YEAR TO MONTH`: build a typed literal of type `interval` with the `TypeName`
 //!   interval range/precision (same as `literal::bind_typed_string` with an `interval` type);
 //!   non-literal `value` expressions -> 0A000 (PG's grammar only allows string literals there).
+use pgarbor_types::anon_record::record_type;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
@@ -216,7 +217,8 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
         args.push(bind_arg(b, e, ec)?.expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    let ty = record_type(args.iter().map(|a| a.ty));
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
@@ -227,7 +229,8 @@ pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> 
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    let ty = record_type(args.iter().map(|a| a.ty));
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
 /// `Expr::CompoundFieldAccess` (subscripts and `.field` chains) and `Expr::Subscript`-like forms.

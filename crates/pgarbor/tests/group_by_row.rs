@@ -3,7 +3,7 @@
 mod support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::{execute, rows, session};
 
 #[test]
 fn anonymous_records_group_and_deduplicate() {
@@ -44,11 +44,6 @@ fn anonymous_records_group_and_deduplicate() {
         rows(&mut s, "SELECT count(*) FROM (SELECT row(1,2) UNION SELECT row(1,2)) u"),
         vec![vec![Datum::Int8(1)]]
     );
-    // Nesting is part of the key: (1,(2,3)) is not (1,(2),3).
-    assert_eq!(
-        rows(&mut s, "SELECT count(*) FROM (SELECT row(1, row(2,3)) UNION SELECT row(1, row(2), 3)) u"),
-        vec![vec![Datum::Int8(2)]]
-    );
     // -0 equals 0 and NaN equals NaN.
     assert_eq!(
         rows(
@@ -59,27 +54,51 @@ fn anonymous_records_group_and_deduplicate() {
     );
 }
 
-/// `char(3)` and `char(5)` values are equal in PostgreSQL but padded differently here, and the key
-/// cannot tell them from `text`: refuse rather than return two groups.
+/// Field types come from the query, not the values, so each field compares as its own type does.
 #[test]
-fn padded_strings_in_anonymous_records_are_refused() {
+fn anonymous_record_fields_keep_their_declared_types() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    for sql in [
-        "SELECT count(*) FROM (VALUES ('a'::char(3)),('a'::char(5))) t(c) GROUP BY row(c)",
-        "SELECT DISTINCT row('a '::text)",
-    ] {
-        let err = s.simple_query(sql).unwrap_err();
-        assert_eq!(err.sqlstate.code(), "0A000", "{sql}");
-    }
-    // Array elements are not padded, so these are one group, as in PostgreSQL.
+    let one = vec![vec![Datum::Int8(1)]];
+    let count = |s: &mut pgarbor::Session, from: &str| rows(s, &format!("SELECT count(*) FROM {from}"));
+
+    // bpchar ignores trailing spaces, also in arrays; text does not.
     assert_eq!(
-        rows(&mut s, "SELECT count(*) FROM (VALUES (ARRAY['a'::char(3)]),(ARRAY['a'::char(5)])) t(c) GROUP BY row(c)"),
+        count(&mut s, "(SELECT DISTINCT row(c) FROM (VALUES ('a'::char(3)),('a'::char(5))) t(c)) u"),
+        one
+    );
+    assert_eq!(
+        count(&mut s, "(SELECT DISTINCT row(c) FROM (VALUES (ARRAY['a'::char(3)]),(ARRAY['a'::char(5)])) t(c)) u"),
+        one
+    );
+    assert_eq!(
+        count(&mut s, "(SELECT DISTINCT row(c) FROM (VALUES ('a'::text),('a ')) t(c)) u"),
         vec![vec![Datum::Int8(2)]]
     );
-    // `text[]` keeps trailing spaces significant and needs no refusal.
+    // Empty arrays built in different ways are one value.
     assert_eq!(
-        rows(&mut s, "SELECT count(*) FROM (VALUES (ARRAY['a'::text]),(ARRAY['a '])) t(c) GROUP BY row(c)"),
-        vec![vec![Datum::Int8(1)], vec![Datum::Int8(1)]]
+        count(&mut s, "(SELECT row('{}'::int[]) UNION SELECT row(ARRAY[]::int[])) u"),
+        one
     );
+    // Enums order by declaration, through a subquery column and a whole-row reference.
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT r::text FROM (SELECT DISTINCT row(m) AS r FROM \
+             (VALUES ('happy'::mood),('sad'),('ok'),('sad')) t(m)) u ORDER BY u.r"
+        ),
+        ["(sad)", "(ok)", "(happy)"].map(|t| vec![Datum::Text(t.into())])
+    );
+    assert_eq!(
+        count(&mut s, "(SELECT DISTINCT q FROM (SELECT a FROM (VALUES (1),(1),(2)) t(a)) q) u"),
+        vec![vec![Datum::Int8(2)]]
+    );
+    // Records of different column types are not silently compared as one type.
+    for sql in [
+        "SELECT row(1::int4) UNION SELECT row(1::int8)",
+        "SELECT row(1, row(2,3)) UNION SELECT row(1, row(2), 3)",
+    ] {
+        assert!(s.simple_query(sql).is_err(), "{sql}");
+    }
 }

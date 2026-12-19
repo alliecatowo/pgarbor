@@ -117,6 +117,9 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
+            if o.ty.oid == pgarbor_types::oids::RECORD && o.ty != i.ty {
+                return Err(PgError::unimplemented("TYP-50", "joining records of different column types"));
+            }
             key_cols.push(KeyColumn::asc(o.ty));
         }
         Ok(HashJoinOp {

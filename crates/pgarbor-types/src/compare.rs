@@ -31,6 +31,9 @@
 //! `src/common/hashfn.c` (`hash_bytes`, `hash_bytes_uint32`, extended 64-bit variants) exactly.
 //! Oracle fixtures: `hashint4(1)` = -1905060026, `hashint8(1)` = -1905060026, `hashtext('abc')` =
 //! -785388649, `hashint4extended(1, 0)` = -3670598878359251130, `hashfloat8(0.0)` = `hashfloat8(-0.0)` = 0.
+use std::sync::Arc;
+
+use crate::anon_record;
 use crate::array::Array;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
@@ -77,6 +80,7 @@ enum Kind {
     Composite(Oid),
     /// Anonymous `record`: field types are inferred from the runtime values.
     Record,
+    Anonymous(Arc<[TypeId]>),
     Unsupported(String),
 }
 
@@ -102,9 +106,17 @@ impl Kind {
             Kind::Oid => "Oid",
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
-            Kind::Composite(_) | Kind::Record => "Record",
+            Kind::Composite(_) | Kind::Record | Kind::Anonymous(_) => "Record",
             Kind::Unsupported(_) => "unsupported",
         }
+    }
+}
+
+/// [`classify`], knowing the field types of an anonymous record when its typmod names them.
+fn classify_type(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
+    match anon_record::field_types(ty) {
+        Some(fields) => Ok(Kind::Anonymous(fields)),
+        None => classify(env, ty.oid),
     }
 }
 
@@ -367,6 +379,20 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         }
         return Ok(Ordering::Equal);
     }
+    if let Kind::Anonymous(types) = kind {
+        if types.len() == x.len() && x.len() == y.len() {
+            for ((ty, a), b) in types.iter().zip(x).zip(y) {
+                if a.is_null() && b.is_null() {
+                    continue;
+                }
+                let o = cmp_nullable(env, &classify_type(env, *ty)?, a, b, eq)?;
+                if o != Ordering::Equal {
+                    return Ok(o);
+                }
+            }
+            return Ok(Ordering::Equal);
+        }
+    }
     if x.len() != y.len() {
         return Err(PgError::new(
             SqlState::DATATYPE_MISMATCH,
@@ -395,7 +421,7 @@ pub fn cmp_datums(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result
         (false, true) => return Ok(Ordering::Less),
         (false, false) => {}
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = classify_type(env, ty)?;
     cmp_kind(env, &kind, a, b, false)
 }
 
@@ -420,7 +446,7 @@ pub fn sql_eq(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result<Opt
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = classify_type(env, ty)?;
     Ok(Some(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal))
 }
 
@@ -432,7 +458,7 @@ pub fn not_distinct(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Resu
         (true, false) | (false, true) => return Ok(false),
         (false, false) => {}
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = classify_type(env, ty)?;
     Ok(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal)
 }
 
@@ -605,7 +631,7 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
         state.write_u8(0);
         return Ok(());
     }
-    let kind = classify(env, ty.oid)?;
+    let kind = classify_type(env, ty)?;
     state.write_u8(1);
     hash_kind(env, &kind, d, state)
 }
@@ -633,7 +659,7 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
 /// True if values of `ty` can be ordered (default btree opclass exists: false for json, xml, point...).
 // CONTRACT
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    let kind = classify(env, ty.oid)?;
+    let kind = classify_type(env, ty)?;
     kind_orderable(env, &kind)
 }
 

@@ -42,6 +42,7 @@
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
+use pgarbor_types::anon_record::record_type;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
 
@@ -727,7 +728,10 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
             }
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
-        let ty = whole_row_type(b, entry, pos)?;
+        let ty = match whole_row_type(b, entry, pos)? {
+            TypeId::RECORD => record_type(item.columns.iter().filter(|c| !c.dropped).map(|c| c.expr.ty)),
+            ty => ty,
+        };
         let (expr, origin) = match &entry.kind {
             RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {
                 (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table: *oid, attnum: 0 }))
