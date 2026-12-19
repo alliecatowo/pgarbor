@@ -110,7 +110,7 @@ fn savepoint_rollback_and_abort_forget_role_attribute_changes() {
     for sql in ["BEGIN", "RESET ROLE", "SAVEPOINT s1", "ALTER ROLE a SUPERUSER", "SET ROLE a", "ROLLBACK TO s1"] {
         execute(&mut s, sql);
     }
-    // The savepoint restored the role to none; select it again and keep the block open.
+    // The savepoint restored the role to none; select it again before committing.
     execute(&mut s, "SET ROLE a");
     execute(&mut s, "COMMIT");
     let err = s.simple_query("SET session_replication_role = replica").expect_err("a is not a superuser");
@@ -131,4 +131,24 @@ fn a_restored_role_that_no_longer_exists_grants_nothing() {
     assert_eq!(err.sqlstate.code(), "42501");
     execute(&mut s, "RESET ROLE");
     execute(&mut s, "SELECT * FROM secret");
+}
+
+#[test]
+fn a_role_whose_slot_did_not_change_survives_a_concurrent_rename() {
+    let (db, mut s, boot) = setup();
+    execute(&mut s, "GRANT b TO a");
+    execute(&mut s, "SET SESSION AUTHORIZATION a");
+    // Commit that changes only the role slot, then an abort that changes neither.
+    for (end, renamed) in [("COMMIT", "a2"), ("ROLLBACK", "a3")] {
+        execute(&mut s, "BEGIN");
+        if end == "COMMIT" {
+            execute(&mut s, "SET LOCAL ROLE b");
+        }
+        let old = identity(&mut s).0;
+        execute(&mut session(&db, "main"), &format!("ALTER ROLE {old} RENAME TO {renamed}"));
+        execute(&mut s, end);
+        assert_eq!(identity(&mut s), pair(renamed, renamed));
+    }
+    execute(&mut s, "RESET SESSION AUTHORIZATION");
+    assert_eq!(identity(&mut s), pair(&boot, &boot));
 }

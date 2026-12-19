@@ -236,9 +236,10 @@ impl Session {
     /// Re-derive the identity fields from the transactional `session_authorization` and `role` GUC slots.
     /// The GUC stack reverts those slots when a transaction or savepoint ends, but `user_oid`,
     /// `session_user_oid`, `is_superuser` and the cached env are plain fields that do not revert, so
-    /// unwinds call this. `adopt_slots` is false when the slots did not change: the identity stays
-    /// and only what the catalog says about it is read again.
-    pub(crate) fn sync_identity(&mut self, adopt_slots: bool) -> Result<()> {
+    /// unwinds call this. A role is looked up by name only when its own slot changed; otherwise it
+    /// keeps its OID (so a concurrent rename does not matter, as in PostgreSQL) and only what the
+    /// catalog says about it is read again.
+    pub(crate) fn sync_identity(&mut self, session_changed: bool, role_changed: bool) -> Result<()> {
         let session_name = self.guc.show("session_authorization")?;
         let role_name = self.guc.show("role")?;
         // With no transaction left the cached env still shows the ended one, including catalog
@@ -255,13 +256,13 @@ impl Session {
         // A restored role that was dropped or renamed meanwhile resolves to no role at all: no
         // privileges, rather than those of the identity being discarded.
         let resolve = |name: &str| env.snapshot().role_by_name(name).map_or(0, |r| r.oid);
-        let session_oid = if adopt_slots { resolve(&session_name) } else { self.session_user_oid };
-        let current = if !adopt_slots {
-            self.user_oid
-        } else if role_name == "none" {
+        let session_oid = if session_changed { resolve(&session_name) } else { self.session_user_oid };
+        let current = if role_name == "none" {
             session_oid
-        } else {
+        } else if role_changed {
             resolve(&role_name)
+        } else {
+            self.user_oid
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);

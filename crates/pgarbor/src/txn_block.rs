@@ -230,9 +230,9 @@ impl Session {
         let before = identity(&self.guc);
         // The unwind comes first: nothing may keep transaction-local settings alive.
         unwind(&self.guc)?;
-        let changed = identity(&self.guc)? != before?;
-        if changed || aborting {
-            self.sync_identity(changed)?;
+        let (before, after) = (before?, identity(&self.guc)?);
+        if before != after || aborting {
+            self.sync_identity(before.0 != after.0, before.1 != after.1)?;
         }
         Ok(())
     }
