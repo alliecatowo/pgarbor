@@ -229,13 +229,14 @@ impl Session {
     fn revert_identity_with(&mut self, discarded_writes: bool, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
         let before = identity_slots(&self.guc);
         // The unwind comes first: nothing may keep transaction-local settings alive.
-        unwind(&self.guc)?;
+        // A partly failed unwind may still have restored slots, so the identity follows either way.
+        let unwound = unwind(&self.guc);
         if (discarded_writes || identity_slots(&self.guc).ok() != before.ok()) && self.sync_identity().is_err() {
             // The transaction has already ended, so this cannot fail it. The identity is restored
             // and `is_superuser` is off; the next statement builds a fresh env.
             self.env = None;
         }
-        Ok(())
+        unwound
     }
 
     /// Characteristics of a block chained from a failed one: the abort already reverted the
