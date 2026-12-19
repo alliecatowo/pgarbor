@@ -42,9 +42,11 @@
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
 //!   `env.composite_fields` types.
-//! - anonymous record: each field is NULL (`0xFF`), or `0x80`, the u32 BE type OID implied by the
-//!   value, then the body. Equal rows encode equally; only hashing relies on it (no index can hold a
-//!   pseudo-type), so the order of enum labels is not preserved.
+//! - anonymous record: the field count as u32 BE (so nested records stay delimited), then each field:
+//!   NULL (`0xFF`), or `0x80`, the u32 BE type OID implied by the
+//!   value, then an array flag and the body. Only hashing relies on it (no index can hold a
+//!   pseudo-type), so the order of enum labels is not preserved. Every string is encoded as text, so
+//!   `bpchar` fields that differ only in trailing padding stay distinct (PostgreSQL merges them).
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::array::Array;
@@ -424,6 +426,7 @@ fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<
 
 /// The fields of an anonymous record carry no declared types: take each from its value.
 fn put_anonymous_record(env: &dyn TypeEnv, fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
+    out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
     for v in fields {
         let oid = match v {
             Datum::Null => {

@@ -44,4 +44,17 @@ fn anonymous_records_group_and_deduplicate() {
         rows(&mut s, "SELECT count(*) FROM (SELECT row(1,2) UNION SELECT row(1,2)) u"),
         vec![vec![Datum::Int8(1)]]
     );
+    // Nesting is part of the key: (1,(2,3)) is not (1,(2),3).
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM (SELECT row(1, row(2,3)) UNION SELECT row(1, row(2), 3)) u"),
+        vec![vec![Datum::Int8(2)]]
+    );
+    // -0 equals 0 and NaN equals NaN.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM (VALUES ('0'::float8), ('-0'), ('NaN'), ('NaN')) t(f) GROUP BY row(f) ORDER BY row(f)"
+        ),
+        vec![vec![Datum::Int8(2)], vec![Datum::Int8(2)]]
+    );
 }
