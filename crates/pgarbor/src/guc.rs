@@ -270,6 +270,22 @@ impl GucTable {
         Ok(value)
     }
 
+    /// `set_config()` and saved settings: `text` is the whole stored value (PG takes it verbatim), so
+    /// a list such as `a, b` is not quoted as one element the way a `SET` value would be.
+    fn set_text(&self, name: &str, text: &str, scope: GucScope) -> Result<String> {
+        if is_placeholder_name(name) {
+            return self.set(name, &[text.to_string()], scope);
+        }
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        let def = inner.slots[idx].def;
+        check_settable(inner, def, false)?;
+        let value = validate_value(def, &inner.slots[idx].value, text)?;
+        assign(inner, idx, value.clone(), GucSource::Session, scope);
+        Ok(value)
+    }
+
     /// `RESET name` / `SET name TO DEFAULT`.
     pub fn reset(&self, name: &str, scope: GucScope) -> Result<String> {
         let mut guard = self.inner.borrow_mut();
@@ -461,7 +477,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         self.show(name).ok()
     }
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
-        GucTable::set(self, name, &[value.to_string()], if is_local { GucScope::Local } else { GucScope::Session })
+        self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.setting_rows()

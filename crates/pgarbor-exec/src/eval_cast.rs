@@ -358,8 +358,9 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
 /// Parse and bind one stored CHECK text whose `VALUE` is a column of type `base`, then rewrite it to
 /// read the value from `InputRef(0)`.
 fn bind_domain_check(se: &SessionEnv, base: TypeId, sql: &str) -> Result<BoundExpr> {
+    let env = se.stored_text_env();
     let ctx = BindContext {
-        env: &se.env,
+        env: &env,
         session: BindSession { database: EngineServices::database_name(se.services) },
         io_config: se.io.clone(),
         statement_timestamp: se.statement_ts,

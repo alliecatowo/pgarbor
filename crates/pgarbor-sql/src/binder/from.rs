@@ -434,6 +434,8 @@ fn expand_view(
         );
         return Err(at(e, pos));
     }
+    // Inside another stored query (matview refresh), this view's names are its own dependencies.
+    let _stored = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
     let raw = parser::parse_one(&view.query.sql).map_err(stored_text_error)?;
     let query: &Query = match raw.as_ast() {
         Some(Statement::Query(q)) => &**q,

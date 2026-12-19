@@ -163,6 +163,10 @@ pub struct SessionEnv<'a> {
     /// Catalog snapshot + search_path + users at statement start. DDL replaces the snapshot
     /// (`env = env.with_snapshot(..)`) so later steps of the same statement see its own changes.
     pub env: CatalogEnv,
+    /// While a maintenance operation restricts `env`'s search_path: the env that catalog-stored
+    /// expression TEXT (defaults, index expressions, domain checks) still binds with, because its
+    /// unqualified names were written relative to a session path (`stored_text_env`).
+    pub stored_env: Option<CatalogEnv>,
     /// Output-affecting GUCs (DateStyle, IntervalStyle, TimeZone, extra_float_digits, bytea_output).
     pub io: IoConfig,
     pub guc: &'a dyn GucAccess,
@@ -194,6 +198,7 @@ impl<'a> SessionEnv<'a> {
     ) -> SessionEnv<'a> {
         SessionEnv {
             env,
+            stored_env: None,
             io,
             guc,
             services,
@@ -204,6 +209,14 @@ impl<'a> SessionEnv<'a> {
             rng,
             notices: RefCell::new(Vec::new()),
             options: ExecOptions::default(),
+        }
+    }
+
+    /// Env for binding catalog-stored expression text (current snapshot).
+    pub fn stored_text_env(&self) -> CatalogEnv {
+        match &self.stored_env {
+            Some(env) => env.with_snapshot(self.env.snapshot().clone()),
+            None => self.env.clone(),
         }
     }
 

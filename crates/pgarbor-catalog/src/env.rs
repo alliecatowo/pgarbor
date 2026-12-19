@@ -18,6 +18,8 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// Set while re-binding stored query text (`stored_names`).
+    pub(crate) stored: Option<crate::stored_names::Frames>,
 }
 
 impl CatalogEnv {
@@ -38,6 +40,7 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            stored: None,
         }
     }
 
@@ -51,6 +54,23 @@ impl CatalogEnv {
     /// on every namespace invalidation; pgarbor does it per statement in the session layer).
     pub fn with_snapshot(&self, snapshot: CatalogSnapshot) -> CatalogEnv {
         CatalogEnv { snapshot, ..self.clone() }
+    }
+
+    /// Same env resolving the names of the stored text `sql` by its recorded dependencies `deps`
+    /// instead of the search_path (`stored_names`).
+    pub fn for_stored_text(&self, sql: &str, deps: &[crate::model::ObjectAddress]) -> CatalogEnv {
+        let catalog_only = ResolvedSearchPath {
+            explicit: Vec::new(),
+            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            creation_namespace: None,
+            temp_namespace: self.path.temp_namespace,
+        };
+        CatalogEnv {
+            path: Arc::new(catalog_only),
+            stored: Some(crate::stored_names::frames(sql, deps)),
+            ..self.clone()
+        }
     }
 
     /// Same env with explicit session user / database.

@@ -543,6 +543,16 @@ impl CatalogEnv {
         out
     }
 
+    /// Operators named `name` recorded as dependencies of the stored text being re-bound.
+    fn stored_operators(&self, name: &str) -> Vec<OperInfo> {
+        let deps = self.stored_deps(crate::model::ObjClass::Operator).unwrap_or_default();
+        deps.into_iter()
+            .filter_map(|oid| self.snapshot().user_operator(oid))
+            .filter(|o| o.name == name)
+            .map(OperInfo::from_user)
+            .collect()
+    }
+
     /// Operator resolution candidates for `[schema.]name` (PG `OpernameGetCandidates`): every
     /// operator with that name in the searched namespaces, `path_pos` = namespace position; an
     /// operator hidden by an identical signature earlier in the path is dropped by
@@ -566,6 +576,22 @@ impl CatalogEnv {
                 });
             }
         }
+        if schema.is_none() {
+            for o in self.stored_operators(name) {
+                out.push(OperCandidate {
+                    oid: o.oid,
+                    name: o.name.clone(),
+                    kind: if o.kind == b'l' { OprKind::Prefix } else { OprKind::Infix },
+                    left: o.left,
+                    right: o.right,
+                    result: o.result,
+                    proc: o.proc,
+                    commutator: o.commutator,
+                    negator: o.negator,
+                    path_pos: 1,
+                });
+            }
+        }
         Ok(out)
     }
 
@@ -575,6 +601,9 @@ impl CatalogEnv {
             if let Some(o) = self.operators_in_ns(ns, name).into_iter().find(|o| o.left == left && o.right == right) {
                 return Ok(Some(o.oid));
             }
+        }
+        if schema.is_none() {
+            return Ok(self.stored_operators(name).into_iter().find(|o| o.left == left && o.right == right).map(|o| o.oid));
         }
         Ok(None)
     }

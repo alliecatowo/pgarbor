@@ -497,8 +497,9 @@ fn bind_stored_text_as(
     rel_oid: Oid,
     target: Option<(&str, TypeId)>,
 ) -> Result<BoundExpr> {
+    let env = se.stored_text_env();
     let ctx = BindContext {
-        env: &se.env,
+        env: &env,
         session: BindSession { database: se.services.database_name() },
         io_config: se.io.clone(),
         statement_timestamp: se.txn_ts,
