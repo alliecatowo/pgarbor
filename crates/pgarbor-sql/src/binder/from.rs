@@ -354,7 +354,16 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             if let Some(a) = alias {
                 apply_column_aliases(b, &mut entry, a)?;
             }
-            return register_entry(b, entry);
+            let item = register_entry(b, entry)?;
+            // PG markTargetListOrigin RTE_CTE: everything but a self reference.
+            if !cr.recursive_self {
+                let origins = cr.columns.iter().map(|c| c.origin).collect();
+                if let FromItem::Range(rt) = &item {
+                    let rt = *rt;
+                    b.scope_mut()?.cte_origins.push((rt, origins));
+                }
+            }
+            return Ok(item);
         }
     }
 

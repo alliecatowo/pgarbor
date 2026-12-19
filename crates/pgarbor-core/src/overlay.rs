@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::iter::Peekable;
 use std::ops::Bound;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 // CONTRACT
 /// Position in the undo log.
@@ -36,12 +37,31 @@ pub struct UndoRecord {
     pub prev: Option<Option<Vec<u8>>>,
 }
 
+/// Previous overlay entry of every key written since a [`ReadView`] was opened (same encoding as
+/// [`UndoRecord::prev`]).
+type BeforeImages = BTreeMap<Vec<u8>, Option<Option<Vec<u8>>>>;
+
+/// The overlay as it was when the view was opened: a statement's snapshot of its own transaction's
+/// writes (PostgreSQL's command id). The overlay holds views weakly, so dropping the last clone
+/// ends the view.
+#[derive(Clone, Debug, Default)]
+pub struct ReadView(Arc<Mutex<BeforeImages>>);
+
+impl ReadView {
+    fn before(&self) -> MutexGuard<'_, BeforeImages> {
+        // A panic while the lock is held cannot leave the map half updated.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 // CONTRACT
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
     pub(crate) map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     pub(crate) undo: Vec<UndoRecord>,
     pub(crate) logging: bool,
+    /// Open statement read views.
+    views: Vec<Weak<Mutex<BeforeImages>>>,
     /// Sum of key + value lengths currently in `map` (diagnostics / memory limits).
     pub(crate) bytes: usize,
 }
@@ -74,6 +94,75 @@ impl Overlay {
         self.undo.len()
     }
 
+    /// Open a view of the overlay as it is now.
+    pub fn open_view(&mut self) -> ReadView {
+        self.views.retain(|v| v.strong_count() > 0);
+        let view = ReadView::default();
+        self.views.push(Arc::downgrade(&view.0));
+        view
+    }
+
+    /// Remember the current entry of `key` in every open view, before it is overwritten.
+    fn preserve(&mut self, key: &[u8]) {
+        let map = &self.map;
+        self.views.retain(|weak| {
+            let Some(view) = weak.upgrade().map(ReadView) else { return false };
+            view.before().entry(key.to_vec()).or_insert_with(|| map.get(key).cloned());
+            true
+        });
+    }
+
+    /// Up to `limit` pairs of `base` merged with the overlay as `view` saw it, ascending. `base`
+    /// is the snapshot scan over the same bounds.
+    pub fn view_scan(
+        &self,
+        view: &ReadView,
+        base: KvIter<'_>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let Some(bounds) = owned_bounds(lower, upper) else { return Ok(out) };
+        let before = view.before();
+        let mut old = before.range::<Vec<u8>, _>(bounds.clone()).peekable();
+        let mut over = self.map.range::<Vec<u8>, _>(bounds).peekable();
+        let mut base = base.peekable();
+        while out.len() < limit {
+            if matches!(base.peek(), Some(Err(_))) {
+                if let Some(Err(e)) = base.next() {
+                    return Err(e);
+                }
+            }
+            let base_key = base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
+            let keys = [base_key, over.peek().map(|(k, _)| k.as_slice()), old.peek().map(|(k, _)| k.as_slice())];
+            let Some(key) = keys.into_iter().flatten().min().map(<[u8]>::to_vec) else { break };
+            let stored = match base_key {
+                Some(k) if k == key => base.next().transpose()?.map(|(_, v)| v),
+                _ => None,
+            };
+            let current = over.next_if(|(k, _)| **k == key).map(|(_, v)| v);
+            let previous = old.next_if(|(k, _)| **k == key).map(|(_, v)| v);
+            let value = match (previous, current) {
+                (Some(Some(entry)), _) => entry.clone(),
+                (Some(None), _) | (None, None) => stored,
+                (None, Some(entry)) => entry.clone(),
+            };
+            if let Some(v) = value {
+                out.push((key, v));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entry of `key` as `view` saw it; same encoding as [`Overlay::get`].
+    pub fn view_get(&self, view: &ReadView, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        match view.before().get(key) {
+            Some(entry) => entry.clone(),
+            None => self.map.get(key).cloned(),
+        }
+    }
+
     /// Replace the entry for `key` (`None` = tombstone) and keep `bytes` consistent.
     /// Returns the previous entry in `UndoRecord::prev` form.
     fn write_entry(&mut self, key: &[u8], value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
@@ -97,6 +186,7 @@ impl Overlay {
 
     /// Insert/replace (`Some(value)` entry), logging the previous entry when `logging`; keep `bytes`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.preserve(key);
         let prev = self.write_entry(key, Some(value.to_vec()));
         if self.logging {
             self.undo.push(UndoRecord { key: key.to_vec(), prev });
@@ -107,6 +197,7 @@ impl Overlay {
     /// Record a tombstone (`None` entry), logging as `put`. Always records the tombstone, even if
     /// the key is not in the snapshot (applying a delete of an absent key is harmless).
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.preserve(key);
         let prev = self.write_entry(key, None);
         if self.logging {
             self.undo.push(UndoRecord { key: key.to_vec(), prev });
@@ -114,7 +205,9 @@ impl Overlay {
         Ok(())
     }
 
-    /// Like `put` but never logged (see module docs).
+    /// Like `put` but never logged (see module docs). Deliberately does NOT record a before-image:
+    /// this is sequence state, which PostgreSQL updates in place, so a statement that advances a
+    /// sequence and then reads it sees the new value whatever its snapshot is.
     pub fn put_unlogged(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.write_entry(key, Some(value.to_vec()));
         Ok(())
@@ -131,6 +224,7 @@ impl Overlay {
         }
         while self.undo.len() > mark {
             let Some(rec) = self.undo.pop() else { break };
+            self.preserve(&rec.key);
             match rec.prev {
                 None => self.remove_entry(&rec.key),
                 Some(prev) => {
@@ -175,6 +269,12 @@ impl Overlay {
 
     /// Drop everything (rollback).
     pub fn clear(&mut self) {
+        if !self.views.is_empty() {
+            let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
+            for key in keys {
+                self.preserve(&key);
+            }
+        }
         self.map.clear();
         self.undo.clear();
         self.bytes = 0;
@@ -516,5 +616,30 @@ mod tests {
         assert_eq!(err.message, "boom");
         assert!(it.next().is_none());
         assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn unlogged_writes_are_visible_through_open_views() {
+        let mut o = Overlay::new();
+        o.put_unlogged(b"seq", b"1").unwrap();
+        let view = o.open_view();
+        o.put_unlogged(b"seq", b"2").unwrap();
+        assert_eq!(o.view_get(&view, b"seq"), Some(Some(b"2".to_vec())));
+    }
+
+    #[test]
+    fn views_keep_their_contents_across_rollback_and_clear() {
+        let mut o = Overlay::new();
+        o.set_logging(true).unwrap();
+        o.put(b"kept", b"1").unwrap();
+        let mark = o.mark();
+        o.put(b"kept", b"2").unwrap();
+        o.put(b"new", b"3").unwrap();
+        let view = o.open_view();
+        o.rollback_to(mark).unwrap();
+        assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
+        assert_eq!(o.view_get(&view, b"new"), Some(Some(b"3".to_vec())));
+        o.clear();
+        assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
     }
 }
