@@ -48,7 +48,7 @@ pub trait GucAccess {
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
-        Err(PgError::unimplemented("EXE-10", "set_config('role') without a session"))
+        Err(PgError::internal("the role can only be set in a session"))
     }
     /// Open a nesting level for settings changed by a maintenance operation (guc.c
     /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
@@ -279,6 +279,8 @@ pub struct StmtState {
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
+    /// Nesting depth of running `SECURITY DEFINER` functions.
+    pub security_definer_depth: u32,
     /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
     pub pending_fk: Vec<crate::fk::PendingFkCheck>,
     /// Rows modified by the statement so far (diagnostics).

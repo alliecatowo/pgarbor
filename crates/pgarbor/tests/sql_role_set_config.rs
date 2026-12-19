@@ -115,3 +115,18 @@ fn a_stored_role_setting_applies_at_login_only_for_members() {
     assert_eq!(text(&mut s, WHO), "mem mem");
     execute(&mut s, "SELECT * FROM shared");
 }
+
+#[test]
+fn a_security_definer_function_cannot_set_the_role() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION d() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM set_config('role', 'none', true); RETURN current_user; END $$");
+    assert_eq!(code(&mut session(&db, "low"), "SELECT d()"), "42501");
+}
+
+#[test]
+fn a_statement_that_fails_after_setting_the_role_leaves_no_trace() {
+    let (db, _admin) = setup();
+    let mut s = session(&db, "low");
+    assert_eq!(code(&mut s, "SELECT set_config('role', 'mem', false), 1 / 0"), "22012");
+    assert_eq!(text(&mut s, WHO), "low none");
+}

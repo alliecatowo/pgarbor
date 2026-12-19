@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -174,44 +174,58 @@ pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
 }
 
 /// A setting assigned from inside a statement (`set_config`, `SET` in a function, a function's `SET`
-/// clause), with its new value. The identity settings need the checks `SET ROLE` makes (PG
-/// `check_role`), so they never go to the setting store unchecked.
+/// clause), with its new value. `role` needs the checks `SET ROLE` makes (PG `check_role`), so it
+/// never goes to the setting store unchecked.
 pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -> Result<String> {
     if name.eq_ignore_ascii_case("session_authorization") {
-        return Err(PgError::unimplemented("EXE-10", "set_config('session_authorization') or SET inside a function"));
+        return Err(PgError::unimplemented("EXE-06", "set_config('session_authorization') or SET inside a function"));
     }
     if !name.eq_ignore_ascii_case("role") {
         let new_value = cx.se.guc.set(name, value, local)?;
         refresh_search_path(cx, name)?;
         return Ok(new_value);
     }
+    if cx.stmt.security_definer_depth > 0 {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "cannot set parameter \"role\" within security-definer function",
+        ));
+    }
     let session_user = cx.se.env.session_user();
-    let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
-    let (role_oid, target) = if value == "none" {
-        (0, session_user)
+    let user = if value == "none" {
+        session_user
     } else {
         let Some(role) = cx.se.env.snapshot().role_by_name(value) else {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{value}\" does not exist")));
         };
         let oid = role.oid;
-        if !graph.can_set_role(session_user, oid)? {
+        if !RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.can_set_role(session_user, oid)? {
             return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set role \"{value}\"")));
         }
-        (oid, oid)
+        oid
     };
-    cx.se.guc.set_role(value, role_oid, graph.is_superuser(target), local)?;
-    // The rest of this statement already runs as the new role.
+    switch_role(cx, value, user, local)?;
+    Ok(value.to_string())
+}
+
+/// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
+pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: bool) -> Result<()> {
+    let session_user = cx.se.env.session_user();
+    let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(user);
+    let role_oid = if value == "none" { 0 } else { user };
+    cx.se.guc.set_role(value, role_oid, is_superuser, local)?;
+    // The rest of this statement already runs as that user.
     let path = match cx.se.guc.get("search_path") {
         Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
         None => return Err(PgError::internal("session settings have no search_path")),
     };
-    let env = CatalogEnv::new(cx.se.env.snapshot().clone(), &path, target)?
+    let env = CatalogEnv::new(cx.se.env.snapshot().clone(), &path, user)?
         .with_session(session_user, cx.se.env.database())
         .with_row_security(cx.se.env.row_security())
         .with_committed(cx.se.env.committed().cloned());
     cx.se.env = env;
     cx.stmt.tables.borrow_mut().clear();
-    Ok(value.to_string())
+    Ok(())
 }
 
 /// SET / RESET / SHOW run against the GUC table; other session statements are 0A000.
