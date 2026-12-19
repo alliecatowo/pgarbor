@@ -332,3 +332,22 @@ def test_malformed_coercions_alignment_and_nonstandard_json_cannot_false_pass(
     res_step_err = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
     assert res_step_err["outcome"] == "HARNESS_ERROR"
     assert res_step_err["executed"] is False
+
+
+def test_error_result_may_keep_rows_received_before_the_error(tmp_path, monkeypatch):
+    case, ref, out = fixture(tmp_path, monkeypatch)
+    observed = ref.to_json(); observed["endpoint"] = "target"
+    observed["steps"][0]["results"][0].update(
+        kind="error", command_tag=None,
+        error={"severity": "ERROR", "sqlstate": "22012", "message": "division by zero"})
+    respond(monkeypatch, {"transcript": observed})
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "MISMATCH" and result["executed"]
+
+
+def test_deeply_nested_bridge_output_is_a_protocol_error(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw:
+        SimpleNamespace(returncode=0, stdout="[" * 100_000, stderr=""))
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "HARNESS_ERROR" and result["reason"] == "embedded_protocol_error"

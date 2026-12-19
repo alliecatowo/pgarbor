@@ -152,7 +152,8 @@ def _validate_raw_transcript(case, raw_transcript: dict) -> None:
                         ):
                             continue
                         raise TypeError("result cell must be string, null, or lowercase hex object")
-                if kind not in ("rows", "copy_out") and raw_rows:
+                # An error result keeps whatever rows arrived before the error.
+                if kind not in ("rows", "copy_out", "error") and raw_rows:
                     raise ValueError(f"non-row result {kind!r} carries rows")
                 if kind == "empty" and (raw_cols or raw_res.get("command_tag") is not None):
                     raise ValueError("empty result must not carry columns or command_tag")
@@ -245,7 +246,7 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
     try:
         stdout_text = proc.stdout.decode("utf-8") if isinstance(proc.stdout, bytes) else proc.stdout
         response = json.loads(stdout_text, parse_constant=_reject_json_constant)
-    except ValueError as e:  # includes JSONDecodeError and UnicodeDecodeError
+    except (ValueError, RecursionError) as e:  # includes JSON and Unicode decode errors
         return protocol_error(f"invalid bridge JSON: {e}")
     if not isinstance(response, dict):
         return protocol_error(f"invalid bridge response type: {type(response).__name__}")
@@ -259,7 +260,7 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
     try:
         _validate_raw_transcript(case, raw_transcript)
         transcript = Transcript.from_json(raw_transcript)
-    except (AttributeError, KeyError, TypeError, ValueError) as e:
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as e:
         return protocol_error(f"malformed bridge transcript: {e}")
     result = classify(case, expected.transcript, transcript,
                       compare_transcripts(case, expected.transcript, transcript))
