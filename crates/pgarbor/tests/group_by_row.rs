@@ -58,3 +58,18 @@ fn anonymous_records_group_and_deduplicate() {
         vec![vec![Datum::Int8(2)], vec![Datum::Int8(2)]]
     );
 }
+
+/// `char(3)` and `char(5)` values are equal in PostgreSQL but padded differently here, and the key
+/// cannot tell them from `text`: refuse rather than return two groups.
+#[test]
+fn padded_strings_in_anonymous_records_are_refused() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "SELECT count(*) FROM (VALUES ('a'::char(3)),('a'::char(5))) t(c) GROUP BY row(c)",
+        "SELECT DISTINCT row('a '::text)",
+    ] {
+        let err = s.simple_query(sql).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000", "{sql}");
+    }
+}

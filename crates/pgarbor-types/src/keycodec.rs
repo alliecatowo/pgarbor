@@ -45,8 +45,10 @@
 //! - anonymous record: the field count as u32 BE (so nested records stay delimited), then each field:
 //!   NULL (`0xFF`), or `0x80`, the u32 BE type OID implied by the
 //!   value, then an array flag and the body. Only hashing relies on it (no index can hold a
-//!   pseudo-type), so the order of enum labels is not preserved. Every string is encoded as text, so
-//!   `bpchar` fields that differ only in trailing padding stay distinct (PostgreSQL merges them).
+//!   pseudo-type), so the order of enum labels is not preserved. A value does not say whether a string
+//!   is `text` or `bpchar`, and they disagree about trailing spaces, so a field ending in a space is
+//!   refused (0A000) instead of risking two groups for equal `bpchar` values. `ORDER BY` does not use
+//!   these keys; it compares values.
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::array::Array;
@@ -464,6 +466,12 @@ fn put_anonymous_record(env: &dyn TypeEnv, fields: &[Datum], out: &mut Vec<u8>) 
                 continue;
             }
         };
+        if matches!(v, Datum::Text(s) if s.ends_with(' ')) {
+            return Err(PgError::unimplemented(
+                "TYP-50",
+                "grouping or deduplicating a record with a space-padded string field",
+            ));
+        }
         out.push(TAG_VALUE);
         out.extend_from_slice(&oid.to_be_bytes());
         out.push(0);
