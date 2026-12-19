@@ -18,6 +18,8 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// Catalog as last committed, to tell apart enum labels this transaction added itself.
+    committed: Option<CatalogSnapshot>,
 }
 
 impl CatalogEnv {
@@ -38,6 +40,7 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            committed: None,
         }
     }
 
@@ -64,6 +67,18 @@ impl CatalogEnv {
     pub fn with_row_security(mut self, on: bool) -> CatalogEnv {
         self.row_security = on;
         self
+    }
+
+    /// Same env with the last committed catalog of the branch. Without it every label of the
+    /// snapshot counts as committed.
+    pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.committed = committed;
+        self
+    }
+
+    /// The last committed catalog set by [`CatalogEnv::with_committed`].
+    pub fn committed(&self) -> Option<&CatalogSnapshot> {
+        self.committed.as_ref()
     }
 
     /// The `row_security` GUC as of statement start.

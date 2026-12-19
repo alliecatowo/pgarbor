@@ -669,6 +669,14 @@ impl TypeEnv for CatalogEnv {
     fn enum_labels(&self, oid: Oid) -> Option<Arc<[EnumLabel]>> {
         self.enum_labels_of(oid).ok().flatten()
     }
+    fn enum_label_is_uncommitted(&self, enum_oid: Oid, label_oid: Oid) -> bool {
+        // A type absent from the committed catalog was created by this transaction: its labels are
+        // usable at once (PG only tracks values added to pre-existing types).
+        match self.committed().and_then(|c| c.type_obj(enum_oid)).map(|t| &t.def) {
+            Some(TypeDef::Enum { labels }) => !labels.iter().any(|l| l.oid == label_oid),
+            _ => false,
+        }
+    }
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.composite_fields_of(type_oid).ok().flatten()
     }
