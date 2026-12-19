@@ -42,6 +42,13 @@
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
 //!   `env.composite_fields` types.
+//! - anonymous record: the field count as u32 BE (so nested records stay delimited), then each field:
+//!   NULL (`0xFF`), or `0x80`, the u32 BE type OID implied by the
+//!   value, then an array flag and the body. Only hashing relies on it (no index can hold a
+//!   pseudo-type), so the order of enum labels is not preserved. A value does not say whether a string
+//!   is `text` or `bpchar`, and they disagree about trailing spaces, so a field ending in a space is
+//!   refused (0A000) instead of risking two groups for equal `bpchar` values. `ORDER BY` does not use
+//!   these keys; it compares values.
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::array::Array;
@@ -330,9 +337,10 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
         },
         oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
         | oids::CIRCLE => return Err(unorderable(env, base)),
-        oids::RECORD => {
-            return Err(PgError::unimplemented("TYP-50", "index key encoding of anonymous record type"));
-        }
+        oids::RECORD => match d {
+            Datum::Record(fields) => put_anonymous_record(env, fields, out)?,
+            _ => return Err(type_mismatch("record", d)),
+        },
         _ => {
             let info = match env.type_info(base) {
                 Some(i) => i,
@@ -414,6 +422,58 @@ fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<
             continue;
         }
         encode_value(env, &KeyColumn::asc(def.type_id), v, out)?;
+    }
+    Ok(())
+}
+
+/// The fields of an anonymous record carry no declared types: take each from its value.
+fn put_anonymous_record(env: &dyn TypeEnv, fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
+    out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
+    for v in fields {
+        let oid = match v {
+            Datum::Null => {
+                out.push(TAG_NULL_LAST);
+                continue;
+            }
+            Datum::Bool(_) => oids::BOOL,
+            Datum::Int2(_) => oids::INT2,
+            Datum::Int4(_) => oids::INT4,
+            Datum::Int8(_) => oids::INT8,
+            Datum::Float4(_) => oids::FLOAT4,
+            Datum::Float8(_) => oids::FLOAT8,
+            Datum::Numeric(_) => oids::NUMERIC,
+            Datum::Text(_) => oids::TEXT,
+            Datum::Bytea(_) => oids::BYTEA,
+            Datum::Uuid(_) => oids::UUID,
+            Datum::Date(_) => oids::DATE,
+            Datum::Time(_) => oids::TIME,
+            Datum::TimeTz(..) => oids::TIMETZ,
+            Datum::Timestamp(_) => oids::TIMESTAMP,
+            Datum::TimestampTz(_) => oids::TIMESTAMPTZ,
+            Datum::Interval(_) => oids::INTERVAL,
+            Datum::Json(_) => oids::JSON,
+            Datum::Jsonb(_) => oids::JSONB,
+            Datum::Oid(_) => oids::OID,
+            Datum::Char(_) => oids::CHAR,
+            Datum::Record(_) => oids::RECORD,
+            // An array knows its element type, so `put_array` encodes it exactly (bpchar included).
+            Datum::Array(a) => {
+                out.push(TAG_VALUE);
+                out.push(1);
+                put_array(env, a, if a.elem != 0 { a.elem } else { oids::TEXT }, out)?;
+                continue;
+            }
+        };
+        if matches!(v, Datum::Text(s) if s.ends_with(' ')) {
+            return Err(PgError::unimplemented(
+                "TYP-50",
+                "grouping or deduplicating a record with a space-padded string field",
+            ));
+        }
+        out.push(TAG_VALUE);
+        out.extend_from_slice(&oid.to_be_bytes());
+        out.push(0);
+        encode_body(env, oid, v, out)?;
     }
     Ok(())
 }
