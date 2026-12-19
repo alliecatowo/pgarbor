@@ -236,8 +236,9 @@ impl Session {
     /// Re-derive the identity fields from the transactional `session_authorization` and `role` GUC slots.
     /// The GUC stack reverts those slots when a transaction or savepoint ends, but `user_oid`,
     /// `session_user_oid`, `is_superuser` and the cached env are plain fields that do not revert, so
-    /// every unwind that changes a slot calls this.
-    pub(crate) fn sync_identity(&mut self) -> Result<()> {
+    /// unwinds call this. `adopt_slots` is false when the slots did not change: the identity stays
+    /// and only what the catalog says about it is read again.
+    pub(crate) fn sync_identity(&mut self, adopt_slots: bool) -> Result<()> {
         let session_name = self.guc.show("session_authorization")?;
         let role_name = self.guc.show("role")?;
         // With no transaction left the cached env still shows the ended one, including catalog
@@ -247,13 +248,15 @@ impl Session {
         } else {
             let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
-            CatalogEnv::new(snapshot, &path, self.user_oid)?
+            CatalogEnv::new(snapshot, &path, self.user_oid)?.with_session(self.session_user_oid, self.database_oid)
         };
         let session_oid = match env.snapshot().role_by_name(&session_name) {
-            Some(r) => r.oid,
-            None => self.session_user_oid,
+            Some(r) if adopt_slots => r.oid,
+            _ => self.session_user_oid,
         };
-        let current = if role_name == "none" {
+        let current = if !adopt_slots {
+            self.user_oid
+        } else if role_name == "none" {
             session_oid
         } else {
             match env.snapshot().role_by_name(&role_name) {
@@ -300,7 +303,6 @@ impl Session {
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("role", &[text], scope)?;
-        self.identity_touched = true;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.user_oid = target;
         self.rebuild_env(&env, target, session_user)
@@ -336,7 +338,6 @@ impl Session {
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("session_authorization", &[name], scope)?;
-        self.identity_touched = true;
         self.guc.set("role", &["none".to_string()], scope)?;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.session_user_oid = target;

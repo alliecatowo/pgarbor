@@ -102,3 +102,17 @@ fn rollback_forgets_superuser_status_granted_inside_the_transaction() {
         execute(&mut s, "RESET ROLE");
     }
 }
+
+#[test]
+fn savepoint_rollback_and_abort_forget_role_attribute_changes() {
+    let (_db, mut s, _boot) = setup();
+    execute(&mut s, "SET ROLE a");
+    for sql in ["BEGIN", "RESET ROLE", "SAVEPOINT s1", "ALTER ROLE a SUPERUSER", "SET ROLE a", "ROLLBACK TO s1"] {
+        execute(&mut s, sql);
+    }
+    // The savepoint restored the role to none; select it again and keep the block open.
+    execute(&mut s, "SET ROLE a");
+    execute(&mut s, "COMMIT");
+    let err = s.simple_query("SET session_replication_role = replica").expect_err("a is not a superuser");
+    assert_eq!(err.sqlstate.code(), "42501");
+}
