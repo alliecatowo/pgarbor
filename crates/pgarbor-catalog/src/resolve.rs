@@ -227,8 +227,10 @@ impl CatalogEnv {
                     user.extend(self.snapshot().function(oid).map(|f| (f, 0)));
                 }
                 // A recorded function wins over a builtin of the same signature.
-                for c in &mut raw {
-                    c.path_pos = 1;
+                if !user.is_empty() {
+                    for c in &mut raw {
+                        c.path_pos = 1;
+                    }
                 }
             }
             None => {
@@ -304,10 +306,12 @@ impl CatalogEnv {
             }
             None => {
                 if let Some(deps) = self.stored_deps(crate::model::ObjClass::Collation) {
+                    // Definitions stored before collations were recorded have none: take the
+                    // only user collation of that name then.
                     let found = self
                         .snapshot()
                         .user_collations()
-                        .filter(|c| c.name == name && deps.contains(&c.oid))
+                        .filter(|c| c.name == name && (deps.is_empty() || deps.contains(&c.oid)))
                         .map(|c| (c.oid, c.namespace))
                         .collect();
                     if let Some(oid) = self.unique_stored(name, found, NameUse::Collation)? {

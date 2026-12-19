@@ -146,6 +146,7 @@ fn refresh_evaluates_domain_checks_and_table_expressions_written_under_the_calle
         "CREATE INDEX t_idx ON t (positive(a))",
         "INSERT INTO t VALUES (1)",
         "CREATE MATERIALIZED VIEW mv AS SELECT a::pos AS a FROM t",
+        "CREATE INDEX mv_partial ON mv (a) WHERE positive(a::int)",
         "REFRESH MATERIALIZED VIEW mv",
     ]);
     assert_rows(&mut s, "SELECT a::int FROM mv", "VALUES (1)");
