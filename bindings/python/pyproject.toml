@@ -1,8 +1,16 @@
 [project]
 name = "pgarbor"
 version = "0.1.0"
-description = "ctypes binding for the PGArbor embedded database"
+description = "Pre-alpha ctypes binding for the PGArbor embedded database (requires local libpgarbor_ffi build)"
 requires-python = ">=3.9"
+license = "Apache-2.0 OR MIT"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Private :: Do Not Upload",
+]
+
+[project.urls]
+Repository = "https://github.com/alliecatowo/pgarbor"
 
 [build-system]
 requires = ["setuptools"]

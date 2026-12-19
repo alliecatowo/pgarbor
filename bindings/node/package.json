@@ -1,7 +1,14 @@
 {
   "name": "pgarbor",
   "version": "0.1.0",
+  "private": true,
   "description": "Node binding for PGArbor (koffi over the C ABI)",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alliecatowo/pgarbor.git",
+    "directory": "bindings/node"
+  },
   "main": "index.js",
   "scripts": {
     "test": "node --test test/"
