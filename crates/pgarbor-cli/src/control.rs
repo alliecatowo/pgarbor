@@ -4,7 +4,9 @@
 //!
 //! The socket uses newline-delimited JSON. A successful `listen` connection remains open for the
 //! lifetime of the lease; closing it releases the listener reference.
+#[cfg(not(unix))]
 use pgarbor_common::PgError;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -84,6 +86,14 @@ fn success_response(host: &str, port: u16, on_demand: bool) -> serde_json::Value
     serde_json::json!({"ok":true,"host":host,"port":port,"on_demand":on_demand})
 }
 
+#[cfg(unix)]
+fn primary_socket_dir(cfg: &ControlConfig) -> Option<String> {
+    cfg.template.listen.iter().find_map(|addr| match addr {
+        pgarbor_wire::ListenAddr::Unix { dir, .. } => Some(dir.display().to_string()),
+        pgarbor_wire::ListenAddr::Tcp { .. } => None,
+    })
+}
+
 impl ControlServer {
     /// Bind the socket and start serving (module docs).
     pub fn start(db: Database, cfg: ControlConfig) -> Result<ControlServer, CliError> {
@@ -91,11 +101,12 @@ impl ControlServer {
         {
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::net::UnixListener;
-            let info = crate::serve_registry::read_info(&cfg.db_path)?
+            let mut info = crate::serve_registry::read_info(&cfg.db_path)?
                 .ok_or_else(|| CliError::failure("serve info is missing or stale"))?;
             let socket_path = crate::serve_registry::control_socket_path(&cfg.db_path);
-            if let Some(parent) = socket_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| CliError::io("create control socket directory", &e))?;
+            if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| CliError::io("create control socket directory", &e))?;
             }
             let listener = match UnixListener::bind(&socket_path) {
                 Ok(listener) => listener,
@@ -103,40 +114,88 @@ impl ControlServer {
                     if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
                         return Err(CliError::io("bind control socket", &first));
                     }
-                    std::fs::remove_file(&socket_path).map_err(|e| CliError::io("remove stale control socket", &e))?;
-                    UnixListener::bind(&socket_path).map_err(|e| CliError::io("bind control socket", &e))?
+                    std::fs::remove_file(&socket_path)
+                        .map_err(|e| CliError::io("remove stale control socket", &e))?;
+                    UnixListener::bind(&socket_path)
+                        .map_err(|e| CliError::io("bind control socket", &e))?
                 }
                 Err(e) => return Err(CliError::io("bind control socket", &e)),
             };
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| CliError::io("set control socket permissions", &e))?;
-            listener.set_nonblocking(true).map_err(|e| CliError::io("configure control socket", &e))?;
+            if let Err(e) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(CliError::io("set control socket permissions", &e));
+            }
+            if let Err(e) = listener.set_nonblocking(true) {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(CliError::io("configure control socket", &e));
+            }
+            info.control = Some(crate::reports::ControlEndpoint {
+                unix_path: socket_path.display().to_string(),
+            });
+            if let Err(e) = crate::serve_registry::write_info(&cfg.db_path, &info) {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(e);
+            }
             let info = std::sync::Arc::new(std::sync::Mutex::new(info));
             let state = std::sync::Arc::new(UnixState {
-                stopped: std::sync::atomic::AtomicBool::new(false), db, cfg,
+                stopped: std::sync::atomic::AtomicBool::new(false),
+                db,
+                cfg,
                 entries: std::sync::Mutex::new(std::collections::HashMap::new()),
                 workers: std::sync::Mutex::new(Vec::new()),
             });
             let thread_state = std::sync::Arc::clone(&state);
             let thread_info = std::sync::Arc::clone(&info);
             let path_for_thread = socket_path.clone();
-            let accept_thread = std::thread::Builder::new().name("pgarbor-control".into()).spawn(move || {
+            let accept_thread = match std::thread::Builder::new().name("pgarbor-control".into()).spawn(move || {
                 while !thread_state.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let st = std::sync::Arc::clone(&thread_state);
                             let inf = std::sync::Arc::clone(&thread_info);
-                            if let Ok(worker) = std::thread::Builder::new().name("pgarbor-control-client".into()).spawn(move || serve_connection(stream, st, inf)) {
-                                if let Ok(mut workers) = thread_state.workers.lock() { workers.push(worker); }
+                            if let Ok(worker) = std::thread::Builder::new()
+                                .name("pgarbor-control-client".into())
+                                .spawn(move || serve_connection(stream, st, inf))
+                            {
+                                if let Ok(mut workers) = thread_state.workers.lock() {
+                                    let mut active = Vec::with_capacity(workers.len() + 1);
+                                    for handle in workers.drain(..) {
+                                        if handle.is_finished() {
+                                            let _ = handle.join();
+                                        } else {
+                                            active.push(handle);
+                                        }
+                                    }
+                                    active.push(worker);
+                                    *workers = active;
+                                }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
                         Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
                 }
                 let _ = std::fs::remove_file(path_for_thread);
-            }).map_err(|e| CliError::io("start control socket thread", &e))?;
-            Ok(ControlServer { state, accept_thread: std::sync::Mutex::new(Some(accept_thread)), info, socket_path, _private: () })
+            }) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    if let Ok(mut record) = info.lock() {
+                        record.control = None;
+                        let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
+                    }
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(CliError::io("start control socket thread", &e));
+                }
+            };
+            Ok(ControlServer {
+                state,
+                accept_thread: std::sync::Mutex::new(Some(accept_thread)),
+                info,
+                socket_path,
+                _private: (),
+            })
         }
         #[cfg(not(unix))]
         {
@@ -149,20 +208,32 @@ impl ControlServer {
     pub fn stop(&self) -> Result<(), CliError> {
         #[cfg(unix)]
         {
-            self.state.stopped.store(true, std::sync::atomic::Ordering::Release);
+            let already_stopped = self.state.stopped.swap(true, std::sync::atomic::Ordering::AcqRel);
             if let Ok(mut slot) = self.accept_thread.lock() {
-                if let Some(thread) = slot.take() { let _ = thread.join(); }
+                if let Some(thread) = slot.take() {
+                    let _ = thread.join();
+                }
             }
             if let Ok(mut entries) = self.state.entries.lock() {
-                for (_, entry) in entries.drain() { let _ = entry.server.shutdown(); }
+                for (_, entry) in entries.drain() {
+                    let _ = entry.server.shutdown();
+                }
             }
             if let Ok(mut workers) = self.state.workers.lock() {
-                for worker in workers.drain(..) { let _ = worker.join(); }
+                for worker in workers.drain(..) {
+                    let _ = worker.join();
+                }
             }
             let _ = std::fs::remove_file(&self.socket_path);
-            let mut info = self.info.lock().map_err(|_| CliError::internal("serve info lock poisoned"))?;
-            info.listeners = self.listeners();
-            crate::serve_registry::write_info(&self.state.cfg.db_path, &info)?;
+            if !already_stopped {
+                let mut info = self
+                    .info
+                    .lock()
+                    .map_err(|_| CliError::internal("serve info lock poisoned"))?;
+                info.control = None;
+                info.listeners = self.listeners();
+                crate::serve_registry::write_info(&self.state.cfg.db_path, &info)?;
+            }
             Ok(())
         }
         #[cfg(not(unix))]
@@ -173,9 +244,21 @@ impl ControlServer {
     pub fn listeners(&self) -> Vec<crate::reports::ListenerInfo> {
         #[cfg(unix)]
         {
-            let mut out = vec![crate::reports::ListenerInfo { branch: self.state.cfg.primary_branch.clone(), host: self.state.cfg.primary_host.clone(), port: self.state.cfg.primary_port, socket_dir: None, on_demand: false }];
+            let mut out = vec![crate::reports::ListenerInfo {
+                branch: self.state.cfg.primary_branch.clone(),
+                host: self.state.cfg.primary_host.clone(),
+                port: self.state.cfg.primary_port,
+                socket_dir: primary_socket_dir(&self.state.cfg),
+                on_demand: false,
+            }];
             if let Ok(entries) = self.state.entries.lock() {
-                out.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo { branch: branch.clone(), host: e.host.clone(), port: e.port, socket_dir: None, on_demand: true }));
+                out.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo {
+                    branch: branch.clone(),
+                    host: e.host.clone(),
+                    port: e.port,
+                    socket_dir: None,
+                    on_demand: true,
+                }));
             }
             out
         }
@@ -192,9 +275,21 @@ impl Drop for ControlServer {
 #[cfg(unix)]
 fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo>>, state: &UnixState) {
     if let Ok(mut record) = info.lock() {
-        let mut listeners = vec![crate::reports::ListenerInfo { branch: state.cfg.primary_branch.clone(), host: state.cfg.primary_host.clone(), port: state.cfg.primary_port, socket_dir: None, on_demand: false }];
+        let mut listeners = vec![crate::reports::ListenerInfo {
+            branch: state.cfg.primary_branch.clone(),
+            host: state.cfg.primary_host.clone(),
+            port: state.cfg.primary_port,
+            socket_dir: primary_socket_dir(&state.cfg),
+            on_demand: false,
+        }];
         if let Ok(entries) = state.entries.lock() {
-            listeners.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo { branch: branch.clone(), host: e.host.clone(), port: e.port, socket_dir: None, on_demand: true }));
+            listeners.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo {
+                branch: branch.clone(),
+                host: e.host.clone(),
+                port: e.port,
+                socket_dir: None,
+                on_demand: true,
+            }));
         }
         record.listeners = listeners;
         let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
@@ -202,39 +297,122 @@ fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo
 }
 
 #[cfg(unix)]
-fn serve_connection(mut stream: std::os::unix::net::UnixStream, state: std::sync::Arc<UnixState>, info: std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo>>) {
+fn serve_connection(
+    mut stream: std::os::unix::net::UnixStream,
+    state: std::sync::Arc<UnixState>,
+    info: std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo>>,
+) {
     use std::io::{BufRead, BufReader, Write};
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
-    let mut reader = match stream.try_clone() { Ok(s) => BufReader::new(s), Err(_) => return };
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
     let mut bytes = Vec::new();
-    if (&mut reader).take(65_537).read_until(b'\n', &mut bytes).is_err() || bytes.len() > 65_536 || bytes.last() != Some(&b'\n') { return; }
-    let line = match String::from_utf8(bytes) { Ok(s) => s, Err(_) => { let _ = writeln!(stream, "{}", error_response("bad request", 1)); return; } };
-    let req = match parse_request(line.trim_end_matches(['\r', '\n'])) { Some(r) => r, None => { let _ = writeln!(stream, "{}", error_response("bad request", 1)); return; } };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let remaining = 65_537usize.saturating_sub(bytes.len()) as u64;
+        if remaining == 0 {
+            return;
+        }
+        match (&mut reader).take(remaining).read_until(b'\n', &mut bytes) {
+            Ok(0) => return,
+            Ok(_) => {
+                if bytes.len() > 65_536 {
+                    return;
+                }
+                if bytes.last() == Some(&b'\n') {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let line = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = writeln!(stream, "{}", error_response("bad request", 1));
+            let _ = stream.flush();
+            return;
+        }
+    };
+    let req = match parse_request(line.trim_end_matches(['\r', '\n'])) {
+        Some(r) => r,
+        None => {
+            let _ = writeln!(stream, "{}", error_response("bad request", 1));
+            let _ = stream.flush();
+            return;
+        }
+    };
     let mut lease_branch: Option<String> = None;
     let response = match req.op.as_str() {
         "ping" => serde_json::json!({"ok":true,"pid":std::process::id()}),
-        "status" => match info.lock() { Ok(i) => serde_json::json!({"ok":true,"info":&*i}), Err(_) => error_response("control server unavailable", 1) },
+        "status" => match info.lock() {
+            Ok(i) => serde_json::json!({"ok":true,"info":&*i}),
+            Err(_) => error_response("control server unavailable", 1),
+        },
         "listen" => {
-            let branch = match req.branch { Some(b) if !b.is_empty() => b, _ => { let _ = writeln!(stream, "{}", error_response("bad request", 1)); return; } };
+            let branch = match req.branch {
+                Some(b) if !b.is_empty() => b,
+                _ => {
+                    let _ = writeln!(stream, "{}", error_response("bad request", 1));
+                    let _ = stream.flush();
+                    return;
+                }
+            };
             if branch == state.cfg.primary_branch {
-                let _ = writeln!(stream, "{}", success_response(&state.cfg.primary_host, state.cfg.primary_port, false));
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    success_response(&state.cfg.primary_host, state.cfg.primary_port, false)
+                );
+                let _ = stream.flush();
                 return;
             }
-            let mut entries = match state.entries.lock() { Ok(v) => v, Err(_) => { let _ = writeln!(stream, "{}", error_response("control server unavailable", 1)); return; } };
+            let mut entries = match state.entries.lock() {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = writeln!(stream, "{}", error_response("control server unavailable", 1));
+                    let _ = stream.flush();
+                    return;
+                }
+            };
             if let Some(entry) = entries.get_mut(&branch) {
                 entry.leases += 1;
                 lease_branch = Some(branch.clone());
                 success_response(&entry.host, entry.port, true)
             } else {
                 // Session creation validates that the requested branch exists and is active.
-                if state.db.session(&branch, pgarbor::SessionOptions::default()).is_err() {
-                    let _ = writeln!(stream, "{}", error_response(&format!("branch \"{branch}\" does not exist"), 5));
-                    return;
+                match state.db.session(&branch, pgarbor::SessionOptions::default()) {
+                    Ok(session) => session.close(),
+                    Err(e) => {
+                        let code = crate::exit::classify(&e).code();
+                        let _ = writeln!(stream, "{}", error_response(&e.message, code));
+                        let _ = stream.flush();
+                        return;
+                    }
                 }
                 let mut config = state.cfg.template.clone();
                 config.branch = branch.clone();
                 config.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: "127.0.0.1".into(), port: 0 }];
-                let mut config = config;
                 config.allow_nonloopback = false;
                 match pgarbor_wire::Server::start(state.db.clone(), config) {
                     Ok(server) => match server.tcp_addr() {
@@ -247,31 +425,63 @@ fn serve_connection(mut stream: std::os::unix::net::UnixStream, state: std::sync
                             rewrite_info(&info, &state);
                             success_response(&host, port, true)
                         }
-                        None => error_response("listener did not bind TCP", 1),
+                        None => {
+                            let _ = server.shutdown();
+                            error_response("listener did not bind TCP", 1)
+                        }
                     },
-                    Err(e) => error_response(&e.message, e.sqlstate.code().eq("3D000").then_some(5).unwrap_or(1)),
+                    Err(e) => error_response(&e.message, crate::exit::classify(&e).code()),
                 }
             }
         }
-        _ => { let _ = writeln!(stream, "{}", error_response("bad request", 1)); return; }
+        _ => {
+            let _ = writeln!(stream, "{}", error_response("bad request", 1));
+            let _ = stream.flush();
+            return;
+        }
     };
-    let is_lease = lease_branch.is_some() && response.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true) && response.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+    let is_lease = lease_branch.is_some()
+        && response.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true)
+        && response.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
     let _ = writeln!(stream, "{response}");
-    if !is_lease { return; }
+    let _ = stream.flush();
+    if !is_lease {
+        return;
+    }
     // Remain connected as the reference-count lease; poll so stop() can join this worker.
     let mut byte = [0u8; 1];
     loop {
-        if state.stopped.load(std::sync::atomic::Ordering::Acquire) { break; }
-        match reader.read(&mut byte) { Ok(0) => break, Ok(_) => {}, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::Interrupted => {}, Err(_) => break }
+        if state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
     }
     if let (Some(branch), Ok(mut entries)) = (lease_branch, state.entries.lock()) {
         let stop_server = if let Some(entry) = entries.get_mut(&branch) {
             entry.leases = entry.leases.saturating_sub(1);
-            if entry.leases == 0 { entries.remove(&branch) } else { None }
-        } else { None };
+            if entry.leases == 0 {
+                entries.remove(&branch)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(entries);
-        if let Some(entry) = stop_server { let _ = entry.server.shutdown(); }
-        rewrite_info(&info, &state);
+        if let Some(entry) = stop_server {
+            let _ = entry.server.shutdown();
+        }
+        if !state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            rewrite_info(&info, &state);
+        }
     }
 }
 
@@ -291,5 +501,21 @@ mod tests {
     fn response_builders_have_protocol_fields() {
         assert_eq!(success_response("127.0.0.1", 5432, true), serde_json::json!({"ok":true,"host":"127.0.0.1","port":5432,"on_demand":true}));
         assert_eq!(error_response("missing", 5), serde_json::json!({"ok":false,"error":"missing","exit":5}));
+    }
+
+    #[test]
+    fn primary_socket_dir_reads_unix_listener_from_template() {
+        let mut template = ServerConfig::loopback("main");
+        let cfg_without = ControlConfig {
+            db_path: PathBuf::from("test.pga"),
+            primary_branch: "main".into(),
+            primary_host: "127.0.0.1".into(),
+            primary_port: 5432,
+            template: template.clone(),
+        };
+        assert_eq!(primary_socket_dir(&cfg_without), None);
+        template.listen.push(pgarbor_wire::ListenAddr::Unix { dir: PathBuf::from("/tmp/pgsock"), port: 5432 });
+        let cfg_with = ControlConfig { template, ..cfg_without };
+        assert_eq!(primary_socket_dir(&cfg_with), Some("/tmp/pgsock".to_owned()));
     }
 }

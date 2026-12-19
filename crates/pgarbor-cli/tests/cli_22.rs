@@ -9,7 +9,6 @@ fn invoke(args: &[&str]) -> pgarbor_cli::exit::Exit {
 }
 
 #[test]
-#[ignore = "needs engine and wire"]
 fn branch_exec_injects_url_and_propagates_child_status() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("exec.pga");
@@ -33,7 +32,6 @@ fn branch_exec_injects_url_and_propagates_child_status() {
 }
 
 #[test]
-#[ignore = "needs engine and wire"]
 fn existing_url_is_refused_unless_force_env_is_set() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("env.pga");
