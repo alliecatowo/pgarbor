@@ -1,0 +1,117 @@
+//! `set_config('role', ..)`, `SET role` inside functions and stored `role` settings behave like
+//! `SET ROLE`: membership is checked and the privileges really change.
+
+mod support;
+
+use pgarbor::{Database, Session, SessionOptions};
+use pgarbor_types::Datum;
+use support::{execute, rows};
+
+fn session(db: &Database, user: &str) -> Session {
+    let options = SessionOptions { user: user.into(), ..Default::default() };
+    db.session("main", options).expect("session")
+}
+
+fn code(s: &mut Session, sql: &str) -> String {
+    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
+}
+
+fn text(s: &mut Session, sql: &str) -> String {
+    let row = rows(s, sql).into_iter().next().expect("a row");
+    row.into_iter()
+        .map(|d| match d {
+            Datum::Text(t) => t,
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const WHO: &str = "SELECT current_user::text, current_setting('role')";
+
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    for sql in [
+        "CREATE ROLE low LOGIN",
+        "CREATE ROLE boss SUPERUSER",
+        "CREATE ROLE mem",
+        "GRANT mem TO low",
+        "CREATE TABLE secret(id int)",
+        "CREATE TABLE shared(id int)",
+        "GRANT SELECT ON shared TO mem",
+    ] {
+        execute(&mut s, sql);
+    }
+    (db, s)
+}
+
+#[test]
+fn set_config_refuses_a_role_the_session_user_is_not_a_member_of() {
+    let (db, _admin) = setup();
+    let mut s = session(&db, "low");
+    assert_eq!(code(&mut s, "SELECT set_config('role', 'boss', false)"), "42501");
+    assert_eq!(code(&mut s, "SELECT set_config('ROLE', 'postgres', true)"), "42501");
+    assert_eq!(code(&mut s, "SELECT set_config('role', 'nobody', false)"), "22023");
+    assert_eq!(code(&mut s, "SELECT set_config('session_authorization', 'boss', false)"), "0A000");
+    assert_eq!(text(&mut s, WHO), "low none");
+    assert_eq!(code(&mut s, "SELECT * FROM secret"), "42501");
+}
+
+#[test]
+fn set_config_switches_privileges_like_set_role() {
+    let (db, mut admin) = setup();
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, "SELECT set_config('role', 'mem', false), current_user::text"), "mem mem");
+    assert_eq!(text(&mut s, WHO), "mem mem");
+    execute(&mut s, "SELECT * FROM shared");
+    assert_eq!(text(&mut s, "SELECT set_config('role', 'none', false), current_user::text"), "none low");
+
+    // A superuser that drops to a plain role loses its privileges, and gets them back.
+    execute(&mut admin, "BEGIN");
+    execute(&mut admin, "SELECT set_config('role', 'mem', true)");
+    assert_eq!(text(&mut admin, "SELECT current_setting('is_superuser')"), "off");
+    execute(&mut admin, "SAVEPOINT s");
+    assert_eq!(code(&mut admin, "SELECT * FROM secret"), "42501");
+    execute(&mut admin, "ROLLBACK TO s");
+    assert_eq!(text(&mut admin, WHO), "mem mem");
+    execute(&mut admin, "COMMIT");
+    assert_eq!(text(&mut admin, WHO), "postgres none");
+    execute(&mut admin, "SELECT * FROM secret");
+
+    // The autocommit statement ends its local setting at once.
+    execute(&mut admin, "SELECT set_config('role', 'mem', true)");
+    assert_eq!(text(&mut admin, WHO), "postgres none");
+    // An aborted transaction forgets a session-level one.
+    execute(&mut admin, "BEGIN");
+    execute(&mut admin, "SELECT set_config('role', 'mem', false)");
+    execute(&mut admin, "ROLLBACK");
+    assert_eq!(text(&mut admin, WHO), "postgres none");
+}
+
+#[test]
+fn set_role_inside_functions_is_checked_and_applied() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION take(r text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('role', r, false); RETURN current_user; END $$");
+    execute(&mut admin, "CREATE FUNCTION grab() RETURNS int LANGUAGE plpgsql AS $$ BEGIN SET role = 'boss'; RETURN 1; END $$");
+    execute(&mut admin, "CREATE FUNCTION as_mem() RETURNS text LANGUAGE plpgsql SET role = 'mem' AS $$ BEGIN RETURN current_user; END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(code(&mut s, "SELECT grab()"), "42501");
+    assert_eq!(code(&mut s, "SELECT take('boss')"), "42501");
+    assert_eq!(text(&mut s, WHO), "low none");
+    assert_eq!(text(&mut s, "SELECT as_mem()"), "mem");
+    assert_eq!(text(&mut s, WHO), "low none");
+    assert_eq!(text(&mut s, "SELECT take('mem')"), "mem");
+    assert_eq!(text(&mut s, WHO), "mem mem");
+}
+
+#[test]
+fn a_stored_role_setting_applies_at_login_only_for_members() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "ALTER ROLE low SET role = 'boss'");
+    assert_eq!(text(&mut session(&db, "low"), WHO), "low none");
+    execute(&mut admin, "ALTER ROLE low SET role = 'mem'");
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, WHO), "mem mem");
+    execute(&mut s, "SELECT * FROM shared");
+}

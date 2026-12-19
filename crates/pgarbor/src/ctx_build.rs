@@ -272,6 +272,7 @@ impl Session {
         if let Some(env) = new_env {
             self.env = Some(env);
         }
+        self.adopt_role_change()?;
         Ok((result, ExecSideEffects { notices, catalog_changed }))
     }
 

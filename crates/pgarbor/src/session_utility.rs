@@ -243,6 +243,19 @@ impl Session {
         }
     }
 
+    /// Act as the role a statement selected itself (`set_config('role', ..)`, `SET role` in a
+    /// function): the OID slots say which.
+    pub(crate) fn adopt_role_change(&mut self) -> Result<()> {
+        let (session_oid, role_oid) = identity_slots(&self.guc)?;
+        let current = if role_oid == 0 { session_oid } else { role_oid };
+        if current == self.user_oid {
+            return Ok(());
+        }
+        self.user_oid = current;
+        let env = self.refresh_env()?;
+        self.rebuild_env(&env, current, session_oid)
+    }
+
     /// Re-derive the identity fields from the transactional OID slots. The GUC stack reverts those
     /// when a transaction or savepoint ends, but `user_oid`, `session_user_oid`, `is_superuser` and
     /// the cached env are plain fields that do not revert, so unwinds call this.

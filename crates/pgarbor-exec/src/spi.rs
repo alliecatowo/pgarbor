@@ -12,6 +12,8 @@
 //!   transaction control is rejected (callers decide the error text first); others are 0A000.
 use std::rc::Rc;
 
+use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
@@ -171,6 +173,47 @@ pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
     matches!(stmt, BoundStatement::Transaction(_))
 }
 
+/// A setting assigned from inside a statement (`set_config`, `SET` in a function, a function's `SET`
+/// clause), with its new value. The identity settings need the checks `SET ROLE` makes (PG
+/// `check_role`), so they never go to the setting store unchecked.
+pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -> Result<String> {
+    if name.eq_ignore_ascii_case("session_authorization") {
+        return Err(PgError::unimplemented("EXE-10", "set_config('session_authorization') or SET inside a function"));
+    }
+    if !name.eq_ignore_ascii_case("role") {
+        let new_value = cx.se.guc.set(name, value, local)?;
+        refresh_search_path(cx, name)?;
+        return Ok(new_value);
+    }
+    let session_user = cx.se.env.session_user();
+    let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
+    let (role_oid, target) = if value == "none" {
+        (0, session_user)
+    } else {
+        let Some(role) = cx.se.env.snapshot().role_by_name(value) else {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{value}\" does not exist")));
+        };
+        let oid = role.oid;
+        if !graph.can_set_role(session_user, oid)? {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set role \"{value}\"")));
+        }
+        (oid, oid)
+    };
+    cx.se.guc.set_role(value, role_oid, graph.is_superuser(target), local)?;
+    // The rest of this statement already runs as the new role.
+    let path = match cx.se.guc.get("search_path") {
+        Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
+        None => return Err(PgError::internal("session settings have no search_path")),
+    };
+    let env = CatalogEnv::new(cx.se.env.snapshot().clone(), &path, target)?
+        .with_session(session_user, cx.se.env.database())
+        .with_row_security(cx.se.env.row_security())
+        .with_committed(cx.se.env.committed().cloned());
+    cx.se.env = env;
+    cx.stmt.tables.borrow_mut().clear();
+    Ok(value.to_string())
+}
+
 /// SET / RESET / SHOW run against the GUC table; other session statements are 0A000.
 fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Option<SpiResult>> {
     use BoundStatement as S;
@@ -179,14 +222,13 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             let local = matches!(s.scope, pgarbor_sql::ir::SetScope::Local);
             match &s.value {
                 SetValue::Values(v) => {
-                    cx.se.guc.set(&s.name, &v.join(", "), local)?;
+                    set_setting(cx, &s.name, &v.join(", "), local)?;
                 }
                 SetValue::Default => {
                     return Err(PgError::unimplemented("EXE-06", "SET ... TO DEFAULT inside a function"));
                 }
                 SetValue::FromCurrent => {}
             }
-            refresh_search_path(cx, &s.name)?;
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
         S::Show(Some(name)) => {

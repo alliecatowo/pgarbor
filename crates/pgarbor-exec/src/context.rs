@@ -45,6 +45,11 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// Record an already authorized change of the current role: the `role` setting becomes `name`
+    /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
+    fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
+        Err(PgError::unimplemented("EXE-10", "set_config('role') without a session"))
+    }
     /// Open a nesting level for settings changed by a maintenance operation (guc.c
     /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
     fn push_nest(&self) -> Result<()> {

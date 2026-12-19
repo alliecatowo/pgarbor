@@ -142,8 +142,7 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<(String, Op
     for item in &f.config {
         let Some((name, value)) = item.split_once('=') else { continue };
         let old = cx.se.guc.get(name);
-        cx.se.guc.set(name, value, true)?;
-        spi::refresh_search_path(cx, name)?;
+        spi::set_setting(cx, name, value, true)?;
         saved.push((name.to_string(), old));
     }
     Ok(saved)
@@ -152,8 +151,7 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<(String, Op
 fn restore_proconfig(cx: &mut ExecContext, saved: Vec<(String, Option<String>)>) -> Result<()> {
     for (name, old) in saved.into_iter().rev() {
         if let Some(v) = old {
-            cx.se.guc.set(&name, &v, true)?;
-            spi::refresh_search_path(cx, &name)?;
+            spi::set_setting(cx, &name, &v, true)?;
         }
     }
     Ok(())
