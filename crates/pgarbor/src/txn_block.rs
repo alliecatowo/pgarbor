@@ -230,7 +230,7 @@ impl Session {
         let before = identity_slots(&self.guc);
         // The unwind comes first: nothing may keep transaction-local settings alive.
         unwind(&self.guc)?;
-        if (discarded_writes || identity_slots(&self.guc)? != before?) && self.sync_identity().is_err() {
+        if (discarded_writes || identity_slots(&self.guc).ok() != before.ok()) && self.sync_identity().is_err() {
             // The transaction has already ended, so this cannot fail it. The identity is restored
             // and `is_superuser` is off; the next statement builds a fresh env.
             self.env = None;
@@ -284,7 +284,8 @@ impl Session {
                 Err(e) => {
                     // The implicit transaction is gone; ending it is what an error in an implicit block does.
                     self.block = BlockState::Idle;
-                    let _ = self.finish_transaction(false, false);
+                    // Re-read the catalog state: the transaction that just ended had been running.
+                    let _ = self.finish_transaction(false, true);
                     return Err(e);
                 }
             };
