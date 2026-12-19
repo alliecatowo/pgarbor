@@ -142,12 +142,59 @@ fn tokens(sql: &str) -> Vec<Token> {
     out
 }
 
+/// For each token, whether a relation name can start there: right after `FROM`, `JOIN`, `ONLY`, a
+/// FROM-list comma or a parenthesis of a join. Elsewhere `a.b` is a column reference.
+fn from_items(t: &[Token]) -> Vec<bool> {
+    // Per parenthesis level: (has SELECT or DELETE, inside its FROM clause).
+    let mut levels = vec![(false, false)];
+    let mut out = vec![false; t.len()];
+    let mut opens_item = false;
+    for (i, token) in t.iter().enumerate() {
+        out[i] = opens_item;
+        let level = levels.len() - 1;
+        let mut opens = false;
+        match token {
+            Token::Word { text, quoted: false } => match text.as_str() {
+                "select" | "delete" => levels[level] = (true, false),
+                // Not `extract(epoch FROM x)` or `IS DISTINCT FROM x`.
+                "from" if levels[level].0 && !matches!(t.get(i.wrapping_sub(1)), Some(Token::Word { text, .. }) if text == "distinct") => {
+                    levels[level].1 = true;
+                    opens = true;
+                }
+                // A join can follow an earlier join's ON clause.
+                "join" if levels[level].0 => {
+                    levels[level].1 = true;
+                    opens = true;
+                }
+                "only" => opens = opens_item,
+                "lateral" => opens = opens_item,
+                "on" | "using" | "where" | "group" | "having" | "window" | "order" | "limit" | "offset" | "union"
+                | "intersect" | "except" => levels[level].1 = false,
+                _ => {}
+            },
+            Token::Symbol(sym) if sym == "," => opens = levels[level].1,
+            Token::Symbol(sym) if sym == "(" => {
+                let join = opens_item;
+                levels.push((join, join));
+                opens = join;
+            }
+            Token::Symbol(sym) if sym == ")" && level > 0 => {
+                levels.pop();
+            }
+            _ => {}
+        }
+        opens_item = opens;
+    }
+    out
+}
+
 /// `sql` writes `schema.name` where an object of this kind is named.
 fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool {
     let t = tokens(sql);
     let word = |i: usize, want: &str| matches!(t.get(i), Some(Token::Word { text, .. }) if text == want);
     let symbol = |i: usize, want: &str| matches!(t.get(i), Some(Token::Symbol(s)) if s == want);
     let keyword = |i: usize, want: &str| matches!(t.get(i), Some(Token::Word { text, quoted: false }) if text == want);
+    let in_from = from_items(&t);
     (0..t.len()).any(|i| {
         let spelled = word(i, schema) && symbol(i + 1, ".") && (word(i + 2, name) || symbol(i + 2, name));
         if !spelled {
@@ -156,7 +203,7 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
         let before = |want: &str| i > 0 && (keyword(i - 1, want) || symbol(i - 1, want));
         match kind {
             NameUse::Function => symbol(i + 3, "("),
-            NameUse::Relation => ["from", "join", "only", ",", "("].iter().any(|w| before(w)) && !symbol(i + 3, "("),
+            NameUse::Relation => in_from[i] && !symbol(i + 3, "("),
             NameUse::Type => before("::") || before("as") || matches!(t.get(i + 3), Some(Token::Literal)),
             NameUse::Operator => i >= 2 && keyword(i - 2, "operator") && symbol(i - 1, "("),
             NameUse::Collation => before("collate"),
@@ -251,6 +298,15 @@ mod tests {
         assert!(!call("SELECT second.f, f(1) FROM t second /* second.f( */"));
         assert!(written_qualified("SELECT 1 FROM second.f", "second", "f", NameUse::Relation));
         assert!(!written_qualified("SELECT x + second.f FROM t second", "second", "f", NameUse::Relation));
+        let relation = |sql| written_qualified(sql, "second", "f", NameUse::Relation);
+        assert!(relation("SELECT 1 FROM t, second.f"));
+        assert!(relation("SELECT 1 FROM (second.f JOIN t ON true)"));
+        assert!(relation("SELECT 1 FROM t JOIN u ON true JOIN second.f ON true"));
+        assert!(relation("SELECT (SELECT 1 FROM second.f) FROM t"));
+        assert!(!relation("SELECT a, second.f, g(second.f), (second.f) FROM t second"));
+        assert!(!relation("SELECT 1 FROM t second WHERE (second.f) IN (1, second.f)"));
+        assert!(!relation("SELECT extract(epoch FROM second.f) FROM t second"));
+        assert!(!relation("SELECT 1 FROM t second WHERE 1 IS DISTINCT FROM second.f"));
         assert!(written_qualified("SELECT 'a'::second.f", "second", "f", NameUse::Type));
         assert!(written_qualified("SELECT a OPERATOR(second.@@) b", "second", "@@", NameUse::Operator));
         assert!(written_qualified("SELECT (a COLLATE second.f)", "second", "f", NameUse::Collation));
