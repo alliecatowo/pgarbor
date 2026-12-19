@@ -240,7 +240,15 @@ impl Session {
     pub(crate) fn sync_identity(&mut self) -> Result<()> {
         let session_name = self.guc.show("session_authorization")?;
         let role_name = self.guc.show("role")?;
-        let env = self.refresh_env()?;
+        // With no transaction left the cached env still shows the ended one, including catalog
+        // changes a rollback discarded, so read the committed catalog instead.
+        let env = if self.txn.is_some() {
+            self.refresh_env()?
+        } else {
+            let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+            let path = SearchPath::parse(&self.guc.show("search_path")?)?;
+            CatalogEnv::new(snapshot, &path, self.user_oid)?
+        };
         let session_oid = match env.snapshot().role_by_name(&session_name) {
             Some(r) => r.oid,
             None => self.session_user_oid,
@@ -253,9 +261,6 @@ impl Session {
                 None => self.user_oid,
             }
         };
-        if session_oid == self.session_user_oid && current == self.user_oid {
-            return Ok(());
-        }
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);
         self.session_user_oid = session_oid;
@@ -295,6 +300,7 @@ impl Session {
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("role", &[text], scope)?;
+        self.identity_touched = true;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.user_oid = target;
         self.rebuild_env(&env, target, session_user)
@@ -330,6 +336,7 @@ impl Session {
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("session_authorization", &[name], scope)?;
+        self.identity_touched = true;
         self.guc.set("role", &["none".to_string()], scope)?;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.session_user_oid = target;

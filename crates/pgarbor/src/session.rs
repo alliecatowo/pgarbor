@@ -46,6 +46,8 @@ pub struct Session {
     pub(crate) user_oid: Oid,
     /// Authenticated role (changes with `SET SESSION AUTHORIZATION`).
     pub(crate) session_user_oid: Oid,
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` ran in the current transaction.
+    pub(crate) identity_touched: bool,
     pub(crate) database_oid: Oid,
     /// The core transaction, present exactly when `block != Idle`.
     pub(crate) txn: Option<Txn>,

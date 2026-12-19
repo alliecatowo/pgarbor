@@ -80,3 +80,25 @@ fn savepoint_rollback_restores_session_authorization_and_privileges() {
     let err = s.simple_query("SELECT * FROM secret").expect_err("role b has no SELECT");
     assert_eq!(err.sqlstate.code(), "42501");
 }
+
+#[test]
+fn rollback_forgets_superuser_status_granted_inside_the_transaction() {
+    let (_db, mut s, boot) = setup();
+    // Once with the role slot changed by the unwind, once with it left as it was.
+    for role_already_set in [false, true] {
+        execute(&mut s, "SET ROLE a");
+        if !role_already_set {
+            execute(&mut s, "RESET ROLE");
+        }
+        for sql in ["BEGIN", "RESET ROLE", "ALTER ROLE a SUPERUSER", "SELECT 1", "SET ROLE a", "ROLLBACK"] {
+            execute(&mut s, sql);
+        }
+        if !role_already_set {
+            execute(&mut s, "SET ROLE a");
+        }
+        assert_eq!(identity(&mut s), pair(&boot, "a"));
+        let err = s.simple_query("SET session_replication_role = replica").expect_err("a is not a superuser");
+        assert_eq!(err.sqlstate.code(), "42501");
+        execute(&mut s, "RESET ROLE");
+    }
+}

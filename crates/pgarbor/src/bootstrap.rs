@@ -172,6 +172,7 @@ fn build_session(
         opts,
         user_oid: role.oid,
         session_user_oid: role.oid,
+        identity_touched: false,
         database_oid: database.oid,
         txn: None,
         block: BlockState::Idle,

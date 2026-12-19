@@ -218,16 +218,19 @@ impl Session {
                 listen.at_abort();
             }
         }
-        self.revert_identity_with(|guc| guc.at_txn_end(committed))
+        let unwound = self.revert_identity_with(!committed, |guc| guc.at_txn_end(committed));
+        self.identity_touched = false;
+        unwound
     }
 
-    /// Run a GUC stack unwind and, if it changed the `session_authorization` or `role` slot, make
-    /// the session act as the restored identity.
-    fn revert_identity_with(&mut self, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
+    /// Run a GUC stack unwind and make the session act as the restored identity if the unwind changed
+    /// the `session_authorization` or `role` slot, or aborted work of a transaction that had set one
+    /// of them (`is_superuser` may come from catalog changes that are now discarded).
+    fn revert_identity_with(&mut self, aborting: bool, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
         let identity = |guc: &GucTable| Ok::<_, PgError>((guc.show("session_authorization")?, guc.show("role")?));
         let before = identity(&self.guc)?;
         unwind(&self.guc)?;
-        if identity(&self.guc)? != before {
+        if identity(&self.guc)? != before || (aborting && self.identity_touched) {
             self.sync_identity()?;
         }
         Ok(())
@@ -385,7 +388,7 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.block = BlockState::InBlock;
-        self.revert_identity_with(|guc| guc.at_rollback_to(name))?;
+        self.revert_identity_with(true, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
     }
 
