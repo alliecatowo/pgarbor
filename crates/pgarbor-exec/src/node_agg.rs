@@ -49,7 +49,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode};
+use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
 use pgarbor_types::catalog_data::builtin_aggregate;
@@ -207,10 +207,17 @@ fn build_call(c: &AggCall) -> AggCallRt {
         .collect();
     let mut sort_keys: Vec<SortKeyRt> = c.order_by.iter().map(SortKeyRt::from_spec).collect();
     if c.distinct && order_sensitive(c.agg, &c.arg_types) {
-        // Collations are not modelled by the engine: `compare_keys` orders text by code point.
+        // Built exactly as `ORDER BY` keys are. Collation 0: v1 sorts by code point whatever the
+        // collation (see `SortKeySpec::collation`), and `ORDER BY` keys carry none either.
         for (i, a) in c.args.iter().enumerate() {
             order_exprs.push(KeySource::Arg(i));
-            sort_keys.push(SortKeyRt { expr: a.clone(), ty: a.ty, descending: false, nulls_first: false, using_op: None });
+            sort_keys.push(SortKeyRt::from_spec(&SortKeySpec {
+                expr: a.clone(),
+                descending: false,
+                nulls_first: false,
+                collation: 0,
+                using_op: None,
+            }));
         }
     }
     AggCallRt {
