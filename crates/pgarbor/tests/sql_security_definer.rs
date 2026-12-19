@@ -1,0 +1,108 @@
+//! `SECURITY DEFINER` routines act as their owner; `session_user` and `role` do not change.
+
+mod support;
+
+use pgarbor::{Database, Session, SessionOptions};
+use pgarbor_types::Datum;
+use support::{execute, rows};
+
+fn session(db: &Database, user: &str) -> Session {
+    let options = SessionOptions { user: user.into(), ..Default::default() };
+    db.session("main", options).expect("session")
+}
+
+fn error(s: &mut Session, sql: &str) -> (String, String) {
+    let e = s.simple_query(sql).expect_err(sql);
+    (e.sqlstate.code().to_string(), e.message)
+}
+
+fn text(s: &mut Session, sql: &str) -> String {
+    match rows(s, sql).into_iter().next().and_then(|r| r.into_iter().next()) {
+        Some(Datum::Text(t)) => t,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+const WHO: &str = "current_user || ' ' || session_user || ' ' || current_setting('role') || ' ' || current_setting('is_superuser')";
+
+/// Routines owned by `boss`, a plain role that owns `secret`; `low` may only call them.
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    for sql in [
+        "CREATE ROLE low LOGIN".to_string(),
+        "CREATE ROLE boss".to_string(),
+        "GRANT CREATE ON SCHEMA public TO boss".to_string(),
+        "SET ROLE boss".to_string(),
+        "CREATE TABLE secret(id int)".to_string(),
+        "INSERT INTO secret VALUES (7)".to_string(),
+        format!("CREATE FUNCTION d() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT {WHO} || ' ' || (SELECT id FROM secret) $$"),
+        format!("CREATE FUNCTION p() RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET work_mem = '8MB' AS $$ BEGIN RETURN {WHO} || ' ' || (SELECT id FROM secret); END $$"),
+        "CREATE FUNCTION i() RETURNS text LANGUAGE sql AS $$ SELECT current_user::text $$".to_string(),
+        "RESET ROLE".to_string(),
+    ] {
+        execute(&mut s, &sql);
+    }
+    (db, s)
+}
+
+#[test]
+fn a_definer_function_runs_with_the_owners_privileges() {
+    let (db, mut admin) = setup();
+    let mut s = session(&db, "low");
+    assert_eq!(error(&mut s, "SELECT id FROM secret").0, "42501");
+    for f in ["d", "p"] {
+        assert_eq!(text(&mut s, &format!("SELECT {f}()")), "boss low none off 7");
+    }
+    // The caller is back within the same statement, and an invoker function never switches.
+    assert_eq!(text(&mut s, "SELECT d() || '|' || current_user || '|' || i()"), "boss low none off 7|low|low");
+    assert_eq!(error(&mut s, "SELECT d(), id FROM secret").0, "42501");
+    // A superuser caller is restricted to the owner too, without losing its own setting.
+    assert_eq!(text(&mut admin, "SELECT d()"), "boss postgres none on 7");
+}
+
+#[test]
+fn the_caller_is_restored_after_an_error_in_a_definer_function() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION boom() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$");
+    execute(&mut admin, "CREATE FUNCTION t() RETURNS text LANGUAGE plpgsql AS $$ BEGIN BEGIN PERFORM boom(); EXCEPTION WHEN OTHERS THEN NULL; END; RETURN current_user; END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, "SELECT t()"), "low");
+    assert_eq!(error(&mut s, "SELECT boom()").0, "P0001");
+    assert_eq!(text(&mut s, "SELECT current_user::text"), "low");
+    assert_eq!(error(&mut s, "SELECT id FROM secret").0, "42501");
+}
+
+#[test]
+fn objects_created_in_a_definer_function_belong_to_the_owner() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "SET ROLE boss");
+    execute(&mut admin, "CREATE FUNCTION mk() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN CREATE TABLE made(x int); RETURN 1; END $$");
+    execute(&mut admin, "RESET ROLE");
+    let mut s = session(&db, "low");
+    execute(&mut s, "SELECT mk()");
+    assert_eq!(text(&mut admin, "SELECT tableowner::text FROM pg_tables WHERE tablename = 'made'"), "boss");
+    assert_eq!(text(&mut s, "SELECT current_user::text"), "low");
+}
+
+#[test]
+fn procedures_switch_to_the_owner_and_run_atomically() {
+    let (db, mut admin) = setup();
+    for sql in [
+        "SET ROLE boss",
+        "CREATE PROCEDURE pp(INOUT r text) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN r := current_user; END $$",
+        "CREATE PROCEDURE ps(INOUT r text) LANGUAGE sql SECURITY DEFINER AS $$ SELECT current_user::text $$",
+        "CREATE PROCEDURE pc() LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN COMMIT; END $$",
+        "CREATE PROCEDURE hidden() LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$",
+        "REVOKE EXECUTE ON PROCEDURE hidden() FROM PUBLIC",
+        "RESET ROLE",
+    ] {
+        execute(&mut admin, sql);
+    }
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, "CALL pp(NULL)"), "boss");
+    assert_eq!(text(&mut s, "CALL ps(NULL)"), "boss");
+    assert_eq!(error(&mut s, "CALL pc()").0, "2D000");
+    assert_eq!(error(&mut s, "CALL hidden()"), ("42501".into(), "permission denied for procedure hidden".into()));
+    assert_eq!(text(&mut s, "SELECT current_user::text"), "low");
+}

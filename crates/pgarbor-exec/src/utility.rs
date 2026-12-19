@@ -81,6 +81,9 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
 pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
     let f = crate::plfunc::lookup(cx, c.procedure)?;
+    crate::perm::require_function_privilege(&cx.se, &f)?;
+    // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
+    let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {
@@ -102,7 +105,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
             (if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() }, ty)
         })
         .collect();
-    let values: Vec<Datum> = match f.language {
+    let values: Vec<Datum> = crate::plfunc::with_function_context(cx, &f, |cx| Ok(match f.language {
         crate::plfunc::LANG_PLPGSQL => crate::plpgsql::call_procedure(cx, &f, args, arg_types.clone(), nonatomic)?,
         crate::plfunc::LANG_SQL => {
             let in_args: Vec<Datum> = f
@@ -136,7 +139,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
             }
         }
         _ => return Err(PgError::unimplemented("EXE-39", "CALL of a procedure in this language")),
-    };
+    }))?;
     if outs.is_empty() {
         return Ok(ExecResult::command("CALL"));
     }
