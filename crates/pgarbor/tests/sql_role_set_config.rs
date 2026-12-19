@@ -147,3 +147,14 @@ fn a_definer_function_may_not_set_the_role_by_its_clause() {
     assert_eq!(code(&mut s, "SELECT d()"), "42501");
     assert_eq!(text(&mut s, WHO), "low none");
 }
+
+#[test]
+fn a_refresh_may_not_change_the_role() {
+    let (_db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION r() RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('role', 'mem', false); RETURN 1; END $$");
+    execute(&mut admin, "CREATE MATERIALIZED VIEW m AS SELECT r() AS x WITH NO DATA");
+    assert_eq!(code(&mut admin, "REFRESH MATERIALIZED VIEW m"), "42501");
+    assert_eq!(text(&mut admin, WHO), "postgres none");
+    execute(&mut admin, "SELECT r()");
+    assert_eq!(text(&mut admin, WHO), "mem mem");
+}

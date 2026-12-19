@@ -210,7 +210,8 @@ fn with_restricted_search_path<T>(
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
     cx.se.env = restricted;
     cx.stmt.tables.borrow_mut().clear();
-    let guard = RestrictedPath { cx, caller, outer_stored };
+    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, true);
+    let guard = RestrictedPath { cx, caller, outer_stored, outer_restricted };
     f(&mut *guard.cx)
 }
 
@@ -219,12 +220,14 @@ struct RestrictedPath<'g, 'c> {
     cx: &'g mut ExecContext<'c>,
     caller: CatalogEnv,
     outer_stored: Option<CatalogEnv>,
+    outer_restricted: bool,
 }
 
 impl Drop for RestrictedPath<'_, '_> {
     fn drop(&mut self) {
         self.cx.se.env = self.caller.with_snapshot(self.cx.se.env.snapshot().clone());
         self.cx.se.stored_env = self.outer_stored.take();
+        self.cx.stmt.security_restricted = self.outer_restricted;
         self.cx.stmt.tables.borrow_mut().clear();
         // Closing a level this code opened cannot fail; an error must not replace the one of `f`.
         let _ = self.cx.se.guc.pop_nest();

@@ -285,6 +285,9 @@ pub struct StmtState {
     pub catalog_changed: bool,
     /// Nesting depth of running `SECURITY DEFINER` functions.
     pub security_definer_depth: u32,
+    /// A maintenance operation (materialized view populate / refresh) is running (PG
+    /// `SECURITY_RESTRICTED_OPERATION`).
+    pub security_restricted: bool,
     /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
     pub pending_fk: Vec<crate::fk::PendingFkCheck>,
     /// Rows modified by the statement so far (diagnostics).

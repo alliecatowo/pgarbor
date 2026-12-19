@@ -184,6 +184,12 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
         refresh_search_path(cx, name)?;
         return Ok(new_value);
     }
+    if cx.stmt.security_restricted {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "cannot set parameter \"role\" within security-restricted operation",
+        ));
+    }
     if cx.stmt.security_definer_depth > 0 {
         return Err(PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
