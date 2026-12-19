@@ -76,6 +76,14 @@ impl CatalogEnv {
         }
     }
 
+    /// Same env acting as `user`: everything else is kept, and `path` is resolved again because
+    /// `$user` and schema USAGE depend on the user.
+    pub fn with_current_user(&self, user: Oid, path: &SearchPath) -> Result<CatalogEnv> {
+        let user_name = self.snapshot.role_name(user).unwrap_or("");
+        let resolved = resolve_search_path(&self.snapshot, path, user_name, self.path.temp_namespace)?;
+        Ok(CatalogEnv { path: Arc::new(resolved), current_user: user, ..self.clone() })
+    }
+
     /// Same env with explicit session user / database.
     pub fn with_session(mut self, session_user: Oid, database: Oid) -> CatalogEnv {
         self.session_user = session_user;

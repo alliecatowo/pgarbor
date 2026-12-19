@@ -229,10 +229,13 @@ impl Session {
         param_types: Vec<TypeId>,
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
-        // A failed statement's settings are unwound with its transaction, which syncs the identity.
-        let done = self.run_exec(command, env, params, param_types, f)?;
-        self.adopt_role_change()?;
-        Ok(done)
+        let done = self.run_exec(command, env, params, param_types, f);
+        // The statement may have changed the role, even if it then failed. It has run either way, so
+        // a failure here only drops the cached env: the next statement builds a fresh one.
+        if self.adopt_role_change().is_err() {
+            self.env = None;
+        }
+        done
     }
 
     fn run_exec<R>(

@@ -13,7 +13,6 @@
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
@@ -220,12 +219,7 @@ pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: b
         Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
         None => return Err(PgError::internal("session settings have no search_path")),
     };
-    let env = CatalogEnv::new(cx.se.env.snapshot().clone(), &path, user)?
-        .with_session(session_user, cx.se.env.database())
-        .with_row_security(cx.se.env.row_security())
-        .with_committed(cx.se.env.committed().cloned());
-    cx.se.env = env;
-    cx.stmt.tables.borrow_mut().clear();
+    cx.se.env = cx.se.env.with_current_user(user, &path)?;
     Ok(())
 }
 
