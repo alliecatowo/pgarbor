@@ -901,9 +901,11 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
     // The text means what its dependencies say, whatever the renaming session's search_path. A
-    // definition whose recorded dependencies are incomplete binds with that path instead.
+    // definition stored without any recorded dependencies has only that path to go by.
+    if deps.is_empty() {
+        return bind_view_with(sql, old_names, env, env);
+    }
     bind_view_with(sql, old_names, env, &env.for_stored_text(sql, deps))
-        .or_else(|e| bind_view_with(sql, old_names, env, env).map_err(|_| e))
 }
 
 fn bind_view_with(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, names: &CatalogEnv) -> Result<String> {

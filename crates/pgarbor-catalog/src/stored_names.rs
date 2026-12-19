@@ -168,7 +168,7 @@ fn from_items(t: &[Token]) -> Vec<bool> {
                 }
                 "only" => opens = opens_item,
                 "lateral" => opens = opens_item,
-                "on" | "using" | "where" | "group" | "having" | "window" | "order" | "limit" | "offset" | "union"
+                "where" | "group" | "having" | "window" | "order" | "limit" | "offset" | "union"
                 | "intersect" | "except" => levels[level].1 = false,
                 _ => {}
             },
@@ -302,6 +302,7 @@ mod tests {
         assert!(relation("SELECT 1 FROM t, second.f"));
         assert!(relation("SELECT 1 FROM (second.f JOIN t ON true)"));
         assert!(relation("SELECT 1 FROM t JOIN u ON true JOIN second.f ON true"));
+        assert!(relation("SELECT 1 FROM t JOIN u ON t.a IN (1, 2), second.f"));
         assert!(relation("SELECT (SELECT 1 FROM second.f) FROM t"));
         assert!(!relation("SELECT a, second.f, g(second.f), (second.f) FROM t second"));
         assert!(!relation("SELECT 1 FROM t second WHERE (second.f) IN (1, second.f)"));
