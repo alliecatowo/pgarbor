@@ -26,14 +26,16 @@
 //! Result element type for polymorphic functions: `ctx.result_type` (array OID) / `Array.elem`.
 //!
 //! Hash functions: `hash_array` combines element hashes with PG's `hashint*`/`hashtext`/`hashfloat*`
-//! algorithms (`access/hash/hashfunc.c`) for the element types listed in `hash_kind`. Other element types
-//! (numeric, interval, enums, records, ...) are reported as 0A000 through `PgError::unimplemented`; json
-//! gives 42883 `could not identify a hash function for type json`.
+//! algorithms (`access/hash/hashfunc.c`) for the element types listed in `hash_kind`, `hashenum` for
+//! enums, and the base type's algorithm for domains. Other element types (numeric, interval, records, ...)
+//! are reported as 0A000 through `PgError::unimplemented`; json gives 42883
+//! `could not identify a hash function for type json`.
 use crate::array::{Array, MAXDIM};
 use crate::compare;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
+use crate::enum_type;
 use crate::func::{FuncImpl, SetIter};
 use crate::io;
 use crate::names::display_name;
@@ -488,11 +490,22 @@ enum HashKind {
     Bpchar,
     Bytea,
     Uuid,
+    /// Carries the enum type: values are label text, `hashenum` hashes the label's pg_enum OID.
+    Enum(Oid),
+}
+
+/// The type under any stack of domains: a domain hashes like its base type.
+fn hash_base_type(env: &dyn TypeEnv, mut oid: Oid) -> Oid {
+    while let Some(info) = env.type_info(oid).filter(|i| i.typtype == b'd') {
+        oid = info.basetype;
+    }
+    oid
 }
 
 /// Element hash support. Errors are raised before any element is hashed, as PG does at lookup time.
 fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
-    Ok(match elem {
+    let base = hash_base_type(env, elem);
+    Ok(match base {
         oids::BOOL => HashKind::Bool,
         oids::CHAR => HashKind::Char,
         oids::INT2 => HashKind::Int2,
@@ -522,6 +535,7 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
                 format!("could not identify a hash function for type {}", display_name(env, elem)),
             ))
         }
+        _ if env.enum_labels(base).is_some() => HashKind::Enum(base),
         _ => {
             return Err(PgError::unimplemented(
                 "TYP-38",
@@ -556,8 +570,9 @@ fn hash_float_extended(v: f64, seed: u64) -> Result<u64> {
     compare::pg_hash_bytes_extended(&key.to_ne_bytes(), seed)
 }
 
-fn hash32(kind: HashKind, d: &Datum) -> Result<u32> {
+fn hash32(env: &dyn TypeEnv, kind: HashKind, d: &Datum) -> Result<u32> {
     match (kind, d) {
+        (HashKind::Enum(ty), Datum::Text(s)) => compare::pg_hash_uint32(enum_type::label_oid(env, ty, s)?),
         (HashKind::Bool, Datum::Bool(b)) => compare::pg_hash_uint32((*b as i32) as u32),
         (HashKind::Char, Datum::Char(c)) => compare::pg_hash_uint32((*c as i8 as i32) as u32),
         (HashKind::Int2, Datum::Int2(v)) => compare::pg_hash_uint32((*v as i32) as u32),
@@ -577,8 +592,11 @@ fn hash32(kind: HashKind, d: &Datum) -> Result<u32> {
     }
 }
 
-fn hash64(kind: HashKind, d: &Datum, seed: u64) -> Result<u64> {
+fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64> {
     match (kind, d) {
+        (HashKind::Enum(ty), Datum::Text(s)) => {
+            compare::pg_hash_uint32_extended(enum_type::label_oid(env, ty, s)?, seed)
+        }
         (HashKind::Bool, Datum::Bool(b)) => compare::pg_hash_uint32_extended((*b as i32) as u32, seed),
         (HashKind::Char, Datum::Char(c)) => compare::pg_hash_uint32_extended((*c as i8 as i32) as u32, seed),
         (HashKind::Int2, Datum::Int2(v)) => compare::pg_hash_uint32_extended((*v as i32) as u32, seed),
@@ -607,7 +625,7 @@ fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let kind = hash_kind(ctx.env, a.elem)?;
     let mut result: u32 = 1;
     for item in &a.items {
-        let h = if item.is_null() { 0 } else { hash32(kind, item)? };
+        let h = if item.is_null() { 0 } else { hash32(ctx.env, kind, item)? };
         result = (result << 5).wrapping_sub(result).wrapping_add(h);
     }
     Ok(Datum::Int4(result as i32))
@@ -619,7 +637,7 @@ fn hash_array_extended_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let kind = hash_kind(ctx.env, a.elem)?;
     let mut result: u64 = 1;
     for item in &a.items {
-        let h = if item.is_null() { 0 } else { hash64(kind, item, seed)? };
+        let h = if item.is_null() { 0 } else { hash64(ctx.env, kind, item, seed)? };
         result = (result << 5).wrapping_sub(result).wrapping_add(h);
     }
     Ok(Datum::Int8(result as i64))
@@ -1452,7 +1470,7 @@ fn width_bucket_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{IoConfig, TestSession};
+    use crate::context::{EnumLabel, IoConfig, TestSession};
     use crate::registry::builtin_env;
 
     fn ints(v: &[i32]) -> Datum {
@@ -1564,5 +1582,55 @@ mod tests {
     fn width_bucket_counts_thresholds() {
         let r = run(&[], |c| width_bucket_array_fn(&[Datum::Int4(3), ints(&[1, 2, 4])], c));
         assert_eq!(r.unwrap(), Datum::Int4(2));
+    }
+
+    /// Expected values from PostgreSQL 18 for an enum whose `red`/`purple` pg_enum OIDs are 16386/16388,
+    /// under the label they had before and after `ALTER TYPE ... RENAME VALUE`.
+    #[test]
+    fn enum_array_hashes_match_postgres() {
+        const COLOR: Oid = pgarbor_common::FIRST_NORMAL_OID;
+
+        struct ColorEnv(&'static str);
+
+        impl TypeEnv for ColorEnv {
+            fn type_info(&self, _oid: Oid) -> Option<registry::TypeInfo> {
+                None
+            }
+            fn type_by_name(&self, _schema: Option<&str>, _typname: &str) -> Option<Oid> {
+                None
+            }
+            fn enum_labels(&self, oid: Oid) -> Option<std::sync::Arc<[EnumLabel]>> {
+                (oid == COLOR).then(|| {
+                    vec![
+                        EnumLabel { oid: 16386, label: "red".to_string(), sort_order: 1.0 },
+                        EnumLabel { oid: 16388, label: self.0.to_string(), sort_order: 2.0 },
+                    ]
+                    .into()
+                })
+            }
+        }
+
+        for second in ["purple", "mauve"] {
+            let env = ColorEnv(second);
+            let cfg = IoConfig::default();
+            let sess = TestSession::default();
+            let ctx = FuncCtx {
+                env: &env,
+                io: &cfg,
+                session: &sess,
+                arg_types: &[],
+                result_type: TypeId::INT4,
+                collation: 0,
+            };
+            let mut items = vec![Datum::Text("red".into()), Datum::Text(second.into())];
+            let plain = Datum::array(Array::from_vec(COLOR, items.clone()));
+            items.push(Datum::Null);
+            let with_null = Datum::array(Array::from_vec(COLOR, items));
+            assert_eq!(hash_array_fn(&[with_null], &ctx).unwrap(), Datum::Int4(995_438_408));
+            assert_eq!(
+                hash_array_extended_fn(&[plain, Datum::Int8(7)], &ctx).unwrap(),
+                Datum::Int8(6_922_519_457_807_929_278)
+            );
+        }
     }
 }
