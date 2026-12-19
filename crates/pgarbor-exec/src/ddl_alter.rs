@@ -311,8 +311,9 @@ fn is_null_at(row: &[Datum], slot: usize) -> bool {
 /// Bind the CHECK text of a domain whose value has type `value_type` (module docs). The result is
 /// executable over the one-slot row `[value]`.
 fn bind_domain_check(cx: &ExecContext, value_type: TypeId, sql: &str) -> Result<BoundExpr> {
+    let env = cx.se.stored_text_env();
     let bctx = BindContext {
-        env: &cx.se.env,
+        env: &env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.statement_ts,

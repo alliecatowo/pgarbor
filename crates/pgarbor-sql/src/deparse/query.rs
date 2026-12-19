@@ -1619,6 +1619,11 @@ fn collect_expr<'q>(
                     d.add(ObjAddr::new(ObjClass::Proc, w.func));
                 }
             }
+            ExprKind::Collate(c) => {
+                if c.collation >= FIRST_NORMAL_OBJECT_ID {
+                    d.add(ObjAddr::new(ObjClass::Collation, c.collation));
+                }
+            }
             ExprKind::Op(o) => {
                 if o.op.op >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Operator, o.op.op));

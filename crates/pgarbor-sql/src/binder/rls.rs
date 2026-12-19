@@ -15,6 +15,7 @@ use pgarbor_common::{PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};
+use pgarbor_catalog::StoredExpr;
 use super::stored::bind_stored_expr;
 use crate::diag::ExprClause;
 use crate::ir::{
@@ -109,8 +110,9 @@ fn policy_ctx() -> ExprCtx {
 }
 
 /// Bind a stored policy expression over the table (`Column{0, 1, attnum}`).
-fn bind_policy_expr(b: &mut Binder, rel: &Relation, sql: &str) -> Result<BoundExpr> {
-    let e = bind_stored_expr(b, sql, rel.oid, policy_ctx())?;
+fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Result<BoundExpr> {
+    let _stored = b.env.enter_stored(&stored.sql, &stored.depends_on);
+    let e = bind_stored_expr(b, &stored.sql, rel.oid, policy_ctx())?;
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)
     } else {
@@ -134,7 +136,7 @@ fn security_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, out: &mut Vec<Bou
     let mut permissive: Vec<BoundExpr> = Vec::new();
     for p in perm {
         if let Some(u) = &p.using {
-            permissive.push(bind_policy_expr(b, rel, &u.sql)?);
+            permissive.push(bind_policy_expr(b, rel, u)?);
         }
     }
     if permissive.is_empty() {
@@ -143,7 +145,7 @@ fn security_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, out: &mut Vec<Bou
     }
     for p in restr {
         if let Some(u) = &p.using {
-            let q = bind_policy_expr(b, rel, &u.sql)?;
+            let q = bind_policy_expr(b, rel, u)?;
             if !out.contains(&q) {
                 out.push(q);
             }
@@ -166,18 +168,18 @@ fn with_check_options(
     out: &mut Vec<TargetWco>,
 ) -> Result<()> {
     let (perm, restr) = policies_for(b, rel, cmd)?;
-    let pick = |p: &Policy| -> Option<String> {
+    let pick = |p: &Policy| -> Option<StoredExpr> {
         if !force_using {
             if let Some(w) = &p.with_check {
-                return Some(w.sql.clone());
+                return Some(w.clone());
             }
         }
-        p.using.as_ref().map(|u| u.sql.clone())
+        p.using.clone()
     };
     let mut permissive: Vec<BoundExpr> = Vec::new();
     for p in &perm {
-        if let Some(sql) = pick(p) {
-            permissive.push(bind_policy_expr(b, rel, &sql)?);
+        if let Some(stored) = pick(p) {
+            permissive.push(bind_policy_expr(b, rel, &stored)?);
         }
     }
     if permissive.is_empty() {
@@ -186,8 +188,8 @@ fn with_check_options(
     }
     out.push(TargetWco { kind, relname: rel.name.clone(), polname: None, expr: or_all(permissive) });
     for p in &restr {
-        if let Some(sql) = pick(p) {
-            let expr = bind_policy_expr(b, rel, &sql)?;
+        if let Some(stored) = pick(p) {
+            let expr = bind_policy_expr(b, rel, &stored)?;
             out.push(TargetWco { kind, relname: rel.name.clone(), polname: Some(p.name.clone()), expr });
         }
     }

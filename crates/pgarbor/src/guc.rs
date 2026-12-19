@@ -72,6 +72,9 @@ const CANT_CHANGE_PARAM: SqlState = SqlState(*b"55P02");
 /// 3B001 `invalid_savepoint_specification`.
 const INVALID_SAVEPOINT: SqlState = SqlState(*b"3B001");
 
+/// Stack level of a maintenance operation; no savepoint can have this name.
+const NEST_LEVEL: &str = "\0maintenance";
+
 /// Parameters `RESET ALL` never touches (PG `GUC_NO_RESET_ALL`, `utils/misc/guc_tables.c`).
 const NO_RESET_ALL: &[&str] = &[
     "seed",
@@ -268,6 +271,22 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
         let value = validate_value(def, &inner.slots[idx].value, &text)?;
+        assign(inner, idx, value.clone(), GucSource::Session, scope);
+        Ok(value)
+    }
+
+    /// `set_config()` and saved settings: `text` is the whole stored value (PG takes it verbatim), so
+    /// a list such as `a, b` is not quoted as one element the way a `SET` value would be.
+    fn set_text(&self, name: &str, text: &str, scope: GucScope) -> Result<String> {
+        if is_placeholder_name(name) {
+            return self.set(name, &[text.to_string()], scope);
+        }
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        let def = inner.slots[idx].def;
+        check_settable(inner, def, false)?;
+        let value = validate_value(def, &inner.slots[idx].value, text)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
     }
@@ -469,11 +488,18 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn push_nest(&self) -> Result<()> {
+        self.at_savepoint(NEST_LEVEL)
+    }
+    fn pop_nest(&self) -> Result<()> {
+        self.at_rollback_to(NEST_LEVEL)?;
+        self.at_release(NEST_LEVEL)
+    }
     fn get(&self, name: &str) -> Option<String> {
         self.show(name).ok()
     }
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
-        GucTable::set(self, name, &[value.to_string()], if is_local { GucScope::Local } else { GucScope::Session })
+        self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.setting_rows()
