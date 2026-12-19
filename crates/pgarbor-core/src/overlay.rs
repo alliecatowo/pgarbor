@@ -205,7 +205,9 @@ impl Overlay {
         Ok(())
     }
 
-    /// Like `put` but never logged (see module docs).
+    /// Like `put` but never logged (see module docs). Deliberately does NOT record a before-image:
+    /// this is sequence state, which PostgreSQL updates in place, so a statement that advances a
+    /// sequence and then reads it sees the new value whatever its snapshot is.
     pub fn put_unlogged(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.write_entry(key, Some(value.to_vec()));
         Ok(())
@@ -615,6 +617,16 @@ mod tests {
         assert!(it.next().is_none());
         assert!(it.next().is_none());
     }
+
+    #[test]
+    fn unlogged_writes_are_visible_through_open_views() {
+        let mut o = Overlay::new();
+        o.put_unlogged(b"seq", b"1").unwrap();
+        let view = o.open_view();
+        o.put_unlogged(b"seq", b"2").unwrap();
+        assert_eq!(o.view_get(&view, b"seq"), Some(Some(b"2".to_vec())));
+    }
+
     #[test]
     fn views_keep_their_contents_across_rollback_and_clear() {
         let mut o = Overlay::new();
