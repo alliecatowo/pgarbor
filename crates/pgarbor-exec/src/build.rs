@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use pgarbor_common::Result;
 use pgarbor_plan::explain_fmt::NodeActual;
-use pgarbor_plan::plan::{NodeKind, Plan, PlanNode};
+use pgarbor_plan::plan::{CteBodyPlan, NodeKind, Plan, PlanKind, PlanNode};
 
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
@@ -122,9 +122,21 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         rt.stats = b.stats.clone();
         (root, rt)
     };
-    if plan.ctes.iter().any(|c| matches!(c.body, pgarbor_plan::plan::CteBodyPlan::Modify(_))) {
-        let mut ex = Executor::new(&mut rt, cx);
-        node_cte::run_modify_ctes(&mut ex)?;
+    let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
+    // A statement that writes reads the data as it was when it started. Plain DML without
+    // sub-queries reads its whole input before writing, so it needs no view.
+    let reads_after_writes = modify_ctes
+        || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
+            && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
+    let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
+    if modify_ctes {
+        let outer = cx.stmt.view.clone();
+        cx.stmt.view = view.clone().or_else(|| outer.clone());
+        let ran = node_cte::run_modify_ctes(&mut Executor::new(&mut rt, cx));
+        cx.stmt.view = outer;
+        ran?;
     }
-    Ok(PlanStream::from_parts(root, rt, plan.kind, plan.output.clone()))
+    let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
+    stream.view = view;
+    Ok(stream)
 }

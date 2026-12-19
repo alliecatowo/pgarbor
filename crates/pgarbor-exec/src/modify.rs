@@ -218,7 +218,7 @@ impl ModifyTableOp {
                         None => continue,
                     };
                     // First match wins: a target row matched by several input rows is updated once.
-                    if !seen.insert((member, rowid)) {
+                    if !seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
                         continue;
                     }
                     let updated = if member == oid {
@@ -230,6 +230,7 @@ impl ModifyTableOp {
                     if let Some((stored_in, new_row)) = updated
                     {
                         count += 1;
+                        ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let mut r = returning_input(new_row, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
@@ -245,7 +246,7 @@ impl ModifyTableOp {
                         Some(id) => id,
                         None => continue,
                     };
-                    if !seen.insert((member, rowid)) {
+                    if !seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
                         continue;
                     }
                     let deleted = if member == oid {
@@ -255,6 +256,7 @@ impl ModifyTableOp {
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         count += 1;
+                        ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let mut r = returning_input(deleted, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
@@ -372,7 +374,8 @@ fn run_merge(
                 MergePlanActionKind::DoNothing => {}
                 MergePlanActionKind::Update(u) => {
                     let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
-                    if !touched.insert(rowid) {
+                    // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
+                    if !touched.insert(rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
                         return Err(merge_twice());
                     }
                     let old: Vec<Datum> = spec
@@ -382,6 +385,7 @@ fn run_merge(
                         .collect();
                     if let Some(new_row) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
                         count += 1;
+                        ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
                             kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE"));
                         }
@@ -389,11 +393,13 @@ fn run_merge(
                 }
                 MergePlanActionKind::Delete => {
                     let rowid = rowid.ok_or_else(|| PgError::internal("MERGE DELETE without a target row"))?;
-                    if !touched.insert(rowid) {
+                    // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
+                    if !touched.insert(rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
                         return Err(merge_twice());
                     }
                     if let Some(old) = dml_delete::delete_one(ex, td, policy, input_row, rowid)? {
                         count += 1;
+                        ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
                             kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE"));
                         }

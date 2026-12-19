@@ -673,6 +673,8 @@ fn value_type(d: &Datum) -> Option<TypeId> {
         Datum::Oid(_) => oids::OID,
         Datum::Char(_) => oids::CHAR,
         Datum::Record(_) => oids::RECORD,
+        // `hash_one` takes the element type from the array value itself.
+        Datum::Array(_) => oids::ANYARRAY,
         _ => return None,
     };
     Some(TypeId::of(oid))
@@ -706,6 +708,25 @@ fn hash_bytes_s(b: &[u8], seed: Option<u64>) -> Result<u64> {
 fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u64> {
     if let Datum::Record(vals) = v {
         return hash_record_value(ctx, ty, vals, seed);
+    }
+    if let Datum::Array(a) = v {
+        // PG names the array type when its elements cannot be hashed; anonymous `record[]` cannot.
+        let unhashable = || {
+            PgError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("could not identify a hash function for type {}[]", names::display_name(ctx.env, a.elem)),
+            )
+        };
+        if a.elem == oids::RECORD {
+            return Err(unhashable());
+        }
+        return crate::array::funcs::hash_array_value(ctx.env, a, seed).map_err(|e| {
+            if e.sqlstate == SqlState::UNDEFINED_FUNCTION {
+                unhashable()
+            } else {
+                e
+            }
+        });
     }
     let oid = ty.oid;
     match (oid, v) {

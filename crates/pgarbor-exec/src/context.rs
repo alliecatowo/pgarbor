@@ -286,6 +286,9 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// Read view of the statement being executed: query scans read through it, so they do not see
+    /// the statement's own writes. `None` = read the latest writes.
+    pub view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The execution context (module docs).

@@ -179,6 +179,9 @@ pub struct Runtime {
     /// Values of the enclosing simple-form `CASE x WHEN ...` operands (innermost last), read by
     /// `ExprKind::CaseTestValue`.
     pub case_stack: Vec<Datum>,
+    /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
+    /// later operator of the same statement skips them (PG `TM_SelfModified`).
+    pub modified_rows: std::collections::HashSet<(pgarbor_common::Oid, u64)>,
 }
 
 /// The handle operators and the evaluator receive: runtime state plus the execution context.
@@ -305,17 +308,32 @@ pub struct PlanStream {
     pub(crate) done: bool,
     pub(crate) returned: u64,
     pub(crate) affected: Option<u64>,
+    /// The statement's read view (`build::open_plan`), installed while this stream runs.
+    pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
     /// `None`. A DML plan without RETURNING returns no rows but performs all its writes on the
     /// first call. Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+        // Without a view of its own a stream reads through the caller's, if any.
+        let Some(view) = self.view.clone() else { return self.fetch_rows(cx, max_rows) };
+        let saved = cx.stmt.view.replace(view);
+        let out = self.fetch_rows(cx, max_rows);
+        cx.stmt.view = saved;
+        // A finished stream reads nothing more: stop collecting before-images for it.
+        if self.done {
+            self.view = None;
+        }
+        out
+    }
+
+    fn fetch_rows(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         let mut out: Vec<Row> = Vec::new();
         if self.done {
             return Ok(out);

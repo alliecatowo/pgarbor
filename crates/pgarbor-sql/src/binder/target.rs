@@ -189,6 +189,11 @@ pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
             }
             Ok(query.output.get((cr.attnum - 1) as usize).and_then(|c| c.origin))
         }
+        RangeKind::Cte { .. } => Ok(b.scopes[idx]
+            .cte_origins
+            .iter()
+            .find(|(rt, _)| *rt == cr.rt_index)
+            .and_then(|(_, o)| o.get(usize::try_from(cr.attnum - 1).ok()?).copied().flatten())),
         _ => Ok(None),
     }
 }

@@ -620,27 +620,31 @@ fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64
     }
 }
 
-fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let a = array_arg(arg(args, 0)?)?;
-    let kind = hash_kind(ctx.env, a.elem)?;
-    let mut result: u32 = 1;
+/// `hash_array` body, or `hash_array_extended` when `seed` is given (the result is then 64-bit).
+pub(crate) fn hash_array_value(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) -> Result<u64> {
+    let kind = hash_kind(env, a.elem)?;
+    let mut result: u64 = 1;
     for item in &a.items {
-        let h = if item.is_null() { 0 } else { hash32(ctx.env, kind, item)? };
+        let h = match seed {
+            _ if item.is_null() => 0,
+            None => u64::from(hash32(env, kind, item)?),
+            Some(seed) => hash64(env, kind, item, seed)?,
+        };
         result = (result << 5).wrapping_sub(result).wrapping_add(h);
     }
-    Ok(Datum::Int4(result as i32))
+    // Without a seed PG accumulates in uint32; the low half of the 64-bit fold is that value.
+    Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
+}
+
+fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let a = array_arg(arg(args, 0)?)?;
+    Ok(Datum::Int4(hash_array_value(ctx.env, a, None)? as u32 as i32))
 }
 
 fn hash_array_extended_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
     let seed = int8_of(arg(args, 1)?)? as u64;
-    let kind = hash_kind(ctx.env, a.elem)?;
-    let mut result: u64 = 1;
-    for item in &a.items {
-        let h = if item.is_null() { 0 } else { hash64(ctx.env, kind, item, seed)? };
-        result = (result << 5).wrapping_sub(result).wrapping_add(h);
-    }
-    Ok(Datum::Int8(result as i64))
+    Ok(Datum::Int8(hash_array_value(ctx.env, a, Some(seed))? as i64))
 }
 
 // ---------------------------------------------------------------------------------------------
