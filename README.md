@@ -17,6 +17,8 @@ it checks that compatibility by running the same tests against a pinned, real Po
 > Branch export and detach without overwrite require a filesystem that supports atomic exclusive
 > rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
 
+**Documentation and browser demo:** <https://alliecatowo.github.io/pgarbor/>
+
 ![PGArbor CLI creating a single-file database, running SQL, and isolating writes on a branch](docs/media/hero.webp)
 
 ## Key features
