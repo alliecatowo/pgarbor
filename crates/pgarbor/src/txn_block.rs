@@ -66,7 +66,7 @@ use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
-use crate::guc::GucScope;
+use crate::guc::{GucScope, GucTable};
 use crate::guc_derive;
 use crate::session::Session;
 use crate::types::StatementResult;
@@ -215,7 +215,19 @@ impl Session {
                 listen.at_abort();
             }
         }
-        self.guc.at_txn_end(committed)
+        self.revert_identity_with(|guc| guc.at_txn_end(committed))
+    }
+
+    /// Run a GUC stack unwind and, if it changed the `session_authorization` or `role` slot, make
+    /// the session act as the restored identity.
+    fn revert_identity_with(&mut self, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
+        let identity = |guc: &GucTable| Ok::<_, PgError>((guc.show("session_authorization")?, guc.show("role")?));
+        let before = identity(&self.guc)?;
+        unwind(&self.guc)?;
+        if identity(&self.guc)? != before {
+            self.sync_identity()?;
+        }
+        Ok(())
     }
 
     /// Characteristics of a block chained from a failed one: the abort already reverted the
@@ -370,7 +382,7 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.block = BlockState::InBlock;
-        self.guc.at_rollback_to(name)?;
+        self.revert_identity_with(|guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
     }
 

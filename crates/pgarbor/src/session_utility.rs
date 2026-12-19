@@ -235,9 +235,8 @@ impl Session {
 
     /// Re-derive the identity fields from the transactional `session_authorization` and `role` GUC slots.
     /// The GUC stack reverts those slots when a transaction or savepoint ends, but `user_oid`,
-    /// `session_user_oid`, `is_superuser` and the cached env are plain fields that do not revert. Statement
-    /// paths in this module call this first, so a rolled-back `SET ROLE` / `SET SESSION AUTHORIZATION` does not
-    /// leave the session acting as the discarded role.
+    /// `session_user_oid`, `is_superuser` and the cached env are plain fields that do not revert, so
+    /// every unwind that changes a slot calls this.
     pub(crate) fn sync_identity(&mut self) -> Result<()> {
         let session_name = self.guc.show("session_authorization")?;
         let role_name = self.guc.show("role")?;
@@ -270,7 +269,6 @@ impl Session {
     /// `SET ROLE` / `SET ROLE NONE` core (the caller ran `ensure_txn`). Membership: PG `check_role`
     /// requires `member_can_set_role(session user, role)`.
     fn set_role_impl(&mut self, role: Option<&str>, scope: GucScope) -> Result<()> {
-        self.sync_identity()?;
         let env = self.refresh_env()?;
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let session_user = self.session_user_oid;
@@ -306,7 +304,6 @@ impl Session {
     /// `check_session_authorization`: the target must be the authenticated user, or the authenticated
     /// user must be a superuser. Also resets the current role to none.
     fn set_session_auth_impl(&mut self, user: Option<&str>, scope: GucScope) -> Result<()> {
-        self.sync_identity()?;
         let env = self.refresh_env()?;
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let authenticated = self.connection_user_oid(&env)?;
@@ -497,7 +494,6 @@ impl Session {
     /// `SHOW name` (one text column named like the canonical parameter) or `SHOW ALL`
     /// (`name`, `setting`, `description`). Tag `SHOW`.
     pub(crate) fn exec_show(&mut self, name: Option<&str>) -> Result<StatementResult> {
-        self.sync_identity()?;
         match name {
             None => {
                 let all = self.guc.show_all()?;

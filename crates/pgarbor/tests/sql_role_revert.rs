@@ -1,0 +1,82 @@
+//! SET ROLE / SET SESSION AUTHORIZATION follow transaction and savepoint boundaries (issue #84).
+
+mod support;
+
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn identity(s: &mut Session) -> (String, String) {
+    let text = |d: &Datum| match d {
+        Datum::Text(t) => t.clone(),
+        other => panic!("expected a name, got {other:?}"),
+    };
+    let out = rows(s, "SELECT session_user::text, current_user::text");
+    (text(&out[0][0]), text(&out[0][1]))
+}
+
+fn setup() -> (Database, Session, String) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE a");
+    execute(&mut s, "CREATE ROLE b");
+    let boot = identity(&mut s).0;
+    (db, s, boot)
+}
+
+fn pair(session_user: &str, current_user: &str) -> (String, String) {
+    (session_user.to_string(), current_user.to_string())
+}
+
+#[test]
+fn rollback_restores_role_and_commit_keeps_it() {
+    let (_db, mut s, boot) = setup();
+    for sql in ["BEGIN", "SET ROLE a", "ROLLBACK"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair(&boot, &boot));
+    for sql in ["BEGIN", "SET ROLE a", "COMMIT"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair(&boot, "a"));
+}
+
+#[test]
+fn local_overrides_end_with_the_transaction() {
+    let (_db, mut s, boot) = setup();
+    execute(&mut s, "SET LOCAL ROLE a");
+    assert_eq!(identity(&mut s), pair(&boot, &boot));
+    for sql in ["BEGIN", "SET ROLE a", "SET LOCAL ROLE b"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair(&boot, "b"));
+    execute(&mut s, "COMMIT");
+    assert_eq!(identity(&mut s), pair(&boot, "a"));
+    for sql in ["RESET ROLE", "BEGIN", "SET LOCAL SESSION AUTHORIZATION a", "COMMIT"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair(&boot, &boot));
+}
+
+#[test]
+fn savepoint_rollback_restores_session_authorization_and_privileges() {
+    let (_db, mut s, boot) = setup();
+    execute(&mut s, "CREATE TABLE secret(id int)");
+    execute(&mut s, "GRANT SELECT ON secret TO a");
+    for sql in ["BEGIN", "SET SESSION AUTHORIZATION a", "SAVEPOINT s1", "SET SESSION AUTHORIZATION b"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair("b", "b"));
+    execute(&mut s, "ROLLBACK TO SAVEPOINT s1");
+    assert_eq!(identity(&mut s), pair("a", "a"));
+    execute(&mut s, "SELECT * FROM secret");
+    execute(&mut s, "ROLLBACK");
+    assert_eq!(identity(&mut s), pair(&boot, &boot));
+
+    for sql in ["SET ROLE b", "BEGIN", "SET ROLE a", "ROLLBACK"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(identity(&mut s), pair(&boot, "b"));
+    let err = s.simple_query("SELECT * FROM secret").expect_err("role b has no SELECT");
+    assert_eq!(err.sqlstate.code(), "42501");
+}
