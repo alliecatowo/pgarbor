@@ -106,3 +106,16 @@ fn procedures_switch_to_the_owner_and_run_atomically() {
     assert_eq!(error(&mut s, "CALL hidden()"), ("42501".into(), "permission denied for procedure hidden".into()));
     assert_eq!(text(&mut s, "SELECT current_user::text"), "low");
 }
+
+#[test]
+fn a_failed_definer_routine_leaves_neither_its_changes_nor_its_identity() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "SET ROLE boss");
+    execute(&mut admin, "CREATE PROCEDURE half() LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN CREATE TABLE made(x int); PERFORM set_config('search_path', 'nowhere', true); RAISE EXCEPTION 'boom'; END $$");
+    execute(&mut admin, "RESET ROLE");
+    execute(&mut admin, "CREATE FUNCTION t() RETURNS text LANGUAGE plpgsql AS $$ BEGIN BEGIN CALL half(); EXCEPTION WHEN OTHERS THEN NULL; END; RETURN current_user || ' ' || current_setting('search_path'); END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(text(&mut s, "SELECT t()"), "low \"$user\", public");
+    assert_eq!(error(&mut s, "SELECT id FROM secret").0, "42501");
+    assert_eq!(error(&mut admin, "SELECT * FROM made").0, "42P01");
+}

@@ -79,11 +79,10 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
 /// placeholders), run the procedure, and return one row of its OUT / INOUT parameters when it has
 /// any.
 pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
-    let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
     let f = crate::plfunc::lookup(cx, c.procedure)?;
     crate::perm::require_function_privilege(&cx.se, &f)?;
     // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
-    let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
+    let nonatomic = std::mem::take(&mut cx.stmt.nonatomic) && !f.security_definer && f.config.is_empty();
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {

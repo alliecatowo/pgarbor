@@ -147,16 +147,18 @@ pub(crate) fn with_function_context<T>(
         return with_proconfig(cx, f, body);
     }
     let caller = cx.se.env.clone();
+    let caller_path = cx.se.guc.get("search_path");
     act_as(cx, f.owner)?;
     // A definer function may not change the role, by its SET clause either.
     cx.stmt.security_definer_depth += 1;
     let out = with_proconfig(cx, f, body);
     cx.stmt.security_definer_depth -= 1;
-    // The body may have changed the catalog or the search_path: both carry over to the caller.
-    let restored = if cx.se.guc.get("search_path").is_some() {
+    // Put the caller back first, which cannot fail: the owner must never outlive the call. The
+    // body's catalog changes carry over, and so does a search_path it changed.
+    cx.se.env = caller.with_snapshot(cx.se.env.snapshot().clone());
+    let restored = if cx.se.guc.get("search_path") != caller_path {
         act_as(cx, caller.current_user())
     } else {
-        cx.se.env = caller.with_snapshot(cx.se.env.snapshot().clone());
         Ok(())
     };
     out.and_then(|v| restored.map(|()| v))
