@@ -1,0 +1,47 @@
+//! Anonymous records (`row(...)`) as grouping, DISTINCT and set-operation keys. Expected values were
+//! taken from PostgreSQL 18.
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{rows, session};
+
+#[test]
+fn anonymous_records_group_and_deduplicate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let text = |t: &str| Datum::Text(t.into());
+
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT row(a,b)::text, count(*) FROM (VALUES (2,'x'),(1,'y'),(2,'x'),(NULL,NULL)) t(a,b) \
+             GROUP BY row(a,b) ORDER BY row(a,b)"
+        ),
+        vec![
+            vec![text("(1,y)"), Datum::Int8(1)],
+            vec![text("(2,x)"), Datum::Int8(2)],
+            vec![text("(,)"), Datum::Int8(1)],
+        ]
+    );
+    // NULL fields group together; values that differ only in scale are equal.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM (VALUES (1.0,NULL::int[]),(1.00,NULL),(1.0,'{1}')) t(a,b) \
+             GROUP BY row(a,b) ORDER BY 1"
+        ),
+        vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(DISTINCT row(a, row(a))) FROM (VALUES (1),(1),(2)) t(a)"),
+        vec![vec![Datum::Int8(2)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT row(1,'a')::text UNION SELECT row(1,'a')::text").len(),
+        1
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM (SELECT row(1,2) UNION SELECT row(1,2)) u"),
+        vec![vec![Datum::Int8(1)]]
+    );
+}
