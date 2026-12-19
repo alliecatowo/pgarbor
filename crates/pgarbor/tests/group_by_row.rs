@@ -94,6 +94,13 @@ fn anonymous_record_fields_keep_their_declared_types() {
         count(&mut s, "(SELECT DISTINCT q FROM (SELECT a FROM (VALUES (1),(1),(2)) t(a)) q) u"),
         vec![vec![Datum::Int8(2)]]
     );
+    // Whole rows of joined subqueries and VALUES carry their columns' types too.
+    for from in [
+        "(SELECT * FROM (VALUES (1,'a'::char(2))) a(id,x) JOIN (VALUES (1,2)) b(id,y) USING (id)) q",
+        "(VALUES (1,'a'),(1,'a')) q(a,b)",
+    ] {
+        assert_eq!(count(&mut s, &format!("(SELECT DISTINCT q FROM {from}) u")), one, "{from}");
+    }
     // Records of different column types are not silently compared as one type.
     for sql in [
         "SELECT row(1::int4) UNION SELECT row(1::int8)",

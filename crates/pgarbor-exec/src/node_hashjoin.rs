@@ -29,6 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::anon_record::field_types;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::Datum;
 
@@ -117,8 +118,9 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
-            if o.ty.oid == pgarbor_types::oids::RECORD && o.ty != i.ty {
-                return Err(PgError::unimplemented("TYP-50", "joining records of different column types"));
+            // Records whose shapes are both known and differ would encode differently.
+            if field_types(o.ty).zip(field_types(i.ty)).is_some_and(|(a, b)| a != b) {
+                return Err(PgError::unimplemented("EXE-17", "joining records of different column types"));
             }
             key_cols.push(KeyColumn::asc(o.ty));
         }

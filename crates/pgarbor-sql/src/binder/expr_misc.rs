@@ -217,7 +217,12 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
         args.push(bind_arg(b, e, ec)?.expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    let ty = record_type(args.iter().map(|a| a.ty));
+    // An unresolved literal may still take another type, so such a row has no shape yet.
+    let ty = if args.iter().any(|a| a.ty.oid == oids::UNKNOWN) {
+        TypeId::RECORD
+    } else {
+        record_type(args.iter().map(|a| a.ty))
+    };
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
