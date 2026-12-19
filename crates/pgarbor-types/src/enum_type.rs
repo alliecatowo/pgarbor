@@ -345,17 +345,21 @@ fn enum_range_bounds(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(label_array(oid, picked.into_iter()))
 }
 
-/// OID of the pg_enum row of a label argument (what `hashenum` hashes).
-fn label_oid(args: &[Datum], ctx: &FuncCtx) -> Result<Oid> {
-    let oid = enum_type_of(ctx)?;
-    let labels = labels_of(ctx.env, oid)?;
-    let text = label_of(arg(args, 0)?)?;
-    Ok(lookup_label(ctx.env, oid, &labels, text)?.oid)
+/// OID of the pg_enum row of `label` (what `hashenum` and `hash_array` hash). `RENAME VALUE` keeps the
+/// OID, so hashes do not change when a label is renamed.
+pub(crate) fn label_oid(env: &dyn TypeEnv, enum_oid: Oid, label: &str) -> Result<Oid> {
+    let labels = labels_of(env, enum_oid)?;
+    Ok(lookup_label(env, enum_oid, &labels, label)?.oid)
+}
+
+/// [`label_oid`] of the first argument of an enum function call.
+fn arg_label_oid(args: &[Datum], ctx: &FuncCtx) -> Result<Oid> {
+    label_oid(ctx.env, enum_type_of(ctx)?, label_of(arg(args, 0)?)?)
 }
 
 /// `hashenum(anyenum)` = PG `hashoid` of the label's pg_enum OID.
 fn hashenum(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let v = compare::pg_hash_uint32(label_oid(args, ctx)?)?;
+    let v = compare::pg_hash_uint32(arg_label_oid(args, ctx)?)?;
     Ok(Datum::Int4(v as i32))
 }
 
@@ -364,7 +368,7 @@ fn hashenumextended(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = arg(args, 1)?
         .as_i64()
         .ok_or_else(|| PgError::internal("hashenumextended seed must be int8"))?;
-    let v = compare::pg_hash_uint32_extended(label_oid(args, ctx)?, seed as u64)?;
+    let v = compare::pg_hash_uint32_extended(arg_label_oid(args, ctx)?, seed as u64)?;
     Ok(Datum::Int8(v as i64))
 }
 
