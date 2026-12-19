@@ -206,6 +206,7 @@ fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, dat
         guc.apply_startup(name, value, GucSource::User)?;
     }
     guc.force_value("session_authorization", &opts.user)?;
+    guc.force_value("session_authorization_oid", &role.oid.to_string())?;
     guc.force_value("is_superuser", if role.superuser { "on" } else { "off" })?;
     Ok(())
 }

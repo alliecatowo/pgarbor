@@ -109,6 +109,10 @@ pub static HIDDEN_DEFS: &[GucDef] = &[
         true,
     ),
     hidden("role", GucContext::User, GucType::String, "none", "Sets the current role.", false),
+    // OIDs behind the two settings above (`0` = no role set). They share the settings' transaction
+    // and savepoint stack, so unwinding restores identities, not names that may have been reused.
+    hidden("session_authorization_oid", GucContext::Internal, GucType::String, "0", "Session user OID.", false),
+    hidden("role_oid", GucContext::Internal, GucType::String, "0", "Current role OID.", false),
 ];
 
 fn index() -> &'static HashMap<String, &'static GucDef> {

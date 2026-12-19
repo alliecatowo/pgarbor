@@ -270,6 +270,16 @@ impl GucTable {
         Ok(value)
     }
 
+    /// Assignment of an `Internal` parameter by the session layer: no validation, but saved on the
+    /// stack like `SET` so that transaction and savepoint ends restore it.
+    pub(crate) fn set_internal(&self, name: &str, value: &str, scope: GucScope) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        assign(inner, idx, value.to_string(), GucSource::Session, scope);
+        Ok(())
+    }
+
     /// `RESET name` / `SET name TO DEFAULT`.
     pub fn reset(&self, name: &str, scope: GucScope) -> Result<String> {
         let mut guard = self.inner.borrow_mut();

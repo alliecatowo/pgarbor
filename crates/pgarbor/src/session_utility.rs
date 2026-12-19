@@ -33,6 +33,7 @@
 //!   `DISCARD SEQUENCES`, `DISCARD TEMP`.
 //! * `LISTEN ch` / `UNLISTEN ch|*` / `NOTIFY ch [, 'payload']`: queue in `ListenState` (applied at
 //!   commit, `notify.rs`); tags `LISTEN`, `UNLISTEN`, `NOTIFY`. `LISTEN` in a failed block: 25P02 (generic).
+use crate::guc::GucTable;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::{CatalogEnv, SearchPath};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -164,6 +165,15 @@ fn check_known(name: &str) -> Result<()> {
     }
 }
 
+/// The `(session user, role)` OID slots; role `0` = none.
+pub(crate) fn identity_slots(guc: &GucTable) -> Result<(Oid, Oid)> {
+    let oid = |name: &str| {
+        let text = guc.show(name)?;
+        text.parse::<Oid>().map_err(|_| PgError::internal(format!("invalid {name} \"{text}\"")))
+    };
+    Ok((oid("session_authorization_oid")?, oid("role_oid")?))
+}
+
 impl Session {
     /// 25P02 when the block is failed (LISTEN / UNLISTEN / NOTIFY are not accepted there).
     fn reject_if_failed(&self) -> Result<()> {
@@ -233,15 +243,24 @@ impl Session {
         }
     }
 
-    /// Re-derive the identity fields from the transactional `session_authorization` and `role` GUC slots.
-    /// The GUC stack reverts those slots when a transaction or savepoint ends, but `user_oid`,
-    /// `session_user_oid`, `is_superuser` and the cached env are plain fields that do not revert, so
-    /// unwinds call this. A role is looked up by name only when its own slot changed; otherwise it
-    /// keeps its OID (so a concurrent rename does not matter, as in PostgreSQL) and only what the
-    /// catalog says about it is read again.
-    pub(crate) fn sync_identity(&mut self, session_changed: bool, role_changed: bool) -> Result<()> {
-        let session_name = self.guc.show("session_authorization")?;
-        let role_name = self.guc.show("role")?;
+    /// Re-derive the identity fields from the transactional OID slots. The GUC stack reverts those
+    /// when a transaction or savepoint ends, but `user_oid`, `session_user_oid`, `is_superuser` and
+    /// the cached env are plain fields that do not revert, so unwinds call this.
+    pub(crate) fn sync_identity(&mut self) -> Result<()> {
+        let (session_oid, role_oid) = identity_slots(&self.guc)?;
+        let current = if role_oid == 0 { session_oid } else { role_oid };
+        // The identity is restored before anything that can fail.
+        self.session_user_oid = session_oid;
+        self.user_oid = current;
+        let refreshed = self.refresh_identity_env(current, session_oid);
+        if refreshed.is_err() {
+            self.guc.force_value("is_superuser", "off")?;
+        }
+        refreshed
+    }
+
+    /// `is_superuser` and the cached env for the restored identity.
+    fn refresh_identity_env(&mut self, current: Oid, session: Oid) -> Result<()> {
         // With no transaction left the cached env still shows the ended one, including catalog
         // changes a rollback discarded, so read the committed catalog instead.
         let env = if self.txn.is_some() {
@@ -249,29 +268,16 @@ impl Session {
         } else {
             let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
-            CatalogEnv::new(snapshot, &path, self.user_oid)?
-                .with_session(self.session_user_oid, self.database_oid)
+            CatalogEnv::new(snapshot, &path, current)?
+                .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
-        };
-        // A restored role that was dropped or renamed meanwhile resolves to no role at all: no
-        // privileges, rather than those of the identity being discarded.
-        let resolve = |name: &str| env.snapshot().role_by_name(name).map_or(0, |r| r.oid);
-        let session_oid = if session_changed { resolve(&session_name) } else { self.session_user_oid };
-        let current = if role_name == "none" {
-            session_oid
-        } else if role_changed {
-            resolve(&role_name)
-        } else {
-            self.user_oid
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);
-        self.session_user_oid = session_oid;
-        self.user_oid = current;
         if self.guc.show("is_superuser")? != on_off(is_super) {
             self.guc.force_value("is_superuser", on_off(is_super))?;
         }
-        self.rebuild_env(&env, current, session_oid)
+        self.rebuild_env(&env, current, session)
     }
 
     /// `SET ROLE` / `SET ROLE NONE` core (the caller ran `ensure_txn`). Membership: PG `check_role`
@@ -303,6 +309,8 @@ impl Session {
         };
         let is_super = graph.is_superuser(target);
         self.guc.set("role", &[text], scope)?;
+        let role_oid = if role.is_some() { target } else { 0 };
+        self.guc.set_internal("role_oid", &role_oid.to_string(), scope)?;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.user_oid = target;
         self.rebuild_env(&env, target, session_user)
@@ -339,6 +347,8 @@ impl Session {
         let is_super = graph.is_superuser(target);
         self.guc.set("session_authorization", &[name], scope)?;
         self.guc.set("role", &["none".to_string()], scope)?;
+        self.guc.set_internal("session_authorization_oid", &target.to_string(), scope)?;
+        self.guc.set_internal("role_oid", "0", scope)?;
         self.guc.force_value("is_superuser", on_off(is_super))?;
         self.session_user_oid = target;
         self.user_oid = target;

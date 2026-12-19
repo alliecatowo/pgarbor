@@ -69,6 +69,7 @@ use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, Transactio
 use crate::guc::{GucScope, GucTable};
 use crate::guc_derive;
 use crate::session::Session;
+use crate::session_utility::identity_slots;
 use crate::types::StatementResult;
 
 /// 25P02 for a statement that a failed block does not accept (module docs).
@@ -221,18 +222,15 @@ impl Session {
         self.revert_identity_with(!committed, |guc| guc.at_txn_end(committed))
     }
 
-    /// Run a GUC stack unwind and make the session act as the restored identity. A changed
-    /// `session_authorization` or `role` slot is adopted. After an abort, what the catalog says
-    /// about the role (`is_superuser`, memberships) is read again even if the slots are unchanged,
-    /// because the changes it was derived from may be gone.
+    /// Run a GUC stack unwind and make the session act as the restored identity. After an abort,
+    /// what the catalog says about the role (`is_superuser`, memberships) is read again even if the
+    /// identity is unchanged, because the changes it was derived from may be gone.
     fn revert_identity_with(&mut self, aborting: bool, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
-        let identity = |guc: &GucTable| Ok::<_, PgError>((guc.show("session_authorization")?, guc.show("role")?));
-        let before = identity(&self.guc);
+        let before = identity_slots(&self.guc);
         // The unwind comes first: nothing may keep transaction-local settings alive.
         unwind(&self.guc)?;
-        let (before, after) = (before?, identity(&self.guc)?);
-        if before != after || aborting {
-            self.sync_identity(before.0 != after.0, before.1 != after.1)?;
+        if aborting || identity_slots(&self.guc)? != before? {
+            self.sync_identity()?;
         }
         Ok(())
     }
