@@ -248,21 +248,20 @@ impl Session {
         } else {
             let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
-            CatalogEnv::new(snapshot, &path, self.user_oid)?.with_session(self.session_user_oid, self.database_oid)
+            CatalogEnv::new(snapshot, &path, self.user_oid)?
+                .with_session(self.session_user_oid, self.database_oid)
+                .with_row_security(crate::guc_derive::row_security(&self.guc)?)
         };
-        let session_oid = match env.snapshot().role_by_name(&session_name) {
-            Some(r) if adopt_slots => r.oid,
-            _ => self.session_user_oid,
-        };
+        // A restored role that was dropped or renamed meanwhile resolves to no role at all: no
+        // privileges, rather than those of the identity being discarded.
+        let resolve = |name: &str| env.snapshot().role_by_name(name).map_or(0, |r| r.oid);
+        let session_oid = if adopt_slots { resolve(&session_name) } else { self.session_user_oid };
         let current = if !adopt_slots {
             self.user_oid
         } else if role_name == "none" {
             session_oid
         } else {
-            match env.snapshot().role_by_name(&role_name) {
-                Some(r) => r.oid,
-                None => self.user_oid,
-            }
+            resolve(&role_name)
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);

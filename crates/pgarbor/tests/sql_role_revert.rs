@@ -116,3 +116,19 @@ fn savepoint_rollback_and_abort_forget_role_attribute_changes() {
     let err = s.simple_query("SET session_replication_role = replica").expect_err("a is not a superuser");
     assert_eq!(err.sqlstate.code(), "42501");
 }
+
+#[test]
+fn a_restored_role_that_no_longer_exists_grants_nothing() {
+    let (db, mut s, _boot) = setup();
+    execute(&mut s, "CREATE TABLE secret(id int)");
+    execute(&mut s, "GRANT SELECT ON secret TO a, b");
+    execute(&mut s, "SET ROLE a");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "SET ROLE b");
+    execute(&mut session(&db, "main"), "ALTER ROLE a RENAME TO renamed");
+    execute(&mut s, "ROLLBACK");
+    let err = s.simple_query("SELECT * FROM secret").expect_err("the restored role is gone");
+    assert_eq!(err.sqlstate.code(), "42501");
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "SELECT * FROM secret");
+}

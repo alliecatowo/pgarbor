@@ -186,7 +186,6 @@ impl Session {
     /// before anything else can fail.
     fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         self.block = BlockState::Idle;
-        let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
                 if commit {
@@ -198,14 +197,14 @@ impl Session {
             None => Ok(CommitOutcome::RolledBack),
         };
         let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
-        let cleanup = self.finish_transaction(committed, wrote);
+        let cleanup = self.finish_transaction(committed);
         let outcome = result?;
         cleanup?;
         Ok(outcome)
     }
 
     /// Per-end cleanup shared by every transaction end (module docs).
-    fn finish_transaction(&mut self, committed: bool, wrote: bool) -> Result<()> {
+    fn finish_transaction(&mut self, committed: bool) -> Result<()> {
         self.portals.clear();
         // The next transaction compares against its own committed catalog; until it reads one, the
         // cached env must not treat labels this transaction added as uncommitted.
@@ -219,23 +218,20 @@ impl Session {
                 listen.at_abort();
             }
         }
-        self.revert_identity_with(!committed && wrote, |guc| guc.at_txn_end(committed))
+        self.revert_identity_with(!committed, |guc| guc.at_txn_end(committed))
     }
 
     /// Run a GUC stack unwind and make the session act as the restored identity. A changed
-    /// `session_authorization` or `role` slot is adopted. `discarded_writes` means catalog changes
-    /// (`ALTER ROLE`, memberships) may be gone, so `is_superuser` is derived again even when the
-    /// slots are unchanged.
-    fn revert_identity_with(
-        &mut self,
-        discarded_writes: bool,
-        unwind: impl FnOnce(&GucTable) -> Result<()>,
-    ) -> Result<()> {
+    /// `session_authorization` or `role` slot is adopted. After an abort, what the catalog says
+    /// about the role (`is_superuser`, memberships) is read again even if the slots are unchanged,
+    /// because the changes it was derived from may be gone.
+    fn revert_identity_with(&mut self, aborting: bool, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
         let identity = |guc: &GucTable| Ok::<_, PgError>((guc.show("session_authorization")?, guc.show("role")?));
-        let before = identity(&self.guc)?;
+        let before = identity(&self.guc);
+        // The unwind comes first: nothing may keep transaction-local settings alive.
         unwind(&self.guc)?;
-        let changed = identity(&self.guc)? != before;
-        if changed || discarded_writes {
+        let changed = identity(&self.guc)? != before?;
+        if changed || aborting {
             self.sync_identity(changed)?;
         }
         Ok(())
@@ -287,7 +283,7 @@ impl Session {
                 Err(e) => {
                     // The implicit transaction is gone; ending it is what an error in an implicit block does.
                     self.block = BlockState::Idle;
-                    let _ = self.finish_transaction(false, false);
+                    let _ = self.finish_transaction(false);
                     return Err(e);
                 }
             };
@@ -391,10 +387,9 @@ impl Session {
     /// `ROLLBACK TO [SAVEPOINT] name` (module docs). A failed block becomes `InBlock` again.
     fn rollback_to_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
-        let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.block = BlockState::InBlock;
-        self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
+        self.revert_identity_with(true, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
     }
 
