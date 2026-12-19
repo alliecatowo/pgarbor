@@ -9,8 +9,9 @@
 //!   `could not bind {host}:{port}: {os error text}`; when `io::ErrorKind::AddrInUse` the message
 //!   is exactly `could not bind {host}:{port}: address in use` (the CLI maps this substring to exit
 //!   code 2, see harness-02).
-//! * `Unix{dir, port}` (cfg(unix)): path `<dir>/.s.PGSQL.<port>`. Path longer than 107 bytes:
-//!   `58030` `Unix-domain socket path "<path>" is too long (maximum 107 bytes)`. If the file exists:
+//! * `Unix{dir, port}` (cfg(unix)): path `<dir>/.s.PGSQL.<port>`. Path longer than the platform
+//!   limit (`sizeof(sun_path) - 1`: 103 bytes on macOS/iOS/BSD, 107 on Linux):
+//!   `58030` `Unix-domain socket path "<path>" is too long (maximum <N> bytes)`. If the file exists:
 //!   preserve non-sockets and symlinks. A successful socket probe reports address in use.
 //!   Remove only a socket that refuses connection and still has the same device and inode.
 //!   Bind, `set_permissions(mode = unix_socket_mode)`, non-blocking. Use a private directory.
@@ -201,14 +202,34 @@ pub(crate) fn accept_with_cleanup(
 
 fn io_error(message: String) -> PgError { PgError::new(SqlState::IO_ERROR, message) }
 
+/// Maximum byte length of a NUL-terminated Unix-domain socket path (`sizeof(sun_path) - 1`).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+const UNIX_PATH_MAX: usize = 103;
+#[cfg(all(unix, not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))))]
+const UNIX_PATH_MAX: usize = 107;
+
 #[cfg(unix)]
 fn bind_unix(dir: &std::path::Path, port: u16, mode: u32, spec: &ListenAddr) -> Result<BoundListener> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     let path = dir.join(format!(".s.PGSQL.{port}"));
     use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().as_bytes().len() > 107 {
-        return Err(io_error(format!("Unix-domain socket path \"{}\" is too long (maximum 107 bytes)", path.display())));
+    if path.as_os_str().as_bytes().len() > UNIX_PATH_MAX {
+        return Err(io_error(format!("Unix-domain socket path \"{}\" is too long (maximum {UNIX_PATH_MAX} bytes)", path.display())));
     }
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let inspect = || std::fs::symlink_metadata(&path);
@@ -286,11 +307,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_path_limit_is_reported_before_bind() {
-        let dir = PathBuf::from(format!("/{}", "x".repeat(110)));
+        use std::os::unix::ffi::OsStrExt;
+        let suffix_len = "/.s.PGSQL.5432".len();
+        let dir = PathBuf::from(format!("/{}", "x".repeat(UNIX_PATH_MAX - suffix_len)));
+        assert_eq!(dir.join(".s.PGSQL.5432").as_os_str().as_bytes().len(), UNIX_PATH_MAX + 1);
         let cfg = ServerConfig::loopback("main").with_unix(dir, 5432);
         let error = bind_all(&cfg).err().expect("long Unix path must fail");
         assert_eq!(error.sqlstate.code(), "58030");
-        assert!(error.message.contains("maximum 107 bytes"));
+        assert!(error.message.contains(&format!("maximum {UNIX_PATH_MAX} bytes")));
     }
 
     #[cfg(unix)]
