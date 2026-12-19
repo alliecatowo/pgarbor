@@ -91,3 +91,18 @@ fn distinct_sort_follows_the_argument_type_and_filter() {
         ["{2,3}"]
     );
 }
+
+#[test]
+fn distinct_evaluates_a_volatile_argument_once_per_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE seq");
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT nextval('seq'))::text FROM (VALUES (1),(2),(3)) v(x)"),
+        ["{1,2,3}"]
+    );
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT x ORDER BY x DESC)::text || nextval('seq') FROM (VALUES (1),(2)) v(x)"),
+        ["{2,1}4"]
+    );
+}

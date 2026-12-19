@@ -35,8 +35,9 @@
 //!   the surviving rows are also fed in order: by `order_by`, then by the arguments ascending, NULLS
 //!   LAST (aggregates whose result cannot depend on order, such as `count` and `max`, are fed
 //!   immediately);
-//! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`) or DISTINCT: do not
-//!   transition yet; buffer `(sort key values, arg values)` per group and at finalization sort the buffer with
+//! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`), or DISTINCT with an
+//!   order-sensitive aggregate: do not transition yet; buffer `(sort key values, arg values)` per
+//!   group and at finalization sort the buffer with
 //!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
 //! * Finalize with `state.finalize(&FuncCtx)`.
@@ -54,10 +55,10 @@ use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
 use pgarbor_types::catalog_data::builtin_aggregate;
 use pgarbor_types::compare;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
-use crate::eval::{eval_exprs, eval_opt_qual, eval_qual};
+use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::eval_call::with_func_ctx;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
@@ -68,20 +69,32 @@ const MAX_MASK_KEYS: usize = 63;
 /// One buffered input row of an ordered aggregate: `(sort key values, argument values)`.
 type SortItem = (Vec<Datum>, Vec<Datum>);
 
-/// Whether an aggregate's result can depend on the order it sees distinct values in. The listed ones
-/// cannot; everything else (collecting aggregates, float `sum`, user-defined) is assumed to.
-fn order_sensitive(agg: pgarbor_common::Oid) -> bool {
-    !matches!(
-        builtin_aggregate(agg).map(|a| a.name),
-        Some("count" | "min" | "max" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor")
-    )
+/// Whether an aggregate's result can depend on the order it sees distinct values in. Those listed
+/// cannot, nor can `sum`/`avg` over exact numbers; everything else (collecting aggregates, float
+/// `sum`, user-defined) is assumed to.
+fn order_sensitive(agg: pgarbor_common::Oid, arg_types: &[TypeId]) -> bool {
+    match builtin_aggregate(agg).map(|a| a.name) {
+        Some("count" | "min" | "max" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor") => false,
+        Some("sum" | "avg") => !arg_types
+            .iter()
+            .all(|t| matches!(t.oid, oids::INT2 | oids::INT4 | oids::INT8 | oids::NUMERIC)),
+        _ => true,
+    }
+}
+
+/// Where one sort key value of a buffered row comes from.
+enum KeySource {
+    /// An already evaluated argument. DISTINCT keys use this, so a volatile argument runs once.
+    Arg(usize),
+    /// An `ORDER BY` expression evaluated over the input row.
+    Expr(BoundExpr),
 }
 
 /// Static, per-call information derived from the plan's `AggCall`.
 struct AggCallRt {
     call: AggCall,
-    /// Sort key expressions (`call.order_by`, then the arguments under DISTINCT).
-    order_exprs: Vec<BoundExpr>,
+    /// Sort key sources (`call.order_by`, then the arguments under DISTINCT).
+    order_exprs: Vec<KeySource>,
     /// Comparison keys matching `order_exprs`, used to sort the buffer at finalization.
     sort_keys: Vec<SortKeyRt>,
     /// Encoding of the aggregated argument tuple used by DISTINCT.
@@ -184,11 +197,19 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
 
 /// Static information of one aggregate call.
 fn build_call(c: &AggCall) -> AggCallRt {
-    let mut order_exprs: Vec<BoundExpr> = c.order_by.iter().map(|k| k.expr.clone()).collect();
+    let mut order_exprs: Vec<KeySource> = c
+        .order_by
+        .iter()
+        .map(|k| match c.args.iter().position(|a| c.distinct && *a == k.expr) {
+            Some(i) => KeySource::Arg(i),
+            None => KeySource::Expr(k.expr.clone()),
+        })
+        .collect();
     let mut sort_keys: Vec<SortKeyRt> = c.order_by.iter().map(SortKeyRt::from_spec).collect();
-    if c.distinct && order_sensitive(c.agg) {
-        for a in &c.args {
-            order_exprs.push(a.clone());
+    if c.distinct && order_sensitive(c.agg, &c.arg_types) {
+        // Collations are not modelled by the engine: `compare_keys` orders text by code point.
+        for (i, a) in c.args.iter().enumerate() {
+            order_exprs.push(KeySource::Arg(i));
             sort_keys.push(SortKeyRt { expr: a.clone(), ty: a.ty, descending: false, nulls_first: false, using_op: None });
         }
     }
@@ -256,7 +277,13 @@ fn feed_row(ex: &mut Executor, calls: &[AggCallRt], insts: &mut [AggInstance], r
         if c.sort_keys.is_empty() {
             with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| inst.state.transition(&args, fc))?;
         } else {
-            let keyvals = eval_exprs(ex, &c.order_exprs, row)?;
+            let mut keyvals = Vec::with_capacity(c.order_exprs.len());
+            for source in &c.order_exprs {
+                keyvals.push(match source {
+                    KeySource::Arg(i) => args[*i].clone(),
+                    KeySource::Expr(e) => eval(ex, e, row)?,
+                });
+            }
             inst.buf.push((keyvals, args));
         }
     }
