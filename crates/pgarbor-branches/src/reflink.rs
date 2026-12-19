@@ -25,9 +25,11 @@
 //! # macOS (`#[cfg(target_os = "macos")]`)
 //! `libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0)` with `CString`s from
 //! `std::os::unix::ffi::OsStrExt::as_bytes` (interior NUL → Unsupported). `dst` must not exist
-//! (check first → `destination_exists`). errno `ENOTSUP`/`EXDEV`/`EINVAL` → Unsupported; others →
-//! `Err(PgError::io(..))`. Success → open dst and `sync_all`. NOTE: this block is never compiled by
-//! the Linux CI's `cargo check`; keep it minimal and mirror the Linux structure exactly.
+//! (checked via `symlink_metadata` so dangling symlinks also return `destination_exists` without
+//! being unlinked). On `clonefile` failure (`rc == -1`), never unlink `dst` because `clonefile` is
+//! atomic and leaves no destination file on error; errno `ENOTSUP`/`EXDEV`/`EINVAL` → Unsupported,
+//! `EEXIST` → `destination_exists`, others → `Err(PgError::io(..))`. On success (`rc == 0`), open
+//! `dst` and `sync_all`, removing `dst` best-effort only if open or `sync_all` fails.
 //!
 //! # Other platforms
 //! `Ok(CloneOutcome::Unsupported { reason: "reflink cloning is not available on this platform" })`.
@@ -35,7 +37,9 @@
 //! Required tests (Linux, `tempfile` dev-dep): cloning on tmpfs/ext4 returns `Unsupported` and
 //! leaves no `dst` behind; existing dst → 58P02; on btrfs/xfs-reflink (skip when unsupported)
 //! the clone has identical bytes.
-use pgarbor_common::{PgError, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use pgarbor_common::PgError;
+use pgarbor_common::Result;
 use std::path::Path;
 
 // CONTRACT
@@ -120,16 +124,17 @@ fn clone_file_impl(src: &Path, dst: &Path) -> Result<CloneOutcome> {
             })
         }
     };
-    if dst.exists() {
+    if std::fs::symlink_metadata(dst).is_ok() {
         return Err(crate::error::destination_exists(dst));
     }
     // SAFETY: both pointers reference valid NUL-terminated strings that outlive the call.
     let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
     if rc == -1 {
         let err = std::io::Error::last_os_error();
+        // macOS `clonefile` is atomic and does not create `dst` on error; never unlink `dst`
+        // here because it may already belong to an existing file or dangling symlink.
         match err.raw_os_error() {
             Some(e) if e == libc::ENOTSUP || e == libc::EXDEV || e == libc::EINVAL => {
-                let _ = std::fs::remove_file(dst);
                 return Ok(CloneOutcome::Unsupported {
                     reason: format!("clonefile failed: {err}"),
                 });
@@ -141,7 +146,6 @@ fn clone_file_impl(src: &Path, dst: &Path) -> Result<CloneOutcome> {
                 return Err(crate::error::destination_exists(dst));
             }
             _ => {
-                let _ = std::fs::remove_file(dst);
                 return Err(PgError::io(
                     &format!(
                         "could not clone file \"{}\" to \"{}\"",
@@ -153,9 +157,18 @@ fn clone_file_impl(src: &Path, dst: &Path) -> Result<CloneOutcome> {
             }
         }
     }
-    let f = std::fs::File::open(dst).map_err(|e| pgarbor_storage::error::open_failed(dst, &e))?;
-    f.sync_all()
-        .map_err(|e| pgarbor_storage::error::fsync_failed(dst, &e))?;
+    let f = match std::fs::File::open(dst) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(dst);
+            return Err(pgarbor_storage::error::open_failed(dst, &e));
+        }
+    };
+    if let Err(e) = f.sync_all() {
+        drop(f);
+        let _ = std::fs::remove_file(dst);
+        return Err(pgarbor_storage::error::fsync_failed(dst, &e));
+    }
     Ok(CloneOutcome::Cloned)
 }
 
@@ -171,7 +184,7 @@ pub fn platform_has_reflink() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
@@ -200,6 +213,26 @@ mod tests {
         let err = clone_file(&src, &dst).unwrap_err();
         assert_eq!(err.sqlstate.0, *b"58P02");
         assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn dangling_symlink_destination_is_58p02_and_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let target = dir.path().join("missing-target");
+        let dst = dir.path().join("dangling.bin");
+        std::fs::write(&src, b"hello").unwrap();
+        symlink(&target, &dst).unwrap();
+        assert!(!dst.exists());
+        assert!(std::fs::symlink_metadata(&dst).is_ok());
+
+        let err = clone_file(&src, &dst).unwrap_err();
+        assert_eq!(err.sqlstate.0, *b"58P02");
+        let meta = std::fs::symlink_metadata(&dst).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&dst).unwrap(), target);
     }
 
     #[test]
