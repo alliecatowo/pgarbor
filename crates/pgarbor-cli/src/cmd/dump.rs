@@ -75,7 +75,7 @@ pub fn quote_ident(s: &str) -> Result<String, CliError> {
 
 /// PostgreSQL literal quoting under `standard_conforming_strings = on`.
 pub fn quote_literal(s: &str) -> Result<String, CliError> {
-    let escaped = s.contains('\\');
+    let escaped = s.contains(['\\', '\n', '\r']);
     let mut out = String::with_capacity(s.len() + if escaped { 3 } else { 2 });
     if escaped { out.push('E'); }
     out.push('\'');
@@ -83,6 +83,8 @@ pub fn quote_literal(s: &str) -> Result<String, CliError> {
         match c {
             '\'' => out.push_str("''"),
             '\\' if escaped => out.push_str("\\\\"),
+            '\n' if escaped => out.push_str("\\n"),
+            '\r' if escaped => out.push_str("\\r"),
             _ => out.push(c),
         }
     }
@@ -107,6 +109,7 @@ mod tests {
         assert_eq!(quote_literal("plain").expect("quote literal"), "'plain'");
         assert_eq!(quote_literal("it's").expect("quote literal"), "'it''s'");
         assert_eq!(quote_literal("a\\b").expect("quote literal"), "E'a\\\\b'");
+        assert_eq!(quote_literal("a\nb\rc").expect("quote literal"), r"E'a\nb\rc'");
     }
 
     #[test]
@@ -182,16 +185,31 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             None=>blockers.push(format!("object oid {oid} (comment)")),
         }
     }
+    // Anything else the dump cannot reproduce: refuse rather than silently drop it.
+    for (sql,what) in [
+        ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
+        ("SELECT oid FROM pg_policy","row-level security policies"),
+        ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384","user-defined rules"),
+        ("SELECT oid FROM pg_operator WHERE oid >= 16384","user-defined operators"),
+        ("SELECT oid FROM pg_cast WHERE oid >= 16384","user-defined casts"),
+        ("SELECT oid FROM pg_collation WHERE oid >= 16384","user-defined collations"),
+        ("SELECT oid FROM pg_conversion WHERE oid >= 16384","user-defined conversions"),
+        ("SELECT oid FROM pg_opclass WHERE oid >= 16384","user-defined operator classes"),
+        ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
+        ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
+    ] {
+        if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
+    }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
-    let mut tables=Vec::new();let mut constraints=Vec::new();let mut indexes=Vec::new();
+    let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
         if required(r,3)?!="r" {continue;}
         let oid=required(r,0)?.parse::<u32>().map_err(|_|CliError::internal("invalid relation oid"))?;
         let schema=required(r,1)?.to_owned();let name=required(r,2)?.to_owned();
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
-        let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
+        let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
         let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
         let mut defs=Vec::new();let mut names=Vec::new();
         for col in columns {
@@ -211,9 +229,15 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         if !args.data_only {text.push_str(&format!("CREATE TABLE {qualified} ({});\n",defs.join(", ")));}
         // Deferrable/non-enforced constraints have no faithful reload path yet.
         for c in constraint_rows {
-            if required(&c,5)?=="n" {continue;}
-            if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is deferrable or not validated",quote_ident(required(&c,0)?)?));continue;}
-            constraints.push(format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?));
+            let contype=required(&c,5)?;
+            if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" || required(&c,6)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is deferrable, not enforced or not validated",quote_ident(required(&c,0)?)?));continue;}
+            if contype=="n" {continue;}
+            let ddl=format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?);
+            match contype {
+                "f"=>foreign_keys.push(ddl),
+                "c"|"p"|"u"=>constraints.push(ddl),
+                _=>blockers.push(format!("{qualified} (table): constraint {} has an unsupported type",quote_ident(required(&c,0)?)?)),
+            }
         }
         for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
         if names.is_empty() {blockers.push(format!("{qualified} (table): zero-column table"));continue;}
@@ -226,6 +250,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
-    if !args.data_only {for ddl in constraints.into_iter().chain(indexes) {text.push_str(&ddl);}}
+    // Foreign keys go last so forward, self and mutual references find their target unique index.
+    if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys) {text.push_str(&ddl);}}
     Ok((text,tables.len(),rows))
 }

@@ -60,7 +60,7 @@ pub fn dump_table_data(
         return Ok(0);
     }
     let columns = table.columns.iter().map(|c| crate::cmd::dump::quote_ident(c)).collect::<Result<Vec<_>, _>>()?.join(", ");
-    let sql = format!("SELECT {columns} FROM {}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
+    let sql = format!("SELECT {columns} FROM ONLY {}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
     let outputs = session.simple_query(&sql).map_err(CliError::from)?;
     let mut rows: &[Vec<Datum>] = &[];
     let mut column_info: &[ColumnInfo] = &[];
@@ -106,20 +106,31 @@ fn literal_from_text(oid: u32, text: Option<&str>) -> String {
     match oid {
         16 => match text { "t" | "true" => "true".to_owned(), _ => "false".to_owned() },
         21 | 23 | 20 | 26 => text.to_owned(),
-        700 | 701 if matches!(text, "NaN" | "Infinity" | "-Infinity") => quote_literal_text(text),
-        700 | 701 | 1700 if text != "NaN" => text.to_owned(),
-        1700 => quote_literal_text(text),
+        700 | 701 | 1700 if matches!(text, "NaN" | "Infinity" | "-Infinity") => quote_literal_text(text),
+        700 | 701 | 1700 => text.to_owned(),
         17 if text.starts_with("\\x") => format!("'{}'", text.replace('\'', "''")),
         _ => quote_literal_text(text),
     }
 }
 
 fn quote_literal_text(text: &str) -> String {
-    if text.contains('\\') {
-        format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
-    } else {
-        format!("'{}'", text.replace('\'', "''"))
+    let escaped = text.contains(['\\', '\n', '\r']);
+    let mut out = String::with_capacity(text.len() + if escaped { 3 } else { 2 });
+    if escaped {
+        out.push('E');
     }
+    out.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => out.push_str("''"),
+            '\\' if escaped => out.push_str("\\\\"),
+            '\n' if escaped => out.push_str("\\n"),
+            '\r' if escaped => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 #[cfg(test)]
@@ -134,7 +145,9 @@ mod tests {
         assert_eq!(literal_from_text(701, Some("NaN")), "'NaN'");
         assert_eq!(literal_from_text(701, Some("Infinity")), "'Infinity'");
         assert_eq!(literal_from_text(1700, Some("1.25")), "1.25");
+        assert_eq!(literal_from_text(1700, Some("Infinity")), "'Infinity'");
         assert_eq!(literal_from_text(17, Some("\\x00ff")), "'\\x00ff'");
         assert_eq!(literal_from_text(25, Some("it's \\")), r"E'it''s \\'");
+        assert_eq!(literal_from_text(25, Some("line1\nline2\r; ' \\")), r"E'line1\nline2\r; '' \\'");
     }
 }
