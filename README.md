@@ -17,6 +17,35 @@ it checks that compatibility by running the same tests against a pinned, real Po
 > Branch export and detach without overwrite require a filesystem that supports atomic exclusive
 > rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
 
+![PGArbor CLI creating a single-file database, running SQL, and isolating writes on a branch](docs/media/hero.webp)
+
+## Key features
+
+- **Single `.pga` file storage**: Copy-on-write B+tree with dual superblocks, crash recovery, and deterministic fault-injection testing (torn writes, lost `fsync`, `ENOSPC`).
+- **Branch-native workflows**: Create, rename, reset, compare, snapshot, detach, or export copy-on-write branches—plus `.pgabranch` handles for binding workspaces to a branch.
+- **Transactional isolation**: MVCC snapshots, savepoints, row locks, deadlock detection, and experimental `SERIALIZABLE` conflict detection.
+- **PostgreSQL 18 surface**: Built-in `pg_catalog` and `information_schema`, SQL parser/binder/planner/executor, PostgreSQL wire protocol server (`pgarbor serve`), and interactive/scripted CLI (`pgarbor`).
+- **Multi-language & browser bindings**: Embedded Rust crate, C ABI (`libpgarbor_ffi`), Python (`ctypes`), Node (`koffi`), and in-memory WebAssembly (`MemVfs`).
+- **Differential oracle verification**: ~5,800 test cases verified against recorded outputs from a pinned PostgreSQL 18.6 container.
+
+## Quickstart
+
+Build the CLI from the workspace and create a single-file database with isolated branches:
+
+```sh
+cargo build -p pgarbor-cli
+
+./target/debug/pgarbor init dev.pga
+./target/debug/pgarbor exec dev.pga -c "CREATE TABLE notes(id int PRIMARY KEY, body text); INSERT INTO notes VALUES (1,'hello'),(2,'world'); SELECT * FROM notes;"
+
+# Branch from main and insert on the branch without affecting main
+./target/debug/pgarbor branch create feature --from main --db dev.pga
+./target/debug/pgarbor exec dev.pga -b feature -c "INSERT INTO notes VALUES (3,'draft'); SELECT count(*) FROM notes"
+./target/debug/pgarbor exec dev.pga -c "SELECT count(*) FROM notes"
+```
+
+You can also open an interactive SQL shell (`./target/debug/pgarbor shell dev.pga`) or start a PostgreSQL wire server (`./target/debug/pgarbor serve dev.pga --port 5432`).
+
 ## What exists today
 
 | Layer | Crate | State |
@@ -70,7 +99,7 @@ const c = pgarbor.connect('dev.pga');
 console.log(c.exec('SELECT 1 AS one').rows);        // [ [ '1' ] ]
 ```
 
-**WebAssembly** (`crates/pgarbor-wasm`, in-memory database on `MemVfs`; see `docs/WASM.md` for limits).
+**WebAssembly** (`crates/pgarbor-wasm`, in-memory database on `MemVfs`; see [`docs/WASM.md`](docs/WASM.md) for limits).
 
 ```sh
 rustup target add wasm32-unknown-unknown
