@@ -60,7 +60,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use pgarbor_catalog::session::SettingRow;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::IsolationLevel;
 use pgarbor_types::datetime::tz::{parse_timezone_setting, setting_display};
 
@@ -72,12 +72,17 @@ const CANT_CHANGE_PARAM: SqlState = SqlState(*b"55P02");
 /// 3B001 `invalid_savepoint_specification`.
 const INVALID_SAVEPOINT: SqlState = SqlState(*b"3B001");
 
+/// Stack level of a maintenance operation; no savepoint can have this name.
+const NEST_LEVEL: &str = "\0maintenance";
+
 /// Parameters `RESET ALL` never touches (PG `GUC_NO_RESET_ALL`, `utils/misc/guc_tables.c`).
 const NO_RESET_ALL: &[&str] = &[
     "seed",
     "role",
     "session_authorization",
     "is_superuser",
+    "session_authorization_oid",
+    "role_oid",
     "transaction_read_only",
     "transaction_deferrable",
     "transaction_isolation",
@@ -270,6 +275,32 @@ impl GucTable {
         Ok(value)
     }
 
+    /// `set_config()` and saved settings: `text` is the whole stored value (PG takes it verbatim), so
+    /// a list such as `a, b` is not quoted as one element the way a `SET` value would be.
+    fn set_text(&self, name: &str, text: &str, scope: GucScope) -> Result<String> {
+        if is_placeholder_name(name) {
+            return self.set(name, &[text.to_string()], scope);
+        }
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        let def = inner.slots[idx].def;
+        check_settable(inner, def, false)?;
+        let value = validate_value(def, &inner.slots[idx].value, text)?;
+        assign(inner, idx, value.clone(), GucSource::Session, scope);
+        Ok(value)
+    }
+
+    /// Assignment of an `Internal` parameter by the session layer: no validation, but saved on the
+    /// stack like `SET` so that transaction and savepoint ends restore it.
+    pub(crate) fn set_internal(&self, name: &str, value: &str, scope: GucScope) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        assign(inner, idx, value.to_string(), GucSource::Session, scope);
+        Ok(())
+    }
+
     /// `RESET name` / `SET name TO DEFAULT`.
     pub fn reset(&self, name: &str, scope: GucScope) -> Result<String> {
         let mut guard = self.inner.borrow_mut();
@@ -457,11 +488,31 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
+        let scope = if is_local { GucScope::Local } else { GucScope::Session };
+        self.set_text("role", name, scope)?;
+        self.set_internal("role_oid", &role_oid.to_string(), scope)?;
+        // On the stack too, so an unwind inside the statement restores it with the role.
+        self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
+    }
+    fn push_nest(&self) -> Result<()> {
+        self.at_savepoint(NEST_LEVEL)
+    }
+    fn release_nest(&self) -> Result<()> {
+        self.at_release(NEST_LEVEL)
+    }
+    fn pop_nest(&self) -> Result<()> {
+        self.at_rollback_to(NEST_LEVEL)?;
+        self.at_release(NEST_LEVEL)
+    }
     fn get(&self, name: &str) -> Option<String> {
         self.show(name).ok()
     }
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
-        GucTable::set(self, name, &[value.to_string()], if is_local { GucScope::Local } else { GucScope::Session })
+        if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") {
+            return Err(PgError::internal(format!("\"{name}\" set without a membership check")));
+        }
+        self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.setting_rows()

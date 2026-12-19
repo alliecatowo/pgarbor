@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 from ..cases.loader import load_corpus
@@ -19,6 +20,182 @@ from ..compare.normalize import has_legacy_oid_values
 from ..compare.typed import compare_transcripts
 from ..config import DIFFERENTIAL_SESSION_GUCS
 from ..model import ExpectedFile, Transcript, expected_path
+
+
+_VALID_RESULT_KINDS = frozenset({"rows", "command", "error", "empty", "description", "copy_out"})
+_VALID_TXN_STATUSES = frozenset({"I", "T", "E", "A", "U"})
+_COLUMN_OPT_INT_FIELDS = ("typmod", "format", "table_oid", "column_attnum")
+_LOWER_HEX_RE = re.compile(r"^(?:[0-9a-f]{2})*$")
+_ERROR_OPT_STR_FIELDS = (
+    "detail", "hint", "position", "internal_position", "internal_query",
+    "context", "schema_name", "table_name", "column_name", "datatype_name", "constraint_name",
+)
+_NOTICE_OPT_STR_FIELDS = ("detail", "hint", "context")
+
+
+def _is_strict_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(f"invalid JSON constant: {constant}")
+
+
+def _validate_raw_transcript(case, raw_transcript: dict) -> None:
+    """Reject malformed/partial bridge transcripts strictly before Model coercion."""
+    for req_key in ("case_id", "endpoint", "setup", "steps"):
+        if req_key not in raw_transcript:
+            raise KeyError(f"transcript missing required key {req_key!r}")
+    case_id = raw_transcript["case_id"]
+    if not isinstance(case_id, str) or case_id != case.id:
+        raise ValueError(f"transcript case_id {case_id!r} != {case.id!r}")
+    endpoint = raw_transcript["endpoint"]
+    if endpoint != "target":
+        raise ValueError(f"transcript endpoint {endpoint!r} != 'target'")
+    for key in ("setup", "steps"):
+        if not isinstance(raw_transcript[key], list):
+            raise TypeError(f"transcript {key} must be a list")
+
+    expected_setup = [(0, "setup", "sql")] if case.setup else []
+    expected_steps = [(i, spec.session, spec.kind) for i, spec in enumerate(case.steps)]
+    if len(raw_transcript["setup"]) != len(expected_setup):
+        raise ValueError(
+            f"transcript setup length {len(raw_transcript['setup'])} != {len(expected_setup)}"
+        )
+    if len(raw_transcript["steps"]) != len(expected_steps):
+        raise ValueError(
+            f"transcript steps length {len(raw_transcript['steps'])} != {len(expected_steps)}"
+        )
+
+    sections = (
+        ("setup", expected_setup, raw_transcript["setup"]),
+        ("steps", expected_steps, raw_transcript["steps"]),
+    )
+    for sec_name, expected_meta, raw_steps in sections:
+        for (exp_idx, exp_session, exp_kind), raw_step in zip(expected_meta, raw_steps):
+            if not isinstance(raw_step, dict):
+                raise TypeError(f"transcript {sec_name} entry must be an object")
+            for req_key in ("index", "session", "kind", "results", "notices", "txn_status"):
+                if req_key not in raw_step:
+                    raise KeyError(f"step missing required key {req_key!r}")
+            idx = raw_step["index"]
+            if not _is_strict_int(idx) or idx != exp_idx:
+                raise ValueError(f"{sec_name} step index {idx!r} != {exp_idx!r}")
+            session = raw_step["session"]
+            if not isinstance(session, str) or session != exp_session:
+                raise ValueError(f"{sec_name} step session {session!r} != {exp_session!r}")
+            step_kind = raw_step["kind"]
+            if not isinstance(step_kind, str) or step_kind != exp_kind:
+                raise ValueError(f"{sec_name} step kind {step_kind!r} != {exp_kind!r}")
+            txn_status = raw_step["txn_status"]
+            if not isinstance(txn_status, str) or txn_status not in _VALID_TXN_STATUSES:
+                raise ValueError(f"invalid txn_status {txn_status!r}")
+            if "blocked_observed" in raw_step:
+                bo = raw_step["blocked_observed"]
+                if bo is not None and not isinstance(bo, bool):
+                    raise TypeError("step blocked_observed must be a bool or null")
+            for bool_field in ("timed_out", "connection_lost"):
+                if bool_field in raw_step and not isinstance(raw_step[bool_field], bool):
+                    raise TypeError(f"step {bool_field} must be a bool")
+            if "harness_error" in raw_step:
+                he = raw_step["harness_error"]
+                if he is not None and not isinstance(he, str):
+                    raise TypeError("step harness_error must be a string or null")
+            if "elapsed_ms" in raw_step and not _is_strict_int(raw_step["elapsed_ms"]):
+                raise TypeError("step elapsed_ms must be an int")
+            if not isinstance(raw_step["results"], list) or not isinstance(raw_step["notices"], list):
+                raise TypeError("step results and notices must be lists")
+
+            for raw_res in raw_step["results"]:
+                if not isinstance(raw_res, dict):
+                    raise TypeError("step result must be an object")
+                if "kind" not in raw_res:
+                    raise KeyError("step result missing 'kind'")
+                kind = raw_res["kind"]
+                if not isinstance(kind, str) or kind not in _VALID_RESULT_KINDS:
+                    raise ValueError(f"invalid result kind {kind!r}")
+                if "command_tag" in raw_res:
+                    tag = raw_res["command_tag"]
+                    if tag is not None and not isinstance(tag, str):
+                        raise TypeError("result command_tag must be a string or null")
+                if "param_type_oids" in raw_res and raw_res["param_type_oids"] is not None:
+                    oids = raw_res["param_type_oids"]
+                    if not isinstance(oids, list) or any(not _is_strict_int(oid) for oid in oids):
+                        raise TypeError("result param_type_oids must be a list of ints or null")
+                raw_cols = raw_res.get("columns", [])
+                if not isinstance(raw_cols, list):
+                    raise TypeError("result columns must be a list")
+                for col in raw_cols:
+                    if not isinstance(col, dict):
+                        raise TypeError("column descriptor must be an object")
+                    if "name" not in col or not isinstance(col["name"], str):
+                        raise TypeError("column name must be a string")
+                    if "type_oid" not in col or not _is_strict_int(col["type_oid"]):
+                        raise TypeError("column type_oid must be an int")
+                    for int_field in _COLUMN_OPT_INT_FIELDS:
+                        if int_field in col and not _is_strict_int(col[int_field]):
+                            raise TypeError(f"column {int_field} must be an int")
+                raw_rows = raw_res.get("rows", [])
+                if not isinstance(raw_rows, list):
+                    raise TypeError("result rows must be a list of lists")
+                for row in raw_rows:
+                    if not isinstance(row, list):
+                        raise TypeError("result rows must be a list of lists")
+                    for cell in row:
+                        if cell is None or isinstance(cell, str):
+                            continue
+                        if (
+                            isinstance(cell, dict)
+                            and set(cell) == {"hex"}
+                            and isinstance(cell["hex"], str)
+                            and _LOWER_HEX_RE.fullmatch(cell["hex"]) is not None
+                        ):
+                            continue
+                        raise TypeError("result cell must be string, null, or lowercase hex object")
+                # An error result keeps whatever rows arrived before the error.
+                if kind not in ("rows", "copy_out", "error") and raw_rows:
+                    raise ValueError(f"non-row result {kind!r} carries rows")
+                if kind == "empty" and (raw_cols or raw_res.get("command_tag") is not None):
+                    raise ValueError("empty result must not carry columns or command_tag")
+
+                raw_err = raw_res.get("error")
+                if kind == "error":
+                    if not isinstance(raw_err, dict):
+                        raise TypeError("error result requires an error object")
+                    sev = raw_err.get("severity")
+                    sqlstate = raw_err.get("sqlstate")
+                    msg = raw_err.get("message")
+                    if (
+                        not isinstance(sev, str)
+                        or not sev
+                        or not isinstance(sqlstate, str)
+                        or len(sqlstate) != 5
+                        or not isinstance(msg, str)
+                    ):
+                        raise ValueError("malformed error payload in error result")
+                    for opt_field in _ERROR_OPT_STR_FIELDS:
+                        if opt_field in raw_err and raw_err[opt_field] is not None and not isinstance(raw_err[opt_field], str):
+                            raise TypeError(f"error.{opt_field} must be a string or null")
+                elif raw_err is not None:
+                    raise ValueError(f"non-error result {kind!r} carries error object")
+
+            for raw_notice in raw_step["notices"]:
+                if not isinstance(raw_notice, dict):
+                    raise TypeError("notice entry must be an object")
+                sev = raw_notice.get("severity")
+                sqlstate = raw_notice.get("sqlstate")
+                msg = raw_notice.get("message")
+                if (
+                    not isinstance(sev, str)
+                    or not sev
+                    or not isinstance(sqlstate, str)
+                    or len(sqlstate) != 5
+                    or not isinstance(msg, str)
+                ):
+                    raise ValueError("malformed notice payload")
+                for opt_field in _NOTICE_OPT_STR_FIELDS:
+                    if opt_field in raw_notice and raw_notice[opt_field] is not None and not isinstance(raw_notice[opt_field], str):
+                        raise TypeError(f"notice.{opt_field} must be a string or null")
 
 
 def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
@@ -48,24 +225,47 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float):
     record["executed"] = True
     record["timeout_seconds"] = timeout
     try:
-        proc = subprocess.run([str(binary)], input=json.dumps(request), text=True,
+        proc = subprocess.run([str(binary)], input=json.dumps(request).encode("utf-8"),
                               capture_output=True, timeout=timeout, cwd=root)
     except subprocess.TimeoutExpired:
         # Keep the elapsed time so a slow-but-finite case can be told apart on retry (#43).
         record["duration_ms"] = int((time.monotonic() - start) * 1000)
         return verdict("HANG", "embedded_process_timeout")
     record["duration_ms"] = int((time.monotonic() - start) * 1000)
+    stderr_text = (proc.stderr.decode("utf-8", errors="replace")
+                   if isinstance(proc.stderr, bytes) else proc.stderr or "")
     if proc.returncode:
-        (out / "errors" / (case.id + ".stderr")).write_text(proc.stderr)
+        (out / "errors" / (case.id + ".stderr")).write_text(stderr_text)
         return verdict("CRASH", f"embedded_exit:{proc.returncode}")
-    response = json.loads(proc.stdout)
+
+    def protocol_error(message):
+        record["executed"] = False  # no trustworthy transcript, not SQL compatibility evidence
+        record["bridge_error"] = message
+        return verdict("HARNESS_ERROR", "embedded_protocol_error")
+
+    try:
+        stdout_text = proc.stdout.decode("utf-8") if isinstance(proc.stdout, bytes) else proc.stdout
+        response = json.loads(stdout_text, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as e:  # includes JSON and Unicode decode errors
+        return protocol_error(f"invalid bridge JSON: {e}")
+    if not isinstance(response, dict):
+        return protocol_error(f"invalid bridge response type: {type(response).__name__}")
     if "bridge_error" in response:
         record["executed"] = False  # no complete transcript, not SQL compatibility evidence
         record["bridge_error"] = response["bridge_error"]
         return verdict("HARNESS_ERROR", "embedded_transport_error")
-    transcript = Transcript.from_json(response["transcript"])
+    raw_transcript = response.get("transcript")
+    if not isinstance(raw_transcript, dict):
+        return protocol_error("missing transcript in bridge response")
+    try:
+        _validate_raw_transcript(case, raw_transcript)
+        transcript = Transcript.from_json(raw_transcript)
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as e:
+        return protocol_error(f"malformed bridge transcript: {e}")
     result = classify(case, expected.transcript, transcript,
                       compare_transcripts(case, expected.transcript, transcript))
+    if result.outcome.value == "HARNESS_ERROR":
+        record["executed"] = False
     (out / "transcripts" / (case.id + ".json")).write_text(json.dumps(transcript.to_json(), indent=2) + "\n")
     return dict(record, outcome=result.outcome.value, reason=result.reason,
                 signature=result.signature,

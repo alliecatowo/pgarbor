@@ -15,14 +15,17 @@
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
 //! Re-run the materialized view's stored query: the view row's `ViewDef::query` text is bound to a
-//! `BoundQuery` (`pgarbor_sql::parse` + `bind` with the owner's env) and planned
-//! (`pgarbor_plan::plan` with `PlanOptions::default()`), the matview's existing rows and index entries
+//! `BoundQuery` with the owner's env, resolving names by the definition's recorded dependencies and
+//! never by the caller's search_path (`pgarbor_catalog::stored_names`), then planned
+//! (`pgarbor_plan::plan` with `PlanOptions::default()`) and run with search_path restricted to
+//! `pg_catalog, pg_temp` (PG `RestrictSearchPath`). The matview's existing rows and index entries
 //! are deleted (`rowstore::delete_relation_data` for the relation and each index), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
 use std::collections::HashMap;
 
 use pgarbor_catalog::snapshot::ClassRef;
+use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -107,7 +110,7 @@ pub fn analyze_create_table_as(
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    let query_text = {
+    let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
             Some(r) => r,
@@ -125,21 +128,21 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
             Some(v) => v,
             None => return Err(PgError::internal(format!("materialized view \"{}\" has no definition", rel.name))),
         };
-        view.query.sql.clone()
+        view.query.clone()
     };
 
-    // Bind the stored definition with the owner's env (module docs: parse + bind, then plan with
-    // default options). The owner env keeps the snapshot and the search path, with the owner as the
-    // current user.
-    let owner_env = {
-        let snap = cx.se.env.snapshot();
-        let owner = match snap.relation(relation) {
-            Some(r) => r.owner,
-            None => return Err(PgError::internal("materialized view vanished during refresh")),
-        };
-        CatalogEnv::with_resolved(snap.clone(), cx.se.env.path().clone(), owner)
+    // Bind the stored definition as the owner (module docs). Binding comes before the old rows are
+    // removed, so a definition that cannot be re-bound leaves them in place.
+    let owner = match cx.se.env.snapshot().relation(relation) {
+        Some(r) => r.owner,
+        None => return Err(PgError::internal("materialized view vanished during refresh")),
     };
-    let raw = pgarbor_sql::parse_one(&query_text)?;
+    // Index expressions of the matview bind under the caller's path, before it is restricted.
+    let td = tabledesc::table_desc(&*cx, relation)?;
+    let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
+        .with_committed(cx.se.env.committed().cloned())
+        .for_stored_text(&query.sql, &query.depends_on);
+    let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
         let bctx = BindContext {
             env: &owner_env,
@@ -153,30 +156,82 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     for n in &bound.notices {
         cx.notice(n.clone());
     }
-    let plan = {
-        let pctx = PlanContext {
-            env: &owner_env,
-            param_types: bound.param_types.clone(),
-            param_values: None,
-            options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+    with_restricted_search_path(cx, owner, |cx| {
+        let plan = {
+            let pctx = PlanContext {
+                env: &cx.se.env,
+                param_types: bound.param_types.clone(),
+                param_values: None,
+                options: PlanOptions::default(),
+                table_rows: HashMap::new(),
+            };
+            pgarbor_plan::plan(&bound.statement, &pctx)?
         };
-        pgarbor_plan::plan(&bound.statement, &pctx)?
-    };
 
-    // Remove the old contents: heap rows, then the entries of every index of the matview.
-    let td = tabledesc::table_desc(&*cx, relation)?;
-    {
-        let mut rt = Runtime::default();
-        let mut ex = Executor::new(&mut rt, &mut *cx);
-        rowstore::delete_relation_data(&mut ex, relation)?;
-        for idx in &td.indexes {
-            rowstore::delete_relation_data(&mut ex, idx.oid)?;
+        // Remove the old contents: heap rows, then the entries of every index of the matview.
+        {
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut *cx);
+            rowstore::delete_relation_data(&mut ex, relation)?;
+            for idx in &td.indexes {
+                rowstore::delete_relation_data(&mut ex, idx.oid)?;
+            }
+        }
+
+        let (n, _) = insert_query_rows(cx, &plan, &td)?;
+        Ok(n)
+    })
+}
+
+/// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations. Stored
+/// expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
+fn with_restricted_search_path<T>(
+    cx: &mut ExecContext,
+    owner: Oid,
+    f: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    const RESTRICTED: &str = "pg_catalog, pg_temp";
+    let caller = cx.se.env.clone();
+    let path = SearchPath::parse(RESTRICTED)?;
+    let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
+        .with_session(caller.session_user(), caller.database())
+        .with_row_security(caller.row_security())
+        .with_committed(caller.committed().cloned());
+    // Embedded test sessions have no GUC store; they keep only the env below.
+    cx.se.guc.push_nest()?;
+    if cx.se.guc.get("search_path").is_some() {
+        if let Err(e) = cx.se.guc.set("search_path", RESTRICTED, true) {
+            let _ = cx.se.guc.pop_nest();
+            return Err(e);
         }
     }
+    // Nothing fallible may come between the change above and the guard that undoes it.
+    let outer_stored = cx.se.stored_env.clone();
+    cx.se.stored_env.get_or_insert_with(|| caller.clone());
+    cx.se.env = restricted;
+    cx.stmt.tables.borrow_mut().clear();
+    let outer_restricted = std::mem::replace(&mut cx.stmt.security_restricted, true);
+    let guard = RestrictedPath { cx, caller, outer_stored, outer_restricted };
+    f(&mut *guard.cx)
+}
 
-    let (n, _) = insert_query_rows(&mut *cx, &plan, &td)?;
-    Ok(n)
+/// Puts the caller's search_path back when dropped: on success, error and unwind alike.
+struct RestrictedPath<'g, 'c> {
+    cx: &'g mut ExecContext<'c>,
+    caller: CatalogEnv,
+    outer_stored: Option<CatalogEnv>,
+    outer_restricted: bool,
+}
+
+impl Drop for RestrictedPath<'_, '_> {
+    fn drop(&mut self) {
+        self.cx.se.env = self.caller.with_snapshot(self.cx.se.env.snapshot().clone());
+        self.cx.se.stored_env = self.outer_stored.take();
+        self.cx.stmt.security_restricted = self.outer_restricted;
+        self.cx.stmt.tables.borrow_mut().clear();
+        // Closing a level this code opened cannot fail; an error must not replace the one of `f`.
+        let _ = self.cx.se.guc.pop_nest();
+    }
 }
 
 /// Run `plan` in batches and insert every output row into `td` (through `dml_insert::insert_row`, so

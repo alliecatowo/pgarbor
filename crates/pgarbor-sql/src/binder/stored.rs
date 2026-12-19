@@ -363,6 +363,11 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
                 push_dep(out, ObjectAddress::proc(f.func));
             }
         }
+        ExprKind::Collate(c) => {
+            if user(c.collation) {
+                push_dep(out, ObjectAddress::new(ObjClass::Collation, c.collation));
+            }
+        }
         ExprKind::Op(o) => {
             if user(o.op.op) {
                 push_dep(out, ObjectAddress::new(ObjClass::Operator, o.op.op));

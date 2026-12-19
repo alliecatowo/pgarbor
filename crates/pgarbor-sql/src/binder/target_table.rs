@@ -299,6 +299,11 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
     };
     let bound = bind_stored_expr(b, &stored_sql, rel.oid, ExprCtx::column_default())?;
     let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+    // PG stores no pg_attrdef row for a bare NULL constant, so `SET DEFAULT NULL` on a view column
+    // leaves the base table's default in effect.
+    if rel.kind == RelKind::View && coerced.is_null_const() {
+        return Ok(None);
+    }
     Ok(Some(coerced))
 }
 

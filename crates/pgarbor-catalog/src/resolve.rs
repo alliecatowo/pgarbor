@@ -46,6 +46,7 @@
 //!   regclassout style). Quoting via `pgarbor_types::text::format::quote_identifier`.
 //!
 //! Errors are built with `crate::errors`.
+use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::{ArgMode, Relation};
@@ -80,6 +81,10 @@ impl CatalogEnv {
                 None => Ok(None),
             },
             None => {
+                if let Some(oid) = self.stored_class(name)? {
+                    let ns = self.snapshot().class_identity(oid).map(|c| c.0);
+                    return Ok(ns.and_then(|ns| self.class_in_ns(ns, name)));
+                }
                 for ns in &self.path().effective_for_relations {
                     if let Some(c) = self.class_in_ns(*ns, name) {
                         return Ok(Some(c));
@@ -165,6 +170,9 @@ impl CatalogEnv {
                 Ok(self.type_in_ns(ns, typname))
             }
             None => {
+                if let Some(t) = self.stored_type(typname)? {
+                    return Ok(Some(t));
+                }
                 for ns in &self.path().effective {
                     if let Some(t) = self.type_in_ns(*ns, typname) {
                         return Ok(Some(t));
@@ -205,38 +213,62 @@ impl CatalogEnv {
                 });
             }
         }
-        for (ns, path_pos) in &searched {
-            for f in self.snapshot().functions_in_namespace(*ns, name) {
-                let variadic = f
+        // In stored text an unqualified user function is one of the recorded dependencies.
+        let mut user: Vec<(&crate::model::Function, u32)> = Vec::new();
+        match self.stored_deps(crate::model::ObjClass::Proc).filter(|_| schema.is_none()) {
+            Some(deps) => {
+                let found: Vec<(Oid, Oid)> = deps
+                    .iter()
+                    .filter_map(|oid| self.snapshot().function(*oid))
+                    .filter(|f| f.name == name)
+                    .map(|f| (f.oid, f.namespace))
+                    .collect();
+                for oid in self.unqualified_candidates(name, found, NameUse::Function) {
+                    user.extend(self.snapshot().function(oid).map(|f| (f, 0)));
+                }
+                // A recorded function wins over a builtin of the same signature.
+                if !user.is_empty() {
+                    for c in &mut raw {
+                        c.path_pos = 1;
+                    }
+                }
+            }
+            None => {
+                for (ns, path_pos) in &searched {
+                    user.extend(self.snapshot().functions_in_namespace(*ns, name).into_iter().map(|f| (f, *path_pos)));
+                }
+            }
+        }
+        for (f, path_pos) in user {
+            let variadic = f
+                .args
+                .iter()
+                .find(|a| a.mode == ArgMode::Variadic)
+                .map(|a| {
+                    if a.type_oid == ANY_OID {
+                        ANY_OID
+                    } else {
+                        registry::element_type_of(self, a.type_oid).unwrap_or(0)
+                    }
+                })
+                .unwrap_or(0);
+            raw.push(FuncCandidate {
+                oid: f.oid,
+                name: f.name.clone(),
+                arg_types: f.in_arg_types(),
+                arg_names: f
                     .args
                     .iter()
-                    .find(|a| a.mode == ArgMode::Variadic)
-                    .map(|a| {
-                        if a.type_oid == ANY_OID {
-                            ANY_OID
-                        } else {
-                            registry::element_type_of(self, a.type_oid).unwrap_or(0)
-                        }
-                    })
-                    .unwrap_or(0);
-                raw.push(FuncCandidate {
-                    oid: f.oid,
-                    name: f.name.clone(),
-                    arg_types: f.in_arg_types(),
-                    arg_names: f
-                        .args
-                        .iter()
-                        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
-                        .map(|a| a.name.clone())
-                        .collect(),
-                    variadic,
-                    ndefaults: f.n_defaults(),
-                    ret: f.ret,
-                    retset: f.retset,
-                    kind: f.kind.to_types(),
-                    path_pos: *path_pos,
-                });
-            }
+                    .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+                    .map(|a| a.name.clone())
+                    .collect(),
+                variadic,
+                ndefaults: f.n_defaults(),
+                ret: f.ret,
+                retset: f.retset,
+                kind: f.kind.to_types(),
+                path_pos,
+            });
         }
 
         // PG FuncnameGetCandidates: of two functions with identical input argument types the one
@@ -273,6 +305,20 @@ impl CatalogEnv {
                 find(ns).ok_or_else(|| crate::errors::collation_does_not_exist(&format!("{s}.{name}")))
             }
             None => {
+                if let Some(deps) = self.stored_deps(crate::model::ObjClass::Collation) {
+                    // Definitions stored before collations were recorded have none: take the
+                    // only user collation of that name then, unless a builtin has the name.
+                    let legacy = deps.is_empty() && find(crate::builtin::PG_CATALOG_NAMESPACE).is_none();
+                    let found = self
+                        .snapshot()
+                        .user_collations()
+                        .filter(|c| c.name == name && (legacy || deps.contains(&c.oid)))
+                        .map(|c| (c.oid, c.namespace))
+                        .collect();
+                    if let Some(oid) = self.unique_stored(name, found, NameUse::Collation)? {
+                        return Ok(oid);
+                    }
+                }
                 for ns in &self.path().effective {
                     if let Some(o) = find(*ns) {
                         return Ok(o);
@@ -420,7 +466,7 @@ impl CatalogEnv {
     }
 
     /// (namespace, typname) of any builtin or user type OID.
-    fn type_identity(&self, oid: Oid) -> Option<(Oid, String)> {
+    pub(crate) fn type_identity(&self, oid: Oid) -> Option<(Oid, String)> {
         if let Some(t) = registry::lookup_type(oid) {
             return Some((t.namespace, t.name.to_string()));
         }

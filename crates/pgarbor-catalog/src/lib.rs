@@ -55,6 +55,7 @@ pub mod resolve;
 pub mod search_path;
 pub mod session;
 pub mod snapshot;
+pub mod stored_names;
 pub mod sysfuncs;
 #[doc(hidden)]
 pub mod testing;

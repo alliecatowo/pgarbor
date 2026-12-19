@@ -88,7 +88,7 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
         return Ok(expr.clone());
     }
     let sql = if is_view_query(&expr.sql) {
-        rewrite_view(&expr.sql, change, env)?
+        rewrite_view(&expr.sql, change, env, &expr.depends_on)?
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
@@ -885,7 +885,7 @@ fn expr_output_name(e: &Expr) -> Option<String> {
 
 /// Rewrite a view query text (old names to new names) and re-deparse it. The OLD output names are
 /// kept as the view's column names, so the deparser prints `bb AS b`.
-fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv) -> Result<String> {
+fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
     let old_names = old_view_names(sql)?;
     let lx = lex(sql)?;
     let sig = lx.significant();
@@ -895,11 +895,20 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv) -> Result<Stri
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
     apply_view_rules(&sig, &scan, change, env, &mut repl)?;
     let new_sql = lx.render(&repl)?;
-    bind_view(&new_sql, &old_names, env)
+    bind_view(&new_sql, &old_names, env, deps)
 }
 
 /// Parse, bind and deparse a rewritten view query.
-fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv) -> Result<String> {
+fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
+    // The text means what its dependencies say, whatever the renaming session's search_path. A
+    // definition stored without any recorded dependencies has only that path to go by.
+    if deps.is_empty() {
+        return bind_view_with(sql, old_names, env, env);
+    }
+    bind_view_with(sql, old_names, env, &env.for_stored_text(sql, deps))
+}
+
+fn bind_view_with(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, names: &CatalogEnv) -> Result<String> {
     let raw = parse_one(sql)?;
     let query = match raw.parsed {
         Parsed::Ast(stmt) => match *stmt {
@@ -909,7 +918,7 @@ fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv) -> Resul
         Parsed::Extra(_) => return Err(PgError::internal("could not bind a rewritten view query")),
     };
     let ctx = BindContext {
-        env,
+        env: names,
         session: BindSession { database: String::new() },
         io_config: IoConfig::default(),
         statement_timestamp: 0,

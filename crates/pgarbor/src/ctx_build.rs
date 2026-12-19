@@ -131,6 +131,13 @@ impl Session {
             self.db.inner.catalog_cache.snapshot(&kv)?
         };
 
+        // Until the transaction writes, its view of the catalog is the committed one.
+        let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
+            crate::bootstrap::read_catalog(&self.db, &self.branch_name())?.1
+        } else {
+            snap.clone()
+        };
+
         let sp = guc_derive::search_path(&self.guc)?;
         let row_security = guc_derive::row_security(&self.guc)?;
         let user = self.user_oid;
@@ -151,7 +158,7 @@ impl Session {
                 if candidate.search_path() == old.search_path()
                     && candidate.creation_namespace().ok() == old.creation_namespace().ok()
                 {
-                    return Ok(old.clone());
+                    return Ok(old.clone().with_committed(Some(committed)));
                 }
             }
         }
@@ -165,7 +172,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_committed(Some(committed));
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -215,6 +222,23 @@ impl Session {
     /// Run `f` with an `ExecContext` over the live transaction (module docs). `command` names the
     /// statement for 25006 errors (`INSERT`, `CREATE TABLE`, ...).
     pub(crate) fn with_exec<R>(
+        &mut self,
+        command: &'static str,
+        env: &CatalogEnv,
+        params: Vec<Datum>,
+        param_types: Vec<TypeId>,
+        f: impl FnOnce(&mut ExecContext) -> Result<R>,
+    ) -> Result<(R, ExecSideEffects)> {
+        let done = self.run_exec(command, env, params, param_types, f);
+        // The statement may have changed the role, even if it then failed. It has run either way, so
+        // a failure here only drops the cached env: the next statement builds a fresh one.
+        if self.adopt_role_change().is_err() {
+            self.env = None;
+        }
+        done
+    }
+
+    fn run_exec<R>(
         &mut self,
         command: &'static str,
         env: &CatalogEnv,

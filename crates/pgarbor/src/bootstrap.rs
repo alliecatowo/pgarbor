@@ -34,14 +34,15 @@
 use std::cell::{Cell, RefCell};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::{persist, CatalogSnapshot};
 use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
-use pgarbor_common::{BranchId, PgError, Result, Severity, SqlState};
+use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
 
 use crate::database::Database;
-use crate::guc::{GucSource, GucTable};
+use crate::guc::{GucScope, GucSource, GucTable};
 use crate::notify::ListenState;
 use crate::portal::PortalStore;
 use crate::prepared::PreparedStore;
@@ -146,7 +147,7 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
     // 6: notification mailbox; undone if the rest of the connection setup fails.
     let pid = handle.id().0;
     db.inner.notify.register(pid, None);
-    match build_session(db, handle, opts, &role, &database) {
+    match build_session(db, handle, opts, &snapshot, &role, &database) {
         Ok(session) => Ok(session),
         Err(e) => {
             db.inner.notify.unregister(pid);
@@ -160,17 +161,19 @@ fn build_session(
     db: &Database,
     handle: SessionHandle,
     opts: SessionOptions,
+    snapshot: &CatalogSnapshot,
     role: &CatRole,
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
     apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
+    let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
     Ok(Session {
         db: db.clone(),
         handle,
         opts,
-        user_oid: role.oid,
+        user_oid,
         session_user_oid: role.oid,
         database_oid: database.oid,
         txn: None,
@@ -187,6 +190,26 @@ fn build_session(
         closed: false,
         copy_channel: None,
     })
+}
+
+/// A `role` given by startup options or stored settings takes effect like `SET ROLE`; one the login
+/// role may not set is dropped (PG warns and keeps `none`). Returns the current user.
+fn apply_login_role(guc: &GucTable, snapshot: &CatalogSnapshot, role: &CatRole, database: &CatDatabase) -> Result<Oid> {
+    let wanted = guc.show("role")?;
+    if wanted == "none" {
+        return Ok(role.oid);
+    }
+    let graph = RoleGraph::build(snapshot, database.oid)?;
+    let target = match snapshot.role_by_name(&wanted) {
+        Some(r) if graph.can_set_role(role.oid, r.oid)? => r.oid,
+        _ => {
+            guc.force_value("role", "none")?;
+            return Ok(role.oid);
+        }
+    };
+    guc.set_internal("role_oid", &target.to_string(), GucScope::Session)?;
+    guc.force_value("is_superuser", if graph.is_superuser(target) { "on" } else { "off" })?;
+    Ok(target)
 }
 
 /// Startup GUC assignments in PG order: `application_name`, `startup_gucs`, database settings, role
@@ -206,6 +229,7 @@ fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, dat
         guc.apply_startup(name, value, GucSource::User)?;
     }
     guc.force_value("session_authorization", &opts.user)?;
+    guc.force_value("session_authorization_oid", &role.oid.to_string())?;
     guc.force_value("is_superuser", if role.superuser { "on" } else { "off" })?;
     Ok(())
 }

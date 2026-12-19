@@ -138,6 +138,8 @@ pub struct QueryScope {
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
+    /// Column origins of the CTE references in `range_table`, by 1-based range index.
+    pub cte_origins: Vec<(u32, Vec<Option<crate::ir::ColumnOrigin>>)>,
 }
 
 impl QueryScope {
@@ -157,6 +159,7 @@ impl QueryScope {
             aggs_allowed_here: false,
             from_depth: 0,
             virtual_origins: Vec::new(),
+            cte_origins: Vec::new(),
         }
     }
 }

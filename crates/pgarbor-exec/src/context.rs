@@ -45,6 +45,24 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// Record an already authorized change of the current role: the `role` setting becomes `name`
+    /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
+    fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
+        Err(PgError::internal("the role can only be set in a session"))
+    }
+    /// Open a nesting level for settings changed by a maintenance operation (guc.c
+    /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
+    fn push_nest(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Undo every change made since the matching [`GucAccess::push_nest`] and close its level.
+    fn pop_nest(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Close the innermost nesting level, keeping its changes.
+    fn release_nest(&self) -> Result<()> {
+        Ok(())
+    }
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
@@ -163,6 +181,10 @@ pub struct SessionEnv<'a> {
     /// Catalog snapshot + search_path + users at statement start. DDL replaces the snapshot
     /// (`env = env.with_snapshot(..)`) so later steps of the same statement see its own changes.
     pub env: CatalogEnv,
+    /// While a maintenance operation restricts `env`'s search_path: the env that catalog-stored
+    /// expression TEXT (defaults, index expressions, domain checks) still binds with, because its
+    /// unqualified names were written relative to a session path (`stored_text_env`).
+    pub stored_env: Option<CatalogEnv>,
     /// Output-affecting GUCs (DateStyle, IntervalStyle, TimeZone, extra_float_digits, bytea_output).
     pub io: IoConfig,
     pub guc: &'a dyn GucAccess,
@@ -194,6 +216,7 @@ impl<'a> SessionEnv<'a> {
     ) -> SessionEnv<'a> {
         SessionEnv {
             env,
+            stored_env: None,
             io,
             guc,
             services,
@@ -204,6 +227,14 @@ impl<'a> SessionEnv<'a> {
             rng,
             notices: RefCell::new(Vec::new()),
             options: ExecOptions::default(),
+        }
+    }
+
+    /// Env for binding catalog-stored expression text (current snapshot).
+    pub fn stored_text_env(&self) -> CatalogEnv {
+        match &self.stored_env {
+            Some(env) => env.with_snapshot(self.env.snapshot().clone()),
+            None => self.env.clone(),
         }
     }
 
@@ -252,6 +283,11 @@ pub struct StmtState {
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
+    /// Nesting depth of running `SECURITY DEFINER` functions.
+    pub security_definer_depth: u32,
+    /// A maintenance operation (materialized view populate / refresh) is running (PG
+    /// `SECURITY_RESTRICTED_OPERATION`).
+    pub security_restricted: bool,
     /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
     pub pending_fk: Vec<crate::fk::PendingFkCheck>,
     /// Rows modified by the statement so far (diagnostics).
@@ -264,6 +300,9 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// Read view of the statement being executed: query scans read through it, so they do not see
+    /// the statement's own writes. `None` = read the latest writes.
+    pub view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The execution context (module docs).

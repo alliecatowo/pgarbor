@@ -66,9 +66,10 @@ use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
-use crate::guc::GucScope;
+use crate::guc::{GucScope, GucTable};
 use crate::guc_derive;
 use crate::session::Session;
+use crate::session_utility::identity_slots;
 use crate::types::StatementResult;
 
 /// 25P02 for a statement that a failed block does not accept (module docs).
@@ -186,6 +187,7 @@ impl Session {
     /// before anything else can fail.
     fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         self.block = BlockState::Idle;
+        let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
                 if commit {
@@ -197,15 +199,18 @@ impl Session {
             None => Ok(CommitOutcome::RolledBack),
         };
         let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
-        let cleanup = self.finish_transaction(committed);
+        let cleanup = self.finish_transaction(committed, wrote);
         let outcome = result?;
         cleanup?;
         Ok(outcome)
     }
 
     /// Per-end cleanup shared by every transaction end (module docs).
-    fn finish_transaction(&mut self, committed: bool) -> Result<()> {
+    fn finish_transaction(&mut self, committed: bool, wrote: bool) -> Result<()> {
         self.portals.clear();
+        // The next transaction compares against its own committed catalog; until it reads one, the
+        // cached env must not treat labels this transaction added as uncommitted.
+        self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         {
             let mut listen = self.listen.borrow_mut();
@@ -215,7 +220,23 @@ impl Session {
                 listen.at_abort();
             }
         }
-        self.guc.at_txn_end(committed)
+        self.revert_identity_with(!committed && wrote, |guc| guc.at_txn_end(committed))
+    }
+
+    /// Run a GUC stack unwind and make the session act as the restored identity. When changes were
+    /// discarded, what the catalog says about the role (`is_superuser`, memberships) is read again
+    /// even if the identity is unchanged.
+    fn revert_identity_with(&mut self, discarded_writes: bool, unwind: impl FnOnce(&GucTable) -> Result<()>) -> Result<()> {
+        let before = identity_slots(&self.guc);
+        // The unwind comes first: nothing may keep transaction-local settings alive.
+        // A partly failed unwind may still have restored slots, so the identity follows either way.
+        let unwound = unwind(&self.guc);
+        if (discarded_writes || identity_slots(&self.guc).ok() != before.ok()) && self.sync_identity().is_err() {
+            // The transaction has already ended, so this cannot fail it. The identity is restored
+            // and `is_superuser` is off; the next statement builds a fresh env.
+            self.env = None;
+        }
+        unwound
     }
 
     /// Characteristics of a block chained from a failed one: the abort already reverted the
@@ -264,7 +285,8 @@ impl Session {
                 Err(e) => {
                     // The implicit transaction is gone; ending it is what an error in an implicit block does.
                     self.block = BlockState::Idle;
-                    let _ = self.finish_transaction(false);
+                    // Re-read the catalog state: the transaction that just ended had been running.
+                    let _ = self.finish_transaction(false, true);
                     return Err(e);
                 }
             };
@@ -368,9 +390,10 @@ impl Session {
     /// `ROLLBACK TO [SAVEPOINT] name` (module docs). A failed block becomes `InBlock` again.
     fn rollback_to_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
+        let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
         self.block = BlockState::InBlock;
-        self.guc.at_rollback_to(name)?;
+        self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
     }
 

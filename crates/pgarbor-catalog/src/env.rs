@@ -18,6 +18,10 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// Set while re-binding stored query text (`stored_names`).
+    pub(crate) stored: Option<crate::stored_names::Frames>,
+    /// Catalog as last committed, to tell apart enum labels this transaction added itself.
+    committed: Option<CatalogSnapshot>,
 }
 
 impl CatalogEnv {
@@ -38,6 +42,8 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            stored: None,
+            committed: None,
         }
     }
 
@@ -53,6 +59,31 @@ impl CatalogEnv {
         CatalogEnv { snapshot, ..self.clone() }
     }
 
+    /// Same env resolving the names of the stored text `sql` by its recorded dependencies `deps`
+    /// instead of the search_path (`stored_names`).
+    pub fn for_stored_text(&self, sql: &str, deps: &[crate::model::ObjectAddress]) -> CatalogEnv {
+        let catalog_only = ResolvedSearchPath {
+            explicit: Vec::new(),
+            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
+            creation_namespace: None,
+            temp_namespace: self.path.temp_namespace,
+        };
+        CatalogEnv {
+            path: Arc::new(catalog_only),
+            stored: Some(crate::stored_names::frames(sql, deps)),
+            ..self.clone()
+        }
+    }
+
+    /// Same env acting as `user`: everything else is kept, and `path` is resolved again because
+    /// `$user` and schema USAGE depend on the user.
+    pub fn with_current_user(&self, user: Oid, path: &SearchPath) -> Result<CatalogEnv> {
+        let user_name = self.snapshot.role_name(user).unwrap_or("");
+        let resolved = resolve_search_path(&self.snapshot, path, user_name, self.path.temp_namespace)?;
+        Ok(CatalogEnv { path: Arc::new(resolved), current_user: user, ..self.clone() })
+    }
+
     /// Same env with explicit session user / database.
     pub fn with_session(mut self, session_user: Oid, database: Oid) -> CatalogEnv {
         self.session_user = session_user;
@@ -64,6 +95,18 @@ impl CatalogEnv {
     pub fn with_row_security(mut self, on: bool) -> CatalogEnv {
         self.row_security = on;
         self
+    }
+
+    /// Same env with the last committed catalog of the branch. Without it every label of the
+    /// snapshot counts as committed.
+    pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.committed = committed;
+        self
+    }
+
+    /// The last committed catalog set by [`CatalogEnv::with_committed`].
+    pub fn committed(&self) -> Option<&CatalogSnapshot> {
+        self.committed.as_ref()
     }
 
     /// The `row_security` GUC as of statement start.
