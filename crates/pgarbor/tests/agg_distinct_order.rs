@@ -3,7 +3,7 @@
 mod support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::{execute, rows, session};
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)[0]
@@ -65,5 +65,29 @@ fn distinct_aggregates_sort_within_each_group() {
             vec![Datum::Int4(1), Datum::Text("{5,7}".into())],
             vec![Datum::Int4(2), Datum::Text("{4,9}".into())],
         ]
+    );
+}
+
+#[test]
+fn distinct_sort_follows_the_argument_type_and_filter() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
+    execute(&mut s, "CREATE DOMAIN shade AS color");
+    execute(&mut s, "CREATE TABLE t(id int primary key, e color, d shade)");
+    execute(&mut s, "INSERT INTO t VALUES (1,'mauve','mauve'), (2,'red','red'), (3,'mauve','mauve')");
+
+    // Enum (and domain-over-enum) declaration order, not label order.
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT e)::text, array_agg(DISTINCT d)::text FROM t"),
+        ["{red,mauve}", "{red,mauve}"]
+    );
+    assert_eq!(
+        text(&mut s, "SELECT string_agg(DISTINCT x COLLATE \"C\", ',') FROM (VALUES ('b'),('A'),('a')) v(x)"),
+        ["A,a,b"]
+    );
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT x) FILTER (WHERE x > 1)::text FROM (VALUES (3),(1),(2),(3)) v(x)"),
+        ["{2,3}"]
     );
 }

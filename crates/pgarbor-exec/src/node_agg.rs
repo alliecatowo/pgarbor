@@ -33,7 +33,8 @@
 //! * `distinct`: keep a set of `keycodec` bytes of the argument tuple per group (NULL equals NULL for
 //!   this purpose) and skip repeats BEFORE feeding the state. PG implements DISTINCT by sorting, so
 //!   the surviving rows are also fed in order: by `order_by`, then by the arguments ascending, NULLS
-//!   LAST (`count` ignores order and is fed immediately);
+//!   LAST (aggregates whose result cannot depend on order, such as `count` and `max`, are fed
+//!   immediately);
 //! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`) or DISTINCT: do not
 //!   transition yet; buffer `(sort key values, arg values)` per group and at finalization sort the buffer with
 //!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
@@ -50,6 +51,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
+use pgarbor_types::catalog_data::builtin_aggregate;
 use pgarbor_types::compare;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
@@ -66,8 +68,14 @@ const MAX_MASK_KEYS: usize = 63;
 /// One buffered input row of an ordered aggregate: `(sort key values, argument values)`.
 type SortItem = (Vec<Datum>, Vec<Datum>);
 
-/// `count(any)`: the one DISTINCT aggregate whose result cannot depend on input order.
-const COUNT_ANY_OID: pgarbor_common::Oid = 2147;
+/// Whether an aggregate's result can depend on the order it sees distinct values in. The listed ones
+/// cannot; everything else (collecting aggregates, float `sum`, user-defined) is assumed to.
+fn order_sensitive(agg: pgarbor_common::Oid) -> bool {
+    !matches!(
+        builtin_aggregate(agg).map(|a| a.name),
+        Some("count" | "min" | "max" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor")
+    )
+}
 
 /// Static, per-call information derived from the plan's `AggCall`.
 struct AggCallRt {
@@ -178,7 +186,7 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
 fn build_call(c: &AggCall) -> AggCallRt {
     let mut order_exprs: Vec<BoundExpr> = c.order_by.iter().map(|k| k.expr.clone()).collect();
     let mut sort_keys: Vec<SortKeyRt> = c.order_by.iter().map(SortKeyRt::from_spec).collect();
-    if c.distinct && c.agg != COUNT_ANY_OID {
+    if c.distinct && order_sensitive(c.agg) {
         for a in &c.args {
             order_exprs.push(a.clone());
             sort_keys.push(SortKeyRt { expr: a.clone(), ty: a.ty, descending: false, nulls_first: false, using_op: None });
