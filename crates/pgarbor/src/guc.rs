@@ -78,6 +78,8 @@ const NO_RESET_ALL: &[&str] = &[
     "role",
     "session_authorization",
     "is_superuser",
+    "session_authorization_oid",
+    "role_oid",
     "transaction_read_only",
     "transaction_deferrable",
     "transaction_isolation",
