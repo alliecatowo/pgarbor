@@ -13,11 +13,12 @@
 //!    Any failure in 3–5: remove the temp file (best effort), return the error; NOT poisoned.
 //! 6. `vfs.rename(temp, path)`. Failure: remove temp, return `error::rename_failed`; NOT poisoned
 //!    (the original file is untouched and still ours).
-//! 7. Publish `ContainerState{ pager: Arc::new(Pager::new(file, path, ps, inner.cache_pages)),
-//!    sb: new_sb, slot: 0 }` (from here the path names the new file).
-//! 8. `vfs.sync_dir(parent_dir(path))` (Full). Failure → `inner.poison(..)` and return the error
-//!    (after a crash either file may be at the path; both are complete and consistent, but this
-//!    process must not continue writing on an ambiguous name).
+//! 7. `vfs.sync_dir(parent_dir(path))` (Full) while keeping `file` exclusively locked.
+//!    Failure → `inner.poison(..)` and return the error WITHOUT publishing `new_sb` to concurrent
+//!    readers (after a crash either file may be at the path; both are complete and consistent, but
+//!    this process must not expose an unsynced generation or continue writing on an ambiguous name).
+//! 8. Publish `ContainerState{ pager: Arc::new(Pager::new(file, path, ps, inner.cache_pages)),
+//!    sb: new_sb, slot: 0 }` (from here the path and in-memory state name the durable new file).
 //! 9. Report: `roots = collect_roots(new snapshot, new_dir, resolver)`, lens, page counts,
 //!    `remapped_extra_roots`.
 //!
@@ -85,11 +86,8 @@ pub(crate) fn compact(
         return Err(error::rename_failed(&tmp, &inner.path, &e));
     }
 
-    // Step 7: publish the new generation.
-    let new_pager = Arc::new(Pager::new(file, inner.path.clone(), new_sb.page_size, inner.cache_pages));
-    inner.publish(ContainerState { pager: new_pager.clone(), sb: new_sb, slot: 0 });
-
-    // Step 8: make the new name durable.
+    // Step 7: make the new name durable before publishing it to concurrent readers, while
+    // holding the exclusive lock on `file`.
     if inner.syncing() {
         let dir = parent_dir(&inner.path);
         if let Err(e) = inner.vfs.sync_dir(&dir) {
@@ -98,6 +96,10 @@ pub(crate) fn compact(
             return Err(err);
         }
     }
+
+    // Step 8: publish the new generation (now durable on disk).
+    let new_pager = Arc::new(Pager::new(file, inner.path.clone(), new_sb.page_size, inner.cache_pages));
+    inner.publish(ContainerState { pager: new_pager.clone(), sb: new_sb, slot: 0 });
 
     // Step 9: report.
     let new_file_len = new_pager.file_len()?;
