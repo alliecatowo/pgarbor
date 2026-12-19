@@ -307,11 +307,12 @@ impl CatalogEnv {
             None => {
                 if let Some(deps) = self.stored_deps(crate::model::ObjClass::Collation) {
                     // Definitions stored before collations were recorded have none: take the
-                    // only user collation of that name then.
+                    // only user collation of that name then, unless a builtin has the name.
+                    let legacy = deps.is_empty() && find(crate::builtin::PG_CATALOG_NAMESPACE).is_none();
                     let found = self
                         .snapshot()
                         .user_collations()
-                        .filter(|c| c.name == name && (deps.is_empty() || deps.contains(&c.oid)))
+                        .filter(|c| c.name == name && (legacy || deps.contains(&c.oid)))
                         .map(|c| (c.oid, c.namespace))
                         .collect();
                     if let Some(oid) = self.unique_stored(name, found, NameUse::Collation)? {
