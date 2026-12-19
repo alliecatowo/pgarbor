@@ -50,7 +50,7 @@
 //! ONLY|WITH TIES`: `FETCH FIRST ROW ONLY` = 1; `percent` -> 0A000; `FETCH` together with `LIMIT` -> 42601 `syntax error at or near "fetch"` (oracle). Returns
 //! `(limit, offset, with_ties)`.
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, UnaryOperator, Value,
 };
@@ -506,10 +506,21 @@ fn lookup_op(b: &mut Binder, name: &str, ty: TypeId, pos: Option<u32>) -> Result
     }
 }
 
+/// The type whose operators sort and group `ty`: a domain borrows its base type's default operator
+/// class (PG `GetDefaultOpClass` calls `getBaseType`). This matters for a domain over an enum, where
+/// `d = d` does not resolve but GROUP BY, DISTINCT and ORDER BY still work.
+pub(super) fn sort_group_type(env: &dyn TypeEnv, ty: TypeId) -> TypeId {
+    match registry::base_type(env, ty.oid) {
+        base if base != ty.oid => TypeId::of(base),
+        _ => ty,
+    }
+}
+
 /// Default ASC/DESC sorting needs `<` (or `>`) and `=` for the type (PG `get_sort_group_operators`).
 fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<()> {
     let lt = if descending { ">" } else { "<" };
-    if lookup_op(b, lt, ty, pos)?.is_none() {
+    let op_ty = sort_group_type(b.env, ty);
+    if lookup_op(b, lt, op_ty, pos)?.is_none() {
         return Err(no_ordering_op(b.type_name(ty), pos));
     }
     check_equality_op(b, ty, pos)
@@ -517,7 +528,8 @@ fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Opt
 
 /// Equality operator required for DISTINCT / DISTINCT ON / sorting (PG `get_sort_group_operators`).
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
-    if lookup_op(b, "=", ty, pos)?.is_none() {
+    let op_ty = sort_group_type(b.env, ty);
+    if lookup_op(b, "=", op_ty, pos)?.is_none() {
         return Err(no_equality_op(b.type_name(ty), pos));
     }
     Ok(())
