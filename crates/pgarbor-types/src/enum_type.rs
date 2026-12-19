@@ -65,6 +65,23 @@ fn lookup_label<'a>(
     }
 }
 
+/// PG `check_safe_enum_use`: a label that the current transaction added to an existing enum may
+/// not be handed out as a value before that transaction commits (55P04).
+fn check_safe_use(env: &dyn TypeEnv, enum_oid: Oid, label: &EnumLabel) -> Result<()> {
+    if !env.enum_label_is_uncommitted(enum_oid, label.oid) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState(*b"55P04"),
+        format!(
+            "unsafe use of new value \"{}\" of enum type {}",
+            label.label,
+            names::format_type(env, enum_oid, -1)?
+        ),
+    )
+    .with_hint("New enum values must be committed before they can be used."))
+}
+
 /// Sort-order comparison (`<` / `>` semantics of PG's `compare_values_of_enum`).
 fn sort_cmp(a: f32, b: f32) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
@@ -100,6 +117,7 @@ fn label_of(d: &Datum) -> Result<&str> {
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let labels = labels_of(ctx.env, ty.oid)?;
     let found = lookup_label(ctx.env, ty.oid, &labels, s)?;
+    check_safe_use(ctx.env, ty.oid, found)?;
     Ok(Datum::Text(found.label.clone()))
 }
 
@@ -284,7 +302,10 @@ fn enum_first(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let oid = enum_type_of(ctx)?;
     let labels = labels_of(ctx.env, oid)?;
     match labels.first() {
-        Some(l) => Ok(Datum::Text(l.label.clone())),
+        Some(l) => {
+            check_safe_use(ctx.env, oid, l)?;
+            Ok(Datum::Text(l.label.clone()))
+        }
         None => Err(empty_enum(ctx.env, oid)?),
     }
 }
@@ -294,7 +315,10 @@ fn enum_last(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let oid = enum_type_of(ctx)?;
     let labels = labels_of(ctx.env, oid)?;
     match labels.last() {
-        Some(l) => Ok(Datum::Text(l.label.clone())),
+        Some(l) => {
+            check_safe_use(ctx.env, oid, l)?;
+            Ok(Datum::Text(l.label.clone()))
+        }
         None => Err(empty_enum(ctx.env, oid)?),
     }
 }
@@ -309,6 +333,9 @@ fn label_array<'a>(enum_oid: Oid, items: impl Iterator<Item = &'a str>) -> Datum
 fn enum_range_all(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let oid = enum_type_of(ctx)?;
     let labels = labels_of(ctx.env, oid)?;
+    for l in labels.iter() {
+        check_safe_use(ctx.env, oid, l)?;
+    }
     Ok(label_array(oid, labels.iter().map(|l| l.label.as_str())))
 }
 
@@ -336,6 +363,7 @@ fn enum_range_bounds(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
             left_found = true;
         }
         if left_found {
+            check_safe_use(ctx.env, oid, l)?;
             picked.push(text);
         }
         if upper == Some(text) {
