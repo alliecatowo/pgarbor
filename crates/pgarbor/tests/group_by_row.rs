@@ -72,4 +72,9 @@ fn padded_strings_in_anonymous_records_are_refused() {
         let err = s.simple_query(sql).unwrap_err();
         assert_eq!(err.sqlstate.code(), "0A000", "{sql}");
     }
+    // Array elements are not padded, so these are one group, as in PostgreSQL.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM (VALUES (ARRAY['a'::char(3)]),(ARRAY['a'::char(5)])) t(c) GROUP BY row(c)"),
+        vec![vec![Datum::Int8(2)]]
+    );
 }

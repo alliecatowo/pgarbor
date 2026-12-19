@@ -466,7 +466,8 @@ fn put_anonymous_record(env: &dyn TypeEnv, fields: &[Datum], out: &mut Vec<u8>) 
                 continue;
             }
         };
-        if matches!(v, Datum::Text(s) if s.ends_with(' ')) {
+        let padded = |d: &Datum| matches!(d, Datum::Text(s) if s.ends_with(' '));
+        if padded(v) || matches!(v, Datum::Array(a) if a.items.iter().any(padded)) {
             return Err(PgError::unimplemented(
                 "TYP-50",
                 "grouping or deduplicating a record with a space-padded string field",
