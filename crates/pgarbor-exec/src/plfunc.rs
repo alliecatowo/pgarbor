@@ -118,7 +118,10 @@ pub fn call_user_function(
     }
     let _guard = DepthGuard::enter()?;
     cx.check_interrupts()?;
-    let config = apply_proconfig(cx, &f)?;
+    // A definer function may not change the role, by its SET clause either.
+    let definer = u32::from(f.security_definer);
+    cx.stmt.security_definer_depth += definer;
+    let config = apply_proconfig(cx, &f).inspect_err(|_| cx.stmt.security_definer_depth -= definer)?;
     // A volatile function's statements see everything written so far, including by the calling
     // statement; stable and immutable ones read with the caller's view.
     let caller_view = cx.stmt.view.clone();
@@ -131,32 +134,47 @@ pub fn call_user_function(
         LANG_INTERNAL | LANG_C => Err(PgError::unimplemented("EXE-06", "internal language functions")),
         _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
     };
+    cx.stmt.security_definer_depth -= definer;
     cx.stmt.view = caller_view;
-    restore_proconfig(cx, config)?;
-    out
+    // The body's own error wins over one from putting the settings back.
+    let restored = restore_proconfig(cx, config);
+    out.and_then(|v| restored.map(|()| v))
 }
 
+/// A setting to put back: name, earlier value and the user then current.
+type SavedSetting = (String, Option<String>, Oid);
+
 /// `proconfig` (`SET x = y` on the function): applied for the duration of the call.
-fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<(String, Option<String>)>> {
+fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSetting>> {
     let mut saved = Vec::new();
     for item in &f.config {
         let Some((name, value)) = item.split_once('=') else { continue };
         let old = cx.se.guc.get(name);
-        cx.se.guc.set(name, value, true)?;
-        spi::refresh_search_path(cx, name)?;
-        saved.push((name.to_string(), old));
+        let user = cx.se.env.current_user();
+        if let Err(e) = spi::set_setting(cx, name, value, true) {
+            // Put back what was already applied: a handler may carry on after this error.
+            let _ = restore_proconfig(cx, saved);
+            return Err(e);
+        }
+        saved.push((name.to_string(), old, user));
     }
     Ok(saved)
 }
 
-fn restore_proconfig(cx: &mut ExecContext, saved: Vec<(String, Option<String>)>) -> Result<()> {
-    for (name, old) in saved.into_iter().rev() {
-        if let Some(v) = old {
-            cx.se.guc.set(&name, &v, true)?;
-            spi::refresh_search_path(cx, &name)?;
-        }
+fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>) -> Result<()> {
+    let mut restored = Ok(());
+    for (name, old, user) in saved.into_iter().rev() {
+        let Some(v) = old else { continue };
+        // The caller's role was authorized when it was set: it is not checked again. Every other
+        // setting is put back even if one fails.
+        let result = if name.eq_ignore_ascii_case("role") {
+            spi::switch_role(cx, &v, user, true)
+        } else {
+            spi::set_setting(cx, &name, &v, true).map(|_| ())
+        };
+        restored = restored.and(result);
     }
-    Ok(())
+    restored
 }
 
 /// Names visible in a SQL function body: `$n`, the parameter names and `fname.param`.

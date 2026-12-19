@@ -292,7 +292,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                 )),
                 Some(_) => {
                     let value = text_arg(args, 1)?;
-                    let new_value = ex.se().guc.set(setting, value, is_local)?;
+                    let new_value = crate::spi::set_setting(ex.cx, setting, value, is_local)?;
                     Ok(Datum::Text(new_value))
                 }
             }

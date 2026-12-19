@@ -60,7 +60,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use pgarbor_catalog::session::SettingRow;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::IsolationLevel;
 use pgarbor_types::datetime::tz::{parse_timezone_setting, setting_display};
 
@@ -488,8 +488,18 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
+        let scope = if is_local { GucScope::Local } else { GucScope::Session };
+        self.set_text("role", name, scope)?;
+        self.set_internal("role_oid", &role_oid.to_string(), scope)?;
+        // On the stack too, so an unwind inside the statement restores it with the role.
+        self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
+    }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
+    }
+    fn release_nest(&self) -> Result<()> {
+        self.at_release(NEST_LEVEL)
     }
     fn pop_nest(&self) -> Result<()> {
         self.at_rollback_to(NEST_LEVEL)?;
@@ -499,6 +509,9 @@ impl pgarbor_exec::GucAccess for GucTable {
         self.show(name).ok()
     }
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+        if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") {
+            return Err(PgError::internal(format!("\"{name}\" set without a membership check")));
+        }
         self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {

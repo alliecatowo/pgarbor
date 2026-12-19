@@ -45,6 +45,11 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// Record an already authorized change of the current role: the `role` setting becomes `name`
+    /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
+    fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
+        Err(PgError::internal("the role can only be set in a session"))
+    }
     /// Open a nesting level for settings changed by a maintenance operation (guc.c
     /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
     fn push_nest(&self) -> Result<()> {
@@ -52,6 +57,10 @@ pub trait GucAccess {
     }
     /// Undo every change made since the matching [`GucAccess::push_nest`] and close its level.
     fn pop_nest(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Close the innermost nesting level, keeping its changes.
+    fn release_nest(&self) -> Result<()> {
         Ok(())
     }
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
@@ -274,6 +283,11 @@ pub struct StmtState {
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
+    /// Nesting depth of running `SECURITY DEFINER` functions.
+    pub security_definer_depth: u32,
+    /// A maintenance operation (materialized view populate / refresh) is running (PG
+    /// `SECURITY_RESTRICTED_OPERATION`).
+    pub security_restricted: bool,
     /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
     pub pending_fk: Vec<crate::fk::PendingFkCheck>,
     /// Rows modified by the statement so far (diagnostics).

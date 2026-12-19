@@ -229,6 +229,23 @@ impl Session {
         param_types: Vec<TypeId>,
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
+        let done = self.run_exec(command, env, params, param_types, f);
+        // The statement may have changed the role, even if it then failed. It has run either way, so
+        // a failure here only drops the cached env: the next statement builds a fresh one.
+        if self.adopt_role_change().is_err() {
+            self.env = None;
+        }
+        done
+    }
+
+    fn run_exec<R>(
+        &mut self,
+        command: &'static str,
+        env: &CatalogEnv,
+        params: Vec<Datum>,
+        param_types: Vec<TypeId>,
+        f: impl FnOnce(&mut ExecContext) -> Result<R>,
+    ) -> Result<(R, ExecSideEffects)> {
         // Everything that needs `&self` methods is computed before the split borrows below.
         let io = guc_derive::io_config(&self.guc)?;
         let statement_ts = self.statement_timestamp()?;

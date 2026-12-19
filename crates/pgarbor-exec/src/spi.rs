@@ -12,7 +12,8 @@
 //!   transaction control is rejected (callers decide the error text first); others are 0A000.
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -171,6 +172,63 @@ pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
     matches!(stmt, BoundStatement::Transaction(_))
 }
 
+/// A setting assigned from inside a statement (`set_config`, `SET` in a function, a function's `SET`
+/// clause), with its new value. `role` needs the checks `SET ROLE` makes (PG `check_role`), so it
+/// never goes to the setting store unchecked.
+pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -> Result<String> {
+    if name.eq_ignore_ascii_case("session_authorization") {
+        return Err(PgError::unimplemented("EXE-06", "set_config('session_authorization') or SET inside a function"));
+    }
+    if !name.eq_ignore_ascii_case("role") {
+        let new_value = cx.se.guc.set(name, value, local)?;
+        refresh_search_path(cx, name)?;
+        return Ok(new_value);
+    }
+    if cx.stmt.security_restricted {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "cannot set parameter \"role\" within security-restricted operation",
+        ));
+    }
+    if cx.stmt.security_definer_depth > 0 {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "cannot set parameter \"role\" within security-definer function",
+        ));
+    }
+    let session_user = cx.se.env.session_user();
+    let user = if value == "none" {
+        session_user
+    } else {
+        let Some(role) = cx.se.env.snapshot().role_by_name(value) else {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{value}\" does not exist")));
+        };
+        let oid = role.oid;
+        if !RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.can_set_role(session_user, oid)? {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set role \"{value}\"")));
+        }
+        oid
+    };
+    switch_role(cx, value, user, local)?;
+    Ok(value.to_string())
+}
+
+/// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
+pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: bool) -> Result<()> {
+    let session_user = cx.se.env.session_user();
+    let user = if value == "none" { session_user } else { user };
+    let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(user);
+    let role_oid = if value == "none" { 0 } else { user };
+    cx.se.guc.set_role(value, role_oid, is_superuser, local)?;
+    // The rest of this statement already runs as that user.
+    let path = match cx.se.guc.get("search_path") {
+        Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
+        None => return Err(PgError::internal("session settings have no search_path")),
+    };
+    cx.se.env = cx.se.env.with_current_user(user, &path)?;
+    Ok(())
+}
+
 /// SET / RESET / SHOW run against the GUC table; other session statements are 0A000.
 fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Option<SpiResult>> {
     use BoundStatement as S;
@@ -179,14 +237,13 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             let local = matches!(s.scope, pgarbor_sql::ir::SetScope::Local);
             match &s.value {
                 SetValue::Values(v) => {
-                    cx.se.guc.set(&s.name, &v.join(", "), local)?;
+                    set_setting(cx, &s.name, &v.join(", "), local)?;
                 }
                 SetValue::Default => {
                     return Err(PgError::unimplemented("EXE-06", "SET ... TO DEFAULT inside a function"));
                 }
                 SetValue::FromCurrent => {}
             }
-            refresh_search_path(cx, &s.name)?;
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
         S::Show(Some(name)) => {
