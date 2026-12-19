@@ -166,6 +166,15 @@ pub fn get_row(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<V
     }
 }
 
+/// [`get_row`] for a query's scan: through the statement's read view.
+pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
+    let Some(view) = ex.cx.stmt.view.as_ref() else { return get_row(ex, td, rowid) };
+    match ex.cx.txn.view_get(view, &row_key(td.oid, rowid))? {
+        Some(bytes) => Ok(Some(decode_row(td, &bytes, None)?)),
+        None => Ok(None),
+    }
+}
+
 /// Overwrite an existing row's value in place (UPDATE keeps the rowid). Plain `put` (takes the key
 /// lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
@@ -262,11 +271,19 @@ pub struct HeapCursor {
     buf: VecDeque<(u64, Vec<u8>)>,
     /// The last refill returned fewer than `SCAN_BATCH` rows: no more data.
     exhausted: bool,
+    /// [`HeapCursor::for_query`].
+    query: bool,
 }
 
 impl HeapCursor {
     pub fn new(relid: Oid) -> HeapCursor {
-        HeapCursor { relid, last_key: None, buf: VecDeque::new(), exhausted: false }
+        HeapCursor { relid, last_key: None, buf: VecDeque::new(), exhausted: false, query: false }
+    }
+
+    /// A query's scan: reads through the statement's read view (`StmtState::view`), unlike
+    /// [`HeapCursor::new`], which always sees the latest writes.
+    pub fn for_query(relid: Oid) -> HeapCursor {
+        HeapCursor { query: true, ..HeapCursor::new(relid) }
     }
 
     /// Restart from the first row.
@@ -309,7 +326,10 @@ impl HeapCursor {
                     Some(k) => Bound::Excluded(k.as_slice()),
                     None => Bound::Included(&prefix[..]),
                 };
-                kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?
+                match ex.cx.stmt.view.as_ref().filter(|_| self.query) {
+                    Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH)?,
+                    None => kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?,
+                }
             };
             let n = batch.len();
             for (k, v) in batch {
