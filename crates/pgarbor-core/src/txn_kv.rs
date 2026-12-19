@@ -20,6 +20,7 @@
 //! entry, no outcome check), keeping bulk INSERT memory O(rows written), not O(rows * lock state).
 use crate::error;
 use crate::locks::mode::LockMode;
+use crate::overlay::ReadView;
 use crate::txn::Txn;
 use crate::types::{LockOutcome, WaitPolicy};
 use pgarbor_common::{KvIter, KvRead, KvWrite, Result, SpaceId};
@@ -51,6 +52,36 @@ impl<'t> TxnKv<'t> {
     }
     pub fn set_no_key_update(&mut self, on: bool) {
         self.no_key_update = on;
+    }
+
+    /// Open a statement read view: [`TxnKv::get_in`] / [`TxnKv::scan_in`] through it do not see
+    /// writes made from now on.
+    pub fn open_read_view(&mut self) -> ReadView {
+        self.txn.overlay.open_view()
+    }
+
+    /// `get` as of `view`.
+    pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
+        match self.txn.overlay.view_get(view, key) {
+            Some(entry) => Ok(entry),
+            None => snap.tree.get(key),
+        }
+    }
+
+    /// The first `limit` pairs of `scan` as of `view`.
+    pub fn scan_in(
+        &self,
+        view: &ReadView,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, lower, upper)?;
+        let base = snap.tree.scan(lower, upper)?;
+        self.txn.overlay.view_scan(view, base, lower, upper, limit)
     }
 
     /// Unlocked insert of a freshly allocated row key (module docs).

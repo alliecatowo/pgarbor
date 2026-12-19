@@ -347,7 +347,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
         needed: needed_mask(&n.needed),
-        cursor: HeapCursor::new(n.table.oid),
+        cursor: HeapCursor::for_query(n.table.oid),
         locked: false,
         done: false,
         counter: 0,
@@ -466,6 +466,9 @@ impl IndexScanSource {
             None => bound_ref(&iv.start),
         };
         let upper = bound_ref(&iv.end);
+        if let Some(view) = ex.cx.stmt.view.as_ref() {
+            return ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH);
+        }
         let kv: &dyn KvRead = &*ex.txn();
         kv_scan_vec(kv, lower, upper, SCAN_BATCH)
     }
@@ -540,7 +543,7 @@ impl RowSource for IndexScanSource {
                 }
             };
             let rowid = rowid_of_entry_value(&value)?;
-            let mut row = match rowstore::get_row(ex, &self.td, rowid)? {
+            let mut row = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
                 Some(r) => r,
                 None => continue, // stale index entry
             };

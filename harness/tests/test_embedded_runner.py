@@ -1,4 +1,5 @@
 """The socket-free transport must retain strict comparison and execution accounting."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
@@ -23,7 +24,6 @@ def fixture(tmp_path, monkeypatch):
 
 
 def test_wrong_oid_literal_cannot_pass(tmp_path, monkeypatch):
-    import json
     case, ref, out = fixture(tmp_path, monkeypatch)
     observed = ref.to_json(); observed["endpoint"] = "target"
     observed["steps"][0]["results"][0]["rows"] = [["30000"]]
@@ -55,7 +55,6 @@ TYP25 = {"severity": "ERROR", "sqlstate": "0A000",
 
 
 def respond(monkeypatch, payload):
-    import json
     monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw:
         SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""))
 
@@ -99,7 +98,6 @@ def test_timeout_retains_elapsed_and_timeout(tmp_path, monkeypatch):
 
 
 def retry_setup(tmp_path, monkeypatch, original_records):
-    import json
     case = SimpleNamespace(id="smoke.slow", family="smoke")
     monkeypatch.setattr(embedded, "load_corpus", lambda *a: SimpleNamespace(cases=[case], invalid=[]))
     calls = []
@@ -121,7 +119,6 @@ HANG_RECORD = {"case_id": "smoke.slow", "family": "smoke", "executed": True, "ou
 
 
 def test_retry_keeps_original_and_records_both(tmp_path, monkeypatch):
-    import json
     original, binary, text, calls = retry_setup(tmp_path, monkeypatch, [HANG_RECORD])
     rc = embedded.main(["retry", "--binary", str(binary), "--original", str(original),
                         "--out", str(tmp_path / "retry"), "--case", "smoke.slow"])
@@ -176,3 +173,181 @@ def test_process_abort_retains_stderr(tmp_path, monkeypatch):
     result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
     assert result["outcome"] == "CRASH"
     assert (out / "errors" / (case.id + ".stderr")).read_text() == "stack overflow"
+
+
+def test_malformed_bridge_protocol_responses_remain_harness_error(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch)
+    for payload in [
+        "not-json",
+        "[]",
+        "{}",
+        json.dumps({"transcript": {"case_id": "smoke.value"}}),
+    ]:
+        monkeypatch.setattr(
+            embedded.subprocess,
+            "run",
+            lambda *a, payload=payload, **kw: SimpleNamespace(returncode=0, stdout=payload, stderr=""),
+        )
+        result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+        assert result["outcome"] == "HARNESS_ERROR"
+        assert result["reason"] == "embedded_protocol_error"
+        assert result["executed"] is False
+        assert "bridge_error" in result
+
+
+def test_malformed_nested_bridge_transcripts_remain_harness_error(tmp_path, monkeypatch):
+    case, ref, out = fixture(tmp_path, monkeypatch)
+
+    def make_bad(mutator):
+        doc = ref.to_json()
+        doc["endpoint"] = "target"
+        mutator(doc)
+        return json.dumps({"transcript": doc})
+
+    payloads = [
+        make_bad(lambda d: d["steps"][0].update(results=[{"kind": "error", "error": "oops"}])),
+        make_bad(lambda d: d["steps"][0].update(results=[{"kind": "error", "error": {}}])),
+        make_bad(
+            lambda d: d["steps"][0].update(
+                results=[{"kind": "error", "error": {"sqlstate": "0A000"}}]
+            )
+        ),
+        make_bad(lambda d: d["steps"][0].update(results=[{"kind": "error", "error": None}])),
+        make_bad(
+            lambda d: d["steps"][0]["results"][0].update(
+                error={"severity": "ERROR", "sqlstate": "0A000", "message": "x"}
+            )
+        ),
+        make_bad(lambda d: d.update(case_id="smoke.other")),
+        make_bad(lambda d: d.update(endpoint="reference")),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(kind="bogus")),
+        make_bad(lambda d: d["steps"][0].update(txn_status="X")),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(rows="not-rows")),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(param_type_oids="bad")),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(param_type_oids=[True])),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(command_tag=123)),
+        make_bad(
+            lambda d: d["steps"][0]["results"][0].update(
+                columns=[{"name": 123, "type_oid": 23}]
+            )
+        ),
+    ]
+    for payload in payloads:
+        monkeypatch.setattr(
+            embedded.subprocess,
+            "run",
+            lambda *a, payload=payload, **kw: SimpleNamespace(
+                returncode=0, stdout=payload, stderr=""
+            ),
+        )
+        result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+        assert result["outcome"] == "HARNESS_ERROR"
+        assert result["reason"] == "embedded_protocol_error"
+        assert result["executed"] is False
+        assert "bridge_error" in result
+
+
+def test_malformed_coercions_alignment_and_nonstandard_json_cannot_false_pass(
+    tmp_path, monkeypatch
+):
+    case, ref, out = fixture(tmp_path, monkeypatch)
+
+    def make_bad(mutator):
+        doc = ref.to_json()
+        doc["endpoint"] = "target"
+        mutator(doc)
+        return json.dumps({"transcript": doc}).encode("utf-8")
+
+    payloads = [
+        make_bad(lambda d: d.pop("steps")),
+        make_bad(lambda d: d.pop("setup")),
+        make_bad(lambda d: d.update(steps=[])),
+        make_bad(lambda d: d["steps"].append(dict(d["steps"][0], index=1))),
+        make_bad(lambda d: d["steps"][0].update(index=1)),
+        make_bad(lambda d: d["steps"][0].update(index=False)),
+        make_bad(lambda d: d["steps"][0].update(session="b")),
+        make_bad(lambda d: d["steps"][0].update(kind="reconnect")),
+        make_bad(lambda d: d["steps"][0].update(elapsed_ms=True)),
+        make_bad(lambda d: d["steps"][0].update(timed_out="false")),
+        make_bad(lambda d: d["steps"][0].update(timed_out=0)),
+        make_bad(lambda d: d["steps"][0].update(connection_lost=0)),
+        make_bad(lambda d: d["steps"][0].update(blocked_observed=1)),
+        make_bad(lambda d: d["steps"][0]["results"][0]["columns"][0].update(type_oid="26")),
+        make_bad(lambda d: d["steps"][0]["results"][0]["columns"][0].update(type_oid=True)),
+        make_bad(lambda d: d["steps"][0]["results"][0]["columns"][0].update(format=False)),
+        make_bad(lambda d: d["steps"][0]["results"][0]["columns"][0].update(table_oid=0.0)),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(error={})),
+        make_bad(
+            lambda d: d["steps"][0].update(
+                results=[{"kind": "command", "command_tag": "SELECT 1", "rows": [["1"]]}]
+            )
+        ),
+        make_bad(
+            lambda d: d["steps"][0].update(
+                results=[
+                    {
+                        "kind": "empty",
+                        "columns": [{"name": "x", "type_oid": 23}],
+                        "rows": [],
+                    }
+                ]
+            )
+        ),
+        make_bad(lambda d: d["steps"][0].update(results=[{"kind": "empty", "command_tag": "SET"}])),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(rows=[[{"hex": "AA"}]])),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(rows=[[{"hex": "0a "}]])),
+        make_bad(lambda d: d["steps"][0]["results"][0].update(rows=[[{"hex": "abc"}]])),
+        make_bad(lambda d: d["steps"][0].update(blocked_observed="__NAN__")).replace(
+            b'"__NAN__"', b"NaN"
+        ),
+        b"\xff\xfe",
+    ]
+    for payload in payloads:
+        monkeypatch.setattr(
+            embedded.subprocess,
+            "run",
+            lambda *a, payload=payload, **kw: SimpleNamespace(
+                returncode=0, stdout=payload, stderr=b""
+            ),
+        )
+        result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+        assert result["outcome"] == "HARNESS_ERROR"
+        assert result["reason"] == "embedded_protocol_error"
+        assert result["executed"] is False
+        assert result["reference_valid"] is True
+        assert "bridge_error" in result
+
+    with_err = ref.to_json()
+    with_err["endpoint"] = "target"
+    with_err["steps"][0]["harness_error"] = "bridge step failed"
+    monkeypatch.setattr(
+        embedded.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"transcript": with_err}).encode("utf-8"),
+            stderr=b"",
+        ),
+    )
+    res_step_err = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert res_step_err["outcome"] == "HARNESS_ERROR"
+    assert res_step_err["executed"] is False
+
+
+def test_error_result_may_keep_rows_received_before_the_error(tmp_path, monkeypatch):
+    case, ref, out = fixture(tmp_path, monkeypatch)
+    observed = ref.to_json(); observed["endpoint"] = "target"
+    observed["steps"][0]["results"][0].update(
+        kind="error", command_tag=None,
+        error={"severity": "ERROR", "sqlstate": "22012", "message": "division by zero"})
+    respond(monkeypatch, {"transcript": observed})
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "MISMATCH" and result["executed"]
+
+
+def test_deeply_nested_bridge_output_is_a_protocol_error(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw:
+        SimpleNamespace(returncode=0, stdout="[" * 100_000, stderr=""))
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "HARNESS_ERROR" and result["reason"] == "embedded_protocol_error"
