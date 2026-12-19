@@ -35,8 +35,11 @@ fn extended_query_accepts_a_parameter() {
 fn extended_protocol_recovers_after_an_error() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
-    assert!(client.simple_query("select from").expect("error response").error.is_some());
-    assert!(client.simple_query("select 1").expect("next query").error.is_none());
+    let failed = client.extended_query("select from", &[]).expect("error response");
+    assert_eq!(failed.error.as_ref().map(|error| error.sqlstate()), Some("42601"));
+    let next = client.extended_query("select $1::int", &[Some("7")]).expect("next query");
+    assert!(next.error.is_none());
+    assert_eq!(next.results[0].rows, vec![vec![Some(b"7".to_vec())]]);
     server.shutdown().expect("shutdown");
 }
 

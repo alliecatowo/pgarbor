@@ -339,11 +339,11 @@ impl ExportBuilder {
                 error::rename_failed(&tmp, &dest, &e)
             });
         }
-        drop(file);
         if sync {
             let dir = parent_dir(&dest);
             vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
         }
+        drop(file);
         Ok(ExportReport {
             path: dest,
             db_uuid: sb.db_uuid,
