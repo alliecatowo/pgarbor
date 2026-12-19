@@ -1,0 +1,69 @@
+//! PostgreSQL implements `agg(DISTINCT ...)` by sorting, so order-sensitive aggregates see their
+//! distinct inputs ascending with NULLS LAST. Expected values were taken from PostgreSQL 18.
+mod support;
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{rows, session};
+
+fn text(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql)[0]
+        .iter()
+        .map(|d| match d {
+            Datum::Text(t) => t.clone(),
+            other => panic!("expected text from {sql}: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn distinct_aggregates_receive_sorted_input() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT x)::text FROM (VALUES (3),(NULL),(1),(3),(2),(NULL)) v(x)"),
+        ["{1,2,3,NULL}"]
+    );
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT x ORDER BY x DESC)::text FROM (VALUES (3),(NULL),(1),(2)) v(x)"),
+        ["{NULL,3,2,1}"]
+    );
+    assert_eq!(
+        text(
+            &mut s,
+            "SELECT string_agg(DISTINCT x, ','), json_agg(DISTINCT x)::text \
+             FROM (VALUES ('b'),('a'),('b'),(NULL)) v(x)"
+        ),
+        ["a,b", r#"["a", "b", null]"#]
+    );
+    assert_eq!(
+        text(&mut s, "SELECT array_agg(DISTINCT ARRAY[x])::text FROM (VALUES (2),(1),(2)) v(x)"),
+        ["{{1},{2}}"]
+    );
+    // Later arguments break ties between equal leading ones.
+    assert_eq!(
+        text(
+            &mut s,
+            "SELECT json_object_agg(DISTINCT k, v)::text FROM (VALUES ('b',2),('a',3),('b',1),('b',2)) t(k,v)"
+        ),
+        [r#"{ "a" : 3, "b" : 1, "b" : 2 }"#]
+    );
+}
+
+#[test]
+fn distinct_aggregates_sort_within_each_group() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let out = rows(
+        &mut s,
+        "SELECT g, array_agg(DISTINCT x)::text FROM (VALUES (2,9),(1,5),(2,4),(1,7),(2,9)) t(g,x) \
+         GROUP BY g ORDER BY g",
+    );
+    assert_eq!(
+        out,
+        vec![
+            vec![Datum::Int4(1), Datum::Text("{5,7}".into())],
+            vec![Datum::Int4(2), Datum::Text("{4,9}".into())],
+        ]
+    );
+}

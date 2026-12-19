@@ -31,9 +31,11 @@
 //! * per input row: skip if `call.filter` evaluates to anything but TRUE; evaluate `call.args` over the
 //!   row; `star` aggregates (`count(*)`) pass no args;
 //! * `distinct`: keep a set of `keycodec` bytes of the argument tuple per group (NULL equals NULL for
-//!   this purpose) and skip repeats BEFORE feeding the state;
-//! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`): do not transition
-//!   yet; buffer `(sort key values, arg values)` per group and at finalization sort the buffer with
+//!   this purpose) and skip repeats BEFORE feeding the state. PG implements DISTINCT by sorting, so
+//!   the surviving rows are also fed in order: by `order_by`, then by the arguments ascending, NULLS
+//!   LAST (`count` ignores order and is fed immediately);
+//! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`) or DISTINCT: do not
+//!   transition yet; buffer `(sort key values, arg values)` per group and at finalization sort the buffer with
 //!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
 //! * Finalize with `state.finalize(&FuncCtx)`.
@@ -64,12 +66,15 @@ const MAX_MASK_KEYS: usize = 63;
 /// One buffered input row of an ordered aggregate: `(sort key values, argument values)`.
 type SortItem = (Vec<Datum>, Vec<Datum>);
 
+/// `count(any)`: the one DISTINCT aggregate whose result cannot depend on input order.
+const COUNT_ANY_OID: pgarbor_common::Oid = 2147;
+
 /// Static, per-call information derived from the plan's `AggCall`.
 struct AggCallRt {
     call: AggCall,
-    /// Expressions of `call.order_by`, evaluated over each input row.
+    /// Sort key expressions (`call.order_by`, then the arguments under DISTINCT).
     order_exprs: Vec<BoundExpr>,
-    /// Comparison keys of `call.order_by`, used to sort the buffer at finalization.
+    /// Comparison keys matching `order_exprs`, used to sort the buffer at finalization.
     sort_keys: Vec<SortKeyRt>,
     /// Encoding of the aggregated argument tuple used by DISTINCT.
     distinct_cols: Vec<KeyColumn>,
@@ -171,10 +176,18 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
 
 /// Static information of one aggregate call.
 fn build_call(c: &AggCall) -> AggCallRt {
+    let mut order_exprs: Vec<BoundExpr> = c.order_by.iter().map(|k| k.expr.clone()).collect();
+    let mut sort_keys: Vec<SortKeyRt> = c.order_by.iter().map(SortKeyRt::from_spec).collect();
+    if c.distinct && c.agg != COUNT_ANY_OID {
+        for a in &c.args {
+            order_exprs.push(a.clone());
+            sort_keys.push(SortKeyRt { expr: a.clone(), ty: a.ty, descending: false, nulls_first: false, using_op: None });
+        }
+    }
     AggCallRt {
         call: c.clone(),
-        order_exprs: c.order_by.iter().map(|k| k.expr.clone()).collect(),
-        sort_keys: c.order_by.iter().map(SortKeyRt::from_spec).collect(),
+        order_exprs,
+        sort_keys,
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty)).collect(),
     }
 }
@@ -232,7 +245,7 @@ fn feed_row(ex: &mut Executor, calls: &[AggCallRt], insts: &mut [AggInstance], r
                 continue;
             }
         }
-        if c.call.order_by.is_empty() {
+        if c.sort_keys.is_empty() {
             with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| inst.state.transition(&args, fc))?;
         } else {
             let keyvals = eval_exprs(ex, &c.order_exprs, row)?;
@@ -270,10 +283,10 @@ fn sort_items(ex: &mut Executor, keys: &[SortKeyRt], mut items: Vec<SortItem>) -
     Ok(out)
 }
 
-/// Finalize one aggregate call of a group: sort and feed the buffered rows when it has ORDER BY,
+/// Finalize one aggregate call of a group: sort and feed the buffered rows when it has sort keys,
 /// then produce the result.
 fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> Result<Datum> {
-    if !c.call.order_by.is_empty() {
+    if !c.sort_keys.is_empty() {
         let items = std::mem::take(&mut inst.buf);
         let sorted = sort_items(ex, &c.sort_keys, items)?;
         for (_, args) in sorted.iter() {
