@@ -75,16 +75,20 @@ impl Interp {
         // EXCEPTION clause: run the body in a subtransaction.
         let token = cx.txn.subxact_begin()?;
         let saved_env = cx.se.env.clone();
+        // Settings, the role among them, roll back with the subtransaction.
+        cx.se.guc.push_nest()?;
         let body = self.exec_stmts(cx, &block.body);
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
+                cx.se.guc.release_nest()?;
                 self.err_site = saved_site;
                 Ok(flow)
             }
             Err(err) => {
                 self.flush_notices(cx);
                 cx.txn.subxact_rollback(token)?;
+                cx.se.guc.pop_nest()?;
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
                 cx.stmt.pending_fk.clear();

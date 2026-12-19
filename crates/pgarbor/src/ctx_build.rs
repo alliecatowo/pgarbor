@@ -229,11 +229,9 @@ impl Session {
         param_types: Vec<TypeId>,
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
-        let run = self.run_exec(command, env, params, param_types, f);
-        // The statement may have changed the role before failing.
-        let adopted = self.adopt_role_change();
-        let done = run?;
-        adopted?;
+        // A failed statement's settings are unwound with its transaction, which syncs the identity.
+        let done = self.run_exec(command, env, params, param_types, f)?;
+        self.adopt_role_change()?;
         Ok(done)
     }
 

@@ -118,15 +118,16 @@ pub fn call_user_function(
     }
     let _guard = DepthGuard::enter()?;
     cx.check_interrupts()?;
-    let config = apply_proconfig(cx, &f)?;
+    // A definer function may not change the role, by its SET clause either.
+    let definer = u32::from(f.security_definer);
+    cx.stmt.security_definer_depth += definer;
+    let config = apply_proconfig(cx, &f).inspect_err(|_| cx.stmt.security_definer_depth -= definer)?;
     // A volatile function's statements see everything written so far, including by the calling
     // statement; stable and immutable ones read with the caller's view.
     let caller_view = cx.stmt.view.clone();
     if f.volatility == FuncVolatility::Volatile {
         cx.stmt.view = None;
     }
-    let definer = u32::from(f.security_definer);
-    cx.stmt.security_definer_depth += definer;
     let out = match f.language {
         LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
         LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
@@ -135,8 +136,9 @@ pub fn call_user_function(
     };
     cx.stmt.security_definer_depth -= definer;
     cx.stmt.view = caller_view;
-    restore_proconfig(cx, config)?;
-    out
+    // The body's own error wins over one from putting the settings back.
+    let restored = restore_proconfig(cx, config);
+    out.and_then(|v| restored.map(|()| v))
 }
 
 /// A setting to put back: name, earlier value and the user then current.
@@ -149,7 +151,11 @@ fn apply_proconfig(cx: &mut ExecContext, f: &Function) -> Result<Vec<SavedSettin
         let Some((name, value)) = item.split_once('=') else { continue };
         let old = cx.se.guc.get(name);
         let user = cx.se.env.current_user();
-        spi::set_setting(cx, name, value, true)?;
+        if let Err(e) = spi::set_setting(cx, name, value, true) {
+            // Put back what was already applied: a handler may carry on after this error.
+            let _ = restore_proconfig(cx, saved);
+            return Err(e);
+        }
         saved.push((name.to_string(), old, user));
     }
     Ok(saved)

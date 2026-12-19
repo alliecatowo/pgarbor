@@ -211,6 +211,7 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
 pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: bool) -> Result<()> {
     let session_user = cx.se.env.session_user();
+    let user = if value == "none" { session_user } else { user };
     let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(user);
     let role_oid = if value == "none" { 0 } else { user };
     cx.se.guc.set_role(value, role_oid, is_superuser, local)?;

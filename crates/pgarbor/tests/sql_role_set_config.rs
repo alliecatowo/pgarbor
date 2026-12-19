@@ -130,3 +130,20 @@ fn a_statement_that_fails_after_setting_the_role_leaves_no_trace() {
     assert_eq!(code(&mut s, "SELECT set_config('role', 'mem', false), 1 / 0"), "22012");
     assert_eq!(text(&mut s, WHO), "low none");
 }
+
+#[test]
+fn an_exception_block_takes_the_role_back() {
+    let (_db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION t() RETURNS text LANGUAGE plpgsql AS $$ BEGIN BEGIN PERFORM set_config('role', 'mem', false); PERFORM 1 / 0; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN current_user || ' ' || current_setting('role') || ' ' || current_setting('is_superuser'); END $$");
+    assert_eq!(text(&mut admin, "SELECT t()"), "postgres none on");
+    assert_eq!(text(&mut admin, WHO), "postgres none");
+}
+
+#[test]
+fn a_definer_function_may_not_set_the_role_by_its_clause() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION d() RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET role = 'mem' AS $$ BEGIN RETURN 1; END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(code(&mut s, "SELECT d()"), "42501");
+    assert_eq!(text(&mut s, WHO), "low none");
+}

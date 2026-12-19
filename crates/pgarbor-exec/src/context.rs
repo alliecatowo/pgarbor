@@ -59,6 +59,10 @@ pub trait GucAccess {
     fn pop_nest(&self) -> Result<()> {
         Ok(())
     }
+    /// Close the innermost nesting level, keeping its changes.
+    fn release_nest(&self) -> Result<()> {
+        Ok(())
+    }
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;

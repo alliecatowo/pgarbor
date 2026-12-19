@@ -492,10 +492,14 @@ impl pgarbor_exec::GucAccess for GucTable {
         let scope = if is_local { GucScope::Local } else { GucScope::Session };
         self.set_text("role", name, scope)?;
         self.set_internal("role_oid", &role_oid.to_string(), scope)?;
-        self.force_value("is_superuser", if is_superuser { "on" } else { "off" })
+        // On the stack too, so an unwind inside the statement restores it with the role.
+        self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
     }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
+    }
+    fn release_nest(&self) -> Result<()> {
+        self.at_release(NEST_LEVEL)
     }
     fn pop_nest(&self) -> Result<()> {
         self.at_rollback_to(NEST_LEVEL)?;
