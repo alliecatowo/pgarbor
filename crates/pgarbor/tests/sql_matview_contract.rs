@@ -158,3 +158,21 @@ fn set_config_and_saved_settings_keep_a_list_value_verbatim() {
     run(&mut s, &["SELECT set_config('search_path', 'app, public', false)"]);
     assert_eq!(one(&mut s, "SHOW search_path"), one(&mut s, "SELECT 'app, public'::text"));
 }
+
+#[test]
+fn renaming_a_source_keeps_views_bound_from_another_search_path() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    two_schemas(&mut s);
+    run(&mut s, &[
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "CREATE SEQUENCE seq",
+        "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 10'",
+        "CREATE VIEW v AS WITH c AS (SELECT a FROM src) \
+         SELECT f(a) AS x, 'ok'::mood AS m, (SELECT max(a) FROM src) AS y, nextval('seq') AS n FROM c",
+        "SET search_path = second",
+        "ALTER TABLE public.src RENAME TO renamed",
+        "RESET search_path",
+    ]);
+    assert_rows(&mut s, "SELECT x, m::text, y FROM v", "VALUES (11, 'ok'::text, 1)");
+}

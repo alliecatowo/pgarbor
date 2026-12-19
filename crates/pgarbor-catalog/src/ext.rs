@@ -7,6 +7,7 @@
 //! `OperatorIsVisible`, `OpclassnameGetOpcid`, `OpfamilynameGetOpfid`, `CollationGetCollid`,
 //! `ConversionGetConid`), `parser/parse_oper.c` (`LookupOperName`), `commands/opclasscmds.c`
 //! (`get_opclass_oid`, `get_opfamily_oid`), `common/encnames.c`.
+use crate::stored_names::{ambiguous, NameUse};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::*;
@@ -543,14 +544,25 @@ impl CatalogEnv {
         out
     }
 
-    /// Operators named `name` recorded as dependencies of the stored text being re-bound.
-    fn stored_operators(&self, name: &str) -> Vec<OperInfo> {
+    /// Operators an unqualified `name` can mean among the dependencies of the stored text being
+    /// re-bound. Two with the same operand types cannot be told apart.
+    fn stored_operators(&self, name: &str) -> Result<Vec<OperInfo>> {
         let deps = self.stored_deps(crate::model::ObjClass::Operator).unwrap_or_default();
-        deps.into_iter()
+        let found = deps
+            .into_iter()
             .filter_map(|oid| self.snapshot().user_operator(oid))
             .filter(|o| o.name == name)
-            .map(OperInfo::from_user)
-            .collect()
+            .map(|o| (o.oid, o.namespace))
+            .collect();
+        let mut out: Vec<OperInfo> = Vec::new();
+        for oid in self.unqualified_candidates(name, found, NameUse::Operator) {
+            let Some(o) = self.snapshot().user_operator(oid).map(OperInfo::from_user) else { continue };
+            if out.iter().any(|p| p.kind == o.kind && p.left == o.left && p.right == o.right) {
+                return Err(ambiguous(name));
+            }
+            out.push(o);
+        }
+        Ok(out)
     }
 
     /// Operator resolution candidates for `[schema.]name` (PG `OpernameGetCandidates`): every
@@ -577,7 +589,14 @@ impl CatalogEnv {
             }
         }
         if schema.is_none() {
-            for o in self.stored_operators(name) {
+            let recorded = self.stored_operators(name)?;
+            // A recorded operator wins over a builtin of the same signature.
+            if !recorded.is_empty() {
+                for c in &mut out {
+                    c.path_pos = 1;
+                }
+            }
+            for o in recorded {
                 out.push(OperCandidate {
                     oid: o.oid,
                     name: o.name.clone(),
@@ -588,7 +607,7 @@ impl CatalogEnv {
                     proc: o.proc,
                     commutator: o.commutator,
                     negator: o.negator,
-                    path_pos: 1,
+                    path_pos: 0,
                 });
             }
         }
@@ -597,13 +616,15 @@ impl CatalogEnv {
 
     /// Exact operator lookup (PG `OpernameGetOprid`): `left = 0` for prefix operators.
     pub fn lookup_operator(&self, schema: Option<&str>, name: &str, left: Oid, right: Oid) -> Result<Option<Oid>> {
+        if schema.is_none() {
+            if let Some(o) = self.stored_operators(name)?.into_iter().find(|o| o.left == left && o.right == right) {
+                return Ok(Some(o.oid));
+            }
+        }
         for (ns, _) in self.searched_namespaces(schema)? {
             if let Some(o) = self.operators_in_ns(ns, name).into_iter().find(|o| o.left == left && o.right == right) {
                 return Ok(Some(o.oid));
             }
-        }
-        if schema.is_none() {
-            return Ok(self.stored_operators(name).into_iter().find(|o| o.left == left && o.right == right).map(|o| o.oid));
         }
         Ok(None)
     }

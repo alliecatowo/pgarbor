@@ -75,6 +75,11 @@ pub trait TypeEnv {
     fn enum_labels(&self, _oid: Oid) -> Option<Arc<[EnumLabel]>> {
         None
     }
+    /// Whether `label_oid` was added to the already existing enum `enum_oid` by the current,
+    /// uncommitted transaction (PG `EnumValueIsUncommitted`); such a label must not be used yet.
+    fn enum_label_is_uncommitted(&self, _enum_oid: Oid, _label_oid: Oid) -> bool {
+        false
+    }
     /// Attributes of a composite type (by the composite TYPE oid), or None.
     fn composite_fields(&self, _type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         None

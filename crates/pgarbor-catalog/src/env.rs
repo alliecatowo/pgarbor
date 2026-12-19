@@ -20,6 +20,8 @@ pub struct CatalogEnv {
     row_security: bool,
     /// Set while re-binding stored query text (`stored_names`).
     pub(crate) stored: Option<crate::stored_names::Frames>,
+    /// Catalog as last committed, to tell apart enum labels this transaction added itself.
+    committed: Option<CatalogSnapshot>,
 }
 
 impl CatalogEnv {
@@ -41,6 +43,7 @@ impl CatalogEnv {
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
             stored: None,
+            committed: None,
         }
     }
 
@@ -84,6 +87,18 @@ impl CatalogEnv {
     pub fn with_row_security(mut self, on: bool) -> CatalogEnv {
         self.row_security = on;
         self
+    }
+
+    /// Same env with the last committed catalog of the branch. Without it every label of the
+    /// snapshot counts as committed.
+    pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.committed = committed;
+        self
+    }
+
+    /// The last committed catalog set by [`CatalogEnv::with_committed`].
+    pub fn committed(&self) -> Option<&CatalogSnapshot> {
+        self.committed.as_ref()
     }
 
     /// The `row_security` GUC as of statement start.

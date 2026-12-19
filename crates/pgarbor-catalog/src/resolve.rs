@@ -46,6 +46,7 @@
 //!   regclassout style). Quoting via `pgarbor_types::text::format::quote_identifier`.
 //!
 //! Errors are built with `crate::errors`.
+use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::{ArgMode, Relation};
@@ -222,7 +223,7 @@ impl CatalogEnv {
                     .filter(|f| f.name == name)
                     .map(|f| (f.oid, f.namespace))
                     .collect();
-                for oid in self.unqualified_candidates(name, found, !raw.is_empty()) {
+                for oid in self.unqualified_candidates(name, found, NameUse::Function) {
                     user.extend(self.snapshot().function(oid).map(|f| (f, 0)));
                 }
                 // A recorded function wins over a builtin of the same signature.
@@ -302,16 +303,20 @@ impl CatalogEnv {
                 find(ns).ok_or_else(|| crate::errors::collation_does_not_exist(&format!("{s}.{name}")))
             }
             None => {
+                if let Some(deps) = self.stored_deps(crate::model::ObjClass::Collation) {
+                    let found = self
+                        .snapshot()
+                        .user_collations()
+                        .filter(|c| c.name == name && deps.contains(&c.oid))
+                        .map(|c| (c.oid, c.namespace))
+                        .collect();
+                    if let Some(oid) = self.unique_stored(name, found, NameUse::Collation)? {
+                        return Ok(oid);
+                    }
+                }
                 for ns in &self.path().effective {
                     if let Some(o) = find(*ns) {
                         return Ok(o);
-                    }
-                }
-                if self.stored.is_some() {
-                    // Collations are not recorded as dependencies: only a unique name is safe.
-                    let mut same = self.snapshot().user_collations().filter(|c| c.name == name);
-                    if let (Some(c), None) = (same.next(), same.next()) {
-                        return Ok(c.oid);
                     }
                 }
                 Err(crate::errors::collation_does_not_exist(name))

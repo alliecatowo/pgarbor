@@ -140,6 +140,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     // Index expressions of the matview bind under the caller's path, before it is restricted.
     let td = tabledesc::table_desc(&*cx, relation)?;
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
+        .with_committed(cx.se.env.committed().cloned())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
@@ -182,9 +183,8 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     })
 }
 
-/// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations, and put
-/// the caller's setting back whether or not `f` fails. Stored expression text keeps binding with the
-/// caller's env (`SessionEnv::stored_env`).
+/// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations. Stored
+/// expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
 fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
@@ -195,26 +195,41 @@ fn with_restricted_search_path<T>(
     let path = SearchPath::parse(RESTRICTED)?;
     let restricted = CatalogEnv::new(caller.snapshot().clone(), &path, owner)?
         .with_session(caller.session_user(), caller.database())
-        .with_row_security(caller.row_security());
+        .with_row_security(caller.row_security())
+        .with_committed(caller.committed().cloned());
     // Embedded test sessions have no GUC store.
     let setting = cx.se.guc.get("search_path");
     if setting.is_some() {
         cx.se.guc.set("search_path", RESTRICTED, true)?;
     }
+    // Nothing fallible may come between the change above and the guard that undoes it.
     let outer_stored = cx.se.stored_env.clone();
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
     cx.se.env = restricted;
     cx.stmt.tables.borrow_mut().clear();
+    let guard = RestrictedPath { cx, caller, outer_stored, setting };
+    f(&mut *guard.cx)
+}
 
-    let out = f(cx);
+/// Puts the caller's search_path back when dropped: on success, error and unwind alike.
+struct RestrictedPath<'g, 'c> {
+    cx: &'g mut ExecContext<'c>,
+    caller: CatalogEnv,
+    outer_stored: Option<CatalogEnv>,
+    setting: Option<String>,
+}
 
-    cx.se.env = caller.with_snapshot(cx.se.env.snapshot().clone());
-    cx.se.stored_env = outer_stored;
-    cx.stmt.tables.borrow_mut().clear();
-    if let Some(old) = setting {
-        cx.se.guc.set("search_path", &old, true)?;
+impl Drop for RestrictedPath<'_, '_> {
+    fn drop(&mut self) {
+        self.cx.se.env = self.caller.with_snapshot(self.cx.se.env.snapshot().clone());
+        self.cx.se.stored_env = self.outer_stored.take();
+        self.cx.stmt.tables.borrow_mut().clear();
+        if let Some(old) = &self.setting {
+            // The value was in effect a moment ago, so it cannot be refused; an error here must not
+            // replace the one `f` returned. LOCAL: it cannot outlive the transaction.
+            let _ = self.cx.se.guc.set("search_path", old, true);
+        }
     }
-    out
 }
 
 /// Run `plan` in batches and insert every output row into `td` (through `dml_insert::insert_row`, so

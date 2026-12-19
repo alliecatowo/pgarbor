@@ -206,6 +206,9 @@ impl Session {
     /// Per-end cleanup shared by every transaction end (module docs).
     fn finish_transaction(&mut self, committed: bool) -> Result<()> {
         self.portals.clear();
+        // The next transaction compares against its own committed catalog; until it reads one, the
+        // cached env must not treat labels this transaction added as uncommitted.
+        self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         {
             let mut listen = self.listen.borrow_mut();
