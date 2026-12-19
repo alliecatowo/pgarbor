@@ -45,6 +45,15 @@ pub trait GucAccess {
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
+    /// Open a nesting level for settings changed by a maintenance operation (guc.c
+    /// `NewGUCNestLevel`). Adapters without a setting stack do nothing.
+    fn push_nest(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Undo every change made since the matching [`GucAccess::push_nest`] and close its level.
+    fn pop_nest(&self) -> Result<()> {
+        Ok(())
+    }
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;

@@ -72,6 +72,9 @@ const CANT_CHANGE_PARAM: SqlState = SqlState(*b"55P02");
 /// 3B001 `invalid_savepoint_specification`.
 const INVALID_SAVEPOINT: SqlState = SqlState(*b"3B001");
 
+/// Stack level of a maintenance operation; no savepoint can have this name.
+const NEST_LEVEL: &str = "\0maintenance";
+
 /// Parameters `RESET ALL` never touches (PG `GUC_NO_RESET_ALL`, `utils/misc/guc_tables.c`).
 const NO_RESET_ALL: &[&str] = &[
     "seed",
@@ -473,6 +476,13 @@ impl GucTable {
 }
 
 impl pgarbor_exec::GucAccess for GucTable {
+    fn push_nest(&self) -> Result<()> {
+        self.at_savepoint(NEST_LEVEL)
+    }
+    fn pop_nest(&self) -> Result<()> {
+        self.at_rollback_to(NEST_LEVEL)?;
+        self.at_release(NEST_LEVEL)
+    }
     fn get(&self, name: &str) -> Option<String> {
         self.show(name).ok()
     }

@@ -197,17 +197,20 @@ fn with_restricted_search_path<T>(
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
         .with_committed(caller.committed().cloned());
-    // Embedded test sessions have no GUC store.
-    let setting = cx.se.guc.get("search_path");
-    if setting.is_some() {
-        cx.se.guc.set("search_path", RESTRICTED, true)?;
+    // Embedded test sessions have no GUC store; they keep only the env below.
+    cx.se.guc.push_nest()?;
+    if cx.se.guc.get("search_path").is_some() {
+        if let Err(e) = cx.se.guc.set("search_path", RESTRICTED, true) {
+            let _ = cx.se.guc.pop_nest();
+            return Err(e);
+        }
     }
     // Nothing fallible may come between the change above and the guard that undoes it.
     let outer_stored = cx.se.stored_env.clone();
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
     cx.se.env = restricted;
     cx.stmt.tables.borrow_mut().clear();
-    let guard = RestrictedPath { cx, caller, outer_stored, setting };
+    let guard = RestrictedPath { cx, caller, outer_stored };
     f(&mut *guard.cx)
 }
 
@@ -216,7 +219,6 @@ struct RestrictedPath<'g, 'c> {
     cx: &'g mut ExecContext<'c>,
     caller: CatalogEnv,
     outer_stored: Option<CatalogEnv>,
-    setting: Option<String>,
 }
 
 impl Drop for RestrictedPath<'_, '_> {
@@ -224,11 +226,8 @@ impl Drop for RestrictedPath<'_, '_> {
         self.cx.se.env = self.caller.with_snapshot(self.cx.se.env.snapshot().clone());
         self.cx.se.stored_env = self.outer_stored.take();
         self.cx.stmt.tables.borrow_mut().clear();
-        if let Some(old) = &self.setting {
-            // The value was in effect a moment ago, so it cannot be refused; an error here must not
-            // replace the one `f` returned. LOCAL: it cannot outlive the transaction.
-            let _ = self.cx.se.guc.set("search_path", old, true);
-        }
+        // Closing a level this code opened cannot fail; an error must not replace the one of `f`.
+        let _ = self.cx.se.guc.pop_nest();
     }
 }
 

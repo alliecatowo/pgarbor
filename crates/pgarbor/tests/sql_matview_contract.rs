@@ -177,3 +177,20 @@ fn renaming_a_source_keeps_views_bound_from_another_search_path() {
     ]);
     assert_rows(&mut s, "SELECT x, m::text, y FROM v", "VALUES (11, 'ok'::text, 1)");
 }
+
+#[test]
+fn refresh_finds_a_sequence_named_without_a_schema() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", Default::default()).expect("session");
+    for sql in [
+        "CREATE SCHEMA app",
+        "SET search_path = app",
+        "CREATE SEQUENCE counter",
+        "CREATE MATERIALIZED VIEW mv AS SELECT nextval('counter') AS n",
+        "REFRESH MATERIALIZED VIEW mv",
+        "SET search_path = public",
+        "REFRESH MATERIALIZED VIEW app.mv",
+    ] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
