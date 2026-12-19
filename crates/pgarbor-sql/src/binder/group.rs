@@ -54,6 +54,7 @@ use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
 use super::expr::bind_expr;
+use super::order::sort_group_type;
 use super::scope::resolve_column;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -378,7 +379,9 @@ fn check_group_target(e: &BoundExpr, pos: Option<u32>) -> Result<()> {
 /// PG `ColumnsCheck` for grouping: the type must have an equality operator (42883).
 fn ensure_equality(b: &Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
     let candidates = ops::builtin_operator_candidates("=")?;
-    if ops::resolve_operator(b.env as &dyn TypeEnv, "=", Some(ty.oid), ty.oid, &candidates).is_ok() {
+    let env = b.env as &dyn TypeEnv;
+    let op_ty = sort_group_type(env, ty);
+    if ops::resolve_operator(env, "=", Some(op_ty.oid), op_ty.oid, &candidates).is_ok() {
         return Ok(());
     }
     let mut err = PgError::new(

@@ -1,4 +1,5 @@
-//! `hash_array` over enum (and domain) arrays, and PostgreSQL's operator rules for domains over enums.
+//! `hash_array` over enum (and domain) arrays, and PostgreSQL's operator, grouping and sorting rules for
+//! domains over enums.
 mod support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
@@ -83,4 +84,63 @@ fn domain_over_enum_comparison_needs_a_cast_to_the_base_enum() {
     assert_eq!(err.sqlstate.to_string(), "42883", "{err:?}");
     assert_eq!(err.message, "operator does not exist: shade = unknown");
     assert_eq!(rows(&mut s, "SELECT id FROM t WHERE d::color = 'mauve'"), vec![vec![Datum::Int4(2)]]);
+}
+
+/// A domain sorts and groups with its base type's default operator class, so GROUP BY, DISTINCT,
+/// ORDER BY and set operations work on a domain over an enum although `d = d` does not resolve.
+#[test]
+fn domain_over_enum_sorts_and_groups_like_its_base_enum() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
+    execute(&mut s, "CREATE DOMAIN shade AS color");
+    execute(&mut s, "CREATE DOMAIN tint AS shade");
+    execute(&mut s, "CREATE TABLE t(d shade, n tint)");
+    execute(&mut s, "INSERT INTO t VALUES ('mauve','mauve'), ('red','red'), ('mauve','mauve'), (NULL,NULL)");
+
+    // Enum declaration order, not label order; NULLs last ascending.
+    let ordered = |s: &mut Session, sql: &str| -> Vec<String> {
+        let sql = format!("SELECT coalesce(q.x::text, '-') FROM ({sql}) q(x)");
+        rows(s, &sql)
+            .into_iter()
+            .map(|r| match &r[0] {
+                Datum::Text(v) => v.to_string(),
+                other => panic!("expected text from {sql}: {other:?}"),
+            })
+            .collect()
+    };
+    for column in ["d", "n"] {
+        for sql in [
+            format!("SELECT {column} FROM t GROUP BY {column} ORDER BY {column}"),
+            format!("SELECT DISTINCT {column} FROM t ORDER BY {column}"),
+            format!("SELECT DISTINCT ON ({column}) {column} FROM t ORDER BY {column}"),
+            format!("SELECT {column} FROM t UNION SELECT {column} FROM t ORDER BY 1"),
+            format!("SELECT {column} FROM t INTERSECT SELECT {column} FROM t ORDER BY 1"),
+        ] {
+            assert_eq!(ordered(&mut s, &sql), ["red", "mauve", "-"], "{sql}");
+        }
+        let sql = format!("SELECT {column} FROM t ORDER BY {column} DESC");
+        assert_eq!(ordered(&mut s, &sql), ["-", "mauve", "mauve", "red"], "{sql}");
+    }
+}
+
+/// Joins compare with `=`, which PostgreSQL does not resolve for a domain over an enum.
+#[test]
+fn domain_over_enum_join_keys_need_a_cast() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
+    execute(&mut s, "CREATE DOMAIN shade AS color");
+    execute(&mut s, "CREATE TABLE t(d shade)");
+    execute(&mut s, "INSERT INTO t VALUES ('red'), ('mauve')");
+
+    for sql in [
+        "SELECT * FROM t a JOIN t b ON a.d = b.d",
+        "SELECT * FROM t a JOIN t b USING (d)",
+        "SELECT * FROM t a NATURAL JOIN t b",
+    ] {
+        let err = s.simple_query(sql).unwrap_err();
+        assert_eq!(err.message, "operator does not exist: shade = shade", "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT * FROM t a JOIN t b ON a.d::color = b.d::color").len(), 2);
 }
