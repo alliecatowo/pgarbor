@@ -456,18 +456,15 @@ fn put_anonymous_record(env: &dyn TypeEnv, fields: &[Datum], out: &mut Vec<u8>) 
             Datum::Oid(_) => oids::OID,
             Datum::Char(_) => oids::CHAR,
             Datum::Record(_) => oids::RECORD,
-            // Arrays name their element type, not their own.
+            // An array knows its element type, so `put_array` encodes it exactly (bpchar included).
             Datum::Array(a) => {
                 out.push(TAG_VALUE);
-                let elem = if a.elem != 0 { a.elem } else { oids::TEXT };
-                out.extend_from_slice(&elem.to_be_bytes());
                 out.push(1);
-                put_array(env, a, elem, out)?;
+                put_array(env, a, if a.elem != 0 { a.elem } else { oids::TEXT }, out)?;
                 continue;
             }
         };
-        let padded = |d: &Datum| matches!(d, Datum::Text(s) if s.ends_with(' '));
-        if padded(v) || matches!(v, Datum::Array(a) if a.items.iter().any(padded)) {
+        if matches!(v, Datum::Text(s) if s.ends_with(' ')) {
             return Err(PgError::unimplemented(
                 "TYP-50",
                 "grouping or deduplicating a record with a space-padded string field",

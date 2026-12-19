@@ -77,4 +77,9 @@ fn padded_strings_in_anonymous_records_are_refused() {
         rows(&mut s, "SELECT count(*) FROM (VALUES (ARRAY['a'::char(3)]),(ARRAY['a'::char(5)])) t(c) GROUP BY row(c)"),
         vec![vec![Datum::Int8(2)]]
     );
+    // `text[]` keeps trailing spaces significant and needs no refusal.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM (VALUES (ARRAY['a'::text]),(ARRAY['a '])) t(c) GROUP BY row(c)"),
+        vec![vec![Datum::Int8(1)], vec![Datum::Int8(1)]]
+    );
 }
