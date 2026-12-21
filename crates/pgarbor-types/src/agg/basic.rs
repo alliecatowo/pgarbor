@@ -15,13 +15,13 @@
 //!   6442450941); `sum(int8)` → numeric (`sum(9223372036854775807::int8)` over 2 rows =
 //!   18446744073709551614); `sum(numeric)` → numeric (dscale = max input dscale); `sum(float4)` → float4,
 //!   `sum(float8)` → float8 (IEEE accumulation, overflow → 22003 `value out of range: overflow`);
-//!   `sum(interval)` → interval; `sum(money)` unsupported.
+//!   `sum(interval)` → interval; `sum(money)` → money.
 //! - `avg(int2|int4|int8|numeric)` → numeric = `arith::div` of exact sum by count (`avg(1,2,4)` =
 //!   `2.3333333333333333`); `avg(float4|float8)` → float8 (`2.3333333333333335`); `avg(interval)` → interval
 //!   (`00:00:02.333333`).
 //! - `min`/`max`: exactly the overloads present in `catalog_data::AGGREGATES` (ints, floats, numeric,
 //!   text, bpchar, bytea (PG18), date/time types, interval, oid, enum (anyenum), arrays (anyarray),
-//!   money/inet/pg_lsn/tid/xid8 (unsupported types → 0A000)), compared with `compare::cmp_datums`.
+//!   tid (unsupported type → 0A000)), compared with `compare::cmp_datums`.
 //!   Result type = input type (bpchar keeps padding).
 //! - `bool_and`/`every`, `bool_or`; `bit_and`/`bit_or`/`bit_xor` over int2/int4/int8 (and bit, unsupported).
 //! - `any_value(anyelement)`: first non-NULL value.
@@ -98,14 +98,15 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
                     ninf: 0,
                     avg,
                 })),
+                oids::MONEY if !avg => Ok(Box::new(MoneySum { sum: None })),
                 _ => Err(unsupported_aggregate(name, t, ctx)),
             }
         }
         "min" | "max" => {
             let t = first_arg_type(name, spec)?;
             match t.oid {
-                // money (cash), inet/cidr, pg_lsn, tid, xid8: no PGArbor value semantics yet.
-                790 | 869 | 3220 | 27 | 5069 => Err(unsupported_aggregate(name, t, ctx)),
+                // tid: no PGArbor value semantics yet.
+                27 => Err(unsupported_aggregate(name, t, ctx)),
                 _ => Ok(Box::new(MinMax { ty: t, is_max: name == "max", cur: None })),
             }
         }
@@ -443,6 +444,27 @@ impl AggState for IntervalSum {
 // ---------------------------------------------------------------------------------------------
 // sum over float4 / float8 (IEEE accumulation; first input copied as PG's NULL start state)
 // ---------------------------------------------------------------------------------------------
+
+struct MoneySum {
+    sum: Option<i64>,
+}
+
+impl AggState for MoneySum {
+    fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
+        let v = match one_arg("sum", args)? {
+            Datum::Null => return Ok(()),
+            Datum::Int8(v) => *v,
+            other => return Err(type_mismatch("money", other)),
+        };
+        self.sum = Some(self.sum.unwrap_or(0).checked_add(v).ok_or_else(|| {
+            PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range")
+        })?);
+        Ok(())
+    }
+    fn finalize(&self, _ctx: &FuncCtx) -> Result<Datum> {
+        Ok(self.sum.map_or(Datum::Null, Datum::Int8))
+    }
+}
 
 struct Float4Sum {
     sum: Option<f32>,

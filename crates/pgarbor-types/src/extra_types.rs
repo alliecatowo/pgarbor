@@ -207,7 +207,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitfromint4" | "bitfromint8" => |args, _| bit_from_int(args),
         "bittoint4" => |args, _| Ok(Datum::Int4(bit_to_int(&args[0], 32, "integer")? as i32)),
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
-        _ => return None,
+        _ => return crate::money::lookup(proc).or_else(|| crate::pg_lsn::lookup(proc)),
     };
     Some(FuncImpl::Scalar(function))
 }
