@@ -351,19 +351,20 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     if args.iter().any(|a| a.expr.contains_window()) {
         return Err(at(PgError::new(SqlState::WINDOWING_ERROR, "window function calls cannot be nested"), pos));
     }
+    if is_agg && args.iter().any(|a| a.expr.contains_srf()) {
+        return Err(at(
+            PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "window function calls cannot contain set-returning function calls",
+            ),
+            pos,
+        ));
+    }
 
+    // Grouped aggregates in these arguments are evaluated before the window call.
     let mut arg_exprs = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         arg_exprs.push(coerce_arg(b, resolved, i, a)?);
-    }
-    if is_agg {
-        let mut scan = LevelScan::default();
-        for e in &arg_exprs {
-            scan_expr(e, 0, &mut scan);
-        }
-        if !scan.agg_levels.is_empty() {
-            return Err(diag::nested_aggregate(pos));
-        }
     }
     let filter = if is_agg {
         match clauses.filter {
@@ -742,8 +743,74 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BoundQuery, BoundSelect, ColumnRef, QueryBody, SubLink, SubLinkKind};
+    use crate::binder::context::{BindContext, BindSession};
+    use crate::ir::{BoundQuery, BoundSelect, BoundStatement, ColumnRef, QueryBody, SubLink, SubLinkKind};
+    use pgarbor_catalog::testing;
     use pgarbor_types::{Datum, TypeId};
+
+    fn bind_sql(sql: &str) -> Result<BoundStatement> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        Ok(crate::bind(&crate::parse_one(sql)?, &ctx)?.statement)
+    }
+
+    #[test]
+    fn grouped_aggregates_feed_window_aggregates() -> Result<()> {
+        for sql in [
+            "SELECT sum(count(a)) OVER () FROM (VALUES (1)) AS t(a) WHERE a = 42",
+            "SELECT sum(count(*)) OVER () FROM (VALUES (1), (2)) AS t(a) GROUP BY a",
+            "SELECT sum(sum(a)) OVER (ORDER BY a) FROM (VALUES (1), (2)) AS t(a) GROUP BY a",
+        ] {
+            let BoundStatement::Query(query) = bind_sql(sql)? else {
+                panic!("expected a query: {sql}");
+            };
+            let QueryBody::Select(select) = &query.body else {
+                panic!("expected a SELECT: {sql}");
+            };
+            assert!(select.has_aggs && select.has_windows, "{sql}");
+            let ExprKind::WindowFunc(window) = &select.target_list[0].expr.kind else {
+                panic!("expected a window function: {sql}");
+            };
+            assert!(window.is_agg && window.args[0].contains_local_agg(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_aggregate_and_window_nesting_is_rejected() {
+        for (sql, state, message) in [
+            (
+                "SELECT sum(count(*))",
+                SqlState::GROUPING_ERROR,
+                "aggregate function calls cannot be nested",
+            ),
+            (
+                "SELECT sum(sum(count(*))) OVER ()",
+                SqlState::GROUPING_ERROR,
+                "aggregate function calls cannot be nested",
+            ),
+            (
+                "SELECT sum(count(*) OVER ()) OVER ()",
+                SqlState::WINDOWING_ERROR,
+                "window function calls cannot be nested",
+            ),
+            (
+                "SELECT sum(generate_series(1, 2)) OVER ()",
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "window function calls cannot contain set-returning function calls",
+            ),
+        ] {
+            let err = bind_sql(sql).err().expect("invalid call must fail to bind");
+            assert_eq!(err.sqlstate, state, "{sql}");
+            assert_eq!(err.message, message, "{sql}");
+        }
+    }
 
     fn col(levels_up: u32) -> BoundExpr {
         BoundExpr::column(levels_up, 1, 1, TypeId::INT4)

@@ -46,12 +46,13 @@ class FakeClock:
 
 
 @pytest.fixture(autouse=True)
-def _pin_podman(monkeypatch: pytest.MonkeyPatch):
+def _pin_podman(request, monkeypatch: pytest.MonkeyPatch):
     """Argv assertions are written for podman; pin the runtime so they are deterministic."""
-    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "podman")
-    config.container_runtime.cache_clear()
+    if request.node.get_closest_marker("oracle") or request.node.name == "test_container_runtime_selection_order":
+        yield
+        return
+    monkeypatch.setattr(config, "container_runtime", lambda: "podman")
     yield
-    config.container_runtime.cache_clear()
 
 
 @pytest.fixture
@@ -429,22 +430,46 @@ def test_logs_tail_never_raises() -> None:
 
 
 def test_container_runtime_selection_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Env override wins; otherwise podman, then docker, from PATH; neither is an error."""
+    """Explicit override is authoritative; auto selection prefers usable Docker."""
     found: set[str] = set()
+    engine_ok: set[str] = set()
     monkeypatch.setattr(config.shutil, "which", lambda name: f"/usr/bin/{name}" if name in found else None)
+    monkeypatch.setattr(config.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0 if argv[0].rsplit("/", 1)[-1] in engine_ok else 1, "ok", "engine down"))
 
     def pick() -> str:
         config.container_runtime.cache_clear()
         return config.container_runtime()
 
-    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "docker")
-    assert pick() == "docker"  # explicit override ignores PATH
-    monkeypatch.delenv("PGARBOR_CONTAINER_RUNTIME")
-    found.clear()
-    with pytest.raises(RuntimeError, match="no container runtime"):
+    monkeypatch.delenv("PGARBOR_CONTAINER_RUNTIME", raising=False)
+    with pytest.raises(RuntimeError, match="neither"):
         pick()
-    found.add("docker")
-    assert pick() == "docker"
     found.add("podman")
-    assert pick() == "podman"  # podman preferred when both exist
+    engine_ok.add("podman")
+    assert pick() == "/usr/bin/podman"
+    found.clear()
+    found.add("docker")
+    engine_ok.add("docker")
+    assert pick() == "/usr/bin/docker"
+    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "docker")
+    assert pick() == "/usr/bin/docker"
+    monkeypatch.delenv("PGARBOR_CONTAINER_RUNTIME")
+    engine_ok.clear()
+    found.clear()
+    found.add("docker")
+    with pytest.raises(RuntimeError, match="no engine is usable"):
+        pick()
+    found.add("podman")
+    engine_ok.add("podman")
+    assert pick() == "/usr/bin/podman"  # Docker is installed but unreachable.
+    engine_ok.add("docker")
+    assert pick() == "/usr/bin/docker"  # Docker wins when both are usable.
+    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "podman")
+    assert pick() == "/usr/bin/podman"
+    engine_ok.remove("podman")
+    with pytest.raises(RuntimeError, match="no engine"):
+        pick()
+    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "missing-runtime")
+    with pytest.raises(RuntimeError, match="not executable"):
+        pick()
     config.container_runtime.cache_clear()
