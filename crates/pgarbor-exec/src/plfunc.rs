@@ -137,7 +137,8 @@ pub fn call_user_function(
 }
 
 /// Run `body` as routine `f` asks: a `SECURITY DEFINER` routine acts as its owner, and the
-/// routine's `SET` clause applies for the duration. `session_user` and the `role` setting stay.
+/// routine's `SET` clause applies for the duration. Callers must enter the depth guard first.
+/// PostgreSQL applies the settings under the owner's identity (fmgr_security_definer).
 pub(crate) fn with_function_context<T>(
     cx: &mut ExecContext,
     f: &Function,
@@ -153,15 +154,17 @@ pub(crate) fn with_function_context<T>(
     cx.stmt.security_definer_depth += 1;
     let out = with_proconfig(cx, f, body);
     cx.stmt.security_definer_depth -= 1;
-    // Put the caller back first, which cannot fail: the owner must never outlive the call. The
-    // body's catalog changes carry over, and so does a search_path it changed.
-    cx.se.env = caller.with_snapshot(cx.se.env.snapshot().clone());
-    let restored = if cx.se.guc.get("search_path") != caller_path {
-        act_as(cx, caller.current_user())
-    } else {
-        Ok(())
-    };
-    out.and_then(|v| restored.map(|()| v))
+    // Restore the caller before propagating any setup, body, or settings cleanup error.
+    let snapshot = cx.se.env.snapshot().clone();
+    let catalog_changed = !caller.snapshot().ptr_eq(&snapshot);
+    cx.se.env = caller.with_snapshot(snapshot);
+    let value = out?;
+    // Resolve as the caller against the final catalog and GUC value. A new schema can
+    // change the resolved path even when the GUC text stayed the same.
+    if catalog_changed || cx.se.guc.get("search_path") != caller_path {
+        act_as(cx, caller.current_user())?;
+    }
+    Ok(value)
 }
 
 /// Make `user` the current user of the environment (the settings are left alone).

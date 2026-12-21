@@ -74,6 +74,16 @@ fn the_caller_is_restored_after_an_error_in_a_definer_function() {
 }
 
 #[test]
+fn the_caller_is_restored_when_a_definer_set_clause_fails() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION bad_config() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog SET role = 'none' AS 'SELECT 1'");
+    execute(&mut admin, "CREATE FUNCTION catch_config() RETURNS text LANGUAGE plpgsql AS $$ BEGIN BEGIN PERFORM bad_config(); EXCEPTION WHEN insufficient_privilege THEN RETURN current_user || '|' || current_setting('search_path'); END; RETURN 'unexpected success'; END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(error(&mut s, "SELECT bad_config()").0, "42501");
+    assert_eq!(text(&mut s, "SELECT catch_config()"), "low|\"$user\", public");
+}
+
+#[test]
 fn objects_created_in_a_definer_function_belong_to_the_owner() {
     let (db, mut admin) = setup();
     execute(&mut admin, "SET ROLE boss");
@@ -83,6 +93,38 @@ fn objects_created_in_a_definer_function_belong_to_the_owner() {
     execute(&mut s, "SELECT mk()");
     assert_eq!(text(&mut admin, "SELECT tableowner::text FROM pg_tables WHERE tablename = 'made'"), "boss");
     assert_eq!(text(&mut s, "SELECT current_user::text"), "low");
+}
+
+#[test]
+fn caller_path_is_resolved_again_after_a_definer_creates_a_schema() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE FUNCTION create_low_schema() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN CREATE SCHEMA low AUTHORIZATION low; RETURN current_schema()::text; END $$");
+    let mut s = session(&db, "low");
+    assert_eq!(
+        text(&mut s, "SELECT create_low_schema() || '|' || current_user || '|' || current_schema()"),
+        "public|low|low"
+    );
+}
+
+#[test]
+fn a_definer_path_change_persists_and_dollar_user_uses_the_effective_role() {
+    let (db, mut admin) = setup();
+    for sql in [
+        "CREATE SCHEMA boss AUTHORIZATION boss",
+        "CREATE SCHEMA low AUTHORIZATION low",
+        "SET ROLE boss",
+        r#"CREATE FUNCTION public.change_path() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM set_config('search_path', '"$user"', false); RETURN current_schema()::text; END $$"#,
+        "RESET ROLE",
+    ] {
+        execute(&mut admin, sql);
+    }
+    let mut s = session(&db, "low");
+    execute(&mut s, "SET search_path = public");
+    assert_eq!(
+        text(&mut s, "SELECT public.change_path() || '|' || current_user || '|' || current_schema()"),
+        "boss|low|low"
+    );
+    assert_eq!(text(&mut s, "SHOW search_path"), r#""$user""#);
 }
 
 #[test]
