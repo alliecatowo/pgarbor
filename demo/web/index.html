@@ -130,10 +130,9 @@ function setControlsEnabled(enabled) {
   loadPreset.disabled = !enabled;
 }
 
-function render(doc, transactionStatus) {
-  const started = performance.now();
+function render(doc, transactionStatus, elapsedMs) {
   out.replaceChildren();
-  const started = performance.now();
+  clearOutput.disabled = false;
   const failedExplicitTransaction = transactionStatus === 'E';
   if (!['I', 'T', 'E'].includes(transactionStatus)) {
     throw new Error('Transaction status unavailable. Check your changes before retrying.');
@@ -148,8 +147,7 @@ function render(doc, transactionStatus) {
       ? 'This explicit transaction is aborted. Run ROLLBACK before retrying; you do not need to reload the page.'
       : 'This failed run did not leave the session in an aborted transaction. Correct the SQL and run it again; no reset is needed.';
     out.append(element('p', guidance, 'hint'));
-    resultState.textContent = `Failed · ${Math.round(performance.now() - started)} ms`;
-    resultState.textContent = `Failed · ${Math.round(performance.now() - started)} ms`;
+    resultState.textContent = `Failed · ${elapsedMs} ms`;
     status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL failed; the session is ready for another run.';
     return;
   }
@@ -171,9 +169,7 @@ function render(doc, transactionStatus) {
   }
   status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL completed.';
   const rows = (doc.results ?? []).reduce((count, result) => count + (result.rows?.length ?? 0), 0);
-  resultState.textContent = `Completed · ${rows} row${rows === 1 ? '' : 's'} · ${Math.round(performance.now() - started)} ms`;
-  const rows = (doc.results ?? []).reduce((count, result) => count + (result.rows?.length ?? 0), 0);
-  resultState.textContent = `Completed · ${rows} row${rows === 1 ? '' : 's'} · ${Math.round(performance.now() - started)} ms`;
+  resultState.textContent = `Completed · ${rows} row${rows === 1 ? '' : 's'} · ${elapsedMs} ms`;
 }
 
 async function loadEngine() {
@@ -205,12 +201,15 @@ async function loadEngine() {
 
 function runSql() {
   if (!wasm) return;
+  const started = performance.now();
   try {
     const response = wasm.exec(sql.value);
     const transactionStatus = wasm.transaction_status();
-    render(JSON.parse(response), transactionStatus);
+    render(JSON.parse(response), transactionStatus, Math.round(performance.now() - started));
   } catch (error) {
     out.replaceChildren(element('div', `The demo could not process this response: ${error.message}`, 'err'));
+    clearOutput.disabled = false;
+    resultState.textContent = `Failed · ${Math.round(performance.now() - started)} ms`;
     status.textContent = 'The demo could not display the result.';
   }
 }
@@ -226,12 +225,15 @@ function loadSelectedPreset() {
   loadedSql = text;
   preset.value = '';
   out.replaceChildren();
+  clearOutput.disabled = true;
+  resultState.textContent = 'No results for the loaded preset.';
   status.textContent = 'Preset loaded. Choose Run SQL when ready.';
   sql.focus();
 }
 
 clearOutput.addEventListener('click', () => {
   out.replaceChildren();
+  clearOutput.disabled = true;
   resultState.textContent = 'Output cleared. Database state is unchanged.';
 });
 run.addEventListener('click', runSql);
