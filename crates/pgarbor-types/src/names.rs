@@ -34,6 +34,7 @@
 //! float4 → `real`; timestamp → `timestamp without time zone`; varbit → `bit varying`. User types are
 //! printed schema-qualified when not visible in the search path (`env.type_by_name(None, name) != Some(oid)`)
 //! and quoted with `text::format::quote_identifier` when needed.
+use crate::catalog_data::builtin_type;
 use crate::context::{RegKind, TypeEnv};
 use crate::datetime::interval_fields as ivf;
 use crate::datum::TypeId;
@@ -60,6 +61,39 @@ pub struct TypeName {
     pub array_dims: u32,
     /// Interval field restriction as `datetime::interval_fields` range bits (None = full range).
     pub interval_range: Option<i32>,
+}
+
+impl TypeName {
+    /// PG `TypeNameToString`: the name as the grammar stores it, where a keyword spelling stands for
+    /// its `pg_catalog` type (`int` is `pg_catalog.int4`) and an array ends in one `[]`.
+    pub fn grammar_text(&self) -> String {
+        let keyword = if self.schema.is_none() && !self.quoted { self.keyword_type() } else { None };
+        let mut s = match keyword.and_then(builtin_type) {
+            Some(t) => format!("pg_catalog.{}", t.name),
+            None => written_name(self),
+        };
+        if self.array_dims > 0 {
+            s.push_str("[]");
+        }
+        s
+    }
+
+    /// The type a keyword spelling of gram.y (`SystemTypeName`) stands for.
+    fn keyword_type(&self) -> Option<Oid> {
+        Some(match self.name.as_str() {
+            "float" if self.typmods.first().is_some_and(|p| *p <= 24) => oids::FLOAT4,
+            "float" => oids::FLOAT8,
+            "char" | "character" | "nchar" | "national char" | "national character" => oids::BPCHAR,
+            "varchar" => oids::VARCHAR,
+            "bit" => oids::BIT,
+            "numeric" => oids::NUMERIC,
+            "time" => oids::TIME,
+            "timestamp" => oids::TIMESTAMP,
+            "interval" => oids::INTERVAL,
+            "json" => oids::JSON,
+            other => return simple_alias(other),
+        })
+    }
 }
 
 fn syntax_err(msg: impl Into<String>) -> PgError {
@@ -707,6 +741,23 @@ mod tests {
 
     fn tn(name: &str, mods: &[i32]) -> TypeName {
         TypeName { name: name.to_string(), typmods: mods.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn grammar_text_spells_keywords_as_catalog_types() {
+        for (name, text) in [
+            ("int", "pg_catalog.int4"),
+            ("int4", "int4"),
+            ("double precision", "pg_catalog.float8"),
+            ("character", "pg_catalog.bpchar"),
+            ("ms_m", "ms_m"),
+        ] {
+            assert_eq!(tn(name, &[]).grammar_text(), text);
+        }
+        assert_eq!(tn("float", &[10]).grammar_text(), "pg_catalog.float4");
+        assert_eq!(TypeName { array_dims: 2, ..tn("int", &[]) }.grammar_text(), "pg_catalog.int4[]");
+        assert_eq!(TypeName { quoted: true, ..tn("int", &[]) }.grammar_text(), "int");
+        assert_eq!(TypeName { schema: Some("s".into()), ..tn("int", &[]) }.grammar_text(), "s.int");
     }
 
     #[test]

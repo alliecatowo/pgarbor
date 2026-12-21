@@ -181,6 +181,10 @@ pub enum ExtStmt {
 
     Comment { object: ObjectRef, text: Option<String> },
 
+    /// `SECURITY LABEL [FOR provider] ON object IS {'label' | NULL}`. The object and the label are
+    /// checked for syntax only: PG looks for the label provider before it resolves the object, and
+    /// a server without loadable modules never has one.
+    SecurityLabel { provider: Option<Ident> },
     CreateType { name: ObjectName, body: CreateTypeBody },
     /// `ALTER TYPE name SET (option = value, ...)`.
     AlterTypeSet { name: ObjectName, defs: Vec<DefElem> },

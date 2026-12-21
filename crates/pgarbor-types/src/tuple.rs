@@ -44,6 +44,7 @@
 //! XX001 `PgError::corruption("invalid tuple encoding: <what>")`. Unknown version byte → XX001
 //! `unsupported tuple format version N`. Decoded Numerics must satisfy the Numeric invariant.
 //! `encode_row(decode_row(b)) == b` for every valid `b` (canonical encoding), tested with proptest.
+use crate::geometry::{Geo, GeoBox, Point};
 use crate::array::{Array, MAXDIM};
 use crate::datum::{Datum, Interval};
 use crate::json::{jsonb_key_cmp, Jsonb};
@@ -90,6 +91,11 @@ const T_RECORD: u8 = 0x17;
 const T_BITS: u8 = 0x18;
 const T_RANGE: u8 = 0x20;
 const T_MULTIRANGE: u8 = 0x21;
+/// Followed by a shape byte and the shape's little-endian float8 fields (version 2 only).
+const T_GEO: u8 = 0x1C;
+const T_INET: u8 = 0x19;
+const T_MACADDR: u8 = 0x1A;
+const T_MACADDR8: u8 = 0x1B;
 const TUPLE_FORMAT_V2: u8 = 2;
 
 fn bad(what: &str) -> PgError {
@@ -224,9 +230,25 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             put_varint(out, u64::from(bits.len()));
             out.extend_from_slice(bits.bytes());
         }
+        Datum::Geo(geo) => {
+            out.push(T_GEO);
+            put_geo(geo, out);
+        }
         Datum::Uuid(u) => {
             out.push(T_UUID);
             out.extend_from_slice(u);
+        }
+        Datum::Inet(v) => {
+            out.extend_from_slice(&[T_INET, v.family_byte(), v.bits]);
+            out.extend_from_slice(v.bytes());
+        }
+        Datum::MacAddr(v) => {
+            out.push(T_MACADDR);
+            out.extend_from_slice(v);
+        }
+        Datum::MacAddr8(v) => {
+            out.push(T_MACADDR8);
+            out.extend_from_slice(v);
         }
         Datum::Date(v) => {
             out.push(T_DATE);
@@ -321,6 +343,87 @@ fn put_range(range: &Range, out: &mut Vec<u8>, depth: usize) -> Result<()> {
     Ok(())
 }
 
+fn put_geo(geo: &Geo, out: &mut Vec<u8>) {
+    fn points(out: &mut Vec<u8>, points: &[Point]) {
+        for p in points {
+            out.extend_from_slice(&p.x.to_bits().to_le_bytes());
+            out.extend_from_slice(&p.y.to_bits().to_le_bytes());
+        }
+    }
+    fn counted(out: &mut Vec<u8>, list: &[Point]) {
+        put_varint(out, list.len() as u64);
+        points(out, list);
+    }
+    match geo {
+        Geo::Point(p) => {
+            out.push(0);
+            points(out, &[*p]);
+        }
+        Geo::Line { a, b, c } => {
+            out.push(1);
+            for v in [a, b, c] {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        Geo::Lseg(list) => {
+            out.push(2);
+            points(out, list);
+        }
+        Geo::Box(b) => {
+            out.push(3);
+            points(out, &[b.high, b.low]);
+        }
+        Geo::Path { closed, points: list } => {
+            out.push(if *closed { 5 } else { 4 });
+            counted(out, list);
+        }
+        Geo::Polygon(list) => {
+            out.push(6);
+            counted(out, list);
+        }
+        Geo::Circle { center, radius } => {
+            out.push(7);
+            points(out, &[*center]);
+            out.extend_from_slice(&radius.to_bits().to_le_bytes());
+        }
+    }
+}
+
+fn read_point(r: &mut Reader<'_>) -> Result<Point> {
+    Ok(Point { x: f64::from_bits(r.u64()?), y: f64::from_bits(r.u64()?) })
+}
+
+fn read_points(r: &mut Reader<'_>) -> Result<Vec<Point>> {
+    let n = r.count()?;
+    if n == 0 || n > r.remaining() / 16 {
+        return Err(bad("invalid point count"));
+    }
+    (0..n).map(|_| read_point(r)).collect()
+}
+
+#[inline(never)]
+fn read_geo(r: &mut Reader<'_>) -> Result<Geo> {
+    if r.version != TUPLE_FORMAT_V2 {
+        return Err(bad("geometric value requires tuple version 2"));
+    }
+    r.saw_v2 = true;
+    Ok(match r.u8()? {
+        0 => Geo::Point(read_point(r)?),
+        1 => Geo::Line {
+            a: f64::from_bits(r.u64()?),
+            b: f64::from_bits(r.u64()?),
+            c: f64::from_bits(r.u64()?),
+        },
+        2 => Geo::Lseg([read_point(r)?, read_point(r)?]),
+        3 => Geo::Box(GeoBox { high: read_point(r)?, low: read_point(r)? }),
+        4 => Geo::Path { closed: false, points: read_points(r)? },
+        5 => Geo::Path { closed: true, points: read_points(r)? },
+        6 => Geo::Polygon(read_points(r)?),
+        7 => Geo::Circle { center: read_point(r)?, radius: f64::from_bits(r.u64()?) },
+        _ => return Err(bad("unknown geometric shape")),
+    })
+}
+
 /// Encode a full row.
 // CONTRACT
 pub fn encode_row(values: &[Datum]) -> Result<Vec<u8>> {
@@ -338,7 +441,7 @@ pub fn encode_row(values: &[Datum]) -> Result<Vec<u8>> {
 
 fn needs_v2(value: &Datum) -> bool {
     match value {
-        Datum::Bits(_) | Datum::Range(_) | Datum::Multirange(_) => true,
+        Datum::Bits(_) | Datum::Geo(_) | Datum::Range(_) | Datum::Multirange(_) => true,
         Datum::Array(array) => array.items.iter().any(needs_v2),
         Datum::Record(fields) => fields.iter().any(needs_v2),
         _ => false,
@@ -681,7 +784,16 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
             let (len, bytes) = read_bits(r)?;
             Datum::Bits(crate::datum::BitString::from_packed(len, bytes.to_vec()))
         }
+        T_GEO => Datum::Geo(Box::new(read_geo(r)?)),
         T_UUID => Datum::Uuid(r.array::<16>()?),
+        T_INET => {
+            let (family, bits) = (r.u8()?, r.u8()?);
+            let len = if family == 2 { 4 } else { 16 };
+            let value = crate::datum::Inet::from_parts(family, bits, r.take(len)?);
+            Datum::Inet(value.ok_or_else(|| bad("invalid network address"))?)
+        }
+        T_MACADDR => Datum::MacAddr(r.array::<6>()?),
+        T_MACADDR8 => Datum::MacAddr8(r.array::<8>()?),
         T_DATE => Datum::Date(r.i32()?),
         T_TIME => Datum::Time(r.i64()?),
         T_TIMETZ => {
@@ -810,8 +922,22 @@ fn skip_leaf(r: &mut Reader<'_>, tag: u8) -> Result<()> {
         T_BITS => {
             read_bits(r)?;
         }
+        T_GEO => {
+            read_geo(r)?;
+        }
         T_UUID => {
             r.take(16)?;
+        }
+        T_INET => {
+            let family = r.u8()?;
+            r.u8()?;
+            r.take(if family == 2 { 4 } else { 16 })?;
+        }
+        T_MACADDR => {
+            r.take(6)?;
+        }
+        T_MACADDR8 => {
+            r.take(8)?;
         }
         T_TIMETZ => {
             r.take(12)?;

@@ -1481,8 +1481,11 @@ fn decode_tz_abbrev_prefix(rest: &[u8]) -> Result<Option<(usize, i32)>> {
         let word = lossy(&low[..len]);
         match tz::lookup_zone(&word)? {
             Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(Some((len, secs_east))),
-            Err(e @ DtErr::UnsupportedTimezone(_)) => {
-                return Err(dt_parse_error(&e, &word, "timestamp"));
+            Ok(ZoneSpec::Region(_)) if !tz::region_is_zone(&word) => {
+                return Err(PgError::unimplemented(
+                    "TYP-25",
+                    format!("history-dependent time zone abbreviation \"{word}\" in to_timestamp"),
+                ));
             }
             _ => {}
         }

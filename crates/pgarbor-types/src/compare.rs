@@ -65,6 +65,9 @@ enum Kind {
     Bytea,
     Bits,
     Uuid,
+    Inet,
+    MacAddr,
+    MacAddr8,
     Date,
     Time,
     TimeTz,
@@ -98,6 +101,9 @@ impl Kind {
             Kind::Bytea => "Bytea",
             Kind::Bits => "Bits",
             Kind::Uuid => "Uuid",
+            Kind::Inet => "Inet",
+            Kind::MacAddr => "MacAddr",
+            Kind::MacAddr8 => "MacAddr8",
             Kind::Date => "Date",
             Kind::Time => "Time",
             Kind::TimeTz => "TimeTz",
@@ -128,6 +134,9 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
         oids::BYTEA => Kind::Bytea,
         oids::BIT | oids::VARBIT => Kind::Bits,
         oids::UUID => Kind::Uuid,
+        oids::INET | oids::CIDR => Kind::Inet,
+        oids::MACADDR => Kind::MacAddr,
+        oids::MACADDR8 => Kind::MacAddr8,
         oids::DATE => Kind::Date,
         oids::TIME => Kind::Time,
         oids::TIMETZ => Kind::TimeTz,
@@ -185,7 +194,11 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Text(_) => Kind::Text,
         Datum::Bytea(_) => Kind::Bytea,
         Datum::Bits(_) => Kind::Bits,
+        Datum::Geo(geo) => Kind::Unsupported(geo.type_name().to_string()),
         Datum::Uuid(_) => Kind::Uuid,
+        Datum::Inet(_) => Kind::Inet,
+        Datum::MacAddr(_) => Kind::MacAddr,
+        Datum::MacAddr8(_) => Kind::MacAddr8,
         Datum::Date(_) => Kind::Date,
         Datum::Time(_) => Kind::Time,
         Datum::TimeTz(..) => Kind::TimeTz,
@@ -280,6 +293,9 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         (Datum::Bytea(x), Datum::Bytea(y)) => Ok(x.as_slice().cmp(y.as_slice())),
         (Datum::Bits(x), Datum::Bits(y)) => Ok(x.compare(y)),
         (Datum::Uuid(x), Datum::Uuid(y)) => Ok(x.cmp(y)),
+        (Datum::Inet(x), Datum::Inet(y)) => Ok(x.pg_cmp(y)),
+        (Datum::MacAddr(x), Datum::MacAddr(y)) => Ok(x.cmp(y)),
+        (Datum::MacAddr8(x), Datum::MacAddr8(y)) => Ok(x.cmp(y)),
         (Datum::Date(x), Datum::Date(y)) => Ok(x.cmp(y)),
         (Datum::Time(x), Datum::Time(y)) => Ok(x.cmp(y)),
         (Datum::TimeTz(t1, z1), Datum::TimeTz(t2, z2)) => {
@@ -560,7 +576,12 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             state.write_u32(bits.len());
             state.write(bits.bytes());
         }
+        // No geometric type has a default equality operator, so no hash lookup can depend on this.
+        Datum::Geo(_) => {}
         Datum::Uuid(u) => state.write(u),
+        Datum::Inet(v) => state.write(&crate::network::inet_hash_bytes(v)),
+        Datum::MacAddr(v) => state.write(v),
+        Datum::MacAddr8(v) => state.write(v),
         Datum::Date(v) => state.write_i32(*v),
         Datum::Time(v) => state.write_i64(*v),
         Datum::TimeTz(t, z) => {

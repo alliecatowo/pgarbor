@@ -218,6 +218,10 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Record(_) => TypeId::RECORD,
         Datum::Range(r) => TypeId::of(r.type_oid),
         Datum::Multirange(m) => TypeId::of(m.type_oid),
+        Datum::Geo(geo) => TypeId::of(geo.type_oid()),
+        Datum::Inet(_) => TypeId::of(crate::oids::INET),
+        Datum::MacAddr(_) => TypeId::of(crate::oids::MACADDR),
+        Datum::MacAddr8(_) => TypeId::of(crate::oids::MACADDR8),
         Datum::Null | Datum::Array(_) => return None,
     })
 }

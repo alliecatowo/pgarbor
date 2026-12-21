@@ -59,6 +59,7 @@ pub mod partitioned;
 pub mod policy;
 pub mod range_type;
 pub mod role;
+pub mod rule;
 pub mod schema;
 pub mod sequence;
 pub mod spec;
