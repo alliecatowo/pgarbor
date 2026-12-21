@@ -11,7 +11,7 @@
 //! |---|---|
 //! | PrimaryKey | NOT NULL constraints for key columns lacking one (`t_id_not_null`), `Index{primary, unique}` named `t_pkey` (or the constraint name), `Constraint{kind PrimaryKey, columns = key attnums, index}` named `t_pkey`; sets `Column::not_null` |
 //! | Unique | `Index{unique}` + `Constraint{Unique}` named `t_a_b_key` |
-//! | Check | `Constraint{Check, check: StoredExpr, columns = referenced attnums}` named `t_<firstcol>_check` (`t_check` when no columns) |
+//! | Check | `Constraint{Check, check: StoredExpr, columns = referenced attnums}` named `t_<col>_check` for one distinct referenced column, otherwise `t_check` |
 //! | NotNull | `Constraint{NotNull, columns=[attnum]}` named `t_a_not_null`; sets `Column::not_null` |
 //! | ForeignKey | `Constraint{ForeignKey, columns, fk: ForeignKey{ref_table, ref_columns, ref_index, actions, match}}` named `t_a_fkey` |
 //! | Exclusion | `Err(PgError::unimplemented("CAT-12", "EXCLUDE constraints"))` |
@@ -496,11 +496,15 @@ impl<'a> CatalogTxn<'a> {
             }
             None => {
                 let snap = self.snapshot()?;
+                let column_name = match attnums.as_slice() {
+                    [attnum] => rel.column(*attnum).map(|col| col.name.as_str()),
+                    _ => None,
+                };
                 naming::choose_constraint_name(
                     &snap,
                     rel.namespace,
                     &rel.name,
-                    columns.first().map(|s| s.as_str()),
+                    column_name,
                     "check",
                     &[],
                 )?
@@ -1360,6 +1364,47 @@ mod tests {
         let err = testing::run(&mut kv, &env, |tx| tx.rename_constraint(t, "nope", "z")).err();
         let err = err.expect("must fail");
         assert_eq!(err.message, "constraint \"nope\" for table \"t\" does not exist");
+        Ok(())
+    }
+
+    #[test]
+    fn unnamed_checks_use_distinct_referenced_columns_and_avoid_collisions() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut spec = table_spec("c", &[("x", TypeId::INT4), ("z", TypeId::INT4)]);
+        let check = |sql: &str, columns: &[&str]| {
+            ConstraintSpec::new(ConstraintSpecKind::Check {
+                expr: StoredExpr::new(sql),
+                columns: columns.iter().map(|name| name.to_string()).collect(),
+                no_inherit: false,
+            })
+        };
+        let multi = check("((x + z) = 0)", &["x", "z"]);
+        spec.constraints = vec![
+            multi.clone(),
+            check("NULL::boolean", &[]),
+            check("((x + x) >= 0)", &["x", "x"]),
+        ];
+        let (_, env) = testing::run(&mut kv, &env, |tx| tx.create_table(&spec).map(|_| ()))?;
+        let table = rel_oid(&env, "c");
+        let constraints = env.snapshot().constraints_of(table);
+        for (name, columns) in [
+            ("c_check", &[1, 2][..]),
+            ("c_check1", &[][..]),
+            ("c_x_check", &[1][..]),
+        ] {
+            let constraint = constraints.iter().find(|c| c.name == name).expect(name);
+            assert_eq!(constraint.columns.as_slice(), columns);
+            assert!(constraint.enforced && constraint.validated);
+        }
+
+        let (result, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(table, &multi).map(|_| ()))?;
+        let added = env.snapshot().constraints_of(table).into_iter()
+            .find(|c| c.name == "c_check2").expect("third table-level check");
+        assert!(matches!(
+            result.outcome.follow_ups.as_slice(),
+            [FollowUp::ValidateCheck { table: target, constraint }]
+                if *target == table && *constraint == added.oid
+        ));
         Ok(())
     }
 

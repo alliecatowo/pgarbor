@@ -49,8 +49,9 @@
 //! input` position 9; `select 'abc` -> `unterminated quoted string at or near "'abc"` position 8;
 //! `select 1 from` -> `syntax error at end of input` position 14.
 use pgarbor_common::{PgError, Result, SqlState};
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::ParserError;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 use crate::diag;
 use crate::source::SourceMap;
@@ -253,6 +254,15 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     let loc_off = loc.and_then(|l| src.byte_offset(l));
     let loc_pos = loc.and_then(|l| src.char_pos(l));
 
+    // sqlparser reports a zero-valued E-string escape as an unterminated
+    // encoded literal, with the location at the E token prefix. PostgreSQL
+    // checks decoded octets when the literal closes (scan.l, state xqs).
+    if message.starts_with("Unterminated encoded string literal")
+        && loc_off.is_some_and(|off| has_zero_octet_escape(&text[off..]))
+    {
+        return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00");
+    }
+
     if message.contains("Unterminated string literal") || message.contains("Unterminated encoded string literal") {
         return match loc_off {
             Some(off) => diag::unterminated("unterminated quoted string", src.slice(off, text.len()), loc_pos),
@@ -319,6 +329,53 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     }
 }
 
+/// Inspect the E-string reported by the tokenizer at its token boundary.
+fn has_zero_octet_escape(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    if !matches!(bytes, [b'E' | b'e', b'\'', ..]) {
+        return false;
+    }
+    let Some(end) = skip_quoted(bytes, 1, b'\'', true) else {
+        return false;
+    };
+
+    let mut sanitized = None;
+    let mut content = bytes[..end - 1].iter().copied().enumerate().skip(2).peekable();
+    while let Some((_, byte)) = content.next() {
+        if byte != b'\\' {
+            continue;
+        }
+        let (mut last, mut value, radix, remaining) = match content.next() {
+            Some((i, first @ b'0'..=b'7')) => (i, u32::from(first - b'0'), 8, 2),
+            Some((i, b'x')) if content.peek().is_some_and(|(_, c)| c.is_ascii_hexdigit()) => (i, 0, 16, 2),
+            _ => continue,
+        };
+        for _ in 0..remaining {
+            let Some(&(i, c)) = content.peek() else { break; };
+            let Some(digit) = char::from(c).to_digit(radix) else {
+                break;
+            };
+            content.next();
+            last = i;
+            value = value * radix + digit;
+        }
+        // PostgreSQL casts octal and hex values to a byte before validation.
+        if value & 0xff == 0 {
+            sanitized.get_or_insert_with(|| bytes[..end].to_vec())[last] = b'1';
+        }
+    }
+    // The tokenizer uses the same diagnostic for other malformed escapes.
+    // Verify that removing the zero octets is enough to tokenize this literal.
+    sanitized
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|sql| {
+            matches!(
+                Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize().as_deref(),
+                Ok([Token::EscapedStringLiteral(_)])
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,9 +387,7 @@ mod tests {
         assert!(location_from_message("no location").is_none());
     }
 
-    use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
-    use sqlparser::tokenizer::Tokenizer;
 
     fn unwrap_translated(r: Result<PgError>) -> PgError {
         match r {
@@ -449,5 +504,52 @@ mod tests {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, "select 'a''b' x").tokenize_with_location().expect("tokenizes");
         let lit = tokens.iter().find(|t| t.span.start.column == 8).expect("literal token");
         assert_eq!(token_source(&src, lit), "'a''b'");
+    }
+
+    #[test]
+    fn zero_octet_in_string_is_encoding_error_but_ignored_elsewhere() {
+        let e = failure("select E'a\\000b'::text");
+        let parsed = crate::parser::parse("SELECT E'a\\000b'::text\n").expect_err("zero byte rejected during tokenization");
+        assert_eq!(parsed.sqlstate, e.sqlstate);
+        assert_eq!(parsed.message, e.message);
+        assert_eq!(parsed.position, None);
+        assert_eq!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
+        assert_eq!(e.message, "invalid byte sequence for encoding \"UTF8\": 0x00");
+        assert_eq!(e.position, None);
+        for sql in [
+            r"select E'\0'",
+            r"select e'\00'",
+            r"select E'\x00'",
+            r"select E'\400'",
+            r"select E'\0\x00'",
+        ] {
+            assert_eq!(failure(sql).sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE, "{sql}");
+        }
+        assert!(crate::parser::parse("SELECT '\\x610062'::bytea AS b, length('\\x610062'::bytea) AS n").is_ok());
+    }
+
+    #[test]
+    fn zero_spellings_preserve_other_tokenizer_errors() {
+        for sql in [
+            r"select 'a\0b' /*",
+            r"select N'\000' /*",
+            r"select xE'\000' /*",
+            r"select U&'\0001' /*",
+            r#"select "E'\000'" /*"#,
+            r"select $$E'\000'$$ /*",
+            r"select E'\\000' /*",
+            r"select /* E'\000'",
+        ] {
+            let err = failure(sql);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{sql}");
+            assert!(err.message.starts_with("unterminated /* comment"), "{err:?}");
+        }
+        let err = failure(r"select E'\000");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.position, Some(8));
+        let err = failure(r"select E'\uZZZZ\000'");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        let err = failure(r"select /* unterminated E'\000'");
+        assert_eq!(err.position, Some(8));
     }
 }
