@@ -106,7 +106,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             .iter()
             .find(|a| a.oid == addr.oid)
             .map(|a| format!("access method {}", a.name))),
-        ObjClass::Extension | ObjClass::TsConfig => Ok(crate::ext::describe_ext(env, addr)?.flatten()),
+        ObjClass::Extension | ObjClass::TsConfig | ObjClass::TsDictionary => Ok(crate::ext::describe_ext(env, addr)?.flatten()),
         ObjClass::Rewrite => {
             // The `_RETURN` rule of a view or materialized view; its OID is the relation's OID.
             match snap.relation(addr.oid) {
@@ -166,6 +166,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Cast
         | ObjClass::Extension
         | ObjClass::TsConfig
+        | ObjClass::TsDictionary
         | ObjClass::OpClass
         | ObjClass::OpFamily
         | ObjClass::AmOp

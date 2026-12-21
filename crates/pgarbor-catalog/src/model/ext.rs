@@ -213,6 +213,17 @@ pub struct TsConfig {
     pub mappings: std::collections::BTreeMap<i32, Vec<Oid>>,
 }
 
+/// A text-search dictionary: a template and its `dictinitoption` text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsDict {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub template: Oid,
+    pub options: Option<String>,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -225,6 +236,7 @@ pub enum ExtObject {
     Collation(Collation),
     Extension(Extension),
     TsConfig(TsConfig),
+    TsDict(TsDict),
 }
 
 impl ExtObject {
@@ -240,6 +252,7 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::TsDict(d) => d.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

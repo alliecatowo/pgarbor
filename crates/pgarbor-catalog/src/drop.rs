@@ -546,6 +546,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::TsDictionary
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp

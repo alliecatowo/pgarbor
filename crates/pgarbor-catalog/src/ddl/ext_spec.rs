@@ -139,6 +139,10 @@ pub enum ExtDdl {
     AlterTsConfig { name: QName, action: AlterExt },
     MapTsConfig { name: QName, tokens: Vec<String>, action: TsMapping },
     DropTsConfig { names: Vec<QName>, if_exists: bool, cascade: bool },
+    CreateTsDictionary { name: QName, defs: Vec<(String, Option<TsArg>)> },
+    AlterTsDictionaryOptions { name: QName, defs: Vec<(String, Option<TsArg>)> },
+    AlterTsDictionary { name: QName, action: AlterExt },
+    DropTsDictionaries { names: Vec<QName>, if_exists: bool, cascade: bool },
     CreateOperator { name: QName, defs: Vec<DefItem> },
     AlterOperatorSet { op: OperRef, defs: Vec<DefItem> },
     AlterOperatorOwner { op: OperRef, owner: Oid },
@@ -190,6 +194,14 @@ pub enum TsOptionValue {
     Invalid,
 }
 
+/// The value of a dictionary definition element.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsArg {
+    Name(QName),
+    Text(String),
+    Number(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TsMapping {
     Drop { if_exists: bool },
@@ -205,6 +217,9 @@ impl ExtDdl {
             CreateTsConfig { .. } => "CREATE TEXT SEARCH CONFIGURATION",
             AlterTsConfig { .. } | MapTsConfig { .. } => "ALTER TEXT SEARCH CONFIGURATION",
             DropTsConfig { .. } => "DROP TEXT SEARCH CONFIGURATION",
+            CreateTsDictionary { .. } => "CREATE TEXT SEARCH DICTIONARY",
+            AlterTsDictionaryOptions { .. } | AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
+            DropTsDictionaries { .. } => "DROP TEXT SEARCH DICTIONARY",
             CreateOperator { .. } => "CREATE OPERATOR",
             AlterOperatorSet { .. } | AlterOperatorOwner { .. } | AlterOperatorSchema { .. } => "ALTER OPERATOR",
             DropOperators { .. } => "DROP OPERATOR",

@@ -82,7 +82,7 @@ fn once<T>(slot: &mut Option<T>, label: &str, value: impl FnOnce() -> Result<T>)
 }
 
 /// The `dictinitoption` text of `pg_ts_dict`. `quote` is `quote_identifier`.
-pub fn serialize_options(options: &[DictOption], quote: impl Fn(&str) -> String) -> Result<Option<String>> {
+pub fn serialize_options(options: &[DictOption], quote: impl Fn(&str) -> Result<String>) -> Result<Option<String>> {
     let mut out = Vec::with_capacity(options.len());
     for option in options {
         let value = match &option.value {
@@ -93,7 +93,7 @@ pub fn serialize_options(options: &[DictOption], quote: impl Fn(&str) -> String)
                 format!("{escape}'{}'", s.replace('\'', "''").replace('\\', "\\\\"))
             }
         };
-        out.push(format!("{} = {value}", quote(&option.name)));
+        out.push(format!("{} = {value}", quote(&option.name)?));
     }
     Ok((!out.is_empty()).then(|| out.join(", ")))
 }

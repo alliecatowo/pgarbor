@@ -195,6 +195,23 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     }))
 }
 
+fn ts_args(b: &mut Binder, defs: &[DefElem]) -> Vec<(String, Option<TsArg>)> {
+    defs.iter()
+        .map(|def| {
+            let value = def.arg.as_ref().map(|arg| match arg {
+                DefArg::Type(dt) | DefArg::Setof(dt) => match type_as_qname(b, dt) {
+                    Some(name) => TsArg::Name(name),
+                    None => TsArg::Text(dt.to_string().to_ascii_lowercase()),
+                },
+                DefArg::String(s) | DefArg::Keyword(s) => TsArg::Text(s.clone()),
+                DefArg::Number(n) => TsArg::Number(n.clone()),
+                DefArg::Operator(o) => TsArg::Name(oper_qname(b, o)),
+            });
+            (def.name.clone(), value)
+        })
+        .collect()
+}
+
 /// `ExtraStatement::Ext`.
 pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
     match stmt {
@@ -228,6 +245,24 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::MapTsConfig { name: qname(b, name)?, tokens, action }))
         }
         ExtStmt::DropTsConfig { names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsConfig {
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+            cascade: *cascade,
+        })),
+        ExtStmt::CreateTsDictionary { name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::CreateTsDictionary { name, defs }))
+        }
+        ExtStmt::AlterTsDictionaryOptions { name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::AlterTsDictionaryOptions { name, defs }))
+        }
+        ExtStmt::AlterTsDictionary { name, action } => {
+            Ok(ext(ExtDdl::AlterTsDictionary { name: qname(b, name)?, action: alter_ext(b, action)? }))
+        }
+        ExtStmt::DropTsDictionaries { names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsDictionaries {
             names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
             if_exists: *if_exists,
             cascade: *cascade,

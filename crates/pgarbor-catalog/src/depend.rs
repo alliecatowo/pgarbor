@@ -222,8 +222,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         note(ObjectAddress::proc(f.oid), Some(f.owner), f.acl.as_ref());
     }
     for obj in data.ext.values() {
-        if let ExtObject::TsConfig(c) = obj {
-            note(ObjectAddress::new(ObjClass::TsConfig, c.oid), Some(c.owner), None);
+        match obj {
+            ExtObject::TsConfig(c) => note(ObjectAddress::new(ObjClass::TsConfig, c.oid), Some(c.owner), None),
+            ExtObject::TsDict(d) => note(ObjectAddress::new(ObjClass::TsDictionary, d.oid), Some(d.owner), None),
+            _ => {}
         }
     }
     for d in data.databases.values() {
@@ -555,6 +557,14 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsConfig(c) => {
             let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+            let dictionaries: std::collections::BTreeSet<_> = c.mappings.values().flatten().copied().collect();
+            for dictionary in dictionaries {
+                push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
+            }
+        }
+        ExtObject::TsDict(d) => {
+            let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
+            push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
         }
         ExtObject::Extension(x) => {
             let me = ObjectAddress::new(ObjClass::Extension, x.oid);
