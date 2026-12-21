@@ -167,7 +167,7 @@ pub fn line_distance(l1: Line, l2: Line) -> Result<f64> {
     div(mi(l1.c, mul(ratio, l2.c)?)?.abs(), hypot(l1.a, l1.b)?)
 }
 
-fn line_slope(l: Line) -> Result<f64> {
+pub fn line_slope(l: Line) -> Result<f64> {
     if fzero(l.a) {
         Ok(0.0)
     } else if fzero(l.b) {

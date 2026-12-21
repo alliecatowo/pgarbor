@@ -377,8 +377,13 @@ fn num_nonnulls_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 /// `pg_column_size(any)`: byte length of the row-tuple encoding of the value (documented divergence).
 fn column_size_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let value = arg(args, 0)?;
+    // Geometric values report PostgreSQL's documented sizes.
+    if let Datum::Geo(geo) = value {
+        return Ok(Datum::Int4(geo.datum_size() as i32));
+    }
     let mut buf = Vec::new();
-    tuple::encode_value(arg(args, 0)?, &mut buf)?;
+    tuple::encode_value(value, &mut buf)?;
     Ok(Datum::Int4(buf.len() as i32))
 }
 

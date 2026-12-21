@@ -206,6 +206,13 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
     let arr = match array {
         Datum::Null => return Ok(Datum::Null),
         Datum::Array(a) => a,
+        // Fixed-length geometric arrays take exactly one zero-based subscript.
+        Datum::Geo(geo) => {
+            return Ok(match subs.as_slice() {
+                [Some(Subscript::Index(i))] => geo.component(*i),
+                _ => Datum::Null,
+            });
+        }
         other => return Err(type_mismatch("array", &other)),
     };
     subscript::fetch(&*arr, &subs)

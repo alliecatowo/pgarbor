@@ -48,12 +48,28 @@ pub fn div(a: f64, b: f64) -> Result<f64> {
     Ok(r)
 }
 
+/// Distance as PostgreSQL computes it (`x * sqrt(1 + (y/x)^2)`), which can differ from libm's
+/// `hypot` in the last digit.
 pub fn hypot(a: f64, b: f64) -> Result<f64> {
-    let r = a.hypot(b);
-    if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+    if a.is_infinite() || b.is_infinite() {
+        return Ok(f64::INFINITY);
+    }
+    if a.is_nan() || b.is_nan() {
+        return Ok(f64::NAN);
+    }
+    let (mut x, mut y) = (a.abs(), b.abs());
+    if x < y {
+        std::mem::swap(&mut x, &mut y);
+    }
+    if y == 0.0 {
+        return Ok(x);
+    }
+    let ratio = y / x;
+    let r = x * (1.0 + ratio * ratio).sqrt();
+    if r.is_infinite() {
         return Err(overflow());
     }
-    if r == 0.0 && (a != 0.0 || b != 0.0) {
+    if r == 0.0 {
         return Err(underflow());
     }
     Ok(r)

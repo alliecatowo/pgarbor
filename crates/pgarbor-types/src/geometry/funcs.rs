@@ -241,14 +241,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "close_ls" => |a, _| {
             let (l, s) = (line(a, 0)?, lseg(a, 1)?);
             // A line parallel to the segment has no single closest point.
-            let line_slope = if fzero(l.a) {
-                0.0
-            } else if fzero(l.b) {
-                f64::INFINITY
-            } else {
-                div(l.a, -l.b)?
-            };
-            if ops::seg_slope(s)? == line_slope {
+            if ops::seg_slope(s)? == ops::line_slope(l)? {
                 return Ok(Datum::Null);
             }
             let (p, d) = ops::closest_seg_to_line(s, l)?;

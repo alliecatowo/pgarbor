@@ -12,6 +12,7 @@ pub(crate) use funcs::lookup;
 pub use io::{input, output, recv, send};
 pub use ops::bounding_box;
 
+use crate::datum::Datum;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +67,21 @@ impl Geo {
             Geo::Path { .. } => "path",
             Geo::Polygon(_) => "polygon",
             Geo::Circle { .. } => "circle",
+        }
+    }
+
+    /// Zero-based subscript of the fixed-length array view; NULL outside it.
+    pub fn component(&self, index: i32) -> Datum {
+        let point = |p: &Point| Datum::Geo(Box::new(Geo::Point(*p)));
+        match (self, index) {
+            (Geo::Point(p), 0) => Datum::Float8(p.x),
+            (Geo::Point(p), 1) => Datum::Float8(p.y),
+            (Geo::Line { a, .. }, 0) => Datum::Float8(*a),
+            (Geo::Line { b, .. }, 1) => Datum::Float8(*b),
+            (Geo::Line { c, .. }, 2) => Datum::Float8(*c),
+            (Geo::Lseg([p, _]), 0) | (Geo::Box(GeoBox { high: p, .. }), 0) => point(p),
+            (Geo::Lseg([_, p]), 1) | (Geo::Box(GeoBox { low: p, .. }), 1) => point(p),
+            _ => Datum::Null,
         }
     }
 
