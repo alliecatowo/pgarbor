@@ -370,8 +370,26 @@ fn call_trigger(
     match interp.retval {
         None => Err(PgError::new(SqlState(*b"2F005"), "control reached end of trigger procedure without RETURN")),
         Some((Datum::Null, _)) => Ok(None),
-        Some((Datum::Record(values), ty)) if ty == rowtype && values.len() == td.live_cols().count() => Ok(Some(values)),
-        Some((Datum::Record(_), _)) => Err(PgError::unimplemented("EXE-35", "trigger return value of a different row type")),
+        Some((Datum::Record(values), ty)) => {
+            let expected = td.live_cols().count();
+            if ty == rowtype && values.len() == expected {
+                return Ok(Some(values));
+            }
+            // Named composites can carry slots for dropped attributes.
+            let returned = plfunc::composite_fields(cx, ty.oid)
+                .map_or(values.len(), |fields| fields.len());
+            if returned != expected {
+                return Err(PgError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    "returned row structure does not match the structure of the triggering table",
+                )
+                .with_detail(format!(
+                    "Number of returned columns ({returned}) does not match expected column count ({expected})."
+                ))
+                .with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)));
+            }
+            Err(PgError::unimplemented("EXE-35", "trigger return value of a different row type"))
+        }
         Some(_) => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned row structure does not match the structure of the triggering table")),
     }
 }

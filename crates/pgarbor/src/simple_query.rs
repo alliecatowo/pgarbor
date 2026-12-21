@@ -364,6 +364,49 @@ mod row_trigger_tests {
     use pgarbor_types::Datum;
 
     #[test]
+    fn trigger_pseudotype_rejects_sql_functions_casts_and_declared_arguments() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        let err = s.simple_query("CREATE FUNCTION bad() RETURNS trigger LANGUAGE sql AS 'SELECT 1'").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P13");
+        assert_eq!(err.message, "SQL functions cannot return type trigger");
+
+        let err = s.simple_query("SELECT CAST(NULL AS trigger)").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert_eq!(err.message, "cannot accept a value of type trigger");
+        assert_eq!(err.position, Some(13));
+
+        let err = s.simple_query("CREATE FUNCTION f(a int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P13");
+        assert_eq!(err.message, "trigger functions cannot have declared arguments");
+        s.simple_query("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").unwrap();
+        assert_eq!(s.simple_query("SELECT f()").unwrap_err().sqlstate.code(), "0A000");
+    }
+
+    #[test]
+    fn before_row_trigger_rejects_a_returned_row_with_the_wrong_column_count() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (id int);
+            CREATE TYPE pair AS (x int, y int);
+            CREATE FUNCTION wrong_shape() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN ROW(1, 2)::pair; END $$;
+            CREATE TRIGGER check_shape BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION wrong_shape();
+        ").unwrap();
+        let err = s.simple_query("INSERT INTO t VALUES (1)").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42804");
+        assert_eq!(err.message, "returned row structure does not match the structure of the triggering table");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("Number of returned columns (2) does not match expected column count (1).")
+        );
+        let out = s.simple_query("SELECT id FROM t").unwrap();
+        assert!(out[0].result.rows().is_empty());
+    }
+
+    #[test]
     fn before_row_triggers_rewrite_skip_and_rollback() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();

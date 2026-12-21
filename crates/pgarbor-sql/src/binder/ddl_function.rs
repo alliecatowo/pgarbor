@@ -1848,9 +1848,17 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         }
         check_replace(env, old, kind, ret, retset, &specs, &in_types, n_defaults, &qn.name, is_procedure)?;
     }
-    // PG sql_validator: pseudo-type arguments are rejected before the body is checked.
+    // Language validators reject invalid trigger signatures before checking the body.
     if lang.oid == LANG_SQL {
+        if ret == oids::TRIGGER {
+            return Err(invalid_fn_def("SQL functions cannot return type trigger"));
+        }
         check_sql_arg_types(b, &specs)?;
+    }
+    if lang.name == "plpgsql" && ret == oids::TRIGGER && !in_types.is_empty() {
+        return Err(invalid_fn_def("trigger functions cannot have declared arguments")
+            .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
+            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
     if let Some((e, text)) = &sql_check {
         check_sql_body(b, &qn.name, &specs, e, text, lang, ret)?;
