@@ -178,6 +178,7 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Text(_) => Kind::Text,
         Datum::Bytea(_) => Kind::Bytea,
         Datum::Bits(_) => Kind::Bits,
+        Datum::Geo(geo) => Kind::Unsupported(geo.type_name().to_string()),
         Datum::Uuid(_) => Kind::Uuid,
         Datum::Date(_) => Kind::Date,
         Datum::Time(_) => Kind::Time,
@@ -550,6 +551,8 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             state.write_u32(bits.len());
             state.write(bits.bytes());
         }
+        // No geometric type has a default equality operator, so no hash lookup can depend on this.
+        Datum::Geo(_) => {}
         Datum::Uuid(u) => state.write(u),
         Datum::Date(v) => state.write_i32(*v),
         Datum::Time(v) => state.write_i64(*v),

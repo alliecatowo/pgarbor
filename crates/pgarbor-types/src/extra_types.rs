@@ -26,6 +26,7 @@ use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
 use crate::context::IoCtx;
 use crate::datum::{BitString, Datum, TypeId, type_mismatch};
 use crate::func::{FuncImpl, ScalarFn};
+use crate::geometry;
 use crate::oids;
 use crate::io as pg_io;
 use crate::registry::{self, TypeInfo};
@@ -109,6 +110,9 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match info.input {
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
+        "point_in" | "line_in" | "lseg_in" | "box_in" | "path_in" | "poly_in" | "circle_in" => {
+            geometry::input(ty, s)
+        }
         "aclitemin" => aclitem_in(s),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -121,6 +125,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match info.output {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
+        "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
+            geometry::output(ctx, d)
+        }
         "aclitemout" => aclitem_out(d),
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -134,6 +141,9 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match info.receive {
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
+        "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
+            geometry::recv(ty, buf)
+        }
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -146,6 +156,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match info.send {
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
+        "point_send" | "line_send" | "lseg_send" | "box_send" | "path_send" | "poly_send" | "circle_send" => {
+            geometry::send(d)
+        }
         "anyarray_send" | "anycompatiblearray_send" => array_send(ctx, d),
         "-" => Err(no_binary_function(&type_name(ctx, ty), false)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -155,6 +168,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 
 /// Function registry hook for implemented procs in the fallback catalog category.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    if let Some(found) = geometry::lookup(proc) {
+        return Some(found);
+    }
     let function: ScalarFn = match proc.prosrc {
         "biteq" => |args, _| bit_compare(args, |o| o.is_eq()),
         "bitne" => |args, _| bit_compare(args, |o| o.is_ne()),

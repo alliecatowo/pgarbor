@@ -216,6 +216,7 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Oid(_) => TypeId::OID,
         Datum::Char(_) => TypeId::CHAR,
         Datum::Record(_) => TypeId::RECORD,
+        Datum::Geo(geo) => TypeId::of(geo.type_oid()),
         Datum::Null | Datum::Array(_) => return None,
     })
 }

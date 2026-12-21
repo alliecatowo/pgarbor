@@ -170,6 +170,7 @@ fn variant_type(d: &Datum) -> TypeId {
         Datum::Oid(_) => TypeId::OID,
         Datum::Char(_) => TypeId::CHAR,
         Datum::Record(_) => TypeId::RECORD,
+        Datum::Geo(geo) => TypeId::of(geo.type_oid()),
     }
 }
 
