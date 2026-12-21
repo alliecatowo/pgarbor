@@ -252,9 +252,6 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "RULE"], "CREATE RULE"),
-    // sqlparser rejects string-literal trigger arguments (`EXECUTE FUNCTION f(col, 'cfg')`), which
-    // PostgreSQL accepts, so every CREATE TRIGGER form is routed here instead of to `classify`.
-    (&["CREATE", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CONSTRAINT", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
@@ -3198,14 +3195,6 @@ mod tests {
         assert_eq!(
             ok("SECURITY LABEL ON TABLE t IS 'x'"),
             ExtraStatement::Unsupported { feature: "SECURITY LABEL".into() }
-        );
-    }
-
-    #[test]
-    fn create_trigger_with_string_argument_is_unsupported() {
-        assert_eq!(
-            ok("CREATE TRIGGER t BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(tsv, 'pg_catalog.english', title)"),
-            ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() }
         );
     }
 

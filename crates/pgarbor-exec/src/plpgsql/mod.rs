@@ -17,10 +17,11 @@ pub mod hook;
 pub mod state;
 pub mod stmt;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::plpgsql::{parse_body, PlFunction};
@@ -28,10 +29,12 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
+use crate::tabledesc::TableDesc;
 
 pub use state::Interp;
 
 thread_local! {
+    static TRIGGER_DEPTH: Cell<i32> = const { Cell::new(0) };
     static PARSED: RefCell<HashMap<String, Rc<PlFunction>>> = RefCell::new(HashMap::new());
 }
 
@@ -266,4 +269,113 @@ pub fn call_procedure(
     interp.close_local_cursors();
     r?;
     Ok(out_vars.iter().map(|&i| interp.var_value(i)).collect())
+}
+
+
+pub(crate) fn has_before_trigger(cx: &ExecContext, relation: pgarbor_common::Oid, event: TriggerEvent) -> bool {
+    cx.se.env.snapshot().data().triggers.values().any(|t| t.relation == relation && t.events.contains(&event))
+}
+
+/// Apply BEFORE ROW triggers in name order, carrying the current NEW image between calls.
+pub(crate) fn before_row(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    mut row: Vec<Datum>,
+) -> Result<Option<Vec<Datum>>> {
+    if cx.se.guc.get("session_replication_role").as_deref() == Some("replica") {
+        return Ok(Some(row));
+    }
+    let snapshot = cx.se.env.snapshot();
+    let mut triggers: Vec<_> = snapshot.data().triggers.values()
+        .filter(|t| t.relation == td.oid && t.events.contains(&event)).cloned().collect();
+    if triggers.is_empty() {
+        return Ok(Some(row));
+    }
+    if td.cols.iter().any(|c| c.generated.is_some()) {
+        return Err(PgError::unimplemented("EXE-35", "row triggers with generated columns"));
+    }
+    let rowtype = snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype;
+    triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    for trigger in &triggers {
+        let f = cx.se.env.snapshot().function(trigger.function).cloned()
+            .ok_or_else(|| PgError::internal("stored trigger function not found"))?;
+        let new = (event != TriggerEvent::Delete).then_some(row.as_slice());
+        match call_trigger(cx, &f, trigger, td, TypeId::of(rowtype), event, old, new)? {
+            None => return Ok(None),
+            Some(values) if event != TriggerEvent::Delete => {
+                let live_slots = row.iter_mut().zip(&td.cols)
+                    .filter_map(|(slot, col)| (!col.dropped).then_some(slot));
+                for (slot, value) in live_slots.zip(values) {
+                    *slot = value;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(Some(row))
+}
+
+fn call_trigger(
+    cx: &mut ExecContext,
+    f: &Function,
+    trigger: &Trigger,
+    td: &TableDesc,
+    rowtype: TypeId,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Option<Vec<Datum>>> {
+    crate::ddl_objects::validate_trigger_function(f)?;
+    let _depth = plfunc::DepthGuard::enter()?;
+    cx.check_interrupts()?;
+    let ast = compile(&f.body, &f.name, None)?;
+    let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    interp.ret_type = TypeId::of(oids::TRIGGER);
+    interp.push_scope(Some(f.name.clone()));
+    for (name, image) in [("old", old), ("new", new)] {
+        let value = match image {
+            Some(row) => Datum::Record(td.cols.iter().zip(row)
+                .filter(|(col, _)| !col.dropped).map(|(_, val)| val.clone()).collect()),
+            None => Datum::Null,
+        };
+        interp.declare_var(cx, name, rowtype, value)?;
+    }
+    let op = match event {
+        TriggerEvent::Insert => "INSERT",
+        TriggerEvent::Update => "UPDATE",
+        TriggerEvent::Delete => "DELETE",
+    };
+    for (name, value) in [
+        ("tg_name", trigger.name.as_str()), ("tg_when", "BEFORE"), ("tg_level", "ROW"),
+        ("tg_op", op), ("tg_table_name", &td.name), ("tg_relname", &td.name), ("tg_table_schema", &td.schema),
+    ] {
+        interp.declare_var(cx, name, TypeId::of(match name { "tg_when" | "tg_level" | "tg_op" => oids::TEXT, _ => oids::NAME }), Datum::Text(value.into()))?;
+    }
+    interp.declare_var(cx, "tg_relid", TypeId::of(oids::OID), Datum::Oid(td.oid))?;
+    interp.declare_var(cx, "tg_nargs", TypeId::INT4, Datum::Int4(0))?;
+    interp.declare_var(cx, "tg_argv", TypeId::of(1009), Datum::Null)?;
+    interp.declare_found(cx)?;
+    let caller_view = cx.stmt.view.clone();
+    if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
+        cx.stmt.view = None;
+    }
+    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let result = interp.run_block_top(cx, &ast.block);
+    TRIGGER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    cx.stmt.view = caller_view;
+    interp.close_local_cursors();
+    result?;
+    match interp.retval {
+        None => Err(PgError::new(SqlState(*b"2F005"), "control reached end of trigger procedure without RETURN")),
+        Some((Datum::Null, _)) => Ok(None),
+        Some((Datum::Record(values), ty)) if ty == rowtype && values.len() == td.live_cols().count() => Ok(Some(values)),
+        Some((Datum::Record(_), _)) => Err(PgError::unimplemented("EXE-35", "trigger return value of a different row type")),
+        Some(_) => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned row structure does not match the structure of the triggering table")),
+    }
+}
+
+pub(crate) fn trigger_depth() -> i32 {
+    TRIGGER_DEPTH.with(Cell::get)
 }

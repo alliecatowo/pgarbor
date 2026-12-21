@@ -98,6 +98,11 @@ impl DepGraph {
         for f in data.functions.values() {
             derive_function(snapshot, f, &mut out);
         }
+        for t in data.triggers.values() {
+            let addr = ObjectAddress::new(ObjClass::Trigger, t.oid);
+            push(&mut out, addr, ObjectAddress::new(ObjClass::Relation, t.relation), DepType::Auto);
+            push(&mut out, addr, ObjectAddress::new(ObjClass::Proc, t.function), DepType::Normal);
+        }
         for e in data.ext.values() {
             derive_ext(snapshot, e, &mut out);
         }
