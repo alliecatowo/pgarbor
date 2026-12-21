@@ -207,7 +207,7 @@ impl Session {
 
     /// Per-end cleanup shared by every transaction end (module docs).
     fn finish_transaction(&mut self, committed: bool, wrote: bool) -> Result<()> {
-        self.portals.clear();
+        self.portals.end_cursors(committed);
         // The next transaction compares against its own committed catalog; until it reads one, the
         // cached env must not treat labels this transaction added as uncommitted.
         self.env = self.env.take().map(|env| env.with_committed(None));
@@ -376,6 +376,7 @@ impl Session {
         self.require_transaction_block("SAVEPOINT")?;
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
+        self.portals.cursor_savepoints.push(name.to_owned());
         Ok(command("SAVEPOINT"))
     }
 
@@ -383,6 +384,7 @@ impl Session {
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
+        self.portals.unwind_cursors(name, false);
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
     }
@@ -392,6 +394,7 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
+        self.portals.unwind_cursors(name, true);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
@@ -453,7 +456,7 @@ impl Session {
         match self.block {
             BlockState::Idle => {
                 // No transaction to end: discard portals and pending LISTEN/NOTIFY work only.
-                self.portals.clear();
+                self.portals.end_cursors(false);
                 self.listen.borrow_mut().at_abort();
                 Ok(())
             }

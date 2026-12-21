@@ -162,146 +162,153 @@ impl RawStatement {
     }
 }
 
+#[path = "cursor.rs"]
+pub mod cursor;
+
 /// Parse a query string into statements (module docs). Zero statements = empty query.
 ///
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    parse_ranges(src, &tokens, split_statements(&tokens))
+}
+
+fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
     let tokens = match Tokenizer::new(&dialect, sql).tokenize_with_location() {
         Ok(t) => t,
         Err(e) => {
-            let err = syntax_error::translate_tokenizer_error(&e.message, e.location, &src)?;
+            let err = syntax_error::translate_tokenizer_error(&e.message, e.location, src)?;
             return Err(err);
         }
     };
 
-    // Step 3 and 4, grammar phase for every chunk first (like pg_parse_query), analysis after.
-    let mut staged: Vec<Staged> = Vec::new();
-    for (start, end) in split_statements(&tokens) {
-        let first = &tokens[start];
-        let last = &tokens[end - 1];
-        let (byte_start, first_end) = token_bytes(&src, &first.span)?;
-        let (_, byte_end) = token_bytes(&src, &last.span)?;
-        let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
+    Ok(tokens)
+}
 
-        // Chunk tokens plus a terminating EOF located at the end of the last token.
-        let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
-        let eof_loc = last.span.end;
-        toks.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
-        let toks = pg_lexical_tokens(toks);
-        let toks = unicode_escaped_identifiers(toks, &src)?;
-        let toks = merge_operator_names(toks, &src)?;
-        let toks = spell_operator_runs(toks, &src)?;
-        let toks = prefix_qualified_operators(toks, &src);
-        let toks = tablesample_seed_exprs(toks);
-        let toks = at_local(toks);
-        let unsupported_trigger_args = trigger_has_args(&toks);
-        let toks = legacy_named_arguments(toks);
-        let toks = join_composite_compare_ops(toks);
+fn parse_ranges(
+    src: Arc<SourceMap>,
+    tokens: &[TokenWithSpan],
+    ranges: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Vec<RawStatement>> {
+    // Grammar-check every chunk before checking statement support.
+    let staged = ranges.into_iter()
+        .map(|(start, end)| stage_statement(&src, tokens, start, end))
+        .collect::<Result<Vec<_>>>()?;
+    staged.into_iter().enumerate()
+        .map(|(index, statement)| statement.finish(&src, index))
+        .collect()
+}
 
-        let mut identity_groups = Vec::new();
-        let mut fk_set_groups = Vec::new();
-        let mut view_trailer = None;
-        let mut overriding = None;
-        if let Some(at) = create_schema_element_at(&toks) {
-            // Parsed and located, but not executed: schema elements need the binder to create objects in
-            // the new schema (PG `transformCreateSchemaStmtElements`). Reject the whole statement, so nothing
-            // is created (PG runs the elements in the same statement, atomically).
-            // gram.y: `CREATE SCHEMA IF NOT EXISTS ... <elements>` is 0A000 with its own message, not a gap.
-            let header: Vec<String> = toks[..at].iter().filter_map(|t| bare_word(&t.token)).collect();
-            let if_not_exists = header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS");
-            let err = if if_not_exists {
-                PgError::new(
-                    pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                    "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
-                )
-            } else {
-                PgError::unimplemented("SQL-01", "CREATE SCHEMA with schema elements")
-            };
-            return Err(match src.char_pos(toks[at].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-        let parsed = if unsupported_trigger_args {
-            Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
-        } else if parser_extra::is_extra_statement(&toks)? {
-            Parsed::Extra(parser_extra::parse_extra(toks, &src)?)
+fn stage_statement(
+    src: &SourceMap,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Result<Staged> {
+    let first = &tokens[start];
+    let last = &tokens[end - 1];
+    let (byte_start, first_end) = token_bytes(src, &first.span)?;
+    let (_, byte_end) = token_bytes(src, &last.span)?;
+    let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
+
+    // Chunk tokens plus a terminating EOF located at the end of the last token.
+    let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
+    let eof_loc = last.span.end;
+    toks.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
+    let toks = pg_lexical_tokens(toks);
+    let toks = unicode_escaped_identifiers(toks, src)?;
+    let toks = merge_operator_names(toks, src)?;
+    let toks = spell_operator_runs(toks, src)?;
+    let toks = prefix_qualified_operators(toks, src);
+    let toks = tablesample_seed_exprs(toks);
+    let toks = at_local(toks);
+    let unsupported_trigger_args = trigger_has_args(&toks);
+    let toks = legacy_named_arguments(toks);
+    let toks = join_composite_compare_ops(toks);
+
+    let mut identity_groups = Vec::new();
+    let mut fk_set_groups = Vec::new();
+    let mut view_trailer = None;
+    let mut overriding = None;
+    if let Some(at) = create_schema_element_at(&toks) {
+        // Parsed and located, but not executed: schema elements need the binder to create objects in
+        // the new schema (PG `transformCreateSchemaStmtElements`). Reject the whole statement, so nothing
+        // is created (PG runs the elements in the same statement, atomically).
+        // gram.y: `CREATE SCHEMA IF NOT EXISTS ... <elements>` is 0A000 with its own message, not a gap.
+        let header: Vec<String> = toks[..at].iter().filter_map(|t| bare_word(&t.token)).collect();
+        let if_not_exists = header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS");
+        let err = if if_not_exists {
+            PgError::new(
+                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+                "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+            )
         } else {
-            let (toks, ov) = extract_insert_overriding(toks, &src)?;
-            overriding = ov;
-            policy_as_option(&toks, &src)?;
-            let (toks, merge_ov) = merge_insert_forms(toks);
-            if merge_ov.is_some() {
-                overriding = merge_ov;
-            }
-            strict_check::check(&toks, &src)?;
-            let toks = crate::parser_hier::mark_only_relations(toks);
-            let toks = crate::parser_hier::partition_column_types(toks);
-            let toks = strip_like_options(toks);
-            let toks = strip_drop_index_concurrently(toks)?;
-            let toks = comment_dollar_text(toks);
-            let toks = pct_type_refs(toks);
-            let toks = strip_legacy_operator_options(toks);
-            let toks = function_cost_attrs(toks);
-            let toks = strip_frame_exclusion(toks);
-            let toks = copy_on_option_values(toks);
-            let toks = flatten_nested_grouping_sets(toks);
-            let toks = gist_siglen_params(toks, &src)?;
-            let (toks, trailer) = view_trailer_opts::extract(&toks);
-            let recursive = recursive_view(&toks);
-            let is_recursive_view = recursive.is_some();
-            let toks = recursive.unwrap_or(toks);
-            if is_recursive_view && trailer.as_ref().is_some_and(|t| t.check_option.is_some()) {
-                return Err(PgError::new(
-                    pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                    "WITH CHECK OPTION not supported on recursive views",
-                ));
-            }
-            view_trailer = trailer;
-            let (ast_toks, groups) = identity_opts::extract(&toks, &src)?;
-            identity_groups = groups;
-            let (ast_toks, set_groups) = fk_set_opts::extract(&ast_toks);
-            fk_set_groups = set_groups;
-            Parsed::Ast(Box::new(parse_ast_chunk(&ast_toks, &src)?))
+            PgError::unimplemented("SQL-01", "CREATE SCHEMA with schema elements")
         };
-
-        staged.push(Staged {
-            parsed,
-            identity_groups,
-            fk_set_groups,
-            view_trailer,
-            overriding,
-            text: src.slice(byte_start, byte_end).to_string(),
-            byte_start,
-            byte_end,
-            pos,
-            first_text: src.slice(byte_start, first_end).to_string(),
+        return Err(match src.char_pos(toks[at].span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
         });
     }
+    let parsed = if unsupported_trigger_args {
+        Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
+    } else if parser_extra::is_extra_statement(&toks)? {
+        Parsed::Extra(parser_extra::parse_extra(toks, src)?)
+    } else {
+        let (toks, ov) = extract_insert_overriding(toks, src)?;
+        overriding = ov;
+        policy_as_option(&toks, src)?;
+        let (toks, merge_ov) = merge_insert_forms(toks);
+        if merge_ov.is_some() {
+            overriding = merge_ov;
+        }
+        strict_check::check(&toks, src)?;
+        let toks = crate::parser_hier::mark_only_relations(toks);
+        let toks = crate::parser_hier::partition_column_types(toks);
+        let toks = strip_like_options(toks);
+        let toks = strip_drop_index_concurrently(toks)?;
+        let toks = comment_dollar_text(toks);
+        let toks = pct_type_refs(toks);
+        let toks = strip_legacy_operator_options(toks);
+        let toks = function_cost_attrs(toks);
+        let toks = strip_frame_exclusion(toks);
+        let toks = copy_on_option_values(toks);
+        let toks = flatten_nested_grouping_sets(toks);
+        let toks = gist_siglen_params(toks, src)?;
+        let (toks, trailer) = view_trailer_opts::extract(&toks);
+        let recursive = recursive_view(&toks);
+        let is_recursive_view = recursive.is_some();
+        let toks = recursive.unwrap_or(toks);
+        if is_recursive_view && trailer.as_ref().is_some_and(|t| t.check_option.is_some()) {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+                "WITH CHECK OPTION not supported on recursive views",
+            ));
+        }
+        view_trailer = trailer;
+        let (ast_toks, groups) = identity_opts::extract(&toks, src)?;
+        identity_groups = groups;
+        let (ast_toks, set_groups) = fk_set_opts::extract(&ast_toks);
+        fk_set_groups = set_groups;
+        Parsed::Ast(Box::new(parse_ast_chunk(&ast_toks, src)?))
+    };
 
-    // Step 4 (support check): unsupported or non-PostgreSQL statements fail at parse time.
-    let mut out = Vec::with_capacity(staged.len());
-    for (index, st) in staged.into_iter().enumerate() {
-        classify::check_supported(&st.parsed, &st.first_text, Some(st.pos))?;
-        out.push(RawStatement {
-            parsed: st.parsed,
-            identity_groups: st.identity_groups,
-            fk_set_groups: st.fk_set_groups,
-            view_trailer: st.view_trailer,
-            overriding: st.overriding,
-            text: st.text,
-            byte_start: st.byte_start,
-            byte_end: st.byte_end,
-            pos: st.pos,
-            index,
-            source: Arc::clone(&src),
-        });
-    }
-    Ok(out)
+    Ok(Staged {
+        parsed,
+        identity_groups,
+        fk_set_groups,
+        view_trailer,
+        overriding,
+        text: src.slice(byte_start, byte_end).to_string(),
+        byte_start,
+        byte_end,
+        pos,
+        first_text: src.slice(byte_start, first_end).to_string(),
+    })
 }
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
@@ -317,6 +324,25 @@ struct Staged {
     byte_end: usize,
     pos: u32,
     first_text: String,
+}
+
+impl Staged {
+    fn finish(self, src: &Arc<SourceMap>, index: usize) -> Result<RawStatement> {
+        classify::check_supported(&self.parsed, &self.first_text, Some(self.pos))?;
+        Ok(RawStatement {
+            parsed: self.parsed,
+            identity_groups: self.identity_groups,
+            fk_set_groups: self.fk_set_groups,
+            view_trailer: self.view_trailer,
+            overriding: self.overriding,
+            text: self.text,
+            byte_start: self.byte_start,
+            byte_end: self.byte_end,
+            pos: self.pos,
+            index,
+            source: Arc::clone(src),
+        })
+    }
 }
 
 /// Byte range of a token span inside the query text (`SourceMap::byte_offset` of start and end).
