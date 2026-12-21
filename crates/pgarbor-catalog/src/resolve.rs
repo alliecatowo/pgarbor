@@ -101,6 +101,15 @@ impl CatalogEnv {
         self.lookup_class(schema, name)?.ok_or_else(|| crate::errors::relation_does_not_exist(schema, name))
     }
 
+    /// The error for a relation name that a utility command could not resolve (PG `RangeVarGetRelidExtended`):
+    /// 3F000 when a named schema does not exist, else 42P01. Such commands give no cursor position.
+    pub fn missing_relation(&self, schema: Option<&str>, name: &str) -> pgarbor_common::PgError {
+        match schema {
+            Some(s) if self.explicit_namespace(s).is_none() => crate::errors::schema_does_not_exist(s),
+            _ => crate::errors::relation_does_not_exist(schema, name),
+        }
+    }
+
     /// Resolve a FROM-clause / DML-target name to a `Relation` (table, view, matview, composite
     /// type, partitioned table, system table/view). Missing → 42P01 `relation "x" does not exist`.
     /// An index → 42809 `cannot open relation "t_pkey"` + DETAIL

@@ -312,7 +312,7 @@ fn is_plain_query(q: &Query) -> bool {
 fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     if let Some(cat) = qn.catalog.as_deref() {
         if cat != b.ctx.session.database.as_str() {
-            return Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos));
+            return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
     }
     Ok(())

@@ -52,8 +52,9 @@
 //! `$1::type` pins the parameter type to `type`; `expr::regclass` on a string constant resolves the
 //! relation NOW to an OID (`'t'::regclass` -> 42P01 `relation "t" does not exist`); casts to array
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::catalog_data::{CastContext, Volatility};
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -239,6 +240,9 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         let name = b.ident(part);
         names.push(name);
     }
+    if let Some(column) = names.last() {
+        system_column_in_table_clause(column, ec.clause, pos)?;
+    }
     match names.len() {
         1 => resolve_name(b, &names[..0], &names[0], pos),
         2 => resolve_name(b, &names[..1], &names[1], pos),
@@ -255,6 +259,25 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             pos,
         )),
     }
+}
+
+/// CHECK constraints and generation expressions may name no system column but `tableoid`.
+fn system_column_in_table_clause(name: &str, clause: ExprClause, pos: Option<u32>) -> Result<()> {
+    if name == "tableoid" || !pgarbor_catalog::ddl::common::is_system_column_name(name) {
+        return Ok(());
+    }
+    let message = match clause {
+        ExprClause::CheckConstraint => format!("system column \"{name}\" reference in check constraint is invalid"),
+        ExprClause::GeneratedColumn => format!("cannot use system column \"{name}\" in column generation expression"),
+        _ => return Ok(()),
+    };
+    Err(diag::with_position(PgError::new(SqlState::INVALID_COLUMN_REFERENCE, message), pos))
+}
+
+/// Whether PG would call the bound expression immutable, looking up user-defined cast functions.
+pub(super) fn is_immutable(env: &CatalogEnv, e: &BoundExpr) -> bool {
+    let user = |oid| env.snapshot().function(oid).map_or(Volatility::Volatile, |f| f.volatility.to_types());
+    e.volatility_with(&user) == Volatility::Immutable
 }
 
 /// Resolve `qualifier.name` with the probe-then-final-error protocol described on

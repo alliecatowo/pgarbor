@@ -361,6 +361,10 @@ fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt: u32, name
     if !has_indirection {
         return match target.live_columns().find(|c| c.name == col) {
             Some(c) => Ok(SetCol::from_target(c)),
+            None if pgarbor_catalog::ddl::common::is_system_column_name(&col) => Err(diag::with_position(
+                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot assign to system column \"{col}\"")),
+                pos,
+            )),
             None => Err(diag::column_of_relation_missing(&col, &target.name, pos)),
         };
     }

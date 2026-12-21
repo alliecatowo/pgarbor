@@ -807,7 +807,7 @@ fn bind_generated(
             ref_pos,
         ));
     }
-    if bound.volatility() != Volatility::Immutable {
+    if !super::expr::is_immutable(b.env, &bound) {
         return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     if !is_stored {
@@ -1043,7 +1043,7 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
 fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if cat != &b.ctx.session.database => {
-            Err(diag::cross_database(&format!("{cat}.{}", qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{cat}.{}", qn.display()), qn.pos))
         }
         _ => Ok(()),
     }

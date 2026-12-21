@@ -1632,7 +1632,7 @@ fn check_replace(
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if is_procedure { "PROCEDURE" } else { "FUNCTION" };
-    let sig = signature_string(env, name, in_types)?;
+    let sig = pgarbor_catalog::ddl::function::format_signature(env, old.namespace, name, in_types, false)?;
     let hint = format!("Use DROP {drop_word} {sig} first.");
     if old.ret != ret || old.retset != retset {
         return Err(invalid_fn_def("cannot change return type of existing function").with_hint(hint));

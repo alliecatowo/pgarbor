@@ -10,7 +10,7 @@
 //!    each with `dml_insert::insert_row` (full constraint/index pipeline; the table has none besides
 //!    NOT NULL implied by nothing), counting rows. Plan output columns map 1:1 to the table's columns
 //!    (attnum order).
-//! 3. Tag `SELECT n` (PG tags CTAS as `SELECT n`), `SELECT 0` for `WITH NO DATA`.
+//! 3. Tag `SELECT n` (PG tags CTAS as `SELECT n`), `CREATE TABLE AS` for `WITH NO DATA`.
 //! `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
@@ -52,8 +52,8 @@ const FETCH_BATCH: usize = 1000;
 /// 1024 rows in every long loop).
 const INTERRUPT_EVERY: u64 = 1024;
 
-/// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n`, or `SELECT 0` for
-/// `WITH NO DATA`. The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
+/// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n`, or
+/// `CREATE TABLE AS` for `WITH NO DATA`. The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
@@ -70,7 +70,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     }
     let plan = match plan {
         Some(p) if bound.with_data => p,
-        _ => return Ok(ExecResult::command("SELECT 0")),
+        _ => return Ok(ExecResult::command("CREATE TABLE AS")),
     };
     let oid = match cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
         Some(ClassRef::Relation(oid)) => oid,

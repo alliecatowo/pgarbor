@@ -160,7 +160,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     let qn: QualName = b.qual(n)?;
     if let Some(cat) = &qn.catalog {
         if *cat != b.ctx.session.database {
-            return Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos));
+            return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
     }
     let env: &'a CatalogEnv = b.env;
@@ -265,7 +265,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn) -> Result<IndexKey
     reject_system_expr(b, &ic.column.expr, ExprCtx::index_expr())?;
     let (bound, stored_expr) =
         stored::bind_ddl_expr(b, &ic.column.expr, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
-    ensure_immutable(b, &ic.column.expr, &bound, "index expression")?;
+    ensure_immutable(b, &bound, "index expression")?;
 
     let func_name = match &bound.kind {
         ExprKind::FuncCall(f) if !f.is_cast_call => Some(f.name.clone()),
@@ -399,7 +399,7 @@ fn bind_predicate(b: &mut Binder, rel: &Relation, e: &Expr) -> Result<StoredExpr
         let actual = b.type_name(bound.ty);
         return Err(diag::not_boolean("WHERE", &actual, b.pos(e)));
     }
-    ensure_immutable(b, e, &bound, "index predicate")?;
+    ensure_immutable(b, &bound, "index predicate")?;
     Ok(stored_expr)
 }
 
@@ -491,11 +491,10 @@ fn parse_bool_option(v: &str) -> Option<bool> {
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
 /// `index predicate`.
-fn ensure_immutable(b: &Binder, e: &Expr, bound: &BoundExpr, what: &str) -> Result<()> {
-    if matches!(bound.volatility(), Volatility::Immutable) {
+fn ensure_immutable(b: &Binder, bound: &BoundExpr, what: &str) -> Result<()> {
+    if super::expr::is_immutable(b.env, bound) {
         return Ok(());
     }
-    let _ = (b, e);
     Err(diag::invalid_object_definition(format!("functions in {what} must be marked IMMUTABLE"), None))
 }
 

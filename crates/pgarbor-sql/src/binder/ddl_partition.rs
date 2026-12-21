@@ -13,6 +13,7 @@ use pgarbor_catalog::ddl::spec::{
     ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
 };
 use pgarbor_catalog::model::{RelKind, Relation};
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValue};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
@@ -29,6 +30,7 @@ use super::ddl_index::resolve_builtin_opclass;
 use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::ir::ExprKind;
+use crate::names::QualName;
 use crate::table_layout::TableLayout;
 
 /// Parents of the table being created.
@@ -75,6 +77,13 @@ fn at(e: PgError, pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
 }
 
+fn open_parent<'r>(env: &'r CatalogEnv, qn: &QualName) -> Result<&'r Relation> {
+    if env.lookup_class(qn.schema_str(), &qn.name)?.is_none() {
+        return Err(env.missing_relation(qn.schema_str(), &qn.name));
+    }
+    env.resolve_relation(qn.schema_str(), &qn.name)
+}
+
 /// Resolve `INHERITS` parents and the `PARTITION OF` parent.
 pub(super) fn bind_hierarchy<'r>(b: &mut Binder<'r>, ct: &CreateTable) -> Result<Hierarchy<'r>> {
     let env = b.env;
@@ -82,21 +91,22 @@ pub(super) fn bind_hierarchy<'r>(b: &mut Binder<'r>, ct: &CreateTable) -> Result
     if let Some(names) = &ct.inherits {
         for name in names {
             let qn = b.qual(name)?;
-            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, qn.pos))?;
-            inherits.push(rel);
+            inherits.push(open_parent(env, &qn)?);
         }
     }
     let partition_parent = match &ct.partition_of {
         Some(name) => {
             let qn = b.qual(name)?;
-            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, qn.pos))?;
+            let rel = open_parent(env, &qn)?;
             if rel.kind != RelKind::PartitionedTable {
-                let e = if rel.kind == RelKind::Table {
-                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not partitioned", rel.name))
+                return Err(if matches!(rel.kind, RelKind::Table | RelKind::ForeignTable) {
+                    PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("\"{}\" is not partitioned", rel.name))
                 } else {
-                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", rel.name))
-                };
-                return Err(e);
+                    PgError::new(
+                        SqlState::WRONG_OBJECT_TYPE,
+                        format!("inherited relation \"{}\" is not a table or foreign table", rel.name),
+                    )
+                });
             }
             Some(rel)
         }
@@ -277,7 +287,7 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
             return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
         }
     }
-    if bound.volatility() != Volatility::Immutable {
+    if !super::expr::is_immutable(b.env, &bound) {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
     if matches!(bound.kind, ExprKind::Const(_)) {
@@ -534,7 +544,9 @@ fn bound_positions(src: &crate::source::SourceMap, start: usize) -> BoundPositio
     let pos = |byte: usize| Some(src.pos_of_byte(byte));
     let mut out = BoundPositions::default();
     let Some(k) = toks.iter().position(|t| t.0 == "FOR" || t.0 == "DEFAULT") else { return out };
-    out.spec = pos(toks[k].1);
+    // PartitionBoundSpec.location: the word after `FOR VALUES`, or `DEFAULT`.
+    let spec = if toks[k].0 == "FOR" { toks.get(k + 2).unwrap_or(&toks[k]) } else { &toks[k] };
+    out.spec = pos(spec.1);
     // Items of the parenthesized list starting at token index `open`.
     let items = |open: usize| -> Vec<Option<u32>> {
         let mut v = Vec::new();

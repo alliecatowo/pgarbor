@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(texts.len(), 4);
         assert_eq!(texts[0], "CREATE TABLE t (a int)");
         assert_eq!(texts[2], "GRANT SELECT ON t TO PUBLIC WITH GRANT OPTION");
-        assert_eq!(e[3].pos, 144);
+        assert_eq!(e[3].pos, 141);
         assert!(elements("CREATE SCHEMA s").is_empty());
     }
 

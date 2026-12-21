@@ -341,7 +341,7 @@ fn fk_spec(
                 Some(s) => format!("{cat}.{s}.{}", qn.name),
                 None => format!("{cat}.{}", qn.name),
             };
-            return Err(diag::cross_database(&qualified, qn.pos));
+            return Err(diag::cross_database_relation(&qualified, qn.pos));
         }
     }
 

@@ -106,7 +106,7 @@ fn syntax_error_at(b: &Binder, pos: Option<u32>) -> PgError {
 fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if *cat != b.ctx.session.database => {
-            Err(diag::cross_database(&format!("{cat}.{}", qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{cat}.{}", qn.display()), qn.pos))
         }
         _ => Ok(()),
     }

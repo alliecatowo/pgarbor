@@ -385,7 +385,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
         [cat, s, t, c] => {
             if *cat != b.ctx.session.database {
                 let full = format!("{cat}.{s}.{t}");
-                return Err(at(diag::cross_database(&full, pos), pos));
+                return Err(at(diag::cross_database_relation(&full, pos), pos));
             }
             (Some(s.as_str()), t.as_str(), c.as_str())
         }

@@ -279,7 +279,7 @@ mod tests {
         let rng = Cell::new(1u64);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        match exec_create_schema(&mut cx, "s1", 10, false) {
+        match exec_create_schema(&mut cx, "s1", 10, false, &[]) {
             Ok(r) => assert_eq!(r.tag(), "CREATE SCHEMA"),
             Err(e) => panic!("unexpected error: {}", e.message),
         }
@@ -381,11 +381,12 @@ pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, tab
         match trigger {
             Some(t) => ddl.remove(ObjKind::Trigger, t.oid),
             None => {
-                let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                 if if_exists {
-                    ddl.notice(PgError::notice(format!("{msg}, skipping")));
+                    let msg = format!("trigger \"{name}\" for relation \"{}\" does not exist, skipping", rel.name);
+                    ddl.notice(PgError::notice(msg));
                     Ok(())
                 } else {
+                    let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                     Err(PgError::new(SqlState::UNDEFINED_OBJECT, msg))
                 }
             }

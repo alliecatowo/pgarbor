@@ -427,6 +427,9 @@ pub(crate) fn extract(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     for (i, t) in toks.iter().enumerate() {
+        for (_, added) in insert.iter().filter(|(at, _)| *at == i) {
+            out.extend(added.iter().map(|a| TokenWithSpan::new(a.clone(), t.span)));
+        }
         if let Some((from, to, before)) = moved {
             if i == before {
                 out.extend(toks[from..to].iter().cloned());
@@ -435,9 +438,6 @@ pub(crate) fn extract(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<
             if (from..to).contains(&i) {
                 continue;
             }
-        }
-        for (_, added) in insert.iter().filter(|(at, _)| *at == i) {
-            out.extend(added.iter().map(|a| TokenWithSpan::new(a.clone(), t.span)));
         }
         if !remove[i] {
             out.push(t.clone());

@@ -6494,9 +6494,9 @@ mod tests {
     }
 
     #[test]
-    fn create_table_of_type_is_leased_unimplemented() {
+    fn create_table_of_type_parses() {
         for sql in ["CREATE TABLE tt OF pt", "CREATE TEMP TABLE IF NOT EXISTS s.tt OF pt (a WITH OPTIONS NOT NULL)"] {
-            assert!(matches!(parse(sql), Err(ref e) if e.is_unimplemented()), "{sql}");
+            assert!(parse(sql).is_ok(), "{sql}");
         }
     }
 
