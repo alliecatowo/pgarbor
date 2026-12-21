@@ -286,19 +286,19 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         .env
         .function_candidates(schema, &name)
         .map_err(|e| diag::with_position(e, pos))?;
-    let is_agg_name = cands.iter().any(|c| c.kind == ProcKind::Aggregate);
+    let is_grouped_agg_name = f.over.is_none() && cands.iter().any(|c| c.kind == ProcKind::Aggregate);
     let star = is_star_call(f);
 
-    // Step 3: bind the arguments. Arguments of an aggregate are bound as aggregate arguments
-    // (`agg_depth` > 0 for nested-aggregate detection, no aggregates/windows inside).
+    // Step 3: bind the arguments. Only grouped aggregates enter the aggregate context.
+    // An OVER call can take a grouped aggregate result as its input.
     let (args, names): (Vec<BoundArg>, Vec<Option<String>>) = if star {
         (Vec::new(), Vec::new())
     } else {
         let saved_depth = b.agg_depth;
-        if is_agg_name {
+        if is_grouped_agg_name {
             b.agg_depth += 1;
         }
-        let arg_ec = if is_agg_name { ec.inside_aggregate() } else { ec };
+        let arg_ec = if is_grouped_agg_name { ec.inside_aggregate() } else { ec };
         let bound = bind_call_args(b, f, arg_ec, pos);
         b.agg_depth = saved_depth;
         bound?
