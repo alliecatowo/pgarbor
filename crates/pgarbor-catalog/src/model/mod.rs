@@ -43,4 +43,4 @@ pub use relation::{
     ReplicaIdentity, Rule, ViewDef,
 };
 pub use sequence::Sequence;
-pub use types::{EnumLabelDef, TypeDef, TypeObj};
+pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};

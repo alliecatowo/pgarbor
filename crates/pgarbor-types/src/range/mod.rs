@@ -149,13 +149,21 @@ pub enum Canonical {
 }
 
 impl Canonical {
-    /// The rule implemented by a builtin canonicalization procedure.
-    pub fn of_proc(proc_oid: Oid) -> Option<Canonical> {
-        match proc_oid {
-            3914 => Some(Canonical::Int4),
-            3928 => Some(Canonical::Int8),
-            3915 => Some(Canonical::Date),
+    /// The rule implemented by a canonicalization function, by its C symbol.
+    pub fn of_symbol(symbol: &str) -> Option<Canonical> {
+        match symbol {
+            "int4range_canonical" => Some(Canonical::Int4),
+            "int8range_canonical" => Some(Canonical::Int8),
+            "daterange_canonical" => Some(Canonical::Date),
             _ => None,
+        }
+    }
+    /// The subtype whose values the rule steps through.
+    pub fn subtype(self) -> Oid {
+        match self {
+            Canonical::Int4 => oids::INT4,
+            Canonical::Int8 => oids::INT8,
+            Canonical::Date => oids::DATE,
         }
     }
 }
@@ -169,24 +177,24 @@ pub struct RangeInfo {
     pub multirange: Oid,
     pub collation: Oid,
     pub subopc: Oid,
-    /// `rngcanonical` procedure, 0 = none.
-    pub canonical: Oid,
+    /// What the `rngcanonical` procedure does; `None` for a continuous range type.
+    pub canonical: Option<Canonical>,
     /// `rngsubdiff` procedure, 0 = none.
     pub subdiff: Oid,
 }
 
-const fn builtin(range: Oid, subtype: Oid, multirange: Oid, subopc: Oid, canonical: Oid, subdiff: Oid) -> RangeInfo {
+const fn builtin(range: Oid, subtype: Oid, multirange: Oid, subopc: Oid, canonical: Option<Canonical>, subdiff: Oid) -> RangeInfo {
     RangeInfo { range, subtype, multirange, collation: 0, subopc, canonical, subdiff }
 }
 
 /// The builtin `pg_range` rows, in OID order.
 pub const BUILTIN_RANGES: [RangeInfo; 6] = [
-    builtin(oids::INT4RANGE, oids::INT4, oids::INT4MULTIRANGE, 1978, 3914, 3922),
-    builtin(oids::NUMRANGE, oids::NUMERIC, oids::NUMMULTIRANGE, 3125, 0, 3924),
-    builtin(oids::TSRANGE, oids::TIMESTAMP, oids::TSMULTIRANGE, 3128, 0, 3929),
-    builtin(oids::TSTZRANGE, oids::TIMESTAMPTZ, oids::TSTZMULTIRANGE, 3127, 0, 3930),
-    builtin(oids::DATERANGE, oids::DATE, oids::DATEMULTIRANGE, 3122, 3915, 3925),
-    builtin(oids::INT8RANGE, oids::INT8, oids::INT8MULTIRANGE, 3124, 3928, 3923),
+    builtin(oids::INT4RANGE, oids::INT4, oids::INT4MULTIRANGE, 1978, Some(Canonical::Int4), 3922),
+    builtin(oids::NUMRANGE, oids::NUMERIC, oids::NUMMULTIRANGE, 3125, None, 3924),
+    builtin(oids::TSRANGE, oids::TIMESTAMP, oids::TSMULTIRANGE, 3128, None, 3929),
+    builtin(oids::TSTZRANGE, oids::TIMESTAMPTZ, oids::TSTZMULTIRANGE, 3127, None, 3930),
+    builtin(oids::DATERANGE, oids::DATE, oids::DATEMULTIRANGE, 3122, Some(Canonical::Date), 3925),
+    builtin(oids::INT8RANGE, oids::INT8, oids::INT8MULTIRANGE, 3124, Some(Canonical::Int8), 3923),
 ];
 
 /// Builtin row for a range type.
@@ -234,7 +242,7 @@ pub(crate) fn multirange_arg(d: &Datum) -> Result<&Multirange> {
 pub(crate) struct Subtype<'a> {
     env: &'a dyn TypeEnv,
     subtype: Oid,
-    pub(crate) canonical: Oid,
+    pub(crate) canonical: Option<Canonical>,
 }
 
 /// Which side of a range a bound limits.
@@ -317,7 +325,7 @@ impl<'a> Subtype<'a> {
             Ordering::Equal => Ok(upper.inclusive != lower.inclusive),
             Ordering::Greater => Ok(false),
             // A gap can only be closed when the subtype is discrete: adjacent means no value fits.
-            Ordering::Less if self.canonical == 0 => Ok(false),
+            Ordering::Less if self.canonical.is_none() => Ok(false),
             Ordering::Less => Ok(make_range(self.env, type_oid, upper.flipped(), lower.flipped())?.is_empty()),
         }
     }
@@ -472,11 +480,9 @@ pub fn make_range(env: &dyn TypeEnv, type_oid: Oid, lower: RangeBound, upper: Ra
     if bounds_empty(&sub, &lower, &upper)? {
         return Ok(Range::empty(type_oid));
     }
-    if sub.canonical == 0 {
+    let Some(rule) = sub.canonical else {
         return Ok(Range { type_oid, bounds: Some((lower, upper)) });
-    }
-    let rule = Canonical::of_proc(sub.canonical)
-        .ok_or_else(|| PgError::unimplemented(LEASE, "range type with a user-defined canonical function"))?;
+    };
     let lower = canonical_bound(rule, lower, true)?;
     let upper = canonical_bound(rule, upper, false)?;
     let bounds = if bounds_empty(&sub, &lower, &upper)? { None } else { Some((lower, upper)) };

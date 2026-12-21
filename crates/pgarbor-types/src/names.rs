@@ -147,9 +147,23 @@ fn interval_typmod(range: Option<i32>, mods: &[i32]) -> Result<i32> {
     Ok((range << 16) | precision)
 }
 
-/// Resolve a SQL type name (see module docs).
+/// Resolve a SQL type name (see module docs). A shell type is an error (PG `typenameType`).
 // CONTRACT
 pub fn resolve_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
+    let ty = lookup_type_name(env, tn)?;
+    if env.type_info(ty.oid).is_some_and(|t| t.is_shell()) {
+        return Err(only_a_shell(&written_name(tn)));
+    }
+    Ok(ty)
+}
+
+/// 42704 for using a shell type.
+pub fn only_a_shell(name: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{name}\" is only a shell"))
+}
+
+/// [`resolve_type_name`] that also finds shell types (PG `LookupTypeName`).
+pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     let mut mods: &[i32] = &tn.typmods;
     let name = tn.name.as_str();
     let keyword = tn.schema.is_none() && !tn.quoted;

@@ -13,7 +13,10 @@ use super::{is_eof, is_word, parse_drop_behavior, parse_if_exists, role_spec, Cx
 use crate::diag;
 use crate::ext_stmt::*;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{
+    ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg, UserDefinedTypeCompositeAttributeDef,
+    UserDefinedTypeRepresentation,
+};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 /// Characters of PG's `op_chars`.
@@ -42,10 +45,27 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if at(0, "CREATE") && at(1, "DEFAULT") && at(2, "CONVERSION") {
         return true;
     }
+    if at(0, "CREATE") && at(1, "TYPE") {
+        return true;
+    }
+    if at(0, "ALTER") && at(1, "TYPE") {
+        return alters_type_definition(tokens);
+    }
     if at(0, "COMMENT") && at(1, "ON") {
         return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION"].iter().any(|w| at(2, w));
     }
     false
+}
+
+/// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
+fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
+    let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).skip(3).peekable();
+    while words.next_if(|t| t.token == Token::Period).is_some() {
+        words.next();
+    }
+    let (Some(verb), Some(next)) = (words.next(), words.next()) else { return false };
+    (is_word(verb, "SET") && next.token == Token::LParen)
+        || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
 }
 
 /// Parse the chunk.
@@ -110,6 +130,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             ExtStmt::CreateConversion { is_default, name, for_encoding, to_encoding, func }
         } else if cx.word("EXTENSION") {
             parse_create_extension(cx)?
+        } else if cx.word("TYPE") {
+            let name = cx.object_name()?;
+            ExtStmt::CreateType { name, body: create_type_body(cx)? }
         } else {
             return Err(cx.fail_here());
         }
@@ -146,6 +169,13 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             ExtStmt::AlterConversion { name, action }
         } else if cx.word("EXTENSION") {
             parse_alter_extension(cx)?
+        } else if cx.word("TYPE") {
+            let name = cx.object_name()?;
+            if cx.word("SET") {
+                ExtStmt::AlterTypeSet { name, defs: definition(cx)? }
+            } else {
+                ExtStmt::AlterTypeAttributes { name, actions: cx.comma_list(attribute_action)? }
+            }
         } else {
             return Err(cx.fail_here());
         }
@@ -208,6 +238,90 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     };
     cx.finish()?;
     Ok(stmt)
+}
+
+/// `CREATE TYPE name` ... (gram.y `DefineStmt`).
+fn create_type_body(cx: &mut Cx<'_>) -> Result<CreateTypeBody> {
+    if is_eof(&cx.peek()) {
+        return Ok(CreateTypeBody::Shell);
+    }
+    if !cx.word("AS") {
+        return Ok(CreateTypeBody::Base(definition(cx)?));
+    }
+    if cx.word("RANGE") {
+        return Ok(CreateTypeBody::Range(definition(cx)?));
+    }
+    let is_enum = cx.word("ENUM");
+    cx.expect_token(&Token::LParen)?;
+    let empty = cx.peek().token == Token::RParen;
+    let listed = if is_enum {
+        let labels = if empty { Vec::new() } else { cx.comma_list(enum_label)? };
+        UserDefinedTypeRepresentation::Enum { labels }
+    } else {
+        let attributes = if empty { Vec::new() } else { cx.comma_list(composite_attribute)? };
+        UserDefinedTypeRepresentation::Composite { attributes }
+    };
+    cx.expect_token(&Token::RParen)?;
+    Ok(CreateTypeBody::Listed(listed))
+}
+
+fn enum_label(cx: &mut Cx<'_>) -> Result<Ident> {
+    Ok(Ident::with_quote('\'', sconst(cx)?))
+}
+
+/// `TableFuncElement`: `ColId Typename [COLLATE any_name]`.
+fn composite_attribute(cx: &mut Cx<'_>) -> Result<UserDefinedTypeCompositeAttributeDef> {
+    let name = attribute_name(cx)?;
+    let (data_type, collation) = attribute_type(cx)?;
+    Ok(UserDefinedTypeCompositeAttributeDef { name, data_type, collation })
+}
+
+/// `ColId`: a reserved word is a syntax error.
+fn attribute_name(cx: &mut Cx<'_>) -> Result<Ident> {
+    let t = cx.peek();
+    match &t.token {
+        Token::Word(w)
+            if w.quote_style.is_none() && RESERVED_DEF_WORDS.contains(&w.value.to_ascii_lowercase().as_str()) =>
+        {
+            Err(cx.fail_at(&t))
+        }
+        _ => cx.ident(),
+    }
+}
+
+/// `Typename [COLLATE any_name]`.
+fn attribute_type(cx: &mut Cx<'_>) -> Result<(DataType, Option<ObjectName>)> {
+    let t = cx.peek();
+    if !matches!(t.token, Token::Word(_)) {
+        return Err(cx.fail_at(&t));
+    }
+    let data_type = cx.data_type()?;
+    let collation = if cx.word("COLLATE") { Some(cx.object_name()?) } else { None };
+    Ok((data_type, collation))
+}
+
+/// gram.y `alter_type_cmd`.
+fn attribute_action(cx: &mut Cx<'_>) -> Result<AttributeAction> {
+    let kind = if cx.word("ADD") {
+        cx.expect_word("ATTRIBUTE")?;
+        let name = attribute_name(cx)?;
+        let (data_type, collation) = attribute_type(cx)?;
+        AttributeChange::Add { name, data_type, collation }
+    } else if cx.word("DROP") {
+        cx.expect_word("ATTRIBUTE")?;
+        AttributeChange::Drop { if_exists: parse_if_exists(cx)?, name: attribute_name(cx)? }
+    } else {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("ATTRIBUTE")?;
+        let name = attribute_name(cx)?;
+        if cx.word("SET") {
+            cx.expect_word("DATA")?;
+        }
+        cx.expect_word("TYPE")?;
+        let (data_type, collation) = attribute_type(cx)?;
+        AttributeChange::AlterType { name, data_type, collation }
+    };
+    Ok(AttributeAction { kind, cascade: parse_drop_behavior(cx) })
 }
 
 // ------------------------------------------------------------------------------------------------

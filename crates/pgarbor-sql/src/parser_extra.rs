@@ -140,7 +140,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
-            Known::AlterTypeAttributes => parse_alter_type_attributes(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
@@ -192,8 +191,6 @@ enum Known {
     AlterTableCluster,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
-    /// `ALTER TYPE name {ADD|DROP|ALTER} ATTRIBUTE ..., ...` (composite types; always 0A000 after parsing).
-    AlterTypeAttributes,
     /// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (always 0A000 after parsing).
     AlterDependsOnExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -475,7 +472,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("VIEW", Some("RENAME")) => Some(Known::AlterViewRename),
         ("VIEW", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterViewRename),
         ("TYPE", Some("RENAME")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeRenameAttribute),
-        ("TYPE", Some("ADD" | "ALTER" | "DROP")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeAttributes),
         _ => None,
     }
 }
@@ -2273,48 +2269,6 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER TYPE name ADD|DROP|ALTER ATTRIBUTE action, ...` (PG `AlterCompositeTypeStmt`). Parsed for
-/// its syntax; composite attribute changes are not executed yet, so the statement is 0A000.
-fn parse_alter_type_attributes(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("TYPE")?;
-    cx.object_name()?;
-    cx.comma_list(|c| composite_attribute_action(c))?;
-    cx.finish()?;
-    Ok(unsupported("ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE"))
-}
-
-/// One ALTER TYPE attribute action: `ADD ATTRIBUTE name type [COLLATE c]`, `DROP ATTRIBUTE [IF EXISTS]
-/// name`, or `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE c]`; each may end with CASCADE/RESTRICT.
-fn composite_attribute_action(cx: &mut Cx<'_>) -> Result<()> {
-    if cx.word("ADD") {
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    } else if cx.word("DROP") {
-        cx.expect_word("ATTRIBUTE")?;
-        parse_if_exists(cx)?;
-        cx.ident()?;
-    } else {
-        cx.expect_word("ALTER")?;
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        if cx.word("SET") {
-            cx.expect_word("DATA")?;
-        }
-        cx.expect_word("TYPE")?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    }
-    parse_drop_behavior(cx);
-    Ok(())
-}
-
 /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
 /// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
@@ -2694,10 +2648,10 @@ mod tests {
             ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
             ExtraStatement::Unsupported { feature: "ALTER INDEX ... ALTER COLUMN SET STATISTICS".into() }
         );
-        assert_eq!(
+        assert!(matches!(
             ok("ALTER TYPE compfoo ALTER ATTRIBUTE f4 SET DATA TYPE bigint"),
-            ExtraStatement::Unsupported { feature: "ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE".into() }
-        );
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::AlterTypeAttributes { .. })
+        ));
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ALTER MAPPING FOR asciiword, word REPLACE swedish WITH english"),
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })

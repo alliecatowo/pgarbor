@@ -30,7 +30,8 @@ use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::registry::{self, TypeInfo};
 use crate::{array, bytea, datetime, enum_type, extra_types, json, numeric, range, record, scalar, text, uuid};
-use pgarbor_common::{PgError, Result};
+use crate::catalog_data::{BuiltinType, TYPES};
+use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
 
 /// Implementation family of a type, decided by its `typinput` routine name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,8 +90,24 @@ pub fn family_of(info: &TypeInfo) -> IoFamily {
     }
 }
 
-fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<TypeInfo> {
-    registry::type_info(ctx.env, ty.oid)
+/// The type's `pg_type` shape, and the type whose I/O module does the conversion: a user base type
+/// (`CREATE TYPE x (INPUT = ..)`) stores the values of the builtin type its input function belongs to.
+fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<(TypeInfo, TypeId)> {
+    let info = registry::type_info(ctx.env, ty.oid)?;
+    if ty.oid < FIRST_NORMAL_OID || info.typtype != b'b' || info.input == "array_in" {
+        return Ok((info, ty));
+    }
+    let physical = builtin_with_input(info.input)
+        .ok_or_else(|| PgError::internal(format!("type {} has unknown input function {}", ty.oid, info.input)))?;
+    Ok((info, TypeId::of(physical.oid)))
+}
+
+/// The builtin base type, not an array, whose `typinput` is `input`.
+pub fn builtin_with_input(input: &str) -> Option<&'static BuiltinType> {
+    if input == "array_in" {
+        return None;
+    }
+    TYPES.iter().find(|t| t.typtype == b'b' && t.input == input)
 }
 
 /// Domain → (base type with the domain's typmod unless the caller supplied one).
@@ -106,7 +123,7 @@ fn null_error(what: &str) -> PgError {
 /// Text input (PG `typinput`, e.g. `int4in`), applying `ty.typmod` (varchar length, numeric scale, ...).
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
-    let info = info_for(ctx, ty)?;
+    let (info, ty) = info_for(ctx, ty)?;
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::input(ctx, ty, s),
         IoFamily::Int => scalar::int::input(ctx, ty, s),
@@ -137,7 +154,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     if d.is_null() {
         return Err(null_error("type output"));
     }
-    let info = info_for(ctx, ty)?;
+    let (info, ty) = info_for(ctx, ty)?;
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::output(ctx, ty, d),
         IoFamily::Int => scalar::int::output(ctx, ty, d),
@@ -165,7 +182,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 
 /// Binary input (PG `typreceive`), applying `ty.typmod`.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    let info = info_for(ctx, ty)?;
+    let (info, ty) = info_for(ctx, ty)?;
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::recv(ctx, ty, buf),
         IoFamily::Int => scalar::int::recv(ctx, ty, buf),
@@ -196,7 +213,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     if d.is_null() {
         return Err(null_error("type send"));
     }
-    let info = info_for(ctx, ty)?;
+    let (info, ty) = info_for(ctx, ty)?;
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::send(ctx, ty, d),
         IoFamily::Int => scalar::int::send(ctx, ty, d),

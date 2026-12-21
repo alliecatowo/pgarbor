@@ -92,6 +92,10 @@ impl TypeInfo {
     pub fn is_composite(&self) -> bool {
         self.typtype == b'c'
     }
+    /// A `CREATE TYPE name` placeholder (`typisdefined` is false): only its definition may use it.
+    pub fn is_shell(&self) -> bool {
+        self.input == "shell_in"
+    }
     pub fn is_range(&self) -> bool {
         self.typtype == b'r'
     }

@@ -11,6 +11,8 @@
 //!
 //! CONTRACT: the struct shapes and the enums below are frozen (v1).
 use pgarbor_common::Oid;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub mod aggregates;
 pub mod casts;
@@ -349,6 +351,18 @@ pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {
 /// Binary search a builtin proc row by OID.
 pub fn builtin_proc(oid: Oid) -> Option<&'static BuiltinProc> {
     PROCS.binary_search_by_key(&oid, |p| p.oid).ok().map(|i| &PROCS[i])
+}
+
+/// The builtin function whose C symbol (`prosrc`) is `symbol`, as `LANGUAGE internal` names it.
+pub fn builtin_proc_by_symbol(symbol: &str) -> Option<&'static BuiltinProc> {
+    /// `prolang` of functions compiled into the server.
+    const INTERNAL: Oid = 12;
+    static BY_SYMBOL: OnceLock<HashMap<&'static str, &'static BuiltinProc>> = OnceLock::new();
+    let map = BY_SYMBOL.get_or_init(|| {
+        // Several rows may share a symbol; the lowest OID is the function's own definition.
+        PROCS.iter().rev().filter(|p| p.lang == INTERNAL).map(|p| (p.prosrc, p)).collect()
+    });
+    map.get(symbol).copied()
 }
 
 /// Binary search a builtin operator row by OID.

@@ -44,6 +44,8 @@ pub enum DefVal {
 pub struct DefItem {
     pub name: String,
     pub value: Option<DefVal>,
+    /// Position of the option in the statement.
+    pub pos: Option<u32>,
 }
 
 /// A routine reference with an optional argument type list.
@@ -181,6 +183,20 @@ pub enum ExtDdl {
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     Comment { object: ExtObjRef, text: Option<String> },
+
+    CreateType { name: QName, definition: TypeDefinition },
+    AlterTypeSet { ty: Oid, defs: Vec<DefItem> },
+}
+
+/// The forms of CREATE TYPE that define a type by options.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeDefinition {
+    /// `CREATE TYPE name`.
+    Shell,
+    /// `CREATE TYPE name (option = value, ...)`.
+    Base(Vec<DefItem>),
+    /// `CREATE TYPE name AS RANGE (option = value, ...)`.
+    Range(Vec<DefItem>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +219,8 @@ impl ExtDdl {
         use ExtDdl::*;
         match self {
             CreateTsConfig { .. } => "CREATE TEXT SEARCH CONFIGURATION",
+            CreateType { .. } => "CREATE TYPE",
+            AlterTypeSet { .. } => "ALTER TYPE",
             AlterTsConfig { .. } | MapTsConfig { .. } => "ALTER TEXT SEARCH CONFIGURATION",
             DropTsConfig { .. } => "DROP TEXT SEARCH CONFIGURATION",
             CreateOperator { .. } => "CREATE OPERATOR",

@@ -74,7 +74,7 @@ fn def_items(b: &mut Binder, defs: &[DefElem]) -> Result<Vec<DefItem>> {
             Some(DefArg::String(s)) => Some(DefVal::Str(s.clone())),
             Some(DefArg::Keyword(k)) => Some(DefVal::Str(k.clone())),
         };
-        out.push(DefItem { name: d.name.clone(), value });
+        out.push(DefItem { name: d.name.clone(), value, pos: d.pos });
     }
     Ok(out)
 }
@@ -212,6 +212,22 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }).collect();
             Ok(ext(ExtDdl::CreateTsConfig { name, defs }))
         }
+        ExtStmt::CreateType { name, body } => {
+            let definition = match body {
+                CreateTypeBody::Listed(rep) => return super::ddl_objects::bind_create_type(b, name, Some(rep)),
+                CreateTypeBody::Shell => TypeDefinition::Shell,
+                CreateTypeBody::Base(defs) => TypeDefinition::Base(def_items(b, defs)?),
+                CreateTypeBody::Range(defs) => TypeDefinition::Range(def_items(b, defs)?),
+            };
+            Ok(ext(ExtDdl::CreateType { name: qname(b, name)?, definition }))
+        }
+        ExtStmt::AlterTypeSet { name, defs } => {
+            let n = qname(b, name)?;
+            let tn = TypeName { schema: n.schema, name: n.name, quoted: true, ..Default::default() };
+            let ty = pgarbor_types::names::resolve_type_name(b.env, &tn)?.oid;
+            Ok(ext(ExtDdl::AlterTypeSet { ty, defs: def_items(b, defs)? }))
+        }
+        ExtStmt::AlterTypeAttributes { name, actions } => super::ddl_alter::bind_alter_type_attributes(b, name, actions),
         ExtStmt::AlterTsConfig { name, action } => {
             Ok(ext(ExtDdl::AlterTsConfig { name: qname(b, name)?, action: alter_ext(b, action)? }))
         }

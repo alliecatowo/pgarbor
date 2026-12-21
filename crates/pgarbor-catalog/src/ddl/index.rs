@@ -438,7 +438,7 @@ fn find_default_btree(intype: Oid) -> Option<Oid> {
 /// PG `GetDefaultOpClass` for btree: exact default opclass of the (domain-stripped) type, else the
 /// pseudo-type opclass that the type binary-coerces to (enum, array, composite), else `varchar` ->
 /// `text_ops`.
-fn default_btree_opclass_in(env: &CatalogEnv, type_oid: Oid) -> Option<Oid> {
+pub(super) fn default_btree_opclass_in(env: &CatalogEnv, type_oid: Oid) -> Option<Oid> {
     let base = base_type_oid(env, type_oid);
     if let Some(oc) = find_default_btree(base) {
         return Some(oc);
@@ -450,8 +450,11 @@ fn default_btree_opclass_in(env: &CatalogEnv, type_oid: Oid) -> Option<Oid> {
         if info.elem != 0 {
             return find_default_btree(ANYARRAY);
         }
-        if info.typtype == b'c' {
-            return find_default_btree(ANYRECORD);
+        match info.typtype {
+            b'c' => return find_default_btree(ANYRECORD),
+            b'r' => return find_default_btree(pgarbor_types::oids::ANYRANGE),
+            b'm' => return find_default_btree(pgarbor_types::oids::ANYMULTIRANGE),
+            _ => {}
         }
     }
     if base == VARCHAR {
