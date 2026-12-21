@@ -114,7 +114,12 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
                     Some(rel_desc) => Ok(Some(format!("rule _RETURN on {rel_desc}"))),
                     None => Ok(None),
                 },
-                _ => Ok(None),
+                Some(_) => Ok(None),
+                None => match user_rule(snap, addr.oid) {
+                    Some((rel, rule)) => Ok(relation_description(env, rel.oid)?
+                        .map(|rel_desc| format!("rule {} on {rel_desc}", rule.name))),
+                    None => Ok(None),
+                },
             }
         }
         ObjClass::Trigger => match snap.trigger(addr.oid) {
@@ -174,7 +179,9 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Conversion => crate::ext::type_description_ext(env, addr).flatten(),
         ObjClass::Language => builtin::LANGUAGES.iter().find(|l| l.oid == addr.oid).map(|_| "language"),
         ObjClass::AccessMethod => builtin::ACCESS_METHODS.iter().find(|a| a.oid == addr.oid).map(|_| "access method"),
-        ObjClass::Rewrite => snap.relation(addr.oid).filter(|r| r.view.is_some()).map(|_| "rule"),
+        ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
+            || user_rule(snap, addr.oid).is_some())
+        .then_some("rule"),
         ObjClass::Trigger => snap.trigger(addr.oid).map(|_| "trigger"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };
@@ -182,6 +189,11 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// The user rule with OID `oid` and the relation that owns it.
+fn user_rule(snap: &crate::snapshot::CatalogSnapshot, oid: Oid) -> Option<(&crate::model::Relation, &crate::model::Rule)> {
+    snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == oid).map(|x| (r, x)))
+}
 
 /// `pg_class` kind of any relation-like OID (table, index, sequence, ...), if it exists.
 fn relation_kind(env: &CatalogEnv, oid: Oid) -> Option<RelKind> {

@@ -5547,6 +5547,18 @@ fn typed_literal_as_cast(toks: &[TokenWithSpan], applies: impl Fn(&str) -> bool)
     changed.then_some(out)
 }
 
+/// `RESET TIME ZONE` is `RESET timezone` (gram.y `generic_reset`), which sqlparser cannot read.
+fn reset_time_zone(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut out = toks.to_vec();
+    if word(0).as_deref() == Some("RESET") && word(1).as_deref() == Some("TIME") && word(2).as_deref() == Some("ZONE") {
+        out[sig[1]].token = Token::make_word("timezone", None);
+        out.remove(sig[2]);
+    }
+    out
+}
+
 /// Builtin types sqlparser has no typed-literal syntax for. It reads `inet '...'` as a column with a
 /// string alias, which parses, so these are rewritten before parsing ([`typed_literal_as_cast`]).
 fn is_alias_prone_type(name: &str) -> bool {
@@ -5750,6 +5762,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         None => (toks.to_vec(), None),
     };
     let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
+    let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks);
     let toks = mark_conflict_expressions(&toks, src)?;

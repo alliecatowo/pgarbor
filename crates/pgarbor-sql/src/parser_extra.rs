@@ -155,6 +155,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
             Known::LargeObject => parse_large_object(&mut cx),
         },
     }
@@ -223,6 +224,7 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    Rule,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
 }
@@ -251,13 +253,16 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["CREATE", "RULE"], Known::Rule),
+    (&["ALTER", "RULE"], Known::Rule),
+    (&["DROP", "RULE"], Known::Rule),
+    (&["COMMENT", "ON", "RULE"], Known::Rule),
     (&["COMMENT", "ON", "LARGE"], Known::LargeObject),
     (&["ALTER", "LARGE"], Known::LargeObject),
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "RULE"], "CREATE RULE"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
     (&["CREATE", "FOREIGN", "TABLE"], "CREATE FOREIGN TABLE"),
@@ -276,7 +281,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
     (&["ALTER", "DEFAULT", "PRIVILEGES"], "ALTER DEFAULT PRIVILEGES"),
-    (&["ALTER", "RULE"], "ALTER RULE"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -289,7 +293,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
-    (&["DROP", "RULE"], "DROP RULE"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
     (&["DROP", "FOREIGN", "TABLE"], "DROP FOREIGN TABLE"),
@@ -305,7 +308,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
     (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
-    (&["COMMENT", "ON", "RULE"], "COMMENT ON RULE"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
@@ -3128,14 +3130,6 @@ mod tests {
 
     #[test]
     fn unsupported_commands_keep_feature_text() {
-        assert_eq!(
-            ok("CREATE RULE r AS ON INSERT TO t DO INSTEAD NOTHING"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
-        assert_eq!(
-            ok("create or replace rule r as on insert to t do instead nothing"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
         assert_eq!(
             ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
             ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }

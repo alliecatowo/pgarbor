@@ -196,6 +196,8 @@ pub enum ExtraStatement {
     Ext(crate::ext_stmt::ExtStmt),
     /// Trigger and event-trigger statements (amendment triggers-01).
     Trigger(crate::trigger_stmt::TriggerStmt),
+    /// `CREATE | ALTER | DROP | COMMENT ON` RULE.
+    Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
     /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`.

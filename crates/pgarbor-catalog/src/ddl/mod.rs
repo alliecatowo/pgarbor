@@ -58,6 +58,7 @@ pub mod inherit;
 pub mod partitioned;
 pub mod policy;
 pub mod role;
+pub mod rule;
 pub mod schema;
 pub mod sequence;
 pub mod spec;

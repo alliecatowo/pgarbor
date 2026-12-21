@@ -210,6 +210,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         Parsed::Ast(ast) => bind_inner_statement(&mut b, &**ast, true)?,
         Parsed::Extra(extra) => bind_extra_statement(&mut b, extra)?,
     };
+    let statement = super::rule_rewrite::rewrite(&mut b, statement)?;
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices })
 }
@@ -304,6 +305,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
     match stmt {
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
+        ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
         }

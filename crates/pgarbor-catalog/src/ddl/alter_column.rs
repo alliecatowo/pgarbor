@@ -1032,6 +1032,9 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::alter_action_not_supported("RENAME", &old_name, kind_plural(kind)));
         }
         self.require_schema_create(ns)?;
+        if let Some(schema) = snap.namespace(ns) {
+            self.require_no_rule_names(super::rule::Renamed::Relation { schema: &schema.name, name: &old_name })?;
+        }
 
         if kind.has_rowtype() {
             // pg_class clash (42P07) and the rowtype name in pg_type (an auto array type is moved aside).

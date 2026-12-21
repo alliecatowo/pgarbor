@@ -313,12 +313,12 @@ fn series_timestamptz(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     ts_series(TsKind::TimestampTz, Some(zone), start, finish, step)
 }
 
-fn series_timestamptz_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
+fn series_timestamptz_at_zone(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     let start = ts_arg(args, 0)?;
     let finish = ts_arg(args, 1)?;
     let step = interval_arg(args, 2)?;
     let zone = match arg(args, 3)? {
-        Datum::Text(name) => interval_zone(name)?,
+        Datum::Text(name) => interval_zone(name, ctx)?,
         other => return Err(type_mismatch("text", other)),
     };
     ts_series(TsKind::TimestampTz, Some(zone), start, finish, step)

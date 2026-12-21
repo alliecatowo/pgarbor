@@ -507,6 +507,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::column_conflicts_with_system_column(new));
         }
 
+        self.require_no_rule_names(super::rule::Renamed::Column { table: rel, attnum })?;
+
         let idx = (attnum - 1) as usize;
         let new_name = new.to_string();
         self.update_relation(rel, move |r| {
