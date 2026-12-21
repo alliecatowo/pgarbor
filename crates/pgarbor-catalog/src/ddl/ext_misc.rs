@@ -27,18 +27,6 @@ fn typtype(env: &CatalogEnv, t: Oid) -> u8 {
     env.type_info(t).map(|i| i.typtype).unwrap_or(0)
 }
 
-/// `TypeNameToString`.
-fn tn_string(t: &pgarbor_types::names::TypeName) -> String {
-    let mut s = match &t.schema {
-        Some(sc) => format!("{sc}.{}", t.name),
-        None => t.name.clone(),
-    };
-    for _ in 0..t.array_dims {
-        s.push_str("[]");
-    }
-    s
-}
-
 /// Contrib extensions shipped in the reference container that PGArbor cannot provide.
 const CONTRIB_EXTENSIONS: &[&str] = &[
     "adminpack", "amcheck", "autoinc", "bloom", "btree_gin", "btree_gist", "citext", "cube", "dblink", "dict_int",
@@ -124,10 +112,10 @@ impl<'a> CatalogTxn<'a> {
         let t = resolve_tn(&env, target)?;
         let (st, tt) = (typtype(&env, s), typtype(&env, t));
         if st == b'p' {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("source data type {} is a pseudo-type", tn_string(source))));
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("source data type {} is a pseudo-type", source.grammar_text())));
         }
         if tt == b'p' {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", tn_string(target))));
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", target.grammar_text())));
         }
         self.require_cast_owner(s, t)?;
         if st == b'd' {
@@ -254,19 +242,20 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let Some(s) = resolve(source)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", tn_string(source))));
+            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", source.grammar_text())));
             return Ok(());
         };
         let Some(t) = resolve(target)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", tn_string(target))));
+            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", target.grammar_text())));
             return Ok(());
         };
         let Some(cast) = env.find_cast(s, t) else {
-            let (sn, tn) = (display_name(&env, s), display_name(&env, t));
             if if_exists {
+                let (sn, tn) = (source.grammar_text(), target.grammar_text());
                 self.notice(PgError::notice(format!("cast from type {sn} to type {tn} does not exist, skipping")));
                 return Ok(());
             }
+            let (sn, tn) = (display_name(&env, s), display_name(&env, t));
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("cast from type {sn} to type {tn} does not exist")));
         };
         let addr = ObjectAddress::new(ObjClass::Cast, cast.oid);

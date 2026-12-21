@@ -13,17 +13,18 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors, CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::{Datum, TypeEnv};
+use pgarbor_types::Datum;
 use sqlparser::ast::{Expr, Ident, ObjectName};
 
 use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
 use super::ddl_policy::named_relation;
 use super::expr::{bind_arg, bind_expr};
-use super::stored::{collect_dependencies, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW};
+use super::stored::{
+    collect_dependencies, store_expr_as, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW,
+};
 use super::types::check_database;
-use crate::deparse::expr::deparse_expr;
-use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
+use crate::deparse::ColumnNamer;
 use crate::diag::ExprClause;
 use crate::ir::{BoundExpr, BoundStatement, ColumnRef, ExprKind, OuterRef, RowExpr, TriggerCommand};
 use crate::parser::parse_expr_text;
@@ -427,14 +428,7 @@ impl ColumnNamer for ConditionNamer<'_> {
     }
 }
 
-fn condition_text(env: &CatalogEnv, bound: &BoundExpr, names: &[String]) -> Result<String> {
-    let namer = ConditionNamer { names };
-    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts: DeparseOptions::default() };
-    deparse_expr(&ctx, bound)
-}
-
 fn store_condition(b: &Binder, rel: &Relation, bound: &BoundExpr, names: &[String]) -> Result<StoredExpr> {
-    let sql = condition_text(b.env, bound, names)?;
     // Both rows are rows of the one table, which is what the dependencies are about.
     let one_row = bound.clone().transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
         if let ExprKind::Column(c) = &mut e.kind {
@@ -443,7 +437,7 @@ fn store_condition(b: &Binder, rel: &Relation, bound: &BoundExpr, names: &[Strin
         Ok(e)
     })?;
     let depends_on = collect_dependencies(b, &one_row, Some(rel.oid))?;
-    Ok(StoredExpr { sql, bound: None, depends_on })
+    Ok(StoredExpr { depends_on, ..store_expr_as(b, bound, None, &ConditionNamer { names })? })
 }
 
 /// Bind stored WHEN text and print it again with the catalog's current names. `renamed` is the old name
@@ -451,15 +445,16 @@ fn store_condition(b: &Binder, rel: &Relation, bound: &BoundExpr, names: &[Strin
 pub(crate) fn reprint_condition(b: &mut Binder, sql: &str, rel: &Relation, renamed: Option<(i16, &str)>) -> Result<String> {
     let ast = parse_expr_text(sql)?;
     let bound = with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context()))?;
-    condition_text(b.env, &bound, &column_names(rel))
+    Ok(store_expr_as(b, &bound, None, &ConditionNamer { names: &column_names(rel) })?.sql)
 }
 
 /// Bind stored WHEN text for evaluation. The result reads one input row: the columns of the old row,
 /// then those of the new row, both in attnum order.
-pub fn bind_trigger_condition(b: &mut Binder, sql: &str, rel_oid: Oid) -> Result<BoundExpr> {
+pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     let env = b.env;
+    let _casts = env.enter_stored_casts(&stored.casts);
     let rel = relation(env, rel_oid)?;
-    let ast = parse_expr_text(sql)?;
+    let ast = parse_expr_text(&stored.sql)?;
     let bound = with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?;
     let width = rel.columns.len();
     // Triggers get no value for a VIRTUAL column, so a condition computes it from the row.

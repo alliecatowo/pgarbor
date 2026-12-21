@@ -45,7 +45,7 @@
 //! * `PREPARE` needs the raw text of the statement (`pg_prepared_statements.statement`). It is kept in
 //!   `Binder::scratch` by [`bind_statement`] under [`STMT_TEXT_KEY`].
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result};
 use sqlparser::ast::Statement;
 
 use super::context::{BindContext, BindOutput, Binder};
@@ -378,6 +378,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
         }
+        ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
     }
 }
