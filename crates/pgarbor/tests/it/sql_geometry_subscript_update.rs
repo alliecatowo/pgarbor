@@ -1,7 +1,7 @@
 //! `UPDATE .. SET col[i] = value` on the fixed-length geometric types. Expected values and SQLSTATEs
 //! were observed on PostgreSQL 18.6.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;

@@ -1,7 +1,7 @@
 //! `set_config('role', ..)`, `SET role` inside functions and stored `role` settings behave like
 //! `SET ROLE`: membership is checked and the privileges really change.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;

@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use support::*;
 
@@ -66,15 +66,25 @@ fn separate_process_reads_committed_sql_file() {
         seed(&mut session(&db, "main"));
         db.close().unwrap();
     }
-    let status = {
+    // The libtest filter is this test's path inside the binary (module_path without the crate).
+    let module = module_path!().split_once("::").expect("test module").1;
+    let filter = format!("{module}::separate_process_reads_committed_sql_file");
+    let output = {
         let _spawn = SPAWN_GUARD.write().unwrap_or_else(|e| e.into_inner());
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "separate_process_reads_committed_sql_file", "--nocapture"])
+            .args(["--exact", &filter, "--nocapture"])
             .env(CHILD, &path)
-            .status()
+            .output()
             .expect("spawn reopen child")
     };
-    assert!(status.success(), "reopen process failed: {status}");
+    // A filter that matches nothing exits 0, so require that the child really ran the test.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "reopen process failed: {}\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

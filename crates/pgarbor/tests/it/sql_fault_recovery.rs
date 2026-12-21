@@ -1,5 +1,5 @@
 //! SQL-level durability checks against deterministic simulated disk failures.
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use pgarbor_fault::{CrashMode, DiskImage, FaultKind, FaultPlan, FaultVfs, OpKind};
 use pgarbor_types::Datum;

@@ -1,6 +1,6 @@
 //! Materialized view refresh keeps the objects its definition was created with (#93) and runs with
 //! `search_path = pg_catalog, pg_temp` (#85).
-mod support;
+use crate::support;
 use pgarbor::{Database, Session};
 use support::*;
 

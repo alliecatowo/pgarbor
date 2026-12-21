@@ -1,6 +1,6 @@
 //! View and base table defaults on writes through an updatable view (issue #75).
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;

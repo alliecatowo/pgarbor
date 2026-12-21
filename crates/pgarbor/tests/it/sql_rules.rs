@@ -1,5 +1,5 @@
 //! Rewrite rules beyond the recorded cases: rule-taking views, renames, and views over views.
-mod support;
+use crate::support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
