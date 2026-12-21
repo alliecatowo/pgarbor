@@ -198,27 +198,10 @@ pub fn output_columns(q: &BoundQuery) -> Vec<ColumnDesc> {
 /// Result columns of a DML / CTAS statement (`Plan::output`).
 fn dml_output(stmt: &BoundStatement) -> Vec<ColumnDesc> {
     match stmt {
-        BoundStatement::Insert(ins) => returning_columns(&ins.returning, ins.target.oid, 1),
-        BoundStatement::Update(upd) => returning_columns(&upd.returning, upd.target.oid, upd.target_rt),
-        BoundStatement::Delete(del) => returning_columns(&del.returning, del.target.oid, del.target_rt),
-        BoundStatement::Merge(m) => m
-            .returning
-            .iter()
-            .filter(|e| !e.junk)
-            .map(|e| {
-                let (table_oid, column_attnum) = match &e.expr.kind {
-                    ExprKind::Column(c)
-                        if c.levels_up == 0
-                            && (c.rt_index == m.target_rt || c.rt_index == m.old_rt || c.rt_index == m.new_rt)
-                            && c.attnum > 0 =>
-                    {
-                        (m.target.oid, c.attnum)
-                    }
-                    _ => (0, 0),
-                };
-                ColumnDesc { name: e.name.clone(), type_id: e.expr.ty, table_oid, column_attnum }
-            })
-            .collect(),
+        BoundStatement::Insert(ins) => returning_columns(&ins.returning),
+        BoundStatement::Update(upd) => returning_columns(&upd.returning),
+        BoundStatement::Delete(del) => returning_columns(&del.returning),
+        BoundStatement::Merge(m) => returning_columns(&m.returning),
         BoundStatement::CreateTableAs(ctas) => ctas
             .table
             .columns
@@ -229,17 +212,16 @@ fn dml_output(stmt: &BoundStatement) -> Vec<ColumnDesc> {
     }
 }
 
-/// RETURNING columns: plain references to the target table report its OID and attnum.
-fn returning_columns(entries: &[TargetEntry], table: Oid, target_rt: u32) -> Vec<ColumnDesc> {
+/// RETURNING columns report the table column the binder traced them to, as query outputs do.
+fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
     entries
         .iter()
         .filter(|e| !e.junk)
-        .map(|e| {
-            let (table_oid, column_attnum) = match &e.expr.kind {
-                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == target_rt && c.attnum > 0 => (table, c.attnum),
-                _ => (0, 0),
-            };
-            ColumnDesc { name: e.name.clone(), type_id: e.expr.ty, table_oid, column_attnum }
+        .map(|e| ColumnDesc {
+            name: e.name.clone(),
+            type_id: e.expr.ty,
+            table_oid: e.origin.map(|o| o.table).unwrap_or(0),
+            column_attnum: e.origin.map(|o| o.attnum).unwrap_or(0),
         })
         .collect()
 }

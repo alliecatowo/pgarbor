@@ -59,7 +59,7 @@ pub fn update_one(
     policy: &EpqPolicy,
     input: &[Datum],
     rowid: u64,
-) -> Result<Option<Vec<Datum>>> {
+) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let n = td.ncols();
     let assigned = assigned_attnums(spec);
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
@@ -109,7 +109,7 @@ pub fn update_one(
     };
     let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
     let stored = store_update(ex, td, rowid, &old_row, new_row, modified)?;
-    Ok(Some(stored))
+    Ok(Some((old_row, stored)))
 }
 
 pub fn build_new_row(

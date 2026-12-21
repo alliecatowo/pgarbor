@@ -59,6 +59,7 @@ pub mod params;
 pub mod rls;
 pub mod plhook;
 pub mod scope;
+pub mod returning;
 pub mod select;
 pub mod setop;
 pub mod stored;
