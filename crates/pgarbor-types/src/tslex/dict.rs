@@ -172,43 +172,90 @@ fn stop_words(name: &str) -> Result<BTreeSet<String>> {
     Ok(text.lines().filter_map(|line| line.split_whitespace().next()).map(lower).collect())
 }
 
-use frostem::Algorithm;
+/// The stemming algorithm of a `language`. PostgreSQL 18 carries Snowball of the 2.2 era.
+/// `rust-stemmers` reproduces it exactly for the languages Snowball has revised since; `frostem`
+/// (current Snowball) covers the rest, with [`stem`] undoing its revisions.
+#[derive(Clone, Copy)]
+pub enum Algorithm {
+    Old(rust_stemmers::Algorithm),
+    New(frostem::Algorithm),
+}
+
+impl std::fmt::Debug for Algorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Algorithm")
+    }
+}
 
 fn algorithm(language: &str) -> Option<Algorithm> {
+    use frostem::Algorithm as N;
+    use rust_stemmers::Algorithm as O;
+    use Algorithm::{New, Old};
     const LANGUAGES: &[(&str, Algorithm)] = &[
-        ("arabic", Algorithm::Arabic),
-        ("armenian", Algorithm::Armenian),
-        ("basque", Algorithm::Basque),
-        ("catalan", Algorithm::Catalan),
-        ("danish", Algorithm::Danish),
+        ("arabic", Old(O::Arabic)),
+        ("armenian", New(N::Armenian)),
+        ("basque", New(N::Basque)),
+        ("catalan", New(N::Catalan)),
+        ("danish", Old(O::Danish)),
         // PostgreSQL 18's "dutch" is the Porter-style stemmer upstream has since renamed.
-        ("dutch", Algorithm::DutchPorter),
-        ("english", Algorithm::English),
-        ("estonian", Algorithm::Estonian),
-        ("finnish", Algorithm::Finnish),
-        ("french", Algorithm::French),
-        ("german", Algorithm::German),
-        ("greek", Algorithm::Greek),
-        ("hindi", Algorithm::Hindi),
-        ("hungarian", Algorithm::Hungarian),
-        ("indonesian", Algorithm::Indonesian),
-        ("irish", Algorithm::Irish),
-        ("italian", Algorithm::Italian),
-        ("lithuanian", Algorithm::Lithuanian),
-        ("nepali", Algorithm::Nepali),
-        ("norwegian", Algorithm::Norwegian),
-        ("porter", Algorithm::Porter),
-        ("portuguese", Algorithm::Portuguese),
-        ("romanian", Algorithm::Romanian),
-        ("russian", Algorithm::Russian),
-        ("serbian", Algorithm::Serbian),
-        ("spanish", Algorithm::Spanish),
-        ("swedish", Algorithm::Swedish),
-        ("tamil", Algorithm::Tamil),
-        ("turkish", Algorithm::Turkish),
-        ("yiddish", Algorithm::Yiddish),
+        ("dutch", New(N::DutchPorter)),
+        ("english", Old(O::English)),
+        ("estonian", New(N::Estonian)),
+        ("finnish", Old(O::Finnish)),
+        ("french", New(N::French)),
+        ("german", New(N::German)),
+        ("greek", Old(O::Greek)),
+        ("hindi", New(N::Hindi)),
+        ("hungarian", New(N::Hungarian)),
+        ("indonesian", New(N::Indonesian)),
+        ("irish", New(N::Irish)),
+        ("italian", New(N::Italian)),
+        ("lithuanian", New(N::Lithuanian)),
+        ("nepali", New(N::Nepali)),
+        ("norwegian", Old(O::Norwegian)),
+        ("porter", New(N::Porter)),
+        ("portuguese", New(N::Portuguese)),
+        ("romanian", New(N::Romanian)),
+        ("russian", New(N::Russian)),
+        ("serbian", New(N::Serbian)),
+        ("spanish", New(N::Spanish)),
+        ("swedish", Old(O::Swedish)),
+        ("tamil", Old(O::Tamil)),
+        ("turkish", New(N::Turkish)),
+        ("yiddish", New(N::Yiddish)),
     ];
     LANGUAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)).map(|(_, a)| *a)
+}
+
+/// Stem a lower-cased word. An empty stem leaves the word as it was.
+fn stem(algorithm: Algorithm, word: &str) -> String {
+    let stemmed = match algorithm {
+        Algorithm::Old(old) => rust_stemmers::Stemmer::create(old).stem(word).into_owned(),
+        Algorithm::New(new) => {
+            let stemmer = frostem::Stemmer::new(new);
+            match new {
+                // Newer German removes an "et" ending. A trailing "q" matches no suffix, so
+                // stemming with it applies only the spelling normalization.
+                frostem::Algorithm::German if word.ends_with("et") => {
+                    let mut out = stemmer.stem(&format!("{word}q")).into_owned();
+                    out.pop();
+                    out
+                }
+                // PostgreSQL drops an apostrophe and what follows before stemming, and leaves
+                // a word that starts with one alone.
+                frostem::Algorithm::Turkish if word.contains('\'') => match word.split_once('\'') {
+                    Some((head, _)) if !head.is_empty() => stemmer.stem(head).into_owned(),
+                    _ => String::new(),
+                },
+                _ => stemmer.stem(word).into_owned(),
+            }
+        }
+    };
+    if stemmed.is_empty() {
+        word.to_owned()
+    } else {
+        stemmed
+    }
 }
 
 /// An initialized dictionary.
@@ -344,7 +391,7 @@ impl Dictionary {
                 } else if word.is_empty() || stop.contains(&word) {
                     Some(Vec::new())
                 } else {
-                    Some(vec![Lexeme::new(frostem::Stemmer::new(*algorithm).stem(&word))])
+                    Some(vec![Lexeme::new(stem(*algorithm, &word))])
                 }
             }
             Dictionary::Synonym { words, case_sensitive } => {
