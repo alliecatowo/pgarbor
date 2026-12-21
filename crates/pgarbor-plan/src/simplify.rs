@@ -443,11 +443,11 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         Datum::Array(a) => a,
         _ => return Ok(None),
     };
-    if lv.is_null() && s.op.strict {
-        return Ok(Some(Datum::Null));
-    }
     if arr.items.is_empty() {
         return Ok(Some(Datum::Bool(!s.use_or)));
+    }
+    if lv.is_null() && s.op.strict {
+        return Ok(Some(Datum::Null));
     }
     let h = match scalar_handle(s.op.proc) {
         Some(h) => h,
@@ -815,6 +815,39 @@ mod tests {
     fn folds_int_arithmetic() -> Result<()> {
         let out = simplify(binop("+", int(1), int(2), TypeId::INT4))?;
         assert_eq!(out, int(3));
+        Ok(())
+    }
+
+    #[test]
+    fn folds_null_scalar_any_all() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let op = find_op(">=", TypeId::INT4, TypeId::INT4);
+        let array = |items| -> Result<Datum> {
+            Ok(Datum::Array(Box::new(subscript::construct(TypeId::INT4.oid, items, false)?)))
+        };
+        let empty = array(vec![])?;
+        let nonempty = array(vec![Datum::Int4(1)])?;
+        for use_or in [true, false] {
+            for (right, expected) in [
+                (empty.clone(), Datum::Bool(!use_or)),
+                (nonempty.clone(), Datum::Null),
+                (Datum::Null, Datum::Null),
+            ] {
+                let expr = BoundExpr::new(
+                    ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
+                        op: op.clone(),
+                        use_or,
+                        left: BoundExpr::null(TypeId::INT4),
+                        right: BoundExpr::constant(right, TypeId::INT4_ARRAY),
+                    })),
+                    TypeId::BOOL,
+                );
+                assert_eq!(
+                    simplify_with(&env, expr, None)?,
+                    BoundExpr::constant(expected, TypeId::BOOL),
+                );
+            }
+        }
         Ok(())
     }
 

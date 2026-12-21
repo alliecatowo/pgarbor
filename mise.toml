@@ -1,4 +1,4 @@
 [tools]
 pnpm = "latest"
-rust = "latest"
+rust = "stable"
 uv = "latest"

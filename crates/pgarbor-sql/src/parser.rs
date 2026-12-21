@@ -4345,6 +4345,62 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
+
+/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects multiplication.
+/// Use a regex token to reach that parser and carry the original operator and its location to
+/// the scalar-array binder in a marked tuple.
+fn mark_quantified_multiply(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut open = Vec::new();
+    let mut marked_paren = None;
+    for (i, t) in toks.iter().enumerate() {
+        match t.token {
+            Token::Mul => {
+                if let Some(paren) = next_significant(toks, i + 1)
+                    .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
+                    .and_then(|j| next_significant(toks, j + 1))
+                    .filter(|&j| matches!(toks[j].token, Token::LParen))
+                {
+                    // Leave quantified subqueries on the existing parser path.
+                    let mut rhs = next_significant(toks, paren + 1);
+                    while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
+                        rhs = next_significant(toks, j + 1);
+                    }
+                    if rhs.is_some_and(|j| {
+                        !matches!(toks[j].token, Token::RParen | Token::EOF)
+                            && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+                    }) {
+                        marked_paren = Some((paren, t.span));
+                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                        continue;
+                    }
+                }
+            }
+            Token::LParen => {
+                let marker_span = marked_paren.filter(|&(paren, _)| paren == i).map(|(_, span)| span);
+                open.push(marker_span.is_some());
+                if let Some(span) = marker_span {
+                    marked_paren = None;
+                    out.push(t.clone());
+                    out.push(TokenWithSpan::new(Token::LParen, t.span));
+                    out.push(marker_word(QUANTIFIED_MULTIPLY_MARKER, span));
+                    out.push(TokenWithSpan::new(Token::Comma, t.span));
+                    continue;
+                }
+            }
+            Token::RParen => {
+                if open.pop() == Some(true) {
+                    out.push(TokenWithSpan::new(Token::RParen, t.span));
+                }
+            }
+            _ => {}
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
 /// For `GENERATED ALWAYS AS (` starting at token `i`, the index of the `)` closing that parenthesis.
 fn generated_expr_close(toks: &[TokenWithSpan], i: usize) -> Option<usize> {
     let always = next_significant(toks, i + 1)?;
@@ -5784,6 +5840,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_array_constructor_subscript(&toks, src)?;
     reject_constraint_storage_params(&toks, src)?;
     let toks = values_quantified_operand(&toks);
+    let toks = mark_quantified_multiply(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
     reject_table_command_clauses(&toks, src)?;
@@ -5897,6 +5954,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
+    let tokens = mark_quantified_multiply(&tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let expr = parser.parse_expr().map_err(|_| fail())?;
     if !matches!(parser.peek_token().token, Token::EOF) {

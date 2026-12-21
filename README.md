@@ -113,6 +113,14 @@ python3 -m http.server -d demo/web 8000            # then open http://localhost:
 
 ## How compatibility is verified
 
+Container commands used by the parity harness and `scripts/cloud-setup.sh` select the same
+provider policy: `PGARBOR_CONTAINER_RUNTIME` explicitly selects `docker`, `podman`, or a
+PATH-resolvable compatible executable and must have a reachable engine. Without an override,
+the harness probes Docker first and then Podman, choosing the first usable engine. Missing
+executables and installed but unavailable engines produce distinct errors. The selected provider
+is cached for the harness process so startup, readiness, execution, logs, and cleanup stay on
+one engine.
+
 `harness/` is a Python verification harness (run with `uv`):
 
 - `tests/cases/` holds about 5,800 differential test cases, authored from the PostgreSQL 18 docs
@@ -132,7 +140,7 @@ python3 -m http.server -d demo/web 8000            # then open http://localhost:
 
 ```sh
 cd harness
-uv run python -m pgarbor_harness oracle up      # start the pinned PG18 oracle (podman)
+uv run python -m pgarbor_harness oracle up      # start the pinned PG18 oracle (Docker preferred)
 uv run python -m pgarbor_harness cases validate
 uv run pytest -q
 cargo test --workspace                          # from the repo root
