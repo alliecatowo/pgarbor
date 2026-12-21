@@ -202,6 +202,17 @@ pub struct Extension {
     pub requires: Vec<Oid>,
 }
 
+/// A text-search configuration and its ordered dictionary chains, keyed by parser token ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsConfig {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub parser: Oid,
+    pub mappings: std::collections::BTreeMap<i32, Vec<Oid>>,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -213,6 +224,7 @@ pub enum ExtObject {
     Conversion(Conversion),
     Collation(Collation),
     Extension(Extension),
+    TsConfig(TsConfig),
 }
 
 impl ExtObject {
@@ -227,6 +239,7 @@ impl ExtObject {
             ExtObject::Conversion(c) => c.oid,
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
+            ExtObject::TsConfig(c) => c.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

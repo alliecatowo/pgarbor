@@ -47,6 +47,8 @@ pub enum StmtFamily {
     CreateDomain,
     /// CREATE FUNCTION / PROCEDURE
     CreateFunction,
+    CreateTrigger,
+    DropTrigger,
     /// CREATE INDEX
     CreateIndex,
     /// CREATE ROLE / USER
@@ -197,8 +199,8 @@ pub fn classify(stmt: &Statement) -> StmtClass {
         Statement::DropOperatorFamily { .. } => StmtClass::Unsupported("DROP OPERATOR FAMILY"),
         Statement::DropOperatorClass { .. } => StmtClass::Unsupported("DROP OPERATOR CLASS"),
         Statement::Fetch { .. } => StmtClass::Unsupported("FETCH (cursors)"),
-        Statement::CreateTrigger { .. } => StmtClass::Unsupported("CREATE TRIGGER"),
-        Statement::DropTrigger { .. } => StmtClass::Unsupported("DROP TRIGGER"),
+        Statement::CreateTrigger { .. } => StmtClass::Handled(StmtFamily::CreateTrigger),
+        Statement::DropTrigger { .. } => StmtClass::Handled(StmtFamily::DropTrigger),
         Statement::Merge { .. } => StmtClass::Handled(StmtFamily::Merge),
         // Syntax of other database systems: PostgreSQL itself reports 42601
         Statement::Msck { .. } => StmtClass::NotPostgres,

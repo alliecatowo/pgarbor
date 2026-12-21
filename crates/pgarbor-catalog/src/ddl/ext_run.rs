@@ -12,6 +12,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn run_ext(&mut self, stmt: &ExtDdl) -> Result<()> {
         use ExtDdl::*;
         match stmt {
+            CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
+            AlterTsConfig { name, action } => self.alter_ts_config(name, action),
+            MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
+            DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
             CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
             AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
             AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),

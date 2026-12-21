@@ -266,3 +266,88 @@ mod tests {
         }
     }
 }
+
+pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
+    if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
+        || f.language != crate::plfunc::LANG_PLPGSQL || f.retset || !f.args.is_empty()
+        || f.security_definer || !f.config.is_empty()
+    {
+        return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
+    }
+    Ok(())
+}
+
+fn lock_trigger_table(cx: &mut ExecContext, relation: Oid, mode: pgarbor_core::locks::LockMode) -> Result<()> {
+    if !cx.txn.lock_relation(relation, mode, pgarbor_core::WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&relation.to_string()));
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_create_trigger(cx: &mut ExecContext, spec: &pgarbor_catalog::model::object::Trigger) -> Result<ExecResult> {
+    use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+    use pgarbor_catalog::model::{acl_mode, CatalogObject, RelKind};
+
+    lock_trigger_table(cx, spec.relation, pgarbor_core::locks::LockMode::ShareRowExclusive)?;
+    ddl_command(cx, "CREATE TRIGGER", |ddl| {
+        let env = ddl.env()?;
+        let snap = env.snapshot();
+        let rel = snap.relation(spec.relation).ok_or_else(|| PgError::internal("trigger relation disappeared"))?;
+        if rel.kind != RelKind::Table || rel.partition_of.is_some() || !rel.inherits.is_empty()
+            || snap.user_relations().any(|r| r.inherits.contains(&rel.oid))
+            || !snap.data().relations.contains_key(&rel.oid)
+            || rel.columns.iter().any(|c| c.generated.is_some())
+        {
+            return Err(PgError::unimplemented("EXE-35", "CREATE TRIGGER target relation"));
+        }
+        let f = snap.function(spec.function).ok_or_else(|| PgError::unimplemented("EXE-35", "built-in trigger function"))?;
+        validate_trigger_function(f)?;
+        let graph = RoleGraph::build(snap, env.database())?;
+        let user = env.current_user();
+        let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
+        if !has_privilege(&graph, user, rel.owner, &acl, acl_mode::TRIGGER)? {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for table {}", rel.name)));
+        }
+        let acl = effective_acl(AclObject::Function, f.owner, f.acl.as_ref())?;
+        if !has_privilege(&graph, user, f.owner, &acl, acl_mode::EXECUTE)? {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for function {}", f.name)));
+        }
+        if snap.data().triggers.values().any(|t| t.relation == spec.relation && t.name == spec.name) {
+            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
+                "trigger \"{}\" for relation \"{}\" already exists", spec.name, rel.name
+            )));
+        }
+        let mut trigger = spec.clone();
+        trigger.oid = ddl.new_oid()?;
+        ddl.put(CatalogObject::Trigger(trigger))
+    })
+}
+
+pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, table: &str, name: &str, if_exists: bool) -> Result<ExecResult> {
+    use pgarbor_catalog::model::{ObjClass, ObjKind};
+    if let Some(oid) = relation {
+        lock_trigger_table(cx, oid, pgarbor_core::locks::LockMode::AccessExclusive)?;
+    }
+    ddl_command(cx, "DROP TRIGGER", |ddl| {
+        let Some(relation) = relation else {
+            ddl.notice(PgError::notice(format!("relation \"{table}\" does not exist, skipping")));
+            return Ok(());
+        };
+        ddl.require_owner(&ObjectAddress::new(ObjClass::Relation, relation))?;
+        let rel = ddl.data().relations.get(&relation)
+            .ok_or_else(|| PgError::unimplemented("EXE-35", "DROP TRIGGER target relation"))?;
+        let trigger = ddl.data().triggers.values().find(|t| t.relation == relation && t.name == name);
+        match trigger {
+            Some(t) => ddl.remove(ObjKind::Trigger, t.oid),
+            None => {
+                let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
+                if if_exists {
+                    ddl.notice(PgError::notice(format!("{msg}, skipping")));
+                    Ok(())
+                } else {
+                    Err(PgError::new(SqlState::UNDEFINED_OBJECT, msg))
+                }
+            }
+        }
+    })
+}

@@ -61,5 +61,6 @@ pub mod schema;
 pub mod sequence;
 pub mod spec;
 pub mod table;
+pub mod text_search;
 pub mod typedef;
 pub mod view;

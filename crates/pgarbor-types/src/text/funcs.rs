@@ -632,7 +632,7 @@ fn text_starts_with(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// Simple (one-to-one) lowercase mapping, as PG's builtin provider uses for C.UTF-8.
-fn simple_lower(c: char) -> char {
+pub(super) fn simple_lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 

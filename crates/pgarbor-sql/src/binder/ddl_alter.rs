@@ -756,7 +756,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
             }
             ColumnOption::Collation(cname) => {
                 let qn = qualify(b, cname)?;
-                let coll = b.env.collation_oid(qn.schema_str(), &qn.name)?;
+                let pos = super::expr::collate_keyword_before(b.src, cname).or(qn.pos);
+                let coll = b.env.collation_oid(qn.schema_str(), &qn.name)
+                    .map_err(|e| diag::with_position(e, pos))?;
                 let info = pgarbor_types::registry::type_info(b.env as &dyn TypeEnv, type_id.oid)?;
                 if info.collation == 0 {
                     return Err(diag::with_position(
@@ -767,7 +769,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                                 b.type_name(type_id)
                             ),
                         ),
-                        super::expr::collate_keyword_before(b.src, cname),
+                        pos,
                     ));
                 }
                 spec.collation = Some(coll);
