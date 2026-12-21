@@ -75,8 +75,20 @@ pub enum SubPlanCache {
     Value(Datum),
     /// Rows of an ANY/ALL sub-plan (first column(s)), for NULL-aware three-valued evaluation.
     Rows(Rc<Vec<Row>>),
-    /// Hash set of the encoded non-NULL test keys (`encode_key` bytes) plus "set contained a NULL".
-    Hashed { keys: Rc<std::collections::HashSet<Vec<u8>>>, has_null: bool },
+    /// The encoded sub-plan rows of a hashed ANY sub-plan (PG `hashtable` and `hashnulls`).
+    Hashed(Rc<HashedRows>),
+}
+
+/// One encoded sub-plan row: `encode_key` bytes per column, `None` for NULL.
+pub type EncodedRow = Vec<Option<Vec<u8>>>;
+
+/// Distinct rows of a hashed ANY sub-plan, encoded column by column.
+#[derive(Clone, Debug, Default)]
+pub struct HashedRows {
+    /// Rows without a NULL: the only ones that can make the test TRUE.
+    pub full: std::collections::HashSet<EncodedRow>,
+    /// Rows holding a NULL: they can only make the test NULL.
+    pub partial: std::collections::HashSet<EncodedRow>,
 }
 
 /// Runtime form of one `SubPlanDef`.

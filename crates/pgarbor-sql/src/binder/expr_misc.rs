@@ -230,17 +230,6 @@ pub fn bind_row(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr
     row_from_args(b, bound)
 }
 
-/// A `ROW` constructor whose unknown-typed fields stay unknown (row-wise comparisons resolve each
-/// field pair like any other operator call; callers that keep the row as a value must resolve it).
-pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
-    for e in elems {
-        args.push(bind_arg(b, e, ec)?.expr);
-    }
-    let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
-}
-
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());

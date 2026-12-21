@@ -178,6 +178,39 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 colid(&sig, start, src)?;
             }
         }
+        "CREATE" | "ALTER" | "DROP" if word(1) == "POLICY" => {
+            let start = if word(2) == "IF" && word(3) == "EXISTS" { 4 } else { 2 };
+            colid(&sig, start, src)?;
+        }
+        "DEALLOCATE" => {
+            let start = if word(1) == "PREPARE" && !matches!(sig.get(2).map(|t| &t.token), Some(Token::EOF)) { 2 } else { 1 };
+            if word(start) != "ALL" {
+                colid(&sig, start, src)?;
+            }
+        }
+        "SET" => {
+            // `SET [SESSION | LOCAL] {SESSION AUTHORIZATION {name | DEFAULT} | ROLE name}` with
+            // `name: NonReservedWord_or_Sconst`. `SET role = ..` and `SET role TO ..` are `var_name` forms.
+            let scope = usize::from(word(1) == "LOCAL" || (word(1) == "SESSION" && word(2) != "AUTHORIZATION"));
+            let (value, default_ok) = match (word(scope + 1).as_str(), word(scope + 2).as_str()) {
+                ("SESSION", "AUTHORIZATION") => (scope + 3, true),
+                ("ROLE", next) if next != "TO" => (scope + 2, false),
+                _ => return Ok(()),
+            };
+            let ok = match sig.get(value).map(|t| &t.token) {
+                Some(Token::Eq) => !default_ok,
+                Some(Token::Word(_)) => {
+                    let name = word(value).to_ascii_lowercase();
+                    (default_ok && name == "default") || !is_reserved(&name)
+                }
+                Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)) => true,
+                Some(_) => false,
+                None => true,
+            };
+            if !ok {
+                return Err(at_token(sig[value], src));
+            }
+        }
         "ALTER" if word(1) == "SCHEMA" => {
             let end = colid(&sig, 2, src)?;
             let next = word(end);

@@ -174,23 +174,42 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    let common = select_common_type(env, &oids_in, context)
+        .map_err(|e| diag::with_position(e, first_mismatch_pos(env, &args, context)))?;
     let typmod = select_common_typmod(&types_in, common)?;
-    verify_common_type(env, &oids_in, common, context)?;
+    for arg in &args {
+        verify_common_type(env, &[arg.ty().oid], common, context).map_err(|e| diag::with_position(e, arg.pos))?;
+    }
     let target = TypeId::new(common, typmod);
     let mut out = Vec::with_capacity(args.len());
     for arg in &args {
         match try_coerce(b, arg, target, CastContext::Implicit, CoercionForm::Implicit)? {
             Some(e) => out.push(e),
             None => {
-                return Err(PgError::new(
-                    SqlState::CANNOT_COERCE,
-                    format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::CANNOT_COERCE,
+                        format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                    ),
+                    arg.pos,
                 ))
             }
         }
     }
     Ok((out, target))
+}
+
+/// Position of the argument at which `select_common_type` gives up: the last one of the shortest
+/// failing prefix (PG scans the list left to right and reports the first argument that cannot match).
+fn first_mismatch_pos(env: &dyn TypeEnv, args: &[BoundArg], context: &str) -> Option<u32> {
+    let mut seen: Vec<Oid> = Vec::with_capacity(args.len());
+    for arg in args {
+        seen.push(arg.ty().oid);
+        if select_common_type(env, &seen, context).is_err() {
+            return arg.pos;
+        }
+    }
+    None
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare

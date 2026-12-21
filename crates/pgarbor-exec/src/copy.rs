@@ -996,7 +996,11 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
         .output
         .iter()
         .enumerate()
-        .map(|(i, d)| OutCol { idx: i, ty: d.type_id, force_quote: fmt.opts.force_quote_all })
+        .map(|(i, d)| {
+            // FORCE_QUOTE names the query's output columns by their 1-based position.
+            let force_quote = i16::try_from(i + 1).map_or(fmt.opts.force_quote_all, |attnum| fmt.force_quote(attnum));
+            OutCol { idx: i, ty: d.type_id, force_quote }
+        })
         .collect();
     let names: Vec<String> = plan.output.iter().map(|d| d.name.clone()).collect();
     let mut buf: Vec<u8> = Vec::new();

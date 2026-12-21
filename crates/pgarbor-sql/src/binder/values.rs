@@ -32,6 +32,8 @@ pub struct InsertTargetCol {
     pub attnum: i16,
     pub name: String,
     pub ty: TypeId,
+    /// Position of the name in the statement's column list; `None` for an implicit column.
+    pub pos: Option<u32>,
 }
 
 /// Bind a VALUES list. `insert_targets`: `Some` when this VALUES is an INSERT source (then rows must
@@ -152,7 +154,9 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
             return Err(diag::insert_too_many_expressions(pos));
         }
         if cells.len() < targets.len() {
-            return Err(diag::insert_too_many_columns(None));
+            // Position = first surplus target column.
+            let pos = targets.get(cells.len()).and_then(|t| t.pos);
+            return Err(diag::insert_too_many_columns(pos));
         }
         let mut out: Vec<BoundExpr> = Vec::with_capacity(cells.len());
         for (cell, target) in cells.into_iter().zip(targets.iter()) {
@@ -209,8 +213,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4 },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, pos: None },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, pos: None },
         ]
     }
 
