@@ -4,8 +4,9 @@
 set -euo pipefail
 C=${1:-pgarbor-oracle}
 OUT=${2:-contracts/reference/pg18}
+RT="$(python3 "$(dirname "$0")/../../scripts/container-runtime.py")"
 mkdir -p "$OUT"
-q(){ podman exec -i "$C" psql -U postgres -X -q -v ON_ERROR_STOP=1 -c "COPY ($2) TO STDOUT WITH (FORMAT csv, HEADER true)" > "$OUT/$1.csv"; echo "$1 $(wc -l < "$OUT/$1.csv")"; }
+q(){ "$RT" exec -i "$C" psql -U postgres -X -q -v ON_ERROR_STOP=1 -c "COPY ($2) TO STDOUT WITH (FORMAT csv, HEADER true)" > "$OUT/$1.csv"; echo "$1 $(wc -l < "$OUT/$1.csv")"; }
 q pg_type "select t.oid, t.typname, n.nspname, t.typlen, t.typbyval, t.typtype, t.typcategory, t.typispreferred, t.typdelim, t.typrelid, t.typelem, t.typarray, t.typinput::text, t.typoutput::text, t.typreceive::text, t.typsend::text, t.typalign, t.typstorage, t.typbasetype, t.typtypmod, t.typndims, t.typcollation from pg_type t join pg_namespace n on n.oid=t.typnamespace order by t.oid"
 q pg_proc "select p.oid, p.proname, n.nspname, p.prokind, p.prorettype, p.proretset, p.provolatile, p.proisstrict, p.pronargs, p.pronargdefaults, p.proargtypes::text, p.provariadic, p.prosrc, p.prolang from pg_proc p join pg_namespace n on n.oid=p.pronamespace order by p.oid"
 q pg_operator "select o.oid, o.oprname, o.oprkind, o.oprleft, o.oprright, o.oprresult, o.oprcom, o.oprnegate, o.oprcode::text, o.oprcode::oid as oprcode_oid, o.oprcanmerge, o.oprcanhash from pg_operator o order by o.oid"
@@ -23,4 +24,4 @@ q pg_roles "select oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreated
 q pg_database "select oid, datname, encoding, datlocprovider, datistemplate, datallowconn, datcollate, datctype, datlocale from pg_database order by oid"
 q pg_keywords "select word, catcode, barelabel, catdesc from pg_get_keywords() order by word"
 q pg_description_builtin "select d.objoid, d.classoid::regclass::text as classname, d.description from pg_description d where d.classoid in ('pg_proc'::regclass,'pg_type'::regclass,'pg_operator'::regclass) order by 2,1"
-podman exec -i "$C" psql -U postgres -X -Atc "select version()" > "$OUT/VERSION"
+"$RT" exec -i "$C" psql -U postgres -X -Atc "select version()" > "$OUT/VERSION"

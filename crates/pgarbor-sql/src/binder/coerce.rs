@@ -70,6 +70,31 @@ pub fn try_coerce(
         return coerce_unknown(b, arg, target, cctx, form);
     }
     check_row_arity(b, arg, target)?;
+    if arg.ty().oid == oids::RECORD {
+        if let ExprKind::Row(row) = &arg.expr.kind {
+            let env: &dyn TypeEnv = b.env;
+            let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
+            if env.type_info(composite.oid).is_some_and(|t| t.typtype == b'c') {
+                if let Some(fields) = env.composite_fields(composite.oid) {
+                    let mut args = Vec::with_capacity(fields.len());
+                    let mut names = Vec::with_capacity(fields.len());
+                    let mut source = row.args.iter();
+                    for field in fields.iter() {
+                        names.push(field.name.clone());
+                        if field.dropped {
+                            args.push(BoundExpr::null(field.type_id));
+                        } else {
+                            let value = source.next().ok_or_else(|| PgError::internal("record arity changed after validation"))?;
+                            let field_arg = BoundArg::new(value.clone(), arg.pos);
+                            args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
+                        }
+                    }
+                    let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names })), composite);
+                    return Ok(Some(if composite.oid != target.oid { wrap_domain(record, target, form) } else { record }));
+                }
+            }
+        }
+    }
     coerce_expr_to(b, &arg.expr, target, cctx, form)
 }
 
