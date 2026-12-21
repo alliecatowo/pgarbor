@@ -108,6 +108,8 @@ pub fn data_type_to_type_name(b: &mut Binder, dt: &DataType, pos: Option<u32>) -
             interval_range: fields.as_ref().map(interval_range_bits),
             ..TypeName::default()
         },
+        // `point '(1,2)'` literals; the catalog resolves the name like any other.
+        DataType::GeometricType(kind) => named(&kind.to_string(), Vec::new()),
         DataType::Bit(n) => named("bit", opt_mods(*n)),
         DataType::BitVarying(n) | DataType::VarBit(n) => named("bit varying", opt_mods(*n)),
         DataType::Custom(name, mods) => custom_type_name(b, name, mods, pos)?,

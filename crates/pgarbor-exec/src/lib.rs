@@ -2,8 +2,7 @@
 //! (ARCHITECTURE §10, seed tasks EXEC-01..17).
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-exec.md` for the design, formats and downstream usage and
-//! `contracts/leases/pgarbor-exec.json` for the implementation leases (EXE-01..). Amendment:
+//! `contracts/crates/pgarbor-exec.md` for the design, formats and downstream usage. Amendments:
 //! `contracts/amendments/pgarbor-exec-01-unique-null-entries.md`, `pgarbor-exec-02-upstream-requirements.md`.
 //!
 //! ## Flow
@@ -43,6 +42,7 @@ pub mod ddl_followup;
 pub mod ddl_objects;
 pub mod ddl_table;
 pub mod ddl_rewrite;
+pub mod rewritten;
 pub mod dml_conflict;
 pub mod dml_delete;
 pub mod dml_insert;
@@ -51,19 +51,23 @@ pub mod error;
 pub mod eval;
 pub mod eval_call;
 pub mod eval_cast;
-pub mod eval_srf;
+pub mod eval_json;
+mod eval_srf;
 pub mod exec_session;
 pub mod execute;
 pub mod explain_exec;
 pub mod fk;
 pub mod index_key;
+pub mod large_object;
 pub mod index_maint;
+pub mod index_method;
 pub mod memtxn;
 pub mod modify;
 pub mod partition;
 pub mod dml_inherit;
 pub mod node_agg;
 pub mod node_basic;
+pub mod node_bitmap;
 pub mod node_cte;
 pub mod node_func;
 pub mod node_hashjoin;

@@ -170,6 +170,10 @@ fn variant_type(d: &Datum) -> TypeId {
         Datum::Oid(_) => TypeId::OID,
         Datum::Char(_) => TypeId::CHAR,
         Datum::Record(_) => TypeId::RECORD,
+        Datum::Geo(geo) => TypeId::of(geo.type_oid()),
+        Datum::Inet(_) => TypeId::of(crate::oids::INET),
+        Datum::MacAddr(_) => TypeId::of(crate::oids::MACADDR),
+        Datum::MacAddr8(_) => TypeId::of(crate::oids::MACADDR8),
     }
 }
 
@@ -277,14 +281,14 @@ fn is_valid_json_number(s: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Appends `YYYY-MM-DD` (display year) and returns true when the date is BC.
-fn push_date(out: &mut String, year: i32, mon: i32, mday: i32) -> bool {
+pub(crate) fn push_date(out: &mut String, year: i32, mon: i32, mday: i32) -> bool {
     let (disp, bc) = if year > 0 { (year, false) } else { (1 - year, true) };
     out.push_str(&format!("{:04}-{:02}-{:02}", disp, mon, mday));
     bc
 }
 
 /// XSD zone suffix `+HH:MM` (`:SS` only when seconds are nonzero); `west` is seconds WEST of UTC.
-fn push_xsd_zone(out: &mut String, west: i32) {
+pub(crate) fn push_xsd_zone(out: &mut String, west: i32) {
     let east = west.wrapping_neg();
     out.push(if east >= 0 { '+' } else { '-' });
     let a = east.unsigned_abs();
@@ -295,7 +299,7 @@ fn push_xsd_zone(out: &mut String, west: i32) {
     }
 }
 
-fn xsd_tm(tm: &Tm, tz_west: Option<i32>) -> String {
+pub(crate) fn xsd_tm(tm: &Tm, tz_west: Option<i32>) -> String {
     let mut s = String::with_capacity(32);
     let bc = push_date(&mut s, tm.year, tm.mon, tm.mday);
     s.push('T');
@@ -618,6 +622,64 @@ fn array_to_json_pretty_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let mut out = String::new();
     write_json(&mut out, arg(args, 0)?, ctx.arg_type(0), ctx, pretty)?;
     Ok(Datum::Json(out))
+}
+
+// ---------------------------------------------------------------------------------------------
+// SQL/JSON constructors (JSON_OBJECT, JSON_ARRAY)
+// ---------------------------------------------------------------------------------------------
+
+/// `JSON_OBJECT(k : v, ..)` (`object`, `args` alternate keys and values) or `JSON_ARRAY(v, ..)`.
+/// `absent` drops NULL values; `unique` rejects duplicate keys, including those of dropped values.
+pub fn sql_json_constructor(
+    args: &[Datum],
+    ctx: &FuncCtx,
+    object: bool,
+    absent: bool,
+    unique: bool,
+    jsonb: bool,
+) -> Result<Datum> {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
+    if object {
+        let mut seen = std::collections::HashSet::new();
+        for (p, kv) in args.chunks_exact(2).enumerate() {
+            let [k, v] = kv else { continue };
+            if k.is_null() {
+                return Err(if jsonb {
+                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("argument {}: key must not be null", 2 * p + 1))
+                } else {
+                    null_key_error()
+                });
+            }
+            if unique {
+                let key = key_text(k, ctx.arg_type(2 * p), ctx)?;
+                if !seen.insert(key.clone()) {
+                    return Err(PgError::new(
+                        SqlState(*b"22030"),
+                        format!("duplicate JSON object key value: {}", parse::escape_json(&key)),
+                    ));
+                }
+            }
+            if !(absent && v.is_null()) {
+                kept.extend([k.clone(), v.clone()]);
+                types.extend([ctx.arg_type(2 * p), ctx.arg_type(2 * p + 1)]);
+            }
+        }
+    } else {
+        for (i, v) in args.iter().enumerate() {
+            if !(absent && v.is_null()) {
+                kept.push(v.clone());
+                types.push(ctx.arg_type(i));
+            }
+        }
+    }
+    let inner = ctx.with_types(&types, ctx.result_type);
+    match (object, jsonb) {
+        (true, false) => json_build_object_fn(&kept, &inner),
+        (true, true) => jsonb_build_object_fn(&kept, &inner),
+        (false, false) => json_build_array_fn(&kept, &inner),
+        (false, true) => jsonb_build_array_fn(&kept, &inner),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,7 +1,6 @@
 # pgarbor-branches — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-branches.json`
-(BR-01..BR-11).
+Status: RATIFIED skeleton (contract freeze). Feature ids: (BR-01..BR-11).
 Amendments: `pgarbor-branches-01-branch-record-v1`, `pgarbor-branches-02-storage-reidentify-and-export-publish`.
 Depends on: pgarbor-common, pgarbor-storage (frozen API, see `pgarbor-storage.md`).
 

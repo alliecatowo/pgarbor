@@ -210,6 +210,9 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             };
             format!("{head} using {} on {}", s.index.name, rel_display(&s.table, verbose)?)
         }
+        NodeKind::BitmapHeapScan(s) => format!("Bitmap Heap Scan on {}", rel_display(&s.table, verbose)?),
+        NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
+        NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
         NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
@@ -582,6 +585,12 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(s.index_cond.iter());
             exprs.extend(s.filter.iter());
         }
+        NodeKind::BitmapHeapScan(s) => {
+            exprs.extend(s.recheck.iter());
+            exprs.extend(s.filter.iter());
+        }
+        NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -877,6 +886,8 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             None => match &node.kind {
                 NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
                 NodeKind::ProjectSet(p) => Some((p.exprs.as_slice(), level)),
+                // A bitmap has no target list; its `vars` only name the columns of `Index Cond`.
+                NodeKind::BitmapIndexScan(_) => None,
                 _ if node.vars.is_empty() => None,
                 _ => Some((node.vars.as_slice(), level)),
             },
@@ -917,6 +928,15 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
                 props.push(prop_text("Index Cond", text));
             }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
+        NodeKind::BitmapHeapScan(s) => {
+            let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
+            props.push(prop_text("Recheck Cond", text));
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), &pend_all, sc_scan)?;
+        }
+        NodeKind::BitmapIndexScan(s) => {
+            let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
+            props.push(prop_text("Index Cond", text));
         }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,

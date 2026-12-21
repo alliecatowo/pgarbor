@@ -1,6 +1,6 @@
 # pgarbor-cli — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-cli.json` (CLI-01..CLI-28; seed tasks CLI-01..CLI-12).
+Status: RATIFIED skeleton (contract freeze). Feature ids: (CLI-01..CLI-28; seed tasks CLI-01..CLI-12).
 Amendments: `pgarbor-cli-01-libc-for-signals`, `pgarbor-wire-01-copy-channel-and-streaming`, `harness-02-cli-serve-contract`.
 Depends on: pgarbor-common, pgarbor-storage, pgarbor-branches, pgarbor, pgarbor-wire, clap 4.6 (derive; `env` feature OFF), serde, serde_json.
 

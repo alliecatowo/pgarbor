@@ -42,6 +42,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if at(0, "CREATE") && at(1, "DEFAULT") && at(2, "CONVERSION") {
         return true;
     }
+    if at(0, "SECURITY") && at(1, "LABEL") {
+        return true;
+    }
     if at(0, "COMMENT") && at(1, "ON") {
         return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION"].iter().any(|w| at(2, w));
     }
@@ -54,6 +57,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     if at(0, "COMMENT") {
         return parse_comment(cx);
+    }
+    if at(0, "SECURITY") {
+        return parse_security_label(cx);
     }
     if at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
         let stmt = parse_ts_config(cx, at(0, "CREATE"), at(0, "DROP"))?;
@@ -982,6 +988,76 @@ fn parse_comment(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let text = if cx.word("NULL") { None } else { Some(sconst(cx)?) };
     cx.finish()?;
     Ok(ExtStmt::Comment { object, text })
+}
+
+/// `SecLabelStmt`.
+fn parse_security_label(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    cx.expect_word("SECURITY")?;
+    cx.expect_word("LABEL")?;
+    let provider = if cx.word("FOR") { Some(non_reserved_word_or_sconst(cx)?) } else { None };
+    cx.expect_word("ON")?;
+    security_label_object(cx)?;
+    cx.expect_word("IS")?;
+    if !cx.word("NULL") {
+        sconst(cx)?;
+    }
+    cx.finish()?;
+    Ok(ExtStmt::SecurityLabel { provider })
+}
+
+/// `NonReservedWord_or_Sconst` kept as an identifier (a string constant is a quoted one).
+fn non_reserved_word_or_sconst(cx: &mut Cx<'_>) -> Result<Ident> {
+    match cx.string_const() {
+        Some(s) => Ok(Ident::with_quote('"', s)),
+        None => cx.ident(),
+    }
+}
+
+/// The object designator of SECURITY LABEL, which has its own list of kinds (no OPERATOR, CAST or TRANSFORM).
+fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
+    let t = cx.peek();
+    if cx.word("COLUMN") {
+        cx.object_name()?;
+        return Ok(());
+    }
+    if cx.word("LARGE") {
+        cx.expect_word("OBJECT")?;
+        cx.numeric()?;
+        return Ok(());
+    }
+    if cx.word("TEXT") {
+        cx.expect_word("SEARCH")?;
+        if !["PARSER", "DICTIONARY", "TEMPLATE", "CONFIGURATION"].iter().any(|w| cx.word(w)) {
+            return Err(cx.fail_here());
+        }
+        cx.object_name()?;
+        return Ok(());
+    }
+    if cx.word("STATISTICS") {
+        cx.object_name()?;
+        return Ok(());
+    }
+    let named = if cx.word("ACCESS") {
+        cx.expect_word("METHOD")?;
+        true
+    } else if cx.word("EVENT") {
+        cx.expect_word("TRIGGER")?;
+        true
+    } else if cx.word("PROCEDURAL") {
+        cx.expect_word("LANGUAGE")?;
+        true
+    } else {
+        ["LANGUAGE", "PUBLICATION", "SERVER", "DATABASE", "ROLE", "SUBSCRIPTION", "TABLESPACE"].iter().any(|w| cx.word(w))
+    };
+    if named {
+        cx.ident()?;
+        return Ok(());
+    }
+    // `OPERATOR` and `CAST` have comments but no security labels.
+    if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") {
+        return Err(cx.fail_at(&t));
+    }
+    object_ref(cx).map(|_| ())
 }
 
 /// Helper used by tests: the folded name of an ObjectName part list.

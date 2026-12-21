@@ -56,16 +56,16 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::cast::{cast_datum, CastContext};
+use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
-use pgarbor_types::context::{FuncCtx, TypeEnv};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
-use crate::exec_session::{ExecSessionContext, ExecSessionInfo};
+use crate::exec_session::ExecSessionInfo;
 use crate::index_key::{interval_for_bounds, rowid_of_entry_value, KeyInterval};
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
@@ -77,7 +77,7 @@ use crate::txn::kv_scan_vec;
 type Entry = (Vec<u8>, Vec<u8>);
 
 /// Attribute numbers (1-based) of the slots flagged in `needed` (`needed[i]` = attnum `i + 1`).
-fn needed_attnums(needed: &[bool]) -> Vec<i16> {
+pub(crate) fn needed_attnums(needed: &[bool]) -> Vec<i16> {
     let mut out = Vec::new();
     for (i, flag) in needed.iter().enumerate() {
         if *flag {
@@ -90,7 +90,7 @@ fn needed_attnums(needed: &[bool]) -> Vec<i16> {
 }
 
 /// The `needed` mask as a decode mask: `None` when every slot is needed (decode everything).
-fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
+pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
     if needed.iter().all(|f| *f) {
         None
     } else {
@@ -99,7 +99,7 @@ fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
 }
 
 /// Take the scan lock on the table (module docs): `AccessShare`, waiting for DDL only.
-fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
+pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
     if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? {
         Ok(())
     } else {
@@ -110,7 +110,7 @@ fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result
 /// PG `ExecOpenScanRelation`: a materialized view created or last refreshed `WITH NO DATA` is not
 /// scannable (55000, hint) until a plain `REFRESH MATERIALIZED VIEW` populates it. Checked when the
 /// scan node is opened, so plain EXPLAIN (which never opens the plan) is unaffected.
-fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
+pub(crate) fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
     let snap = b.cx.se.env.snapshot();
     let populated = snap.relation(relid).and_then(|r| r.view.as_ref()).map_or(true, |v| v.populated);
     if populated {
@@ -125,20 +125,11 @@ fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
 }
 
 /// Assignment cast of `v` from `from` to `to` (no-op when the types are equal).
-fn assign_cast(ex: &Executor, v: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
+pub(crate) fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
     if from == to {
         return Ok(v);
     }
-    let session = ExecSessionContext::new(&ex.cx.se, &*ex.cx.txn);
-    let fctx = FuncCtx {
-        env: &ex.cx.se.env,
-        io: &ex.cx.se.io,
-        session: &session,
-        arg_types: &[],
-        result_type: to,
-        collation: 0,
-    };
-    cast_datum(v, from, to, CastContext::Assignment, &fctx)
+    crate::eval_cast::cast_value(ex.cx, v, from, to, CastContext::Assignment)
 }
 
 /// Sort `vals` by the key type, drop duplicates and, for a DESC key column, reverse so that the
@@ -669,6 +660,8 @@ impl VirtualScanSource {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
+        } else if let Some(rows) = crate::large_object::catalog_rows(&*ex.cx.txn, self.oid)? {
+            rows
         } else {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
             let ctx = ScanContext { env: &ex.cx.se.env, session: &info, io_config: &ex.cx.se.io };
