@@ -257,7 +257,7 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     // before the parser can report an unterminated string. Detect the first zero
     // byte in any quoted literal, respecting doubled quotes and E-string escapes.
     if let Some(off) = first_zero_in_string(text) {
-        return PgError::new(SqlState::new(*b"22021"), "invalid byte sequence for encoding \"UTF8\": 0x00")
+        return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00")
             .with_position(Some(src.pos_of_byte(off)));
     }
 
@@ -491,5 +491,17 @@ mod tests {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, "select 'a''b' x").tokenize_with_location().expect("tokenizes");
         let lit = tokens.iter().find(|t| t.span.start.column == 8).expect("literal token");
         assert_eq!(token_source(&src, lit), "'a''b'");
+    }
+
+    #[test]
+    fn zero_octet_in_string_is_encoding_error_but_ignored_elsewhere() {
+        let sql = "select E'a\\0b'::text";
+        let src = SourceMap::new(sql);
+        let e = tokenizer_problem("Unterminated encoded string literal", None, &src);
+        assert_eq!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
+        assert_eq!(e.message, "invalid byte sequence for encoding \"UTF8\": 0x00");
+        assert!(first_zero_in_string("select 'a\\0b'::text").is_none());
+        assert!(first_zero_in_string("select /* \\0 */ 1 -- \\0").is_none());
+        assert!(first_zero_in_string("select \"a\\0b\"").is_none());
     }
 }
