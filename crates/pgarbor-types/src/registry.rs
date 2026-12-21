@@ -92,6 +92,12 @@ impl TypeInfo {
     pub fn is_composite(&self) -> bool {
         self.typtype == b'c'
     }
+    pub fn is_range(&self) -> bool {
+        self.typtype == b'r'
+    }
+    pub fn is_multirange(&self) -> bool {
+        self.typtype == b'm'
+    }
     pub fn is_pseudo(&self) -> bool {
         self.typtype == b'p'
     }

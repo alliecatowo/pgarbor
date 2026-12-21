@@ -43,6 +43,10 @@
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
 //!   `env.composite_fields` types.
+//! - range: empty `0x00`; otherwise `0x01`, then the lower bound (unbounded `0x00`, else `0x01` + subtype
+//!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
+//!   exclusive / `0x01` inclusive, else unbounded `0x02`).
+//! - multirange: each range as `0x02` + range BODY, then `0x01`.
 //! - json, xml, point, other unorderable types → 42883 `could not identify an ordering operator for type json`.
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::array::Array;
@@ -51,6 +55,7 @@ use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::range::{range_info, Range};
 use crate::{oids, registry};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -364,6 +369,18 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
                     Datum::Record(fields) => put_record(env, base, fields, out)?,
                     _ => return Err(type_mismatch("record", d)),
                 }
+            } else if info.is_range() || info.is_multirange() {
+                match d {
+                    Datum::Range(r) => put_range(env, r, out)?,
+                    Datum::Multirange(m) => {
+                        for r in &m.ranges {
+                            out.push(0x02);
+                            put_range(env, r, out)?;
+                        }
+                        out.push(0x01);
+                    }
+                    _ => return Err(type_mismatch("range", d)),
+                }
             } else {
                 return Err(PgError::unimplemented(
                     "TYP-50",
@@ -394,6 +411,32 @@ fn put_array(env: &dyn TypeEnv, a: &Array, type_elem: Oid, out: &mut Vec<u8>) ->
     }
     for (_, lb) in &a.dims {
         put_i32(out, *lb);
+    }
+    Ok(())
+}
+
+fn put_range(env: &dyn TypeEnv, r: &Range, out: &mut Vec<u8>) -> Result<()> {
+    let Some((lower, upper)) = &r.bounds else {
+        out.push(0x00);
+        return Ok(());
+    };
+    let subtype = range_info(env, r.type_oid)?.subtype;
+    out.push(0x01);
+    match &lower.value {
+        None => out.push(0x00),
+        Some(v) => {
+            out.push(0x01);
+            encode_body(env, subtype, v, out)?;
+            out.push(u8::from(!lower.inclusive));
+        }
+    }
+    match &upper.value {
+        None => out.push(0x02),
+        Some(v) => {
+            out.push(0x01);
+            encode_body(env, subtype, v, out)?;
+            out.push(u8::from(upper.inclusive));
+        }
     }
     Ok(())
 }

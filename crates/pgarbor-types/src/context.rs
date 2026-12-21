@@ -13,6 +13,7 @@
 use crate::catalog_data::{BuiltinCast, BuiltinProc};
 use crate::datum::{Datum, TypeId};
 use crate::func::SetIter;
+use crate::range::{self, RangeInfo};
 use crate::registry::TypeInfo;
 use pgarbor_common::{Oid, PgError, Result};
 use std::cell::{Cell, RefCell};
@@ -83,6 +84,14 @@ pub trait TypeEnv {
     /// Attributes of a composite type (by the composite TYPE oid), or None.
     fn composite_fields(&self, _type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         None
+    }
+    /// `pg_range` row of a range type, or None if `oid` is not a range type.
+    fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
+        range::builtin_range_info(oid)
+    }
+    /// The range type whose multirange type is `oid`, or None if `oid` is not a multirange type.
+    fn range_of_multirange(&self, oid: Oid) -> Option<Oid> {
+        range::builtin_range_of_multirange(oid)
     }
     /// User-defined (`CREATE CAST`) casts; builtin pg_cast rows are consulted separately.
     fn user_cast(&self, _source: Oid, _target: Oid) -> Option<BuiltinCast> {

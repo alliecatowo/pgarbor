@@ -81,6 +81,8 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
         Datum::Jsonb(_) => oids::JSONB,
         Datum::Oid(_) => oids::OID,
         Datum::Char(_) => oids::CHAR,
+        Datum::Range(r) => r.type_oid,
+        Datum::Multirange(m) => m.type_oid,
         Datum::Array(_) | Datum::Record(_) => {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,

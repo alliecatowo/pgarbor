@@ -29,7 +29,7 @@
 use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::registry::{self, TypeInfo};
-use crate::{array, bytea, datetime, enum_type, extra_types, json, numeric, record, scalar, text, uuid};
+use crate::{array, bytea, datetime, enum_type, extra_types, json, numeric, range, record, scalar, text, uuid};
 use pgarbor_common::{PgError, Result};
 
 /// Implementation family of a type, decided by its `typinput` routine name.
@@ -52,6 +52,8 @@ pub enum IoFamily {
     Record,
     Enum,
     Domain,
+    Range,
+    Multirange,
     Void,
     Other,
 }
@@ -80,6 +82,8 @@ pub fn family_of(info: &TypeInfo) -> IoFamily {
         "record_in" => IoFamily::Record,
         "enum_in" => IoFamily::Enum,
         "domain_in" => IoFamily::Domain,
+        "range_in" => IoFamily::Range,
+        "multirange_in" => IoFamily::Multirange,
         "void_in" => IoFamily::Void,
         _ => IoFamily::Other,
     }
@@ -121,6 +125,8 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         IoFamily::Record => record::input(ctx, ty, s),
         IoFamily::Enum => enum_type::input(ctx, ty, s),
         IoFamily::Domain => input(ctx, domain_base(ctx, ty), s),
+        IoFamily::Range => range::io::range_input(ctx, ty, s),
+        IoFamily::Multirange => range::io::multirange_input(ctx, ty, s),
         IoFamily::Void => Ok(Datum::Null),
         IoFamily::Other => extra_types::input(ctx, ty, s),
     }
@@ -150,6 +156,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         IoFamily::Record => record::output(ctx, ty, d),
         IoFamily::Enum => enum_type::output(ctx, ty, d),
         IoFamily::Domain => output(ctx, domain_base(ctx, ty), d),
+        IoFamily::Range => range::io::range_output(ctx, d),
+        IoFamily::Multirange => range::io::multirange_output(ctx, d),
         IoFamily::Void => Ok(String::new()),
         IoFamily::Other => extra_types::output(ctx, ty, d),
     }
@@ -176,6 +184,8 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         IoFamily::Record => record::recv(ctx, ty, buf),
         IoFamily::Enum => enum_type::recv(ctx, ty, buf),
         IoFamily::Domain => recv(ctx, domain_base(ctx, ty), buf),
+        IoFamily::Range => range::io::range_recv(ctx, ty, buf),
+        IoFamily::Multirange => range::io::multirange_recv(ctx, ty, buf),
         IoFamily::Void => Ok(Datum::Null),
         IoFamily::Other => extra_types::recv(ctx, ty, buf),
     }
@@ -205,6 +215,8 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         IoFamily::Record => record::send(ctx, ty, d),
         IoFamily::Enum => enum_type::send(ctx, ty, d),
         IoFamily::Domain => send(ctx, domain_base(ctx, ty), d),
+        IoFamily::Range => range::io::range_send(ctx, d),
+        IoFamily::Multirange => range::io::multirange_send(ctx, d),
         IoFamily::Void => Ok(Vec::new()),
         IoFamily::Other => extra_types::send(ctx, ty, d),
     }

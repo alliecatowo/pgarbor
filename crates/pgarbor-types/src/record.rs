@@ -216,6 +216,8 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Oid(_) => TypeId::OID,
         Datum::Char(_) => TypeId::CHAR,
         Datum::Record(_) => TypeId::RECORD,
+        Datum::Range(r) => TypeId::of(r.type_oid),
+        Datum::Multirange(m) => TypeId::of(m.type_oid),
         Datum::Null | Datum::Array(_) => return None,
     })
 }
@@ -676,6 +678,8 @@ fn value_type(d: &Datum) -> Option<TypeId> {
         Datum::Record(_) => oids::RECORD,
         // `hash_one` takes the element type from the array value itself.
         Datum::Array(_) => oids::ANYARRAY,
+        Datum::Range(r) => r.type_oid,
+        Datum::Multirange(m) => m.type_oid,
         _ => return None,
     };
     Some(TypeId::of(oid))
