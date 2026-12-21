@@ -115,6 +115,7 @@ fn resolve_conflict(
             return Ok(ConflictOutcome::Skipped);
         }
     }
+    crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
     // The conflict spec carries no generated-column expressions, so stored generated columns cannot
     // be recomputed here. Fail explicitly rather than store stale generated values.
     if has_stored_generated(td) {

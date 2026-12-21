@@ -26,6 +26,7 @@
 //!    `index_maint::update_entries(.., modified_cols)` -> `fk::after_update`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
+use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -183,7 +184,7 @@ fn store_update(
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
         return Err(crate::partition::partition_constraint_error(ex, td, &new_row));
     }
-    constraints::enforce(ex, td, &new_row)?;
+    constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
     rowstore::write_row(ex, td, rowid, &new_row)?;
     index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     fk::after_update(ex, td, old_row, &new_row)?;

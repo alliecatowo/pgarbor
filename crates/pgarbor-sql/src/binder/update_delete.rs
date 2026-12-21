@@ -256,6 +256,21 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     Ok(BoundStatement::Delete(Box::new(del)))
 }
 
+/// A policy qual bound over rt 1, moved to the target's range-table index.
+pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
+    if target_rt == 1 {
+        return Ok(e);
+    }
+    e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        if let ExprKind::Column(c) = &x.kind {
+            if c.levels_up == 0 && c.rt_index == 1 {
+                return Ok(BoundExpr::column(0, target_rt, c.attnum, x.ty));
+            }
+        }
+        Ok(x)
+    })
+}
+
 /// Row-level security for an UPDATE/DELETE target (binder::rls): the policy quals go in front of the
 /// WHERE clause; UPDATE also gets its WITH CHECK options.
 fn apply_rls(
@@ -279,22 +294,9 @@ fn apply_rls(
     if quals.is_empty() {
         return Ok(());
     }
-    let shift = |e: BoundExpr| -> Result<BoundExpr> {
-        if target_rt == 1 {
-            return Ok(e);
-        }
-        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-            if let ExprKind::Column(c) = &x.kind {
-                if c.levels_up == 0 && c.rt_index == 1 {
-                    return Ok(BoundExpr::column(0, target_rt, c.attnum, x.ty));
-                }
-            }
-            Ok(x)
-        })
-    };
     let mut parts: Vec<BoundExpr> = Vec::with_capacity(quals.len() + 1);
     for q in quals {
-        parts.push(shift(q)?);
+        parts.push(over_target(q, target_rt)?);
     }
     if let Some(w) = where_.take() {
         parts.push(w);
