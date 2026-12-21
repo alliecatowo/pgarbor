@@ -17,6 +17,7 @@
 //! |---|---|---|
 //! | Relation R (table/view/matview/composite/sequence) | its namespace | Normal |
 //! | rowtype `Type(R.rowtype)` | Relation R | Internal |
+//! | typed table R (`of_type`) | the composite Type | Normal |
 //! | array type of a rowtype / of a `TypeObj` | the element type | Internal |
 //! | TypeObj (enum/domain) | its namespace | Normal |
 //! | domain | base type (if not pinned) | Normal; default expr `depends_on` Normal |
@@ -317,6 +318,9 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         if !r.inherits.contains(&p) {
             push(out, me, ObjectAddress::relation(p), DepType::Auto);
         }
+    }
+    if let Some(t) = r.of_type {
+        push(out, me, ObjectAddress::new(ObjClass::Type, t), DepType::Normal);
     }
     if let Some(k) = &r.partition_key {
         for e in &k.exprs {
@@ -642,6 +646,7 @@ mod derive_tests {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: vec![],
         }
     }

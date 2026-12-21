@@ -170,6 +170,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
     b.overriding = stmt.overriding;
+    b.table_layout = stmt.table_layout.clone();
     b.schema_elements = stmt.schema_elements.clone();
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
     if let Parsed::Ast(ast) = &stmt.parsed {
@@ -454,6 +455,7 @@ mod tests {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            table_layout: None,
             schema_elements: Vec::new(),
             text: sql.to_string(),
             byte_start: 0,

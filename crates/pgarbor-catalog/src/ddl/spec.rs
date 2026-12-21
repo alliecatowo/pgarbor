@@ -286,6 +286,52 @@ pub struct CreateTableExtra {
     pub partition_key: Option<PartitionKeySpec>,
     pub partition_of: Option<PartitionOfSpec>,
     pub on_commit: OnCommitAction,
+    /// `OF type`: OID of the composite type (`Relation::of_type`).
+    pub of_type: Option<Oid>,
+    /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
+    /// table's own indexes and before its foreign keys.
+    pub like_objects: Vec<LikeObject>,
+    /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
+    pub comments: Vec<LikeComment>,
+}
+
+/// A CHECK constraint or index copied by a LIKE clause (amendment pgarbor-catalog-10-like-and-typed-tables).
+/// Names of indexes and key constraints are chosen as for an unnamed index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LikeObject {
+    pub source: LikeObjectSource,
+    /// Comment of the source constraint (CHECK) or index (`INCLUDING COMMENTS`).
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LikeObjectSource {
+    /// `IndexSpec::table` is `SELF_REL`.
+    Index(IndexSpec),
+    /// CHECK, PRIMARY KEY or UNIQUE.
+    Constraint(ConstraintSpec),
+}
+
+impl LikeObject {
+    /// Every stored expression of the object.
+    pub fn exprs_mut(&mut self) -> Vec<&mut StoredExpr> {
+        match &mut self.source {
+            LikeObjectSource::Index(ix) => {
+                ix.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(ix.predicate.as_mut()).collect()
+            }
+            LikeObjectSource::Constraint(c) => match &mut c.kind {
+                ConstraintSpecKind::Check { expr, .. } => vec![expr],
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// A column or constraint comment copied by `LIKE ... INCLUDING COMMENTS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LikeComment {
+    Column { name: String, text: String },
+    Constraint { name: String, text: String },
 }
 
 /// What CREATE TABLE created.

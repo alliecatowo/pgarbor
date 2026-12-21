@@ -69,6 +69,7 @@ use crate::fk_set_opts::{self, FkSetGroup};
 use crate::identity_opts::{self, IdentityGroup};
 use crate::parser_extra;
 use crate::schema_elements;
+use crate::table_layout::{self, TableLayout};
 use crate::source::SourceMap;
 use crate::strict_check;
 use crate::syntax_error;
@@ -108,6 +109,8 @@ pub struct RawStatement {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry.
+    pub table_layout: Option<TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
     /// for every other statement.
     pub schema_elements: Vec<RawStatement>,
@@ -242,6 +245,7 @@ fn stage_statement(
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
     let mut overriding = None;
+    let mut table_layout = None;
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
     } else if parser_extra::is_extra_statement(&toks)? {
@@ -254,10 +258,11 @@ fn stage_statement(
         if merge_ov.is_some() {
             overriding = merge_ov;
         }
+        let (toks, layout) = table_layout::extract(toks, src)?;
+        table_layout = layout;
         strict_check::check(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
-        let toks = strip_like_options(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = comment_dollar_text(toks);
         let toks = pct_type_refs(toks);
@@ -291,6 +296,7 @@ fn stage_statement(
         fk_set_groups,
         view_trailer,
         overriding,
+        table_layout,
         schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
@@ -344,6 +350,7 @@ struct Staged {
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
     overriding: Option<crate::ir::stmt::Overriding>,
+    table_layout: Option<TableLayout>,
     schema_elements: Vec<Staged>,
     text: String,
     byte_start: usize,
@@ -361,6 +368,7 @@ impl Staged {
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
             overriding: self.overriding,
+            table_layout: self.table_layout,
             schema_elements: self
                 .schema_elements
                 .into_iter()
@@ -748,58 +756,6 @@ fn strip_frame_exclusion(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         return toks;
     }
     toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect()
-}
-
-/// `CREATE TABLE t (LIKE src INCLUDING ALL EXCLUDING COMMENTS ...)`: PG's `TableLikeOptionList`. sqlparser
-/// 0.63 only reads a lone `INCLUDING|EXCLUDING DEFAULTS`, so any other option list is removed from the
-/// tokens here (an unknown option word is left in place and stays a syntax error). The LIKE clause itself
-/// is still rejected by the binder (`CREATE TABLE ... LIKE`, 0A000), so the options are not needed yet.
-fn strip_like_options(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    const OPTS: [&str; 10] = [
-        "ALL", "COMMENTS", "COMPRESSION", "CONSTRAINTS", "DEFAULTS", "GENERATED", "IDENTITY", "INDEXES",
-        "STATISTICS", "STORAGE",
-    ];
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    if word(0).as_deref() != Some("CREATE") {
-        return toks;
-    }
-    let Some(l) = (0..sig.len().saturating_sub(1))
-        .find(|&k| matches!(toks[sig[k]].token, Token::LParen) && word(k + 1).as_deref() == Some("LIKE"))
-    else {
-        return toks;
-    };
-    // Source name: words and dots.
-    let mut k = l + 2;
-    while k < sig.len() && matches!(toks[sig[k]].token, Token::Word(_) | Token::Period) {
-        if bare_word(&toks[sig[k]].token).is_some_and(|w| w == "INCLUDING" || w == "EXCLUDING") {
-            break;
-        }
-        k += 1;
-    }
-    let opts_start = k;
-    let mut remove = Vec::new();
-    while k + 1 < sig.len() {
-        let w = word(k);
-        if !matches!(w.as_deref(), Some("INCLUDING") | Some("EXCLUDING")) {
-            break;
-        }
-        match word(k + 1) {
-            Some(o) if OPTS.contains(&o.as_str()) => {
-                remove.push(sig[k]);
-                remove.push(sig[k + 1]);
-                k += 2;
-            }
-            _ => return toks,
-        }
-    }
-    if remove.is_empty() || !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::RParen)) {
-        return toks;
-    }
-    if remove.len() == 2 && word(opts_start + 1).as_deref() == Some("DEFAULTS") {
-        return toks;
-    }
-    toks.into_iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t).collect()
 }
 
 fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
@@ -5304,46 +5260,6 @@ fn reject_alter_constraint(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()
     Ok(())
 }
 
-/// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] TABLE [IF NOT EXISTS] name OF type ...` (gram.y
-/// `CREATE OptTemp TABLE qualified_name OF any_name`): typed tables are not implemented, so the form is 0A000
-/// at `OF` instead of a syntax error.
-fn reject_typed_table(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    if word(0).as_deref() != Some("CREATE") {
-        return Ok(());
-    }
-    let mut k = 1;
-    while matches!(word(k).as_deref(), Some("GLOBAL" | "LOCAL" | "TEMP" | "TEMPORARY" | "UNLOGGED")) {
-        k += 1;
-    }
-    if word(k).as_deref() != Some("TABLE") {
-        return Ok(());
-    }
-    k += 1;
-    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("NOT") && word(k + 2).as_deref() == Some("EXISTS") {
-        k += 3;
-    }
-    // The table name: `word [. word]*`.
-    if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Word(_))) {
-        return Ok(());
-    }
-    k += 1;
-    while matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Period))
-        && matches!(sig.get(k + 1).map(|&i| &toks[i].token), Some(Token::Word(_)))
-    {
-        k += 2;
-    }
-    if word(k).as_deref() == Some("OF") {
-        let err = PgError::unimplemented("SQL-01", "CREATE TABLE OF type (typed tables)");
-        return Err(match src.char_pos(toks[sig[k]].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
-    Ok(())
-}
-
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
 /// without `opt_indirection`), so `ARRAY[1,2][1]` is a syntax error at the `[`. sqlparser reads the subscript
 /// onto any expression, so it is rejected here.
@@ -5363,60 +5279,6 @@ fn reject_array_constructor_subscript(toks: &[TokenWithSpan], src: &SourceMap) -
         }
     }
     Ok(())
-}
-
-/// `UNIQUE [NULLS [NOT] DISTINCT] [(cols)] [INCLUDE (cols)] WITH (storage parameters)` and the same clause
-/// after `PRIMARY KEY` (PG gram.y `ConstraintElem`: `opt_definition` sets the backing index's reloptions).
-/// sqlparser's unique and primary key constraints carry only `USING` and `COMMENT` index options, so the
-/// clause is rejected here as 0A000 at its `WITH` until the constraint AST can carry reloptions.
-/// `CREATE UNIQUE INDEX ... WITH (...)` is not affected: `INDEX` follows `UNIQUE` there.
-fn reject_constraint_storage_params(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let is_lparen = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::LParen));
-    for k in 0..sig.len() {
-        let mut j = match word(k).as_deref() {
-            Some("UNIQUE") => k + 1,
-            Some("PRIMARY") if word(k + 1).as_deref() == Some("KEY") => k + 2,
-            _ => continue,
-        };
-        while matches!(word(j).as_deref(), Some("NULLS" | "NOT" | "DISTINCT")) {
-            j += 1;
-        }
-        if is_lparen(j) {
-            j = after_group(toks, &sig, j);
-        }
-        if word(j).as_deref() == Some("INCLUDE") && is_lparen(j + 1) {
-            j = after_group(toks, &sig, j + 1);
-        }
-        if word(j).as_deref() == Some("WITH") && is_lparen(j + 1) {
-            let err = PgError::unimplemented("SQL-01", "storage parameters on a UNIQUE or PRIMARY KEY constraint");
-            return Err(match src.char_pos(toks[sig[j]].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Significant index just after the `)` that closes the `(` at significant index `open`; `open` itself
-/// when the parentheses never balance.
-fn after_group(toks: &[TokenWithSpan], sig: &[usize], open: usize) -> usize {
-    let mut depth = 0usize;
-    for k in open..sig.len() {
-        match toks[sig[k]].token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return k + 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    open
 }
 
 /// Is this the head of `CREATE [OR REPLACE] FUNCTION|PROCEDURE` (the first significant words)?
@@ -5851,10 +5713,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_using_alias(&toks, src)?;
     reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
-    reject_typed_table(&toks, src)?;
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
-    reject_constraint_storage_params(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_quantified_multiply(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
@@ -5998,17 +5858,6 @@ mod tests {
                 (src.slice(b0, b1).to_string(), pos)
             })
             .collect()
-    }
-
-    #[test]
-    fn like_option_lists_reach_the_binder() {
-        let sql = "create table d (like s including all excluding comments including indexes)";
-        let src = SourceMap::new(sql);
-        let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
-        let stripped = strip_like_options(toks);
-        let words: Vec<String> = stripped.iter().filter_map(|t| bare_word(&t.token)).collect();
-        assert!(!words.iter().any(|w| w == "INCLUDING" || w == "EXCLUDING"));
-        let _ = src;
     }
 
     #[test]
@@ -6543,13 +6392,6 @@ mod tests {
         assert!(matches!(dollar[0].as_ast(), Some(Statement::CreateFunction(_))));
         let atomic = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").err().expect("error");
         assert_eq!(atomic.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
-    }
-
-    #[test]
-    fn constraint_storage_parameters_are_0a000_at_with() {
-        let err = parse("CREATE TABLE t (a int, UNIQUE (a) WITH (fillfactor=70))").err().expect("error");
-        assert_eq!(err.message, "storage parameters on a UNIQUE or PRIMARY KEY constraint is not supported by PGArbor yet");
-        assert!(parse("CREATE UNIQUE INDEX i ON t (a) WITH (fillfactor=70)").is_ok());
     }
 
     #[test]

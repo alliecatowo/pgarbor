@@ -286,6 +286,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     }),
                     partition_key: None,
                     partition_of: None,
+                    of_type: None,
                     inherits: Vec::new(),
                 }
             })

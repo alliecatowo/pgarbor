@@ -1004,6 +1004,7 @@ mod tests {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: Vec::new(),
         }
     }

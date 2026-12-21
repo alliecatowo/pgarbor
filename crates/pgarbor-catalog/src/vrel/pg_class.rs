@@ -19,7 +19,7 @@
 //! |---|---|
 //! | oid, relname, relnamespace, relowner | object fields (system relations: owner 10, namespace from the entry) |
 //! | reltype | `Relation::rowtype` (system: `SystemRel::rowtype`); indexes and sequences 0 |
-//! | reloftype | 0 |
+//! | reloftype | `of_type`, else 0 |
 //! | relam | tables/matviews 2 (heap); indexes `IndexMethod::am_oid` (system indexes 403); views, composite types, sequences 0 |
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
 //! | reltablespace | 0 |
@@ -437,6 +437,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     }
     c.relacl = d::acl_array(rel.acl.as_ref(), snap);
     c.reloptions = text_or_null(&rel.options);
+    c.reloftype = rel.of_type.unwrap_or(0);
     c.relpartbound = match &rel.partition_of {
         Some((_, bound)) => d::text(bound),
         None => Datum::Null,
@@ -694,6 +695,7 @@ mod tests {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: Vec::new(),
         }
     }

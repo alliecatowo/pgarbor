@@ -314,11 +314,23 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
 /// must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not accept
 /// data type y`).
 fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>) -> Result<Oid> {
+    resolve_builtin_opclass(b, n, key_type, "btree").map(|(oid, _)| oid)
+}
+
+/// [`resolve_opclass`] for access method `method` (`btree` or `hash`); also returns whether it is the
+/// default class of its input type.
+pub(super) fn resolve_builtin_opclass(
+    b: &mut Binder,
+    n: &ObjectName,
+    key_type: Option<Oid>,
+    method: &str,
+) -> Result<(Oid, bool)> {
+    let method_oid = if method == "hash" { "405" } else { "403" };
     let qn: QualName = b.qual(n)?;
     let mut found: Option<&'static [Option<&'static str>]> = None;
     for row in builtin::OPCLASSES.rows.iter() {
         // Column order: oid, opcmethod, opcname, opcnamespace, opcowner, opcfamily, opcintype, opcdefault, opckeytype.
-        if cell(row, 1) != Some("403") || cell(row, 2) != Some(qn.name.as_str()) {
+        if cell(row, 1) != Some(method_oid) || cell(row, 2) != Some(qn.name.as_str()) {
             continue;
         }
         if let Some(s) = qn.schema_str() {
@@ -335,7 +347,7 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>) -> Res
             // PG raises these without parser_errposition: no POSITION field.
             return Err(PgError::new(
                 SqlState::UNDEFINED_OBJECT,
-                format!("operator class \"{}\" does not exist for access method \"btree\"", qn.display()),
+                format!("operator class \"{}\" does not exist for access method \"{method}\"", qn.display()),
             ));
         }
     };
@@ -352,7 +364,7 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>) -> Res
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
     }
-    Ok(oid)
+    Ok((oid, cell(row, 7) == Some("t")))
 }
 
 /// Text cell of a builtin catalog row.

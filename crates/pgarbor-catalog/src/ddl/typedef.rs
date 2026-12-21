@@ -949,6 +949,7 @@ impl<'a> CatalogTxn<'a> {
             view: None,
             partition_key: None,
             partition_of: None,
+            of_type: None,
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(rel))?;

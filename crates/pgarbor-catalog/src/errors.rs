@@ -834,7 +834,7 @@ pub fn identity_bad_type() -> PgError {
 
 /// 42804 `column data type integer can only have storage PLAIN`.
 pub fn bad_storage_for_type(type_name: &str) -> PgError {
-    PgError::new(SqlState::DATATYPE_MISMATCH, format!("column data type {type_name} can only have storage PLAIN"))
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("column data type {type_name} can only have storage PLAIN"))
 }
 
 /// 22023 `unrecognized parameter "x"`.

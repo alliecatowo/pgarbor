@@ -66,6 +66,8 @@ pub struct ConstraintTableCtx {
     pub table_oid: Option<pgarbor_common::Oid>,
     /// Columns (name, type) in attnum order, for CHECK binding and column-existence checks.
     pub columns: Vec<(String, pgarbor_types::TypeId)>,
+    /// Schema of the table being created, so that a qualified REFERENCES can name the table itself.
+    pub schema: Option<String>,
 }
 
 /// Bind a table-level constraint.
@@ -343,9 +345,9 @@ fn fk_spec(
         }
     }
 
-    // A reference to the table being created is the catalog's SELF_REL sentinel. Only the unqualified
-    // name can denote it: a qualified name may name another table of the same name.
-    let is_self = tctx.table_oid.is_none() && qn.schema.is_none() && qn.name == tctx.table_name;
+    // A reference to the table being created is the catalog's SELF_REL sentinel.
+    let same_schema = qn.schema.is_none() || qn.schema == tctx.schema;
+    let is_self = tctx.table_oid.is_none() && same_schema && qn.name == tctx.table_name;
     let ref_table: Oid = if is_self {
         SELF_REL
     } else {
@@ -523,6 +525,7 @@ mod tests {
             table_name: "t".to_string(),
             table_oid: None,
             columns: vec![("a".to_string(), pgarbor_types::TypeId::of(23)), ("b".to_string(), pgarbor_types::TypeId::of(25))],
+            schema: None,
         };
         assert_eq!(column_name_of(&tctx, 1).as_deref(), Some("a"));
         assert_eq!(column_name_of(&tctx, 2).as_deref(), Some("b"));

@@ -186,6 +186,7 @@ impl Evolving {
             table_name: self.rel_name.clone(),
             table_oid: Some(self.oid),
             columns,
+            schema: None,
         }
     }
 }
@@ -849,6 +850,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     table_name: table.clone(),
                     table_oid: Some(ev.oid),
                     columns: with_new_column(&base_cols, name.as_str(), type_id),
+                    schema: None,
                 };
                 if let Some(c) =
                     bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx)?

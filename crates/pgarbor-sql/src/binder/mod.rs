@@ -33,6 +33,7 @@ pub mod ddl_drop;
 pub mod ddl_ext;
 pub mod ddl_function;
 pub mod ddl_grant;
+pub mod ddl_like;
 pub mod ddl_index;
 pub mod ddl_objects;
 pub mod ddl_policy;
