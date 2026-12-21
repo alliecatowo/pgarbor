@@ -255,10 +255,10 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
 
     // PostgreSQL's scanner rejects NUL within a string literal as an encoding error
     // before the parser can report an unterminated string. Detect the first zero
-    // byte in any quoted literal, respecting doubled quotes and E-string escapes.
-    if let Some(off) = first_zero_in_string(text) {
-        return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00")
-            .with_position(Some(src.pos_of_byte(off)));
+    // byte (including decoded octal/hex escapes) in a quoted literal. The encoding
+    // diagnostic has no cursor position in the PostgreSQL recording.
+    if first_zero_in_string(text).is_some() {
+        return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00");
     }
 
     if message.contains("Unterminated string literal") || message.contains("Unterminated encoded string literal") {
@@ -327,8 +327,8 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     }
 }
 
-/// Return the byte offset of NUL inside a SQL string literal. Comments and quoted
-/// identifiers are skipped so their contents do not trigger text encoding errors.
+/// Return the source offset of a zero byte or zero-valued octal/hex E-string escape.
+/// Comments, quoted identifiers, and dollar strings do not interpret these escapes.
 fn first_zero_in_string(text: &str) -> Option<usize> {
     let b = text.as_bytes();
     let mut i = 0;
@@ -349,13 +349,43 @@ fn first_zero_in_string(text: &str) -> Option<usize> {
             i += 1;
             while i < b.len() {
                 if quote == b'\'' && b[i] == 0 { return Some(i); }
-                if escape && b[i] == b'\\' { i = (i + 2).min(b.len()); continue; }
+                if escape && b[i] == b'\\' {
+                    let start = i;
+                    i += 1;
+                    let (radix, limit) = match b.get(i) {
+                        Some(b'0'..=b'7') => (8u32, 3),
+                        Some(b'x') => { i += 1; (16u32, 2) }
+                        _ => { i = (i + 1).min(b.len()); continue; }
+                    };
+                    let mut value = 0u32;
+                    let mut digits = 0;
+                    while digits < limit && i < b.len() {
+                        let Some(digit) = (b[i] as char).to_digit(radix) else { break; };
+                        value = value * radix + digit;
+                        digits += 1;
+                        i += 1;
+                    }
+                    // PG's scanner converts octal/hex escapes to a single byte.
+                    if digits > 0 && value & 0xff == 0 { return Some(start); }
+                    continue;
+                }
                 if b[i] == quote {
                     if b.get(i + 1) == Some(&quote) { i += 2; continue; }
                     i += 1; break;
                 }
                 i += 1;
             }
+        } else if b[i] == b'$' && (i == 0 || !is_ident_byte(b[i - 1])) {
+            let mut j = i + 1;
+            while j < b.len() && is_tag_byte(b[j]) { j += 1; }
+            if b.get(j) == Some(&b'$') && !(j > i + 1 && b[i + 1].is_ascii_digit()) {
+                let tag = &text[i..=j];
+                // Dollar strings do not interpret backslash escapes or nested quotes.
+                i = match text[j + 1..].find(tag) {
+                    Some(off) => j + 1 + off + tag.len(),
+                    None => b.len(),
+                };
+            } else { i += 1; }
         } else { i += 1; }
     }
     None
@@ -495,13 +525,24 @@ mod tests {
 
     #[test]
     fn zero_octet_in_string_is_encoding_error_but_ignored_elsewhere() {
-        let sql = "select E'a\\0b'::text";
-        let src = SourceMap::new(sql);
-        let e = tokenizer_problem("Unterminated encoded string literal", None, &src);
+        let e = failure("select E'a\\000b'::text");
+        let parsed = crate::parser::parse("SELECT E'a\\000b'::text\n").expect_err("zero byte rejected during tokenization");
+        assert_eq!(parsed.sqlstate, e.sqlstate);
+        assert_eq!(parsed.message, e.message);
+        assert_eq!(parsed.position, None);
         assert_eq!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
         assert_eq!(e.message, "invalid byte sequence for encoding \"UTF8\": 0x00");
+        assert_eq!(e.position, None);
+        for sql in ["select E'\\0'", "select e'\\00'", "select E'\\x00'", "select E'\\400'"] {
+            assert!(first_zero_in_string(sql).is_some(), "{sql}");
+        }
         assert!(first_zero_in_string("select 'a\\0b'::text").is_none());
         assert!(first_zero_in_string("select /* \\0 */ 1 -- \\0").is_none());
         assert!(first_zero_in_string("select \"a\\0b\"").is_none());
+        assert!(first_zero_in_string("select $$E'\\000'$$").is_none());
+        assert!(first_zero_in_string("select $body$E'\\000'$body$").is_none());
+        assert!(first_zero_in_string("select E'\\\\000'").is_none());
+        assert!(first_zero_in_string("select E'\\001\\x01'").is_none());
+        assert!(crate::parser::parse("SELECT '\\x610062'::bytea AS b, length('\\x610062'::bytea) AS n").is_ok());
     }
 }
