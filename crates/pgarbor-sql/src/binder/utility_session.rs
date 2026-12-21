@@ -53,9 +53,11 @@ use sqlparser::ast::{
     TransactionMode, TransactionModifier, UnaryOperator, Value,
 };
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
 use crate::diag;
 use crate::extra_stmt::TxnCommandKind;
+use crate::ir::ExprKind;
+use pgarbor_types::Datum;
 use crate::ir::{
     BoundStatement, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
 };
@@ -156,12 +158,20 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
                 _ => Err(diag::syntax("syntax error", b.pos(expr))),
             }
         }
-        // `SET TIME ZONE INTERVAL '...'` needs PG's interval normalization (`interval_in` then
-        // `interval_out`), which this engine does not have yet.
-        Expr::Interval(_) if zone => Err(PgError::unimplemented(
-            "SQL-40",
-            "SET TIME ZONE with an INTERVAL value (interval normalization)",
-        )),
+        // `SET TIME ZONE INTERVAL '...'`: the value is the interval as an ISO offset.
+        Expr::Interval(_) if zone => {
+            let bound = crate::binder::expr_misc::bind_interval(b, expr, ExprCtx::values())?;
+            let ExprKind::Const(Datum::Interval(iv)) = bound.kind else {
+                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with a computed INTERVAL value"));
+            };
+            if iv.months != 0 || iv.days != 0 || iv.is_infinite() {
+                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with months or days in the INTERVAL"));
+            }
+            let secs = iv.micros.unsigned_abs() / 1_000_000;
+            let sign = if iv.micros < 0 { "-" } else { "+" };
+            let text = format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+            Ok(Arg::Text(format!("interval '{text}'")))
+        }
         _ => Err(diag::syntax("syntax error", b.pos(expr))),
     }
 }

@@ -20,6 +20,8 @@ pub struct CatalogEnv {
     row_security: bool,
     /// Set while re-binding stored query text (`stored_names`).
     pub(crate) stored: Option<crate::stored_names::Frames>,
+    /// Conversions recorded by the stored expressions being re-bound, innermost last.
+    pub(crate) stored_casts: crate::stored_names::CastFrames,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
     committed: Option<CatalogSnapshot>,
 }
@@ -43,6 +45,7 @@ impl CatalogEnv {
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
             stored: None,
+            stored_casts: Default::default(),
             committed: None,
         }
     }

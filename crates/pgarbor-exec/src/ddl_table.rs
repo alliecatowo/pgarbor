@@ -449,7 +449,7 @@ mod tests {
         let t = table_oid(&cx.se.env, "t");
 
         let mut d = ColumnSpec::new("d", TypeId::INT4);
-        d.default = Some(StoredExpr { sql: "7".into(), bound: None, depends_on: Vec::new() });
+        d.default = Some(StoredExpr::new("7"));
         d.fast_default = Some("7".into());
         let stmt = alter(t, vec![AlterTableCmd::AddColumn { spec: d, if_not_exists: false }]);
         exec_alter_table(&mut cx, &stmt).expect("add column with constant default");
@@ -471,7 +471,7 @@ mod tests {
         let t = table_oid(&cx.se.env, "t");
 
         let check = ConstraintSpecKind::Check {
-            expr: StoredExpr { sql: "(a > 0)".into(), bound: None, depends_on: Vec::new() },
+            expr: StoredExpr::new("(a > 0)"),
             columns: vec!["a".into()],
             no_inherit: false,
         };

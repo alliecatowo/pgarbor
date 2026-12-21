@@ -533,8 +533,21 @@ impl<'a> CatalogTxn<'a> {
                     self.clear_descriptions(class_oid::PG_NAMESPACE, a.oid)?;
                     true
                 }
-                // The `_RETURN` rule is part of the view row.
-                ObjClass::Rewrite => true,
+                // A view's `_RETURN` rule (OID = view OID) is part of the view row; a user rule lives in
+                // its relation's row.
+                ObjClass::Rewrite => {
+                    let owner = self.data.relations.values().find(|r| r.rules.iter().any(|x| x.oid == a.oid));
+                    if let Some(rel) = owner.map(|r| r.oid) {
+                        if !rel_set.contains(&rel) {
+                            self.update_relation(rel, |r| {
+                                r.rules.retain(|x| x.oid != a.oid);
+                                Ok(())
+                            })?;
+                        }
+                        self.clear_descriptions(class_oid::PG_REWRITE, a.oid)?;
+                    }
+                    true
+                }
                 ObjClass::Role | ObjClass::Database => {
                     return Err(PgError::internal(format!(
                         "{:?} {} cannot be dropped through drop_objects",

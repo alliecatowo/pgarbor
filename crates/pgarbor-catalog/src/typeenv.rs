@@ -58,7 +58,7 @@
 //! `Operator` → `+(integer,integer)`; `Namespace`/`Role`/`Collation` → quoted name (collation
 //! `"default"` is printed quoted as PG does). `Ok(None)` when the OID does not exist.
 use crate::env::CatalogEnv;
-use crate::model::{Column, Relation, TypeDef, TypeObj};
+use crate::model::{Column, Relation, StoredCast, TypeDef, TypeObj};
 use crate::snapshot::UserTypeRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
@@ -717,9 +717,16 @@ impl TypeEnv for CatalogEnv {
     }
     fn user_cast(&self, source: Oid, target: Oid) -> Option<pgarbor_types::catalog_data::BuiltinCast> {
         use pgarbor_types::catalog_data::{BuiltinCast, CastContext, CastMethod};
-        let c = self.snapshot().user_casts().find(|c| c.source == source && c.target == target)?;
+        let (oid, c) = match self.stored_casts.find(source, target) {
+            Some(c) => (0, c),
+            None => {
+                let c = self.snapshot().user_casts().find(|c| c.source == source && c.target == target)?;
+                let row = StoredCast { source, target, func: c.func, context: c.context, method: c.method };
+                (c.oid, row)
+            }
+        };
         Some(BuiltinCast {
-            oid: c.oid,
+            oid,
             source: c.source,
             target: c.target,
             func: c.func,
@@ -734,6 +741,11 @@ impl TypeEnv for CatalogEnv {
                 _ => CastMethod::InOut,
             },
         })
+    }
+    fn user_cast_function(&self, func: Oid) -> Option<(u8, pgarbor_types::catalog_data::Volatility)> {
+        let f = self.snapshot().function(func)?;
+        let nargs = u8::try_from(f.in_arg_types().len()).ok()?;
+        Some((nargs.min(3), f.volatility.to_types()))
     }
     fn reg_lookup(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
         self.reg_lookup_impl(kind, name)

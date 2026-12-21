@@ -78,6 +78,7 @@ impl<'a> CatalogTxn<'a> {
                 Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP of member objects"))
             }
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
+            SecurityLabel { provider } => Err(no_label_provider(provider.as_deref())),
         }
     }
 
@@ -133,6 +134,16 @@ impl<'a> CatalogTxn<'a> {
             ),
         ))
     }
+}
+
+/// PG `ExecSecLabelStmt` without a registered label provider. Providers come from loadable modules
+/// (`register_label_provider`), which PGArbor has none of, so every SECURITY LABEL ends here.
+fn no_label_provider(provider: Option<&str>) -> PgError {
+    let msg = match provider {
+        Some(p) => format!("security label provider \"{p}\" is not loaded"),
+        None => "no security label providers have been loaded".to_string(),
+    };
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
 }
 
 /// Resolve an [`ExtObjRef`] to an address (PG `get_object_address`). `missing_ok` returns `Ok(None)`
