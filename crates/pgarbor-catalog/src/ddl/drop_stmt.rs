@@ -611,6 +611,30 @@ mod tests {
     }
 
     #[test]
+    fn qualified_missing_relations_distinguish_schema_and_object_with_if_exists() -> Result<()> {
+        let kinds = [DropKind::Table, DropKind::View, DropKind::Index, DropKind::Sequence];
+        for kind in kinds {
+            let (mut kv, env) = testing::bootstrapped()?;
+            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema.clone()], false, DropBehavior::Restrict))
+                .err().expect("missing schema must fail");
+            assert_eq!(err.sqlstate.code(), "3F000");
+            assert_eq!(err.message, "schema \"zz_nos\" does not exist");
+
+            let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema], true, DropBehavior::Restrict))?;
+            assert_eq!(res.outcome.notices[0].message, "schema \"zz_nos\" does not exist, skipping");
+
+            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object.clone()], false, DropBehavior::Restrict))
+                .err().expect("missing relation must fail");
+            assert_eq!(err.sqlstate.code(), if kind == DropKind::Table || kind == DropKind::View { "42P01" } else { "42704" });
+            let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object], true, DropBehavior::Restrict))?;
+            assert_eq!(res.outcome.notices[0].message, format!("{} \"public.absent\" does not exist, skipping", relation_word(kind)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_index_and_type_are_42704() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
         let err = testing::run(&mut kv, &env, |t| {
