@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 pgarbor-common = { workspace = true }
 bigdecimal = { workspace = true }
+frostem = { version = "=1.20260821.8", default-features = false, features = ["arabic", "armenian", "basque", "catalan", "danish", "dutch_porter", "english", "estonian", "finnish", "french", "german", "greek", "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "porter", "portuguese", "romanian", "russian", "serbian", "spanish", "swedish", "tamil", "turkish", "yiddish"] }
 num-bigint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
