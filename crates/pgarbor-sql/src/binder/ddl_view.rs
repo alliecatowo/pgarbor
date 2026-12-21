@@ -144,6 +144,9 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     // Column alias list: fewer names than columns is accepted (the rest keep their query names),
     // more names than columns is 42601 (view.c `DefineView`).
     if cv.columns.len() > bq.output.len() {
+        if cv.materialized {
+            return Err(diag::syntax("CREATE MATERIALIZED VIEW specifies more column names than columns", None));
+        }
         return Err(diag::syntax("CREATE VIEW specifies more column names than columns", None));
     }
     for (i, col) in cv.columns.iter().enumerate() {
@@ -609,5 +612,16 @@ mod tests {
             }
             _ => panic!("expected CREATE MATERIALIZED VIEW"),
         }
+    }
+
+    #[test]
+    fn excess_view_column_names_have_distinct_diagnostics() {
+        let regular = bind_sql("create view v(a, b) as select 1").unwrap_err();
+        assert_eq!(regular.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(regular.message, "CREATE VIEW specifies more column names than columns");
+
+        let materialized = bind_sql("create materialized view m(a, b) as select 1").unwrap_err();
+        assert_eq!(materialized.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(materialized.message, "CREATE MATERIALIZED VIEW specifies more column names than columns");
     }
 }
