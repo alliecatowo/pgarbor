@@ -5565,13 +5565,14 @@ fn join_composite_compare_ops(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// Only plain words qualify (quoted, not a keyword, or `name`), so a clause keyword such as `SELECT 'a'` or
 /// `AND 'b'` never becomes a type. Used only when the chunk fails to parse as written ([`parse_ast_chunk`]).
 /// `None` when the tokens hold no such pair.
-fn typed_literal_as_cast(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+fn typed_literal_as_cast(toks: &[TokenWithSpan], applies: impl Fn(&str) -> bool) -> Option<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 4);
     let mut changed = false;
     let mut i = 0;
     while i < toks.len() {
         if let Token::Word(w) = &toks[i].token {
-            let plain = w.quote_style.is_some() || matches!(w.keyword, Keyword::NoKeyword | Keyword::NAME);
+            let plain = (w.quote_style.is_some() || matches!(w.keyword, Keyword::NoKeyword | Keyword::NAME))
+                && applies(&w.value);
             if let (true, Some(j)) = (plain, next_significant(toks, i + 1)) {
                 if matches!(toks[j].token, Token::SingleQuotedString(_)) {
                     out.push(TokenWithSpan::new(Token::make_keyword("CAST"), toks[i].span));
@@ -5592,6 +5593,26 @@ fn typed_literal_as_cast(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     changed.then_some(out)
 }
 
+/// `RESET TIME ZONE` is `RESET timezone` (gram.y `generic_reset`), which sqlparser cannot read.
+fn reset_time_zone(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut out = toks.to_vec();
+    if word(0).as_deref() == Some("RESET") && word(1).as_deref() == Some("TIME") && word(2).as_deref() == Some("ZONE") {
+        out[sig[1]].token = Token::make_word("timezone", None);
+        out.remove(sig[2]);
+    }
+    out
+}
+
+/// Builtin types sqlparser has no typed-literal syntax for. It reads `inet '...'` as a column with a
+/// string alias, which parses, so these are rewritten before parsing ([`typed_literal_as_cast`]).
+fn is_alias_prone_type(name: &str) -> bool {
+    ["inet", "cidr", "macaddr", "macaddr8", "money", "pg_lsn", "pg_snapshot", "txid_snapshot"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
+}
+
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
 /// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
 /// only when it parses, otherwise the original error is returned.
@@ -5600,7 +5621,7 @@ fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement>
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
-    let typed = typed_literal_as_cast(toks);
+    let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
         return Err(err);
@@ -5786,6 +5807,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         }
         None => (toks.to_vec(), None),
     };
+    let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
+    let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks);
     let toks = mark_conflict_expressions(&toks, src)?;

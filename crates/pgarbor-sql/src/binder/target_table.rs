@@ -50,7 +50,7 @@
 //!   with the same 0A000 SQLSTATE as INSERT; the spec names only the INSERT text.
 use pgarbor_catalog::model::{Column, ConstraintKind, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
-use pgarbor_catalog::Relation;
+use pgarbor_catalog::{Relation, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -60,7 +60,7 @@ use super::coerce::{coerce_assignment, coerce_to_boolean};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::from::relation_range_entry;
 use super::scope::{add_namespace_for_range, add_range_entry};
-use super::stored::bind_stored_expr;
+use super::stored::{bind_stored_default, bind_stored_expr};
 use crate::diag::with_position;
 use crate::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeEntry, TargetCheck, TargetColumn, TargetTable};
 
@@ -123,9 +123,13 @@ pub fn open_target_table(
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
             }
+            // A view with an unconditional INSTEAD rule is a plain target: `rule_rewrite` replaces the
+            // statement.
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
-            return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
+            if !super::rule_rewrite::has_instead_rule(rel, kind) {
+                return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
+            }
         }
         RelKind::MatView => {
             return Err(reject(
@@ -188,7 +192,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         }
         match (c.generated, c.default.as_ref()) {
             (Some(kind), Some(def)) => {
-                let bound = bind_stored_expr(b, &def.expr.sql, rel.oid, ExprCtx::generated())?;
+                let bound = bind_stored_expr(b, &def.expr, rel.oid, ExprCtx::generated())?;
                 let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
                 tc.generated = Some((kind, coerced));
             }
@@ -213,7 +217,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
             Some(st) => st,
             None => continue,
         };
-        let bound = bind_stored_expr(b, &st.sql, rel.oid, ExprCtx::check())?;
+        let bound = bind_stored_expr(b, st, rel.oid, ExprCtx::check())?;
         let expr = if bound.ty.oid == oids::BOOL {
             bound
         } else {
@@ -291,15 +295,14 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
     }
     // A column without its own default takes its domain's default (PG `build_column_default` ->
     // `get_typdefault`); the domain CHECKs then apply through the assignment coercion.
-    let stored_sql = match c.default.as_ref() {
-        Some(def) => def.expr.sql.clone(),
-        None => match domain_default_sql(b, c.type_id.oid) {
-            Some(sql) => sql,
+    let stored = match c.default.as_ref() {
+        Some(def) => def.expr.clone(),
+        None => match domain_default(b, c.type_id.oid) {
+            Some(stored) => stored,
             None => return Ok(None),
         },
     };
-    let bound = bind_stored_expr(b, &stored_sql, rel.oid, ExprCtx::column_default())?;
-    let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+    let coerced = bind_stored_default(b, &stored, rel.oid, ExprCtx::column_default(), &c.name, c.type_id)?;
     // PG stores no pg_attrdef row for a bare NULL constant, so `SET DEFAULT NULL` on a view column
     // leaves the base table's default in effect.
     if rel.kind == RelKind::View && coerced.is_null_const() {
@@ -309,12 +312,12 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
 }
 
 /// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default_sql(b: &Binder, ty: Oid) -> Option<String> {
+fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
     let snap = b.env.snapshot();
     let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
     let obj = snap.type_obj(t)?;
     match &obj.def {
-        TypeDef::Domain { default: Some(d), .. } => Some(d.sql.clone()),
+        TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
         _ => None,
     }
 }

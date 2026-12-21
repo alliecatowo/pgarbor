@@ -130,23 +130,25 @@
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
 
-use pgarbor_types::TypeId;
+use pgarbor_types::{TypeEnv, TypeId};
 
 use super::expr::deparse_expr;
-use super::{ColumnNamer, DeparseCtx, DeparseOptions};
+use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
+use crate::binder::stored::record_casts;
 use crate::ir::{
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
 
 #[path = "dml.rs"]
 mod dml;
-pub use dml::{deparse_routine_body, statement_dependencies};
+pub use dml::{deparse_routine_body, statement_references};
 
 /// `PRETTYINDENT_STD` (ruleutils.c): indentation step of the pretty printer.
 const PRETTYINDENT_STD: i32 = 8;
@@ -869,6 +871,28 @@ impl<'e> Printer<'e> {
         }
     }
 
+    /// The view `query` is the expansion of: a view owns every output column of its expansion
+    /// (`from::expand_view`), while no range entry of its own definition can show the same view.
+    fn expanded_view(&self, query: &BoundQuery) -> Option<&'e pgarbor_catalog::model::Relation> {
+        let owner = |columns: &[crate::ir::OutputColumn]| {
+            let first = columns.first()?.origin.as_ref()?.table;
+            columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
+        };
+        let view = owner(&query.output)?;
+        let env: &'e pgarbor_catalog::CatalogEnv = self.env;
+        let relation = env.snapshot().relation(view).filter(|r| r.view.is_some() && r.kind == pgarbor_catalog::model::RelKind::View)?;
+        if let crate::ir::QueryBody::Select(sel) = &query.body {
+            let inner = sel.range_table.iter().any(|e| match &e.kind {
+                RangeKind::Subquery { query } => owner(&query.output) == Some(view),
+                _ => false,
+            });
+            if inner {
+                return None;
+            }
+        }
+        Some(relation)
+    }
+
     fn range_item(
         &mut self,
         idx: u32,
@@ -905,6 +929,20 @@ impl<'e> Printer<'e> {
                 };
                 self.buf.push_str(&rel);
                 if &refname != name {
+                    self.push_alias(&refname)?;
+                }
+            }
+            RangeKind::Subquery { query } if self.expanded_view(query).is_some() => {
+                // A view reference was expanded at bind time; the definition names the view.
+                let view = self.expanded_view(query).ok_or_else(|| PgError::internal("view vanished"))?;
+                let name = view.name.clone();
+                let rel = if self.opts.qualify_non_visible {
+                    self.env.qualified_class_name(view.oid)?
+                } else {
+                    quote_identifier(&name)?
+                };
+                self.buf.push_str(&rel);
+                if refname != name {
                     self.push_alias(&refname)?;
                 }
             }
@@ -1422,6 +1460,26 @@ pub fn deparse_viewdef(
     Ok(p.buf)
 }
 
+/// One action of a rule as `pg_get_ruledef` prints it (PG `get_query_def` from `make_ruledef`), with a
+/// leading space and no `;`. `rule_rows` are the column names of the rule's table, which the OLD and NEW
+/// references (one query level above the action) print through.
+pub fn deparse_rule_action(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+    rule_rows: &[String],
+) -> Result<String> {
+    let outer = RangeColumns {
+        scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
+        qualify: true,
+    };
+    let mut p = Printer::new(env, DeparseOptions::default(), true);
+    match stmt {
+        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, true)?,
+        _ => p.statement(stmt, Some(&outer), &["old".to_string(), "new".to_string()])?,
+    }
+    Ok(p.buf)
+}
+
 /// Inline form for nested queries (sub-links, derived tables, CTE bodies).
 pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> {
     // Inside an expression deparse started by `Printer::expr`, reuse that printer's layout (sub-links
@@ -1447,6 +1505,8 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 struct DepCollector {
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
+    /// Plans of the casts met, for [`query_casts`].
+    casts: Vec<CastPlan>,
 }
 
 impl DepCollector {
@@ -1463,13 +1523,27 @@ impl DepCollector {
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
 pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(q)?.out)
+}
+
+/// The conversions a stored query uses (`StoredExpr::casts`).
+pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
+    let mut out = Vec::new();
+    for plan in &collect_references(q)?.casts {
+        record_casts(env, plan, &mut out);
+    }
+    Ok(out)
+}
+
+fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
     let mut d = DepCollector {
         out: Vec::new(),
         seen: HashSet::new(),
+        casts: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
-    Ok(d.out)
+    Ok(d)
 }
 
 /// Visits a query block: its own range table is visible to the expressions and sub-queries below it.
@@ -1643,6 +1717,12 @@ fn collect_expr<'q>(
                 if w.func >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Proc, w.func));
                 }
+            }
+            ExprKind::Cast(c) => {
+                for func in c.plan.user_functions() {
+                    d.add(ObjAddr::new(ObjClass::Proc, func));
+                }
+                d.casts.push(c.plan.clone());
             }
             ExprKind::Collate(c) => {
                 if c.collation >= FIRST_NORMAL_OBJECT_ID {

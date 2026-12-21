@@ -293,9 +293,11 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_class" => class_oid::PG_CLASS,
         "pg_collation" => class_oid::PG_COLLATION,
         "pg_constraint" => class_oid::PG_CONSTRAINT,
+        "pg_conversion" => ObjClass::Conversion.classid(),
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
+        "pg_largeobject" => crate::large_object::CLASS_ID,
         "pg_namespace" => class_oid::PG_NAMESPACE,
         "pg_opclass" => class_oid::PG_OPCLASS,
         "pg_operator" => class_oid::PG_OPERATOR,
@@ -447,7 +449,13 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<St
 /// `pg_get_ruledef` for the `_RETURN` rule of a view (rule OID = view OID).
 fn ruledef(env: &CatalogEnv, rule: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
-    let Some(r) = snap.relation(rule) else { return Ok(None) };
+    let Some(r) = snap.relation(rule) else {
+        let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
+        return match user {
+            Some((rel, x)) => crate::vrel::pg_policy::rule_definition(env, rel, x, pretty).map(Some),
+            None => Ok(None),
+        };
+    };
     if !matches!(r.kind, RelKind::View | RelKind::MatView) {
         return Ok(None);
     }

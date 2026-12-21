@@ -144,6 +144,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
+        let _casts = owner_env.enter_stored_casts(&query.casts);
         let bctx = BindContext {
             env: &owner_env,
             session: BindSession { database: cx.se.services.database_name() },

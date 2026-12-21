@@ -170,7 +170,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
         if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
             // A partial index arbitrates only when the written predicate is the index predicate.
-            let have = bind_stored_expr(b, &stored.sql, target.oid, ExprCtx::index_expr())?;
+            let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
             if &have != want {
                 continue;
             }
@@ -271,7 +271,7 @@ fn index_expressions_match(b: &mut Binder, idx: &Index, target: &TargetTable, ex
     let mut keys: Vec<BoundExpr> = Vec::new();
     for key in idx.key_columns() {
         if let Some(stored) = &key.expr {
-            keys.push(bind_stored_expr(b, &stored.sql, target.oid, ExprCtx::index_expr())?);
+            keys.push(bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?);
         }
     }
     Ok(keys.iter().all(|k| exprs.contains(k)) && exprs.iter().all(|e| keys.contains(e)))

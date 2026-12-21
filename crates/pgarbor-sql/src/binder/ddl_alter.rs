@@ -89,7 +89,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_ddl_expr, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -544,6 +544,9 @@ fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datu
                 Some(v) => v,
                 None => return Ok(None),
             };
+            if !c.plan.user_functions().is_empty() {
+                return Ok(None);
+            }
             let no_types: [TypeId; 0] = [];
             let ctx = fold_ctx(b, ts, &no_types, e.ty);
             Ok(Some(apply_cast(&c.plan, v, &ctx)?))
@@ -590,14 +593,14 @@ fn fast_default_of(b: &Binder, e: &BoundExpr) -> Result<(Option<String>, bool)> 
 }
 
 /// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default_sql(b: &Binder, ty: Oid) -> Option<String> {
+fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
     use pgarbor_catalog::model::TypeDef;
     use pgarbor_catalog::snapshot::UserTypeRef;
     let snap = b.env.snapshot();
     let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
     let obj = snap.type_obj(t)?;
     match &obj.def {
-        TypeDef::Domain { default: Some(d), .. } => Some(d.sql.clone()),
+        TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
         _ => None,
     }
 }
@@ -868,9 +871,8 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
     } else if !has_default && !is_identity && !is_generated {
         // A column of a domain with a DEFAULT: existing rows take the domain's default as the
         // column's missing value (PG `ATExecAddColumn` uses `get_typdefault`).
-        if let Some(sql) = domain_default_sql(b, type_id.oid) {
-            let bound = bind_stored_expr(b, &sql, ev.oid, ExprCtx::column_default())?;
-            let coerced = super::coerce::coerce_assignment(b, &BoundArg::new(bound, None), &name, type_id)?;
+        if let Some(stored) = domain_default(b, type_id.oid) {
+            let coerced = bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?;
             let (fast, volatile) = fast_default_of(b, &coerced)?;
             if !volatile {
                 spec.fast_default = fast;
@@ -1081,20 +1083,20 @@ fn cmd_alter_column_type(
 
     // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`).
     let new_default: Option<Option<StoredExpr>> = if ev.cols[idx].has_default && old_ty != new_ty {
-        let stored_sql = match b
+        let stored = match b
             .env
             .snapshot()
             .relation(ev.oid)
             .and_then(|r| r.columns.get(idx))
             .and_then(|c| c.default.as_ref())
         {
-            Some(d) => Some(d.expr.sql.clone()),
+            Some(d) => Some(d.expr.clone()),
             None => None,
         };
-        match stored_sql {
+        match stored {
             None => None,
-            Some(sql) => {
-                let bound_default = bind_stored_expr(b, &sql, ev.oid, ExprCtx::column_default())?;
+            Some(stored) => {
+                let bound_default = bind_stored_expr(b, &stored, ev.oid, ExprCtx::column_default())?;
                 let darg = BoundArg::new(bound_default, None);
                 match try_coerce(
                     b,

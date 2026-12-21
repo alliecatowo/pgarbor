@@ -9,6 +9,7 @@
 //! and `pgarbor_catalog::routine_body::display` puts the names in when the definition is shown, so the
 //! stored text does not change when the routine is renamed.
 use super::*;
+use pgarbor_catalog::model::StoredCast;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
     BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
@@ -62,11 +63,18 @@ pub fn deparse_routine_body(
     Ok(p.buf)
 }
 
-/// Catalog dependencies of a query or DML statement, in first-occurrence order.
-pub fn statement_dependencies(stmt: &BoundStatement) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
-    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new() };
+/// Catalog dependencies (first-occurrence order) and casts used by a query or DML statement.
+pub fn statement_references(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
+    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new() };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
-    Ok(d.out)
+    let mut casts = Vec::new();
+    for plan in &d.casts {
+        record_casts(env, plan, &mut casts);
+    }
+    Ok((d.out, casts))
 }
 
 fn not_a_query(stmt: &BoundStatement) -> PgError {

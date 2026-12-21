@@ -90,13 +90,15 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 if format.is_some() {
                     return Err(diag::syntax_error_near("FORMAT", pos));
                 }
-                bind_cast(b, expr, data_type, pos, ec)
+                bind_cast(b, kind, expr, data_type, pos, ec)
             }
             CastKind::TryCast => Err(diag::syntax_error_near("TRY_CAST", pos)),
             CastKind::SafeCast => Err(diag::syntax_error_near("SAFE_CAST", pos)),
         },
         Expr::Convert { is_try, expr, data_type, charset, styles, .. } => match data_type {
-            Some(dt) if !*is_try && charset.is_none() && styles.is_empty() => bind_cast(b, expr, dt, pos, ec),
+            Some(dt) if !*is_try && charset.is_none() && styles.is_empty() => {
+                bind_cast(b, &CastKind::Cast, expr, dt, pos, ec)
+            }
             _ => Err(PgError::unimplemented("SQL-10", "CONVERT(... USING ...) and TRY_CONVERT")),
         },
         Expr::IsNull(x) => expr_ops::bind_is_test(b, x, "null", false, ec),
@@ -185,7 +187,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::CompoundFieldAccess { .. } => expr_misc::bind_field_access(b, e, ec),
         Expr::JsonAccess { .. } => Err(PgError::unimplemented("SQL-10", "JSON path access (-> shorthand)")),
         Expr::IsJson { .. } => Err(PgError::unimplemented("SQL-10", "IS [NOT] JSON")),
-        Expr::IsNormalized { .. } => Err(PgError::unimplemented("SQL-10", "IS [NOT] NORMALIZED")),
+        Expr::IsNormalized { .. } => expr_func::bind_special_syntax(b, e, ec),
         Expr::Prefixed { .. } => Err(PgError::unimplemented("SQL-10", "prefixed expression")),
         Expr::InUnnest { .. } => Err(diag::syntax_error_near("UNNEST", pos)),
         Expr::GroupingSets(_) => Err(diag::syntax_error_near("GROUPING SETS", pos)),
@@ -282,7 +284,14 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
 
 /// `CAST(e AS t)` / `e::t` (module docs). The operand is bound first (as PG `transformTypeCast`
 /// does), then the type is resolved, then the explicit coercion is applied.
-pub fn bind_cast(b: &mut Binder, operand: &Expr, data_type: &DataType, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_cast(
+    b: &mut Binder,
+    kind: &CastKind,
+    operand: &Expr,
+    data_type: &DataType,
+    pos: Option<u32>,
+    ec: ExprCtx,
+) -> Result<BoundExpr> {
     // `ARRAY[]::T[]`: the empty array takes the cast's type (see `expr_misc::cast_empty_array`).
     if let Expr::Array(arr) = operand {
         if arr.named && arr.elem.is_empty() {
@@ -307,14 +316,18 @@ pub fn bind_cast(b: &mut Binder, operand: &Expr, data_type: &DataType, pos: Opti
             arg.pos,
         ));
     }
-    // A missing cast pathway is reported at ::. Input errors during an available cast still
+    // A missing cast pathway is reported at the cast itself. Input errors during an available cast still
     // use the operand location carried by BoundArg.
     coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
         .ok_or_else(|| {
-            let cast_pos = separator
-                .filter(|&i| b.src.text()[i..].starts_with("::"))
-                .map(|i| b.src.pos_of_byte(i))
-                .or(arg.pos);
+            // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
+            let cast_pos = match kind {
+                CastKind::DoubleColon => separator
+                    .filter(|&i| b.src.text()[i..].starts_with("::"))
+                    .map(|i| b.src.pos_of_byte(i))
+                    .or(arg.pos),
+                _ => cast_keyword_pos(b.src, operand).or(arg.pos),
+            };
             diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(resolved.id), cast_pos)
         })
 }
@@ -548,12 +561,61 @@ fn type_pos_after(src: &SourceMap, operand: &Expr) -> Option<u32> {
     cast_separator_after(src, operand).map(|i| cast_target_position(src, i))
 }
 
+/// Position of the `CAST` keyword of `CAST(operand AS t)`. The operand's span starts at its innermost
+/// first token, so the parentheses and `CAST`s that open the operand itself are stepped over.
+fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
+    fn leading_casts(e: &Expr) -> usize {
+        match e {
+            Expr::Cast { kind: CastKind::DoubleColon, expr, .. } | Expr::Nested(expr) => leading_casts(expr),
+            Expr::Cast { expr, .. } => 1 + leading_casts(expr),
+            Expr::BinaryOp { left, .. } => leading_casts(left),
+            _ => 0,
+        }
+    }
+    let bytes = src.text().as_bytes();
+    let mut own = leading_casts(operand);
+    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    loop {
+        while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
+            i -= 1;
+        }
+        let end = i;
+        while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i -= 1;
+        }
+        let word = src.text().get(i..end)?;
+        if word.eq_ignore_ascii_case("CAST") {
+            if own == 0 {
+                return Some(src.pos_of_byte(i));
+            }
+            own -= 1;
+        } else if !word.eq_ignore_ascii_case("ROW") {
+            return None;
+        }
+    }
+}
+
 fn cast_target_position(src: &SourceMap, separator: usize) -> u32 {
     src.pos_of_byte(skip_blank(src.text(), separator + 2))
 }
 
 fn cast_separator_after(src: &SourceMap, operand: &Expr) -> Option<usize> {
     let text = src.text();
+    // sqlparser's span of `x::t` ends at `x`, so the separator of an enclosing cast is the next one
+    // after the inner cast's (a type name never contains `::` or the word AS).
+    if let Expr::Cast { kind: CastKind::DoubleColon, expr, .. } = operand {
+        let inner = cast_separator_after(src, expr)? + 2;
+        let rest = text.get(inner..)?.as_bytes();
+        let word = |b: Option<&u8>| b.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        return (0..rest.len()).map(|i| (i, &rest[i..])).find_map(|(i, tail)| {
+            let is_as = tail.len() >= 2
+                && tail[..2].eq_ignore_ascii_case(b"AS")
+                && i > 0
+                && !word(rest.get(i - 1))
+                && !word(tail.get(2));
+            (tail.starts_with(b"::") || is_as).then_some(inner + i)
+        });
+    }
     let span_end = src.byte_offset(operand.span().end)?;
     [Some(span_end), byte_after_end(src, operand)]
         .into_iter()

@@ -154,6 +154,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn locks(&self) -> Result<Vec<LockRow>> {
         self.se.services.locks()
     }
+    fn transaction_timestamp(&self) -> Option<i64> {
+        Some(self.se.txn_ts)
+    }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         self.se.services.prepared_statements()
     }

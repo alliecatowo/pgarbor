@@ -35,6 +35,7 @@ pub mod parser_extra;
 pub mod parser_hier;
 pub mod plpgsql;
 pub mod rewrite;
+pub mod rule_syntax;
 pub mod source;
 pub mod strict_check;
 pub mod syntax_error;

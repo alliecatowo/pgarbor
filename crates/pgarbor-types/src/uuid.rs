@@ -577,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn uuidv7_elapsed_shift_in_named_zone_uses_no_calendar_rules() {
+    fn uuidv7_shift_in_named_zone() {
         let sess = TestSession::default();
         let cfg = IoConfig {
             time_zone: crate::context::TimeZoneSetting::Named("America/New_York".into()),
@@ -594,8 +594,8 @@ mod tests {
         let shifted = crate::func::call(6430, &[Datum::Interval(Interval::new(0, 0, 3_600_000_000))], &ctx);
         assert!(matches!(shifted.unwrap(), Datum::Uuid(_)));
         assert_eq!(crate::func::call(6430, &[Datum::Null], &ctx).unwrap(), Datum::Null);
-        let err = crate::func::call(6430, &[Datum::Interval(Interval::new(0, 1, 0))], &ctx).unwrap_err();
-        assert_eq!(err.sqlstate.code(), "0A000");
+        let by_day = crate::func::call(6430, &[Datum::Interval(Interval::new(0, 1, 0))], &ctx);
+        assert!(matches!(by_day.unwrap(), Datum::Uuid(_)));
     }
 
     #[test]

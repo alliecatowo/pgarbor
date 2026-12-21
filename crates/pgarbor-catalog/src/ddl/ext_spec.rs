@@ -181,6 +181,8 @@ pub enum ExtDdl {
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     Comment { object: ExtObjRef, text: Option<String> },
+    /// SECURITY LABEL up to the provider lookup, which fails before the object is resolved.
+    SecurityLabel { provider: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,6 +229,7 @@ impl ExtDdl {
             AlterExtensionUpdate { .. } | AlterExtensionSchema { .. } | AlterExtensionMember { .. } => "ALTER EXTENSION",
             DropExtensions { .. } => "DROP EXTENSION",
             Comment { .. } => "COMMENT",
+            SecurityLabel { .. } => "SECURITY LABEL",
         }
     }
 }

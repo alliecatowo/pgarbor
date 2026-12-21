@@ -38,7 +38,7 @@ use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, PlConflict, PlVarHook};
 use super::stored::store_expr;
 use super::types::resolve_data_type;
-use crate::deparse::query::{deparse_routine_body, statement_dependencies};
+use crate::deparse::query::{deparse_routine_body, statement_references};
 use crate::diag;
 use crate::extra_stmt::{
     CreateRoutine, RoutineBody, RoutineOption, RoutineOptionKind, RoutineParam, RoutineParamMode, RoutineReturns,
@@ -837,14 +837,21 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
     }
     let sql = deparse_routine_body(b.env, atomic, &stmts)?;
     let mut depends_on = Vec::new();
+    let mut casts = Vec::new();
     for (stmt, _) in &stmts {
-        for dep in statement_dependencies(stmt)? {
+        let (deps, used) = statement_references(b.env, stmt)?;
+        for cast in used {
+            if !casts.contains(&cast) {
+                casts.push(cast);
+            }
+        }
+        for dep in deps {
             if !depends_on.contains(&dep) {
                 depends_on.push(dep);
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 
