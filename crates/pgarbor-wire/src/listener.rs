@@ -70,8 +70,12 @@ impl BoundListener {
 /// listeners/socket files are cleaned up.
 pub fn bind_all(cfg: &ServerConfig) -> Result<Vec<BoundListener>> {
     cfg.validate()?;
-    let mut bound: Vec<BoundListener> = Vec::with_capacity(cfg.listen.len());
-    for spec in &cfg.listen {
+    let mut bound = Vec::with_capacity(cfg.listen.len());
+    let mut first_tcp_port = None;
+    // Resolve TCP ports before binding Unix sockets, then restore configuration order.
+    let (tcp, unix): (Vec<_>, Vec<_>) = cfg.listen.iter().enumerate()
+        .partition(|(_, spec)| matches!(spec, ListenAddr::Tcp { .. }));
+    for (index, spec) in tcp.into_iter().chain(unix) {
         let result = match spec {
             ListenAddr::Tcp { host, port } => {
                 let bind_host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host.as_str() };
@@ -90,18 +94,24 @@ pub fn bind_all(cfg: &ServerConfig) -> Result<Vec<BoundListener>> {
                 })
             }
             ListenAddr::Unix { dir, port } => bind_unix(dir, if *port == 0 {
-                bound.iter().find_map(BoundListener::tcp_addr).map(|a| a.port()).unwrap_or(5432)
+                first_tcp_port.unwrap_or(5432)
             } else { *port }, cfg.unix_socket_mode, spec),
         };
         match result {
-            Ok(listener) => bound.push(listener),
+            Ok(listener) => {
+                if first_tcp_port.is_none() {
+                    first_tcp_port = listener.tcp_addr().map(|addr| addr.port());
+                }
+                bound.push((index, listener));
+            }
             Err(error) => {
-                cleanup_unix_files(&bound);
+                cleanup_unix_files(bound.iter().map(|(_, listener)| listener));
                 return Err(error);
             }
         }
     }
-    Ok(bound)
+    bound.sort_unstable_by_key(|(index, _)| *index);
+    Ok(bound.into_iter().map(|(_, listener)| listener).collect())
 }
 
 // Capture before spawning threads. A server can be stopped or its socket
@@ -272,7 +282,7 @@ fn bind_unix(_dir: &std::path::Path, _port: u16, _mode: u32, _spec: &ListenAddr)
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "Unix-domain sockets are not supported on this platform"))
 }
 
-fn cleanup_unix_files(listeners: &[BoundListener]) {
+fn cleanup_unix_files<'a>(listeners: impl Iterator<Item = &'a BoundListener>) {
     #[cfg(unix)]
     for listener in listeners {
         if let Some((_, path)) = listener.unix.as_ref() { let _ = std::fs::remove_file(path); }
@@ -302,6 +312,35 @@ mod tests {
         let cfg = ServerConfig::loopback("main").with_tcp("127.0.0.1", port);
         let error = bind_all(&cfg).err().expect("occupied port must fail");
         assert!(error.message.contains("address in use"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_port_zero_uses_first_tcp_port_even_when_listed_first() {
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let mut cfg = ServerConfig::loopback("main").with_unix(fixture.path(), 0);
+        cfg.listen.swap(0, 1);
+        cfg.listen.push(cfg.listen[1].clone());
+
+        let listeners = bind_all(&cfg).expect("bind all listeners");
+        let port = listeners[1].tcp_addr().expect("first TCP listener").port();
+        assert_ne!(port, listeners[2].tcp_addr().expect("second TCP listener").port());
+        assert_eq!(
+            listeners[0].unix_path(),
+            Some(fixture.path().join(format!(".s.PGSQL.{port}")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_multi_listener_bind_removes_socket_created_by_this_attempt() {
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let cfg = ServerConfig::loopback("main")
+            .with_unix(fixture.path(), 65431)
+            .with_unix(fixture.path(), 65431);
+        let error = bind_all(&cfg).err().expect("duplicate bind must fail");
+        assert!(error.message.contains("address in use"));
+        assert!(!fixture.path().join(".s.PGSQL.65431").exists());
     }
 
     #[cfg(unix)]

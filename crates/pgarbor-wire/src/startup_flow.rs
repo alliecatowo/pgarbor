@@ -26,7 +26,8 @@
 //!      (names exactly as received, in order);
 //!    * `user`: last occurrence wins; missing/empty -> FATAL `28000` `no PostgreSQL user name specified
 //!      in startup packet`; truncated to 63 bytes at a char boundary (NAMEDATALEN - 1);
-//!    * `database`: last occurrence wins; missing/empty -> same as `user`; truncated to 63 bytes;
+//!    * `database`: last occurrence wins; missing/empty defaults to the resolved `user`;
+//!      truncated to 63 bytes;
 //!    * `application_name` (last wins; the full value is kept, the GUC layer validates it) ->
 //!      `StartupInfo::application_name`;
 //!    * `replication` present and not one of `false`, `off`, `no`, `0` (case-insensitive) -> FATAL
@@ -86,12 +87,15 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
 
     for _ in 0..3 {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let body = match io.poll_startup(Some(remaining))? {
-            Polled::Ready(body) => body,
-            Polled::Eof => return Ok(Outcome::Dropped),
-            Polled::TimedOut => {
-                return send_fatal(io, PgError::new(SqlState::QUERY_CANCELED, "canceling authentication due to timeout"));
-            }
+        if remaining.is_zero() {
+            return send_fatal(io, authentication_timeout());
+        }
+        let body = match io.poll_startup(Some(remaining)) {
+            Ok(Polled::Ready(body)) => body,
+            Ok(Polled::Eof) => return Ok(Outcome::Dropped),
+            Ok(Polled::TimedOut) => return send_fatal(io, authentication_timeout()),
+            Err(WireError::Pg(err)) => return send_fatal(io, err),
+            Err(err) => return Err(err),
         };
         let packet = match parse_startup_packet(&body) {
             Ok(packet) => packet,
@@ -144,7 +148,7 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                 };
                 let database = match last("database") {
                     Some(s) if !s.is_empty() => truncate_name(s),
-                    _ => return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION, "no PostgreSQL user name specified in startup packet")),
+                    _ => user.clone(),
                 };
                 if last("replication").is_some_and(|value| !is_false(value)) {
                     return send_fatal(io, PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "replication connections are not supported"));
@@ -178,6 +182,10 @@ fn send_fatal<T>(io: &mut ConnIo, err: PgError) -> WireResult<T> {
 
 fn layout_error() -> PgError {
     PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid startup packet layout")
+}
+
+fn authentication_timeout() -> PgError {
+    PgError::new(SqlState::QUERY_CANCELED, "canceling authentication due to timeout")
 }
 
 fn truncate_name(value: &str) -> String {
