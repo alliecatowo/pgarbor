@@ -227,8 +227,8 @@ mod tests {
 
     #[test]
     fn direct_cyrillic_mapping_is_not_the_unicode_round_trip() {
-        // KOI8R 0xA4 has no WIN866 equivalent by name, but PostgreSQL maps it to 0xD6.
-        assert_eq!(converted(&[0xa4], id("koi8r"), id("win866")).unwrap(), vec![0xd6]);
+        // Through Unicode, KOI8R 0xA4 would become WIN866 0xD6; PostgreSQL maps it to 0xF3.
+        assert_eq!(converted(&[0xa4], id("koi8r"), id("win866")).unwrap(), vec![0xf3]);
     }
 
     #[test]
