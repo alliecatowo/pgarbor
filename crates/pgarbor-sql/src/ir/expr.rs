@@ -324,6 +324,16 @@ pub struct SubscriptExpr {
     pub is_slice: bool,
 }
 
+/// `SET c[i] = value` (PG `SubscriptingRef` with `refassgnexpr`): `container` with one element
+/// replaced. `ty` = the container's base type. Only the fixed-length geometric types bind to this yet.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptAssignExpr {
+    pub container: BoundExpr,
+    pub subscripts: Vec<BoundExpr>,
+    pub value: BoundExpr,
+}
+
 /// `left op ANY|ALL (array)` (PG `ScalarArrayOpExpr`). `x IN (1,2,3)` binds to
 /// `ScalarArrayOp{ use_or: true, op: "=", right: ArrayExpr[1,2,3] }`; `x NOT IN (...)` to
 /// `ScalarArrayOp{ use_or: false, op: "<>" }`.
@@ -530,6 +540,7 @@ pub enum ExprKind {
     Row(Box<RowExpr>),
     FieldSelect(Box<FieldSelect>),
     Subscript(Box<SubscriptExpr>),
+    SubscriptAssign(Box<SubscriptAssignExpr>),
     ScalarArrayOp(Box<ScalarArrayOp>),
     RowCompare(Box<RowCompare>),
     SubLink(Box<SubLink>),

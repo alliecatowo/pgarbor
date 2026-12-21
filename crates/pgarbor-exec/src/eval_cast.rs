@@ -57,7 +57,10 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
-use pgarbor_sql::ir::{ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptExpr, SubscriptItem};
+use pgarbor_sql::ir::{
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptAssignExpr, SubscriptExpr,
+    SubscriptItem,
+};
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, cast_datum, CastContext, CastStep};
@@ -216,6 +219,38 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
         other => return Err(type_mismatch("array", &other)),
     };
     subscript::fetch(&*arr, &subs)
+}
+
+/// `SET c[i] = value` on a fixed-length geometric value: a NULL subscript is an error; a NULL
+/// container or value leaves the column as it was.
+pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
+    let container = eval(ex, &s.container, row)?;
+    let mut indexes = Vec::with_capacity(s.subscripts.len());
+    for subscript in &s.subscripts {
+        match eval(ex, subscript, row)? {
+            Datum::Int4(i) => indexes.push(i),
+            Datum::Null => {
+                return Err(PgError::new(
+                    SqlState::NULL_VALUE_NOT_ALLOWED,
+                    "array subscript in assignment must not be null",
+                ))
+            }
+            other => return Err(type_mismatch("integer", &other)),
+        }
+    }
+    let value = eval(ex, &s.value, row)?;
+    let mut geo = match container {
+        Datum::Geo(geo) if !value.is_null() => geo,
+        unchanged => return Ok(unchanged),
+    };
+    let out_of_range = |message: &str| PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, message);
+    let [index] = indexes.as_slice() else {
+        return Err(out_of_range("wrong number of array subscripts"));
+    };
+    if !geo.set_component(*index, &value) {
+        return Err(out_of_range("array subscript out of range"));
+    }
+    Ok(Datum::Geo(geo))
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to

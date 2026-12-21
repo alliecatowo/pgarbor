@@ -3493,6 +3493,10 @@ fn next_significant(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
 /// identifiers cannot contain.
 pub const SUBSCRIPT_TARGET_MARKER: &str = "\0pgarbor subscript target";
 
+/// Function name that carries a subscripted SET assignment. `SET p[1] = v` is rewritten to
+/// `p."<marker>" = "<this>"(p[1], v)` so that the subscripts and the value keep their source positions.
+pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
+
 /// One indirected target found by [`scan_target_list`]: (name token index, first suffix token index,
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
@@ -3865,11 +3869,57 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             out.extend_from_slice(&toks[at..first]);
             out.push(TokenWithSpan::new(Token::Period, toks[first].span));
             out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_MARKER, Some('"')), toks[first].span));
+            if let Some((eq, end)) = assigned_value_extent(toks, last) {
+                let span = toks[eq].span;
+                out.extend_from_slice(&toks[last + 1..=eq]);
+                out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_ASSIGN_MARKER, Some('"')), span));
+                out.push(TokenWithSpan::new(Token::LParen, span));
+                out.extend_from_slice(&toks[name..=last]);
+                out.push(TokenWithSpan::new(Token::Comma, span));
+                out.extend_from_slice(&toks[eq + 1..end]);
+                out.push(TokenWithSpan::new(Token::RParen, span));
+                at = end;
+                continue;
+            }
         }
         at = last + 1;
     }
     out.extend_from_slice(&toks[at..]);
     out
+}
+
+/// The `=` that follows the SET target ending at token `last`, and the index just past its value: the
+/// next depth-0 comma, semicolon, unmatched `)` or clause keyword. `None` when no value follows.
+fn assigned_value_extent(toks: &[TokenWithSpan], last: usize) -> Option<(usize, usize)> {
+    let eq = next_significant(toks, last + 1).filter(|&k| matches!(toks[k].token, Token::Eq))?;
+    let mut depth = 0usize;
+    let mut previous: Option<String> = None;
+    let mut end = eq + 1;
+    while let Some(t) = toks.get(end) {
+        match &t.token {
+            Token::EOF => break,
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket if depth == 0 => break,
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::Comma | Token::SemiColon if depth == 0 => break,
+            _ => {}
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            let word = bare_word(&t.token);
+            // `IS [NOT] DISTINCT FROM` is an operator, not the FROM clause.
+            let clause = match word.as_deref() {
+                Some("WHERE" | "RETURNING") => true,
+                Some("FROM") => previous.as_deref() != Some("DISTINCT"),
+                _ => false,
+            };
+            if depth == 0 && clause {
+                break;
+            }
+            previous = word;
+        }
+        end += 1;
+    }
+    next_significant(toks, eq + 1).filter(|&first| first < end).map(|_| (eq, end))
 }
 
 /// Scan one comma-separated target list starting at token `start`. The list ends at the first depth-0
