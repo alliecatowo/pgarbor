@@ -286,7 +286,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     match pgarbor_types::names::resolve_type_name(b.env, &a.ty) {
                         Ok(t) => types.push(t.oid),
                         Err(e) if *if_exists && e.sqlstate == SqlState::UNDEFINED_OBJECT => {
-                            let mut n = PgError::notice(format!("type \"{}\" does not exist, skipping", type_text(&a.ty)));
+                            let mut n = PgError::notice(format!("type \"{}\" does not exist, skipping", a.ty.grammar_text()));
                             n.sqlstate = SqlState::SUCCESSFUL_COMPLETION;
                             notices.push(n);
                             skip = true;
@@ -454,6 +454,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             let names = names.iter().map(|n| b.ident(n)).collect();
             Ok(ext(ExtDdl::DropExtensions { if_exists: *if_exists, names, cascade: *cascade }))
         }
+        ExtStmt::SecurityLabel { provider } => {
+            Ok(ext(ExtDdl::SecurityLabel { provider: provider.as_ref().map(|p| b.ident(p)) }))
+        }
         ExtStmt::Comment { object, text } => {
             let text = match text {
                 Some(s) if !s.is_empty() => Some(s.clone()),
@@ -464,13 +467,5 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 None => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
             }
         }
-    }
-}
-
-/// The written type name for messages.
-fn type_text(t: &TypeName) -> String {
-    match &t.schema {
-        Some(s) => format!("{s}.{}", t.name),
-        None => t.name.clone(),
     }
 }

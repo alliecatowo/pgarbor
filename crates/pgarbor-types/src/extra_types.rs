@@ -19,7 +19,7 @@
 //! - `bit` and `varbit` share packed bit strings and PostgreSQL text and binary I/O.
 //!
 //! Everything else is 0A000 via `PgError::unimplemented("TYP-42", ...)` naming the type or function
-//! (e.g. `type point is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
+//! (e.g. `type tid is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
 //! amendment request `contracts/amendments/pgarbor-types-03-datum-variants.md`.
 use crate::array;
 use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
@@ -27,6 +27,7 @@ use crate::context::IoCtx;
 use crate::datum::{BitString, Datum, TypeId, type_mismatch};
 use crate::network;
 use crate::func::{FuncImpl, ScalarFn};
+use crate::geometry;
 use crate::oids;
 use crate::io as pg_io;
 use crate::registry::{self, TypeInfo};
@@ -110,6 +111,9 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match info.input {
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
+        "point_in" | "line_in" | "lseg_in" | "box_in" | "path_in" | "poly_in" | "circle_in" => {
+            geometry::input(ty, s)
+        }
         "inet_in" => Ok(Datum::Inet(network::parse_inet(s, false)?)),
         "cidr_in" => Ok(Datum::Inet(network::parse_inet(s, true)?)),
         "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
@@ -126,6 +130,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match info.output {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
+        "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
+            geometry::output(ctx, d)
+        }
         "inet_out" => network::inet_out(d, false),
         "cidr_out" => network::inet_out(d, true),
         "macaddr_out" | "macaddr8_out" => match d {
@@ -146,6 +153,9 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match info.receive {
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
+        "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
+            geometry::recv(ty, buf)
+        }
         "inet_recv" => network::inet_recv(buf, false),
         "cidr_recv" => network::inet_recv(buf, true),
         "macaddr_recv" => {
@@ -168,6 +178,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match info.send {
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
+        "point_send" | "line_send" | "lseg_send" | "box_send" | "path_send" | "poly_send" | "circle_send" => {
+            geometry::send(d)
+        }
         "inet_send" => network::inet_send(d, false),
         "cidr_send" => network::inet_send(d, true),
         "macaddr_send" | "macaddr8_send" => match d {
@@ -184,6 +197,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 
 /// Function registry hook for implemented procs in the fallback catalog category.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    if let Some(found) = geometry::lookup(proc) {
+        return Some(found);
+    }
     let function: ScalarFn = match proc.prosrc {
         "biteq" => |args, _| bit_compare(args, |o| o.is_eq()),
         "bitne" => |args, _| bit_compare(args, |o| o.is_ne()),
@@ -834,7 +850,7 @@ mod tests {
 
     const MONEY: TypeId = TypeId::of(790);
     const ACLITEM: TypeId = TypeId::of(1033);
-    const POINT: TypeId = TypeId::of(600);
+    const TID: TypeId = TypeId::of(27);
     const ANYELEMENT: TypeId = TypeId::of(2283);
     const ANYARRAY: TypeId = TypeId::of(2277);
 
@@ -1073,9 +1089,9 @@ mod tests {
     #[test]
     fn unsupported_types_keep_the_lease_error() {
         with_ctx(|ctx| {
-            let e = err_of(pg_io::input(ctx, POINT, "(1,2)"));
+            let e = err_of(pg_io::input(ctx, TID, "(1,2)"));
             assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
-            assert_eq!(e.message, "type point is not supported by PGArbor yet");
+            assert_eq!(e.message, "type tid is not supported by PGArbor yet");
             assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: TYP-42"));
         });
     }
