@@ -133,7 +133,7 @@ mod tests {
             assert!(crate::io::recv(&ctx, ty, &wire[..wire.len() - 1]).is_err(), "{text}");
             let row = encode_row(&[value.clone(), Datum::Int4(7)]).unwrap();
             assert_eq!(decode_row(&row).unwrap(), [value, Datum::Int4(7)]);
-            assert_eq!(decode_columns(&row, &[1], 2).unwrap(), [Datum::Int4(7)]);
+            assert_eq!(decode_columns(&row, &[1], 2).unwrap(), [Datum::Null, Datum::Int4(7)]);
             assert!(decode_row(&row[..row.len() - 1]).is_err(), "{text}");
         }
     }
