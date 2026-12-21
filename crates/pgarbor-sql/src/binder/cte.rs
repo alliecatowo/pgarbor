@@ -52,7 +52,10 @@
 //!   not implemented`). Bindings made by a failed attempt are rolled back with [`Mark`].
 //! * `CteRef::levels_up` counts WITH frames (WITH-owning query levels), not query scopes.
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{Cte, CteAsMaterialized, LimitClause, Query, SetExpr, SetOperator, SetQuantifier, Statement, With};
+use sqlparser::ast::{
+    Cte, CteAsMaterialized, FromTable, LimitClause, ObjectName, Query, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableObject, With,
+};
 
 use super::context::Binder;
 use super::dispatch;
@@ -108,6 +111,8 @@ const KEY_DEF_POS: &str = "cte.def_pos";
 const KEY_SELFREF_POS: &str = "cte.selfref_pos";
 /// `"<frame>:<entry>"`: a sibling that the analysis needs first (set by `find_cte`).
 const KEY_NEED: &str = "cte.need";
+/// The frame and entry of the modifying item being bound, with its definition position.
+const KEY_MODIFYING: &str = "cte.modifying";
 
 /// Context of a self reference inside a recursive term (PG `RecursionContext`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,19 +483,49 @@ fn analyze_one(b: &mut Binder, with: &With, top_level: bool, names: &[String], i
     let recursive_with = with.recursive;
     match cte.query.body.as_ref() {
         SetExpr::Insert(st) | SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Merge(st) => {
-            if recursive_with {
-                // PostgreSQL rejects a recursive WITH containing a modifying item before
-                // analyzing any query-bodied recursive item (parse_cte.c: analyzeCTE).
-                return Err(err_at(
-                    SqlState::INVALID_RECURSION,
-                    format!("recursive query \"{name}\" must not contain data-modifying statements"),
-                    def_pos,
-                ));
+            // The PG dependency walker visits the target RangeVar too. The DML
+            // binder resolves that name directly in the catalog.
+            if recursive_with
+                && modifying_target(st)
+                    .and_then(|target| match target.0.as_slice() {
+                        [part] => part.as_ident(),
+                        _ => None,
+                    })
+                    .is_some_and(|ident| b.ident(ident) == name)
+            {
+                return Err(recursive_modification(&name, def_pos));
             }
             analyze_dml(b, cte, top_level, recursive_with, i, &name, def_pos, materialized, st)
         }
         _ => analyze_query(b, cte, recursive_with, i, &name, def_pos, materialized),
     }
+}
+
+fn modifying_target(st: &Statement) -> Option<&ObjectName> {
+    use super::update_delete::plain_table_target;
+
+    let target = match st {
+        Statement::Insert(insert) => return match &insert.table {
+            TableObject::TableName(name) => Some(name),
+            _ => None,
+        },
+        Statement::Delete(delete) => {
+            let FromTable::WithFromKeyword(items) = &delete.from else { return None; };
+            let [target] = items.as_slice() else { return None; };
+            &target.relation
+        }
+        Statement::Update(update) => &update.table.relation,
+        Statement::Merge(merge) => &merge.table,
+        _ => return None,
+    };
+    plain_table_target(target).ok().map(|(name, _)| name)
+}
+
+fn recursive_modification(name: &str, pos: Option<u32>) -> PgError {
+    diag::invalid_recursion(
+        format!("recursive query \"{name}\" must not contain data-modifying statements"),
+        pos,
+    )
 }
 
 /// Data-modifying item (PG `analyzeCTE`, `DeleteStmt`/`InsertStmt`/`UpdateStmt` bodies).
@@ -511,11 +546,15 @@ fn analyze_dml(
         return Err(err_at(SqlState::FEATURE_NOT_SUPPORTED, msg, def_pos));
     }
     let aliases = column_aliases(b, cte);
+    let saved = scratch_get(b, KEY_MODIFYING);
     if recursive_with {
-        // A data-modifying item cannot reference itself; siblings it names are still ordered first.
         set_state(b, i, true, false, Vec::new())?;
+        let frame = b.cte_frames.len() - 1;
+        b.scratch.insert(KEY_MODIFYING, format!("{frame}:{i}:{}", def_pos.unwrap_or(0)));
     }
-    let bound = dispatch::bind_inner_statement(b, st, false)?;
+    let bound = dispatch::bind_inner_statement(b, st, false);
+    scratch_restore(b, KEY_MODIFYING, saved);
+    let bound = bound?;
     let mut columns = match &bound {
         BoundStatement::Insert(x) => output_columns(&x.returning),
         BoundStatement::Update(x) => output_columns(&x.returning),
@@ -828,6 +867,14 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
     }
     if in_progress {
         if !recursive {
+            // PG checkWellFormedRecursion rejects a modifying body only when it
+            // references its own CTE. DML target names are resolved separately.
+            if let Some(def) = b.scratch.get(KEY_MODIFYING)
+                .and_then(|active| active.strip_prefix(&format!("{f}:{e}:")))
+            {
+                let def_pos = def.parse::<u32>().ok().filter(|&p| p != 0);
+                return Err(recursive_modification(name, def_pos));
+            }
             return Err(diag::invalid_recursion(recursion_message(RecCtx::NonRecursiveTerm, name), pos));
         }
         if b.cte_frames[f].entries[e].columns.is_empty() {
@@ -959,13 +1006,51 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-16 and a catalog table t (create it with testing::run and a CreateTableSpec)"]
-    fn recursive_with_dml_reports_modifying_cte_error_at_definition() {
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
-        let sql = "WITH RECURSIVE t AS (DELETE FROM t RETURNING *) SELECT * FROM t";
+    fn recursive_with_only_rejects_self_referencing_modifications() {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::testing;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let spec = CreateTableSpec {
+            namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+            name: "t".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("x", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |txn| {
+            txn.create_table(&spec)?;
+            Ok(())
+        }).expect("create table");
+
+        for sql in [
+            "WITH RECURSIVE d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "WITH RECURSIVE t AS (DELETE FROM public.t RETURNING *) SELECT * FROM t",
+            "WITH RECURSIVE d AS (INSERT INTO t SELECT n FROM r RETURNING x), \
+             r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM d",
+        ] {
+            let out = bind_sql(&env, sql).expect(sql);
+            let q = query_of(&out).expect("query");
+            assert!(matches!(q.ctes[0].body, CteBody::Modify(_)));
+            assert!(!q.ctes[0].recursive);
+        }
+
+        let sql = "WITH RECURSIVE d(n) AS (INSERT INTO t SELECT n FROM d RETURNING x) SELECT 1";
         let err = bind_sql(&env, sql).expect_err("recursive DML is invalid");
         assert_eq!(err.sqlstate, SqlState::INVALID_RECURSION);
-        assert_eq!(err.message, "recursive query \"t\" must not contain data-modifying statements");
+        assert_eq!(err.message, "recursive query \"d\" must not contain data-modifying statements");
+        assert_eq!(err.position, Some(16));
+        let err = bind_sql(&env, "WITH RECURSIVE d AS (DELETE FROM d RETURNING *) SELECT 1")
+            .expect_err("the modifying target names the CTE");
+        assert_eq!(err.sqlstate, SqlState::INVALID_RECURSION);
         assert_eq!(err.position, Some(16));
     }
 
