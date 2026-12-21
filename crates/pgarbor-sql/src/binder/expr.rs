@@ -54,7 +54,7 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, ValueWithSpan};
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
@@ -129,19 +129,16 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 0, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 1, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::SimilarTo { negated, expr, pattern, escape_char } => {
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 2, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 2, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::RLike { regexp, .. } => Err(diag::syntax_error_near(if *regexp { "REGEXP" } else { "RLIKE" }, pos)),
         Expr::AnyOp { left, compare_op, right, .. } => bind_any_all(b, left, compare_op, right, false, ec),
@@ -334,15 +331,6 @@ fn bind_any_all(
         return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
-}
-
-/// The escape character of LIKE/ILIKE/SIMILAR TO: only a literal is supported.
-fn escape_value(esc: Option<&Expr>) -> Result<Option<&ValueWithSpan>> {
-    match esc {
-        None => Ok(None),
-        Some(Expr::Value(v)) => Ok(Some(v)),
-        Some(_) => Err(PgError::unimplemented("SQL-10", "LIKE ... ESCAPE with a non-literal escape character")),
-    }
 }
 
 /// Position of the first character of `e`, looking through parentheses.

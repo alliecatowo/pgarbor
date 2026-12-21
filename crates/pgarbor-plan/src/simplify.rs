@@ -530,12 +530,14 @@ fn step_foldable(step: &CastStep) -> bool {
             Some(p) => p.volatility == Volatility::Immutable,
             None => false,
         },
-        // Date/time I/O depends on DateStyle/TimeZone/IntervalStyle (stable in PG), in either direction.
+        // Date/time I/O depends on DateStyle/TimeZone/IntervalStyle in either
+        // direction. Bytea output depends on bytea_output.
         CastStep::ViaIo { from, to } => {
             !(is_text_like(from.oid) && is_clock_type(to.oid))
                 && !(is_clock_type(from.oid) && is_text_like(to.oid))
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
+                && from.oid != TypeId::BYTEA.oid
         }
         CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
     }
@@ -1039,6 +1041,22 @@ mod tests {
             TypeId::INT8,
         );
         assert_eq!(simplify_with(&env, cast, None)?, BoundExpr::constant(Datum::Int8(1), TypeId::INT8));
+        Ok(())
+    }
+
+    #[test]
+    fn bytea_output_cast_is_not_folded() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let plan = plan_cast(&env, TypeId::BYTEA, TypeId::TEXT, CastContext::Explicit)?;
+        let cast = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: BoundExpr::constant(Datum::Bytea(vec![0xff]), TypeId::BYTEA),
+                plan,
+                form: pgarbor_sql::ir::CoercionForm::Explicit,
+            })),
+            TypeId::TEXT,
+        );
+        assert_eq!(simplify_with(&env, cast.clone(), None)?, cast);
         Ok(())
     }
 

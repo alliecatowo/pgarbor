@@ -74,7 +74,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
 use pgarbor_types::{oids, registry, TypeEnv, TypeId};
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value, ValueWithSpan};
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -957,16 +957,23 @@ pub fn bind_like(
     negated: bool,
     e: &Expr,
     pattern: &Expr,
-    escape: Option<&ValueWithSpan>,
+    escape: Option<&Expr>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let pos = b.pos(e);
     let subject = bind_operand(b, e, ec)?;
     let pat = bind_operand(b, pattern, ec)?;
-    let esc = match escape {
-        Some(v) => Some(bind_operand(b, &Expr::Value(v.clone()), ec)?),
-        None => None,
+    let esc = if let Some(e) = escape {
+        let arg = bind_operand(b, e, ec)?;
+        // The escape helper merges its own input collations before the operator
+        // merges the helper's result collation with the subject's.
+        check_operator_collations(b, &pat, &arg, e)?;
+        check_operator_collations(b, &subject, &arg, e)?;
+        Some(arg)
+    } else {
+        None
     };
+    check_operator_collations(b, &subject, &pat, pattern)?;
     let (opname, pattern_arg) = match kind {
         0 | 1 => {
             let name = match (kind, negated) {
@@ -1244,6 +1251,39 @@ mod tests {
             assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE, "{sql}");
             assert_eq!(err.message, message, "{sql}");
             assert_eq!(err.position, Some(11), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_escape_expressions_and_collations() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use pgarbor_types::context::IoConfig;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        for sql in [
+            "SELECT 'a_c'::bytea LIKE 'a$__'::bytea ESCAPE '$'::bytea",
+            "SELECT 'a_c' NOT ILIKE 'A#_C' ESCAPE lower('#'::text)",
+            "SELECT 'a' SIMILAR TO 'a' ESCAPE NULL::text",
+            "SELECT substring('Thomas' FOR 2::bigint)",
+        ] {
+            crate::bind(&crate::parse_one(sql)?, &ctx)?;
+        }
+        for sql in [
+            r#"SELECT 'a' COLLATE "C" LIKE 'a' COLLATE "POSIX""#,
+            r#"SELECT 'a' COLLATE "C" LIKE 'a' ESCAPE ('#' COLLATE "POSIX")"#,
+            r#"SELECT 'a' SIMILAR TO ('a' COLLATE "C") ESCAPE ('#' COLLATE "POSIX")"#,
+        ] {
+            let raw = crate::parse_one(sql)?;
+            let err = crate::bind(&raw, &ctx).err().expect("conflicting collations");
+            assert_eq!(err.sqlstate, SqlState::COLLATION_MISMATCH, "{sql}");
         }
         Ok(())
     }
