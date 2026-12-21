@@ -47,9 +47,11 @@ use std::sync::Arc;
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::{BackendState, Txn};
+use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
@@ -57,7 +59,7 @@ use pgarbor_exec::{execute_with_channel, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -79,6 +81,29 @@ pub struct ParamValues {
 const MAX_CATALOG_ATTEMPTS: u32 = 8;
 
 impl Session {
+    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
+    fn reject_concurrent_partitioned_drop(&mut self, drop: &BoundDrop) -> Result<()> {
+        let env = self.refresh_env()?;
+        for target in &drop.targets {
+            let partitioned = match env.lookup_class(target.schema.as_deref(), &target.name)? {
+                Some(ClassRef::Index(oid)) => {
+                    let snap = env.snapshot();
+                    snap.index(oid)
+                        .and_then(|i| snap.relation(i.table))
+                        .is_some_and(|t| t.kind == RelKind::PartitionedTable)
+                }
+                _ => false,
+            };
+            if partitioned {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot drop partitioned index \"{}\" concurrently", target.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Run one parsed statement end to end (module docs). Returns the output with notices and
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
@@ -204,6 +229,12 @@ impl Session {
         };
         let BindOutput { statement, param_types, notices: bind_notices } = bound;
         notices.extend(bind_notices);
+
+        if let BoundStatement::Drop(drop) = &statement {
+            if raw.drops_index_concurrently()? {
+                self.reject_concurrent_partitioned_drop(drop)?;
+            }
+        }
 
         // Step 5: session-level statements never reach the executor.
         if let Some(mut result) = self.exec_session_statement(&statement)? {

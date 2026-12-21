@@ -22,8 +22,8 @@
 //! (which calls `insert_row` when there is no conflict); else `insert_row`. Returns
 //! `Some(InsertedRow)` for rows that were inserted or updated, `None` for rows skipped by DO NOTHING.
 //! A plain failing row is an `Err` (the statement fails).
-use pgarbor_common::{PgError, Result};
-use pgarbor_plan::plan::InsertSpec;
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
 use pgarbor_types::Datum;
 
 use crate::constraints;
@@ -115,6 +115,22 @@ pub fn insert_row(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<
     insert_row_ref(ex, td, &row)
 }
 
+/// ON CONFLICT of a partitioned target names the parent's arbiter indexes: translate them to the
+/// routed leaf's partitions of those indexes.
+fn leaf_conflict(ex: &Executor, leaf: &TableDesc, conflict: &ConflictSpec) -> ConflictSpec {
+    let snap = ex.cx.se.env.snapshot();
+    let descends = |index: Oid, ancestor: Oid| {
+        std::iter::successors(snap.index(index), |i| snap.index(i.parent)).any(|i| i.oid == ancestor)
+    };
+    let mut leaf_plan = conflict.clone();
+    for arbiter in &mut leaf_plan.arbiter_indexes {
+        if let Some(found) = leaf.indexes.iter().find(|i| descends(i.oid, *arbiter)) {
+            *arbiter = found.oid;
+        }
+    }
+    leaf_plan
+}
+
 /// INSERT driver for one input row (module docs, "insert_input_row").
 pub fn insert_input_row(
     ex: &mut Executor,
@@ -133,7 +149,13 @@ pub fn insert_input_row(
         }
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
-            Some(conflict) => match dml_conflict::insert_or_resolve(ex, &leaf, conflict, leaf_row, conflict_state)? {
+            Some(conflict) => match dml_conflict::insert_or_resolve(
+                ex,
+                &leaf,
+                &leaf_conflict(ex, &leaf, conflict),
+                leaf_row,
+                conflict_state,
+            )? {
                 ConflictOutcome::Inserted { rowid, row } | ConflictOutcome::Updated { rowid, row } => {
                     Ok(Some(InsertedRow { table: leaf.oid, rowid, row: back(&row) }))
                 }

@@ -98,9 +98,13 @@ impl<'a> CatalogTxn<'a> {
         let rel = relation_of(&env, spec.table)?;
         match rel.kind {
             RelKind::Table | RelKind::MatView => {}
-            RelKind::PartitionedTable => {
-                return Err(PgError::unimplemented("CAT-13", "CREATE INDEX on a partitioned table"));
+            RelKind::PartitionedTable if spec.concurrently => {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot create index on partitioned table \"{}\" concurrently", rel.name),
+                ));
             }
+            RelKind::PartitionedTable => {}
             other => {
                 return Err(errors::operation_not_supported_for(
                     &format!("cannot create index on relation \"{}\"", rel.name),
@@ -138,8 +142,12 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
-        self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
         self.record_created(ObjectAddress::relation(oid));
+        if rel.kind == RelKind::PartitionedTable {
+            self.propagate_index(oid)?;
+        } else {
+            self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
+        }
         Ok(Some(oid))
     }
 
@@ -296,6 +304,7 @@ impl<'a> CatalogTxn<'a> {
             constraint,
             options,
             persistence: rel.persistence,
+            parent: 0,
         };
         self.put(CatalogObject::Index(index))?;
         Ok(oid)
