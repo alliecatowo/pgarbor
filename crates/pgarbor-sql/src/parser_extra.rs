@@ -13,6 +13,7 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
+use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -146,6 +147,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::LargeObject => parse_large_object(&mut cx),
         },
     }
 }
@@ -213,6 +215,8 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
+    LargeObject,
 }
 
 /// Where a chunk goes: a fully parsed statement, or a recognized-but-unsupported feature name.
@@ -239,6 +243,8 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["COMMENT", "ON", "LARGE"], Known::LargeObject),
+    (&["ALTER", "LARGE"], Known::LargeObject),
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
@@ -978,6 +984,37 @@ fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     };
     cx.finish()?;
     Ok(ExtraStatement::CommentRoutine { kind, name, args, comment })
+}
+
+/// PG `ALTER LARGE OBJECT NumericOnly OWNER TO RoleSpec` and `COMMENT ON LARGE OBJECT NumericOnly IS
+/// {Sconst|NULL}`.
+fn parse_large_object(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let comment = cx.word("COMMENT");
+    if comment {
+        cx.expect_word("ON")?;
+    } else {
+        cx.expect_word("ALTER")?;
+    }
+    cx.expect_word("LARGE")?;
+    cx.expect_word("OBJECT")?;
+    let oid = cx.numeric()?;
+    let action = if comment {
+        cx.expect_word("IS")?;
+        if cx.word("NULL") {
+            LargeObjectAction::Comment(None)
+        } else {
+            match cx.string_const() {
+                Some(s) => LargeObjectAction::Comment(Some(s)),
+                None => return Err(cx.fail_here()),
+            }
+        }
+    } else {
+        cx.expect_word("OWNER")?;
+        cx.expect_word("TO")?;
+        LargeObjectAction::OwnerTo(role_spec(cx)?)
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::LargeObject { oid, action })
 }
 
 /// One argument of a routine named by COMMENT (PG `func_arg` without a default): `[mode] [name] type`.

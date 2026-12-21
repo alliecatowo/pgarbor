@@ -865,6 +865,13 @@ pub enum MaintenanceKind {
     Checkpoint,
 }
 
+/// What a large-object DDL statement changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LargeObjectChange {
+    Comment(Option<String>),
+    Owner(Oid),
+}
+
 /// The statement variants.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -906,6 +913,8 @@ pub enum BoundStatement {
     Drop(Box<BoundDrop>),
     DropDatabase { name: String, if_exists: bool, force: bool },
     Comment { addr: ObjectAddress, text: Option<String> },
+    /// `ALTER LARGE OBJECT` / `COMMENT ON LARGE OBJECT` (amendment pgarbor-large-objects).
+    LargeObject { oid: Oid, change: LargeObjectChange },
     /// Extensibility DDL (operators, aggregates, operator classes/families, casts, conversions,
     /// collations, extensions): executed by `CatalogTxn::run_ext` (amendment pgarbor-sql-rewrite-rls-merge).
     Ext(Box<pgarbor_catalog::ddl::ext_spec::ExtDdl>),
@@ -1000,6 +1009,8 @@ impl BoundStatement {
             BoundStatement::Drop(d) => format!("DROP {}", drop_kind_word(d.kind)),
             BoundStatement::DropDatabase { .. } => "DROP DATABASE".into(),
             BoundStatement::Comment { .. } => "COMMENT".into(),
+            BoundStatement::LargeObject { change: LargeObjectChange::Comment(_), .. } => "COMMENT".into(),
+            BoundStatement::LargeObject { change: LargeObjectChange::Owner(_), .. } => "ALTER LARGE OBJECT".into(),
             BoundStatement::Ext(e) => e.tag().into(),
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),

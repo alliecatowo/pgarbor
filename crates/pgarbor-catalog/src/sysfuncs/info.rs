@@ -296,6 +296,7 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
+        "pg_largeobject" => crate::large_object::CLASS_ID,
         "pg_namespace" => class_oid::PG_NAMESPACE,
         "pg_opclass" => class_oid::PG_OPCLASS,
         "pg_operator" => class_oid::PG_OPERATOR,

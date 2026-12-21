@@ -166,6 +166,14 @@ pub fn call_set(proc_oid: Oid, args: &[Datum], ctx: &FuncCtx) -> Result<SetIter>
     implementation(proc_oid)?.call_set(args, ctx)
 }
 
+/// Large-object functions need the transaction, so the executor implements them. `lo_import` and
+/// `lo_export` (server files) are not supported.
+const LARGE_OBJECT_PROCS: &[&str] = &[
+    "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
+    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
+    "lo_put",
+];
+
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
         ImplModule::Bool => scalar::bool::lookup(p),
@@ -201,7 +209,9 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         | ImplModule::AggOrderedSet => Some(FuncImpl::Aggregate),
         ImplModule::Window => Some(FuncImpl::Window),
         ImplModule::External => Some(FuncImpl::External),
-        ImplModule::Unsupported => text::encoding::lookup(p).or_else(|| extra_types::lookup(p)),
+        ImplModule::Unsupported => text::encoding::lookup(p)
+            .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| extra_types::lookup(p)),
     }
 }
 
