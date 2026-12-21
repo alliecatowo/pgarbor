@@ -676,8 +676,10 @@ fn timeofday_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (offset_secs, zone) = match &ctx.io.time_zone {
         TimeZoneSetting::Utc => (0i64, "UTC".to_string()),
         TimeZoneSetting::Fixed { name, secs_east } => (i64::from(*secs_east), name.clone()),
-        TimeZoneSetting::Named(name) => {
-            return Err(PgError::unimplemented(LEASE, format!("timeofday in named time zone {name}")));
+        TimeZoneSetting::Named(_) => {
+            let now = ctx.session.clock_timestamp();
+            let east = crate::datetime::tz::offset_at_utc(&ctx.io.time_zone, now)?;
+            (i64::from(east), crate::datetime::tz::abbrev_at_utc(&ctx.io.time_zone, now)?)
         }
     };
     // Timestamps are µs since 2000-01-01 (UTC); shift to local wall-clock time.

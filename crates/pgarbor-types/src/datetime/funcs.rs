@@ -28,7 +28,7 @@ use crate::datetime::date::date_to_timestamp;
 use crate::datetime::timestamp::{timestamp_add_interval, tz_add_interval};
 use crate::datetime::tz::{self, ZoneSpec};
 use crate::datetime::{
-    dt_parse_error, interval, out_of_range, DtErr, Itm, Tm, MIN_TIMESTAMP, END_TIMESTAMP, POSTGRES_EPOCH_JDATE,
+    interval, out_of_range, DtErr, Itm, Tm, MIN_TIMESTAMP, END_TIMESTAMP, POSTGRES_EPOCH_JDATE,
     TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC,
 };
 use crate::datum::{
@@ -521,6 +521,8 @@ enum ZoneRef<'a> {
     Session(&'a TimeZoneSetting),
     /// Fixed offset in seconds EAST of UTC.
     Fixed(i32),
+    /// A zone word whose offset depends on the instant ([`ZoneSpec::Region`]).
+    Region(&'a str),
 }
 
 impl ZoneRef<'_> {
@@ -528,12 +530,14 @@ impl ZoneRef<'_> {
         match self {
             ZoneRef::Session(s) => tz::offset_at_utc(s, ts),
             ZoneRef::Fixed(e) => Ok(*e),
+            ZoneRef::Region(word) => tz::region_offset_at_utc(word, ts),
         }
     }
     fn east_at_local(&self, local: i64) -> Result<i32> {
         match self {
             ZoneRef::Session(s) => tz::offset_at_local(s, local),
             ZoneRef::Fixed(e) => Ok(*e),
+            ZoneRef::Region(word) => tz::region_offset_at_local(word, local),
         }
     }
 }
@@ -916,9 +920,9 @@ fn timestamptz_trunc(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::TimestampTz(r))
 }
 
-fn timestamptz_trunc_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let east = resolve_zone_name(text_arg(args, 2)?)?;
-    let r = tstz_trunc(text_arg(args, 0)?, ts_arg(args, 1)?, ZoneRef::Fixed(east))?;
+fn timestamptz_trunc_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let zone = resolve_zone_name(text_arg(args, 2)?, ctx)?;
+    let r = tstz_trunc(text_arg(args, 0)?, ts_arg(args, 1)?, zone.as_ref())?;
     Ok(Datum::TimestampTz(r))
 }
 
@@ -1330,15 +1334,15 @@ fn make_timestamptz(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::TimestampTz(local_to_utc_session(ctx, local)?))
 }
 
-fn make_timestamptz_at_timezone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn make_timestamptz_at_timezone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let local = make_ts_from_args(args)?;
     let zone = text_arg(args, 6)?;
-    let east = parse_sane_timezone(zone)?;
+    let east = parse_sane_timezone(zone, ctx)?.as_ref().east_at_local(local)?;
     Ok(Datum::TimestampTz(dt2local(local, i64::from(east))?))
 }
 
 /// `parse_sane_timezone`: numeric offset (ISO sign) or zone name/abbreviation → seconds EAST.
-fn parse_sane_timezone(name: &str) -> Result<i32> {
+fn parse_sane_timezone(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     if name.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
@@ -1347,12 +1351,12 @@ fn parse_sane_timezone(name: &str) -> Result<i32> {
         .with_hint("Numeric time zones must have \"-\" or \"+\" as first character."));
     }
     match tz::parse_numeric_offset(name)? {
-        Ok(east) => Ok(east),
+        Ok(east) => Ok(NamedZone::Fixed(east)),
         Err(DtErr::TzDispOverflow) => Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("numeric time zone \"{name}\" out of range"),
         )),
-        Err(DtErr::BadFormat) => resolve_zone_name(name),
+        Err(DtErr::BadFormat) => resolve_zone_name(name, ctx),
         Err(_) => Err(bad_zone(name)),
     }
 }
@@ -1405,10 +1409,6 @@ fn bad_zone(name: &str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("time zone \"{name}\" not recognized"))
 }
 
-fn unsupported_zone(name: &str) -> PgError {
-    dt_parse_error(&DtErr::UnsupportedTimezone(name.to_string()), "", "")
-}
-
 /// POSIX-style bare offset `[+-]h[h][:mm[:ss]]` (POSIX sign: `+05` is five hours WEST).
 /// Returns seconds EAST.
 fn posix_numeric_east(name: &str) -> Option<i32> {
@@ -1436,28 +1436,42 @@ fn posix_numeric_east(name: &str) -> Option<i32> {
     Some(-west)
 }
 
-/// Resolve a zone name / abbreviation / POSIX spec to a fixed offset in seconds EAST.
-/// IANA region names (no tz rules shipped) fail with 0A000.
-fn resolve_zone_name(name: &str) -> Result<i32> {
+/// A resolved AT TIME ZONE argument.
+enum NamedZone {
+    /// Fixed offset in seconds EAST of UTC.
+    Fixed(i32),
+    Region(String),
+}
+
+impl NamedZone {
+    fn as_ref(&self) -> ZoneRef<'_> {
+        match self {
+            NamedZone::Fixed(east) => ZoneRef::Fixed(*east),
+            NamedZone::Region(word) => ZoneRef::Region(word),
+        }
+    }
+}
+
+/// Resolve a zone name / abbreviation / POSIX spec.
+fn resolve_zone_name(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     let lower = name.to_ascii_lowercase();
-    match tz::lookup_zone(&lower)? {
-        Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(secs_east),
-        Ok(ZoneSpec::Region(n)) => return Err(unsupported_zone(&n)),
-        Err(DtErr::UnsupportedTimezone(n)) => return Err(unsupported_zone(&n)),
+    match tz::lookup_zone_in(&ctx.io.time_zone, &lower)? {
+        Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(NamedZone::Fixed(secs_east)),
+        Ok(ZoneSpec::Region(word)) => return Ok(NamedZone::Region(word)),
         Err(_) => {}
     }
     if let Some(east) = posix_numeric_east(name) {
-        return Ok(east);
+        return Ok(NamedZone::Fixed(east));
     }
     // POSIX specs with a leading name, e.g. `UTC+3`.
     let first_alpha = name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic());
     if first_alpha && name.bytes().any(|b| b.is_ascii_digit()) && !lower.starts_with("interval") {
         if let Ok(setting) = tz::parse_timezone_setting(name) {
-            return match setting {
-                TimeZoneSetting::Utc => Ok(0),
-                TimeZoneSetting::Fixed { secs_east, .. } => Ok(secs_east),
-                TimeZoneSetting::Named(n) => Err(unsupported_zone(&n)),
-            };
+            return Ok(match setting {
+                TimeZoneSetting::Utc => NamedZone::Fixed(0),
+                TimeZoneSetting::Fixed { secs_east, .. } => NamedZone::Fixed(secs_east),
+                TimeZoneSetting::Named(n) => NamedZone::Region(n),
+            });
         }
     }
     Err(bad_zone(name))
@@ -1481,12 +1495,12 @@ fn izone_secs(iv: &Interval, ctx: &FuncCtx) -> Result<i64> {
     Ok(iv.micros / USECS_PER_SEC)
 }
 
-fn timestamp_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn timestamp_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 1)?;
     if is_inf_ts(ts) {
         return Ok(Datum::TimestampTz(ts));
     }
-    let east = resolve_zone_name(text_arg(args, 0)?)?;
+    let east = resolve_zone_name(text_arg(args, 0)?, ctx)?.as_ref().east_at_local(ts)?;
     Ok(Datum::TimestampTz(dt2local(ts, i64::from(east))?))
 }
 
@@ -1500,12 +1514,12 @@ fn timestamp_izone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::TimestampTz(dt2local(ts, east)?))
 }
 
-fn timestamptz_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn timestamptz_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 1)?;
     if is_inf_ts(ts) {
         return Ok(Datum::Timestamp(ts));
     }
-    let east = resolve_zone_name(text_arg(args, 0)?)?;
+    let east = resolve_zone_name(text_arg(args, 0)?, ctx)?.as_ref().east_at_utc(ts)?;
     Ok(Datum::Timestamp(dt2local(ts, -i64::from(east))?))
 }
 
@@ -1528,9 +1542,10 @@ fn timetz_shift(time: i64, old_west: i32, new_west: i64) -> Datum {
     Datum::TimeTz(t, z)
 }
 
-fn timetz_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn timetz_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (time, zone) = timetz_arg(args, 1)?;
-    let east = resolve_zone_name(text_arg(args, 0)?)?;
+    let named = resolve_zone_name(text_arg(args, 0)?, ctx)?;
+    let east = named.as_ref().east_at_utc(ctx.session.transaction_timestamp())?;
     Ok(timetz_shift(time, zone, -i64::from(east)))
 }
 
@@ -1565,22 +1580,30 @@ fn timetz_at_local(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // date_add / date_subtract with a zone
 // ---------------------------------------------------------------------------------------------
 
-pub(crate) fn interval_zone(name: &str) -> Result<TimeZoneSetting> {
-    let secs_east = resolve_zone_name(name)?;
-    Ok(TimeZoneSetting::Fixed { name: name.to_string(), secs_east })
+pub(crate) fn interval_zone(name: &str, ctx: &FuncCtx) -> Result<TimeZoneSetting> {
+    Ok(match resolve_zone_name(name, ctx)? {
+        NamedZone::Fixed(secs_east) => TimeZoneSetting::Fixed { name: name.to_string(), secs_east },
+        NamedZone::Region(word) if tz::region_is_zone(&word) => TimeZoneSetting::Named(word),
+        NamedZone::Region(_) => {
+            return Err(PgError::unimplemented(
+                "TYP-25",
+                format!("interval arithmetic in history-dependent abbreviation \"{name}\""),
+            ));
+        }
+    })
 }
 
-fn timestamptz_pl_interval_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn timestamptz_pl_interval_at_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 0)?;
     let iv = interval_arg(args, 1)?;
-    let zone = interval_zone(text_arg(args, 2)?)?;
+    let zone = interval_zone(text_arg(args, 2)?, ctx)?;
     Ok(Datum::TimestampTz(tz_add_interval(&zone, ts, &iv)?))
 }
 
-fn timestamptz_mi_interval_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn timestamptz_mi_interval_at_zone(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 0)?;
     let iv = interval_arg(args, 1)?;
-    let zone = interval_zone(text_arg(args, 2)?)?;
+    let zone = interval_zone(text_arg(args, 2)?, ctx)?;
     Ok(Datum::TimestampTz(tz_add_interval(&zone, ts, &interval::neg(&iv)?)?))
 }
 

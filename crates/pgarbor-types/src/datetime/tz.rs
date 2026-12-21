@@ -5,13 +5,8 @@
 //! set (`src/timezone/tznames/Default`: e.g. `pst` -08 / `pdt` -07 (dst) / `est` -05 / `edt` -04 /
 //! `cst` -06 / `cdt` -05 / `mst` -07 / `mdt` -06 / `cet` +01 / `cest` +02 / `gmt` / `utc` / `z` / `zulu`
 //! / `jst` +09 / `ist` +02 (PG Default maps IST to Israel) ...; copy the whole Default list).
-//! IANA region names (`America/New_York`, `Europe/Paris`) need tz rules PGArbor does not ship:
-//! recognize them syntactically (contains `/` or is a known region-less IANA name like `Japan`)
-//! and fail with 0A000 (`DtErr::UnsupportedTimezone` / `PgError::unimplemented("TYP-25", ..)`);
-//! anything else unknown → 22023 `time zone "x" not recognized` (name lower-cased, oracle:
-//! `'2020-01-01 00:00 Mars/Base'::timestamptz` → `time zone "mars/base" not recognized` — so a name
-//! with `/` that is not a real IANA zone must still produce 22023: keep a list of IANA zone names
-//! (from tzdata `zone1970.tab` / `backward`) to decide).
+//! IANA region names and history-dependent abbreviations resolve through the embedded rules in
+//! `super::zone`; anything else unknown is 22023 `time zone "x" not recognized`.
 //!
 //! `TimeZone` GUC parsing (`parse_timezone_setting`), oracle-verified semantics:
 //! - `UTC`, `GMT`, `Etc/UTC`, `Z`, `zulu` (any case) → `TimeZoneSetting::Utc` (SHOW prints `UTC` / as given).
@@ -21,10 +16,12 @@
 //!   sign: 8h WEST, SHOW prints `<-08>+08` (the binder converts these forms before calling
 //!   `fixed_offset_setting(secs_east)`).
 //! - `LOCAL` / `DEFAULT` → the configured default (UTC).
+use super::zone::{self, Zone};
 use super::{DtErr, TZDISP_LIMIT};
 use crate::context::TimeZoneSetting;
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 type DtResult<T> = std::result::Result<T, DtErr>;
 /// (abbreviation, seconds east of UTC, daylight flag, zone reference or "").
@@ -36,7 +33,8 @@ type AbbrevDef = (&'static str, i32, bool, &'static str);
 pub enum ZoneSpec {
     /// Fixed offset in seconds EAST of UTC (abbreviations, numeric offsets, UTC).
     Fixed { secs_east: i32, abbrev: Option<String> },
-    /// IANA region name (unsupported in v1: conversions return 0A000).
+    /// A zone word whose offset depends on the instant: an IANA zone name, or an abbreviation
+    /// tied to a zone's history. Evaluate with [`region_offset_at_utc`] / [`region_offset_at_local`].
     Region(String),
 }
 
@@ -60,11 +58,15 @@ pub fn parse_timezone_setting(value: &str) -> Result<TimeZoneSetting> {
         }
         return Ok(TimeZoneSetting::Fixed { name: value.to_string(), secs_east: east as i32 });
     }
-    match find_iana(value) {
+    match zone::canonical_name(value) {
         Some(canon) => match etc_gmt_offset(canon) {
             Some(secs_east) => Ok(TimeZoneSetting::Fixed { name: canon.to_string(), secs_east }),
             None => Ok(TimeZoneSetting::Named(canon.to_string())),
         },
+        // A full POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`.
+        None if value.contains(',') && Zone::posix(value).is_some() => {
+            Ok(TimeZoneSetting::Named(value.to_string()))
+        }
         None => Err(tz_invalid(value)),
     }
 }
@@ -84,16 +86,16 @@ pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
         if zone.is_empty() {
             return Ok(Ok(ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev.to_string()) }));
         }
-        return Ok(Err(DtErr::UnsupportedTimezone(name.to_string())));
+        return Ok(Ok(ZoneSpec::Region(name.to_string())));
     }
     if is_zero_offset_word(name) {
         return Ok(Ok(ZoneSpec::Fixed { secs_east: 0, abbrev: Some("UTC".to_string()) }));
     }
-    if let Some(canon) = find_iana(name) {
-        return Ok(match etc_gmt_offset(canon) {
-            Some(secs_east) => Ok(ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev_text(i64::from(secs_east))) }),
-            None => Err(DtErr::UnsupportedTimezone(name.to_string())),
-        });
+    if let Some(canon) = zone::canonical_name(name) {
+        return Ok(Ok(match etc_gmt_offset(canon) {
+            Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev_text(i64::from(secs_east))) },
+            None => ZoneSpec::Region(canon.to_string()),
+        }));
     }
     Ok(Err(DtErr::BadTimezone(name.to_string())))
 }
@@ -105,30 +107,122 @@ pub fn parse_numeric_offset(s: &str) -> Result<std::result::Result<i32, DtErr>> 
     Ok(numeric_offset(s))
 }
 
+/// Like [`lookup_zone`], but an abbreviation used by the session's zone takes that zone's meaning
+/// first (PostgreSQL 18).
+pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    if let TimeZoneSetting::Named(zone_name) = setting {
+        let alphabetic = name.bytes().all(|c| c.is_ascii_alphabetic());
+        if alphabetic && session_zone(zone_name)?.knows_abbrev(name) {
+            return Ok(Ok(ZoneSpec::Region(format!("{zone_name}{ABBREV_SEPARATOR}{name}"))));
+        }
+    }
+    lookup_zone(name)
+}
+
+/// Separates the zone and the abbreviation in a [`ZoneSpec::Region`] from [`lookup_zone_in`].
+const ABBREV_SEPARATOR: char = ' ';
+
+/// Seconds between the Unix and PostgreSQL (2000-01-01) epochs.
+const PG_EPOCH_UNIX: i64 = 946_684_800;
+
+fn unix_seconds(ts: i64) -> i64 {
+    ts.div_euclid(1_000_000) + PG_EPOCH_UNIX
+}
+
+/// The rules behind a `TimeZoneSetting::Named`.
+fn session_zone(name: &str) -> Result<&'static Zone> {
+    if let Some(found) = zone::zone(name) {
+        return Ok(found);
+    }
+    // POSIX rule strings are parsed once each and kept: a process uses very few of them.
+    static CUSTOM: Mutex<Vec<(String, &'static Zone)>> = Mutex::new(Vec::new());
+    let mut custom = CUSTOM.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, found)) = custom.iter().find(|(n, _)| n == name) {
+        return Ok(found);
+    }
+    let parsed = Zone::posix(name).ok_or_else(|| tz_invalid(name))?;
+    if custom.len() >= MAX_CUSTOM_ZONES {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct POSIX time zones"));
+    }
+    let parsed: &'static Zone = Box::leak(Box::new(parsed));
+    custom.push((name.to_string(), parsed));
+    Ok(parsed)
+}
+
+const MAX_CUSTOM_ZONES: usize = 1024;
+
+/// The zone and, for an abbreviation, the abbreviation a [`ZoneSpec::Region`] word stands for.
+fn region(word: &str) -> Result<(&'static Zone, Option<&str>)> {
+    if let Some((zone_name, abbrev)) = word.split_once(ABBREV_SEPARATOR) {
+        return Ok((session_zone(zone_name)?, Some(abbrev)));
+    }
+    if let Some((_, _, _, reference)) = find_abbrev(word) {
+        if !reference.is_empty() {
+            return Ok((session_zone(reference)?, Some(word)));
+        }
+    }
+    Ok((session_zone(word)?, None))
+}
+
+/// Whether a region word names a zone (rather than an abbreviation), so that
+/// `TimeZoneSetting::Named` can carry it.
+pub fn region_is_zone(word: &str) -> bool {
+    !word.contains(ABBREV_SEPARATOR) && find_abbrev(word).is_none_or(|(_, _, _, reference)| reference.is_empty())
+}
+
+/// Offset (seconds EAST) of a region word at a UTC instant.
+pub fn region_offset_at_utc(word: &str, utc_ts: i64) -> Result<i32> {
+    let (rules, abbrev) = region(word)?;
+    let t = unix_seconds(utc_ts);
+    Ok(abbrev.and_then(|a| rules.abbrev_at(a, t)).unwrap_or_else(|| rules.at(t)).east)
+}
+
+/// Offset (seconds EAST) of a region word for a local wall-clock time.
+pub fn region_offset_at_local(word: &str, local_ts: i64) -> Result<i32> {
+    let (rules, abbrev) = region(word)?;
+    let local = unix_seconds(local_ts);
+    let by_zone = rules.at_local(local);
+    let instant = local - i64::from(by_zone.east);
+    Ok(abbrev.and_then(|a| rules.abbrev_at(a, instant)).unwrap_or(by_zone).east)
+}
+
+/// The offset of a region word that has only ever had one (PG `pg_get_timezone_offset`).
+pub fn region_fixed_offset(word: &str) -> Result<Option<i32>> {
+    let (rules, abbrev) = region(word)?;
+    Ok(match abbrev {
+        Some(_) => None,
+        None => rules.fixed_east(),
+    })
+}
+
 /// UTC offset (seconds EAST) of the session zone at UTC instant `utc_ts` (timestamptz output).
 // CONTRACT
 pub fn offset_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<i32> {
-    let _ = utc_ts;
-    fixed_or_utc_offset(setting)
+    match setting {
+        TimeZoneSetting::Utc => Ok(0),
+        TimeZoneSetting::Fixed { secs_east, .. } => Ok(*secs_east),
+        TimeZoneSetting::Named(name) => Ok(session_zone(name)?.at(unix_seconds(utc_ts)).east),
+    }
 }
 
 /// UTC offset (seconds EAST) of the session zone for LOCAL wall-clock time `local_ts` (input without
 /// explicit zone; for DST gaps/overlaps follow PG `DetermineTimeZoneOffset`).
 // CONTRACT
 pub fn offset_at_local(setting: &TimeZoneSetting, local_ts: i64) -> Result<i32> {
-    let _ = local_ts;
-    fixed_or_utc_offset(setting)
+    match setting {
+        TimeZoneSetting::Utc => Ok(0),
+        TimeZoneSetting::Fixed { secs_east, .. } => Ok(*secs_east),
+        TimeZoneSetting::Named(name) => Ok(session_zone(name)?.at_local(unix_seconds(local_ts)).east),
+    }
 }
 
-/// Zone abbreviation printed by non-ISO DateStyles (`UTC` for UTC; numeric offsets for fixed zones,
-/// e.g. `+0530`? Follow PG: abbreviation from the zone's tz rules, which for POSIX `<-08>+08` is `-08`).
+/// Zone abbreviation printed by non-ISO DateStyles.
 // CONTRACT
 pub fn abbrev_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<String> {
-    let _ = utc_ts;
     match setting {
         TimeZoneSetting::Utc => Ok("UTC".to_string()),
         TimeZoneSetting::Fixed { secs_east, .. } => Ok(abbrev_text(i64::from(*secs_east))),
-        TimeZoneSetting::Named(n) => Err(named_unsupported(n)),
+        TimeZoneSetting::Named(name) => Ok(session_zone(name)?.at(unix_seconds(utc_ts)).abbrev.clone()),
     }
 }
 
@@ -164,10 +258,6 @@ fn find_abbrev(name: &str) -> Option<AbbrevDef> {
     DEFAULT_ABBREVS.binary_search_by(|e| fold_cmp(e.0, name)).ok().map(|i| DEFAULT_ABBREVS[i])
 }
 
-fn find_iana(name: &str) -> Option<&'static str> {
-    IANA_ZONES.binary_search_by(|z| fold_cmp(z, name)).ok().map(|i| IANA_ZONES[i])
-}
-
 /// `Etc/GMT+3` is UTC-3, so the sign is inverted. Returns seconds east for the `Etc/GMT±n` zones.
 fn etc_gmt_offset(canon: &str) -> Option<i32> {
     let rest = canon.strip_prefix("Etc/GMT")?;
@@ -186,18 +276,6 @@ fn tz_invalid(value: &str) -> PgError {
 
 fn tz_range_error(value: &str) -> PgError {
     tz_invalid(value).with_detail("UTC timezone offset is out of range.")
-}
-
-fn named_unsupported(name: &str) -> PgError {
-    PgError::unimplemented("TYP-25", format!("time zone \"{name}\""))
-}
-
-fn fixed_or_utc_offset(setting: &TimeZoneSetting) -> Result<i32> {
-    match setting {
-        TimeZoneSetting::Utc => Ok(0),
-        TimeZoneSetting::Fixed { secs_east, .. } => Ok(*secs_east),
-        TimeZoneSetting::Named(n) => Err(named_unsupported(n)),
-    }
 }
 
 fn fixed_setting_checked(secs_east: i64, value: &str) -> Result<TimeZoneSetting> {
@@ -544,115 +622,11 @@ const DEFAULT_ABBREVS: &[AbbrevDef] = &[
     ("ZULU", 0, false, ""),
 ];
 
-/// IANA zone names (tzdata 2026c `Zone` and `Link` names, incl. backward links), sorted case-insensitively.
-const IANA_ZONES: &[&str] = &[
-    "Africa/Abidjan", "Africa/Accra", "Africa/Addis_Ababa", "Africa/Algiers", "Africa/Asmara", "Africa/Asmera",
-    "Africa/Bamako", "Africa/Bangui", "Africa/Banjul", "Africa/Bissau", "Africa/Blantyre", "Africa/Brazzaville",
-    "Africa/Bujumbura", "Africa/Cairo", "Africa/Casablanca", "Africa/Ceuta", "Africa/Conakry", "Africa/Dakar",
-    "Africa/Dar_es_Salaam", "Africa/Djibouti", "Africa/Douala", "Africa/El_Aaiun", "Africa/Freetown", "Africa/Gaborone",
-    "Africa/Harare", "Africa/Johannesburg", "Africa/Juba", "Africa/Kampala", "Africa/Khartoum", "Africa/Kigali",
-    "Africa/Kinshasa", "Africa/Lagos", "Africa/Libreville", "Africa/Lome", "Africa/Luanda", "Africa/Lubumbashi",
-    "Africa/Lusaka", "Africa/Malabo", "Africa/Maputo", "Africa/Maseru", "Africa/Mbabane", "Africa/Mogadishu",
-    "Africa/Monrovia", "Africa/Nairobi", "Africa/Ndjamena", "Africa/Niamey", "Africa/Nouakchott", "Africa/Ouagadougou",
-    "Africa/Porto-Novo", "Africa/Sao_Tome", "Africa/Timbuktu", "Africa/Tripoli", "Africa/Tunis", "Africa/Windhoek",
-    "America/Adak", "America/Anchorage", "America/Anguilla", "America/Antigua", "America/Araguaina", "America/Argentina/Buenos_Aires",
-    "America/Argentina/Catamarca", "America/Argentina/ComodRivadavia", "America/Argentina/Cordoba", "America/Argentina/Jujuy", "America/Argentina/La_Rioja", "America/Argentina/Mendoza",
-    "America/Argentina/Rio_Gallegos", "America/Argentina/Salta", "America/Argentina/San_Juan", "America/Argentina/San_Luis", "America/Argentina/Tucuman", "America/Argentina/Ushuaia",
-    "America/Aruba", "America/Asuncion", "America/Atikokan", "America/Atka", "America/Bahia", "America/Bahia_Banderas",
-    "America/Barbados", "America/Belem", "America/Belize", "America/Blanc-Sablon", "America/Boa_Vista", "America/Bogota",
-    "America/Boise", "America/Buenos_Aires", "America/Cambridge_Bay", "America/Campo_Grande", "America/Cancun", "America/Caracas",
-    "America/Catamarca", "America/Cayenne", "America/Cayman", "America/Chicago", "America/Chihuahua", "America/Ciudad_Juarez",
-    "America/Coral_Harbour", "America/Cordoba", "America/Costa_Rica", "America/Coyhaique", "America/Creston", "America/Cuiaba",
-    "America/Curacao", "America/Danmarkshavn", "America/Dawson", "America/Dawson_Creek", "America/Denver", "America/Detroit",
-    "America/Dominica", "America/Edmonton", "America/Eirunepe", "America/El_Salvador", "America/Ensenada", "America/Fort_Nelson",
-    "America/Fort_Wayne", "America/Fortaleza", "America/Glace_Bay", "America/Godthab", "America/Goose_Bay", "America/Grand_Turk",
-    "America/Grenada", "America/Guadeloupe", "America/Guatemala", "America/Guayaquil", "America/Guyana", "America/Halifax",
-    "America/Havana", "America/Hermosillo", "America/Indiana/Indianapolis", "America/Indiana/Knox", "America/Indiana/Marengo", "America/Indiana/Petersburg",
-    "America/Indiana/Tell_City", "America/Indiana/Vevay", "America/Indiana/Vincennes", "America/Indiana/Winamac", "America/Indianapolis", "America/Inuvik",
-    "America/Iqaluit", "America/Jamaica", "America/Jujuy", "America/Juneau", "America/Kentucky/Louisville", "America/Kentucky/Monticello",
-    "America/Knox_IN", "America/Kralendijk", "America/La_Paz", "America/Lima", "America/Los_Angeles", "America/Louisville",
-    "America/Lower_Princes", "America/Maceio", "America/Managua", "America/Manaus", "America/Marigot", "America/Martinique",
-    "America/Matamoros", "America/Mazatlan", "America/Mendoza", "America/Menominee", "America/Merida", "America/Metlakatla",
-    "America/Mexico_City", "America/Miquelon", "America/Moncton", "America/Monterrey", "America/Montevideo", "America/Montreal",
-    "America/Montserrat", "America/Nassau", "America/New_York", "America/Nipigon", "America/Nome", "America/Noronha",
-    "America/North_Dakota/Beulah", "America/North_Dakota/Center", "America/North_Dakota/New_Salem", "America/Nuuk", "America/Ojinaga", "America/Panama",
-    "America/Pangnirtung", "America/Paramaribo", "America/Phoenix", "America/Port-au-Prince", "America/Port_of_Spain", "America/Porto_Acre",
-    "America/Porto_Velho", "America/Puerto_Rico", "America/Punta_Arenas", "America/Rainy_River", "America/Rankin_Inlet", "America/Recife",
-    "America/Regina", "America/Resolute", "America/Rio_Branco", "America/Rosario", "America/Santa_Isabel", "America/Santarem",
-    "America/Santiago", "America/Santo_Domingo", "America/Sao_Paulo", "America/Scoresbysund", "America/Shiprock", "America/Sitka",
-    "America/St_Barthelemy", "America/St_Johns", "America/St_Kitts", "America/St_Lucia", "America/St_Thomas", "America/St_Vincent",
-    "America/Swift_Current", "America/Tegucigalpa", "America/Thule", "America/Thunder_Bay", "America/Tijuana", "America/Toronto",
-    "America/Tortola", "America/Vancouver", "America/Virgin", "America/Whitehorse", "America/Winnipeg", "America/Yakutat",
-    "America/Yellowknife", "Antarctica/Casey", "Antarctica/Davis", "Antarctica/DumontDUrville", "Antarctica/Macquarie", "Antarctica/Mawson",
-    "Antarctica/McMurdo", "Antarctica/Palmer", "Antarctica/Rothera", "Antarctica/South_Pole", "Antarctica/Syowa", "Antarctica/Troll",
-    "Antarctica/Vostok", "Arctic/Longyearbyen", "Asia/Aden", "Asia/Almaty", "Asia/Amman", "Asia/Anadyr",
-    "Asia/Aqtau", "Asia/Aqtobe", "Asia/Ashgabat", "Asia/Ashkhabad", "Asia/Atyrau", "Asia/Baghdad",
-    "Asia/Bahrain", "Asia/Baku", "Asia/Bangkok", "Asia/Barnaul", "Asia/Beirut", "Asia/Bishkek",
-    "Asia/Brunei", "Asia/Calcutta", "Asia/Chita", "Asia/Choibalsan", "Asia/Chongqing", "Asia/Chungking",
-    "Asia/Colombo", "Asia/Dacca", "Asia/Damascus", "Asia/Dhaka", "Asia/Dili", "Asia/Dubai",
-    "Asia/Dushanbe", "Asia/Famagusta", "Asia/Gaza", "Asia/Harbin", "Asia/Hebron", "Asia/Ho_Chi_Minh",
-    "Asia/Hong_Kong", "Asia/Hovd", "Asia/Irkutsk", "Asia/Istanbul", "Asia/Jakarta", "Asia/Jayapura",
-    "Asia/Jerusalem", "Asia/Kabul", "Asia/Kamchatka", "Asia/Karachi", "Asia/Kashgar", "Asia/Kathmandu",
-    "Asia/Katmandu", "Asia/Khandyga", "Asia/Kolkata", "Asia/Krasnoyarsk", "Asia/Kuala_Lumpur", "Asia/Kuching",
-    "Asia/Kuwait", "Asia/Macao", "Asia/Macau", "Asia/Magadan", "Asia/Makassar", "Asia/Manila",
-    "Asia/Muscat", "Asia/Nicosia", "Asia/Novokuznetsk", "Asia/Novosibirsk", "Asia/Omsk", "Asia/Oral",
-    "Asia/Phnom_Penh", "Asia/Pontianak", "Asia/Pyongyang", "Asia/Qatar", "Asia/Qostanay", "Asia/Qyzylorda",
-    "Asia/Rangoon", "Asia/Riyadh", "Asia/Saigon", "Asia/Sakhalin", "Asia/Samarkand", "Asia/Seoul",
-    "Asia/Shanghai", "Asia/Singapore", "Asia/Srednekolymsk", "Asia/Taipei", "Asia/Tashkent", "Asia/Tbilisi",
-    "Asia/Tehran", "Asia/Tel_Aviv", "Asia/Thimbu", "Asia/Thimphu", "Asia/Tokyo", "Asia/Tomsk",
-    "Asia/Ujung_Pandang", "Asia/Ulaanbaatar", "Asia/Ulan_Bator", "Asia/Urumqi", "Asia/Ust-Nera", "Asia/Vientiane",
-    "Asia/Vladivostok", "Asia/Yakutsk", "Asia/Yangon", "Asia/Yekaterinburg", "Asia/Yerevan", "Atlantic/Azores",
-    "Atlantic/Bermuda", "Atlantic/Canary", "Atlantic/Cape_Verde", "Atlantic/Faeroe", "Atlantic/Faroe", "Atlantic/Jan_Mayen",
-    "Atlantic/Madeira", "Atlantic/Reykjavik", "Atlantic/South_Georgia", "Atlantic/St_Helena", "Atlantic/Stanley", "Australia/ACT",
-    "Australia/Adelaide", "Australia/Brisbane", "Australia/Broken_Hill", "Australia/Canberra", "Australia/Currie", "Australia/Darwin",
-    "Australia/Eucla", "Australia/Hobart", "Australia/LHI", "Australia/Lindeman", "Australia/Lord_Howe", "Australia/Melbourne",
-    "Australia/North", "Australia/NSW", "Australia/Perth", "Australia/Queensland", "Australia/South", "Australia/Sydney",
-    "Australia/Tasmania", "Australia/Victoria", "Australia/West", "Australia/Yancowinna", "Brazil/Acre", "Brazil/DeNoronha",
-    "Brazil/East", "Brazil/West", "Canada/Atlantic", "Canada/Central", "Canada/Eastern", "Canada/Mountain",
-    "Canada/Newfoundland", "Canada/Pacific", "Canada/Saskatchewan", "Canada/Yukon", "CET", "Chile/Continental",
-    "Chile/EasterIsland", "CST6CDT", "Cuba", "EET", "Egypt", "Eire",
-    "EST5EDT", "Etc/GMT", "Etc/GMT+0", "Etc/GMT+1", "Etc/GMT+10",
-    "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5",
-    "Etc/GMT+6", "Etc/GMT+7", "Etc/GMT+8", "Etc/GMT+9", "Etc/GMT-0", "Etc/GMT-1",
-    "Etc/GMT-10", "Etc/GMT-11", "Etc/GMT-12", "Etc/GMT-13", "Etc/GMT-14", "Etc/GMT-2",
-    "Etc/GMT-3", "Etc/GMT-4", "Etc/GMT-5", "Etc/GMT-6", "Etc/GMT-7", "Etc/GMT-8",
-    "Etc/GMT-9", "Etc/GMT0", "Etc/Greenwich", "Etc/UCT", "Etc/Universal", "Etc/UTC",
-    "Etc/Zulu", "Europe/Amsterdam", "Europe/Andorra", "Europe/Astrakhan", "Europe/Athens", "Europe/Belfast",
-    "Europe/Belgrade", "Europe/Berlin", "Europe/Bratislava", "Europe/Brussels", "Europe/Bucharest", "Europe/Budapest",
-    "Europe/Busingen", "Europe/Chisinau", "Europe/Copenhagen", "Europe/Dublin", "Europe/Gibraltar", "Europe/Guernsey",
-    "Europe/Helsinki", "Europe/Isle_of_Man", "Europe/Istanbul", "Europe/Jersey", "Europe/Kaliningrad", "Europe/Kiev",
-    "Europe/Kirov", "Europe/Kyiv", "Europe/Lisbon", "Europe/Ljubljana", "Europe/London", "Europe/Luxembourg",
-    "Europe/Madrid", "Europe/Malta", "Europe/Mariehamn", "Europe/Minsk", "Europe/Monaco", "Europe/Moscow",
-    "Europe/Nicosia", "Europe/Oslo", "Europe/Paris", "Europe/Podgorica", "Europe/Prague", "Europe/Riga",
-    "Europe/Rome", "Europe/Samara", "Europe/San_Marino", "Europe/Sarajevo", "Europe/Saratov", "Europe/Simferopol",
-    "Europe/Skopje", "Europe/Sofia", "Europe/Stockholm", "Europe/Tallinn", "Europe/Tirane", "Europe/Tiraspol",
-    "Europe/Ulyanovsk", "Europe/Uzhgorod", "Europe/Vaduz", "Europe/Vatican", "Europe/Vienna", "Europe/Vilnius",
-    "Europe/Volgograd", "Europe/Warsaw", "Europe/Zagreb", "Europe/Zaporozhye", "Europe/Zurich", "Factory",
-    "GB", "GB-Eire", "GMT", "GMT+0", "GMT-0", "GMT0",
-    "Greenwich", "Hongkong", "Iceland", "Indian/Antananarivo", "Indian/Chagos",
-    "Indian/Christmas", "Indian/Cocos", "Indian/Comoro", "Indian/Kerguelen", "Indian/Mahe", "Indian/Maldives",
-    "Indian/Mauritius", "Indian/Mayotte", "Indian/Reunion", "Iran", "Israel", "Jamaica",
-    "Japan", "Kwajalein", "Libya", "MET", "Mexico/BajaNorte", "Mexico/BajaSur",
-    "Mexico/General", "MST7MDT", "Navajo", "NZ", "NZ-CHAT",
-    "Pacific/Apia", "Pacific/Auckland", "Pacific/Bougainville", "Pacific/Chatham", "Pacific/Chuuk", "Pacific/Easter",
-    "Pacific/Efate", "Pacific/Enderbury", "Pacific/Fakaofo", "Pacific/Fiji", "Pacific/Funafuti", "Pacific/Galapagos",
-    "Pacific/Gambier", "Pacific/Guadalcanal", "Pacific/Guam", "Pacific/Honolulu", "Pacific/Johnston", "Pacific/Kanton",
-    "Pacific/Kiritimati", "Pacific/Kosrae", "Pacific/Kwajalein", "Pacific/Majuro", "Pacific/Marquesas", "Pacific/Midway",
-    "Pacific/Nauru", "Pacific/Niue", "Pacific/Norfolk", "Pacific/Noumea", "Pacific/Pago_Pago", "Pacific/Palau",
-    "Pacific/Pitcairn", "Pacific/Pohnpei", "Pacific/Ponape", "Pacific/Port_Moresby", "Pacific/Rarotonga", "Pacific/Saipan",
-    "Pacific/Samoa", "Pacific/Tahiti", "Pacific/Tarawa", "Pacific/Tongatapu", "Pacific/Truk", "Pacific/Wake",
-    "Pacific/Wallis", "Pacific/Yap", "Poland", "Portugal", "PRC", "PST8PDT",
-    "ROC", "ROK", "Singapore", "Turkey", "UCT", "Universal",
-    "US/Alaska", "US/Aleutian", "US/Arizona", "US/Central", "US/East-Indiana", "US/Eastern",
-    "US/Hawaii", "US/Indiana-Starke", "US/Michigan", "US/Mountain", "US/Pacific", "US/Samoa",
-    "UTC", "W-SU", "WET", "Zulu",
-];
-
 #[cfg(test)]
 mod tests {
     use super::{
         abbrev_at_utc, fixed_offset_setting, lookup_zone, offset_at_utc, parse_numeric_offset, parse_timezone_setting,
-        DtErr, TimeZoneSetting, ZoneSpec, DEFAULT_ABBREVS, IANA_ZONES, fold_cmp,
+        DtErr, TimeZoneSetting, ZoneSpec, DEFAULT_ABBREVS, fold_cmp,
     };
     use pgarbor_common::SqlState;
     use std::cmp::Ordering;
@@ -731,9 +705,9 @@ mod tests {
         );
         assert_eq!(
             lookup_zone("america/new_york").expect("lookup"),
-            Err(DtErr::UnsupportedTimezone("america/new_york".to_string()))
+            Ok(ZoneSpec::Region("America/New_York".to_string()))
         );
-        assert_eq!(lookup_zone("art").expect("lookup"), Err(DtErr::UnsupportedTimezone("art".to_string())));
+        assert_eq!(lookup_zone("art").expect("lookup"), Ok(ZoneSpec::Region("art".to_string())));
         assert_eq!(lookup_zone("mars/base").expect("lookup"), Err(DtErr::BadTimezone("mars/base".to_string())));
     }
 
@@ -750,6 +724,5 @@ mod tests {
     #[test]
     fn tables_are_sorted_and_unique() {
         assert!(DEFAULT_ABBREVS.windows(2).all(|w| fold_cmp(w[0].0, w[1].0) == Ordering::Less));
-        assert!(IANA_ZONES.windows(2).all(|w| fold_cmp(w[0], w[1]) == Ordering::Less));
     }
 }
