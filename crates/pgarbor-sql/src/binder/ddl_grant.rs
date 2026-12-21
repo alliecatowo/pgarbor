@@ -442,7 +442,7 @@ fn privilege_name(bit: u32) -> &'static str {
         acl_mode::EXECUTE => "EXECUTE",
         acl_mode::USAGE => "USAGE",
         acl_mode::CREATE => "CREATE",
-        acl_mode::CREATE_TEMP => "TEMPORARY",
+        acl_mode::CREATE_TEMP => "TEMP",
         acl_mode::CONNECT => "CONNECT",
         acl_mode::SET => "SET",
         acl_mode::ALTER_SYSTEM => "ALTER SYSTEM",
@@ -917,6 +917,21 @@ mod tests {
         let e = error_of(&env, "grant truncate on schema public to postgres");
         assert_eq!(e.sqlstate.code(), "0LP01");
         assert_eq!(e.message, "invalid privilege type TRUNCATE for schema");
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_privilege_errors_use_temp_for_relation_and_schema() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        for sql in [
+            "grant temporary on pg_class to postgres",
+            "grant temporary on schema public to postgres",
+        ] {
+            let e = error_of(&env, sql);
+            assert_eq!(e.sqlstate.code(), "0LP01");
+            assert!(e.message.starts_with("invalid privilege type TEMP for "), "{}", e.message);
+            assert!(!e.message.contains("TEMPORARY"));
+        }
         Ok(())
     }
 
