@@ -2705,10 +2705,13 @@ mod tests {
             })
         );
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword").sqlstate, SqlState::SYNTAX_ERROR);
-        assert_eq!(
-            ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH".into() }
-        );
+        let parsed = ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)");
+        let ExtraStatement::Ext(ExtStmt::AlterTsDictionaryOptions { name: n, defs }) = parsed else {
+            return assert!(false, "expected AlterTsDictionaryOptions");
+        };
+        assert_eq!(n, name(&["d"]));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "stopwords");
     }
 
     #[test]
