@@ -935,7 +935,7 @@ mod tests {
     }
 
     fn ctx_for(env: &CatalogEnv, options: PlanOptions) -> PlanContext<'_> {
-        PlanContext { env, param_types: Vec::new(), param_values: None, options, table_rows: HashMap::new() }
+        PlanContext { env, param_types: Vec::new(), param_values: None, options, table_rows: HashMap::new(), notices: Default::default() }
     }
 
     fn index_scan_of(node: &PlanNode) -> Result<&IndexScan> {

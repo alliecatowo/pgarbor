@@ -29,6 +29,7 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::oids;
 use crate::io as pg_io;
 use crate::registry::{self, TypeInfo};
+use crate::tsearch::{TsQuery, TsVector};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Lease ID used in every `unimplemented` error of this module.
@@ -110,6 +111,8 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
         "aclitemin" => aclitem_in(s),
+        "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
+        "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
     }
@@ -122,6 +125,14 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
         "aclitemout" => aclitem_out(d),
+        "tsvectorout" => match d {
+            Datum::TsVector(v) => Ok(v.output()),
+            _ => Err(type_mismatch("tsvector", d)),
+        },
+        "tsqueryout" => match d {
+            Datum::TsQuery(q) => Ok(q.output()),
+            _ => Err(type_mismatch("tsquery", d)),
+        },
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -134,6 +145,12 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match info.receive {
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
+        "tsvectorrecv" => TsVector::recv(buf)
+            .map(|v| Datum::TsVector(Box::new(v)))
+            .ok_or_else(|| pg_io::invalid_binary("")),
+        "tsqueryrecv" => TsQuery::recv(buf)
+            .map(|q| Datum::TsQuery(Box::new(q)))
+            .ok_or_else(|| pg_io::invalid_binary("")),
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -146,6 +163,14 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match info.send {
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
+        "tsvectorsend" => match d {
+            Datum::TsVector(v) => Ok(v.send()),
+            _ => Err(type_mismatch("tsvector", d)),
+        },
+        "tsquerysend" => match d {
+            Datum::TsQuery(q) => Ok(q.send()),
+            _ => Err(type_mismatch("tsquery", d)),
+        },
         "anyarray_send" | "anycompatiblearray_send" => array_send(ctx, d),
         "-" => Err(no_binary_function(&type_name(ctx, ty), false)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -207,7 +232,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitfromint4" | "bitfromint8" => |args, _| bit_from_int(args),
         "bittoint4" => |args, _| Ok(Datum::Int4(bit_to_int(&args[0], 32, "integer")? as i32)),
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
-        _ => return None,
+        _ => return crate::tsearch::funcs::lookup(proc),
     };
     Some(FuncImpl::Scalar(function))
 }

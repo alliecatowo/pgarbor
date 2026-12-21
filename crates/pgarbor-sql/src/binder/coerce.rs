@@ -266,6 +266,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
             let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            if let Datum::TsQuery(q) = &datum {
+                if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
+                    b.notice(n);
+                }
+            }
             BoundExpr::constant(datum, input_ty)
         }
         // PG `coerce_type` on a CollateExpr: the coercion is pushed under the COLLATE clause, so

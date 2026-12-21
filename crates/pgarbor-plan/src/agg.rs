@@ -516,6 +516,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
@@ -568,6 +569,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
@@ -604,6 +606,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
@@ -631,6 +634,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
@@ -659,6 +663,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
@@ -690,6 +695,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());

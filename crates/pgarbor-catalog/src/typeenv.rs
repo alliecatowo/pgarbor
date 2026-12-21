@@ -57,6 +57,7 @@
 //! `format_type` names joined by `,` (no space, PG `format_procedure`); `Oper` → oprname;
 //! `Operator` → `+(integer,integer)`; `Namespace`/`Role`/`Collation` → quoted name (collation
 //! `"default"` is printed quoted as PG does). `Ok(None)` when the OID does not exist.
+use pgarbor_types::tsearch::ConfigDef;
 use crate::env::CatalogEnv;
 use crate::model::{Column, Relation, TypeDef, TypeObj};
 use crate::snapshot::UserTypeRef;
@@ -771,6 +772,9 @@ impl TypeEnv for CatalogEnv {
                 _ => CastMethod::InOut,
             },
         })
+    }
+    fn ts_config(&self, oid: Oid) -> Option<ConfigDef> {
+        self.ts_config_by_oid(oid).map(|c| ConfigDef { mappings: c.mappings })
     }
     fn reg_lookup(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
         self.reg_lookup_impl(kind, name)

@@ -508,6 +508,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         register_ctes(&mut st, &[query_cte(2, None)])?;
@@ -530,6 +531,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         register_ctes(&mut st, &[query_cte(1, None)])?;

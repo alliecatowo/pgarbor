@@ -1,0 +1,166 @@
+//! `ts_rewrite`: substitute a sub-query. `&` and `|` match as commutative and associative.
+use super::query::{node_cmp, Node, TsQuery, MAX_NODES};
+use super::{too_long, TsResult};
+
+/// A query tree with chains of `&` or `|` flattened. Binary children are kept right operand
+/// first, which is the order PostgreSQL sorts and rebuilds them in.
+#[derive(Clone)]
+enum Flat {
+    Leaf(Node),
+    Not(Box<Flat>),
+    Set { and: bool, children: Vec<Flat> },
+    Phrase(Box<Flat>, Box<Flat>, u16),
+}
+
+fn flatten(node: &Node) -> Flat {
+    match node {
+        Node::Val(_) => Flat::Leaf(node.clone()),
+        Node::Not(a) => Flat::Not(Box::new(flatten(a))),
+        Node::Phrase(a, b, d) => Flat::Phrase(Box::new(flatten(a)), Box::new(flatten(b)), *d),
+        Node::And(a, b) | Node::Or(a, b) => {
+            let and = matches!(node, Node::And(..));
+            let mut children = Vec::new();
+            for child in [flatten(b), flatten(a)] {
+                match child {
+                    Flat::Set { and: same, children: inner } if same == and => children.extend(inner),
+                    other => children.push(other),
+                }
+            }
+            Flat::Set { and, children }
+        }
+    }
+}
+
+fn binary(flat: &Flat) -> Node {
+    match flat {
+        Flat::Leaf(n) => n.clone(),
+        Flat::Not(a) => Node::negate(binary(a)),
+        Flat::Phrase(a, b, d) => Node::phrase(binary(a), binary(b), *d),
+        Flat::Set { and, children } => {
+            let join = |first: Node, second: Node| {
+                if *and {
+                    Node::and(second, first)
+                } else {
+                    Node::or(second, first)
+                }
+            };
+            let mut nodes = children.iter().map(binary);
+            // At least two children: a set with fewer is replaced by its child.
+            let mut result = match nodes.next() {
+                Some(first) => first,
+                None => return Node::Val(super::query::Operand { word: String::new(), weight: 0, prefix: false }),
+            };
+            for next in nodes {
+                result = join(result, next);
+            }
+            result
+        }
+    }
+}
+
+fn sort(flat: &mut Flat) {
+    match flat {
+        Flat::Leaf(_) => {}
+        Flat::Not(a) => sort(a),
+        Flat::Phrase(a, b, _) => {
+            sort(a);
+            sort(b);
+        }
+        Flat::Set { children, .. } => {
+            children.iter_mut().for_each(sort);
+            children.sort_by(|a, b| node_cmp(&binary(a), &binary(b)));
+        }
+    }
+}
+
+fn equal(a: &Flat, b: &Flat) -> bool {
+    node_cmp(&binary(a), &binary(b)).is_eq()
+}
+
+struct Rule {
+    target: Flat,
+    substitute: Option<Flat>,
+}
+
+/// Apply the rule below `node`; `None` removes the node.
+fn apply(node: Flat, rule: &Rule, budget: &mut usize) -> TsResult<Option<Flat>> {
+    let mut spend = |flat: &Option<Flat>| -> TsResult<()> {
+        let size = flat.as_ref().map_or(0, |f| binary(f).count());
+        *budget = budget.checked_sub(size).ok_or_else(|| too_long("tsquery is too large".into()))?;
+        Ok(())
+    };
+    if equal(&node, &rule.target) {
+        spend(&rule.substitute)?;
+        return Ok(rule.substitute.clone());
+    }
+    let node = match node {
+        Flat::Set { and, mut children } => {
+            // A subset of the children may match a target with the same operator.
+            if let Flat::Set { and: other, children: wanted } = &rule.target {
+                if *other == and && children.len() > wanted.len() {
+                    let mut used = vec![false; children.len()];
+                    let all = wanted.iter().all(|w| {
+                        let at = (0..children.len()).find(|&i| !used[i] && equal(&children[i], w));
+                        if let Some(i) = at {
+                            used[i] = true;
+                        }
+                        at.is_some()
+                    });
+                    if all {
+                        let mut used = used.into_iter();
+                        children.retain(|_| !used.next().unwrap_or(false));
+                        spend(&rule.substitute)?;
+                        // The substituted part is not rewritten again.
+                        let mut rest = Vec::new();
+                        for child in children {
+                            rest.extend(apply(child, rule, budget)?);
+                        }
+                        rest.extend(rule.substitute.clone());
+                        return Ok(collapse(and, rest));
+                    }
+                }
+            }
+            let mut rest = Vec::new();
+            for child in children {
+                rest.extend(apply(child, rule, budget)?);
+            }
+            return Ok(collapse(and, rest));
+        }
+        Flat::Not(a) => apply(*a, rule, budget)?.map(|a| Flat::Not(Box::new(a))),
+        Flat::Phrase(a, b, d) => match (apply(*a, rule, budget)?, apply(*b, rule, budget)?) {
+            (Some(a), Some(b)) => Some(Flat::Phrase(Box::new(a), Box::new(b), d)),
+            (a, b) => a.or(b),
+        },
+        leaf => Some(leaf),
+    };
+    Ok(node)
+}
+
+fn collapse(and: bool, mut children: Vec<Flat>) -> Option<Flat> {
+    if children.len() > 1 {
+        Some(Flat::Set { and, children })
+    } else {
+        children.pop()
+    }
+}
+
+/// Apply the rules in order. The query is put into canonical order before each rule; `resort`
+/// also reorders the result of each rule (the form that reads rules from a query does).
+pub fn rewrite(query: &TsQuery, rules: &[(TsQuery, TsQuery)], resort: bool) -> TsResult<TsQuery> {
+    let Some(root) = &query.root else { return Ok(TsQuery::default()) };
+    let mut tree = Some(flatten(root));
+    if let Some(node) = tree.as_mut() {
+        sort(node);
+    }
+    for (target, substitute) in rules {
+        let Some(target) = &target.root else { continue };
+        let Some(node) = tree.take() else { break };
+        let mut rule = Rule { target: flatten(target), substitute: substitute.root.as_ref().map(flatten) };
+        sort(&mut rule.target);
+        tree = apply(node, &rule, &mut (MAX_NODES * 2))?;
+        if let Some(t) = tree.as_mut().filter(|_| resort) {
+            sort(t);
+        }
+    }
+    TsQuery::checked(tree.as_ref().map(binary))
+}

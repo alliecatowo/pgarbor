@@ -158,6 +158,8 @@ fn variant_type(d: &Datum) -> TypeId {
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
         Datum::Bits(_) => TypeId::of(oids::BIT),
+        Datum::TsVector(_) => TypeId::of(oids::TSVECTOR),
+        Datum::TsQuery(_) => TypeId::of(oids::TSQUERY),
         Datum::Uuid(_) => TypeId::UUID,
         Datum::Date(_) => TypeId::DATE,
         Datum::Time(_) => TypeId::TIME,

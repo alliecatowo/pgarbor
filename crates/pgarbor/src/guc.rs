@@ -102,6 +102,8 @@ pub enum GucSource {
     Session,
     /// Internally forced (`override`).
     Override,
+    /// Written by `initdb` (`configuration file`).
+    ConfigurationFile,
 }
 
 impl GucSource {
@@ -109,6 +111,7 @@ impl GucSource {
     pub fn as_str(self) -> &'static str {
         match self {
             GucSource::Default => "default",
+            GucSource::ConfigurationFile => "configuration file",
             GucSource::Client => "client",
             GucSource::Database => "database",
             GucSource::User => "user",
@@ -214,6 +217,14 @@ impl GucTable {
         if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "is_superuser") {
             inner.slots[idx].value = su.to_string();
             inner.slots[idx].reset_val = su.to_string();
+        }
+        // What `initdb` writes to postgresql.conf for an English locale; `boot_val` stays `simple`.
+        if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "default_text_search_config") {
+            let slot = &mut inner.slots[idx];
+            slot.value = "pg_catalog.english".to_string();
+            slot.reset_val = slot.value.clone();
+            slot.source = GucSource::ConfigurationFile;
+            slot.reset_source = GucSource::ConfigurationFile;
         }
         GucTable { inner: RefCell::new(inner) }
     }

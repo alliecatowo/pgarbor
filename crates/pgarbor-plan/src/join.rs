@@ -978,6 +978,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
         let left = vec![1u32];
@@ -1007,6 +1008,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
         let quals = vec![binop("=", INT4_EQ, col(1, 1), BoundExpr::param(1, TypeId::INT4))];
@@ -1025,6 +1027,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1073,6 +1076,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows,
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
@@ -1104,6 +1108,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
