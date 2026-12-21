@@ -89,11 +89,26 @@ use crate::ir::{
 pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, args: Vec<BoundArg>, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
-    let info = match builtin_aggregate(resolved.oid) {
-        Some(info) => info,
-        None => return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}"))),
+    let snapshot = b.env.snapshot();
+    let (name, kind) = if let Some(info) = builtin_aggregate(resolved.oid) {
+        (info.name.to_string(), info.kind)
+    } else {
+        let Some(func) = snapshot.function(resolved.oid) else {
+            return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
+        };
+        if !snapshot.aggregate_def(resolved.oid).is_some_and(|def| def.kind == b'n') || !func.all_in() {
+            return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
+        }
+        if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
+            !matches!(arg, FunctionArg::Unnamed(_))
+        })) {
+            return Err(at(PgError::unimplemented("SQL-13", "named arguments in aggregate calls"), pos));
+        }
+        if args.is_empty() && !is_star_call(f) {
+            return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
+        }
+        (func.name.clone(), AggKind::Normal)
     };
-    let kind = info.kind;
     let ordered_set = !matches!(kind, AggKind::Normal);
     let clauses = call_clauses(f, pos)?;
     let distinct = distinct_flag(f);
@@ -261,7 +276,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
 
     let aggref = Aggref {
         agg: resolved.oid,
-        name: info.name.to_string(),
+        name,
         args: agg_out,
         direct_args: direct_out,
         kind,

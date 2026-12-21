@@ -19,12 +19,10 @@
 //!
 //! Dependencies (frozen signatures of other leases): `uuid_hash(_extended)` call
 //! `compare::pg_hash_bytes(_extended)` (TYP-49); `uuidv7_interval` calls
-//! `datetime::timestamp::timestamp_add_interval` (TYP-28) and, for a non-UTC `TimeZone`, the
-//! `datetime::tz` offset functions (TYP-25). Until those land they return their own 0A000 errors.
+//! the shared timestamptz + interval implementation (TYP-28).
 use crate::catalog_data::BuiltinProc;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
-use crate::context::{FuncCtx, IoCtx, TimeZoneSetting};
-use crate::datetime::{timestamp, tz};
+use crate::context::{FuncCtx, IoCtx};
 use crate::datum::{Datum, Interval, TypeId, type_mismatch};
 use crate::func::FuncImpl;
 use crate::io::invalid_binary;
@@ -41,6 +39,7 @@ const GREGORIAN_EPOCH_JDATE: i64 = 2299161;
 const NS_PER_MS: i64 = 1_000_000;
 const NS_PER_US: i64 = 1_000;
 const US_PER_MS: i64 = 1_000;
+const TIMESTAMPTZ_PL_INTERVAL_OID: u32 = 1189;
 /// `PG_UNIX_EPOCH_OFFSET_US`: microseconds from 1970-01-01 to 2000-01-01.
 const PG_UNIX_EPOCH_OFFSET_US: i64 = (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * 86_400 * 1_000_000;
 /// Microseconds from 1582-10-15 to 2000-01-01 (UUID v1 origin, `uuid_extract_timestamp`).
@@ -339,10 +338,18 @@ fn uuidv7_interval(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         )
         .with_detail("UUID version 7 does not support infinite intervals."));
     }
-    let ns = real_time_ns_ascending(ctx);
+    shift_uuidv7(ctx, real_time_ns_ascending(ctx), shift)
+}
+
+fn shift_uuidv7(ctx: &FuncCtx, ns: i64, shift: Interval) -> Result<Datum> {
     // Current time as a TimestampTz (PostgreSQL epoch, microseconds), then shifted.
-    let ts = (ns / NS_PER_US).wrapping_sub(PG_UNIX_EPOCH_OFFSET_US);
-    let ts = timestamptz_add_interval(ctx, ts, &shift)?;
+    let ts = ns / NS_PER_US - PG_UNIX_EPOCH_OFFSET_US;
+    let args = [Datum::TimestampTz(ts), Datum::Interval(shift)];
+    let interval_ctx = ctx.with_types(&[TypeId::TIMESTAMPTZ, TypeId::INTERVAL], TypeId::TIMESTAMPTZ);
+    let shifted = crate::func::call(TIMESTAMPTZ_PL_INTERVAL_OID, &args, &interval_ctx)?;
+    let Datum::TimestampTz(ts) = shifted else {
+        return Err(type_mismatch("timestamptz", &shifted));
+    };
     if !(UUIDV7_MIN_TIMESTAMP..=UUIDV7_MAX_TIMESTAMP).contains(&ts) {
         return Err(PgError::new(
             SqlState::DATETIME_VALUE_OUT_OF_RANGE,
@@ -350,37 +357,9 @@ fn uuidv7_interval(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         )
         .with_detail("UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889."));
     }
-    let us = ts.wrapping_add(PG_UNIX_EPOCH_OFFSET_US);
+    let us = ts + PG_UNIX_EPOCH_OFFSET_US;
     let sub_ms = ((us % US_PER_MS) * NS_PER_US + ns % NS_PER_US) as u32;
     Ok(Datum::Uuid(generate_uuidv7(ctx, (us / US_PER_MS) as u64, sub_ms)))
-}
-
-/// `timestamptz_pl_interval` in the session zone: months and days are applied to the local wall
-/// clock, then the microseconds, then the result is converted back to UTC.
-fn timestamptz_add_interval(ctx: &FuncCtx, ts: i64, iv: &Interval) -> Result<i64> {
-    let off_utc = zone_offset_at_utc(&ctx.io.time_zone, ts)?;
-    let local = ts.wrapping_add(i64::from(off_utc) * 1_000_000);
-    let new_local = timestamp::timestamp_add_interval(local, iv)?;
-    let off_local = zone_offset_at_local(&ctx.io.time_zone, new_local)?;
-    Ok(new_local.wrapping_sub(i64::from(off_local) * 1_000_000))
-}
-
-/// Seconds east of UTC at a UTC instant. UTC needs no tz rules; other settings use the zone code.
-fn zone_offset_at_utc(zone: &TimeZoneSetting, ts: i64) -> Result<i32> {
-    match zone {
-        TimeZoneSetting::Utc => Ok(0),
-        TimeZoneSetting::Fixed { secs_east, .. } => Ok(*secs_east),
-        TimeZoneSetting::Named(_) => tz::offset_at_utc(zone, ts),
-    }
-}
-
-/// Seconds east of UTC for a local wall-clock time.
-fn zone_offset_at_local(zone: &TimeZoneSetting, local_ts: i64) -> Result<i32> {
-    match zone {
-        TimeZoneSetting::Utc => Ok(0),
-        TimeZoneSetting::Fixed { secs_east, .. } => Ok(*secs_east),
-        TimeZoneSetting::Named(_) => tz::offset_at_local(zone, local_ts),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -578,7 +557,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-28 (timestamp_add_interval)"]
     fn uuidv7_interval_shifts_by_a_day() {
         let sess = TestSession { now: 0, ..TestSession::default() };
         let cfg = IoConfig::default();
@@ -590,10 +568,57 @@ mod tests {
             result_type: TypeId::UUID,
             collation: 0,
         };
-        let u = uuid_of(uuidv7_interval(&[Datum::Interval(Interval::new(0, 1, 0))], &ctx).unwrap());
+        let ns = PG_UNIX_EPOCH_OFFSET_US * NS_PER_US;
+        let u = uuid_of(shift_uuidv7(&ctx, ns, Interval::new(0, 1, 0)).unwrap());
         match uuid_extract_timestamp(&[Datum::Uuid(u)], &ctx).unwrap() {
-            Datum::TimestampTz(ts) => assert!((86_400_000_000..86_400_000_000 + 1_000_000).contains(&ts)),
+            Datum::TimestampTz(ts) => assert_eq!(ts, 86_400_000_000),
             other => panic!("expected timestamptz, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uuidv7_elapsed_shift_in_named_zone_uses_no_calendar_rules() {
+        let sess = TestSession::default();
+        let cfg = IoConfig {
+            time_zone: crate::context::TimeZoneSetting::Named("America/New_York".into()),
+            ..IoConfig::default()
+        };
+        let ctx = FuncCtx {
+            env: registry::builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &[TypeId::INTERVAL],
+            result_type: TypeId::UUID,
+            collation: 0,
+        };
+        let shifted = crate::func::call(6430, &[Datum::Interval(Interval::new(0, 0, 3_600_000_000))], &ctx);
+        assert!(matches!(shifted.unwrap(), Datum::Uuid(_)));
+        assert_eq!(crate::func::call(6430, &[Datum::Null], &ctx).unwrap(), Datum::Null);
+        let err = crate::func::call(6430, &[Datum::Interval(Interval::new(0, 1, 0))], &ctx).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+    }
+
+    #[test]
+    fn uuidv7_interval_timestamp_boundaries() {
+        let sess = TestSession::default();
+        let cfg = IoConfig::default();
+        let ctx = FuncCtx {
+            env: registry::builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &[TypeId::INTERVAL],
+            result_type: TypeId::UUID,
+            collation: 0,
+        };
+        let ns = PG_UNIX_EPOCH_OFFSET_US * NS_PER_US;
+        for ts in [UUIDV7_MIN_TIMESTAMP, UUIDV7_MAX_TIMESTAMP] {
+            let uuid = shift_uuidv7(&ctx, ns, Interval::new(0, 0, ts)).unwrap();
+            assert_eq!(uuid_extract_timestamp(&[uuid], &ctx).unwrap(), Datum::TimestampTz(ts));
+        }
+        for ts in [UUIDV7_MIN_TIMESTAMP - 1, UUIDV7_MAX_TIMESTAMP + 1] {
+            let err = shift_uuidv7(&ctx, ns, Interval::new(0, 0, ts)).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "22008");
+            assert_eq!(err.message, "timestamp out of range for UUID version 7");
         }
     }
 
@@ -668,7 +693,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs TYP-49 (pg_hash_bytes)"]
     fn hash_procs_run() {
         let sess = TestSession::default();
         let cfg = IoConfig::default();

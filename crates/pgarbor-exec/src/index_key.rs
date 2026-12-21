@@ -226,6 +226,7 @@ fn varlena_payload_len(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> usize {
     match v {
         Datum::Text(s) | Datum::Json(s) => s.len(),
         Datum::Bytea(b) => b.len(),
+        Datum::Bits(bits) => 4 + bits.len().div_ceil(8) as usize,
         _ => {
             let mut buf = Vec::new();
             let col = KeyColumn { ty, desc: false, nulls_first: false };

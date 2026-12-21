@@ -61,6 +61,7 @@ enum Kind {
     Text,
     Bpchar,
     Bytea,
+    Bits,
     Uuid,
     Date,
     Time,
@@ -91,6 +92,7 @@ impl Kind {
             Kind::Numeric => "Numeric",
             Kind::Text | Kind::Bpchar | Kind::Enum(_) => "Text",
             Kind::Bytea => "Bytea",
+            Kind::Bits => "Bits",
             Kind::Uuid => "Uuid",
             Kind::Date => "Date",
             Kind::Time => "Time",
@@ -119,6 +121,7 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
         oids::TEXT | oids::VARCHAR | oids::NAME | oids::UNKNOWN => Kind::Text,
         oids::BPCHAR => Kind::Bpchar,
         oids::BYTEA => Kind::Bytea,
+        oids::BIT | oids::VARBIT => Kind::Bits,
         oids::UUID => Kind::Uuid,
         oids::DATE => Kind::Date,
         oids::TIME => Kind::Time,
@@ -174,6 +177,7 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Numeric(_) => Kind::Numeric,
         Datum::Text(_) => Kind::Text,
         Datum::Bytea(_) => Kind::Bytea,
+        Datum::Bits(_) => Kind::Bits,
         Datum::Uuid(_) => Kind::Uuid,
         Datum::Date(_) => Kind::Date,
         Datum::Time(_) => Kind::Time,
@@ -266,6 +270,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
             _ => Ok(x.as_bytes().cmp(y.as_bytes())),
         },
         (Datum::Bytea(x), Datum::Bytea(y)) => Ok(x.as_slice().cmp(y.as_slice())),
+        (Datum::Bits(x), Datum::Bits(y)) => Ok(x.compare(y)),
         (Datum::Uuid(x), Datum::Uuid(y)) => Ok(x.cmp(y)),
         (Datum::Date(x), Datum::Date(y)) => Ok(x.cmp(y)),
         (Datum::Time(x), Datum::Time(y)) => Ok(x.cmp(y)),
@@ -540,6 +545,10 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
         Datum::Bytea(b) => {
             state.write(b);
             state.write_u8(0xff);
+        }
+        Datum::Bits(bits) => {
+            state.write_u32(bits.len());
+            state.write(bits.bytes());
         }
         Datum::Uuid(u) => state.write(u),
         Datum::Date(v) => state.write_i32(*v),

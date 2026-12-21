@@ -37,6 +37,7 @@
 //!   scalar body (string as text, number as numeric, bool as bool); arrays: element count u32 BE then
 //!   elements recursively (with their rank bytes); objects: pair count u32 BE then for each pair (storage
 //!   order) key as text BODY and value recursively. (Matches compare_jsonb ordering.)
+//! - bit strings: escaped packed bytes followed by the logical bit count as u32 BE.
 //! - arrays: for each element in row-major order: `0x02` then (NULL element → `0xFF`; else `0x80` + element
 //!   BODY ascending), then end marker `0x01`, then ndims (u8), then per dim length and lower bound as
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
@@ -284,6 +285,13 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
         oids::BYTEA => match d {
             Datum::Bytea(b) => put_bytes(out, b),
             _ => return Err(type_mismatch("bytea", d)),
+        },
+        oids::BIT | oids::VARBIT => match d {
+            Datum::Bits(bits) => {
+                put_bytes(out, bits.bytes());
+                out.extend_from_slice(&bits.len().to_be_bytes());
+            }
+            _ => return Err(type_mismatch("bit string", d)),
         },
         oids::UUID => match d {
             Datum::Uuid(u) => out.extend_from_slice(u),

@@ -78,6 +78,7 @@ pub mod rowbuild;
 pub mod runtime;
 pub mod stats;
 pub mod unsupported;
+mod text_search;
 
 use crate::builtin::{self, SystemRel};
 use crate::env::CatalogEnv;
@@ -150,6 +151,28 @@ pub trait VirtualRelation: Sync + Send {
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>>;
 }
 
+const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
+    text_search::RELATIONS,
+    pg_ext::RELATIONS,
+    pg_policy::RELATIONS,
+    pg_class::RELATIONS,
+    pg_attribute::RELATIONS,
+    pg_type::RELATIONS,
+    pg_constraint::RELATIONS,
+    pg_depend::RELATIONS,
+    pg_proc::RELATIONS,
+    pg_roles::RELATIONS,
+    pg_builtin::RELATIONS,
+    pg_views::RELATIONS,
+    runtime::RELATIONS,
+    stats::RELATIONS,
+    is_core::RELATIONS,
+    is_columns::RELATIONS,
+    is_constraints::RELATIONS,
+    is_routines::RELATIONS,
+    is_privileges::RELATIONS,
+];
+
 fn registry() -> &'static HashMap<Oid, &'static dyn VirtualRelation> {
     static REG: OnceLock<HashMap<Oid, &'static dyn VirtualRelation>> = OnceLock::new();
     REG.get_or_init(|| {
@@ -160,27 +183,7 @@ fn registry() -> &'static HashMap<Oid, &'static dyn VirtualRelation> {
         for r in unsupported::UNSUPPORTED_RELATIONS {
             m.insert(r.0, r as &'static dyn VirtualRelation);
         }
-        let groups: [&'static [&'static dyn VirtualRelation]; 18] = [
-            pg_ext::RELATIONS,
-            pg_policy::RELATIONS,
-            pg_class::RELATIONS,
-            pg_attribute::RELATIONS,
-            pg_type::RELATIONS,
-            pg_constraint::RELATIONS,
-            pg_depend::RELATIONS,
-            pg_proc::RELATIONS,
-            pg_roles::RELATIONS,
-            pg_builtin::RELATIONS,
-            pg_views::RELATIONS,
-            runtime::RELATIONS,
-            stats::RELATIONS,
-            is_core::RELATIONS,
-            is_columns::RELATIONS,
-            is_constraints::RELATIONS,
-            is_routines::RELATIONS,
-            is_privileges::RELATIONS,
-        ];
-        for g in groups {
+        for &g in PRODUCERS {
             for r in g {
                 m.insert(r.oid(), *r);
             }
@@ -237,26 +240,7 @@ mod tests {
     #[test]
     fn producers_have_unique_oids() {
         let mut seen = std::collections::HashSet::new();
-        for g in [
-            pg_ext::RELATIONS,
-            pg_policy::RELATIONS,
-            pg_class::RELATIONS,
-            pg_attribute::RELATIONS,
-            pg_type::RELATIONS,
-            pg_constraint::RELATIONS,
-            pg_depend::RELATIONS,
-            pg_proc::RELATIONS,
-            pg_roles::RELATIONS,
-            pg_builtin::RELATIONS,
-            pg_views::RELATIONS,
-            runtime::RELATIONS,
-            stats::RELATIONS,
-            is_core::RELATIONS,
-            is_columns::RELATIONS,
-            is_constraints::RELATIONS,
-            is_routines::RELATIONS,
-            is_privileges::RELATIONS,
-        ] {
+        for &g in PRODUCERS {
             for r in g {
                 assert!(seen.insert(r.oid()), "duplicate producer for {}", r.oid());
             }

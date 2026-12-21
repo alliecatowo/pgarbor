@@ -101,6 +101,8 @@ pub fn execute_with_channel(
         S::CreateEnum(spec) => ddl_objects::exec_create_enum(cx, spec),
         S::CreateDomain(spec) => ddl_objects::exec_create_domain(cx, spec),
         S::CreateComposite(spec) => ddl_objects::exec_create_composite(cx, spec),
+        S::CreateTrigger(t) => ddl_objects::exec_create_trigger(cx, t),
+        S::DropTrigger { relation, table, name, if_exists } => ddl_objects::exec_drop_trigger(cx, *relation, table, name, *if_exists),
         S::CreateFunction(f) => ddl_objects::exec_create_function(cx, f),
         S::CreateRole(spec) => ddl_objects::exec_create_role(cx, spec),
         S::CreateDatabase(d) => ddl_objects::exec_create_database(cx, d),

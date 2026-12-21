@@ -21,8 +21,7 @@
 //!   with optional `UESCAPE`. Standard strings (`standard_conforming_strings=on`, the pinned
 //!   setting) treat backslash literally; sqlparser already folds `''`.
 //! * `NULL` -> `Const(Datum::Null)` typed `unknown`.
-//! * `TRUE`/`FALSE` -> `bool` constants. `X'1F'` hex-string and `B'101'` bit-string literals: bit
-//!   types are unsupported -> 0A000 (`bit string literal`).
+//! * `TRUE`/`FALSE` -> `bool` constants. `X'1F'` hex-string and `B'101'` bit-string literals: both bind as unmodified `bit` values.
 //! * Typed literal `DATE '2020-01-01'`, `TIMESTAMP '..'`, `INTERVAL '1 day' DAY TO SECOND`,
 //!   `type 'str'` via `Expr::TypedString`: resolve the type (`types`), then convert the string with
 //!   `pgarbor_types::io::input` NOW (constant) so errors carry the literal's position:
@@ -83,14 +82,12 @@ pub fn bind_value(b: &mut Binder, v: &ValueWithSpan, negate: bool) -> Result<Bou
                 let text = format!("0x{digits}");
                 numeric_literal(b, &text, negate, pos)
             } else {
-                check_bit_digits(digits, false, pos)?;
-                Err(diag::unsupported_construct("bit string literal", pos))
+                bit_literal(b, digits, false, negate, pos)
             }
         }
-        // `B'101'` is a PG bit-string literal (sqlparser: byte string); no bit datum exists yet.
+        // sqlparser represents PostgreSQL binary bit literals as byte strings.
         Value::SingleQuotedByteStringLiteral(digits) => {
-            check_bit_digits(digits, true, pos)?;
-            Err(diag::unsupported_construct("bit string literal", pos))
+            bit_literal(b, digits, true, negate, pos)
         }
         Value::Placeholder(text) => {
             if negate {
@@ -151,24 +148,18 @@ fn _value_marker(_: &Value) {}
 // Helpers: source access and string values
 // ---------------------------------------------------------------------------------------------
 
-/// `bit_in` digit validation: every character of a `B'..'` (binary) or `X'..'` (hex) literal must be
-/// a digit of that base, else 22P02 `"c" is not a valid binary digit` / `... hexadecimal digit`.
-fn check_bit_digits(digits: &str, binary: bool, pos: Option<u32>) -> Result<()> {
-    for c in digits.chars() {
-        let ok = if binary { c == '0' || c == '1' } else { c.is_ascii_hexdigit() };
-        if !ok {
-            let kind = if binary { "binary" } else { "hexadecimal" };
-            let mut e = PgError::new(
-                SqlState::INVALID_TEXT_REPRESENTATION,
-                format!("\"{c}\" is not a valid {kind} digit"),
-            );
-            if let Some(p) = pos {
-                e = e.with_position(p);
-            }
-            return Err(e);
-        }
+fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option<u32>) -> Result<BoundExpr> {
+    if negate {
+        return Err(diag::with_position(
+            PgError::new(SqlState::UNDEFINED_FUNCTION, "operator does not exist: - bit"),
+            pos,
+        ));
     }
-    Ok(())
+    let ty = TypeId::of(pgarbor_types::oids::BIT);
+    let prefix = if binary { 'b' } else { 'x' };
+    let value = type_io::input(&b.io_ctx(), ty, &format!("{prefix}{digits}"))
+        .map_err(|error| diag::with_position(error, pos))?;
+    Ok(BoundExpr::constant(value, ty))
 }
 
 /// Source text covered by a token span (sqlparser spans are inclusive of the last character).

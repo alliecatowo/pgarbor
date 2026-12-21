@@ -27,7 +27,9 @@
 //! For every `AggCall` of a group keep an `AggInstance`:
 //! * created when the group is created with `agg::make_aggregate(&AggSpec{agg_oid: call.agg,
 //!   arg_types: call.arg_types, result_type: call.result_type, direct_args}, &FuncCtx)`, where
-//!   `direct_args` are `call.direct_args` evaluated over the group's FIRST input row;
+//!   `direct_args` are `call.direct_args` evaluated over the group's FIRST input row.
+//!   Catalog aggregates instead use the transition type, initial value and support functions
+//!   from the statement's catalog snapshot;
 //! * per input row: skip if `call.filter` evaluates to anything but TRUE; evaluate `call.args` over the
 //!   row; `star` aggregates (`count(*)`) pass no args;
 //! * `distinct`: keep a set of `keycodec` bytes of the argument tuple per group (NULL equals NULL for
@@ -40,7 +42,7 @@
 //!   group and at finalization sort the buffer with
 //!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
-//! * Finalize with `state.finalize(&FuncCtx)`.
+//! * Finalize the state, using FINALFUNC when specified for a catalog aggregate.
 //! The `FuncCtx` is built like the evaluator's (`eval_call::with_func_ctx`) with `arg_types =
 //! call.arg_types`, `result_type = call.result_type`.
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
@@ -48,18 +50,22 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_catalog::model::{FuncKind, Function};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
-use pgarbor_types::catalog_data::builtin_aggregate;
+use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, ProcKind};
+use pgarbor_types::context::IoCtx;
+use pgarbor_types::{io, registry};
 use pgarbor_types::compare;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
+use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
-use crate::eval_call::with_func_ctx;
+use crate::eval_call::{call_function, resolve_handle, with_func_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
 
@@ -93,6 +99,7 @@ enum KeySource {
 /// Static, per-call information derived from the plan's `AggCall`.
 struct AggCallRt {
     call: AggCall,
+    catalog: Option<CatalogCall>,
     /// Sort key sources (`call.order_by`, then the arguments under DISTINCT).
     order_exprs: Vec<KeySource>,
     /// Comparison keys matching `order_exprs`, used to sort the buffer at finalization.
@@ -110,11 +117,130 @@ struct SetDef {
 
 /// State of one aggregate call within one group.
 struct AggInstance {
-    state: Box<dyn AggState>,
+    state: GroupState,
     /// DISTINCT: encoded argument tuples already fed to `state`.
     seen: HashSet<Vec<u8>>,
     /// ORDER BY inside the aggregate: rows waiting to be sorted and fed at finalization.
     buf: Vec<SortItem>,
+}
+
+enum GroupState {
+    Builtin(Box<dyn AggState>),
+    Catalog { value: Datum, no_transition_value: bool },
+}
+
+/// Support routines are resolved by OID in the same statement snapshot as the aggregate.
+struct CatalogCall {
+    initial: Datum,
+    transition: SupportFunction,
+    final_fn: Option<SupportFunction>,
+    state_type: TypeId,
+    transition_types: Vec<TypeId>,
+    final_types: Vec<TypeId>,
+}
+
+struct SupportFunction {
+    oid: Oid,
+    strict: bool,
+    user_function: Option<Box<Function>>,
+}
+
+impl SupportFunction {
+    fn resolve(cx: &ExecContext, oid: Oid, owner: Oid) -> Result<Self> {
+        if let Some(p) = builtin_proc(oid) {
+            if p.kind != ProcKind::Function || p.retset {
+                return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
+            }
+            return Ok(Self { oid, strict: p.strict, user_function: None });
+        }
+        let f = crate::plfunc::lookup(cx, oid)?;
+        if f.security_definer {
+            return Err(PgError::unimplemented("EXE-19", "SECURITY DEFINER aggregate support functions"));
+        }
+        if f.kind != FuncKind::Function || f.retset {
+            return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
+        }
+        // nodeAgg.c checks support-function EXECUTE as the aggregate owner. The
+        // function body still runs with the calling statement's role and settings.
+        crate::perm::require_function_privilege_as(&cx.se, &f, owner)?;
+        Ok(Self { oid, strict: f.strict, user_function: Some(Box::new(f)) })
+    }
+
+    fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId) -> Result<Datum> {
+        if let Some(function) = &self.user_function {
+            return crate::plfunc::call_checked_function(
+                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false,
+            )
+            .map(|output| output.into_scalar());
+        }
+        let handle = resolve_handle(ex, self.oid, "aggregate support function")?;
+        call_function(ex, &handle, &args, types, result)
+    }
+}
+
+impl CatalogCall {
+    fn resolve(cx: &ExecContext, call: &AggCall) -> Result<Self> {
+        let env = &cx.se.env;
+        let snap = env.snapshot();
+        let def = snap.aggregate_def(call.agg).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("aggregate with OID {} does not exist", call.agg))
+        })?;
+        let function = snap.function(call.agg)
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {}", call.agg)))?;
+        crate::perm::require_function_privilege(&cx.se, function)?;
+
+        let state_type = TypeId::of(def.transtype);
+        for ty in std::iter::once(&state_type).chain(&call.arg_types).chain(std::iter::once(&call.result_type)) {
+            if registry::type_info(env, ty.oid)?.typtype == b'p' {
+                return Err(PgError::unimplemented("EXE-19", "pseudo-types in user-defined aggregates"));
+            }
+        }
+
+        let initial = match &def.initval {
+            Some(text) => io::input(&IoCtx::new(env, &cx.se.io), state_type, text)?,
+            None => Datum::Null,
+        };
+        let transition = SupportFunction::resolve(cx, def.transfn, function.owner)?;
+        let final_fn = if def.finalfn == 0 { None } else { Some(SupportFunction::resolve(cx, def.finalfn, function.owner)?) };
+        let mut transition_types = vec![state_type];
+        transition_types.extend_from_slice(&call.arg_types);
+        let final_types = if def.finalextra { transition_types.clone() } else { vec![state_type] };
+        Ok(Self { initial, transition, final_fn, state_type, transition_types, final_types })
+    }
+}
+
+impl AggInstance {
+    fn transition(&mut self, ex: &mut Executor, c: &AggCallRt, args: &[Datum]) -> Result<()> {
+        match &mut self.state {
+            GroupState::Builtin(state) => {
+                with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| state.transition(args, fc))
+            }
+            GroupState::Catalog { value, no_transition_value } => {
+                let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
+                // nodeAgg.c: a strict transition can seed from its first input if INITCOND
+                // was omitted. A NULL returned by the transition never re-enables seeding.
+                if catalog.transition.strict {
+                    if args.iter().any(Datum::is_null) {
+                        return Ok(());
+                    }
+                    if *no_transition_value {
+                        *value = args.first().cloned().ok_or_else(|| PgError::internal("missing aggregate seed argument"))?;
+                        *no_transition_value = false;
+                        return Ok(());
+                    }
+                    if value.is_null() {
+                        return Ok(());
+                    }
+                }
+                let mut values = Vec::with_capacity(args.len() + 1);
+                values.push(value.clone());
+                values.extend_from_slice(args);
+                *value = catalog.transition.call(ex, values, &catalog.transition_types, catalog.state_type)?;
+                *no_transition_value = false;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// One group: its key values and the state of every aggregate call.
@@ -173,7 +299,14 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         sets.push(make_set(members, &n.group_keys)?);
     }
     let sorted_mode = !grouping && matches!(n.strategy, AggStrategy::Sorted) && nkeys > 0;
-    let calls: Vec<AggCallRt> = n.aggs.iter().map(build_call).collect();
+    let mut calls = Vec::with_capacity(n.aggs.len());
+    for call in &n.aggs {
+        let mut rt = build_call(call);
+        if builtin_aggregate(call.agg).is_none() {
+            rt.catalog = Some(CatalogCall::resolve(b.cx, call)?);
+        }
+        calls.push(rt);
+    }
     let input = b.child(&n.input)?;
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
@@ -222,6 +355,7 @@ fn build_call(c: &AggCall) -> AggCallRt {
     }
     AggCallRt {
         call: c.clone(),
+        catalog: None,
         order_exprs,
         sort_keys,
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty)).collect(),
@@ -251,16 +385,22 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
 fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Result<Vec<AggInstance>> {
     let mut out = Vec::with_capacity(calls.len());
     for c in calls {
-        let direct_args = eval_exprs(ex, &c.call.direct_args, row)?;
-        let spec = AggSpec {
-            agg_oid: c.call.agg,
-            arg_types: c.call.arg_types.clone(),
-            result_type: c.call.result_type,
-            direct_args,
+        let state = if let Some(catalog) = &c.catalog {
+            GroupState::Catalog {
+                value: catalog.initial.clone(),
+                no_transition_value: catalog.initial.is_null(),
+            }
+        } else {
+            let spec = AggSpec {
+                agg_oid: c.call.agg,
+                arg_types: c.call.arg_types.clone(),
+                result_type: c.call.result_type,
+                direct_args: eval_exprs(ex, &c.call.direct_args, row)?,
+            };
+            GroupState::Builtin(with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| {
+                make_aggregate(&spec, fc)
+            })?)
         };
-        let state: Box<dyn AggState> = with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| {
-            make_aggregate(&spec, fc)
-        })?;
         out.push(AggInstance { state, seen: HashSet::new(), buf: Vec::new() });
     }
     Ok(out)
@@ -282,7 +422,7 @@ fn feed_row(ex: &mut Executor, calls: &[AggCallRt], insts: &mut [AggInstance], r
             }
         }
         if c.sort_keys.is_empty() {
-            with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| inst.state.transition(&args, fc))?;
+            inst.transition(ex, c, &args)?;
         } else {
             let mut keyvals = Vec::with_capacity(c.order_exprs.len());
             for source in &c.order_exprs {
@@ -332,10 +472,22 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
         let items = std::mem::take(&mut inst.buf);
         let sorted = sort_items(ex, &c.sort_keys, items)?;
         for (_, args) in sorted.iter() {
-            with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| inst.state.transition(args, fc))?;
+            inst.transition(ex, c, args)?;
         }
     }
-    with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| inst.state.finalize(fc))
+    match &inst.state {
+        GroupState::Builtin(state) => {
+            with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
+        }
+        GroupState::Catalog { value, .. } => {
+            let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
+            let Some(final_fn) = &catalog.final_fn else { return Ok(value.clone()) };
+            // FINALFUNC_EXTRA receives NULL placeholders, even for a nonempty group.
+            let mut args = vec![value.clone()];
+            args.resize(catalog.final_types.len(), Datum::Null);
+            final_fn.call(ex, args, &catalog.final_types, c.call.result_type)
+        }
+    }
 }
 
 /// Output row of a finished group (module docs) when it passes HAVING.
