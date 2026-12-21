@@ -29,7 +29,7 @@
 //! one-column scope named `value` of the domain's base type (`tabledesc::columns_to_input_refs` turns it
 //! into `InputRef(0)`), mirroring the binding recipe of `eval_cast` (module docs there).
 use pgarbor_catalog::model::types::TypeDef;
-use pgarbor_catalog::{CatalogTxn, DropBehavior, RelKind};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, RelKind, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
@@ -134,9 +134,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let ((con, cols), outcome) = run_ddl(cx, |d| d.add_domain_constraint(domain, spec))?;
             if !cols.is_empty() {
                 let base = domain_base(cx, domain)?;
-                let sql = check_sql_of(cx, con)
+                let stored = check_of(cx, con)
                     .ok_or_else(|| PgError::internal(format!("domain constraint {con} has no check expression")))?;
-                validate_domain_check(cx, &cols, base, &sql)?;
+                validate_domain_check(cx, &cols, base, &stored)?;
             }
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
@@ -153,12 +153,12 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::ValidateDomainConstraint { domain, name } => {
             let domain = *domain;
             // The CHECK text is read before the catalog call; validation does not change it.
-            let sql = check_sql_by_name(cx, domain, name);
+            let stored = check_by_name(cx, domain, name);
             let (cols, outcome) = run_ddl(cx, |d| d.validate_domain_constraint(domain, name))?;
             if !cols.is_empty() {
                 let base = domain_base(cx, domain)?;
-                let sql = sql.ok_or_else(|| PgError::internal(format!("domain constraint \"{name}\" has no check expression")))?;
-                validate_domain_check(cx, &cols, base, &sql)?;
+                let stored = stored.ok_or_else(|| PgError::internal(format!("domain constraint \"{name}\" has no check expression")))?;
+                validate_domain_check(cx, &cols, base, &stored)?;
             }
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
@@ -260,20 +260,20 @@ fn domain_check_error(schema: &str, table: &str, column: &str) -> PgError {
 // Catalog lookups
 // ---------------------------------------------------------------------------------------------
 
-/// Stored CHECK text of constraint `con` (after the catalog call, so the new constraint is visible).
-fn check_sql_of(cx: &ExecContext, con: Oid) -> Option<String> {
-    cx.se.env.snapshot().constraint(con).and_then(|c| c.check.as_ref().map(|s| s.sql.clone()))
+/// Stored CHECK of constraint `con` (after the catalog call, so the new constraint is visible).
+fn check_of(cx: &ExecContext, con: Oid) -> Option<StoredExpr> {
+    cx.se.env.snapshot().constraint(con).and_then(|c| c.check.clone())
 }
 
-/// Stored CHECK text of the domain constraint named `name` on `domain`.
-fn check_sql_by_name(cx: &ExecContext, domain: Oid, name: &str) -> Option<String> {
+/// Stored CHECK of the domain constraint named `name` on `domain`.
+fn check_by_name(cx: &ExecContext, domain: Oid, name: &str) -> Option<StoredExpr> {
     cx.se
         .env
         .snapshot()
         .domain_constraints(domain)
         .into_iter()
         .find(|c| c.name.as_str() == name)
-        .and_then(|c| c.check.as_ref().map(|s| s.sql.clone()))
+        .and_then(|c| c.check.clone())
 }
 
 /// Base type of domain `domain` (the type of `VALUE`).
@@ -310,8 +310,10 @@ fn is_null_at(row: &[Datum], slot: usize) -> bool {
 
 /// Bind the CHECK text of a domain whose value has type `value_type` (module docs). The result is
 /// executable over the one-slot row `[value]`.
-fn bind_domain_check(cx: &ExecContext, value_type: TypeId, sql: &str) -> Result<BoundExpr> {
+fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
+    let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
+    let _casts = env.enter_stored_casts(&stored.casts);
     let bctx = BindContext {
         env: &env,
         session: BindSession { database: cx.se.services.database_name() },
@@ -550,11 +552,11 @@ fn validate_domain_not_null(cx: &mut ExecContext, cols: &[(Oid, i16)]) -> Result
 }
 
 /// Validate a domain CHECK over existing values: a NULL passes, a FALSE fails with 23514, TRUE passes.
-fn validate_domain_check(cx: &mut ExecContext, cols: &[(Oid, i16)], value_type: TypeId, sql: &str) -> Result<()> {
+fn validate_domain_check(cx: &mut ExecContext, cols: &[(Oid, i16)], value_type: TypeId, stored: &StoredExpr) -> Result<()> {
     if cols.is_empty() {
         return Ok(());
     }
-    let check = bind_domain_check(cx, value_type, sql)?;
+    let check = bind_domain_check(cx, value_type, stored)?;
     for &(table, attnum) in cols {
         let td = table_desc(cx, table)?;
         let column = column_name(&td, attnum)?;

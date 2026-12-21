@@ -85,7 +85,7 @@ fn apply_guc(config: &mut Vec<String>, guc: &str, value: Option<&str>) {
 
 impl<'a> CatalogTxn<'a> {
     /// The session database OID from the statement's naming context.
-    fn session_database(&mut self) -> Result<Oid> {
+    pub(crate) fn session_database(&mut self) -> Result<Oid> {
         Ok(self.env()?.database())
     }
 
@@ -151,6 +151,7 @@ impl<'a> CatalogTxn<'a> {
         if is_reserved_name(new_name) {
             return Err(crate::errors::reserved_schema_name(new_name));
         }
+        self.require_no_rule_names(super::rule::Renamed::Schema { name: old_name })?;
         self.update_namespace(oid, |ns| {
             ns.name = new_name.to_string();
             Ok(())
