@@ -147,6 +147,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
             Known::LargeObject => parse_large_object(&mut cx),
         },
     }
@@ -215,6 +216,7 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    Rule,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
 }
@@ -243,13 +245,16 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["CREATE", "RULE"], Known::Rule),
+    (&["ALTER", "RULE"], Known::Rule),
+    (&["DROP", "RULE"], Known::Rule),
+    (&["COMMENT", "ON", "RULE"], Known::Rule),
     (&["COMMENT", "ON", "LARGE"], Known::LargeObject),
     (&["ALTER", "LARGE"], Known::LargeObject),
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "RULE"], "CREATE RULE"),
     (&["CREATE", "CONSTRAINT", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
@@ -270,7 +275,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
     (&["ALTER", "DEFAULT", "PRIVILEGES"], "ALTER DEFAULT PRIVILEGES"),
-    (&["ALTER", "RULE"], "ALTER RULE"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -284,7 +288,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
-    (&["DROP", "RULE"], "DROP RULE"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
     (&["DROP", "EVENT", "TRIGGER"], "DROP EVENT TRIGGER"),
@@ -300,9 +303,7 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["SECURITY", "LABEL"], "SECURITY LABEL"),
     (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
-    (&["COMMENT", "ON", "RULE"], "COMMENT ON RULE"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
@@ -3126,21 +3127,34 @@ mod tests {
     #[test]
     fn unsupported_commands_keep_feature_text() {
         assert_eq!(
-            ok("CREATE RULE r AS ON INSERT TO t DO INSTEAD NOTHING"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
-        assert_eq!(
-            ok("create or replace rule r as on insert to t do instead nothing"),
-            ExtraStatement::Unsupported { feature: "CREATE RULE".into() }
-        );
-        assert_eq!(
             ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
             ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
         );
-        assert_eq!(
-            ok("SECURITY LABEL ON TABLE t IS 'x'"),
-            ExtraStatement::Unsupported { feature: "SECURITY LABEL".into() }
-        );
+    }
+
+    #[test]
+    fn security_label_grammar() {
+        let provider = |sql: &str| match ok(sql) {
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);
+        assert_eq!(provider("security label for 'p' on column s.t.c is null").as_deref(), Some("p"));
+        for object in [
+            "MATERIALIZED VIEW v", "FOREIGN DATA WRAPPER w", "EVENT TRIGGER e", "ACCESS METHOD m", "PROCEDURAL LANGUAGE l",
+            "TEXT SEARCH PARSER p", "STATISTICS s", "LARGE OBJECT 12", "AGGREGATE a(*)", "FUNCTION f(int, text)",
+            "ROLE r", "DATABASE d", "DOMAIN d", "TYPE t", "SCHEMA s", "COLLATION c", "CONVERSION c",
+        ] {
+            assert_eq!(provider(&format!("SECURITY LABEL ON {object} IS 'x'")), None);
+        }
+        for (sql, token) in [
+            ("SECURITY LABEL ON OPERATOR +(int, int) IS 'x'", "OPERATOR"),
+            ("SECURITY LABEL ON CAST (int AS text) IS 'x'", "CAST"),
+            ("SECURITY LABEL ON TEXT SEARCH t IS 'x'", "t"),
+            ("SECURITY LABEL ON TABLE t IS 5", "5"),
+        ] {
+            assert_eq!(err(sql).message, format!("syntax error at or near \"{token}\""), "{sql}");
+        }
     }
 
     #[test]

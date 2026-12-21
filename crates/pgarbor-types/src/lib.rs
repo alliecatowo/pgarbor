@@ -31,6 +31,7 @@ pub mod enum_type;
 pub mod extra_types;
 pub mod formatting;
 pub mod func;
+pub mod geometry;
 pub mod io;
 pub mod json;
 pub mod keycodec;

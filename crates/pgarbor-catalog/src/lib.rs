@@ -69,7 +69,7 @@ pub use data::CatalogData;
 pub use env::CatalogEnv;
 pub use model::{
     Column, Constraint, ConstraintKind, Database, DescriptionKey, DropBehavior, Function, Index, Namespace, ObjClass,
-    ObjectAddress, Relation, RelKind, Role, Sequence, StoredExpr, TypeObj,
+    ObjectAddress, Relation, RelKind, Role, Sequence, StoredCast, StoredExpr, TypeObj,
 };
 pub use persist::{CatalogStore, CatalogVersion, MemoryOids, OidSource, WithOids};
 pub use search_path::{ResolvedSearchPath, SearchPath};

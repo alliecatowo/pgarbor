@@ -29,12 +29,14 @@
 //! | oid (26), regproc (24), regprocedure, regoper, regoperator, regclass, regtype, regrole, regnamespace, regcollation, regconfig, regdictionary, xid (28), cid (29) | `Oid` |
 //! | "char" (18)                                      | `Char` (one raw byte; 0 means the empty string) |
 //! | record (2249) and composite types                | `Record` (field values in attribute order) |
+//! | point, line, lseg, box, path, polygon, circle    | `Geo`                               |
 //!
 //! Equality: `#[derive(PartialEq)]` is STRUCTURAL equality for tests and caches only (for floats it
 //! is IEEE equality, so `NaN != NaN`). SQL semantics (`NaN = NaN`, `1.0 = 1.00`, `'a ' = 'a'` for
 //! bpchar, interval `'1 mon' = '30 days'`) live in `crate::compare`. `Datum` is deliberately not
 //! `Eq`/`Hash`; use `compare::hash_datum` for hash tables.
 use crate::array::Array;
+use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
@@ -177,6 +179,8 @@ pub enum Datum {
     Oid(u32),
     Char(u8),
     Record(Vec<Datum>),
+    /// Any of the seven geometric types.
+    Geo(Box<Geo>),
     /// inet and cidr (the SQL type decides which).
     Inet(Inet),
     MacAddr([u8; 6]),
@@ -377,6 +381,7 @@ impl Datum {
             Datum::Oid(_) => "Oid",
             Datum::Char(_) => "Char",
             Datum::Record(_) => "Record",
+            Datum::Geo(_) => "Geo",
             Datum::Inet(_) => "Inet",
             Datum::MacAddr(_) => "MacAddr",
             Datum::MacAddr8(_) => "MacAddr8",

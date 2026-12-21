@@ -434,6 +434,7 @@ impl BoundExpr {
             let v = match &e.kind {
                 ExprKind::FuncCall(f) => f.volatility,
                 ExprKind::Op(o) => o.op.volatility,
+                ExprKind::Cast(c) => c.plan.user_volatility(),
                 ExprKind::DistinctFrom(d) => d.eq.volatility,
                 ExprKind::NullIf(n) => n.eq.volatility,
                 ExprKind::ScalarArrayOp(s) => s.op.volatility,

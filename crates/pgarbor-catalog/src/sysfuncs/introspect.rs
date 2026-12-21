@@ -493,7 +493,8 @@ fn collation_actual_version(args: &[Datum]) -> Result<Datum> {
 /// Type-name errors and resource / internal / unsupported-feature errors are raised.
 fn input_error(ctx: &CatalogCallCtx, value: &str, type_name: &str) -> Result<Option<PgError>> {
     let ty = names::parse_type_string(ctx.env, type_name)?;
-    let io_ctx = IoCtx::new(ctx.env, ctx.io_config);
+    let mut io_ctx = IoCtx::new(ctx.env, ctx.io_config);
+    io_ctx.now = ctx.session.transaction_timestamp();
     match io::input(&io_ctx, ty, value) {
         Ok(_) => Ok(None),
         Err(err) if is_hard_error(&err) => Err(err),
