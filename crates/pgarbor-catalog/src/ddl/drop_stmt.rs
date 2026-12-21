@@ -15,8 +15,8 @@
 //! type|schema|foreign table)
 //! - missing object: 42P01 `table "nosuch" does not exist` (tables, views, matviews, sequences, foreign
 //!   tables: 42P01); `index "nosuch" does not exist` and `type "nosuch" does not exist` (also for
-//!   DROP DOMAIN): 42704 (`errors::kind_does_not_exist`). With a qualifier the name prints qualified
-//!   (`table "s.nosuch" does not exist`). Missing SCHEMA of a qualified name: error 3F000 `schema
+//!   DROP DOMAIN): 42704 (`errors::kind_does_not_exist`). Missing relations print the bare name
+//!   even when qualified (`table "nosuch" does not exist`). Missing SCHEMA of a qualified name: error 3F000 `schema
 //!   "zz_nos" does not exist`; with IF EXISTS NOTICE `schema "zz_nos" does not exist, skipping`.
 //!   IF EXISTS on a missing object: NOTICE `table "nosuch" does not exist, skipping`
 //!   (`errors::kind_does_not_exist_skipping`).
@@ -300,10 +300,11 @@ impl<'a> CatalogTxn<'a> {
             Some(c) => c,
             None => {
                 if if_exists {
-                    self.notice(errors::kind_does_not_exist_skipping(word, schema, &t.name));
+                    self.notice(errors::kind_does_not_exist_skipping(word, None, &t.name));
                     return Ok(None);
                 }
-                return Err(errors::kind_does_not_exist(word, schema, &t.name));
+                // PG RemoveRelations reports relname, after resolving the namespace separately.
+                return Err(errors::kind_does_not_exist(word, None, &t.name));
             }
         };
         let snap = env.snapshot();
@@ -607,6 +608,66 @@ mod tests {
         .expect("missing schema must fail");
         assert_eq!(err.sqlstate.code(), "3F000");
         assert_eq!(err.message, "schema \"zz_nos\" does not exist");
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_missing_relations_distinguish_schema_and_object_with_if_exists() -> Result<()> {
+        let kinds = [DropKind::Table, DropKind::View, DropKind::Index, DropKind::Sequence,
+            DropKind::MaterializedView, DropKind::ForeignTable];
+        for kind in kinds {
+            let (mut kv, env) = testing::bootstrapped()?;
+            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema.clone()], false, DropBehavior::Restrict))
+                .err().expect("missing schema must fail");
+            assert_eq!(err.sqlstate.code(), "3F000");
+            assert_eq!(err.message, "schema \"zz_nos\" does not exist");
+
+            let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema], true, DropBehavior::Restrict))?;
+            assert_eq!(res.outcome.notices[0].message, "schema \"zz_nos\" does not exist, skipping");
+
+            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object.clone()], false, DropBehavior::Restrict))
+                .err().expect("missing relation must fail");
+            assert_eq!(err.sqlstate.code(), if kind == DropKind::Index { "42704" } else { "42P01" });
+            assert_eq!(err.message, format!("{} \"absent\" does not exist", relation_word(kind)));
+            let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object], true, DropBehavior::Restrict))?;
+            assert_eq!(res.outcome.notices.len(), 1);
+            assert_eq!(res.outcome.notices[0].message, format!("{} \"absent\" does not exist, skipping", relation_word(kind)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_drop_then_repeat_uses_fresh_snapshot_and_bare_name() -> Result<()> {
+        let (mut kv, env) = with_table("t")?;
+        // A qualifier must still constrain lookup, even though diagnostics omit it.
+        let elsewhere = DropTarget {
+            schema: Some("pg_catalog".into()), ..DropTarget::simple("t")
+        };
+        let (res, env) = testing::run(&mut kv, &env, |t| {
+            t.drop_by_names(DropKind::Table, &[elsewhere], true, DropBehavior::Restrict)
+        })?;
+        assert!(res.snapshot.class_in_namespace(PUBLIC_NAMESPACE, "t").is_some());
+        assert_eq!(res.outcome.notices[0].message, "table \"t\" does not exist, skipping");
+        let target = DropTarget {
+            schema: Some("public".into()), ..DropTarget::simple("t")
+        };
+        let (res, env) = testing::run(&mut kv, &env, |t| {
+            t.drop_by_names(DropKind::Table, &[target.clone()], false, DropBehavior::Restrict)
+        })?;
+        assert!(res.snapshot.class_in_namespace(PUBLIC_NAMESPACE, "t").is_none());
+        assert!(res.outcome.notices.is_empty());
+        let err = testing::run(&mut kv, &env, |t| {
+            t.drop_by_names(DropKind::Table, &[target.clone()], false, DropBehavior::Restrict)
+        }).err().expect("repeated drop must fail");
+        assert_eq!(err.sqlstate.code(), "42P01");
+        assert_eq!(err.message, "table \"t\" does not exist");
+        let (res, _) = testing::run(&mut kv, &env, |t| {
+            t.drop_by_names(DropKind::Table, &[target], true, DropBehavior::Restrict)
+        })?;
+        assert_eq!(res.outcome.notices.len(), 1);
+        assert_eq!(res.outcome.notices[0].message, "table \"t\" does not exist, skipping");
         Ok(())
     }
 
