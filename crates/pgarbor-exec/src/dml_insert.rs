@@ -13,7 +13,7 @@
 //!
 //! ## `insert_row` (shared by INSERT, COPY, CTAS, matview refresh, FK actions)
 //! `constraints::enforce` (NOT NULL then CHECK) -> `rowstore::insert_heap` (new rowid) ->
-//! `index_maint::insert_entries` (unique checks; 23505) -> `fk::after_insert`. Returns the rowid. If
+//! `index_maint::insert_entries` (unique checks; 23505) -> `after::queue_row_events`. Returns the rowid. If
 //! any step fails the statement aborts; partially written pieces are discarded with the transaction.
 //! `ex.cx.stmt.rows_modified += 1`.
 //!
@@ -29,7 +29,7 @@ use pgarbor_types::Datum;
 use crate::constraints;
 use crate::dml_conflict::{self, ConflictOutcome, ConflictState};
 use crate::eval;
-use crate::fk;
+use crate::after;
 use crate::index_maint;
 use crate::rowstore;
 use crate::runtime::Executor;
@@ -104,8 +104,8 @@ fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u6
     constraints::enforce(ex, td, row)?;
     crate::partition::check_direct_insert(ex, td, row)?;
     let rowid = rowstore::insert_heap(ex, td, row)?;
-    index_maint::insert_entries(ex, td, rowid, row)?;
-    fk::after_insert(ex, td, row)?;
+    let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
+    after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
 }

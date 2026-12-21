@@ -189,6 +189,7 @@ fn build_session(
         pipelining: false,
         closed: false,
         copy_channel: None,
+        deferred: Default::default(),
     })
 }
 

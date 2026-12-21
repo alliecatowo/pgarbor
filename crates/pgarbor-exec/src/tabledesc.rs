@@ -78,6 +78,9 @@ pub struct IndexDesc {
     pub name: String,
     pub unique: bool,
     pub primary: bool,
+    /// Backs a DEFERRABLE constraint: a duplicate key is accepted and rechecked later
+    /// (`index_maint`, "Deferrable unique indexes").
+    pub deferrable: bool,
     pub nulls_not_distinct: bool,
     /// Key columns only (INCLUDE columns are not part of the key and not stored).
     pub keys: Vec<IdxKeyDesc>,
@@ -239,9 +242,6 @@ pub fn table_desc(cx: &ExecContext, oid: Oid) -> Result<Rc<TableDesc>> {
 pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     let snap = se.env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| relation_vanished(oid))?;
-    if snap.constraints_of(oid).iter().any(|c| c.deferrable || c.initially_deferred) {
-        return Err(PgError::unimplemented("EXE-01", "deferred constraint enforcement"));
-    }
     // Row storage is what DML and table-shaped DDL need; views, indexes, sequences, ... have none.
     // A partitioned table has no rows of its own: DML routes them to partitions (`crate::partition`),
     // so its (partitioned) indexes and outgoing foreign keys are maintained on the partitions.
@@ -360,6 +360,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         name: i.name.clone(),
         unique: i.unique,
         primary: i.primary,
+        deferrable: !i.immediate,
         nulls_not_distinct: i.nulls_not_distinct,
         keys,
         include,

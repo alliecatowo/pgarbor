@@ -15,7 +15,7 @@
 //!      wins, PG semantics); `dml_update::update_one` (policy from [`epq_policy`]); `Some(new)` => count + keep
 //!      `new` (+ the input's extra FROM columns for RETURNING).
 //!    * `Delete`: same with `dml_delete::delete_one`; the kept image is the deleted row.
-//! 4. After the last row: `fk::run_pending(ex)` (end-of-statement foreign-key checks); then, if
+//! 4. After the last row (AFTER events, foreign-key checks among them, fire later: `crate::after`), if
 //!    `returning` is non-empty, evaluate the RETURNING expressions for every kept row over the
 //!    RETURNING INPUT ROW = `kept image (ncols) ++ input[returning_extra_from..]` (see plan.rs) and
 //!    queue the result rows; `rows_affected` = number of rows inserted/updated/deleted (rows skipped by
@@ -54,7 +54,6 @@ use crate::dml_insert;
 use crate::dml_update::{self, EpqPolicy};
 use crate::error;
 use crate::eval;
-use crate::fk;
 use crate::perm;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::tabledesc::table_desc;
@@ -160,8 +159,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 }
 
 impl ModifyTableOp {
-    /// Lock the target, drain the input, apply every row, run the end-of-statement FK checks and
-    /// evaluate RETURNING into `queue` (module docs, steps 1-4).
+    /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     fn run(&mut self, ex: &mut Executor) -> Result<()> {
         let oid = self.target.table.oid;
         let locked = ex.txn().lock_relation(oid, LockMode::RowExclusive, WaitPolicy::Block)?;
@@ -272,8 +270,6 @@ impl ModifyTableOp {
             count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
         }
 
-        // End-of-statement foreign-key checks run before any RETURNING row is released.
-        fk::run_pending(ex)?;
         for row in &kept {
             ex.tick(&mut ticks)?;
             let out = eval::eval_exprs(ex, &self.returning, row)?;
@@ -288,8 +284,6 @@ impl RowSource for ModifyTableOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.started {
             self.started = true;
-            // A failing statement must not leave its deferred FK checks behind.
-            let mark = ex.cx.stmt.pending_fk.len();
             let pushed = !self.target.wco.is_empty();
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
@@ -298,10 +292,7 @@ impl RowSource for ModifyTableOp {
             if pushed {
                 ex.cx.stmt.wco.pop();
             }
-            if let Err(e) = result {
-                ex.cx.stmt.pending_fk.truncate(mark);
-                return Err(e);
-            }
+            result?;
         }
         Ok(self.queue.pop_front())
     }

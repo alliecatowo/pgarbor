@@ -4,8 +4,7 @@
 //!
 //! * Parameters: the nested statement gets its own `$n` values (`se.params` / `se.param_types` are
 //!   swapped in for the duration of the statement and restored afterwards, also on error).
-//! * Deferred foreign-key checks of an enclosing DML statement (`stmt.pending_fk`) are set aside while
-//!   the nested statement runs, so the nested statement only checks its own rows.
+//! * The nested statement fires the AFTER events of its own rows only, when it ends (`PlanStream::fetch`).
 //! * Plans are generic (`param_values: None`): constants are folded at plan time, parameter values are
 //!   only seen at run time, which keeps PG's split between planning and execution errors.
 //! * Session-level statements: `SET`/`RESET` go through the GUC table, `SHOW` returns one row;
@@ -112,15 +111,9 @@ pub fn execute_bound(
     }
     let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
     let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
-    let saved_fk = std::mem::take(&mut cx.stmt.pending_fk);
     let out = execute(stmt, plan, cx);
     cx.se.params = saved_params;
     cx.se.param_types = saved_types;
-    let mut nested_fk = std::mem::replace(&mut cx.stmt.pending_fk, saved_fk);
-    if !nested_fk.is_empty() {
-        // Checks the nested statement left behind (it failed before running them): drop them.
-        nested_fk.clear();
-    }
     Ok(match out? {
         ExecResult::Empty => SpiResult::default(),
         ExecResult::Command { tag } => {

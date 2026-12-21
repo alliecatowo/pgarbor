@@ -75,6 +75,7 @@ pub fn exec_create_schema(cx: &mut ExecContext, name: &str, owner: Oid, if_not_e
 }
 
 pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
+    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
 

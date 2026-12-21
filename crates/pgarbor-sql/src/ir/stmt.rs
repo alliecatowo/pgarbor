@@ -877,6 +877,15 @@ pub struct BoundLock {
     pub nowait: bool,
 }
 
+/// `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`. The executor looks the names up.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintsSet {
+    /// `None` = `ALL`.
+    pub names: Option<Vec<crate::names::QualName>>,
+    pub deferred: bool,
+}
+
 /// `DO [LANGUAGE x] 'code'` (execution of procedural languages is later work).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -999,6 +1008,7 @@ pub enum BoundStatement {
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
     Lock(BoundLock),
+    SetConstraints(ConstraintsSet),
     Do(BoundDo),
     Call(Box<BoundCall>),
 }
@@ -1109,6 +1119,7 @@ impl BoundStatement {
                 DiscardKind::Temp => "DISCARD TEMP".into(),
             },
             BoundStatement::Lock(_) => "LOCK TABLE".into(),
+            BoundStatement::SetConstraints(_) => "SET CONSTRAINTS".into(),
             BoundStatement::Do(_) => "DO".into(),
             BoundStatement::Call(_) => "CALL".into(),
         }

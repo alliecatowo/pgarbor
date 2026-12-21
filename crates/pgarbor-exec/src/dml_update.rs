@@ -23,7 +23,7 @@
 //! 3. If the new row is identical to the old row (all slots `not_distinct`) the row is STILL counted and
 //!    written (PG writes a new tuple version); skipping index maintenance is allowed.
 //! 4. [`apply_update`]: `constraints::enforce` -> `rowstore::write_row` (same rowid) ->
-//!    `index_maint::update_entries(.., modified_cols)` -> `fk::after_update`. Returns the new image.
+//!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
 use pgarbor_common::{PgError, Result, SqlState};
@@ -36,7 +36,7 @@ use pgarbor_types::Datum;
 use crate::constraints;
 use crate::error;
 use crate::eval;
-use crate::fk;
+use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::Executor;
@@ -185,8 +185,8 @@ fn store_update(
     }
     constraints::enforce(ex, td, &new_row)?;
     rowstore::write_row(ex, td, rowid, &new_row)?;
-    index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
-    fk::after_update(ex, td, old_row, &new_row)?;
+    let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
+    after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks)?;
     Ok(new_row)
 }
 
