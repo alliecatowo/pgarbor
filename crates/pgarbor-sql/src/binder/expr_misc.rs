@@ -81,7 +81,7 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     };
 
     let mut conds: Vec<BoundExpr> = Vec::with_capacity(conditions.len());
-    let mut results: Vec<BoundArg> = Vec::with_capacity(conditions.len() + 1);
+    let mut arm_results: Vec<BoundArg> = Vec::with_capacity(conditions.len());
     for cw in conditions {
         let cond = match &arg {
             Some(op_expr) => {
@@ -96,14 +96,15 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             }
         };
         conds.push(cond);
-        results.push(bind_arg(b, &cw.result, ec)?);
+        arm_results.push(bind_arg(b, &cw.result, ec)?);
     }
     let has_else = else_result.is_some();
-    if let Some(el) = else_result {
-        results.push(bind_arg(b, el, ec)?);
-    }
+    let else_arg = else_result.map(|el| bind_arg(b, el, ec)).transpose()?;
+    let mut results = Vec::with_capacity(arm_results.len() + 1);
+    if let Some(el) = else_arg { results.push(el); }
+    results.extend(arm_results);
     let (mut exprs, common) = coerce::coerce_to_common(b, results, "CASE")?;
-    let else_expr = if has_else { exprs.pop() } else { None };
+    let else_expr = if has_else { Some(exprs.remove(0)) } else { None };
     // PG always fills the default: a typed NULL when there is no ELSE.
     let default = else_expr.unwrap_or_else(|| BoundExpr::null(common));
     let arms: Vec<CaseArm> = conds
