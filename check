@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run recorded PostgreSQL comparisons from a checkout or isolated worker.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+  echo "Usage: ./check [family ...]   (no families runs the full recorded suite)"
+  exit 0
+fi
+args=()
+for family in "$@"; do
+  [[ $family =~ ^[a-zA-Z0-9_.-]+$ && $family != -* && -d tests/cases/$family && $family != . && $family != .. ]] ||
+    { echo "Unknown test family '$family'. See tests/cases." >&2; exit 2; }
+  args+=("--family=$family")
+done
+tools="$PWD/target/worker-tools"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+if [[ -f $tools/run ]]; then
+  build=(bash "$tools/run" cargo)
+  runner=(bash "$tools/harness-python/launch")
+  [[ -f ${runner[1]} ]] || { echo "Worker Python environment is incomplete." >&2; exit 2; }
+  dest="$tools/build"
+else
+  build=(cargo)
+  if command -v mise >/dev/null; then build=(mise exec rust@stable -- cargo); fi
+  runner=(uv run --frozen --offline python)
+  dest=${CARGO_TARGET_DIR:-"$PWD/target"}
+  [[ $dest == /* ]] || dest="$PWD/$dest"
+  export CARGO_TARGET_DIR="$dest"
+fi
+"${build[@]}" build --quiet --locked --offline -p pgarbor-cli --example embedded_case
+mkdir -p target/checks
+out=$(mktemp -d "$PWD/target/checks/run.XXXXXXXX")
+echo "Results in $out"
+cd harness
+exec "${runner[@]}" -m pgarbor_harness.runner.embedded --binary "$dest/debug/examples/embedded_case" \
+  --out "$out" --timeout 60 ${args[@]+"${args[@]}"}

@@ -414,6 +414,8 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::CreateSequence(_) => "CREATE SEQUENCE",
         S::CreateEnum(_) | S::CreateComposite(_) => "CREATE TYPE",
         S::CreateDomain(_) => "CREATE DOMAIN",
+        S::CreateTrigger(_) => "CREATE TRIGGER",
+        S::DropTrigger { .. } => "DROP TRIGGER",
         S::CreateFunction(_) => "CREATE FUNCTION",
         S::CreateRole(_) => "CREATE ROLE",
         S::CreateDatabase(_) => "CREATE DATABASE",

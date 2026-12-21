@@ -46,7 +46,6 @@
 //!   `procedure` / `aggregate`. The table above is followed for the type words only.
 //! - Role, database, schema, tablespace, extension, language, access method and rule names are
 //!   printed UNQUOTED (`NameStr`); collation and relation names use `quote_qualified_identifier`.
-//! - Trigger addresses never occur: PGArbor creates no `pg_trigger` rows, so they are `Ok(None)`.
 use crate::builtin;
 use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
@@ -54,6 +53,7 @@ use crate::model::{ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::catalog_data::{self, ProcKind};
 use pgarbor_types::names::format_type;
+use pgarbor_types::text::format::quote_identifier;
 
 /// PG `getObjectDescription` (module docs). `Ok(None)` if the object does not exist.
 // CONTRACT
@@ -117,8 +117,13 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
                 _ => Ok(None),
             }
         }
-        // PGArbor has no pg_trigger rows (triggers and FK constraint triggers are not created).
-        ObjClass::Trigger => Ok(None),
+        ObjClass::Trigger => match snap.data().triggers.get(&addr.oid) {
+            Some(t) => {
+                let name = quote_identifier(&t.name)?;
+                Ok(relation_description(env, t.relation)?.map(|rel| format!("trigger {name} on {rel}")))
+            }
+            None => Ok(None),
+        },
         ObjClass::Tablespace => {
             Ok(builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|t| format!("tablespace {}", t.name)))
         }

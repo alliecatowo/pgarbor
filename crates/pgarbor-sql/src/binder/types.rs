@@ -95,6 +95,7 @@ pub fn data_type_to_type_name(b: &mut Binder, dt: &DataType, pos: Option<u32>) -
         DataType::JSON => named("json", Vec::new()),
         DataType::JSONB => named("jsonb", Vec::new()),
         DataType::Regclass => named("regclass", Vec::new()),
+        DataType::Trigger => named("trigger", Vec::new()),
         // sqlparser has dedicated variants for these; PG resolves them as ordinary catalog names.
         DataType::TsVector => named("tsvector", Vec::new()),
         DataType::TsQuery => named("tsquery", Vec::new()),
@@ -228,7 +229,7 @@ fn type_not_exist(name: &str, pos: Option<u32>) -> PgError {
 }
 
 /// Rejects a 3-part name whose database is not the connected one (`diag::cross_database`).
-fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
+pub(super) fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(c) if *c != b.ctx.session.database => {
             let mut full = c.clone();

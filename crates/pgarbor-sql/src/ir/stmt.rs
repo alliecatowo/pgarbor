@@ -897,6 +897,8 @@ pub enum BoundStatement {
     CreateDomain(Box<CreateDomainSpec>),
     CreateComposite(CreateCompositeSpec),
     CreateFunction(Box<BoundCreateFunction>),
+    CreateTrigger(pgarbor_catalog::model::object::Trigger),
+    DropTrigger { relation: Option<Oid>, table: String, name: String, if_exists: bool },
     CreateRole(Box<CreateRoleSpec>),
     CreateDatabase(Box<BoundCreateDatabase>),
     AlterTable(Box<BoundAlterTable>),
@@ -974,6 +976,8 @@ impl BoundStatement {
             BoundStatement::CreateSequence(_) => "CREATE SEQUENCE".into(),
             BoundStatement::CreateEnum(_) | BoundStatement::CreateComposite(_) => "CREATE TYPE".into(),
             BoundStatement::CreateDomain(_) => "CREATE DOMAIN".into(),
+            BoundStatement::CreateTrigger(_) => "CREATE TRIGGER".into(),
+            BoundStatement::DropTrigger { .. } => "DROP TRIGGER".into(),
             BoundStatement::CreateFunction(f) => {
                 if matches!(f.function.kind, pgarbor_catalog::model::FuncKind::Procedure) {
                     "CREATE PROCEDURE".into()
