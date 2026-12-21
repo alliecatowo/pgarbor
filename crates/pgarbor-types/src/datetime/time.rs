@@ -779,7 +779,7 @@ mod tests {
         for literal in ["bad", ""] {
             let err = input(&ctx, TypeId::TIME, literal).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::INVALID_DATETIME_FORMAT);
-            assert_eq!(err.message, format!("invalid input syntax for type time: \\"{literal}\\""));
+            assert_eq!(err.message, format!("invalid input syntax for type time: \"{literal}\""));
         }
     }
 
