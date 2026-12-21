@@ -1029,6 +1029,12 @@ fn c_dasind(x: f64) -> Result<f64> {
 }
 
 fn c_datand(x: f64) -> Result<f64> {
+    // Apple's atan can round a radian one ulp above glibc's, which PG's
+    // degree scaling amplifies. The angle of (1, x) uses Apple's separate
+    // atan2 implementation and preserves signed zero and both infinities.
+    if cfg!(target_vendor = "apple") {
+        return c_datan2d(x, 1.0);
+    }
     if x.is_nan() {
         return Ok(f64::NAN);
     }
@@ -1682,10 +1688,14 @@ mod tests {
         ] {
             assert_eq!(f8(run(2733, &[Datum::Float8(x)])), expected, "atand({x})");
         }
-        // Adjacent values exercise rounding around the exact 45-degree point.
-        for bits in [0x3fef_ffff_ffff_ffff, 0x3ff0_0000_0000_0001] {
-            let x = std::hint::black_box(f64::from_bits(bits));
-            let expected = (x.atan() / std::hint::black_box(1.0f64).atan()) * 45.0;
+        // Check both sides of the rounding boundaries independently of host atan.
+        for (x, expected) in [
+            (f64::from_bits(0.5f64.to_bits() - 1), 26.565051177077986),
+            (f64::from_bits(0.5f64.to_bits() + 1), 26.565051177077997),
+            (f64::from_bits(1.0f64.to_bits() - 1), 45.0),
+            (f64::from_bits(1.0f64.to_bits() + 1), 45.00000000000001),
+            (2.0, 63.43494882292201),
+        ] {
             for sign in [-1.0, 1.0] {
                 assert_eq!(f8(run(2733, &[Datum::Float8(sign * x)])), sign * expected);
             }
