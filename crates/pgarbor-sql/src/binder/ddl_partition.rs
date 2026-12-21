@@ -287,7 +287,7 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
             return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
         }
     }
-    if !super::expr::is_immutable(b.env, &bound) {
+    if bound.volatility() != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
     if matches!(bound.kind, ExprKind::Const(_)) {

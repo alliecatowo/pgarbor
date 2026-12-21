@@ -27,13 +27,13 @@
 //! `cannot cast type integer to interval` (type names via `names::format_type`; oracle-verified for
 //! `x::interval` with x int). `Explicit` controls typmod semantics (explicit `::varchar(3)` truncates,
 //! assignment errors 22001).
-use crate::catalog_data::{builtin_cast, builtin_proc, BuiltinCast, CastContext, CastMethod};
+use crate::catalog_data::{builtin_cast, builtin_proc, BuiltinCast, CastContext, CastMethod, Volatility};
 use crate::context::TypeEnv;
 use crate::datum::TypeId;
 use crate::names::display_name;
 use crate::oids;
 use crate::registry::{base_type, base_type_and_typmod, element_type_of, type_category};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
 /// PG `CoercionPathType`.
 // CONTRACT
@@ -57,7 +57,8 @@ pub enum CastPathway {
 pub enum CastStep {
     Relabel,
     /// Call cast function `proc` with `nargs` arguments: (value[, target typmod int4[, explicit bool]]).
-    Func { proc: Oid, nargs: u8 },
+    /// A user function (OID >= 16384) runs in pgarbor-exec only; `apply_cast` cannot call it.
+    Func { proc: Oid, nargs: u8, volatility: Volatility },
     /// I/O conversion from `from` to `to` (typmod applied by the input function).
     ViaIo { from: TypeId, to: TypeId },
     /// Element-wise application of `elem_plan` producing an array of `elem_plan.to.oid`.
@@ -85,6 +86,42 @@ impl CastPlan {
     /// True when the cast does nothing at runtime.
     pub fn is_noop(&self) -> bool {
         self.steps.iter().all(|s| matches!(s, CastStep::Relabel))
+    }
+
+    /// Visit every step with the plan it belongs to, array element plans included.
+    pub fn for_each_step(&self, f: &mut dyn FnMut(&CastPlan, &CastStep)) {
+        for step in &self.steps {
+            f(self, step);
+            if let CastStep::ArrayCoerce { elem_plan } = step {
+                elem_plan.for_each_step(f);
+            }
+        }
+    }
+
+    /// User functions (OID >= 16384) this cast calls.
+    pub fn user_functions(&self) -> Vec<Oid> {
+        let mut out = Vec::new();
+        self.for_each_step(&mut |_, step| {
+            if let CastStep::Func { proc, .. } = step {
+                if *proc >= FIRST_NORMAL_OID && !out.contains(proc) {
+                    out.push(*proc);
+                }
+            }
+        });
+        out
+    }
+
+    /// Volatility of the user functions this cast calls (`Immutable` when it calls none).
+    pub fn user_volatility(&self) -> Volatility {
+        let mut worst = Volatility::Immutable;
+        self.for_each_step(&mut |_, step| {
+            if let CastStep::Func { proc, volatility, .. } = step {
+                if *proc >= FIRST_NORMAL_OID && *volatility > worst {
+                    worst = *volatility;
+                }
+            }
+        });
+        worst
     }
 }
 
@@ -176,8 +213,13 @@ fn has_typmod_coercion(env: &dyn TypeEnv, oid: Oid, depth: u8) -> bool {
     false
 }
 
-fn func_nargs(proc: Oid) -> u8 {
-    builtin_proc(proc).map(|p| p.nargs.min(3) as u8).unwrap_or(1)
+/// The step that calls cast function `proc`.
+fn func_step(env: &dyn TypeEnv, proc: Oid) -> CastStep {
+    let (nargs, volatility) = match builtin_proc(proc) {
+        Some(p) => (p.nargs.min(3) as u8, p.volatility),
+        None => env.user_cast_function(proc).unwrap_or((1, Volatility::Volatile)),
+    };
+    CastStep::Func { proc, nargs, volatility }
 }
 
 /// True when the pathway does no runtime work (nested array relabels included).
@@ -199,7 +241,7 @@ fn pathway_steps(
 ) -> Result<()> {
     match pw {
         CastPathway::Relabel => steps.push(CastStep::Relabel),
-        CastPathway::Func(p) => steps.push(CastStep::Func { proc: *p, nargs: func_nargs(*p) }),
+        CastPathway::Func(p) => steps.push(func_step(env, *p)),
         // The typmod (if any) is applied by a separate Typmod step so that explicit casts truncate.
         CastPathway::ViaIo => steps.push(CastStep::ViaIo { from: TypeId::of(from.oid), to: TypeId::of(to.oid) }),
         CastPathway::RecordCoerce => steps.push(CastStep::RecordCoerce { to: TypeId::of(to.oid) }),
@@ -394,7 +436,7 @@ mod tests {
         let p = plan_cast(env, TypeId::TEXT, TypeId::new(oids::VARCHAR, 7), CastContext::Explicit).unwrap();
         assert!(p.steps.iter().any(|s| matches!(s, CastStep::Typmod { explicit: true, .. })));
         let p = plan_cast(env, TypeId::INT4, TypeId::INT8, CastContext::Implicit).unwrap();
-        assert_eq!(p.steps, vec![CastStep::Func { proc: 481, nargs: 1 }]);
+        assert_eq!(p.steps, vec![CastStep::Func { proc: 481, nargs: 1, volatility: Volatility::Immutable }]);
         assert!(plan_cast(env, TypeId::VARCHAR, TypeId::TEXT, CastContext::Implicit).unwrap().is_noop());
     }
 

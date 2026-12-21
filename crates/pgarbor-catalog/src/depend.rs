@@ -307,6 +307,15 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         push_expr_normal(out, me, &v.query);
     }
 
+    // A user rule goes with its relation; everything else its condition and actions name blocks DROP.
+    for rule in &r.rules {
+        let addr = ObjectAddress::new(ObjClass::Rewrite, rule.oid);
+        push(out, addr, me, DepType::Auto);
+        for d in rule.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid && d.sub_id == 0)) {
+            push(out, addr, *d, DepType::Normal);
+        }
+    }
+
     // Inheritance (amendment pgarbor-catalog-09): a child depends on each parent, AUTO for a
     // partition (dropped silently with its parent), NORMAL for regular inheritance.
     let partition_parent = r.partition_of.as_ref().map(|(p, _)| *p);

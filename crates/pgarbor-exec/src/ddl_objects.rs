@@ -45,7 +45,7 @@ use crate::result::ExecResult;
 use crate::spi;
 
 /// Run one catalog statement, execute its data follow-ups, and report the command tag.
-fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
+pub(crate) fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
     let (_, outcome) = run_ddl(cx, f)?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))

@@ -492,7 +492,7 @@ fn parse_bool_option(v: &str) -> Option<bool> {
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
 /// `index predicate`.
 fn ensure_immutable(b: &Binder, bound: &BoundExpr, what: &str) -> Result<()> {
-    if super::expr::is_immutable(b.env, bound) {
+    if bound.volatility() == Volatility::Immutable {
         return Ok(());
     }
     Err(diag::invalid_object_definition(format!("functions in {what} must be marked IMMUTABLE"), None))

@@ -432,11 +432,6 @@ impl BoundExpr {
     /// SQL value functions are STABLE; sub-links are treated as VOLATILE (sub-queries are opaque); a cast
     /// is as volatile as the cast, input and output functions it calls.
     pub fn volatility(&self) -> Volatility {
-        self.volatility_with(&|_| Volatility::Volatile)
-    }
-    /// [`Self::volatility`] with a catalog lookup for the functions of user-defined casts, which the
-    /// expression records only by OID (they count as VOLATILE without one).
-    pub fn volatility_with(&self, user_function: &dyn Fn(Oid) -> Volatility) -> Volatility {
         let mut worst = Volatility::Immutable;
         self.walk(&mut |e| {
             let v = match &e.kind {
@@ -446,7 +441,7 @@ impl BoundExpr {
                 ExprKind::Op(o) => {
                     text_conversion_volatility(o.op.proc, o.args.iter()).unwrap_or(o.op.volatility)
                 }
-                ExprKind::Cast(c) => cast_volatility(&c.plan, user_function),
+                ExprKind::Cast(c) => cast_volatility(&c.plan),
                 ExprKind::DistinctFrom(d) => d.eq.volatility,
                 ExprKind::NullIf(n) => n.eq.volatility,
                 ExprKind::ScalarArrayOp(s) => s.op.volatility,
@@ -500,13 +495,13 @@ fn to_text_volatility(ty: Oid) -> Volatility {
 }
 
 /// Worst volatility of the functions a cast calls.
-fn cast_volatility(plan: &CastPlan, user_function: &dyn Fn(Oid) -> Volatility) -> Volatility {
+fn cast_volatility(plan: &CastPlan) -> Volatility {
     plan.steps
         .iter()
         .map(|step| match step {
-            CastStep::Func { proc, .. } => builtin_proc(*proc).map_or_else(|| user_function(*proc), |p| p.volatility),
+            CastStep::Func { proc, volatility, .. } => builtin_proc(*proc).map_or(*volatility, |p| p.volatility),
             CastStep::ViaIo { from, to } => io_volatility(from.oid, false).max(io_volatility(to.oid, true)),
-            CastStep::ArrayCoerce { elem_plan } => cast_volatility(elem_plan, user_function),
+            CastStep::ArrayCoerce { elem_plan } => cast_volatility(elem_plan),
             CastStep::Relabel | CastStep::RecordCoerce { .. } | CastStep::Typmod { .. } | CastStep::DomainCheck { .. } => {
                 Volatility::Immutable
             }

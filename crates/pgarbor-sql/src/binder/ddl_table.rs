@@ -807,7 +807,7 @@ fn bind_generated(
             ref_pos,
         ));
     }
-    if !super::expr::is_immutable(b.env, &bound) {
+    if bound.volatility() != Volatility::Immutable {
         return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     if !is_stored {

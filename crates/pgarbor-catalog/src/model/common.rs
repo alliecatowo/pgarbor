@@ -257,16 +257,39 @@ pub struct StoredExpr {
     pub bound: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<ObjectAddress>,
+    /// - `casts`: how each conversion without a built-in `pg_cast` row was done. PG stores the function
+    ///   call itself, so DROP CAST or a later CREATE CAST does not change what is stored. Text only
+    ///   says `x::t`, so the choice is recorded here and used again on every re-bind.
+    #[serde(default)]
+    pub casts: Vec<StoredCast>,
+}
+
+/// One conversion used by a stored expression (see `StoredExpr::casts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCast {
+    pub source: Oid,
+    pub target: Oid,
+    /// The cast function; 0 for a binary-coercible or I/O conversion.
+    pub func: Oid,
+    /// The weakest context it applied in: b'i', b'a' or b'e'.
+    pub context: u8,
+    /// b'f' function, b'b' binary-coercible, b'i' I/O conversion.
+    pub method: u8,
 }
 
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new() }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new() }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {
         self.depends_on = deps;
+        self
+    }
+    /// Same expression with its recorded conversions.
+    pub fn with_casts(mut self, casts: Vec<StoredCast>) -> StoredExpr {
+        self.casts = casts;
         self
     }
 }
