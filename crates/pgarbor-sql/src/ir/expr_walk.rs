@@ -71,6 +71,11 @@ impl BoundExpr {
                     }
                 }
             }
+            ExprKind::SubscriptAssign(e) => {
+                f(&e.container);
+                e.subscripts.iter().for_each(&mut *f);
+                f(&e.value);
+            }
             ExprKind::ScalarArrayOp(e) => {
                 f(&e.left);
                 f(&e.right);
@@ -164,6 +169,11 @@ impl BoundExpr {
                         f(u);
                     }
                 }
+            }
+            ExprKind::SubscriptAssign(e) => {
+                f(&mut e.container);
+                e.subscripts.iter_mut().for_each(&mut *f);
+                f(&mut e.value);
             }
             ExprKind::ScalarArrayOp(e) => {
                 f(&mut e.left);
@@ -332,6 +342,12 @@ impl BoundExpr {
                 }
                 e.subscripts = out;
                 ExprKind::Subscript(e)
+            }
+            ExprKind::SubscriptAssign(mut e) => {
+                e.container = map_one(std::mem::replace(&mut e.container, placeholder()), f)?;
+                e.subscripts = map_vec(std::mem::take(&mut e.subscripts), f)?;
+                e.value = map_one(std::mem::replace(&mut e.value, placeholder()), f)?;
+                ExprKind::SubscriptAssign(e)
             }
             ExprKind::ScalarArrayOp(mut e) => {
                 e.left = map_one(std::mem::replace(&mut e.left, placeholder()), f)?;
