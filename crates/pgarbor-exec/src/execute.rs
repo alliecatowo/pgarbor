@@ -128,6 +128,10 @@ pub fn execute_with_channel(
         }
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
+        S::SetConstraints(set) => {
+            crate::after::set_constraints(cx, set)?;
+            Ok(ExecResult::Command { tag: stmt.tag() })
+        }
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),
         S::Do(d) => utility::exec_do(cx, d),
         S::Call(c) => utility::exec_call(cx, c),

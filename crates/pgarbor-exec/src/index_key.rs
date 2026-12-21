@@ -14,6 +14,9 @@
 //! * **Unique index with a NULL key column and not `nulls_not_distinct`** (NULLs are distinct in a
 //!   unique index): the rowid SUFFIX is appended so equal-looking NULL keys of different rows do not
 //!   collide. Such entries are never uniqueness conflicts.
+//! * **Unique index of a DEFERRABLE constraint**: until its recheck ran, a row whose key another row may
+//!   have too is stored with the rowid SUFFIX (`index_maint`, "Deferrable unique indexes"). Never
+//!   committed.
 //! * **Partial index**: a row gets an entry only if the predicate evaluates to TRUE.
 //! * Expression keys are evaluated over the full table row.
 //! Because keycodec bodies are prefix-free, `[oid][enc(values)]` is a PREFIX of exactly the entries
@@ -71,6 +74,15 @@ pub fn index_prefix(oid: Oid) -> [u8; 4] {
 /// Entry value for `rowid`.
 pub fn entry_value(rowid: u64) -> [u8; 8] {
     rowid.to_be_bytes()
+}
+
+/// `probe` with the suffix of row `rowid`: the entry of a row that does not own its key in a deferrable
+/// unique index (`index_maint`).
+pub fn with_rowid(probe: &[u8], rowid: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(probe.len() + 8);
+    key.extend_from_slice(probe);
+    key.extend_from_slice(&rowid.to_be_bytes());
+    key
 }
 
 /// Parse an entry value; wrong length -> XX001 `invalid index entry value`.
@@ -571,6 +583,7 @@ mod tests {
             name: "t_a_idx".to_string(),
             unique,
             primary: false,
+            deferrable: false,
             nulls_not_distinct,
             keys: vec![IdxKeyDesc {
                 column: Some(1),

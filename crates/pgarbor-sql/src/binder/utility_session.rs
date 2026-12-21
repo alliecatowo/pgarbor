@@ -57,7 +57,7 @@ use super::context::Binder;
 use crate::diag;
 use crate::extra_stmt::TxnCommandKind;
 use crate::ir::{
-    BoundStatement, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
+    BoundStatement, ConstraintsSet, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
 };
 
 /// Outcome of rendering one `SET` argument: a value text, or the `DEFAULT` keyword (which PG turns
@@ -443,19 +443,9 @@ pub fn bind_transaction_modes(
 }
 
 /// `SET CONSTRAINTS` (from `ExtraStatement::SetConstraints`).
-///
-/// `ALL IMMEDIATE` is accepted as a no-op (every constraint is already immediate). `DEFERRED` needs
-/// deferrable constraints, which do not exist yet, and naming constraints needs a catalog lookup
-/// (42704) that this binder does not do; both are reported as unsupported, never silently ignored.
 pub fn bind_set_constraints(b: &mut Binder, names: Option<&[ObjectName]>, deferred: bool) -> Result<BoundStatement> {
-    let _ = b;
-    if deferred {
-        return Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS ... DEFERRED"));
-    }
-    if names.is_some() {
-        return Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS with constraint names"));
-    }
-    Ok(BoundStatement::Noop { tag: "SET CONSTRAINTS".to_string(), notices: Vec::new() })
+    let names = names.map(|names| names.iter().map(|n| b.qual(n)).collect::<Result<Vec<_>>>()).transpose()?;
+    Ok(BoundStatement::SetConstraints(ConstraintsSet { names, deferred }))
 }
 
 #[cfg(test)]
@@ -607,19 +597,18 @@ mod tests {
     }
 
     #[test]
-    fn set_constraints_all_immediate_is_noop() {
-        let got = with_binder("SET CONSTRAINTS ALL IMMEDIATE", |b| bind_set_constraints(b, None, false))
+    fn set_constraints_keeps_names_for_the_executor() {
+        let got = with_binder("SET CONSTRAINTS ALL DEFERRED", |b| bind_set_constraints(b, None, true))
             .expect("context builds")
             .expect("binds");
-        assert_eq!(got, BoundStatement::Noop { tag: "SET CONSTRAINTS".to_string(), notices: Vec::new() });
-    }
-
-    #[test]
-    fn set_constraints_deferred_is_unsupported() {
-        let err = with_binder("SET CONSTRAINTS ALL DEFERRED", |b| bind_set_constraints(b, None, true))
+        assert_eq!(got, BoundStatement::SetConstraints(ConstraintsSet { names: None, deferred: true }));
+        let name = ObjectName::from(vec![Ident::new("S"), Ident::new("c")]);
+        let got = with_binder("SET CONSTRAINTS S.c IMMEDIATE", |b| bind_set_constraints(b, Some(&[name.clone()]), false))
             .expect("context builds")
-            .err()
-            .expect("must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+            .expect("binds");
+        let BoundStatement::SetConstraints(ConstraintsSet { names: Some(names), deferred: false }) = got else {
+            panic!("unexpected statement");
+        };
+        assert_eq!(names.iter().map(|n| n.display()).collect::<Vec<_>>(), ["s.c"]);
     }
 }
