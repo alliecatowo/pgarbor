@@ -81,6 +81,9 @@ const T_OID: u8 = 0x15;
 const T_CHAR: u8 = 0x16;
 const T_RECORD: u8 = 0x17;
 const T_BITS: u8 = 0x18;
+const T_INET: u8 = 0x19;
+const T_MACADDR: u8 = 0x1A;
+const T_MACADDR8: u8 = 0x1B;
 const TUPLE_FORMAT_V2: u8 = 2;
 
 fn bad(what: &str) -> PgError {
@@ -218,6 +221,18 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
         Datum::Uuid(u) => {
             out.push(T_UUID);
             out.extend_from_slice(u);
+        }
+        Datum::Inet(v) => {
+            out.extend_from_slice(&[T_INET, v.family_byte(), v.bits]);
+            out.extend_from_slice(v.bytes());
+        }
+        Datum::MacAddr(v) => {
+            out.push(T_MACADDR);
+            out.extend_from_slice(v);
+        }
+        Datum::MacAddr8(v) => {
+            out.push(T_MACADDR8);
+            out.extend_from_slice(v);
         }
         Datum::Date(v) => {
             out.push(T_DATE);
@@ -651,6 +666,14 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
             Datum::Bits(crate::datum::BitString::from_packed(len, bytes.to_vec()))
         }
         T_UUID => Datum::Uuid(r.array::<16>()?),
+        T_INET => {
+            let (family, bits) = (r.u8()?, r.u8()?);
+            let len = if family == 2 { 4 } else { 16 };
+            let value = crate::datum::Inet::from_parts(family, bits, r.take(len)?);
+            Datum::Inet(value.ok_or_else(|| bad("invalid network address"))?)
+        }
+        T_MACADDR => Datum::MacAddr(r.array::<6>()?),
+        T_MACADDR8 => Datum::MacAddr8(r.array::<8>()?),
         T_DATE => Datum::Date(r.i32()?),
         T_TIME => Datum::Time(r.i64()?),
         T_TIMETZ => {
@@ -731,6 +754,17 @@ fn skip_leaf(r: &mut Reader<'_>, tag: u8) -> Result<()> {
         }
         T_UUID => {
             r.take(16)?;
+        }
+        T_INET => {
+            let family = r.u8()?;
+            r.u8()?;
+            r.take(if family == 2 { 4 } else { 16 })?;
+        }
+        T_MACADDR => {
+            r.take(6)?;
+        }
+        T_MACADDR8 => {
+            r.take(8)?;
         }
         T_TIMETZ => {
             r.take(12)?;

@@ -554,6 +554,21 @@ fn cast_target_position(src: &SourceMap, separator: usize) -> u32 {
 
 fn cast_separator_after(src: &SourceMap, operand: &Expr) -> Option<usize> {
     let text = src.text();
+    // sqlparser's span of `x::t` ends at `x`, so the separator of an enclosing cast is the next one
+    // after the inner cast's (a type name never contains `::` or the word AS).
+    if let Expr::Cast { kind: CastKind::DoubleColon, expr, .. } = operand {
+        let inner = cast_separator_after(src, expr)? + 2;
+        let rest = text.get(inner..)?.as_bytes();
+        let word = |b: Option<&u8>| b.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        return (0..rest.len()).map(|i| (i, &rest[i..])).find_map(|(i, tail)| {
+            let is_as = tail.len() >= 2
+                && tail[..2].eq_ignore_ascii_case(b"AS")
+                && i > 0
+                && !word(rest.get(i - 1))
+                && !word(tail.get(2));
+            (tail.starts_with(b"::") || is_as).then_some(inner + i)
+        });
+    }
     let span_end = src.byte_offset(operand.span().end)?;
     [Some(span_end), byte_after_end(src, operand)]
         .into_iter()
