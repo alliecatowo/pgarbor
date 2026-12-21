@@ -47,6 +47,7 @@ pub mod env;
 pub mod errors;
 pub mod ext;
 pub mod invalidation;
+pub mod large_object;
 pub mod model;
 pub mod naming;
 pub mod partition;
