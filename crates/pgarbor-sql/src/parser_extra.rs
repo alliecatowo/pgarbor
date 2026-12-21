@@ -265,7 +265,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
-    (&["CREATE", "LANGUAGE"], "CREATE LANGUAGE"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "TRANSFORM"], "CREATE TRANSFORM"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -284,7 +283,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "STATISTICS"], "ALTER STATISTICS"),
-    (&["ALTER", "LANGUAGE"], "ALTER LANGUAGE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
@@ -297,7 +295,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "STATISTICS"], "DROP STATISTICS"),
-    (&["DROP", "LANGUAGE"], "DROP LANGUAGE"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "TRANSFORM"], "DROP TRANSFORM"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
@@ -2484,6 +2481,24 @@ mod tests {
             ok("ALTER TABLE t SET WITHOUT CLUSTER"),
             ExtraStatement::AlterTableCluster { if_exists: false, name: name(&["t"]), index: None }
         );
+    }
+
+    #[test]
+    fn create_language_clauses_follow_gram_order() {
+        let stmt = ok("CREATE OR REPLACE TRUSTED PROCEDURAL LANGUAGE 'mylang' HANDLER h.f INLINE i NO VALIDATOR");
+        assert!(matches!(
+            stmt,
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::CreateLanguage {
+                or_replace: true,
+                trusted: true,
+                handler: Some(_),
+                inline: Some(_),
+                validator: None,
+                ..
+            })
+        ));
+        let e = err("CREATE LANGUAGE x HANDLER h VALIDATOR v INLINE i");
+        assert_eq!(e.sqlstate.code(), "42601");
     }
 
     #[test]
