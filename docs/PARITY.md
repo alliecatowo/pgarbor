@@ -9,6 +9,9 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 |---|---|---|---|---|
 | 2026-12-19 | main | 3,463 / 5,837 | 2,182 | not recorded |
 | 2026-12-21 | `1aa3576c` | 3,715 / 5,837 | 1,930 | 2,863 pass, 226 skipped |
+| 2026-12-21 | `fee5c649` | 4,136 / 5,837 | 1,509 | all pass (landing gate) |
+
+Complete parity (100%) is not reached yet.
 
 Another 192 cases do not run in the embedded corpus: 152 need async, protocol or restart steps or a
 fresh reference recording, and 40 are quarantined as invalid. They count as not done.
@@ -27,20 +30,20 @@ fresh reference recording, and 40 are quarantined as invalid. They count as not 
 |---|---|---|---|
 | fts-core | 98 | 98 | building |
 | fts-config | 84 | 84 | building |
-| geometry | 85 | 85 | building |
-| net-money-time | 130 | 130 | building |
-| ranges-types | 118 | 118 | building |
-| json | 88 | 88 | building |
-| xml-lob-text | 112 | 112 | building |
+| geometry | 85 | 27 | building |
+| net-money-time | 130 | 19 | building |
+| ranges-types | 118 | 117 | building |
+| json | 88 | 7 | building |
+| xml-lob-text | 112 | 70 | building |
 | triggers | 130 | 130 | building |
-| dml-constraints | 95 | 95 | building |
-| rules-views | 88 | 88 | building |
-| indexes | 133 | 133 | building |
-| extensibility | 175 | 175 | building |
-| stats-admin | 157 | 157 | building |
-| tables | 164 | 164 | building |
-| functions | 85 | 85 | building |
-| security-queries | 188 | 188 | building |
+| dml-constraints | 95 | 93 | building |
+| rules-views | 88 | 41 | building |
+| indexes | 133 | 87 | building |
+| extensibility | 175 | 152 | building |
+| stats-admin | 157 | 153 | building |
+| tables | 164 | 163 | building |
+| functions | 85 | 84 | building |
+| security-queries | 188 | 184 | building |
 
 ## Beyond the corpus
 
