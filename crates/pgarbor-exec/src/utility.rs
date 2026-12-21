@@ -16,7 +16,7 @@
 //!     (`index_maint::build_index`); tag `REINDEX`;
 //!   - `Cluster`: `[table]` or `[table, index]`; records the chosen index as `indisclustered`
 //!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
-//!   - `Vacuum`, `Analyze`, `Checkpoint`: accepted no-ops (no dead tuples exist, no
+//!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
 use pgarbor_catalog::model::{acl_mode, IndexMethod, RelKind};
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
@@ -275,7 +275,7 @@ fn relkind_word(kind: &RelKind) -> &'static str {
     }
 }
 
-/// One table to rebuild: its OID, name and the btree index OIDs to rebuild on it.
+/// One table to rebuild: its OID, name and the index OIDs to rebuild on it.
 struct ReindexItem {
     table: Oid,
     name: String,
@@ -292,9 +292,7 @@ fn item_position(items: &mut Vec<ReindexItem>, table: Oid, name: &str) -> usize 
 }
 
 /// Resolve the REINDEX targets against the catalog snapshot into owned work items (no borrow of the
-/// snapshot survives the call). Empty `targets` = every user table, in OID order. Indexes that are
-/// not btree are not stored by the executor and are skipped when reached through their table; naming
-/// one directly is 0A000.
+/// snapshot survives the call). Empty `targets` = every user table, in OID order.
 fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexItem>> {
     let mut items: Vec<ReindexItem> = Vec::new();
     if targets.is_empty() {
@@ -307,7 +305,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
         for (oid, name) in tables {
             let pos = item_position(&mut items, oid, &name);
             for idx in snap.indexes_of(oid) {
-                if idx.method == IndexMethod::Btree && !items[pos].indexes.contains(&idx.oid) {
+                if !items[pos].indexes.contains(&idx.oid) {
                     items[pos].indexes.push(idx.oid);
                 }
             }
@@ -327,19 +325,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
                 }
                 let pos = item_position(&mut items, rel_oid, &rel.name);
                 for idx in snap.indexes_of(rel_oid) {
-                    if idx.method == IndexMethod::Btree && !items[pos].indexes.contains(&idx.oid) {
+                    if !items[pos].indexes.contains(&idx.oid) {
                         items[pos].indexes.push(idx.oid);
                     }
                 }
             }
             Some(ClassRef::Index(idx_oid)) => {
                 let idx = snap.index(idx_oid).ok_or_else(|| error::relation_vanished(idx_oid))?;
-                if idx.method != IndexMethod::Btree {
-                    return Err(PgError::unimplemented(
-                        "EXE-39",
-                        format!("REINDEX of non-btree index \"{}\"", idx.name),
-                    ));
-                }
                 let table = snap.relation(idx.table).ok_or_else(|| error::relation_vanished(idx.table))?;
                 let pos = item_position(&mut items, table.oid, &table.name);
                 if !items[pos].indexes.contains(&idx_oid) {
@@ -365,7 +357,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
     Ok(items)
 }
 
-/// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each btree index
+/// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap.
 fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;

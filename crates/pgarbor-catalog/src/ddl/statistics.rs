@@ -533,10 +533,10 @@ pub struct SortOperators {
 
 /// `None` = the type has no equality operator.
 pub fn default_operators(env: &CatalogEnv, ty: Oid) -> Option<SortOperators> {
-    const BTREE: Oid = 403;
-    const HASH: Oid = 405;
-    let member = |method: Oid, strategy: i16| {
-        let class = super::index::default_opclass_in(env, ty, method)?;
+    const BTREE: IndexMethod = IndexMethod::Btree;
+    const HASH: IndexMethod = IndexMethod::Hash;
+    let member = |method: IndexMethod, strategy: i16| {
+        let class = crate::index_am::default_opclass(env, ty, method)?;
         let row = crate::builtin::OPCLASSES.rows.iter().find(|r| oid_cell(r, 0) == Some(class))?;
         let (family, input) = (oid_cell(row, 5)?, oid_cell(row, 6)?);
         crate::builtin::ext_rows::AMOPS

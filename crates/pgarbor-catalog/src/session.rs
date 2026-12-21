@@ -182,6 +182,11 @@ pub trait SessionInfo {
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         Ok(Vec::new())
     }
+    /// Transaction start (timestamptz µs), for `now`/`today` input in `pg_input_*`. `None` when no
+    /// clock is available.
+    fn transaction_timestamp(&self) -> Option<i64> {
+        None
+    }
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0

@@ -14,9 +14,9 @@
 //!   types, indexes, foreign tables); system catalogs -> 42501 `permission denied: "pg_class" is a system catalog`;
 //!   must be table owner (`require_owner`) - PG also allows MAINTAIN privilege holders? No: owner
 //!   only for CREATE INDEX.
-//! - method: only `btree` is implemented; `hash|gist|gin|brin|spgist` -> `Err(PgError::unimplemented(
-//!   "CAT-13", "index access method <name>"))` (the binder maps unknown names to
-//!   `errors::access_method_does_not_exist`, 42704).
+//! - method: the capabilities and the operator classes PGArbor implements per method are in
+//!   [`crate::index_am`]; an operator class without an implementation is 0A000 (the binder maps
+//!   unknown method names to `errors::access_method_does_not_exist`, 42704).
 //! - more than 32 key+include columns -> 54011 `errors::too_many_index_columns`.
 //! - each key: column must exist (42703 `column "x" does not exist`, NOT the "named in key" wording
 //!   used for constraints; dropped columns are not found; system columns resolve (`xmin` ->
@@ -54,6 +54,7 @@ use super::spec::*;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
+use crate::index_am;
 use crate::model::*;
 use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
@@ -61,21 +62,6 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::format_type;
 use pgarbor_types::{TypeEnv, TypeId};
 
-// pg_opclass row layout (`builtin::OPCLASSES`, catalog column order = attnum - 1).
-const OPC_OID: usize = 0;
-const OPC_METHOD: usize = 1;
-const OPC_INTYPE: usize = 6;
-const OPC_DEFAULT: usize = 7;
-
-/// pg_am OID of btree in the reference data.
-const BTREE_AM: Oid = 403;
-/// Pseudo-type OIDs whose default opclass serves every enum / array / composite type (PG
-/// `GetDefaultOpClass` binary-coercible matches): `anyenum`, `anyarray`, `anyrecord`.
-const ANYENUM: Oid = 3500;
-const ANYARRAY: Oid = 2277;
-const ANYRECORD: Oid = 2249;
-const TEXT: Oid = 25;
-const VARCHAR: Oid = 1043;
 /// Type OIDs of the system columns (`tid`, `xid`, `cid`, `oid`).
 const TID: Oid = 27;
 const XID: Oid = 28;
@@ -126,16 +112,13 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::system_catalog_permission(&rel.name));
         }
         self.require_owner(&ObjectAddress::relation(rel.oid))?;
-        if spec.method != IndexMethod::Btree {
-            return Err(PgError::unimplemented("CAT-13", format!("index access method {}", spec.method.name())));
-        }
         if spec.keys.is_empty() {
             return Err(PgError::internal("CREATE INDEX without key columns"));
         }
         if spec.keys.len() + spec.include.len() > INDEX_MAX_KEYS {
             return Err(errors::too_many_index_columns());
         }
-        let options = validate_btree_options(&spec.options)?;
+        let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         let snap = env.snapshot();
         let name = match &spec.name {
@@ -176,7 +159,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let rel = relation_of(&env, spec.table)?;
         let name = spec.name.clone().ok_or_else(|| PgError::internal("create_index_internal requires an index name"))?;
-        let options = validate_btree_options(&spec.options)?;
+        let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         if env.snapshot().class_in_namespace(rel.namespace, &name).is_some() {
             return Err(errors::relation_already_exists(&name));
@@ -216,12 +199,12 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let idx = index_of(&env, index)?;
         self.require_owner(&ObjectAddress::relation(index))?;
-        let new_set = validate_btree_options(set)?;
+        let new_set = index_am::validate_options(idx.method, set)?;
         let mut opts = idx.options.clone();
         // RESET names are not validated (PG `ATExecSetRelOptions` drops them as given): a name that
         // is not a parameter of this index simply matches nothing.
         for r in reset {
-            let (name, _) = split_option(r);
+            let name = option_name(r);
             opts.retain(|o| option_name(o) != name);
         }
         for s in new_set {
@@ -229,7 +212,7 @@ impl<'a> CatalogTxn<'a> {
             opts.retain(|o| option_name(o) != name);
             opts.push(s);
         }
-        let validated = validate_btree_options(&opts)?;
+        let validated = index_am::validate_options(idx.method, &opts)?;
         self.update_index(index, |i| {
             i.options = validated;
             Ok(())
@@ -241,7 +224,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn default_btree_opclass(&mut self, type_oid: Oid) -> Result<Option<Oid>> {
         let env = self.env()?;
-        Ok(default_opclass_in(&env, type_oid, BTREE_AM))
+        Ok(index_am::default_opclass(&env, type_oid, IndexMethod::Btree))
     }
 
     /// Re-derive the `IndexKey` list entry for plain column `attnum` of `table` (type, collation,
@@ -264,7 +247,7 @@ impl<'a> CatalogTxn<'a> {
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {table}")))?;
             (c.name.clone(), c.type_id, c.collation)
         };
-        let opclass = btree_opclass_for(&env, type_id)?;
+        let opclass = opclass_for(&env, type_id, IndexMethod::Btree)?;
         Ok(IndexKey {
             column: Some(attnum),
             expr: None,
@@ -407,69 +390,17 @@ fn type_default_collation(env: &CatalogEnv, oid: Oid) -> Oid {
     env.type_info(oid).map(|i| i.collation).unwrap_or(0)
 }
 
-/// Domain chain -> base type (PG `getBaseType`).
-fn base_type_oid(env: &CatalogEnv, mut oid: Oid) -> Oid {
-    for _ in 0..64 {
-        match env.type_info(oid) {
-            Some(info) if info.typtype == b'd' && info.basetype != 0 => oid = info.basetype,
-            _ => break,
-        }
-    }
-    oid
-}
-
-/// The default opclass of access method `am` whose input type is exactly `intype`.
-fn find_default_opclass(intype: Oid, am: Oid) -> Option<Oid> {
-    builtin::OPCLASSES.rows.iter().find_map(|row| {
-        let cell = |i: usize| row.get(i).copied().flatten();
-        if cell(OPC_METHOD)?.parse::<Oid>().ok()? != am {
-            return None;
-        }
-        if cell(OPC_DEFAULT)? != "t" {
-            return None;
-        }
-        if cell(OPC_INTYPE)?.parse::<Oid>().ok()? != intype {
-            return None;
-        }
-        cell(OPC_OID)?.parse::<Oid>().ok()
-    })
-}
-
-/// PG `GetDefaultOpClass`: exact default opclass of the (domain-stripped) type, else the
-/// pseudo-type opclass that the type binary-coerces to (enum, array, composite), else `varchar` ->
-/// `text_ops`.
-pub(crate) fn default_opclass_in(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
-    let base = base_type_oid(env, type_oid);
-    if let Some(oc) = find_default_opclass(base, am) {
-        return Some(oc);
-    }
-    if let Some(info) = env.type_info(base) {
-        if info.typtype == b'e' {
-            return find_default_opclass(ANYENUM, am);
-        }
-        if info.elem != 0 {
-            return find_default_opclass(ANYARRAY, am);
-        }
-        if info.typtype == b'c' {
-            return find_default_opclass(ANYRECORD, am);
-        }
-    }
-    if base == VARCHAR {
-        return find_default_opclass(TEXT, am);
-    }
-    None
-}
-
-/// Default btree opclass or 42704 `data type X has no default operator class for access method "btree"`.
-fn btree_opclass_for(env: &CatalogEnv, ty: TypeId) -> Result<Oid> {
-    match default_opclass_in(env, ty.oid, BTREE_AM) {
+/// Default operator class of `ty` for `method`, or 42704 `data type X has no default operator class for
+/// access method "btree"`.
+fn opclass_for(env: &CatalogEnv, ty: TypeId, method: IndexMethod) -> Result<Oid> {
+    match index_am::default_opclass(env, ty.oid, method) {
         Some(oc) => Ok(oc),
-        None => Err(errors::no_default_opclass(&type_name(env, ty.oid)?, "btree")),
+        None => Err(errors::no_default_opclass(&type_name(env, ty.oid)?, method.name())),
     }
 }
 
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
-fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec) -> Result<PreKey> {
+fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: IndexMethod) -> Result<PreKey> {
     let descending = ks.descending;
     let nulls_first = ks.nulls_first.unwrap_or(descending);
     if let Some(col) = &ks.column {
@@ -483,7 +414,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec) -> Result<Pr
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => btree_opclass_for(env, c.type_id)?,
+            None => opclass_for(env, c.type_id, method)?,
         };
         return Ok(PreKey {
             column: Some(c.attnum),
@@ -511,7 +442,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec) -> Result<Pr
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => btree_opclass_for(env, ty)?,
+            None => opclass_for(env, ty, method)?,
         };
         let source = match &ks.expr_func_name {
             Some(f) => IndexKeySource::FunctionCall(f.clone()),
@@ -539,7 +470,9 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     }
     let mut pre: Vec<PreKey> = Vec::with_capacity(spec.keys.len() + spec.include.len());
     for ks in &spec.keys {
-        pre.push(resolve_key(env, rel, ks)?);
+        let key = resolve_key(env, rel, ks, spec.method)?;
+        index_am::require_key_rule(env, key.opclass, key.type_id)?;
+        pre.push(key);
     }
     for name in &spec.include {
         let c = plain_column(rel, name)?;
@@ -577,120 +510,9 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     Ok((keys, n_key))
 }
 
-// ---------------------------------------------------------------- btree reloptions
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OptKind {
-    Int,
-    Bool,
-    Real,
-}
-
-fn btree_option_kind(name: &str) -> Option<OptKind> {
-    match name {
-        "fillfactor" => Some(OptKind::Int),
-        "deduplicate_items" => Some(OptKind::Bool),
-        "vacuum_cleanup_index_scale_factor" => Some(OptKind::Real),
-        _ => None,
-    }
-}
-
-/// `name=value` -> (name, value); a bare name has no value.
-fn split_option(raw: &str) -> (&str, Option<&str>) {
-    match raw.split_once('=') {
-        Some((n, v)) => (n.trim(), Some(v.trim())),
-        None => (raw.trim(), None),
-    }
-}
-
+/// Name of a stored `name=value` option.
 fn option_name(raw: &str) -> &str {
-    split_option(raw).0
-}
-
-/// PG `parse_bool` (case-insensitive; accepts the usual spellings and unambiguous prefixes).
-fn parse_bool_option(s: &str) -> Option<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "t" | "true" | "tr" | "tru" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
-        "f" | "false" | "fa" | "fal" | "fals" | "n" | "no" | "of" | "off" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-/// Validates btree reloptions (PG `btoptions` via `index_reloptions`) and returns them normalized as
-/// `name=value`. Unknown names -> 22023 `unrecognized parameter`; bad values -> 22023; duplicates ->
-/// 22023 `parameter "x" specified more than once`.
-fn validate_btree_options(opts: &[String]) -> Result<Vec<String>> {
-    let mut out: Vec<String> = Vec::with_capacity(opts.len());
-    let mut seen: Vec<&str> = Vec::with_capacity(opts.len());
-    for raw in opts {
-        let (name, value) = split_option(raw);
-        let kind = btree_option_kind(name).ok_or_else(|| errors::unrecognized_parameter(name))?;
-        if seen.contains(&name) {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("parameter \"{name}\" specified more than once"),
-            ));
-        }
-        seen.push(name);
-        let normalized = match kind {
-            OptKind::Bool => {
-                // PG `transformRelOptions` stores the value text as written (`off` stays `off`).
-                match value {
-                    None => format!("{name}=true"),
-                    Some(v) => {
-                        if parse_bool_option(v).is_none() {
-                            return Err(PgError::new(
-                                SqlState::INVALID_PARAMETER_VALUE,
-                                format!("invalid value for boolean option \"{name}\": {v}"),
-                            ));
-                        }
-                        format!("{name}={v}")
-                    }
-                }
-            }
-            OptKind::Int => {
-                let v = value.ok_or_else(|| requires_value(name))?;
-                let n: i64 = v.parse().map_err(|_| {
-                    PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid value for integer option \"{name}\": {v}"),
-                    )
-                })?;
-                if !(10..=100).contains(&n) {
-                    return Err(errors::option_out_of_bounds(&n.to_string(), name, "10", "100"));
-                }
-                format!("{name}={n}")
-            }
-            OptKind::Real => {
-                let v = value.ok_or_else(|| requires_value(name))?;
-                let x: f64 = v
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|x| x.is_finite())
-                    .ok_or_else(|| {
-                        PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("invalid value for floating point option \"{name}\": {v}"),
-                        )
-                    })?;
-                if !(0.0..=1e10).contains(&x) {
-                    return Err(errors::option_out_of_bounds(
-                        &x.to_string(),
-                        name,
-                        "0.000000",
-                        "10000000000.000000",
-                    ));
-                }
-                format!("{name}={v}")
-            }
-        };
-        out.push(normalized);
-    }
-    Ok(out)
-}
-
-fn requires_value(name: &str) -> PgError {
-    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("parameter \"{name}\" requires a value"))
+    index_am::split_option(raw).0
 }
 
 #[cfg(test)]
@@ -854,10 +676,18 @@ mod tests {
         assert_eq!(err.message, "collations are not supported by type integer");
 
         let mut spec = index_spec(tbl, vec![key("a")]);
-        spec.method = IndexMethod::Hash;
+        spec.method = IndexMethod::Gin;
         let err = testing::run(&mut kv, &env, |t| t.create_index(&spec).map(|_| ()))
             .err()
-            .expect("hash is not implemented");
+            .expect("gin has no class for integers");
+        assert_eq!(err.sqlstate.code(), "42704");
+        assert_eq!(err.message, "data type integer has no default operator class for access method \"gin\"");
+        // A class PGArbor does not implement is refused, not accepted and ignored.
+        spec.method = IndexMethod::Brin;
+        spec.keys[0].opclass = index_am::builtin_opclass_rows().iter().find(|r| r.name == "int4_bloom_ops").map(|r| r.oid);
+        let err = testing::run(&mut kv, &env, |t| t.create_index(&spec).map(|_| ()))
+            .err()
+            .expect("bloom summaries are not implemented");
         assert!(err.is_unimplemented());
         assert_eq!(err.sqlstate.code(), "0A000");
 
@@ -874,17 +704,17 @@ mod tests {
 
     #[test]
     fn btree_option_validation() {
-        let ok = validate_btree_options(&["fillfactor=70".to_string()]).ok().expect("valid");
+        let ok = index_am::validate_options(IndexMethod::Btree, &["fillfactor=70".to_string()]).ok().expect("valid");
         assert_eq!(ok, vec!["fillfactor=70".to_string()]);
-        let bare = validate_btree_options(&["deduplicate_items".to_string()]).ok().expect("bare bool");
+        let bare = index_am::validate_options(IndexMethod::Btree, &["deduplicate_items".to_string()]).ok().expect("bare bool");
         assert_eq!(bare, vec!["deduplicate_items=true".to_string()]);
-        let off = validate_btree_options(&["deduplicate_items=off".to_string()]).ok().expect("bool word");
+        let off = index_am::validate_options(IndexMethod::Btree, &["deduplicate_items=off".to_string()]).ok().expect("bool word");
         assert_eq!(off, vec!["deduplicate_items=off".to_string()]);
-        let e = validate_btree_options(&["deduplicate_items=maybe".to_string()]).err().expect("bad bool");
+        let e = index_am::validate_options(IndexMethod::Btree, &["deduplicate_items=maybe".to_string()]).err().expect("bad bool");
         assert_eq!(e.sqlstate.code(), "22023");
-        let e = validate_btree_options(&["nope=1".to_string()]).err().expect("unknown");
+        let e = index_am::validate_options(IndexMethod::Btree, &["nope=1".to_string()]).err().expect("unknown");
         assert_eq!(e.message, "unrecognized parameter \"nope\"");
-        let e = validate_btree_options(&["fillfactor=5".to_string()]).err().expect("range");
+        let e = index_am::validate_options(IndexMethod::Btree, &["fillfactor=5".to_string()]).err().expect("range");
         assert_eq!(e.detail.as_deref(), Some("Valid values are between \"10\" and \"100\"."));
     }
 

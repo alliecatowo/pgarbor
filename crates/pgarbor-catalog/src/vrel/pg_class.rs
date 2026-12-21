@@ -423,7 +423,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = storage && !snap.indexes_of(rel.oid).is_empty();
-    c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView);
+    c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
     c.relhastriggers = snap.data().triggers.values().any(|t| t.relation == rel.oid);
     c.relrowsecurity = rel.row_security;
     c.relforcerowsecurity = rel.force_row_security;
@@ -601,21 +601,33 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
             views.push((rel.oid, v.query.sql.as_str()));
         }
     }
-    views.sort_by_key(|(oid, _)| *oid);
+    /// (oid, name, relation, event, enabled, instead, qual, action)
+    type RuleRow = (Oid, String, Oid, u8, u8, bool, String, String);
+    let mut rules: Vec<RuleRow> = views
+        .into_iter()
+        .map(|(oid, query)| (oid, "_RETURN".to_string(), oid, b'1', b'O', true, "<>".to_string(), query.to_string()))
+        .collect();
+    for rel in snap.user_relations() {
+        for r in &rel.rules {
+            let qual = r.qual.clone().unwrap_or_else(|| "<>".to_string());
+            rules.push((r.oid, r.name.clone(), rel.oid, r.event, r.enabled, r.instead, qual, r.actions.join("; ")));
+        }
+    }
+    rules.sort_by_key(|r| r.0);
     let mut rows = Vec::new();
-    for (oid, query) in views {
-        if !keep_oid(req, 0, oid) || !keep_oid(req, 2, oid) {
+    for (oid, name, class, event, enabled, instead, qual, action) in rules {
+        if !keep_oid(req, 0, oid) || !keep_oid(req, 2, class) {
             continue;
         }
         let mut b = RowBuilder::new(schema);
         b.set("oid", d::oid(oid));
-        b.set("rulename", d::name("_RETURN"));
-        b.set("ev_class", d::oid(oid));
-        b.set("ev_type", d::char_(b'1'));
-        b.set("ev_enabled", d::char_(b'O'));
-        b.set("is_instead", d::bool_(true));
-        b.set("ev_qual", d::text("<>"));
-        b.set("ev_action", d::text(query));
+        b.set("rulename", d::name(&name));
+        b.set("ev_class", d::oid(class));
+        b.set("ev_type", d::char_(event));
+        b.set("ev_enabled", d::char_(enabled));
+        b.set("is_instead", d::bool_(instead));
+        b.set("ev_qual", d::text(&qual));
+        b.set("ev_action", d::text(&action));
         rows.push(b.finish()?);
     }
     Ok(rows)

@@ -31,14 +31,19 @@ pub mod enum_type;
 pub mod extra_types;
 pub mod formatting;
 pub mod func;
+pub mod geometry;
 pub mod io;
 pub mod json;
+pub mod jsonpath;
 pub mod keycodec;
 pub mod logic;
+pub mod money;
+pub mod network;
 pub mod names;
 pub mod numeric;
 pub mod oids;
 pub mod physical;
+pub mod pg_lsn;
 pub mod record;
 pub mod registry;
 pub mod resolve;
@@ -55,7 +60,7 @@ pub mod ops {
 }
 
 pub use context::{FuncCtx, IoConfig, IoCtx, SessionContext, TypeEnv};
-pub use datum::{Datum, Interval, TypeId};
+pub use datum::{Datum, Inet, Interval, TypeId};
 pub use json::Jsonb;
 pub use numeric::Numeric;
 pub use array::Array;

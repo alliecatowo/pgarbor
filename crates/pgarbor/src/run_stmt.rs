@@ -548,10 +548,6 @@ mod tests {
     fn command_names_for_read_only_errors() {
         assert_eq!(command_name(&BoundStatement::Empty), "statement");
         assert_eq!(
-            command_name(&BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets: Vec::new() }),
-            "VACUUM"
-        );
-        assert_eq!(
             command_name(&BoundStatement::DropDatabase { name: "d".into(), if_exists: false, force: false }),
             "DROP DATABASE"
         );

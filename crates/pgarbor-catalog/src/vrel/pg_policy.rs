@@ -113,10 +113,10 @@ pub fn rule_event_name(event: u8) -> &'static str {
 
 /// `pg_get_ruledef(oid, pretty)` text of a user rule (`ruleutils.c` `make_ruledef`): the table name is
 /// schema-qualified when the schema is not visible in the search path.
-pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &Rule) -> Result<String> {
+pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &Rule, pretty: bool) -> Result<String> {
     let snap = ctx_env.snapshot();
     use pgarbor_types::text::format::quote_identifier;
-    let table = if ctx_env.search_path().contains(&rel.namespace) {
+    let table = if pretty && ctx_env.search_path().contains(&rel.namespace) {
         quote_identifier(&rel.name)?
     } else {
         format!("{}.{}", quote_identifier(&schema_name(snap, rel.namespace)?)?, quote_identifier(&rel.name)?)
@@ -140,14 +140,11 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
         }
         many => {
             s.push_str(" (");
-            for (i, a) in many.iter().enumerate() {
-                if i > 0 {
-                    s.push(';');
-                }
-                s.push(' ');
+            for a in many {
                 s.push_str(a);
+                s.push_str(";\n");
             }
-            s.push_str(";\n);");
+            s.push_str(");");
         }
     }
     Ok(s)
@@ -171,7 +168,7 @@ impl VirtualRelation for PgRules {
             }
             let schemaname = schema_name(snap, rel.namespace)?;
             for r in &rel.rules {
-                let def = rule_definition(ctx.env, rel, r)?;
+                let def = rule_definition(ctx.env, rel, r, false)?;
                 let mut b = RowBuilder::new(schema);
                 b.set("schemaname", d::name(&schemaname))
                     .set("tablename", d::name(&rel.name))

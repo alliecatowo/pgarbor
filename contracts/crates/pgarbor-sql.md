@@ -1,6 +1,6 @@
 # pgarbor-sql — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-sql.json` (SQL-01..SQL-46,
+Status: RATIFIED skeleton (contract freeze). Feature ids: (SQL-01..SQL-46,
 seed tasks SQL-01..SQL-14). Amendments: `pgarbor-sql-01-sqlparser-gaps`, `pgarbor-sql-02-opclass-lookup`
 (plus catalog-04 which this crate implements). Depends on: pgarbor-common, pgarbor-types, pgarbor-catalog,
 `sqlparser = =0.63.0` (never on storage, core, plan or exec).

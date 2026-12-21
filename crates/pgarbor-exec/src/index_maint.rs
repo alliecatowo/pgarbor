@@ -1,4 +1,5 @@
 //! Index maintenance and uniqueness enforcement (lease EXE-04, sonnet, north-star).
+//! The rules below are those of btree indexes; every other access method is kept by `index_method`.
 //! Entry layout: see `index_key`. PG references: `access/nbtree/nbtinsert.c` (`_bt_check_unique`),
 //! `executor/execIndexing.c` (`ExecInsertIndexTuples`, `check_exclusion_or_unique_constraint`),
 //! `access/index/genam.c` (`BuildIndexValueDescription`).
@@ -41,6 +42,7 @@
 use std::collections::HashSet;
 use std::ops::Bound;
 
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
 use pgarbor_core::locks::LockMode;
@@ -49,6 +51,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::error;
 use crate::index_key::{self, EntryKey};
+use crate::index_method;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
@@ -108,7 +111,9 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
 /// aborts and the transaction layer discards them).
 pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     for idx in &td.indexes {
-        if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
+        if idx.method != IndexMethod::Btree {
+            index_method::insert(ex, idx, rowid, row)?;
+        } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
             put_entry(ex, td, idx, &e, rowid, true)?;
         }
     }
@@ -118,7 +123,9 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
 /// Remove the entries of the old image of row `rowid` from every index.
 pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
     for idx in &td.indexes {
-        if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
+        if idx.method != IndexMethod::Btree {
+            index_method::delete(ex, idx, rowid, old_row)?;
+        } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
             ex.txn().delete_without_existence_read(&e.key)?;
         }
     }
@@ -153,6 +160,10 @@ pub fn update_entries(
             if !index_touched(idx, cols) {
                 continue;
             }
+        }
+        if idx.method != IndexMethod::Btree {
+            index_method::update(ex, idx, rowid, old_row, new_row)?;
+            continue;
         }
         let old_e = index_key::make_entry(ex, idx, rowid, old_row)?;
         let new_e = index_key::make_entry(ex, idx, rowid, new_row)?;
@@ -257,6 +268,9 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
 /// Populate a NEW index from the table's rows (module docs, "Building"). Returns the number of
 /// entries written.
 pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    if idx.method != IndexMethod::Btree {
+        return index_method::build(ex, td, idx);
+    }
     let prefix = index_key::index_prefix(idx.oid);
     let upper = prefix_upper_bound(&prefix);
     let upper_bound = match &upper {
@@ -342,6 +356,9 @@ mod tests {
                 key_cols: vec![KeyColumn::asc(TypeId::INT4)],
                 predicate: None,
                 constraint: None,
+                method: pgarbor_catalog::model::IndexMethod::Btree,
+                rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+                options: Vec::new(),
             }],
             checks: Vec::new(),
             virtual_not_null: Vec::new(),

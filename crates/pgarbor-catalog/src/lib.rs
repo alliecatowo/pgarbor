@@ -1,8 +1,7 @@
 //! PGArbor catalog: the PostgreSQL-compatible system catalog of one branch.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-catalog.md` for the design, data formats and downstream usage and
-//! `contracts/leases/pgarbor-catalog.json` for the implementation leases (CAT-01..CAT-49).
+//! `contracts/crates/pgarbor-catalog.md` for the design, data formats and downstream usage.
 //!
 //! ## Module map
 //! | area | modules | role |
@@ -46,7 +45,9 @@ pub mod drop;
 pub mod env;
 pub mod errors;
 pub mod ext;
+pub mod index_am;
 pub mod invalidation;
+pub mod large_object;
 pub mod model;
 pub mod naming;
 pub mod partition;
@@ -68,7 +69,7 @@ pub use data::CatalogData;
 pub use env::CatalogEnv;
 pub use model::{
     Column, Constraint, ConstraintKind, Database, DescriptionKey, DropBehavior, Function, Index, Namespace, ObjClass,
-    ObjectAddress, Relation, RelKind, Role, Sequence, StoredExpr, TypeObj,
+    ObjectAddress, Relation, RelKind, Role, Sequence, StoredCast, StoredExpr, TypeObj,
 };
 pub use persist::{CatalogStore, CatalogVersion, MemoryOids, OidSource, WithOids};
 pub use search_path::{ResolvedSearchPath, SearchPath};

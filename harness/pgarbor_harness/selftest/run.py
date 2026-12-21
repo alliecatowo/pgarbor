@@ -23,8 +23,7 @@ runner.executor against PostgresTarget, compare the two -> every case must PASS 
 the case or a normalizer is wrong: report INVALID_CASE candidates); then apply each
 observation mutant to the second transcript and assert detection as above.
 
-Returns SelftestReport; ``ok`` False on any failed check. The CLI exits 1 when not ok; the
-factory refuses to start a campaign whose selftest is not ok (pgarbor_factory.campaign).
+Returns SelftestReport; ``ok`` False on any failed check. The CLI exits 1 when not ok.
 """
 
 from __future__ import annotations

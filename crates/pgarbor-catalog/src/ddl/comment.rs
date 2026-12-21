@@ -164,7 +164,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database => addr.class.classid(),
+            | ObjClass::Role | ObjClass::Database | ObjClass::Conversion | ObjClass::Rewrite => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -285,6 +285,10 @@ impl<'a> CatalogTxn<'a> {
             self.put_ext(ExtObject::Statistic(s))?;
         }
 
+        for oid in self.large_objects_owned_by(old_roles)? {
+            self.set_large_object_owner(oid, new_owner)?;
+        }
+
         // 5. ACL entries that name an old role (as grantee or grantor) are rewritten.
         self.rewrite_acls_for_reassign(old_roles, new_owner)
     }
@@ -294,6 +298,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn drop_owned(&mut self, roles: &[Oid], behavior: DropBehavior) -> Result<()> {
         self.check_reassign_permission(roles, None)?;
         let cascade = matches!(behavior, DropBehavior::Cascade);
+
+        for oid in self.large_objects_owned_by(roles)? {
+            self.unlink_large_object(oid)?;
+        }
 
         // 1. Owned objects. Databases are never dropped (PG only removes local objects and role grants).
         let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();

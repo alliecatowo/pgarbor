@@ -6,7 +6,7 @@ mod extended;
 use std::collections::HashSet;
 
 use pgarbor_catalog::model::stats::*;
-use pgarbor_catalog::model::{acl_mode, GeneratedKind, RelKind, Relation};
+use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -18,6 +18,7 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
+use crate::index_method::brin;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
@@ -277,7 +278,7 @@ fn analyze_rows(
             .collect();
         let mut exprs = Vec::new();
         for (i, stored) in object.exprs.iter().enumerate() {
-            let bound = tabledesc::columns_to_input_refs(tabledesc::bind_stored_text(&cx.se, &stored.sql, td.oid)?)?;
+            let bound = tabledesc::columns_to_input_refs(tabledesc::bind_stored_text(&cx.se, stored, td.oid)?)?;
             let values = evaluate(cx, &bound, &rows)?;
             let attr = -i16::try_from(i + 1).map_err(|_| PgError::internal("too many statistics expressions"))?;
             let spec = expression_spec(cx, attr, bound.ty, inherited, target);
@@ -376,6 +377,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         }
         return Err(error::relation_lock_not_available(&rel.name));
     }
+    if v.vacuum {
+        summarize_brin(cx, oid)?;
+    }
     let partitioned = rel.kind == RelKind::PartitionedTable;
     // VACUUM alone has nothing to do for a partitioned table: its partitions are separate items.
     if partitioned && !v.analyze {
@@ -427,6 +431,22 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         built.into_iter().for_each(|e| stats.put_extended(e));
     }
     crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats)).map(|_| ())
+}
+
+/// VACUUM has no dead rows to remove (core reclaims old versions); what is left is
+/// `brinvacuumcleanup`, summarizing the ranges of BRIN indexes that need it.
+fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let brin_index = |i: &&pgarbor_catalog::model::Index| i.method == IndexMethod::Brin && i.valid;
+    if !cx.se.env.snapshot().indexes_of(table).iter().any(|i| brin_index(&i)) {
+        return Ok(());
+    }
+    let td = tabledesc::build_table_desc(&cx.se, table)?;
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+        brin::summarize(&mut ex, &td, idx, brin::Ranges::Stale)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
