@@ -67,11 +67,12 @@
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
 //! AT TIME ZONE -> `timezone`, SIMILAR TO -> `similar_to_escape`, LIKE ESCAPE -> `like_escape`).
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_types::cast::{find_cast, CastPathway};
 use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
 use pgarbor_types::oids;
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, TrimWhereField, Value,
@@ -1108,12 +1109,20 @@ fn pg_call(b: &mut Binder, name: &str, args: Vec<BoundArg>, pos: Option<u32>, ec
 }
 
 /// PG `FuncNameAsType` cast call `type(arg)`: when the name is a type and a cast path exists in
-/// the explicit context. `Ok(None)` when the name is not a type or no cast applies (the caller then
-/// reports the original 42883).
+/// the explicit context. `Ok(None)` leaves ordinary function resolution to the caller.
 fn function_style_cast(b: &mut Binder, schema: Option<&str>, name: &str, arg: &BoundArg) -> Result<Option<BoundExpr>> {
     let Some(oid) = b.env.lookup_type(schema, name)? else {
         return Ok(None);
     };
+    let source = arg.ty().oid;
+    // PostgreSQL's func_get_detail excludes row-to-string I/O paths. Check the
+    // resolved pathway so a declared cast with another method keeps its behavior.
+    if registry::type_category(b.env, oid) == b'S'
+        && (source == oids::RECORD || b.env.type_info(source).is_some_and(|ty| ty.typtype == b'c'))
+        && matches!(find_cast(b.env, source, oid, CastContext::Explicit)?, Some(CastPathway::ViaIo))
+    {
+        return Ok(None);
+    }
     coerce::try_coerce(b, arg, TypeId::of(oid), CastContext::Explicit, CoercionForm::ExplicitCall)
 }
 
@@ -1189,6 +1198,29 @@ fn bind_default(b: &mut Binder, text: &str) -> Result<BoundExpr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_to_string_io_requires_cast_syntax() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use pgarbor_catalog::testing;
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+
+        let call = crate::parse_one("SELECT text(ROW(3,4))")?;
+        let err = crate::bind(&call, &ctx).err().expect("record-to-text call should fail");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
+
+        let cast = crate::parse_one("SELECT CAST(ROW(3,4) AS text)")?;
+        crate::bind(&cast, &ctx)?;
+        Ok(())
+    }
 
     #[test]
     fn defaults_split_at_top_level_only() {
