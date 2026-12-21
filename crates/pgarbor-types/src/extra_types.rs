@@ -25,6 +25,7 @@ use crate::array;
 use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
 use crate::context::IoCtx;
 use crate::datum::{BitString, Datum, TypeId, type_mismatch};
+use crate::network;
 use crate::func::{FuncImpl, ScalarFn};
 use crate::oids;
 use crate::io as pg_io;
@@ -109,6 +110,10 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match info.input {
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
+        "inet_in" => Ok(Datum::Inet(network::parse_inet(s, false)?)),
+        "cidr_in" => Ok(Datum::Inet(network::parse_inet(s, true)?)),
+        "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
+        "macaddr8_in" => Ok(Datum::MacAddr8(network::parse_macaddr8(s)?)),
         "aclitemin" => aclitem_in(s),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -121,6 +126,13 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match info.output {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
+        "inet_out" => network::inet_out(d, false),
+        "cidr_out" => network::inet_out(d, true),
+        "macaddr_out" | "macaddr8_out" => match d {
+            Datum::MacAddr(v) => Ok(network::mac_text(v)),
+            Datum::MacAddr8(v) => Ok(network::mac_text(v)),
+            other => Err(type_mismatch("macaddr", other)),
+        },
         "aclitemout" => aclitem_out(d),
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -134,6 +146,16 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match info.receive {
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
+        "inet_recv" => network::inet_recv(buf, false),
+        "cidr_recv" => network::inet_recv(buf, true),
+        "macaddr_recv" => {
+            buf.try_into().map(Datum::MacAddr).map_err(|_| pg_io::invalid_binary(""))
+        }
+        "macaddr8_recv" => match *buf {
+            // Six bytes are accepted and widened, as for text input.
+            [a, b, c, d, e, f] => Ok(Datum::MacAddr8([a, b, c, 0xff, 0xfe, d, e, f])),
+            _ => buf.try_into().map(Datum::MacAddr8).map_err(|_| pg_io::invalid_binary("")),
+        },
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -146,6 +168,13 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match info.send {
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
+        "inet_send" => network::inet_send(d, false),
+        "cidr_send" => network::inet_send(d, true),
+        "macaddr_send" | "macaddr8_send" => match d {
+            Datum::MacAddr(v) => Ok(v.to_vec()),
+            Datum::MacAddr8(v) => Ok(v.to_vec()),
+            other => Err(type_mismatch("macaddr", other)),
+        },
         "anyarray_send" | "anycompatiblearray_send" => array_send(ctx, d),
         "-" => Err(no_binary_function(&type_name(ctx, ty), false)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -207,7 +236,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitfromint4" | "bitfromint8" => |args, _| bit_from_int(args),
         "bittoint4" => |args, _| Ok(Datum::Int4(bit_to_int(&args[0], 32, "integer")? as i32)),
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
-        _ => return crate::money::lookup(proc).or_else(|| crate::pg_lsn::lookup(proc)),
+        _ => return crate::money::lookup(proc)
+            .or_else(|| crate::pg_lsn::lookup(proc))
+            .or_else(|| network::lookup(proc)),
     };
     Some(FuncImpl::Scalar(function))
 }

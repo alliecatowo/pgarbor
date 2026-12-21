@@ -16,6 +16,8 @@
 //! | bit / varbit                                     | `Bits`                              |
 //! | bytea (17)                                       | `Bytea`                             |
 //! | uuid (2950)                                      | `Uuid`                              |
+//! | inet (869) / cidr (650)                          | `Inet`                              |
+//! | macaddr (829) / macaddr8 (774)                   | `MacAddr` / `MacAddr8`              |
 //! | date (1082)                                      | `Date` days since 2000-01-01; `i32::MAX` = 'infinity', `i32::MIN` = '-infinity' |
 //! | time (1083)                                      | `Time` µs since midnight, 0..=86_400_000_000 |
 //! | timetz (1266)                                    | `TimeTz(µs since midnight, zone)` — zone uses PostgreSQL's convention: seconds WEST of UTC (`+05:30` is stored as `-19800`) |
@@ -175,6 +177,18 @@ pub enum Datum {
     Oid(u32),
     Char(u8),
     Record(Vec<Datum>),
+    /// inet and cidr (the SQL type decides which).
+    Inet(Inet),
+    MacAddr([u8; 6]),
+    MacAddr8([u8; 8]),
+}
+
+/// A network address with its mask length. IPv4 uses the first four bytes of `addr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inet {
+    pub v6: bool,
+    pub bits: u8,
+    pub addr: [u8; 16],
 }
 
 /// A logical bit string with zeroed low padding in its last byte.
@@ -363,6 +377,9 @@ impl Datum {
             Datum::Oid(_) => "Oid",
             Datum::Char(_) => "Char",
             Datum::Record(_) => "Record",
+            Datum::Inet(_) => "Inet",
+            Datum::MacAddr(_) => "MacAddr",
+            Datum::MacAddr8(_) => "MacAddr8",
         }
     }
 }

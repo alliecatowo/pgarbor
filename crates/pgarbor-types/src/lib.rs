@@ -36,6 +36,7 @@ pub mod json;
 pub mod keycodec;
 pub mod logic;
 pub mod money;
+pub mod network;
 pub mod names;
 pub mod numeric;
 pub mod oids;
@@ -56,7 +57,7 @@ pub mod ops {
 }
 
 pub use context::{FuncCtx, IoConfig, IoCtx, SessionContext, TypeEnv};
-pub use datum::{Datum, Interval, TypeId};
+pub use datum::{Datum, Inet, Interval, TypeId};
 pub use json::Jsonb;
 pub use numeric::Numeric;
 pub use array::Array;
