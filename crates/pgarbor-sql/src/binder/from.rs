@@ -178,9 +178,23 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 return Err(diag::unsupported_construct("TABLESAMPLE", None));
             }
             let lateral_here = *lateral && lateral_ok;
-            hide_earlier_items(b, !lateral_here);
-            let result = bind_derived(b, subquery, lateral_here, alias.as_ref());
-            hide_earlier_items(b, false);
+            if lateral_here {
+                return bind_derived(b, subquery, true, alias.as_ref());
+            }
+            let (base, saved) = hide_earlier_items(b)?;
+            let hint_base = b.lateral_hint_items.len();
+            if !*lateral {
+                let level = b.scopes.len() - 1;
+                b.lateral_hint_items.extend(saved.iter().enumerate().filter_map(|(offset, &(only, ok))| {
+                    (!only || ok).then_some((level, base + offset))
+                }));
+            }
+            let result = bind_derived(b, subquery, false, alias.as_ref());
+            b.lateral_hint_items.truncate(hint_base);
+            for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
+                item.lateral_only = only;
+                item.lateral_ok = ok;
+            }
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
@@ -304,17 +318,18 @@ fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     Ok(())
 }
 
-/// Lateral visibility of the items this FROM list added before the current factor: when the
-/// factor may not reference them they are marked `lateral_only` (so a reference fails with 42P01
-/// `invalid reference to FROM-clause entry`), otherwise they are visible.
-fn hide_earlier_items(b: &mut Binder, hidden: bool) {
-    if let Ok(sc) = b.scope_mut() {
-        let base = sc.from_depth as usize;
-        for ns in sc.namespace.iter_mut().skip(base) {
-            ns.lateral_only = hidden;
-            ns.lateral_ok = !hidden;
-        }
+/// Hide preceding FROM items for a non-LATERAL subquery. Save their flags so an enclosing
+/// join's restrictions survive binding the subquery.
+fn hide_earlier_items(b: &mut Binder) -> Result<(usize, Vec<(bool, bool)>)> {
+    let scope = b.scope_mut()?;
+    let base = scope.from_depth as usize;
+    let mut saved = Vec::new();
+    for item in scope.namespace.iter_mut().skip(base) {
+        saved.push((item.lateral_only, item.lateral_ok));
+        item.lateral_only = true;
+        item.lateral_ok = false;
     }
+    Ok((base, saved))
 }
 
 /// Push `entry` on the range table, add its namespace item (visible to later LATERAL items) and
@@ -944,6 +959,65 @@ mod tests {
             statement_timestamp: 0,
             declared_params: Vec::new(),
         }
+    }
+
+    #[test]
+    fn lateral_hint_requires_an_eligible_from_reference() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+        for (sql, expect_hint) in [
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT a.x) b", true),
+            ("SELECT * FROM (SELECT 1 AS x) a JOIN (SELECT a.*) b ON true", true),
+            ("SELECT * FROM (SELECT 1 AS x) a RIGHT JOIN (SELECT a.x) b ON true", false),
+            ("SELECT * FROM (SELECT 1 AS x) a FULL JOIN LATERAL (SELECT a.x) b ON true", false),
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT missing.x) b", false),
+            ("SELECT * FROM pg_catalog.pg_class, (SELECT wrong.pg_class.oid) b", false),
+            ("SELECT * FROM pg_catalog.pg_class AS a, (SELECT pg_class.oid) b", false),
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT 2 AS y) b JOIN (SELECT 3 AS z) c ON a.x = c.z", false),
+        ] {
+            let raw = crate::parser::parse(sql).expect("parse");
+            let Err(error) = crate::binder::bind(&raw[0], &ctx) else {
+                panic!("{sql} must fail to bind");
+            };
+            let hint = "To reference that table, you must mark this subquery with LATERAL.";
+            assert_eq!(error.hint.as_deref() == Some(hint), expect_hint, "{sql}: {error:?}");
+            if expect_hint {
+                assert_eq!(error.sqlstate, SqlState::UNDEFINED_TABLE);
+                assert_eq!(error.message, "invalid reference to FROM-clause entry for table \"a\"");
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_derived_table_respects_join_side_visibility() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+        for kind in ["LEFT", "RIGHT", "FULL"] {
+            for rhs in [
+                "LATERAL (SELECT a.x AS z) c",
+                "((SELECT 2 AS y) b CROSS JOIN LATERAL (SELECT a.x + b.y AS z) c)",
+            ] {
+                let sql = format!("SELECT c.z FROM (SELECT 1 AS x) a {kind} JOIN {rhs} ON true");
+                let raw = crate::parser::parse(&sql).expect("parse");
+                let result = crate::binder::bind(&raw[0], &ctx);
+                if kind == "LEFT" {
+                    assert!(result.is_ok(), "{sql} must bind");
+                } else {
+                    let Err(error) = result else { panic!("{sql} cannot reference a across the join") };
+                    assert!(error.message.contains("table \"a\""), "{error:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lateral_derived_table_can_reference_an_earlier_comma_item_inside_full_join() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let raw = crate::parser::parse(
+            "SELECT c.z FROM (SELECT 1 AS x) a, (SELECT 2 AS y) b FULL JOIN LATERAL (SELECT a.x AS z) c ON true",
+        )
+        .expect("parse");
+        assert!(crate::binder::bind(&raw[0], &ctx_for(&env)).is_ok());
     }
 
     fn col(name: &str) -> RangeColumn {
