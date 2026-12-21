@@ -23,6 +23,7 @@ pub struct CatalogData {
     pub memberships: BTreeMap<Oid, RoleMembership>,
     pub databases: BTreeMap<Oid, Database>,
     pub descriptions: BTreeMap<DescriptionKey, String>,
+    pub triggers: BTreeMap<Oid, crate::model::object::Trigger>,
     /// Extensibility objects (operators, aggregate definitions, operator families/classes, casts,
     /// conversions, collations, extensions), amendment pgarbor-catalog-09.
     pub ext: BTreeMap<Oid, ExtObject>,
@@ -62,6 +63,9 @@ impl CatalogData {
             CatalogObject::Database(o) => {
                 self.databases.insert(o.oid, o);
             }
+            CatalogObject::Trigger(o) => {
+                self.triggers.insert(o.oid, o);
+            }
             CatalogObject::Ext(o) => {
                 self.ext.insert(o.oid(), o);
             }
@@ -82,6 +86,7 @@ impl CatalogData {
             ObjKind::Role => self.roles.remove(&oid).is_some(),
             ObjKind::RoleMembership => self.memberships.remove(&oid).is_some(),
             ObjKind::Database => self.databases.remove(&oid).is_some(),
+            ObjKind::Trigger => self.triggers.remove(&oid).is_some(),
             ObjKind::Ext => self.ext.remove(&oid).is_some(),
             ObjKind::Description => false,
         }
@@ -100,6 +105,7 @@ impl CatalogData {
             ObjKind::Role => CatalogObject::Role(self.roles.get(&oid)?.clone()),
             ObjKind::RoleMembership => CatalogObject::RoleMembership(self.memberships.get(&oid)?.clone()),
             ObjKind::Database => CatalogObject::Database(self.databases.get(&oid)?.clone()),
+            ObjKind::Trigger => CatalogObject::Trigger(self.triggers.get(&oid)?.clone()),
             ObjKind::Ext => CatalogObject::Ext(self.ext.get(&oid)?.clone()),
             ObjKind::Description => return None,
         })
@@ -128,6 +134,8 @@ impl CatalogData {
             Some(ObjKind::RoleMembership)
         } else if self.databases.contains_key(&oid) {
             Some(ObjKind::Database)
+        } else if self.triggers.contains_key(&oid) {
+            Some(ObjKind::Trigger)
         } else if self.ext.contains_key(&oid) {
             Some(ObjKind::Ext)
         } else {
@@ -146,6 +154,7 @@ impl CatalogData {
                 m = o;
             }
         };
+        self.triggers.keys().for_each(|o| see(*o));
         self.namespaces.keys().for_each(|o| see(*o));
         self.indexes.keys().for_each(|o| see(*o));
         self.sequences.keys().for_each(|o| see(*o));

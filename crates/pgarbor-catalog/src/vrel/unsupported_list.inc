@@ -22,11 +22,6 @@ pub static UNSUPPORTED_RELATIONS: &[UnsupportedRelation] = &[
     UnsupportedRelation(relid::PG_STAT_WAL),
     UnsupportedRelation(relid::PG_TIMEZONE_ABBREVS),
     UnsupportedRelation(relid::PG_TIMEZONE_NAMES),
-    UnsupportedRelation(relid::PG_TS_CONFIG),
-    UnsupportedRelation(relid::PG_TS_CONFIG_MAP),
-    UnsupportedRelation(relid::PG_TS_DICT),
-    UnsupportedRelation(relid::PG_TS_PARSER),
-    UnsupportedRelation(relid::PG_TS_TEMPLATE),
     UnsupportedRelation(relid::PG_WAIT_EVENTS),
 ];
 
@@ -52,10 +47,5 @@ pub static UNSUPPORTED_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_STAT_WAL, "pg_catalog.pg_stat_wal", "WAL statistics are not collected"),
     (relid::PG_TIMEZONE_ABBREVS, "pg_catalog.pg_timezone_abbrevs", "timezone abbreviation table not wired (pgarbor-types timezone data)"),
     (relid::PG_TIMEZONE_NAMES, "pg_catalog.pg_timezone_names", "timezone name table not wired (pgarbor-types timezone data)"),
-    (relid::PG_TS_CONFIG, "pg_catalog.pg_ts_config", "text search is unsupported"),
-    (relid::PG_TS_CONFIG_MAP, "pg_catalog.pg_ts_config_map", "text search is unsupported"),
-    (relid::PG_TS_DICT, "pg_catalog.pg_ts_dict", "text search is unsupported"),
-    (relid::PG_TS_PARSER, "pg_catalog.pg_ts_parser", "text search is unsupported"),
-    (relid::PG_TS_TEMPLATE, "pg_catalog.pg_ts_template", "text search is unsupported"),
     (relid::PG_WAIT_EVENTS, "pg_catalog.pg_wait_events", "wait event catalog is not materialized"),
 ];

@@ -188,6 +188,7 @@ pub fn enforce_typmod(ctx: &FuncCtx, ty: TypeId, value: Datum, explicit: bool) -
     }
     let typmod = ty.typmod;
     match ty.oid {
+        oids::BIT | oids::VARBIT => crate::extra_types::coerce_bits(ty, value, explicit),
         oids::VARCHAR | oids::BPCHAR => match value {
             Datum::Text(s) => {
                 Ok(Datum::Text(apply_char_typmod(s, typmod, ty.oid == oids::BPCHAR, explicit)?))

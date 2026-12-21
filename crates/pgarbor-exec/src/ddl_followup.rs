@@ -28,7 +28,7 @@
 //! such as 22P02 / 22003 / `column "a" cannot be cast automatically` surface here), `FromDefault` -> the
 //! column's default expression of the NEW catalog evaluated per row (`nextval`, `random()` get a value
 //! per row), `Generated` -> the generation expression over the row; then write the full new row at the
-//! same rowid (`rowstore::write_row`) after `constraints::enforce`; NOT NULL / CHECK failures abort the
+//! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
 use pgarbor_catalog::errors::cannot_alter_type_column_uses_it;
@@ -235,6 +235,8 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
             c.missing = Some(datum);
         }
     }
+    // Preserve the constraint evaluation order used by the executor.
+    td.checks.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
     while let Some((rowid, old)) = cursor.next(ex, &td, None)? {
@@ -263,7 +265,13 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 set_slot(&mut new_row, *attnum, v)?;
             }
         }
-        constraints::enforce(ex, &td, &new_row)?;
+        constraints::check_not_null(ex, &td, &new_row)?;
+        // PostgreSQL tablecmds.c (ATRewriteTable) reports CHECK failures on existing rows.
+        for check in &td.checks {
+            if eval::eval_bool3(ex, &check.expr, &new_row)? == Some(false) {
+                return Err(error::check_violated_by_existing(&td.schema, &td.name, &check.name));
+            }
+        }
         rowstore::write_row(ex, &td, rowid, &new_row)?;
     }
 
@@ -332,8 +340,17 @@ fn set_slot(row: &mut [Datum], attnum: i16, value: Datum) -> Result<()> {
 mod tests {
     use super::*;
     use crate::context::{NoGuc, NoServices};
+    use crate::ddl_table::{exec_alter_table, exec_create_table};
     use crate::memtxn::MemTxn;
     use crate::txn::ExecTxn;
+    use pgarbor_catalog::ddl::spec::{
+        ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, SELF_REL,
+    };
+    use pgarbor_catalog::model::relation::{GeneratedKind, Persistence};
+    use pgarbor_catalog::model::ObjectAddress;
+    use pgarbor_catalog::{RelKind, StoredExpr};
+    use pgarbor_common::SqlState;
+    use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
     use pgarbor_types::context::IoConfig;
     use std::cell::Cell;
 
@@ -380,6 +397,78 @@ mod tests {
         assert_eq!(err.sqlstate.code(), "XX000");
         assert!(err.message.contains("cache lookup failed for relation 999999"));
         Ok(())
+    }
+
+    #[test]
+    fn generated_rewrite_reports_check_violation_on_existing_row() -> Result<()> {
+        let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let namespace = env.creation_namespace()?;
+        let owner = env.current_user();
+        let rng = Cell::new(7u64);
+        let mut txn = MemTxn::new();
+        txn.kv = kv;
+        let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let mut generated = ColumnSpec::new("b", TypeId::INT4);
+        generated.generated = Some(GeneratedSpec {
+            kind: GeneratedKind::Stored,
+            expr: StoredExpr::new("a * 2").with_deps(vec![ObjectAddress::column(SELF_REL, 1)]),
+        });
+        let mut check = ConstraintSpec::new(ConstraintSpecKind::Check {
+            expr: StoredExpr::new("b < 50").with_deps(vec![ObjectAddress::column(SELF_REL, 2)]),
+            columns: vec!["b".into()],
+            no_inherit: false,
+        });
+        check.name = Some("b_range".into());
+        exec_create_table(&mut cx, &CreateTableSpec {
+            namespace,
+            name: "generated_test".into(),
+            owner,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4), generated],
+            constraints: vec![check],
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        })?;
+        let table = cx.se.env.snapshot().class_in_namespace(namespace, "generated_test")
+            .ok_or_else(|| PgError::internal("test table missing"))?.oid();
+        let old_row = [Datum::Int4(10), Datum::Int4(20)];
+        with_executor(&mut cx, |ex| {
+            let td = tabledesc::build_table_desc(ex.se(), table)?;
+            rowstore::write_row(ex, &td, 1, &old_row)
+        })?;
+
+        let alter = |sql: &str| BoundAlterTable {
+            relation: table,
+            keyword: AlterRelKeyword::Table,
+            only: false,
+            commands: vec![AlterTableCmd::SetExpression {
+                column: "b".into(),
+                expr: StoredExpr::new(sql).with_deps(vec![ObjectAddress::column(table, 1)]),
+            }],
+        };
+        let err = exec_alter_table(&mut cx, &alter("a * 100")).expect_err("rewrite must reject the new value");
+        assert_eq!(err.sqlstate, SqlState::CHECK_VIOLATION);
+        assert_eq!(err.message, "check constraint \"b_range\" of relation \"generated_test\" is violated by some row");
+        assert_eq!(err.constraint.as_deref(), Some("b_range"));
+        assert_eq!(err.detail, None);
+        assert_eq!(err.position, None);
+        with_executor(&mut cx, |ex| {
+            let td = tabledesc::build_table_desc(ex.se(), table)?;
+            assert_eq!(rowstore::get_row(ex, &td, 1)?, Some(old_row.to_vec()));
+            Ok(())
+        })?;
+
+        exec_alter_table(&mut cx, &alter("a * 3"))?;
+        with_executor(&mut cx, |ex| {
+            let td = tabledesc::build_table_desc(ex.se(), table)?;
+            assert_eq!(rowstore::get_row(ex, &td, 1)?, Some(vec![Datum::Int4(10), Datum::Int4(30)]));
+            Ok(())
+        })
     }
 
     #[test]

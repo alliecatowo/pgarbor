@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
+import pytest
 from pgarbor_harness.cases.model import Case, Step
 from pgarbor_harness.model import ColumnDesc, StatementResult, StepObservation, Transcript
 from pgarbor_harness.runner import embedded
@@ -351,3 +352,113 @@ def test_deeply_nested_bridge_output_is_a_protocol_error(tmp_path, monkeypatch):
         SimpleNamespace(returncode=0, stdout="[" * 100_000, stderr=""))
     result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
     assert result["outcome"] == "HARNESS_ERROR" and result["reason"] == "embedded_protocol_error"
+
+
+@pytest.fixture
+def campaign(tmp_path, monkeypatch):
+    monkeypatch.delenv("PGARBOR_CHECK_BASELINE", raising=False)
+    case, reference, _ = fixture(tmp_path, monkeypatch)
+    path = embedded.expected_path(tmp_path / "tests/expected", case.id)
+    monkeypatch.setattr(embedded, "expected_path", lambda *_: path)
+    monkeypatch.setattr(embedded, "load_corpus",
+                        lambda *_: SimpleNamespace(cases=[case], invalid=[]))
+    import resource
+    monkeypatch.setattr(resource, "setrlimit", lambda *_: None)
+    binary = tmp_path / "embedded_case"
+    binary.touch()
+    out = tmp_path / "campaign"
+    return case, reference.to_json(), out, ["--binary", str(binary), "--out", str(out)]
+
+
+@pytest.mark.parametrize("via_environment", [False, True])
+def test_cli_failed_comparison_reports_delta_and_regression(
+    campaign, tmp_path, monkeypatch, capsys, via_environment
+):
+    case, observed, out, args = campaign
+    observed["endpoint"] = "target"
+    observed["steps"][0]["results"][0]["rows"] = [["30000"]]
+    respond(monkeypatch, {"transcript": observed})
+    baseline = tmp_path / "prior.jsonl"
+    baseline.write_text("\n".join(json.dumps({"case_id": cid, "outcome": "PASS"})
+                                  for cid in (case.id, "other.case")) + "\n")
+    if via_environment:
+        monkeypatch.setenv("PGARBOR_CHECK_BASELINE", str(baseline))
+    else:
+        args += ["--baseline", str(baseline)]
+    assert embedded.main(args) == 1
+    stdout = capsys.readouterr().out
+    assert "0/1 passed, 1 non-PASS, 1 executed" in stdout
+    assert "Delta (1/1 cases in both): PASS -1, MISMATCH +1" in stdout
+    assert f"Regressions (PASS to non-PASS): 1 ({case.id})" in stdout
+    assert "Severe: CRASH 0" in stdout
+    assert f"First executed non-PASS SQL cases: {case.id}" in stdout
+    assert f"Results: {out / 'results.jsonl'}" in stdout
+    assert json.loads((out / "results.jsonl").read_text())["outcome"] == "MISMATCH"
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"]])
+def test_cli_success_keeps_legacy_json(campaign, flags, monkeypatch, capsys):
+    _, observed, out, args = campaign
+    observed["endpoint"] = "target"
+    respond(monkeypatch, {"transcript": observed})
+    assert embedded.main([*args, *flags]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary == json.loads((out / "summary.json").read_text())
+    assert summary["families"]["smoke"]["PASS"] == summary["selected"] == 1
+
+
+def test_cli_empty_selection_keeps_usage_error(campaign, capsys):
+    _, _, out, args = campaign
+    with pytest.raises(SystemExit) as error:
+        embedded.main([*args, "--family", "missing", "--summary"])
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "selection is empty" in captured.err
+    assert captured.out == ""
+    assert not (out / "results.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "crash_counts"),
+    [("embedded_exit:-6", "1 process exits, 0 XX000"),
+     ("crash:internal_error", "0 process exits, 1 XX000")],
+)
+def test_cli_distinguishes_severe_crash_reasons(campaign, monkeypatch, capsys, reason, crash_counts):
+    case, _, _, args = campaign
+    monkeypatch.setattr(embedded, "run_case", lambda *_: {
+        "case_id": case.id, "family": case.family, "outcome": "CRASH",
+        "reason": reason, "selected": 1, "reference_valid": True, "executed": True,
+    })
+    assert embedded.main([*args, "--summary"]) == 1
+    assert f"Severe: CRASH 1 ({crash_counts})" in capsys.readouterr().out
+
+
+def test_cli_mixed_ledger_keeps_executed_failures_and_offsetting_changes_visible(
+    campaign, tmp_path, monkeypatch, capsys
+):
+    _, _, _, args = campaign
+    outcomes = {f"smoke.blocked-{index}": "BLOCKED" for index in range(4)}
+    outcomes.update({"smoke.quarantined": "INVALID_CASE",
+                     "smoke.regressed": "MISMATCH", "smoke.fixed": "PASS"})
+    cases = [SimpleNamespace(id=case_id) for case_id in outcomes]
+    monkeypatch.setattr(embedded, "load_corpus",
+                        lambda *_: SimpleNamespace(cases=cases, invalid=[]))
+
+    def run_case(case, *_):
+        outcome = outcomes[case.id]
+        executed = outcome in {"PASS", "MISMATCH"}
+        return dict(case_id=case.id, family="smoke", outcome=outcome, reason="",
+                    selected=1, executed=executed, reference_valid=executed)
+
+    monkeypatch.setattr(embedded, "run_case", run_case)
+    prior = dict(outcomes, **{"smoke.regressed": "PASS", "smoke.fixed": "MISMATCH"})
+    baseline = tmp_path / "prior.jsonl"
+    baseline.write_text("".join(json.dumps({"case_id": case_id, "outcome": outcome}) + "\n"
+                                for case_id, outcome in prior.items()))
+    assert embedded.main([*args, "--baseline", str(baseline)]) == 1
+    stdout = capsys.readouterr().out
+    assert "1/7 passed, 6 non-PASS, 2 executed" in stdout
+    assert "BLOCKED 4" in stdout and "INVALID_CASE 1" in stdout
+    assert "Delta (7/7 cases in both): outcome totals unchanged, 2 case(s) changed outcome" in stdout
+    assert "Regressions (PASS to non-PASS): 1 (smoke.regressed)" in stdout
+    assert "First executed non-PASS SQL cases: smoke.regressed\n" in stdout

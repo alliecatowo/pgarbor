@@ -638,7 +638,20 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 args.push(BoundArg::new(BoundExpr::constant(Datum::Int4(1), TypeId::INT4), pos));
             }
             if let Some(for_expr) = substring_for {
-                args.push(bind_arg(b, for_expr, ec)?);
+                let length = bind_arg(b, for_expr, ec)?;
+                if substring_from.is_none() {
+                    // PostgreSQL inserts an explicit int4 cast for SUBSTRING(s FOR length).
+                    let cast = coerce::coerce_strict(
+                        b,
+                        &length,
+                        TypeId::INT4,
+                        CastContext::Explicit,
+                        CoercionForm::Explicit,
+                    )?;
+                    args.push(BoundArg::new(cast, length.pos));
+                } else {
+                    args.push(length);
+                }
             }
             let name = if *shorthand { "substr" } else { "substring" };
             pg_call(b, name, args, pos, ec)
@@ -870,7 +883,7 @@ fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u
             let [arg] = exprs.as_slice() else {
                 return Err(diag::syntax("syntax error", pos));
             };
-            expr_misc::bind_collation_for(b, arg, pos, ec)?
+            expr_misc::bind_collation_for(b, arg, ec)?
         }
         "grouping" => expr_agg::bind_grouping(b, f, ec)?,
         "merge_action" => super::merge::bind_merge_action(b, f, pos)?,

@@ -545,12 +545,17 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Operator
                 | ObjClass::Cast
                 | ObjClass::Extension
+                | ObjClass::TsConfig
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp
                 | ObjClass::AmProc
                 | ObjClass::Conversion => self.drop_ext_object(a)?,
-                ObjClass::Language | ObjClass::AccessMethod | ObjClass::Trigger | ObjClass::Tablespace => {
+                ObjClass::Trigger => {
+                    self.remove(ObjKind::Trigger, a.oid)?;
+                    true
+                }
+                ObjClass::Language | ObjClass::AccessMethod | ObjClass::Tablespace => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };

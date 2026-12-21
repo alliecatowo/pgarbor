@@ -1,4 +1,7 @@
+# Rust is pinned once, in rust-toolchain.toml. mise reads it from there.
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
 [tools]
 pnpm = "latest"
-rust = "stable"
 uv = "latest"

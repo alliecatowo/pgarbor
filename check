@@ -21,7 +21,7 @@ if [[ -f $tools/run ]]; then
   dest="$tools/build"
 else
   build=(cargo)
-  if command -v mise >/dev/null; then build=(mise exec rust@stable -- cargo); fi
+  if command -v mise >/dev/null; then build=(mise exec -- cargo); fi
   runner=(uv run --frozen --offline python)
   dest=${CARGO_TARGET_DIR:-"$PWD/target"}
   [[ $dest == /* ]] || dest="$PWD/$dest"
@@ -33,4 +33,4 @@ out=$(mktemp -d "$PWD/target/checks/run.XXXXXXXX")
 echo "Results in $out"
 cd harness
 exec "${runner[@]}" -m pgarbor_harness.runner.embedded --binary "$dest/debug/examples/embedded_case" \
-  --out "$out" --timeout 60 ${args[@]+"${args[@]}"}
+  --out "$out" --timeout 60 --jobs "${PGARBOR_CHECK_JOBS:-8}" ${args[@]+"${args[@]}"}
