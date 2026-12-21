@@ -448,7 +448,13 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<St
 /// `pg_get_ruledef` for the `_RETURN` rule of a view (rule OID = view OID).
 fn ruledef(env: &CatalogEnv, rule: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
-    let Some(r) = snap.relation(rule) else { return Ok(None) };
+    let Some(r) = snap.relation(rule) else {
+        let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
+        return match user {
+            Some((rel, x)) => crate::vrel::pg_policy::rule_definition(env, rel, x, pretty).map(Some),
+            None => Ok(None),
+        };
+    };
     if !matches!(r.kind, RelKind::View | RelKind::MatView) {
         return Ok(None);
     }
@@ -650,6 +656,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::Transform => "transform",
     }
 }
 
@@ -714,6 +721,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 identity: ident.clone(),
                 names: vec![ident],
                 args: Vec::new(),
+            }))
+        }
+        ObjClass::Transform => {
+            let Some(t) = snap.transform(addr.oid) else { return Ok(None) };
+            let type_name = type_identity(env, t.type_oid)?;
+            let lang = snap.language(t.language).map(|l| l.name).unwrap_or_default();
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("for {type_name} language {lang}"),
+                names: vec![type_name],
+                args: vec![lang],
             }))
         }
         ObjClass::Namespace => match snap.namespace(addr.oid) {

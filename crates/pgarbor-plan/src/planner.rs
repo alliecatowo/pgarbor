@@ -529,6 +529,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
     let is_rowid_scan = match &node.kind {
         NodeKind::SeqScan(s) => s.with_rowid,
         NodeKind::IndexScan(s) => s.with_rowid,
+        NodeKind::BitmapHeapScan(s) => s.with_rowid,
         _ => false,
     };
     if is_rowid_scan {

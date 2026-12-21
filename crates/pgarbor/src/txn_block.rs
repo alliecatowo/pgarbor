@@ -179,6 +179,13 @@ impl Session {
         let defaults = guc_derive::txn_defaults(&self.guc)?;
         let opts = TxnOptions { kind: TxnKind::Implicit, ..defaults };
         let txn = self.db.engine().begin(&self.handle, &opts)?;
+        // PostgreSQL: a transaction starts when its first statement does, so `now()` and
+        // `statement_timestamp()` agree there.
+        self.handle.shared().update_activity(|a| {
+            if a.query_start_ms.is_some() {
+                a.xact_start_ms = a.query_start_ms;
+            }
+        });
         // If this fails the new transaction is dropped (its locks are released by `Drop`).
         self.guc.at_txn_start()?;
         self.txn = Some(txn);

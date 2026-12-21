@@ -489,6 +489,16 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
                 }
                 return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
             }
+            NodeKind::BitmapHeapScan(s) => {
+                if !s.with_rowid {
+                    return Ok(EpqPolicy { quals: None });
+                }
+                let mut quals: Vec<BoundExpr> = s.recheck.clone();
+                if let Some(q) = &s.filter {
+                    quals.push(q.clone());
+                }
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+            }
             NodeKind::IndexScan(s) => {
                 if !s.with_rowid {
                     return Ok(EpqPolicy { quals: None });
