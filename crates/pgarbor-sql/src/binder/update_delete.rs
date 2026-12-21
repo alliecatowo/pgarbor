@@ -212,7 +212,10 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let mut upd = BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning };
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
-        super::view_dml::rewrite_update(b, &mut upd)?;
+        let env = b.env;
+        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
+            super::view_dml::rewrite_update(b, &mut upd)?;
+        }
     } else {
         apply_rls(b, upd.target.oid, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update, &mut upd.where_, Some(&mut upd.target))?;
     }
@@ -233,7 +236,10 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning };
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
-        super::view_dml::rewrite_delete(b, &mut del)?;
+        let env = b.env;
+        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
+            super::view_dml::rewrite_delete(b, &mut del)?;
+        }
     } else {
         apply_rls(b, del.target.oid, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete, &mut del.where_, None)?;
     }

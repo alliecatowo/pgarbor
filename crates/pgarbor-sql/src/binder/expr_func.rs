@@ -86,7 +86,7 @@ use super::expr_misc;
 use super::expr_sublink;
 use super::{scope, target};
 use crate::diag::{self, ExprClause};
-use crate::ir::{ArrayExpr, BoundExpr, CoercionForm, ExprKind, FuncCallExpr, SqlValueOp};
+use crate::ir::{ArrayExpr, BoolExpr, BoolOp, BoundExpr, CoercionForm, ExprKind, FuncCallExpr, SqlValueOp};
 
 /// `pg_catalog` schema name (builtin procedures and the special-syntax rewrites).
 const PG_CATALOG: &str = "pg_catalog";
@@ -690,6 +690,18 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             pg_call(b, name, args, pos, ec)
+        }
+        Expr::IsNormalized { expr, form, negated } => {
+            let form = form.as_ref().map_or_else(|| "NFC".to_string(), |f| f.to_string());
+            let args = vec![
+                bind_arg(b, expr, ec)?,
+                BoundArg::new(BoundExpr::constant(Datum::text(form), TypeId::of(oids::UNKNOWN)), pos),
+            ];
+            let call = pg_call(b, "is_normalized", args, pos, ec)?;
+            if !*negated {
+                return Ok(call);
+            }
+            Ok(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Not, args: vec![call] })), TypeId::BOOL))
         }
         Expr::Ceil { expr, field } => ceil_floor(b, "ceil", expr, field, pos, ec),
         Expr::Floor { expr, field } => ceil_floor(b, "floor", expr, field, pos, ec),

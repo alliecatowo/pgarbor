@@ -28,6 +28,7 @@ pub mod lexer;
 pub mod time;
 pub mod timestamp;
 pub mod tz;
+pub mod zone;
 
 /// Julian day of 2000-01-01 (`date2j(2000,1,1)`).
 pub const POSTGRES_EPOCH_JDATE: i32 = 2451545;

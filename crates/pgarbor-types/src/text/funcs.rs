@@ -182,7 +182,10 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             "ascii" => ascii,
             "chr" => chr,
             "unistr" => unistr,
-            "unicode_normalize_func" => unicode_normalize_func,
+            "unicode_normalize_func" => super::unicode::normalize,
+            "unicode_is_normalized" => super::unicode::is_normalized,
+            "unicode_assigned" => super::unicode::assigned,
+            "casefold" => super::unicode::casefold,
             _ => return None,
         }
     };
@@ -836,80 +839,6 @@ fn translate(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         }
     }
     Ok(Datum::Text(out))
-}
-
-/// `normalize(s, form)` (unicode_normalize_func). Only text made of ASCII and Hangul (which
-/// normalizes algorithmically, Unicode 3.12) is handled; anything else needs the Unicode
-/// decomposition tables and returns 0A000.
-fn unicode_normalize_func(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    const S_BASE: u32 = 0xAC00;
-    const L_BASE: u32 = 0x1100;
-    const V_BASE: u32 = 0x1161;
-    const T_BASE: u32 = 0x11A7;
-    const L_COUNT: u32 = 19;
-    const V_COUNT: u32 = 21;
-    const T_COUNT: u32 = 28;
-    const N_COUNT: u32 = V_COUNT * T_COUNT;
-    const S_COUNT: u32 = L_COUNT * N_COUNT;
-    let s = text_arg(a, 0)?;
-    let form = text_arg(a, 1)?;
-    let compose = if form.eq_ignore_ascii_case("NFC") || form.eq_ignore_ascii_case("NFKC") {
-        true
-    } else if form.eq_ignore_ascii_case("NFD") || form.eq_ignore_ascii_case("NFKD") {
-        false
-    } else {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid normalization form: {form}")));
-    };
-    if s.is_ascii() {
-        return Ok(Datum::Text(s.to_string()));
-    }
-    let hangul_only = s.chars().all(|c| {
-        let u = c as u32;
-        u < 0x80 || (0x1100..=0x11FF).contains(&u) || (S_BASE..S_BASE + S_COUNT).contains(&u)
-    });
-    if !hangul_only {
-        return Err(PgError::unimplemented("TYP-14", "function normalize for non-Hangul non-ASCII text"));
-    }
-    // Full decomposition.
-    let mut dec: Vec<u32> = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        let u = c as u32;
-        if (S_BASE..S_BASE + S_COUNT).contains(&u) {
-            let si = u - S_BASE;
-            dec.push(L_BASE + si / N_COUNT);
-            dec.push(V_BASE + (si % N_COUNT) / T_COUNT);
-            if si % T_COUNT != 0 {
-                dec.push(T_BASE + si % T_COUNT);
-            }
-        } else {
-            dec.push(u);
-        }
-    }
-    let out: Vec<u32> = if compose {
-        let mut res: Vec<u32> = Vec::with_capacity(dec.len());
-        for u in dec {
-            if let Some(&last) = res.last() {
-                if (L_BASE..L_BASE + L_COUNT).contains(&last) && (V_BASE..V_BASE + V_COUNT).contains(&u) {
-                    let n = res.len();
-                    res[n - 1] = S_BASE + ((last - L_BASE) * V_COUNT + (u - V_BASE)) * T_COUNT;
-                    continue;
-                }
-                if (S_BASE..S_BASE + S_COUNT).contains(&last)
-                    && (last - S_BASE) % T_COUNT == 0
-                    && (T_BASE + 1..T_BASE + T_COUNT).contains(&u)
-                {
-                    let n = res.len();
-                    res[n - 1] = last + (u - T_BASE);
-                    continue;
-                }
-            }
-            res.push(u);
-        }
-        res
-    } else {
-        dec
-    };
-    Ok(Datum::Text(out.into_iter().filter_map(char::from_u32).collect()))
 }
 
 fn text_reverse(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
