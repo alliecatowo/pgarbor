@@ -263,6 +263,18 @@ impl CatalogSnapshot {
     pub fn constraint(&self, oid: Oid) -> Option<&Constraint> {
         self.inner.data.constraints.get(&oid)
     }
+    /// Table constraints called `name` in schema `namespace` (sorted by OID).
+    pub fn table_constraints_named(&self, namespace: Oid, name: &str) -> Vec<&Constraint> {
+        let mut out: Vec<&Constraint> = self
+            .inner
+            .data
+            .constraints
+            .values()
+            .filter(|c| c.table != 0 && c.namespace == namespace && c.name == name)
+            .collect();
+        out.sort_by_key(|c| c.oid);
+        out
+    }
     /// Constraints of a table (sorted by OID).
     pub fn constraints_of(&self, table: Oid) -> Vec<&Constraint> {
         self.inner

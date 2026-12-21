@@ -898,9 +898,11 @@ pub enum LargeObjectChange {
 pub enum BoundStatement {
     /// Empty statement (`;`): EmptyQueryResponse.
     Empty,
-    /// Accepted statement with no effect (e.g. `ALTER TABLE IF EXISTS missing ...`, `SET
-    /// CONSTRAINTS`): only `tag` and `notices` are reported.
+    /// Accepted statement with no effect (e.g. `ALTER TABLE IF EXISTS missing ...`): only `tag` and
+    /// `notices` are reported.
     Noop { tag: String, notices: Vec<PgError> },
+    /// `SET CONSTRAINTS`; `constraints: None` means ALL.
+    SetConstraints { constraints: Option<Vec<Oid>>, deferred: bool },
 
     // --- queries and DML ---
     Query(Box<BoundQuery>),
@@ -988,6 +990,7 @@ impl BoundStatement {
         match self {
             BoundStatement::Empty => String::new(),
             BoundStatement::Noop { tag, .. } => tag.clone(),
+            BoundStatement::SetConstraints { .. } => "SET CONSTRAINTS".to_string(),
             BoundStatement::Query(_) => "SELECT".into(),
             BoundStatement::Insert(_) => "INSERT".into(),
             BoundStatement::Update(_) => "UPDATE".into(),

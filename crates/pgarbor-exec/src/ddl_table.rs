@@ -292,9 +292,6 @@ fn apply_command(
             ddl.validate_constraint(table, name)?;
         }
         AlterTableCmd::AlterConstraint { name, deferrable, initially_deferred, enforced } => {
-            if *deferrable == Some(true) || *initially_deferred == Some(true) {
-                return Err(PgError::unimplemented("EXE-33", "deferred constraint enforcement"));
-            }
             ddl.alter_constraint(table, name, *deferrable, *initially_deferred, *enforced)?;
         }
         AlterTableCmd::SetOptions { set, reset } => {
@@ -514,7 +511,8 @@ mod tests {
 }
 
 fn reject_deferred(spec: &pgarbor_catalog::ddl::spec::ConstraintSpec) -> Result<()> {
-    if spec.deferrable || spec.initially_deferred {
+    let is_fk = matches!(spec.kind, pgarbor_catalog::ddl::spec::ConstraintSpecKind::ForeignKey { .. });
+    if !is_fk && (spec.deferrable || spec.initially_deferred) {
         return Err(PgError::unimplemented("EXE-33", "deferred constraint enforcement"));
     }
     Ok(())

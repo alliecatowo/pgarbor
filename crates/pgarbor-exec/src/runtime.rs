@@ -306,6 +306,8 @@ pub struct PlanStream {
     /// Result columns (RowDescription); empty for DML without RETURNING.
     pub desc: Vec<ColumnDesc>,
     pub(crate) done: bool,
+    /// Foreign-key checks queued by modifying CTEs, run with the main plan's.
+    pub(crate) fk_checks: Vec<crate::fk::PendingFkCheck>,
     pub(crate) returned: u64,
     pub(crate) affected: Option<u64>,
     /// The statement's read view (`build::open_plan`), installed while this stream runs.
@@ -314,7 +316,7 @@ pub struct PlanStream {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None }
+        PlanStream { root, rt, kind, desc, done: false, fk_checks: Vec::new(), returned: 0, affected: None, view: None }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -338,8 +340,11 @@ impl PlanStream {
         if self.done {
             return Ok(out);
         }
-        let PlanStream { root, rt, .. } = self;
+        let PlanStream { root, rt, fk_checks, .. } = self;
         let mut ex = Executor::new(rt, cx);
+        // Checks queued below this mark belong to a calling statement.
+        let fk_mark = ex.cx.stmt.pending_fk.len();
+        ex.cx.stmt.pending_fk.append(fk_checks);
         loop {
             if let Some(m) = max_rows {
                 if out.len() >= m {
@@ -357,6 +362,12 @@ impl PlanStream {
                 }
             }
         }
+        // End-of-statement foreign-key checks, before any RETURNING row is released. They read the
+        // latest state, not the statement's view.
+        let view = ex.cx.stmt.view.take();
+        let checked = crate::fk::run_pending_from(&mut ex, fk_mark);
+        ex.cx.stmt.view = view;
+        checked?;
         self.returned += out.len() as u64;
         Ok(out)
     }

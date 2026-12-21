@@ -63,7 +63,7 @@
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
 use pgarbor_exec::large_object;
-use pgarbor_common::{PgError, Result, Severity, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
@@ -194,11 +194,15 @@ impl Session {
     /// LISTEN/NOTIFY applied (commit) or discarded (abort), GUC level ended. The block becomes `Idle`
     /// before anything else can fail.
     fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
+        // Deferred foreign keys are checked inside the committing transaction; a violation turns
+        // the commit into a rollback.
+        let checked = if commit && self.txn.is_some() { self.run_deferred_checks(true) } else { Ok(()) };
+        self.deferred = Default::default();
         self.block = BlockState::Idle;
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
-                if commit {
+                if commit && checked.is_ok() {
                     txn.commit()
                 } else {
                     txn.rollback().map(|()| CommitOutcome::RolledBack)
@@ -208,6 +212,7 @@ impl Session {
         };
         let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
         let cleanup = self.finish_transaction(committed, wrote);
+        checked?;
         let outcome = result?;
         cleanup?;
         Ok(outcome)
@@ -385,6 +390,7 @@ impl Session {
         self.require_transaction_block("SAVEPOINT")?;
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
+        self.deferred.savepoint(name);
         self.portals.cursor_savepoints.push(name.to_owned());
         large_object::savepoint(self.pid(), name);
         Ok(command("SAVEPOINT"))
@@ -394,6 +400,7 @@ impl Session {
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
+        self.deferred.release(name);
         self.portals.unwind_cursors(name, false);
         large_object::release(self.pid(), name);
         self.guc.at_release(name)?;
@@ -405,11 +412,24 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
+        self.deferred.rollback_to(name);
         self.portals.unwind_cursors(name, true);
         large_object::rollback_to(self.pid(), name);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
+    }
+
+    /// `SET CONSTRAINTS`: record the mode and run the checks it makes immediate.
+    pub(crate) fn exec_set_constraints(&mut self, constraints: Option<&[Oid]>, deferred: bool) -> Result<StatementResult> {
+        if self.block == BlockState::Started {
+            self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "SET CONSTRAINTS can only be used in transaction blocks");
+        }
+        self.deferred.current.set_mode(constraints, deferred);
+        if !deferred {
+            self.run_deferred_checks(false)?;
+        }
+        Ok(command("SET CONSTRAINTS"))
     }
 
     /// `SET TRANSACTION modes` (module docs).

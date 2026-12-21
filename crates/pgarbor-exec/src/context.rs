@@ -290,6 +290,8 @@ pub struct StmtState {
     pub security_restricted: bool,
     /// Foreign-key checks deferred to the end of the current DML statement (`crate::fk`).
     pub pending_fk: Vec<crate::fk::PendingFkCheck>,
+    /// The transaction's deferred keys, lent by the session for the statement (`crate::fk`).
+    pub deferred: crate::fk::Deferral,
     /// Rows modified by the statement so far (diagnostics).
     pub rows_modified: u64,
     /// WITH CHECK OPTIONs (view check options, row-security WITH CHECKs) of the DML targets being

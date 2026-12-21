@@ -246,7 +246,9 @@ pub fn table_desc(cx: &ExecContext, oid: Oid) -> Result<Rc<TableDesc>> {
 pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     let snap = se.env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| relation_vanished(oid))?;
-    if snap.constraints_of(oid).iter().any(|c| c.deferrable || c.initially_deferred) {
+    // Only foreign keys can be checked late; a deferred unique or exclusion key would be enforced
+    // too early.
+    if snap.constraints_of(oid).iter().any(|c| c.kind != ConstraintKind::ForeignKey && (c.deferrable || c.initially_deferred)) {
         return Err(PgError::unimplemented("EXE-01", "deferred constraint enforcement"));
     }
     // Row storage is what DML and table-shaped DDL need; views, indexes, sequences, ... have none.

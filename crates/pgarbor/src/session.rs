@@ -61,6 +61,8 @@ pub struct Session {
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
+    /// Deferred foreign-key checks and `SET CONSTRAINTS` modes of the current transaction.
+    pub(crate) deferred: pgarbor_exec::fk::DeferredState,
     pub(crate) listen: RefCell<ListenState>,
     /// Extended protocol: an error happened and messages must be skipped until Sync (informational;
     /// the wire layer implements the skipping).

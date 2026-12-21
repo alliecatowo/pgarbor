@@ -90,6 +90,7 @@ pub fn execute_with_channel(
             }
             Ok(ExecResult::command(tag.clone()))
         }
+        S::SetConstraints { .. } => Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS inside a function")),
         S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Merge(_) => execute_plan(need_plan(plan, &stmt.tag())?, cx),
         S::CreateTableAs(b) => ctas::exec_create_table_as(cx, b, plan),
         S::Truncate(t) => ddl_drop::exec_truncate(cx, t),

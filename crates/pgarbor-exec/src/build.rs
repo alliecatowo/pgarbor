@@ -132,14 +132,19 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
             && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
     let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
+    let mut cte_checks = Vec::new();
     if modify_ctes {
         let outer = cx.stmt.view.clone();
         cx.stmt.view = view.clone().or_else(|| outer.clone());
+        let fk_mark = cx.stmt.pending_fk.len();
         let ran = node_cte::run_modify_ctes(&mut Executor::new(&mut rt, cx));
         cx.stmt.view = outer;
+        // Their foreign-key checks wait for the end of the whole statement.
+        cte_checks = cx.stmt.pending_fk.split_off(fk_mark);
         ran?;
     }
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
+    stream.fk_checks = cte_checks;
     Ok(stream)
 }

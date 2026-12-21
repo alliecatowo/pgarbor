@@ -46,13 +46,16 @@
 //!   latest value to exist (a concurrent committed DELETE of the parent => violation). Missing =>
 //!   [`crate::error::fk_missing_parent`] with `key_description` of the FK column names/values.
 //! * `ParentGone { fk, old_key }`: see NO ACTION above.
-//! Deferrable constraints are treated as immediate-at-end-of-statement in v1 (known gap: INITIALLY
-//! DEFERRED is not honored until COMMIT; `SET CONSTRAINTS` is a no-op).
+//! A check of a key that is currently deferred (`DEFERRABLE` plus `INITIALLY DEFERRED` or
+//! `SET CONSTRAINTS`) moves to the transaction's [`Deferral`] queue instead, which the session runs
+//! at COMMIT or at `SET CONSTRAINTS ... IMMEDIATE` ([`run_deferred`]). Referential actions other
+//! than NO ACTION are never deferred.
 //!
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, StoredExpr};
@@ -72,7 +75,8 @@ use crate::eval::eval;
 use crate::index_key::{entry_rowid, index_prefix};
 use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
-use crate::runtime::Executor;
+use crate::context::ExecContext;
+use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{bind_stored_text, columns_to_input_refs, table_desc, FkDesc, IndexDesc, TableDesc};
 
 /// A check postponed to the end of the statement (module docs).
@@ -83,6 +87,60 @@ pub enum PendingFkCheck {
     Child { fk: Oid, key: Vec<Datum> },
     /// The referenced key `old_key` disappeared (or changed): no referencing row may remain.
     ParentGone { fk: Oid, old_key: Vec<Datum> },
+}
+
+/// Foreign-key state that lives as long as the transaction.
+#[derive(Clone, Debug, Default)]
+pub struct Deferral {
+    /// Checks waiting for COMMIT or `SET CONSTRAINTS ... IMMEDIATE`, oldest first.
+    pub queue: Vec<PendingFkCheck>,
+    /// Mode set by `SET CONSTRAINTS ALL` (`true` = deferred).
+    all: Option<bool>,
+    /// Modes set by name since then.
+    named: HashMap<Oid, bool>,
+}
+
+impl Deferral {
+    /// Apply `SET CONSTRAINTS`; `None` means ALL.
+    pub fn set_mode(&mut self, constraints: Option<&[Oid]>, deferred: bool) {
+        match constraints {
+            None => {
+                self.all = Some(deferred);
+                self.named.clear();
+            }
+            Some(oids) => self.named.extend(oids.iter().map(|&oid| (oid, deferred))),
+        }
+    }
+
+    fn is_deferred(&self, fk: &FkDesc) -> bool {
+        fk.deferrable && self.named.get(&fk.oid).copied().or(self.all).unwrap_or(fk.initially_deferred)
+    }
+}
+
+/// [`Deferral`] with the copies that `ROLLBACK TO SAVEPOINT` returns to.
+#[derive(Debug, Default)]
+pub struct DeferredState {
+    pub current: Deferral,
+    savepoints: Vec<(String, Deferral)>,
+}
+
+impl DeferredState {
+    pub fn savepoint(&mut self, name: &str) {
+        self.savepoints.push((name.to_owned(), self.current.clone()));
+    }
+
+    pub fn release(&mut self, name: &str) {
+        if let Some(i) = self.savepoints.iter().rposition(|(n, _)| n == name) {
+            self.savepoints.truncate(i);
+        }
+    }
+
+    pub fn rollback_to(&mut self, name: &str) {
+        if let Some(i) = self.savepoints.iter().rposition(|(n, _)| n == name) {
+            self.savepoints.truncate(i + 1);
+            self.current = self.savepoints[i].1.clone();
+        }
+    }
 }
 
 /// Maximum nesting of referential actions (module docs).
@@ -162,20 +220,50 @@ pub fn after_delete(ex: &mut Executor, td: &TableDesc, old_row: &[Datum]) -> Res
 
 /// Execute and clear `ex.cx.stmt.pending_fk` (module docs).
 pub fn run_pending(ex: &mut Executor) -> Result<()> {
-    let pending = std::mem::take(&mut ex.cx.stmt.pending_fk);
-    for check in pending {
-        match check {
-            PendingFkCheck::Child { fk, key } => {
-                let (fk_td, fk_desc) = find_fk(ex, fk)?;
-                check_child_key(ex, &fk_td, &fk_desc, &key)?;
-            }
-            PendingFkCheck::ParentGone { fk, old_key } => {
-                let (fk_td, fk_desc) = find_fk(ex, fk)?;
-                check_parent_gone(ex, &fk_td, &fk_desc, &old_key)?;
-            }
-        }
+    run_pending_from(ex, 0)
+}
+
+/// [`run_pending`] for the checks queued after the first `mark`.
+pub(crate) fn run_pending_from(ex: &mut Executor, mark: usize) -> Result<()> {
+    if ex.cx.stmt.pending_fk.len() <= mark {
+        return Ok(());
+    }
+    for check in ex.cx.stmt.pending_fk.split_off(mark) {
+        run_check(ex, check)?;
     }
     Ok(())
+}
+
+/// Run the deferred checks that are now immediate, or every one of them at COMMIT.
+pub fn run_deferred(cx: &mut ExecContext, at_commit: bool) -> Result<()> {
+    if at_commit {
+        cx.stmt.deferred.set_mode(None, false);
+    }
+    let queue = std::mem::take(&mut cx.stmt.deferred.queue);
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    for check in queue {
+        run_check(&mut ex, check)?;
+    }
+    Ok(())
+}
+
+/// Run one queued check now, or park it when its constraint is deferred.
+fn run_check(ex: &mut Executor, check: PendingFkCheck) -> Result<()> {
+    let (PendingFkCheck::Child { fk, .. } | PendingFkCheck::ParentGone { fk, .. }) = &check;
+    // A constraint dropped since the check was queued has nothing left to enforce.
+    if ex.cx.se.env.snapshot().constraint(*fk).is_none() {
+        return Ok(());
+    }
+    let (fk_td, fk_desc) = find_fk(ex, *fk)?;
+    if ex.cx.stmt.deferred.is_deferred(&fk_desc) {
+        ex.cx.stmt.deferred.queue.push(check);
+        return Ok(());
+    }
+    match check {
+        PendingFkCheck::Child { key, .. } => check_child_key(ex, &fk_td, &fk_desc, &key),
+        PendingFkCheck::ParentGone { old_key, .. } => check_parent_gone(ex, &fk_td, &fk_desc, &old_key),
+    }
 }
 
 /// Validate an existing foreign key against all rows of `table` (module docs).
@@ -437,6 +525,10 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     if present {
         Ok(())
     } else {
+        // The row that queued the check may be gone again (deleted or re-keyed before it ran).
+        if find_referencing(ex, fk_td, fk, key, 1)?.is_empty() {
+            return Ok(());
+        }
         Err(missing_parent_error(ex, fk_td, fk, key)?)
     }
 }

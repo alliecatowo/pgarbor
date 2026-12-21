@@ -184,6 +184,7 @@ fn build_session(
         portals: PortalStore::default(),
         rng: Cell::new(seed),
         pending_notices: Vec::new(),
+        deferred: Default::default(),
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
         pipelining: false,

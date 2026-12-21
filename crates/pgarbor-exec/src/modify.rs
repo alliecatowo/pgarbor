@@ -15,7 +15,8 @@
 //!      wins, PG semantics); `dml_update::update_one` (policy from [`epq_policy`]); `Some(new)` => count + keep
 //!      `new` (+ the input's extra FROM columns for RETURNING).
 //!    * `Delete`: same with `dml_delete::delete_one`; the kept image is the deleted row.
-//! 4. After the last row: `fk::run_pending(ex)` (end-of-statement foreign-key checks); then, if
+//! 4. After the last row (`PlanStream::fetch` runs the foreign-key checks once every node of the
+//!    statement, modifying CTEs included, is done); then, if
 //!    `returning` is non-empty, evaluate the RETURNING expressions for every kept row over the
 //!    RETURNING INPUT ROW = `kept image (ncols) ++ input[returning_extra_from..]` (see plan.rs) and
 //!    queue the result rows; `rows_affected` = number of rows inserted/updated/deleted (rows skipped by
@@ -272,8 +273,6 @@ impl ModifyTableOp {
             count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
         }
 
-        // End-of-statement foreign-key checks run before any RETURNING row is released.
-        fk::run_pending(ex)?;
         for row in &kept {
             ex.tick(&mut ticks)?;
             let out = eval::eval_exprs(ex, &self.returning, row)?;

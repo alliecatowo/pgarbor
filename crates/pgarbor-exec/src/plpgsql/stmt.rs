@@ -73,6 +73,7 @@ impl Interp {
             return r;
         };
         // EXCEPTION clause: run the body in a subtransaction.
+        let (fk_mark, deferred_mark) = (cx.stmt.pending_fk.len(), cx.stmt.deferred.queue.len());
         let token = cx.txn.subxact_begin()?;
         let saved_env = cx.se.env.clone();
         // Settings, the role among them, roll back with the subtransaction.
@@ -91,7 +92,9 @@ impl Interp {
                 cx.se.guc.pop_nest()?;
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
-                cx.stmt.pending_fk.clear();
+                // Drop only what the block queued; the calling statement's checks stay.
+                cx.stmt.pending_fk.truncate(fk_mark);
+                cx.stmt.deferred.queue.truncate(deferred_mark);
                 let Some(h) = handlers.iter().find(|h| h.conditions.iter().any(|c| condition_matches(c, &err))) else {
                     return Err(err);
                 };

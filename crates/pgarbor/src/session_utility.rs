@@ -638,6 +638,7 @@ impl Session {
             S::Execute(e) => self.exec_sql_execute(e)?,
             S::Deallocate(n) => self.exec_sql_deallocate(n.as_deref())?,
             S::Transaction(t) => self.exec_transaction_stmt(t)?,
+            S::SetConstraints { constraints, deferred } => self.exec_set_constraints(constraints.as_deref(), *deferred)?,
             _ => return Ok(None),
         };
         Ok(Some(r))

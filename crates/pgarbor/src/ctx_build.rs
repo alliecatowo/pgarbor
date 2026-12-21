@@ -248,6 +248,18 @@ impl Session {
         done
     }
 
+    /// Run the deferred foreign-key checks that are due (all of them `at_commit`), against a
+    /// fresh statement snapshot.
+    pub(crate) fn run_deferred_checks(&mut self, at_commit: bool) -> Result<()> {
+        if self.deferred.current.queue.is_empty() {
+            return Ok(());
+        }
+        self.live_txn()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        self.run_exec("SELECT", &env, Vec::new(), Vec::new(), |cx| pgarbor_exec::fk::run_deferred(cx, at_commit))?;
+        Ok(())
+    }
+
     fn run_exec<R>(
         &mut self,
         command: &'static str,
@@ -263,7 +275,7 @@ impl Session {
         let database_name = self.database_name().to_string();
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -282,7 +294,10 @@ impl Session {
             se.param_types = param_types;
 
             let mut cx = ExecContext::new(&mut kv, se);
-            let result = match f(&mut cx) {
+            cx.stmt.deferred = std::mem::take(&mut deferred.current);
+            let result = f(&mut cx);
+            deferred.current = std::mem::take(&mut cx.stmt.deferred);
+            let result = match result {
                 Ok(r) => r,
                 Err(e) => {
                     // Notices raised before the error (e.g. RAISE NOTICE in a function) are still sent.

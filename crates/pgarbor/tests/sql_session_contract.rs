@@ -84,7 +84,8 @@ fn unique_nulls_and_mixed_integer_join() {
     s.simple_query("CREATE TABLE t(id int unique); INSERT INTO t VALUES (NULL),(NULL),(1)").expect("NULL distinct");
     let out = s.simple_query("SELECT a.id FROM t a JOIN t b ON a.id::bigint = b.id WHERE a.id IS NOT NULL").expect("cross-type join");
     assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Int4(1)]]));
-    assert_eq!(s.simple_query("SET CONSTRAINTS ALL DEFERRED").unwrap_err().sqlstate.code(), "0A000");
+    let out = s.simple_query("SET CONSTRAINTS ALL DEFERRED").expect("accepted outside a block");
+    assert_eq!(out[0].notices[0].sqlstate.code(), "25P01");
 }
 
 #[test]
