@@ -81,6 +81,9 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
 pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
     let f = crate::plfunc::lookup(cx, c.procedure)?;
+    crate::perm::require_function_privilege(&cx.se, &f)?;
+    // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
+    let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {
@@ -102,7 +105,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
             (if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() }, ty)
         })
         .collect();
-    let values: Vec<Datum> = match f.language {
+    let values: Vec<Datum> = crate::plfunc::with_function_context(cx, &f, |cx| Ok(match f.language {
         crate::plfunc::LANG_PLPGSQL => crate::plpgsql::call_procedure(cx, &f, args, arg_types.clone(), nonatomic)?,
         crate::plfunc::LANG_SQL => {
             let in_args: Vec<Datum> = f
@@ -136,7 +139,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
             }
         }
         _ => return Err(PgError::unimplemented("EXE-39", "CALL of a procedure in this language")),
-    };
+    }))?;
     if outs.is_empty() {
         return Ok(ExecResult::command("CALL"));
     }
@@ -416,6 +419,19 @@ mod tests {
         assert_eq!(core_lock_mode(LockMode::AccessShare), CoreLockMode::AccessShare);
         assert_eq!(core_lock_mode(LockMode::ShareRowExclusive), CoreLockMode::ShareRowExclusive);
         assert_eq!(core_lock_mode(LockMode::AccessExclusive), CoreLockMode::AccessExclusive);
+    }
+
+    #[test]
+    fn call_consumes_nonatomic_mode_even_when_lookup_fails() {
+        let mut txn = MemTxn::new();
+        let cell = Cell::new(1u64);
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &cell, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        cx.stmt.nonatomic = true;
+        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new() };
+        assert!(exec_call(&mut cx, &call).is_err());
+        assert!(!cx.stmt.nonatomic);
     }
 
     #[test]
