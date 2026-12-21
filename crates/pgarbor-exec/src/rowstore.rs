@@ -273,11 +273,13 @@ pub struct HeapCursor {
     exhausted: bool,
     /// [`HeapCursor::for_query`].
     query: bool,
+    /// Last rowid of the scan ([`HeapCursor::seek`]); `None` = end of the table.
+    last_rowid: Option<u64>,
 }
 
 impl HeapCursor {
     pub fn new(relid: Oid) -> HeapCursor {
-        HeapCursor { relid, last_key: None, buf: VecDeque::new(), exhausted: false, query: false }
+        HeapCursor { relid, last_key: None, buf: VecDeque::new(), exhausted: false, query: false, last_rowid: None }
     }
 
     /// A query's scan: reads through the statement's read view (`StmtState::view`), unlike
@@ -286,8 +288,24 @@ impl HeapCursor {
         HeapCursor { query: true, ..HeapCursor::new(relid) }
     }
 
+    /// Continue with the rows `lo..=hi`.
+    pub fn seek(&mut self, lo: u64, hi: u64) {
+        self.reset();
+        self.last_key = lo.checked_sub(1).map(|before| row_key(self.relid, before).to_vec());
+        self.last_rowid = Some(hi);
+    }
+
+    /// Rowid of the next row, without decoding or consuming it.
+    pub fn first_rowid(&mut self, ex: &Executor) -> Result<Option<u64>> {
+        if self.buf.is_empty() && !self.exhausted {
+            self.refill(ex)?;
+        }
+        Ok(self.buf.front().map(|(rowid, _)| *rowid))
+    }
+
     /// Restart from the first row.
     pub fn reset(&mut self) {
+        self.last_rowid = None;
         self.last_key = None;
         self.buf.clear();
         self.exhausted = false;
@@ -314,33 +332,41 @@ impl HeapCursor {
             if self.exhausted {
                 return Ok(None);
             }
-            ex.check_interrupts()?;
-            let prefix = self.relid.to_be_bytes();
-            let next = self.relid.checked_add(1).map(|r| r.to_be_bytes());
-            let upper: Bound<&[u8]> = match &next {
-                Some(b) => Bound::Excluded(&b[..]),
-                None => Bound::Unbounded,
-            };
-            let batch = {
-                let lower: Bound<&[u8]> = match &self.last_key {
-                    Some(k) => Bound::Excluded(k.as_slice()),
-                    None => Bound::Included(&prefix[..]),
-                };
-                match ex.cx.stmt.view.as_ref().filter(|_| self.query) {
-                    Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH)?,
-                    None => kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?,
-                }
-            };
-            let n = batch.len();
-            for (k, v) in batch {
-                let rowid = rowid_of_key(&k)?;
-                self.buf.push_back((rowid, v));
-                self.last_key = Some(k);
-            }
-            if n < SCAN_BATCH {
-                self.exhausted = true;
-            }
+            self.refill(ex)?;
         }
+    }
+
+    /// Fetch the next batch into `buf`.
+    fn refill(&mut self, ex: &Executor) -> Result<()> {
+        ex.check_interrupts()?;
+        let prefix = self.relid.to_be_bytes();
+        let next = self.relid.checked_add(1).map(|r| r.to_be_bytes());
+        let last = self.last_rowid.map(|rowid| row_key(self.relid, rowid));
+        let upper: Bound<&[u8]> = match (&last, &next) {
+            (Some(k), _) => Bound::Included(&k[..]),
+            (None, Some(b)) => Bound::Excluded(&b[..]),
+            (None, None) => Bound::Unbounded,
+        };
+        let batch = {
+            let lower: Bound<&[u8]> = match &self.last_key {
+                Some(k) => Bound::Excluded(k.as_slice()),
+                None => Bound::Included(&prefix[..]),
+            };
+            match ex.cx.stmt.view.as_ref().filter(|_| self.query) {
+                Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH)?,
+                None => kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?,
+            }
+        };
+        let n = batch.len();
+        for (k, v) in batch {
+            let rowid = rowid_of_key(&k)?;
+            self.buf.push_back((rowid, v));
+            self.last_key = Some(k);
+        }
+        if n < SCAN_BATCH {
+            self.exhausted = true;
+        }
+        Ok(())
     }
 }
 

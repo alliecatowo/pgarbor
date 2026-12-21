@@ -76,13 +76,13 @@
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
+use crate::index_am;
 use crate::model::*;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, ProcKind};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
-use std::sync::OnceLock;
 
 // ---------------------------------------------------------------- small text helpers
 
@@ -309,87 +309,10 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
     Ok(())
 }
 
-struct OpcRow {
-    oid: Oid,
-    method: Oid,
-    name: String,
-    namespace: Oid,
-    intype: Oid,
-    default: bool,
-}
-
-fn opclass_rows() -> &'static [OpcRow] {
-    static ROWS: OnceLock<Vec<OpcRow>> = OnceLock::new();
-    ROWS.get_or_init(|| {
-        builtin::OPCLASSES
-            .rows
-            .iter()
-            .filter_map(|r| {
-                let get = |i: usize| r.get(i).copied().flatten();
-                Some(OpcRow {
-                    oid: get(0)?.parse().ok()?,
-                    method: get(1)?.parse().ok()?,
-                    name: get(2)?.to_string(),
-                    namespace: get(3)?.parse().ok()?,
-                    intype: get(6)?.parse().ok()?,
-                    default: get(7)? == "t",
-                })
-            })
-            .collect()
-    })
-}
-
-/// PG `GetDefaultOpClass` over the builtin operator classes.
-fn default_opclass(env: &CatalogEnv, type_oid: Oid, method: Oid) -> Option<Oid> {
-    let mut t = type_oid;
-    let mut info = env.type_info(t);
-    for _ in 0..8 {
-        let next = match &info {
-            Some(i) if i.typtype == b'd' && i.basetype != 0 => i.basetype,
-            _ => break,
-        };
-        t = next;
-        info = env.type_info(t);
-    }
-    let rows = opclass_rows();
-    let find = |intype: Oid| rows.iter().find(|r| r.method == method && r.default && r.intype == intype).map(|r| r.oid);
-    if let Some(o) = find(t) {
-        return Some(o);
-    }
-    // binary-coercible input types
-    let coerced = match t {
-        1043 => Some(25), // varchar -> text
-        650 => Some(869), // cidr -> inet
-        _ => None,
-    };
-    if let Some(c) = coerced {
-        if let Some(o) = find(c) {
-            return Some(o);
-        }
-    }
-    // polymorphic default classes
-    let info = info?;
-    let poly: Oid = if info.category == b'A' {
-        2277 // anyarray
-    } else {
-        match info.typtype {
-            b'e' => 3500, // anyenum
-            b'c' => 2249, // record
-            b'r' => 3831, // anyrange
-            b'm' => 4537, // anymultirange
-            _ => return None,
-        }
-    };
-    find(poly)
-}
-
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
-fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, buf: &mut String) -> Result<()> {
-    let row = opclass_rows()
-        .iter()
-        .find(|r| r.oid == opclass)
-        .ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
-    if default_opclass(env, keytype, row.method) == Some(opclass) {
+fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
+    let row = index_am::builtin_opclass(opclass).ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
+    if index_am::default_opclass(env, keytype, method) == Some(opclass) {
         return Ok(());
     }
     buf.push(' ');
@@ -398,7 +321,7 @@ fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, buf: &mut String
         buf.push_str(&quote_identifier(&namespace_name(env, row.namespace)?)?);
         buf.push('.');
     }
-    buf.push_str(&quote_identifier(&row.name)?);
+    buf.push_str(&quote_identifier(row.name)?);
     Ok(())
 }
 
@@ -494,7 +417,7 @@ fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> 
                 buf.push_str(" COLLATE ");
                 buf.push_str(&collation_name(env, key.collation)?);
             }
-            append_opclass(env, key.opclass, keycoltype, &mut buf)?;
+            append_opclass(env, key.opclass, keycoltype, idx.method, &mut buf)?;
             if idx.method == IndexMethod::Btree {
                 if key.descending {
                     buf.push_str(" DESC");
@@ -1109,10 +1032,13 @@ mod tests {
     fn default_opclasses() {
         let env = CatalogEnv::with_default_path(crate::snapshot::CatalogSnapshot::builtin_only().unwrap());
         // int4_ops (1978) is the default btree class for integer; text_pattern_ops is not for text.
-        assert_eq!(default_opclass(&env, 23, 403), Some(1978));
-        assert_eq!(default_opclass(&env, 1043, 403), default_opclass(&env, 25, 403));
+        assert_eq!(index_am::default_opclass(&env, 23, IndexMethod::Btree), Some(1978));
+        assert_eq!(
+            index_am::default_opclass(&env, 1043, IndexMethod::Btree),
+            index_am::default_opclass(&env, 25, IndexMethod::Btree)
+        );
         let mut s = String::new();
-        append_opclass(&env, 1978, 23, &mut s).unwrap();
+        append_opclass(&env, 1978, 23, IndexMethod::Btree, &mut s).unwrap();
         assert_eq!(s, "");
     }
 
