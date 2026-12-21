@@ -13,7 +13,6 @@ for family in "$@"; do
   args+=("--family=$family")
 done
 tools="$PWD/target/worker-tools"
-export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 if [[ -f $tools/run ]]; then
   build=(bash "$tools/run" cargo)
   runner=(bash "$tools/harness-python/launch")
@@ -27,6 +26,7 @@ else
   [[ $dest == /* ]] || dest="$PWD/$dest"
   export CARGO_TARGET_DIR="$dest"
 fi
+bash scripts/clean-builds.sh 2>/dev/null || true
 "${build[@]}" build --quiet --locked --offline -p pgarbor-cli --example embedded_case
 mkdir -p target/checks
 out=$(mktemp -d "$PWD/target/checks/run.XXXXXXXX")
