@@ -1,55 +1,56 @@
 //! Static field types of anonymous `record` values.
 //!
-//! As in PostgreSQL, the typmod of a `record` type identifies the row descriptor, so the field types
-//! follow the expression through subqueries, grouping, DISTINCT and set operations. The typmod is a
-//! hash of the descriptor (next free number on collision), so a shape almost always gets the same
-//! number in every process, and a number that was never registered means "field types unknown".
-use std::collections::hash_map::DefaultHasher;
+//! A typmod identifies an interned descriptor within this process. IDs are never recycled because
+//! a prepared expression can retain a typmod without retaining the descriptor itself.
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, RwLock};
+
+use pgarbor_common::{PgError, Result, SqlState};
 
 use crate::{oids, TypeId};
 
-static SHAPES: LazyLock<RwLock<HashMap<i32, Arc<[TypeId]>>>> = LazyLock::new(Default::default);
+// Count both descriptors and fields so wide rows cannot bypass the memory bound.
+const MAX_SHAPE_ENTRIES: usize = 1 << 20;
 
-/// The `record` type with these field types. Field typmods are dropped (they do not affect
-/// comparison), except a nested record's, which names its own descriptor.
-pub fn record_type(fields: impl IntoIterator<Item = TypeId>) -> TypeId {
-    let fields: Arc<[TypeId]> = fields
-        .into_iter()
-        .map(|t| match t.oid {
-            oids::RECORD => t,
-            oids::UNKNOWN => TypeId::TEXT,
-            oid => TypeId::new(oid, -1),
-        })
-        .collect();
-    let mut hasher = DefaultHasher::new();
-    fields.hash(&mut hasher);
-    let start = (hasher.finish() & i32::MAX as u64) as i32;
-    match intern(start, fields) {
-        Some(typmod) => TypeId::new(oids::RECORD, typmod),
-        None => TypeId::RECORD,
-    }
+#[derive(Default)]
+struct Shapes {
+    ids: HashMap<Arc<[TypeId]>, i32>,
+    fields: Vec<Arc<[TypeId]>>,
+    entries: usize,
 }
 
-/// The number of `fields`, looking from `start`. Nearly every call finds it under the read lock.
-fn intern(start: i32, fields: Arc<[TypeId]>) -> Option<i32> {
-    let mut typmod = start;
-    {
-        let shapes = SHAPES.read().ok()?;
-        while let Some(known) = shapes.get(&typmod) {
-            if *known == fields {
-                return Some(typmod);
-            }
-            typmod = typmod.checked_add(1).unwrap_or(0);
+static SHAPES: LazyLock<RwLock<Shapes>> = LazyLock::new(Default::default);
+
+/// Intern resolved field types. Field typmods do not affect comparison, except the typmod of a
+/// nested record, which identifies its descriptor.
+pub fn record_type(fields: impl IntoIterator<Item = TypeId>) -> Result<TypeId> {
+    let fields: Arc<[TypeId]> = fields
+        .into_iter()
+        .map(|ty| if ty.oid == oids::RECORD { ty } else { TypeId::of(ty.oid) })
+        .collect();
+    if fields.iter().any(|ty| ty.oid == oids::UNKNOWN) {
+        return Ok(TypeId::RECORD);
+    }
+    let mut shapes = SHAPES.write().map_err(|_| PgError::internal("record descriptor registry is poisoned"))?;
+    let typmod = shapes.intern(fields)?;
+    Ok(TypeId::new(oids::RECORD, typmod))
+}
+
+impl Shapes {
+    fn intern(&mut self, fields: Arc<[TypeId]>) -> Result<i32> {
+        if let Some(&typmod) = self.ids.get(&fields) {
+            return Ok(typmod);
         }
+        let remaining = MAX_SHAPE_ENTRIES - self.entries;
+        if fields.len() >= remaining {
+            return Err(PgError::unimplemented("TYP-50", "registering more anonymous record descriptors"));
+        }
+        let typmod = self.fields.len() as i32;
+        self.entries += fields.len() + 1;
+        self.ids.insert(fields.clone(), typmod);
+        self.fields.push(fields);
+        Ok(typmod)
     }
-    let mut shapes = SHAPES.write().ok()?;
-    while *shapes.entry(typmod).or_insert_with(|| fields.clone()) != fields {
-        typmod = typmod.checked_add(1).unwrap_or(0);
-    }
-    Some(typmod)
 }
 
 /// Field types of an anonymous record type, when its shape is known.
@@ -57,7 +58,11 @@ pub fn field_types(ty: TypeId) -> Option<Arc<[TypeId]>> {
     if ty.oid != oids::RECORD || ty.typmod < 0 {
         return None;
     }
-    SHAPES.read().ok()?.get(&ty.typmod).cloned()
+    SHAPES.read().ok()?.fields.get(ty.typmod as usize).cloned()
+}
+
+pub(crate) fn field_count_mismatch() -> PgError {
+    PgError::new(SqlState::DATATYPE_MISMATCH, "record value does not match its column count")
 }
 
 #[cfg(test)]
@@ -65,12 +70,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colliding_shapes_get_distinct_numbers() {
-        let a: Arc<[TypeId]> = vec![TypeId::INT4].into();
-        let b: Arc<[TypeId]> = vec![TypeId::INT8].into();
-        let first = intern(i32::MAX, a.clone());
-        let second = intern(i32::MAX, b.clone());
-        assert_ne!(first, second);
-        assert_eq!((intern(i32::MAX, a), intern(i32::MAX, b)), (first, second));
+    fn intern_reuses_exact_descriptors_and_preserves_nested_shapes() {
+        let narrow = record_type([TypeId::INT4]).unwrap();
+        let wide = record_type([TypeId::INT8]).unwrap();
+        assert_ne!(narrow, wide);
+        assert_eq!(narrow, record_type([TypeId::INT4]).unwrap());
+        let nested = record_type([wide]).unwrap();
+        assert_eq!(field_types(nested).as_deref(), Some([wide].as_slice()));
+    }
+
+    #[test]
+    fn full_registry_keeps_existing_ids() {
+        let mut shapes = Shapes { entries: MAX_SHAPE_ENTRIES - 2, ..Shapes::default() };
+        let fields: Arc<[TypeId]> = vec![TypeId::INT4].into();
+        let typmod = shapes.intern(fields.clone()).unwrap();
+        assert!(shapes.intern(vec![TypeId::INT8].into()).is_err());
+        assert_eq!(shapes.intern(fields).unwrap(), typmod);
     }
 }

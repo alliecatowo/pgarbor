@@ -127,7 +127,7 @@ pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut
 
 fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
     if types.len() != fields.len() {
-        return Err(PgError::internal("record value does not match its column types"));
+        return Err(anon_record::field_count_mismatch());
     }
     for (ty, v) in types.iter().zip(fields) {
         encode_value(env, &KeyColumn::asc(*ty), v, out)?;
@@ -385,14 +385,14 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
 }
 
 fn put_array(env: &dyn TypeEnv, a: &Array, type_elem: Oid, out: &mut Vec<u8>) -> Result<()> {
-    let elem = if a.elem != 0 { a.elem } else { type_elem };
+    // Comparison uses the element type of the key column, including for array fields in records.
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, elem, item, out)?;
+            encode_body(env, type_elem, item, out)?;
         }
     }
     out.push(0x01);
@@ -484,6 +484,26 @@ mod tests {
     use crate::numeric::bigdecimal::BigDecimal;
     use proptest::prelude::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn shaped_record_array_key_uses_declared_element_comparison() {
+        let ty = anon_record::record_type([TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
+        let key = |value: &str| {
+            let array = Array::from_vec(oids::TEXT, vec![Datum::text(value)]);
+            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
+        };
+        assert_eq!(key("x "), key("x"));
+    }
+
+    #[test]
+    fn shaped_record_rejects_incompatible_fields_without_appending_a_partial_key() {
+        let ty = anon_record::record_type([TypeId::INT4, TypeId::INT4]).unwrap();
+        let mut out = vec![42];
+        for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int8(2)]] {
+            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());
+            assert_eq!(out, [42]);
+        }
+    }
 
     fn env() -> &'static dyn TypeEnv {
         registry::builtin_env()

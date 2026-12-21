@@ -109,3 +109,20 @@ fn anonymous_record_fields_keep_their_declared_types() {
         assert!(s.simple_query(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn whole_row_keys_follow_the_range_output_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM
+               (SELECT label, b.id, a.id AS a_id
+                FROM (VALUES (1,'x'::char(3)),(1,'x'::char(3)),(2,'y'::char(3))) a(id,label)
+                JOIN (VALUES (1),(2)) b(id) ON a.id = b.id) q
+             GROUP BY q ORDER BY count(*)"
+        ),
+        vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)]]
+    );
+}

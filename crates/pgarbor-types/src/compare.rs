@@ -380,18 +380,19 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         return Ok(Ordering::Equal);
     }
     if let Kind::Anonymous(types) = kind {
-        if types.len() == x.len() && x.len() == y.len() {
-            for ((ty, a), b) in types.iter().zip(x).zip(y) {
-                if a.is_null() && b.is_null() {
-                    continue;
-                }
-                let o = cmp_nullable(env, &classify_type(env, *ty)?, a, b, eq)?;
-                if o != Ordering::Equal {
-                    return Ok(o);
-                }
-            }
-            return Ok(Ordering::Equal);
+        if types.len() != x.len() || types.len() != y.len() {
+            return Err(anon_record::field_count_mismatch());
         }
+        for ((ty, a), b) in types.iter().zip(x).zip(y) {
+            if a.is_null() && b.is_null() {
+                continue;
+            }
+            let o = cmp_nullable(env, &classify_type(env, *ty)?, a, b, eq)?;
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+        }
+        return Ok(Ordering::Equal);
     }
     if x.len() != y.len() {
         return Err(PgError::new(
@@ -607,6 +608,19 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
                     hash_nullable(env, &k, v, state)?;
                 }
             }
+            Kind::Anonymous(types) => {
+                if types.len() != vals.len() {
+                    return Err(anon_record::field_count_mismatch());
+                }
+                state.write_usize(vals.len());
+                for (ty, v) in types.iter().zip(vals) {
+                    if v.is_null() {
+                        state.write_u8(0);
+                    } else {
+                        hash_nullable(env, &classify_type(env, *ty)?, v, state)?;
+                    }
+                }
+            }
             Kind::Record => {
                 state.write_usize(vals.len());
                 for v in vals {
@@ -807,6 +821,18 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn shaped_record_hash_agrees_with_equality() {
+        let inner = anon_record::record_type([TypeId::of(oids::BPCHAR), TypeId::INT4]).unwrap();
+        let ty = anon_record::record_type([inner, TypeId::INT4]).unwrap();
+        let record = |text: &str| {
+            Datum::Record(vec![Datum::Record(vec![Datum::text(text), Datum::Null]), Datum::Int4(7)])
+        };
+        let (a, b) = (record("a"), record("a  "));
+        assert!(not_distinct(env(), ty, &a, &b).unwrap());
+        assert_eq!(h(ty, &a), h(ty, &b));
     }
 
     #[test]

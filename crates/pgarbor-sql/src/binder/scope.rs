@@ -729,7 +729,7 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = match whole_row_type(b, entry, pos)? {
-            TypeId::RECORD => record_type(item.columns.iter().filter(|c| !c.dropped).map(|c| c.expr.ty)),
+            TypeId::RECORD => record_type(entry.columns.iter().map(|c| c.ty))?,
             ty => ty,
         };
         let (expr, origin) = match &entry.kind {

@@ -8,9 +8,8 @@
 //! `Right`/`Full` unmatched output). Hash table: `HashMap<Vec<u8>, Vec<usize>>` from the key bytes to
 //! indexes into `Vec<InnerEntry{row, matched: bool}>`, where the key bytes are
 //! `keycodec::encode_key_vec(env, [KeyColumn::asc(ty_i)], key values)` (equal SQL values <=> equal
-//! bytes by the keycodec contract, so no separate hash/eq callbacks are needed). `outer_keys[i].ty`
-//! and `inner_keys[i].ty` must be identical (the planner inserts casts); if not, XX000
-//! `hash join key types differ`.
+//! bytes by the keycodec contract, so no separate hash/eq callbacks are needed). The planner
+//! supplies matching key type OIDs. Anonymous records require a shared field descriptor.
 //!
 //! ## Probe, per outer row `o`
 //! Evaluate `outer_keys` over `o`. NULL key (any column) -> no match. Candidates = the bucket; for each
@@ -98,7 +97,8 @@ struct HashJoinOp {
 impl HashJoinOp {
     /// Validate the key lists and build the operator. Key types are compared by type OID: keycodec
     /// encodes values by OID only, so a typmod difference (`numeric(10,2)` vs `numeric(12,2)`) cannot
-    /// change the key bytes. Callers pass `outer_keys`/`inner_keys` in matching order.
+    /// change the key bytes for scalar keys. A shaped record key uses the same descriptor on both
+    /// sides, independent of which input the planner chooses to build.
     #[allow(clippy::too_many_arguments)]
     fn new(
         join_type: JoinType,
@@ -118,11 +118,14 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
-            // Records whose shapes are both known and differ would encode differently.
-            if field_types(o.ty).zip(field_types(i.ty)).is_some_and(|(a, b)| a != b) {
-                return Err(PgError::unimplemented("EXE-17", "joining records of different column types"));
-            }
-            key_cols.push(KeyColumn::asc(o.ty));
+            let ty = match (field_types(o.ty), field_types(i.ty)) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(PgError::unimplemented("EXE-17", "joining records of different column types"));
+                }
+                (None, Some(_)) => i.ty,
+                _ => o.ty,
+            };
+            key_cols.push(KeyColumn::asc(ty));
         }
         Ok(HashJoinOp {
             join_type,
@@ -431,6 +434,27 @@ mod tests {
 
     fn cat(a: Row, b: Row) -> Row {
         concat(&a, &b)
+    }
+
+    #[test]
+    fn record_key_uses_the_known_descriptor_on_either_side() -> Result<()> {
+        let shaped = pgarbor_types::anon_record::record_type([TypeId::INT4, TypeId::INT4])?;
+        let matching = vec![Datum::Record(vec![Datum::Int4(1), Datum::Null])];
+        let other = vec![Datum::Record(vec![Datum::Int4(2), Datum::Null])];
+        for (outer, inner) in [(shaped, TypeId::RECORD), (TypeId::RECORD, shaped)] {
+            let mut op = HashJoinOp::new(
+                JoinType::Inner,
+                src(vec![matching.clone(), other.clone(), vec![Datum::Null]]),
+                src(vec![matching.clone(), vec![Datum::Null]]),
+                vec![BoundExpr::input_ref(0, outer)],
+                vec![BoundExpr::input_ref(0, inner)],
+                None,
+                1,
+                1,
+            )?;
+            assert_eq!(with_executor(|ex| drain(&mut op, ex))?, vec![cat(matching.clone(), matching.clone())]);
+        }
+        Ok(())
     }
 
     #[test]
