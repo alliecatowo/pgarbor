@@ -475,6 +475,74 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_common::SqlState;
+
+    #[test]
+    fn catalog_aggregate_overloads_and_transactional_drop() -> Result<()> {
+        use pgarbor_types::Datum;
+
+        let db = crate::database::Database::in_memory()?;
+        let mut session = db.session("main", crate::types::SessionOptions::default())?;
+        session.simple_query(
+            "CREATE FUNCTION my_add(bigint, integer) RETURNS bigint LANGUAGE sql IMMUTABLE
+                AS 'SELECT coalesce($1, 0) + $2';
+             CREATE AGGREGATE myavg(integer) (SFUNC = my_add, STYPE = bigint, INITCOND = '0');
+             CREATE AGGREGATE myavg(bigint) (SFUNC = int8pl, STYPE = bigint, INITCOND = '10')",
+        )?;
+        let integers = "SELECT myavg(x) FROM (VALUES (1), (2), (3)) AS v(x)";
+        assert_eq!(session.query(integers, &[])?.rows(), &[vec![Datum::Int8(6)]]);
+        session.simple_query("BEGIN; DROP AGGREGATE myavg(integer)")?;
+        assert_eq!(session.query(integers, &[])?.rows(), &[vec![Datum::Int8(16)]]);
+        session.simple_query("ROLLBACK")?;
+        assert_eq!(session.query(integers, &[])?.rows(), &[vec![Datum::Int8(6)]]);
+        session.simple_query("DROP AGGREGATE myavg(bigint)")?;
+        session.simple_query("BEGIN; DROP AGGREGATE myavg(integer); COMMIT")?;
+        assert_eq!(session.query(integers, &[]).unwrap_err().sqlstate, SqlState::UNDEFINED_FUNCTION);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_aggregate_transition_and_final_null_semantics() -> Result<()> {
+        use pgarbor_types::Datum;
+
+        let db = crate::database::Database::in_memory()?;
+        let mut session = db.session("main", crate::types::SessionOptions::default())?;
+        session.simple_query(
+            "CREATE FUNCTION resetting_step(bigint, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT
+                AS 'SELECT CASE WHEN $2 = 2 THEN NULL ELSE $1 + $2 END';
+             CREATE FUNCTION finish_total(bigint, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE
+                AS 'SELECT coalesce($1, -1) + coalesce($2, 0)';
+             CREATE AGGREGATE resetting_total(bigint)
+                (SFUNC = resetting_step, STYPE = bigint, FINALFUNC = finish_total, FINALFUNC_EXTRA);
+             CREATE FUNCTION count_input(bigint, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE
+                AS 'SELECT coalesce($1, 0) + coalesce($2, 10)';
+             CREATE AGGREGATE count_nulls(bigint) (SFUNC = count_input, STYPE = bigint)",
+        )?;
+        let result = session.query(
+            "SELECT resetting_total(x ORDER BY ord), count_nulls(x),
+                    resetting_total(x) FILTER (WHERE false)
+               FROM (VALUES (1, NULL::bigint), (2, 7), (3, 2), (4, 9)) AS v(ord, x)",
+            &[],
+        )?;
+        assert_eq!(result.rows(), &[vec![Datum::Int8(-1), Datum::Int8(28), Datum::Int8(-1)]]);
+        let result = session.query(
+            "SELECT resetting_total(x), count_nulls(x) FROM (VALUES (NULL::bigint), (7)) AS v(x)",
+            &[],
+        )?;
+        assert_eq!(result.rows(), &[vec![Datum::Int8(7), Datum::Int8(17)]]);
+        let empty = session.query(
+            "SELECT resetting_total(x), count_nulls(x)
+               FROM (VALUES (7::bigint)) AS v(x) WHERE false",
+            &[],
+        )?;
+        assert_eq!(empty.rows(), &[vec![Datum::Int8(-1), Datum::Null]]);
+        assert_eq!(
+            session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])
+                .unwrap_err().sqlstate,
+            SqlState::FEATURE_NOT_SUPPORTED,
+        );
+        Ok(())
+    }
 
     #[test]
     fn command_names_for_read_only_errors() {

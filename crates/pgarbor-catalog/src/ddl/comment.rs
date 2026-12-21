@@ -270,6 +270,15 @@ impl<'a> CatalogTxn<'a> {
             self.alter_database_owner(&name, new_owner)?;
         }
 
+        let configs: Vec<_> = self.data().ext.values().filter_map(|obj| match obj {
+            ExtObject::TsConfig(c) if old_roles.contains(&c.owner) => Some(c.clone()),
+            _ => None,
+        }).collect();
+        for mut config in configs {
+            config.owner = new_owner;
+            self.put_ext(ExtObject::TsConfig(config))?;
+        }
+
         // 5. ACL entries that name an old role (as grantee or grantor) are rewritten.
         self.rewrite_acls_for_reassign(old_roles, new_owner)
     }

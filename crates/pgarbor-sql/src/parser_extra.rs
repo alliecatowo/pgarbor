@@ -53,7 +53,7 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
     if ext::is_ext_statement(tokens) {
         return Ok(true);
     }
-    Ok((route(&head_words(tokens)).is_some() && !ts_config_ungrammatical(tokens))
+    Ok(route(&head_words(tokens)).is_some()
         || txn_deferrable_form(tokens).is_some()
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
@@ -91,12 +91,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
     }
     let head = head_words(&tokens);
-    // The mapping forms of ALTER TEXT SEARCH CONFIGURATION win over the generic `ALTER TEXT SEARCH`
-    // entry of UNSUPPORTED_HEADS, which would otherwise hide their specific sub-grammar.
-    let route = match route_alter_target(&tokens) {
-        Some(k @ Known::AlterTsConfigMapping) => Some(Route::Known(k)),
-        other => route(&head).or_else(|| other.map(Route::Known)),
-    };
+    let route = route(&head).or_else(|| route_alter_target(&tokens).map(Route::Known));
     let maintenance = maintenance_kind(&tokens);
     let dialect = PostgreSqlDialect {};
     let mut cx = Cx {
@@ -150,7 +145,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
-            Known::AlterTsConfigMapping => parse_alter_ts_config_mapping(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
         },
     }
@@ -208,8 +202,6 @@ enum Known {
     AlterIndexRename,
     /// `ALTER {TABLE|INDEX} name {ATTACH|DETACH} PARTITION ..` (always 0A000 after parsing).
     AlterPartitionCmd,
-    /// `ALTER TEXT SEARCH CONFIGURATION name {ADD|ALTER|DROP} MAPPING ...` (always 0A000 after parsing).
-    AlterTsConfigMapping,
     /// `ALTER OPERATOR name (types) {SET (...) | OWNER TO | SET SCHEMA}` (always 0A000 after parsing).
     AlterOperator,
     /// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] SEQUENCE ...` (options in any order).
@@ -406,9 +398,7 @@ fn route(head: &[String]) -> Option<Route> {
 /// the fixed-prefix table in [`route`] cannot see the action word. The word after the optional
 /// `IF EXISTS` and the dotted name decides: `SET (` / `RESET (` for indexes and views, `SET TABLESPACE`
 /// for indexes, `ALL IN TABLESPACE` for indexes, `SET SCHEMA` for types, `ALTER [COLUMN]` for indexes,
-/// `ADD|DROP|ALTER ATTRIBUTE` for composite types, and `ADD|ALTER|DROP MAPPING` for
-/// `ALTER TEXT SEARCH CONFIGURATION` (which sqlparser cannot parse). RENAME and the other forms stay
-/// with sqlparser.
+/// and `ADD|DROP|ALTER ATTRIBUTE` for composite types.
 fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
     let sig: Vec<&Token> = tokens.iter().map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_))).collect();
     let word = |i: usize| -> Option<String> {
@@ -439,18 +429,15 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         "TYPE"
     } else if is(1, "TABLE") {
         "TABLE"
-    } else if is(1, "TEXT") && is(2, "SEARCH") && is(3, "CONFIGURATION") {
-        "TS_CONFIG"
     } else {
         return None;
     };
     if kind == "INDEX" && is(2, "ALL") && is(3, "IN") && is(4, "TABLESPACE") {
         return Some(Known::AlterIndex);
     }
-    // `ALTER TEXT SEARCH CONFIGURATION` names its object at token 4; only its mapping forms are routed.
-    let mut i = if kind == "TS_CONFIG" { 4 } else { 2 };
+    let mut i = 2;
     let mut has_if_exists = false;
-    if kind != "TS_CONFIG" && is(i, "IF") && is(i + 1, "EXISTS") {
+    if is(i, "IF") && is(i + 1, "EXISTS") {
         i += 2;
         has_if_exists = true;
     }
@@ -479,7 +466,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("INDEX", Some("ATTACH")) | ("TABLE", Some("ATTACH" | "DETACH")) if is(i + 1, "PARTITION") => {
             Some(Known::AlterPartitionCmd)
         }
-        ("TS_CONFIG", Some("ADD" | "ALTER" | "DROP")) if is(i + 1, "MAPPING") => Some(Known::AlterTsConfigMapping),
         ("VIEW", Some("SET")) | ("VIEW", Some("RESET")) if lparen => Some(Known::AlterView),
         ("VIEW", Some("ALTER")) => Some(Known::AlterViewColumnDefault),
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
@@ -497,40 +483,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
     }
 }
 
-/// `ALTER TEXT SEARCH CONFIGURATION name <subcommand>` whose subcommand is none of gram.y's
-/// `AlterTSConfigurationStmt` / rename / owner / schema forms (`{ADD|ALTER|DROP} MAPPING`, `RENAME TO`,
-/// `OWNER TO`, `SET SCHEMA`). Such a statement is a PostgreSQL syntax error, so it is left to sqlparser
-/// (42601) instead of the generic `ALTER TEXT SEARCH` unsupported head (0A000).
-fn ts_config_ungrammatical(tokens: &[TokenWithSpan]) -> bool {
-    let sig: Vec<&Token> = tokens.iter().map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_))).collect();
-    let word = |i: usize| -> Option<String> {
-        match sig.get(i) {
-            Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
-            _ => None,
-        }
-    };
-    let is = |i: usize, kw: &str| word(i).as_deref() == Some(kw);
-    if !(is(0, "ALTER") && is(1, "TEXT") && is(2, "SEARCH") && is(3, "CONFIGURATION")) {
-        return false;
-    }
-    let mut i = 4;
-    loop {
-        if !matches!(sig.get(i), Some(Token::Word(_))) {
-            return false;
-        }
-        i += 1;
-        if !matches!(sig.get(i), Some(Token::Period)) {
-            break;
-        }
-        i += 1;
-    }
-    match word(i).as_deref() {
-        Some("ADD" | "ALTER" | "DROP") => !is(i + 1, "MAPPING"),
-        Some("RENAME" | "OWNER") => false,
-        Some("SET") => !is(i + 1, "SCHEMA"),
-        _ => true,
-    }
-}
 
 fn unsupported(feature: &str) -> ExtraStatement {
     ExtraStatement::Unsupported { feature: feature.to_string() }
@@ -2434,51 +2386,6 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     }))
 }
 
-/// `ALTER TEXT SEARCH CONFIGURATION name {ADD MAPPING FOR list WITH list | DROP MAPPING [IF EXISTS] FOR
-/// list | ALTER MAPPING {FOR list WITH list | [FOR list] REPLACE old WITH new}}` (PG
-/// `AlterTSConfigurationStmt`). Parsed for its syntax; text search configurations are not implemented,
-/// so the statement is 0A000.
-fn parse_alter_ts_config_mapping(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("TEXT")?;
-    cx.expect_word("SEARCH")?;
-    cx.expect_word("CONFIGURATION")?;
-    cx.object_name()?;
-    if cx.word("DROP") {
-        cx.expect_word("MAPPING")?;
-        parse_if_exists(cx)?;
-        cx.expect_word("FOR")?;
-        cx.comma_list(|c| c.ident())?;
-    } else if cx.word("ADD") {
-        cx.expect_word("MAPPING")?;
-        cx.expect_word("FOR")?;
-        cx.comma_list(|c| c.ident())?;
-        cx.expect_word("WITH")?;
-        cx.comma_list(|c| c.object_name())?;
-    } else {
-        cx.expect_word("ALTER")?;
-        cx.expect_word("MAPPING")?;
-        if cx.word("REPLACE") {
-            cx.object_name()?;
-            cx.expect_word("WITH")?;
-            cx.object_name()?;
-        } else {
-            cx.expect_word("FOR")?;
-            cx.comma_list(|c| c.ident())?;
-            if cx.word("REPLACE") {
-                cx.object_name()?;
-                cx.expect_word("WITH")?;
-                cx.object_name()?;
-            } else {
-                cx.expect_word("WITH")?;
-                cx.comma_list(|c| c.object_name())?;
-            }
-        }
-    }
-    cx.finish()?;
-    Ok(unsupported("ALTER TEXT SEARCH CONFIGURATION ... MAPPING"))
-}
-
 /// One subcommand of ALTER INDEX / ALTER VIEW: `RESET (name, ...)`, `SET (name [= value], ...)`, or
 /// `SET TABLESPACE name` when `tablespace` is allowed (PG `alter_table_cmd` storage-parameter forms).
 fn rel_option_action(cx: &mut Cx<'_>, tablespace: bool) -> Result<RelOptionAction> {
@@ -2753,13 +2660,14 @@ mod tests {
 
     #[test]
     fn text_search_mapping_forms_use_their_own_sub_grammar() {
+        use crate::ext_stmt::{ExtStmt, TsMappingAst};
         assert_eq!(
             ok("ALTER TEXT SEARCH CONFIGURATION public.onlystop ALTER MAPPING FOR asciiword WITH my_stop"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH CONFIGURATION ... MAPPING".into() }
-        );
-        assert_eq!(
-            ok("ALTER TEXT SEARCH CONFIGURATION thes_cfg ALTER MAPPING FOR asciiword, hword_asciipart WITH thes, english_stem"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH CONFIGURATION ... MAPPING".into() }
+            ExtraStatement::Ext(ExtStmt::MapTsConfig {
+                name: name(&["public", "onlystop"]),
+                tokens: vec![ident("asciiword")],
+                action: TsMappingAst::Set { overwrite: true, dictionaries: vec![name(&["my_stop"])] },
+            })
         );
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword").sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(
@@ -2779,11 +2687,11 @@ mod tests {
     }
 
     #[test]
-    fn statistics_mapping_and_attribute_forms_are_unsupported() {
+    fn statistics_mapping_and_attribute_dispatch() {
         assert!(is_extra("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS 1000"));
         assert!(is_extra("ALTER TEXT SEARCH CONFIGURATION my_config DROP MAPPING IF EXISTS FOR word"));
         assert!(is_extra("ALTER TYPE compfoo ALTER ATTRIBUTE f1 TYPE text, ADD ATTRIBUTE f4 int, DROP ATTRIBUTE f2"));
-        assert!(!is_extra("ALTER TEXT SEARCH CONFIGURATION c SET (x = 1)"));
+        assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c SET (x = 1)").sqlstate, SqlState::SYNTAX_ERROR);
         assert!(!is_extra("ALTER TYPE t ADD VALUE 'x'"));
         assert_eq!(
             ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
@@ -2795,15 +2703,15 @@ mod tests {
         );
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ALTER MAPPING FOR asciiword, word REPLACE swedish WITH english"),
-            ExtraStatement::Unsupported { .. }
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })
         ));
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ALTER MAPPING REPLACE swedish WITH english"),
-            ExtraStatement::Unsupported { .. }
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })
         ));
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ADD MAPPING FOR asciiword WITH simple"),
-            ExtraStatement::Unsupported { .. }
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })
         ));
         assert_eq!(err("ALTER INDEX i ALTER COLUMN 1 SET STATISTICS").sqlstate, SqlState::SYNTAX_ERROR);
     }

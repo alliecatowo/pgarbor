@@ -135,6 +135,10 @@ pub enum ExtObjRef {
 /// One extensibility statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtDdl {
+    CreateTsConfig { name: QName, defs: Vec<(String, TsOptionValue)> },
+    AlterTsConfig { name: QName, action: AlterExt },
+    MapTsConfig { name: QName, tokens: Vec<String>, action: TsMapping },
+    DropTsConfig { names: Vec<QName>, if_exists: bool, cascade: bool },
     CreateOperator { name: QName, defs: Vec<DefItem> },
     AlterOperatorSet { op: OperRef, defs: Vec<DefItem> },
     AlterOperatorOwner { op: OperRef, owner: Oid },
@@ -179,11 +183,28 @@ pub enum ExtDdl {
     Comment { object: ExtObjRef, text: Option<String> },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsOptionValue {
+    Name(QName),
+    Missing,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsMapping {
+    Drop { if_exists: bool },
+    Set { overwrite: bool, dictionaries: Vec<QName> },
+    Replace { old: QName, new: QName },
+}
+
 impl ExtDdl {
     /// PG command tag.
     pub fn tag(&self) -> &'static str {
         use ExtDdl::*;
         match self {
+            CreateTsConfig { .. } => "CREATE TEXT SEARCH CONFIGURATION",
+            AlterTsConfig { .. } | MapTsConfig { .. } => "ALTER TEXT SEARCH CONFIGURATION",
+            DropTsConfig { .. } => "DROP TEXT SEARCH CONFIGURATION",
             CreateOperator { .. } => "CREATE OPERATOR",
             AlterOperatorSet { .. } | AlterOperatorOwner { .. } | AlterOperatorSchema { .. } => "ALTER OPERATOR",
             DropOperators { .. } => "DROP OPERATOR",

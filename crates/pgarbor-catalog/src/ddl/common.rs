@@ -168,6 +168,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::AmOp => "operator of access method",
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
+        ObjClass::TsConfig => "text search configuration",
     }
 }
 
@@ -416,7 +417,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::OpFamily
             | ObjClass::Conversion
             | ObjClass::Collation
-            | ObjClass::Extension => match self.env()?.ext_owner_word_name(addr) {
+            | ObjClass::Extension
+            | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
                 None => builtin_or_missing_owner(oid, class_word(addr.class)),
             },
@@ -475,7 +477,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::OpFamily
             | ObjClass::Conversion
             | ObjClass::Collation
-            | ObjClass::Extension => match self.env()?.ext_owner_word_name(addr) {
+            | ObjClass::Extension
+            | ObjClass::TsConfig => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
                 None => (class_word(addr.class), oid.to_string()),
             },
