@@ -928,6 +928,61 @@ mod tests {
     }
 
     #[test]
+    fn drop_owned_reports_the_table_and_cascades_through_its_index() -> Result<()> {
+        const CHILD_FK: Oid = 20080;
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&crate::ddl::spec::CreateRoleSpec::new("parent_owner"))?;
+            let mut parent = rel(T, "parent", RelKind::Table, 1);
+            parent.owner = owner;
+            let mut parent_index = index();
+            parent_index.owner = owner;
+            let mut fk = con(CHILD_FK, "child_a_fkey", ConstraintKind::ForeignKey, T2, vec![1], IDX);
+            fk.fk = Some(ForeignKey {
+                ref_table: T,
+                ref_columns: vec![1],
+                ref_index: IDX,
+                on_update: FkAction::NoAction,
+                on_delete: FkAction::NoAction,
+                match_type: FkMatch::Simple,
+                delete_set_columns: Vec::new(),
+                pf_eq_ops: vec![96],
+                pp_eq_ops: vec![96],
+                ff_eq_ops: vec![96],
+            });
+            t.put(CatalogObject::Relation(parent))?;
+            t.put(CatalogObject::Relation(rel(T2, "child", RelKind::Table, 1)))?;
+            t.put(CatalogObject::Constraint(con(UQ, "t_a_key", ConstraintKind::Unique, T, vec![1], IDX)))?;
+            t.put(CatalogObject::Index(parent_index))?;
+            t.put(CatalogObject::Constraint(fk))?;
+            Ok(())
+        })?;
+
+        // Default DROP OWNED and explicit RESTRICT both use this catalog behavior.
+        let err = testing::run(&mut kv, &env, |t| t.drop_owned(&[owner], DropBehavior::Restrict)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+        assert_eq!(err.position, None);
+        assert_eq!(err.message, "cannot drop table parent because other objects depend on it");
+        assert_eq!(err.detail.as_deref(), Some("constraint child_a_fkey on table child depends on table parent"));
+        assert_eq!(err.hint.as_deref(), Some("Use DROP ... CASCADE to drop the dependent objects too."));
+        let snapshot = CatalogSnapshot::load(&kv)?;
+        assert!(snapshot.relation(T).is_some());
+        assert!(snapshot.index(IDX).is_some());
+        assert!(snapshot.constraint(CHILD_FK).is_some());
+
+        let (res, _) = testing::run(&mut kv, &env, |t| t.drop_owned(&[owner], DropBehavior::Cascade))?;
+        assert!(res.snapshot.relation(T).is_none());
+        assert!(res.snapshot.index(IDX).is_none());
+        assert!(res.snapshot.constraint(UQ).is_none());
+        assert!(res.snapshot.constraint(CHILD_FK).is_none());
+        assert!(res.snapshot.relation(T2).is_some());
+        assert_eq!(res.outcome.notices.len(), 1);
+        assert_eq!(res.outcome.notices[0].message, "drop cascades to constraint child_a_fkey on table child");
+        Ok(())
+    }
+
+    #[test]
     fn apply_cascade_drop_table_removes_dependents_and_queues_data_removal() -> Result<()> {
         let (mut kv, env) = world()?;
         let (res, _env) = testing::run(&mut kv, &env, |t| {
