@@ -13,7 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 
 # Harness oracle identity (harness/pgarbor_harness/config.py); the password is a throwaway test value.
 PG_IMAGE="docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
@@ -60,19 +60,19 @@ apt_install() {  # apt_install <pkg>...  (needs HAVE_ROOT)
 # --- 1. Rust: the toolchain pinned in rust-toolchain.toml, plus rustfmt and clippy ----------
 say "Rust toolchain"
 RUST_CHANNEL="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-if ! command -v rustup >/dev/null 2>&1; then
-  if curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; then
-    export PATH="$HOME/.cargo/bin:$PATH"
-  fi
-fi
-if command -v rustup >/dev/null 2>&1; then
-  if rustup toolchain install "$RUST_CHANNEL" --profile minimal -c rustfmt -c clippy >/dev/null 2>&1; then
-    ok "rust $RUST_CHANNEL (rustfmt, clippy): $(rustc +"$RUST_CHANNEL" --version 2>/dev/null || echo '?')"
-  else
-    fail "rustup could not install $RUST_CHANNEL"
-  fi
+CARGO_CMD=(cargo)
+if command -v mise >/dev/null 2>&1; then
+  CARGO_CMD=(mise exec -- cargo)
+  if version=$(mise exec -- cargo --version); then ok "$version via mise"
+  else fail "mise Cargo unavailable"; fi
 else
-  fail "rustup missing and install from sh.rustup.rs failed"
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v rustup >/dev/null 2>&1; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none || true
+  fi
+  if rustup toolchain install "$RUST_CHANNEL" --profile minimal -c rustfmt -c clippy; then
+    ok "rust $RUST_CHANNEL (rustfmt, clippy)"
+  else fail "rustup could not install $RUST_CHANNEL"; fi
 fi
 
 # --- 2. uv + harness dependencies ------------------------------------------------------------
@@ -104,10 +104,10 @@ fi
 # Docker Hub is on the Trusted allowlist). Fallback: PGDG apt, which is NOT on the default
 # allowlist, so it works only under a Custom allowlist that includes apt.postgresql.org.
 say "PG18 oracle (ports: $ORACLE_PORTS)"
-RT=""
-for c in podman docker; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" info >/dev/null 2>&1; then RT="$c"; break; fi
-done
+if ! RT="$(python3 scripts/container-runtime.py)"; then
+  [ -z "${PGARBOR_CONTAINER_RUNTIME+x}" ] || exit 1
+  RT=""
+fi
 if [ -z "$RT" ] && command -v dockerd >/dev/null 2>&1 && [ "$HAVE_ROOT" = 1 ]; then
   $SUDO sh -c "nohup dockerd >'$STATE_DIR/dockerd.log' 2>&1 &"
   for _ in $(seq 1 20); do docker info >/dev/null 2>&1 && break; sleep 1; done
@@ -127,26 +127,26 @@ oracle_container() {  # oracle_container <port>  (sets ORACLE_STATUS)
   want_id="$(printf '%s|%s|%s|TZ=%s|%s|%s' "$PG_IMAGE" "${PG_SERVER_FLAGS[*]}" "$PG_INITDB_ARGS" \
     "$PG_TZ" "$PG_AUTH_METHOD" "$PG_SHM_SIZE" | $sum_cmd | cut -c1-16)"
   for f in "${PG_SERVER_FLAGS[@]}"; do flag_args+=(-c "$f"); done
-  if $RT inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
-    have="$($RT inspect -f '{{.Config.Image}}|{{index .Config.Labels "pgarbor.oracle.fixture"}}' "$name" 2>/dev/null || true)"
+  if "$RT" inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true; then
+    have="$("$RT" inspect -f '{{.Config.Image}}|{{index .Config.Labels "pgarbor.oracle.fixture"}}' "$name" 2>/dev/null || true)"
     if [ "$have" != "$PG_IMAGE|$want_id" ]; then
       ORACLE_FAIL_REASON="running $name does not match the requested fixture (want '$PG_IMAGE|$want_id', have '$have'); not reused, remove it with: $RT rm -f $name"
       printf '   %s\n' "$ORACLE_FAIL_REASON" >&2
       return 1
     fi
   else
-    $RT rm -f "$name" >/dev/null 2>&1 || true
-    $RT run -d --name "$name" -p "127.0.0.1:$port:5432" --shm-size="$PG_SHM_SIZE" \
+    "$RT" rm -f "$name" >/dev/null 2>&1 || true
+    "$RT" run -d --name "$name" -p "127.0.0.1:$port:5432" --shm-size="$PG_SHM_SIZE" \
       --label "pgarbor.oracle.fixture=$want_id" \
       -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_HOST_AUTH_METHOD="$PG_AUTH_METHOD" \
       -e "POSTGRES_INITDB_ARGS=$PG_INITDB_ARGS" \
       -e "TZ=$PG_TZ" "$PG_IMAGE" "${flag_args[@]}" >/dev/null || return 1
   fi
   for _ in $(seq 1 60); do
-    $RT exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1
+    "$RT" exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1
   done
-  $RT exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 || return 1
-  ORACLE_STATUS="$($RT exec "$name" psql -h 127.0.0.1 -U postgres -tAc 'show server_version' 2>/dev/null || echo '?')"
+  "$RT" exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 || return 1
+  ORACLE_STATUS="$("$RT" exec "$name" psql -h 127.0.0.1 -U postgres -tAc 'show server_version' 2>/dev/null || echo '?')"
 }
 
 PGBIN=/usr/lib/postgresql/18/bin
@@ -182,7 +182,7 @@ check_oracle_version() {
 }
 
 if [ -n "$RT" ]; then
-  if $RT pull -q "$PG_IMAGE" >/dev/null 2>&1; then
+  if "$RT" pull -q "$PG_IMAGE" >/dev/null 2>&1; then
     for p in $ORACLE_PORTS; do
       if oracle_container "$p"; then
         ok "PG via $RT on 127.0.0.1:$p, server_version $ORACLE_STATUS"
@@ -229,10 +229,10 @@ else warn "taskwarrior not installed (optional)"; fi
 
 # --- 7. Cargo warm-up ------------------------------------------------------------------------
 say "Cargo"
-if cargo fetch --locked >"$STATE_DIR/fetch.log" 2>&1; then ok "cargo fetch --locked"
+if "${CARGO_CMD[@]}" fetch --locked >"$STATE_DIR/fetch.log" 2>&1; then ok "cargo fetch --locked"
 else fail "cargo fetch failed (see $STATE_DIR/fetch.log)"; fi
 if [ "${BUILD:-0}" = 1 ]; then
-  if cargo build --workspace --locked >"$STATE_DIR/build.log" 2>&1; then ok "cargo build --workspace"
+  if "${CARGO_CMD[@]}" build --workspace --locked >"$STATE_DIR/build.log" 2>&1; then ok "cargo build --workspace"
   else warn "cargo build --workspace failed (see $STATE_DIR/build.log)"; fi
 else
   warn "workspace build skipped (set BUILD=1 to warm target/)"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -104,28 +105,34 @@ REGRESS_DB_SETTINGS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------------------------
 
 #: Candidate runtimes, in auto-detection order.
-CONTAINER_RUNTIMES: tuple[str, ...] = ("podman", "docker")
+CONTAINER_RUNTIMES: tuple[str, ...] = ("docker", "podman")
 
 
 @lru_cache(maxsize=1)
 def container_runtime() -> str:
-    """Return the container CLI the harness shells out to: ``podman`` or ``docker``.
+    """Select one usable CLI: explicit override, then Docker, then Podman.
 
-    Order: ``$PGARBOR_CONTAINER_RUNTIME`` if set; otherwise the first of CONTAINER_RUNTIMES
-    found on PATH (``shutil.which``). Raises RuntimeError if neither is available. The result
-    is cached for the process; tests that change the environment must call
-    ``container_runtime.cache_clear()``.
+    An override names a binary or PATH-resolvable executable and is authoritative. Automatic
+    selection probes engine availability, not merely executable presence.
     """
     forced = os.environ.get("PGARBOR_CONTAINER_RUNTIME")
-    if forced:
-        return forced
-    for name in CONTAINER_RUNTIMES:
-        if shutil.which(name):
-            return name
-    raise RuntimeError(
-        "no container runtime found on PATH (looked for podman, docker); install one or set "
-        "PGARBOR_CONTAINER_RUNTIME"
-    )
+    errors = []
+    for name in ([forced] if forced is not None else CONTAINER_RUNTIMES):
+        path = shutil.which(name) if name.strip() else None
+        if not path:
+            if forced is not None:
+                raise RuntimeError(f"PGARBOR_CONTAINER_RUNTIME {name!r} is not executable or not on PATH")
+            continue
+        try:
+            result = subprocess.run([path, "info"], capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                return path
+            errors.append(f"{name}: {result.stderr.strip()[:200]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{name}: {exc}")
+    if errors:
+        raise RuntimeError("no engine is usable: " + ", ".join(errors))
+    raise RuntimeError("neither docker nor podman is installed")
 
 
 # ---------------------------------------------------------------------------------------------

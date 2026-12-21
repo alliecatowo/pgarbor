@@ -8,7 +8,7 @@
 //! * **CASE** (`Expr::Case { operand, conditions: Vec<CaseWhen>, else_result }`): simple form
 //!   `CASE x WHEN v THEN r`: bind `x` once as `CaseExpr.arg`; each `cond` becomes `Op(=)(CaseTestValue,
 //!   v)` resolved with the operand type; searched form: each condition `coerce_to_boolean("CASE/WHEN")`.
-//!   Results unified with `coerce_to_common(results + else, "CASE")`; no ELSE -> `default: Some(typed NULL constant)` (PG's `transformCaseExpr` always
+//!   Results unified with `coerce_to_common(else + results, "CASE")`; no ELSE -> `default: Some(typed NULL constant)` (PG's `transformCaseExpr` always
 //!   fills the default; the view definition prints `ELSE NULL::text`, oracle).
 //!   Type error: 42804 `CASE types integer and text cannot be matched`. Result type of all-unknown
 //!   branches: `text`.
@@ -66,6 +66,23 @@ use crate::ir::{
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };
 
+// select_common_type sees OIDs without locations. Retain the location
+// of the first result whose category conflicts with a prior known type.
+fn case_mismatch_position(env: &dyn TypeEnv, results: &[BoundArg]) -> Option<u32> {
+    let mut first = None;
+    for result in results {
+        let oid = registry::base_type(env, result.ty().oid);
+        if oid == oids::UNKNOWN {
+            continue;
+        }
+        let category = env.type_info(oid)?.category;
+        if *first.get_or_insert(category) != category {
+            return result.pos;
+        }
+    }
+    None
+}
+
 /// `Expr::Case`.
 pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let Expr::Case { operand, conditions, else_result, .. } = e else {
@@ -82,7 +99,7 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     };
 
     let mut conds: Vec<BoundExpr> = Vec::with_capacity(conditions.len());
-    let mut results: Vec<BoundArg> = Vec::with_capacity(conditions.len() + 1);
+    let mut results = Vec::with_capacity(conditions.len() + 1);
     for cw in conditions {
         let cond = match &arg {
             Some(op_expr) => {
@@ -99,12 +116,17 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         conds.push(cond);
         results.push(bind_arg(b, &cw.result, ec)?);
     }
-    let has_else = else_result.is_some();
+    // transformCaseExpr considers ELSE first for type selection, but the
+    // executor must still receive WHEN arms in source order.
     if let Some(el) = else_result {
-        results.push(bind_arg(b, el, ec)?);
+        results.insert(0, bind_arg(b, el, ec)?);
     }
-    let (mut exprs, common) = coerce::coerce_to_common(b, results, "CASE")?;
-    let else_expr = if has_else { exprs.pop() } else { None };
+    let mismatch = case_mismatch_position(b.env, &results);
+    let (exprs, common) = coerce::coerce_to_common(b, results, "CASE").map_err(|e| {
+        if e.sqlstate == SqlState::DATATYPE_MISMATCH { diag::with_position(e, mismatch) } else { e }
+    })?;
+    let mut exprs = exprs.into_iter();
+    let else_expr = if else_result.is_some() { exprs.next() } else { None };
     // PG always fills the default: a typed NULL when there is no ELSE.
     let default = else_expr.unwrap_or_else(|| BoundExpr::null(common));
     let arms: Vec<CaseArm> = conds
@@ -732,6 +754,21 @@ mod tests {
             ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: oids::INT4, multidims })),
             TypeId::of(1007),
         )
+    }
+
+    #[test]
+    fn case_conflict_points_to_first_incompatible_result() {
+        let env = registry::builtin_env();
+        let results = [
+            BoundArg::new(BoundExpr::null(TypeId::of(oids::UNKNOWN)), Some(41)),
+            BoundArg::new(int4_const(1), Some(12)),
+            BoundArg::new(int4_const(2), Some(23)),
+            BoundArg::new(array_of(1, false), Some(34)),
+        ];
+        assert_eq!(case_mismatch_position(env, &results[..3]), None);
+        assert_eq!(case_mismatch_position(env, &results), Some(34));
+        let reversed = [BoundArg::new(array_of(1, false), Some(35)), BoundArg::new(int4_const(1), Some(28))];
+        assert_eq!(case_mismatch_position(env, &reversed), Some(28));
     }
 
     #[test]

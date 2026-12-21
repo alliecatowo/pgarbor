@@ -6,7 +6,7 @@
 <title>PGArbor in the browser</title>
 <style>
   :root { color-scheme: light dark; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 90rem; margin: 2rem auto; padding: 0 1rem; }
   h1 { margin-bottom: .25rem; }
   .hint { color: color-mix(in srgb, CanvasText 75%, Canvas); }
   .warning { border-left: .25rem solid #b66b00; padding: .5rem .75rem; background: color-mix(in srgb, #b66b00 10%, transparent); }
@@ -20,6 +20,12 @@
   textarea { display: block; width: 100%; min-height: 14rem; font: 14px/1.5 ui-monospace, monospace; box-sizing: border-box; padding: .75rem; }
   :focus-visible { outline: 3px solid #2684ff; outline-offset: 2px; }
   #out { overflow-x: auto; }
+  .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+  .pane { min-width: 0; border: 1px solid #8886; border-radius: .5rem; padding: 1rem; }
+  .pane h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
+  .output-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; }
+  #result-state { min-height: 1.5em; margin: 0; }
+  #clear-output { min-height: 2.4rem; }
   table { border-collapse: collapse; margin: .75rem 0 .25rem; }
   th, td { border: 1px solid #8886; padding: .35rem .65rem; text-align: left; }
   th { background: #8882; }
@@ -28,8 +34,9 @@
   .err { color: light-dark(#b00, #ff9999); white-space: pre-wrap; }
   .status { min-height: 1.5em; }
   [hidden] { display: none !important; }
-  @media (max-width: 34rem) {
+  @media (max-width: 48rem) {
     body { margin: 1rem auto; }
+    .workspace { grid-template-columns: 1fr; }
     .controls, .preset-control { align-items: stretch; }
     .preset-control, .preset-control > div { width: 100%; }
     .preset-control label, .preset-control select, .preset-control button { width: 100%; }
@@ -64,19 +71,35 @@
   <button id="run" type="button" disabled>Run SQL</button>
 </div>
 <p class="hint" id="preset-hint">Loading a preset replaces the SQL without running it.</p>
-<label for="sql">SQL editor</label>
+<div class="workspace">
+<section class="pane" aria-labelledby="editor-title">
+<h2 id="editor-title">SQL editor</h2>
+<label for="sql">SQL query</label>
 <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" disabled>CREATE TABLE t(id int PRIMARY KEY, name text);
 INSERT INTO t VALUES (1, 'alpha'), (2, NULL);
 SELECT * FROM t ORDER BY id;</textarea>
 <p class="hint" id="keyboard-hint">Keyboard: press Ctrl+Enter (or ⌘+Enter on Mac) to run.</p>
+<label for="query-history">Recent queries (this tab)</label>
+<select id="query-history" aria-label="Recent executed SQL queries" disabled><option value="">No query history</option></select>
+</section>
+<section class="pane" aria-labelledby="results-title">
+<div class="output-head"><h2 id="results-title">Results</h2><div><button id="copy-results" type="button" disabled>Copy results</button> <button id="clear-output" type="button" disabled aria-label="Clear displayed SQL results; database state will be kept">Clear output</button></div></div>
+<p id="result-state" class="status" aria-live="polite">No results yet.</p>
 <div id="out" aria-live="polite"></div>
+</section>
+</div>
 
 <script type="module">
 const out = document.getElementById('out');
 const sql = document.getElementById('sql');
 const run = document.getElementById('run');
+const clearOutput = document.getElementById('clear-output');
+const copyResults = document.getElementById('copy-results');
+const resultState = document.getElementById('result-state');
 const preset = document.getElementById('preset');
 const loadPreset = document.getElementById('load-preset');
+const queryHistory = document.getElementById('query-history');
+const history = [];
 const status = document.getElementById('status');
 const loadError = document.getElementById('load-error');
 const retry = document.getElementById('retry');
@@ -110,10 +133,13 @@ function setControlsEnabled(enabled) {
   run.disabled = !enabled;
   preset.disabled = !enabled;
   loadPreset.disabled = !enabled;
+  queryHistory.disabled = !enabled || history.length === 0;
 }
 
-function render(doc, transactionStatus) {
+function render(doc, transactionStatus, elapsedMs) {
   out.replaceChildren();
+  clearOutput.disabled = false;
+  copyResults.disabled = true;
   const failedExplicitTransaction = transactionStatus === 'E';
   if (!['I', 'T', 'E'].includes(transactionStatus)) {
     throw new Error('Transaction status unavailable. Check your changes before retrying.');
@@ -128,10 +154,13 @@ function render(doc, transactionStatus) {
       ? 'This explicit transaction is aborted. Run ROLLBACK before retrying; you do not need to reload the page.'
       : 'This failed run did not leave the session in an aborted transaction. Correct the SQL and run it again; no reset is needed.';
     out.append(element('p', guidance, 'hint'));
+    resultState.textContent = `Failed · ${elapsedMs} ms`;
     status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL failed; the session is ready for another run.';
     return;
   }
 
+  const tableResults = (doc.results ?? []).filter((result) => result.columns?.length);
+  copyResults.disabled = tableResults.length === 0;
   for (const result of doc.results ?? []) {
     if (result.columns?.length) {
       const table = element('table');
@@ -148,6 +177,8 @@ function render(doc, transactionStatus) {
     out.append(element('div', result.tag + (result.columns?.length ? ` (${result.rows.length} rows)` : ''), 'tag'));
   }
   status.textContent = failedExplicitTransaction ? 'Transaction failed; rollback required.' : 'SQL completed.';
+  const rows = (doc.results ?? []).reduce((count, result) => count + (result.rows?.length ?? 0), 0);
+  resultState.textContent = `Completed · ${rows} row${rows === 1 ? '' : 's'} · ${elapsedMs} ms`;
 }
 
 async function loadEngine() {
@@ -179,13 +210,59 @@ async function loadEngine() {
 
 function runSql() {
   if (!wasm) return;
+  const executedSql = sql.value;
+  if (executedSql.trim()) {
+    const previous = history.indexOf(executedSql);
+    if (previous !== -1) history.splice(previous, 1);
+    history.unshift(executedSql);
+    history.length = Math.min(history.length, 5);
+    queryHistory.replaceChildren(element('option', 'Choose a recent query…'));
+    queryHistory.firstElementChild.value = '';
+    history.forEach((query, index) => {
+      const option = element('option', query.replace(/\s+/g, ' ').trim().slice(0, 80));
+      option.value = String(index);
+      queryHistory.append(option);
+    });
+    queryHistory.disabled = false;
+  }
+  const started = performance.now();
   try {
-    const response = wasm.exec(sql.value);
+    const response = wasm.exec(executedSql);
     const transactionStatus = wasm.transaction_status();
-    render(JSON.parse(response), transactionStatus);
+    render(JSON.parse(response), transactionStatus, Math.round(performance.now() - started));
   } catch (error) {
     out.replaceChildren(element('div', `The demo could not process this response: ${error.message}`, 'err'));
+    clearOutput.disabled = false;
+    copyResults.disabled = true;
+    resultState.textContent = `Failed · ${Math.round(performance.now() - started)} ms`;
     status.textContent = 'The demo could not display the result.';
+  }
+}
+
+queryHistory.addEventListener('change', () => {
+  const query = history[Number(queryHistory.value)];
+  if (query === undefined) return;
+  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this recent query? It will only be loaded; it will not run.')) {
+    queryHistory.value = '';
+    return;
+  }
+  sql.value = query;
+  loadedSql = query;
+  queryHistory.value = '';
+  sql.focus();
+});
+
+async function copyVisibleResults() {
+  const tables = [...out.querySelectorAll('table')];
+  if (tables.length === 0) return;
+  const text = tables.map((table) => [...table.rows].map((row) =>
+    [...row.cells].map((cell) => cell.textContent ?? '').join('\t')).join('\n')).join('\n\n');
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard access unavailable');
+    await navigator.clipboard.writeText(text);
+    status.textContent = 'Query results copied as tab-separated text.';
+  } catch {
+    status.textContent = 'Could not copy results. Clipboard access is unavailable; check browser permissions.';
   }
 }
 
@@ -200,10 +277,20 @@ function loadSelectedPreset() {
   loadedSql = text;
   preset.value = '';
   out.replaceChildren();
+  clearOutput.disabled = true;
+  copyResults.disabled = true;
+  resultState.textContent = 'No results for the loaded preset.';
   status.textContent = 'Preset loaded. Choose Run SQL when ready.';
   sql.focus();
 }
 
+copyResults.addEventListener('click', copyVisibleResults);
+clearOutput.addEventListener('click', () => {
+  out.replaceChildren();
+  clearOutput.disabled = true;
+  copyResults.disabled = true;
+  resultState.textContent = 'Output cleared. Database state is unchanged.';
+});
 run.addEventListener('click', runSql);
 loadPreset.addEventListener('click', loadSelectedPreset);
 retry.addEventListener('click', loadEngine);
