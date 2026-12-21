@@ -1,0 +1,65 @@
++++
+title = "Branching"
+weight = 40
++++
+
+A branch is a copy-on-write fork inside the database file. Writes on one branch are not visible on
+another. A new database starts with `main`.
+
+## Create and compare
+
+```sh
+pgarbor branch create feature --from main --db dev.pga
+pgarbor branch list --db dev.pga
+pgarbor branch compare main feature --db dev.pga
+```
+
+`compare` reports which relations and pages differ. There is no branch merge command.
+
+## Snapshots and reset
+
+```sh
+pgarbor branch snapshot create main before --db dev.pga
+pgarbor exec dev.pga -c "DELETE FROM notes"
+pgarbor branch reset main --to-snapshot before --yes --db dev.pga
+```
+
+`reset` also accepts `--to-branch` and `--to-parent`. The old head becomes garbage at the next
+compaction.
+
+## Delete and restore
+
+```sh
+pgarbor branch delete feature --yes --db dev.pga
+pgarbor branch restore feature --db dev.pga
+```
+
+Deleted branches are retained until `branch purge` (or `delete --purge`).
+
+## Handles
+
+A `.pgabranch` file binds a workspace to a branch.
+
+```sh
+pgarbor branch link feature feature.pgabranch --db dev.pga
+pgarbor exec --handle feature.pgabranch -c "SELECT count(*) FROM notes"
+```
+
+## Export or detach
+
+Turn a branch into its own standalone database file:
+
+```sh
+pgarbor branch export feature --out feature.pga --db dev.pga
+```
+
+`branch detach` does the same and can use a reflink where the filesystem supports it. Publishing
+without overwrite needs a filesystem with atomic exclusive rename.
+
+## Point a client at a branch
+
+`branch exec` runs a command with `DATABASE_URL` set to a listener for that branch:
+
+```sh
+pgarbor branch exec feature --db dev.pga -- sh -c 'psql "$DATABASE_URL" -c "SELECT count(*) FROM notes"'
+```

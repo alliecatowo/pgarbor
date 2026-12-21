@@ -284,11 +284,19 @@ impl<'a> CatalogTxn<'a> {
         let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();
         {
             let env = self.env()?;
+            let snapshot = env.snapshot();
             for &role in roles {
-                for dep in depend::role_dependencies(env.snapshot(), role)? {
-                    if dep.kind == SharedDepKind::Owner && dep.object.class != ObjClass::Database {
-                        targets.insert(dep.object.whole());
+                for dep in depend::role_dependencies(snapshot, role)? {
+                    let object = dep.object;
+                    if dep.kind != SharedDepKind::Owner || object.class == ObjClass::Database {
+                        continue;
                     }
+                    // PostgreSQL indexes have no pg_shdepend ownership entry. They are
+                    // dropped through their table or constraint in the regular dependency graph.
+                    if object.class == ObjClass::Relation && snapshot.index(object.oid).is_some() {
+                        continue;
+                    }
+                    targets.insert(object.whole());
                 }
             }
         }

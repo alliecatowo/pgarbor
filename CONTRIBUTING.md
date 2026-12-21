@@ -38,3 +38,16 @@ prefixes (`fix:`, `feat:`, `docs:`, `ci:`) are welcome but not required.
 ## Licence
 
 PGArbor is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion is dual-licensed as above, without any additional terms or conditions.
+
+### Check PostgreSQL behavior
+
+Run `./check cmd-begin` from the repository root to compare one family against
+the recorded PostgreSQL results. Supply several family names to check them
+together, or run `./check` for the whole corpus. Family names are directories
+under `tests/cases`. A nonzero exit means a case did not pass or the check
+could not run. The command prints a fresh results directory under
+`target/checks` and never records expected results.
+
+The check works offline with the project Rust dependencies and the frozen
+Python environment cached. It uses mise and uv on a developer checkout, or
+the private tools in a provisioned Paperclip workspace.

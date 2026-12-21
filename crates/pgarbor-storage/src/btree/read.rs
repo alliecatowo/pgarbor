@@ -8,10 +8,12 @@ use crate::btree::node::{
 use crate::btree::overflow::read_overflow;
 use crate::error;
 use crate::format::consts::PageKind;
-use crate::format::page::PageRef;
+use crate::format::page::{Page, PageRef};
 use crate::pager::PageSource;
 use pgarbor_common::{PageId, PgError, Result};
+use std::cell::RefCell;
 use std::ops::Bound;
+use std::sync::{Arc, Weak};
 
 // CONTRACT
 /// Materialize a leaf value (inline copy or overflow read).
@@ -69,25 +71,60 @@ fn too_deep(id: PageId) -> PgError {
 
 /// A parsed b-tree node page.
 enum Loaded {
-    Internal { page: PageRef, level: u16, first_child: PageId, spans: Vec<InternalSpan> },
-    Leaf { page: PageRef, spans: Vec<LeafSpan> },
+    Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>> },
+    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>> },
+}
+
+/// Parsed spans of recently used nodes. Parsing checks every cell, which dominates repeated
+/// lookups into the same pages.
+const PARSED_SLOTS: usize = 64;
+
+#[derive(Clone)]
+enum Parsed {
+    Internal(u16, PageId, Arc<Vec<InternalSpan>>),
+    Leaf(Arc<Vec<LeafSpan>>),
+}
+
+thread_local! {
+    static PARSED: RefCell<[Option<(Weak<Page>, Parsed)>; PARSED_SLOTS]> =
+        const { RefCell::new([const { None }; PARSED_SLOTS]) };
+}
+
+/// Parse a node page, or reuse the result for this very page image: pages behind a `PageRef` never
+/// change, and the held `Weak` keeps the address from being reused.
+fn parse_node(page: &PageRef, id: PageId) -> Result<Parsed> {
+    let slot = (id.0 % PARSED_SLOTS as u64) as usize;
+    let hit = PARSED.with_borrow(|c| match &c[slot] {
+        Some((weak, parsed)) if weak.as_ptr() == Arc::as_ptr(page) => Some(parsed.clone()),
+        _ => None,
+    });
+    if let Some(parsed) = hit {
+        return Ok(parsed);
+    }
+    let parsed = if page.kind == PageKind::Leaf {
+        Parsed::Leaf(Arc::new(leaf_spans(id, &page.payload)?))
+    } else {
+        let (level, first_child, spans) = internal_spans(id, &page.payload)?;
+        Parsed::Internal(level, first_child, Arc::new(spans))
+    };
+    PARSED.with_borrow_mut(|c| c[slot] = Some((Arc::downgrade(page), parsed.clone())));
+    Ok(parsed)
 }
 
 /// Read and parse page `id`, checking its kind and (when `expected` is given) its level.
 fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>) -> Result<Loaded> {
     let page = src.read_page(id)?;
-    match page.kind {
-        PageKind::Leaf => {
-            if let Some(x) = expected {
-                if x != 0 {
-                    return Err(error::invalid_page(id, format!("expected level {x}, found 0")));
-                }
-            }
-            let spans = leaf_spans(id, &page.payload)?;
-            Ok(Loaded::Leaf { page, spans })
+    if !matches!(page.kind, PageKind::Leaf | PageKind::Internal) {
+        return Err(error::invalid_page(id, format!("expected a b-tree node, found {} page", page.kind.name())));
+    }
+    if page.kind == PageKind::Leaf {
+        if let Some(x) = expected.filter(|x| *x != 0) {
+            return Err(error::invalid_page(id, format!("expected level {x}, found 0")));
         }
-        PageKind::Internal => {
-            let (level, first_child, spans) = internal_spans(id, &page.payload)?;
+    }
+    match parse_node(&page, id)? {
+        Parsed::Leaf(spans) => Ok(Loaded::Leaf { page, spans }),
+        Parsed::Internal(level, first_child, spans) => {
             if level == 0 {
                 return Err(error::invalid_page(id, "internal page has level 0"));
             }
@@ -98,7 +135,6 @@ fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>) -> Result<
             }
             Ok(Loaded::Internal { page, level, first_child, spans })
         }
-        k => Err(error::invalid_page(id, format!("expected a b-tree node, found {} page", k.name()))),
     }
 }
 
@@ -119,9 +155,9 @@ fn child_of(first_child: PageId, spans: &[InternalSpan], i: usize) -> PageId {
 #[derive(Debug)]
 pub(crate) enum Frame {
     /// Internal node: children not yet visited are `next_child..=spans.len()`.
-    Internal { page: PageRef, level: u16, first_child: PageId, spans: Vec<InternalSpan>, next_child: usize },
+    Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
     /// Leaf: entries not yet yielded are `next..spans.len()`.
-    Leaf { page: PageRef, spans: Vec<LeafSpan>, next: usize },
+    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>>, next: usize },
 }
 
 /// Descend from `start` (expected level `expected`) to a leaf, pushing a frame per level. At each

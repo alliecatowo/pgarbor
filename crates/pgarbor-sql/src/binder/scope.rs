@@ -276,7 +276,7 @@ pub fn expand_star(b: &mut Binder, qualifier: Option<&QualName>, pos: Option<u32
     }
     let table = q.name.as_str();
     let Some((level, ii)) = find_rel_item(b, q.schema_str(), table, pos)? else {
-        return Err(error_missing_rte(b, table, pos));
+        return Err(error_missing_rte(b, q.schema_str(), table, pos));
     };
     let depth = scope_depth(b, level);
     let out: Vec<(String, BoundExpr)> = {
@@ -649,7 +649,7 @@ fn qualified_column(
             item_column(scope, level, item, name, pos)?
         }
         None => {
-            return if want_error { Err(error_missing_rte(b, table, pos)) } else { Ok(None) };
+            return if want_error { Err(error_missing_rte(b, schema, table, pos)) } else { Ok(None) };
         }
     };
     match found {
@@ -751,7 +751,7 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
 
 /// PG `errorMissingRTE`: a table name that exists but is not visible here is 42P01 "invalid
 /// reference"; otherwise "missing FROM-clause entry".
-fn error_missing_rte(b: &Binder, name: &str, pos: Option<u32>) -> PgError {
+fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
     // PG `errorMissingRTE`: a relation written by its real name while it is in FROM under a visible
     // alias (`FROM colref AS c ... colref.y`) gets the alias hint.
     let aliased = b
@@ -770,10 +770,31 @@ fn error_missing_rte(b: &Binder, name: &str, pos: Option<u32>) -> PgError {
     }
     let exists = b.scopes.iter().any(|scope| scope.range_table.iter().any(|entry| entry.alias == name));
     if exists {
-        diag::invalid_from_reference(name, pos)
+        let error = diag::invalid_from_reference(name, pos);
+        if lateral_hint_applies(b, schema, name) {
+            error.with_hint("To reference that table, you must mark this subquery with LATERAL.")
+        } else {
+            error
+        }
     } else {
         diag::missing_from_entry(name, pos)
     }
+}
+
+fn lateral_hint_applies(b: &Binder, schema: Option<&str>, name: &str) -> bool {
+    for (level, scope) in b.scopes.iter().enumerate().rev() {
+        let mut matches = scope.namespace.iter().enumerate().filter(|(_, item)| {
+            item.rel_visible
+                && item.alias.as_deref() == Some(name)
+                && schema.is_none_or(|schema| item_in_schema(scope, item, schema, name))
+        });
+        if let Some((index, item)) = matches.next() {
+            return lateral_hidden(item)
+                && matches.next().is_none()
+                && b.lateral_hint_items.contains(&(level, index));
+        }
+    }
+    false
 }
 
 /// Levenshtein distance over characters (PG `varstr_levenshtein` with unit costs).
