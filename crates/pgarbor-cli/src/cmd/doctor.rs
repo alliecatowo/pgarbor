@@ -200,10 +200,14 @@ pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_dir() -> PathBuf {
-        let path = std::env::temp_dir().join(format!("pgarbor-doctor-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        // The clock is too coarse to separate parallel tests; the counter does that.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!("pgarbor-doctor-{}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+            NEXT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir(&path).expect("create isolated test directory");
         path
     }

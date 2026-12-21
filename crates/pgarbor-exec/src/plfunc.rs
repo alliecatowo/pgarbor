@@ -130,24 +130,71 @@ pub(crate) fn call_checked_function(
     }
     let _guard = DepthGuard::enter()?;
     cx.check_interrupts()?;
-    // A definer function may not change the role, by its SET clause either.
-    let definer = u32::from(f.security_definer);
-    cx.stmt.security_definer_depth += definer;
-    let config = apply_proconfig(cx, &f).inspect_err(|_| cx.stmt.security_definer_depth -= definer)?;
-    // A volatile function's statements see everything written so far, including by the calling
-    // statement; stable and immutable ones read with the caller's view.
-    let caller_view = cx.stmt.view.clone();
-    if f.volatility == FuncVolatility::Volatile {
-        cx.stmt.view = None;
+    with_function_context(cx, &f, |cx| {
+        // A volatile function's statements see everything written so far, including by the calling
+        // statement; stable and immutable ones read with the caller's view.
+        let caller_view = cx.stmt.view.clone();
+        if f.volatility == FuncVolatility::Volatile {
+            cx.stmt.view = None;
+        }
+        let out = match f.language {
+            LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
+            LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            LANG_INTERNAL | LANG_C => Err(PgError::unimplemented("EXE-06", "internal language functions")),
+            _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
+        };
+        cx.stmt.view = caller_view;
+        out
+    })
+}
+
+/// Run `body` as routine `f` asks: a `SECURITY DEFINER` routine acts as its owner, and the
+/// routine's `SET` clause applies for the duration. Callers must enter the depth guard first.
+/// PostgreSQL applies the settings under the owner's identity (fmgr_security_definer).
+pub(crate) fn with_function_context<T>(
+    cx: &mut ExecContext,
+    f: &Function,
+    body: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    if !f.security_definer {
+        return with_proconfig(cx, f, body);
     }
-    let out = match f.language {
-        LANG_SQL => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set),
-        LANG_PLPGSQL => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
-        LANG_INTERNAL | LANG_C => Err(PgError::unimplemented("EXE-06", "internal language functions")),
-        _ => Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language))),
-    };
-    cx.stmt.security_definer_depth -= definer;
-    cx.stmt.view = caller_view;
+    let caller = cx.se.env.clone();
+    let caller_path = cx.se.guc.get("search_path");
+    act_as(cx, f.owner)?;
+    // A definer function may not change the role, by its SET clause either.
+    cx.stmt.security_definer_depth += 1;
+    let out = with_proconfig(cx, f, body);
+    cx.stmt.security_definer_depth -= 1;
+    // Restore the caller before propagating any setup, body, or settings cleanup error.
+    let snapshot = cx.se.env.snapshot().clone();
+    let catalog_changed = !caller.snapshot().ptr_eq(&snapshot);
+    cx.se.env = caller.with_snapshot(snapshot);
+    let value = out?;
+    // Resolve as the caller against the final catalog and GUC value. A new schema can
+    // change the resolved path even when the GUC text stayed the same.
+    if catalog_changed || cx.se.guc.get("search_path") != caller_path {
+        act_as(cx, caller.current_user())?;
+    }
+    Ok(value)
+}
+
+/// Make `user` the current user of the environment (the settings are left alone).
+fn act_as(cx: &mut ExecContext, user: Oid) -> Result<()> {
+    // Embedded test sessions have no GUC store: resolve with the default path.
+    let path = cx.se.guc.get("search_path").unwrap_or_else(|| "\"$user\", public".to_string());
+    let path = pgarbor_catalog::search_path::SearchPath::parse(&path)?;
+    cx.se.env = cx.se.env.with_current_user(user, &path)?;
+    Ok(())
+}
+
+fn with_proconfig<T>(
+    cx: &mut ExecContext,
+    f: &Function,
+    body: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let config = apply_proconfig(cx, f)?;
+    let out = body(cx);
     // The body's own error wins over one from putting the settings back.
     let restored = restore_proconfig(cx, config);
     out.and_then(|v| restored.map(|()| v))
