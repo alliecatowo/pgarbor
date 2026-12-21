@@ -12,6 +12,9 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/**'
       - '.github/workflows/engine.yml'
+  # macOS runs only here: weekly and on demand. PRs and pushes are Linux only.
+  schedule:
+    - cron: '41 7 * * 1'
   workflow_dispatch:
   pull_request:
     branches: [main]
@@ -29,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: engine-${{ github.event.pull_request.number || github.ref }}
+  group: engine-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -40,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["macos-15"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
