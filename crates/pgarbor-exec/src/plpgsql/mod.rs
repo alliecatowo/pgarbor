@@ -294,7 +294,7 @@ pub(crate) fn before_row(
         return Ok(Some(row));
     }
     if td.cols.iter().any(|c| c.generated.is_some()) {
-        return Err(PgError::unimplemented("EXE-35", "row triggers with generated columns"));
+        return Err(crate::ddl_objects::unsupported_trigger("row triggers with generated columns"));
     }
     let rowtype = snapshot.relation(td.oid).ok_or_else(|| PgError::internal("trigger table not found"))?.rowtype;
     triggers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -388,7 +388,7 @@ fn call_trigger(
                 ))
                 .with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)));
             }
-            Err(PgError::unimplemented("EXE-35", "trigger return value of a different row type"))
+            Err(crate::ddl_objects::unsupported_trigger("trigger return value of a different row type"))
         }
         Some(_) => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned row structure does not match the structure of the triggering table")),
     }

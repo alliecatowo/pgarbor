@@ -88,6 +88,8 @@ pub struct Portal {
 #[derive(Default)]
 pub struct PortalStore {
     pub(crate) map: HashMap<String, Portal>,
+    cursors: HashMap<String, SqlCursor>,
+    pub(crate) cursor_savepoints: Vec<String>,
 }
 
 impl PortalStore {
@@ -105,6 +107,8 @@ impl PortalStore {
     }
     pub fn clear(&mut self) {
         self.map.clear();
+        self.cursors.clear();
+        self.cursor_savepoints.clear();
     }
     pub fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
@@ -271,7 +275,7 @@ impl Session {
         result_formats: Vec<FormatCode>,
     ) -> Result<()> {
         // PG creates the portal (duplicate check) before looking the statement up.
-        if !portal_name.is_empty() && self.portals.contains(portal_name) {
+        if !portal_name.is_empty() && self.portals.name_taken(portal_name) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
         }
         if self.prepared.get(stmt_name).is_none() {
@@ -651,4 +655,133 @@ mod tests {
     #[test]
     #[ignore = "needs API-04/08/09/11"]
     fn portals_disappear_at_commit() {}
+}
+
+// SQL cursors own the typed result, including its descriptor at EOF.
+use pgarbor_sql::parser::cursor::{Direction, SimpleStatement};
+
+struct SqlCursor {
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Vec<Datum>>,
+    // 0 precedes the first row, len + 1 follows the last.
+    position: i64,
+    scroll: bool,
+    hold: bool,
+    // None means WITH HOLD committed in an earlier transaction.
+    depth: Option<usize>,
+}
+
+impl PortalStore {
+    pub(crate) fn name_taken(&self, name: &str) -> bool {
+        self.contains(name) || self.cursors.contains_key(name)
+    }
+
+    pub(crate) fn end_cursors(&mut self, committed: bool) {
+        self.map.clear();
+        self.cursor_savepoints.clear();
+        self.cursors.retain(|_, c| {
+            if committed && c.hold { c.depth = None; }
+            c.depth.is_none()
+        });
+    }
+
+    pub(crate) fn unwind_cursors(&mut self, name: &str, rollback: bool) {
+        if let Some(i) = self.cursor_savepoints.iter().rposition(|s| s == name) {
+            self.cursor_savepoints.truncate(i + usize::from(rollback));
+            self.cursors.retain(|_, c| {
+                if c.depth.is_some_and(|d| d > i) {
+                    if rollback { return false; }
+                    c.depth = Some(i);
+                }
+                true
+            });
+        }
+    }
+}
+
+impl SqlCursor {
+    fn read(&mut self, direction: Direction, moving: bool) -> Result<StatementResult> {
+        let end = self.rows.len() as i64 + 1;
+        let old = self.position;
+        let (target, scan) = match direction {
+            Direction::Scan(n) => (old.saturating_add(n), n != 0),
+            Direction::Relative(n) => (old.saturating_add(n), false),
+            Direction::Absolute(n) => (if n < 0 { end + n } else { n }, false),
+        };
+        let current = (1..end).contains(&old);
+        // PostgreSQL re-fetches the current row by first scanning backwards.
+        let backwards = match direction {
+            Direction::Absolute(n) => n < 0 || (old > 0 && n <= old),
+            Direction::Relative(n) | Direction::Scan(n) => n < 0 || (n == 0 && current && !moving),
+        };
+        if backwards && !self.scroll {
+            return Err(PgError::new(SqlState(*b"55000"), "cursor can only scan forward")
+                .with_hint("Declare it with SCROLL option to enable backward scan."));
+        }
+        self.position = target.clamp(0, end);
+        // Convert the traversed rows to a half-open, zero-based slice.
+        let (lo, hi) = if scan && target > old {
+            (old.min(end - 1), self.position.min(end - 1))
+        } else if scan {
+            ((self.position - 1).max(0), (old - 1).max(0))
+        } else if (1..end).contains(&target) {
+            (target - 1, target)
+        } else {
+            (0, 0)
+        };
+        let count = hi - lo;
+        if moving {
+            return Ok(StatementResult::Command { tag: format!("MOVE {count}") });
+        }
+        let mut rows = self.rows[lo as usize..hi as usize].to_vec();
+        if scan && target < old { rows.reverse(); }
+        Ok(StatementResult::Rows {
+            columns: self.columns.clone(), rows, tag: format!("FETCH {count}"),
+        })
+    }
+}
+
+impl Session {
+    pub(crate) fn run_cursor(&mut self, stmt: &SimpleStatement) -> Result<StatementOutput> {
+        use crate::txn_block::BlockState;
+        if self.block == BlockState::Failed {
+            return Err(pgarbor_core::error::in_failed_transaction());
+        }
+        let missing = |name: &str| PgError::new(
+            SqlState::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"),
+        );
+        let result = match stmt {
+            SimpleStatement::Declare { name, query, hold, scroll } => {
+                if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
+                if self.portals.name_taken(name) {
+                    return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
+                }
+                let mut output = self.run_statement(query, &ParamValues::default())?;
+                let StatementResult::Rows { columns, rows, .. } = output.result else {
+                    return Err(PgError::internal("cursor query returned no row descriptor"));
+                };
+                self.portals.cursors.insert(name.clone(), SqlCursor {
+                    columns, rows, position: 0, hold: *hold, scroll: *scroll,
+                    depth: Some(self.portals.cursor_savepoints.len()),
+                });
+                output.result = StatementResult::Command { tag: "DECLARE CURSOR".into() };
+                return Ok(output);
+            }
+            SimpleStatement::Read { name, direction, moving } => {
+                self.portals.cursors.get_mut(name).ok_or_else(|| missing(name))?.read(*direction, *moving)?
+            }
+            SimpleStatement::Close(Some(name)) => {
+                self.portals.cursors.remove(name).ok_or_else(|| missing(name))?;
+                StatementResult::Command { tag: "CLOSE CURSOR".into() }
+            }
+            SimpleStatement::Close(None) => {
+                self.portals.cursors.clear();
+                StatementResult::Command { tag: "CLOSE CURSOR ALL".into() }
+            }
+            SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
+        };
+        Ok(StatementOutput {
+            result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(),
+        })
+    }
 }

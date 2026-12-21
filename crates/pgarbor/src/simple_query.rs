@@ -33,7 +33,7 @@
 //! statement) and returns its `StatementResult`.
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
-use pgarbor_sql::{parse, RawStatement};
+use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
 use pgarbor_types::{oids, Datum};
 
 use crate::run_stmt::ParamValues;
@@ -110,7 +110,7 @@ impl Session {
             status: TxnStatus::Idle,
         };
 
-        match parse(sql) {
+        match parse_simple(sql) {
             // Step 2: a syntax error fails the whole string before any statement runs.
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.
@@ -149,7 +149,7 @@ impl Session {
     /// several statements; `last` = final statement of the string.
     fn run_query_statement(
         &mut self,
-        raw: &RawStatement,
+        raw: &SimpleStatement,
         implicit: bool,
         last: bool,
         check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
@@ -163,7 +163,11 @@ impl Session {
             self.begin_implicit_block();
         }
         // 4d.
-        let mut output = match self.run_statement(raw, &ParamValues::default()) {
+        let result = match raw {
+            SimpleStatement::Ordinary(stmt) => self.run_statement(stmt, &ParamValues::default()),
+            _ => self.run_cursor(raw),
+        };
+        let mut output = match result {
             Ok(output) => output,
             Err(error) => return Err(StepFailure { error, notices: Vec::new() }),
         };
@@ -267,6 +271,126 @@ mod tests {
     use super::*;
     use crate::database::Database;
     use crate::types::SessionOptions;
+
+    #[test]
+    fn cursor_positions_counts_and_descriptors() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let out = s.simple_query(
+            r#"BEGIN; DECLARE "C" SCROLL CURSOR FOR VALUES (1), (2), (3);
+               DECLARE c CURSOR FOR SELECT 9;
+               FETCH 0 FROM "C"; MOVE 1 IN "C"; FETCH NEXT FROM "C";
+               FETCH c; FETCH 0 FROM "C"; FETCH 8 FROM "C";
+               FETCH ALL FROM "C"; FETCH BACKWARD 2 FROM "C"; CLOSE ALL; COMMIT"#,
+        )?;
+        let tags: Vec<_> = out.iter().map(|o| o.result.tag()).collect();
+        assert_eq!(tags, [
+            "BEGIN", "DECLARE CURSOR", "DECLARE CURSOR", "FETCH 0", "MOVE 1",
+            "FETCH 1", "FETCH 1", "FETCH 1", "FETCH 1", "FETCH 0", "FETCH 2",
+            "CLOSE CURSOR ALL", "COMMIT",
+        ]);
+        assert_eq!(out[5].result.rows(), &[vec![Datum::Int4(2)]]);
+        assert_eq!(out[6].result.rows(), &[vec![Datum::Int4(9)]]);
+        assert_eq!(out[7].result.rows(), out[5].result.rows());
+        assert!(matches!(&out[9].result, StatementResult::Rows { columns, rows, .. }
+            if columns.len() == 1 && rows.is_empty()));
+        assert_eq!(out[10].result.rows(), &[vec![Datum::Int4(3)], vec![Datum::Int4(2)]]);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_exact_end_and_relative_positions() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let out = s.simple_query(
+            r#"BEGIN; DECLARE "select" SCROLL CURSOR FOR VALUES (1), (2);
+               MOVE 2 FROM "select"; FETCH RELATIVE 0 FROM "select";
+               MOVE NEXT FROM "select"; FETCH RELATIVE 0 FROM "select";
+               FETCH ABSOLUTE -1 FROM "select"; FETCH FORWARD -1 FROM "select";
+               MOVE ABSOLUTE 0 FROM "select"; FETCH NEXT FROM "select"; COMMIT"#,
+        )?;
+        assert_eq!(out[2].result.tag(), "MOVE 2");
+        assert_eq!(out[3].result.rows(), &[vec![Datum::Int4(2)]]);
+        assert_eq!(out[4].result.tag(), "MOVE 0");
+        assert_eq!(out[5].result.tag(), "FETCH 0");
+        assert_eq!(out[6].result.rows(), out[3].result.rows());
+        assert_eq!(out[7].result.rows(), &[vec![Datum::Int4(1)]]);
+        assert_eq!(out[8].result.tag(), "MOVE 0");
+        assert_eq!(out[9].result.rows(), out[7].result.rows());
+        assert_eq!(s.simple_query("CLOSE select").unwrap_err().sqlstate.code(), "42601");
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_signed_counts() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let out = s.simple_query(
+            "BEGIN; DECLARE c SCROLL CURSOR FOR VALUES (1), (2), (3), (4);
+             FETCH +1 FROM c; MOVE FORWARD +2 FROM c;
+             FETCH ABSOLUTE +2 FROM c; FETCH RELATIVE +1 FROM c; COMMIT",
+        )?;
+        assert_eq!(out[2].result.rows(), &[vec![Datum::Int4(1)]]);
+        assert_eq!(out[3].result.tag(), "MOVE 2");
+        assert_eq!(out[4].result.rows(), &[vec![Datum::Int4(2)]]);
+        assert_eq!(out[5].result.rows(), &[vec![Datum::Int4(3)]]);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_no_scroll_zero_count() -> Result<()> {
+        for fetch in ["FETCH 0 FROM c", "FETCH RELATIVE 0 FROM c"] {
+            let db = Database::in_memory()?;
+            let mut s = db.session("main", SessionOptions::default())?;
+            s.simple_query("BEGIN; DECLARE c NO SCROLL CURSOR FOR VALUES (1), (2)")?;
+            assert_eq!(s.simple_query(fetch)?[0].result.tag(), "FETCH 0");
+            s.simple_query("FETCH NEXT FROM c")?;
+            assert_eq!(s.simple_query("MOVE 0 FROM c")?[0].result.tag(), "MOVE 1");
+            assert_eq!(s.simple_query(fetch).unwrap_err().sqlstate.code(), "55000");
+            s.simple_query("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_savepoints_and_hold_scope() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("BEGIN; DECLARE h CURSOR WITH HOLD FOR VALUES (1), (2);
+                        DECLARE a CURSOR FOR SELECT 1; SAVEPOINT p;
+                        FETCH h; CLOSE a; DECLARE b CURSOR FOR SELECT 2; ROLLBACK TO p")?;
+        for sql in ["FETCH a", "FETCH b"] {
+            assert_eq!(s.simple_query(sql).unwrap_err().sqlstate.code(), "34000");
+            s.simple_query("ROLLBACK TO p")?;
+        }
+        s.simple_query("DECLARE a CURSOR FOR SELECT 3; COMMIT")?;
+        assert_eq!(s.simple_query("FETCH a").unwrap_err().sqlstate.code(), "34000");
+        assert_eq!(s.simple_query("FETCH h")?[0].result.rows(), &[vec![Datum::Int4(2)]]);
+        s.simple_query("BEGIN; DECLARE b CURSOR WITH HOLD FOR SELECT 4; ROLLBACK")?;
+        assert_eq!(s.simple_query("FETCH b").unwrap_err().sqlstate.code(), "34000");
+        s.simple_query("CLOSE h")?;
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_errors_respect_batch_and_transaction_boundaries() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let bad = s.simple_query_raw("BEGIN; FETCH ABSOLUTE FROM c");
+        assert!(bad.statements.is_empty());
+        assert_eq!(bad.error.unwrap().sqlstate.code(), "42601");
+        let declare = "DECLARE c NO SCROLL CURSOR FOR SELECT 1";
+        assert_eq!(s.simple_query(declare).unwrap_err().sqlstate.code(), "25P01");
+        s.simple_query("BEGIN")?;
+        s.simple_query(declare)?;
+        s.simple_query("SAVEPOINT p")?;
+        assert_eq!(s.simple_query(declare).unwrap_err().sqlstate.code(), "42P03");
+        assert_eq!(s.simple_query("CLOSE c").unwrap_err().sqlstate.code(), "25P02");
+        s.simple_query("ROLLBACK TO p; FETCH c")?;
+        assert_eq!(s.simple_query("FETCH PRIOR FROM c").unwrap_err().sqlstate.code(), "55000");
+        s.simple_query("ROLLBACK")?;
+        Ok(())
+    }
 
     #[test]
     fn bit_strings_bind_store_and_evaluate() {
