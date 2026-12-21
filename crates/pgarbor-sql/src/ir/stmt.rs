@@ -213,6 +213,26 @@ pub struct BoundInsert {
     pub returning: Vec<TargetEntry>,
 }
 
+/// A rule command (`binder::rule_ddl`), executed by the catalog writer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuleStmt {
+    Create { table: Oid, rule: Box<pgarbor_catalog::model::Rule>, or_replace: bool },
+    /// `CREATE OR REPLACE RULE "_RETURN" ... ON SELECT` over a view.
+    ReplaceViewQuery { view: Oid, query: StoredExpr, or_replace: bool },
+    Rename { table: Oid, name: String, new_name: String },
+    Drop { table: Oid, name: String, if_exists: bool },
+}
+
+/// A data-modifying statement after rule rewriting (PG `QueryRewrite`): the queries that replace it, in
+/// execution order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundRewritten {
+    pub queries: Vec<BoundStatement>,
+    /// The query whose rows and count the client sees; `None` reports `default_tag`.
+    pub tag_query: Option<usize>,
+    pub default_tag: &'static str,
+}
+
 /// Bound UPDATE. `range_table[target_rt - 1]` is the target; FROM items follow.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -884,6 +904,10 @@ pub enum BoundStatement {
     Merge(Box<BoundMerge>),
     /// CREATE / ALTER / DROP POLICY (amendment pgarbor-sql-rewrite-rls-merge).
     Policy(Box<PolicyStmt>),
+    /// CREATE / ALTER / DROP RULE.
+    Rule(Box<RuleStmt>),
+    /// A statement replaced by the rewrite rules of its target.
+    Rewritten(Box<BoundRewritten>),
     CreateTableAs(Box<BoundCreateTableAs>),
     Truncate(BoundTruncate),
 
@@ -964,6 +988,15 @@ impl BoundStatement {
                 PolicyStmt::Create(_) => "CREATE POLICY".into(),
                 PolicyStmt::Alter { .. } | PolicyStmt::Rename { .. } => "ALTER POLICY".into(),
                 PolicyStmt::Drop { .. } => "DROP POLICY".into(),
+            },
+            BoundStatement::Rule(r) => match **r {
+                RuleStmt::Create { .. } | RuleStmt::ReplaceViewQuery { .. } => "CREATE RULE".into(),
+                RuleStmt::Rename { .. } => "ALTER RULE".into(),
+                RuleStmt::Drop { .. } => "DROP RULE".into(),
+            },
+            BoundStatement::Rewritten(r) => match r.tag_query.and_then(|i| r.queries.get(i)) {
+                Some(q) => q.tag(),
+                None => r.default_tag.into(),
             },
             BoundStatement::CreateTableAs(_) => "SELECT".into(),
             BoundStatement::Truncate(_) => "TRUNCATE TABLE".into(),
@@ -1064,6 +1097,7 @@ impl BoundStatement {
             BoundStatement::Update(u) => returning_columns(&u.returning),
             BoundStatement::Delete(d) => returning_columns(&d.returning),
             BoundStatement::Merge(m) => returning_columns(&m.returning),
+            BoundStatement::Rewritten(r) => r.tag_query.and_then(|i| r.queries.get(i)).and_then(|q| q.result_columns()),
             BoundStatement::Show(None) => Some(vec![text_col("name"), text_col("setting"), text_col("description")]),
             BoundStatement::Show(Some(n)) => Some(vec![text_col(n)]),
             BoundStatement::Explain(e) => Some(vec![match e.options.format {

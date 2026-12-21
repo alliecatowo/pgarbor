@@ -129,6 +129,8 @@ pub fn execute_with_channel(
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),
+        S::Rule(r) => crate::ddl_rewrite::exec_rule(cx, r),
+        S::Rewritten(r) => crate::rewritten::execute(cx, r),
         S::Do(d) => utility::exec_do(cx, d),
         S::Call(c) => utility::exec_call(cx, c),
         S::Explain(e) => explain_exec::exec_explain(cx, e),

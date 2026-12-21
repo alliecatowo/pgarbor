@@ -78,7 +78,7 @@ impl ViewInfo {
 }
 
 /// Bind the stored definition of view `rel` (PG `ApplyRetrieveRule`).
-fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
     let view = rel
         .view
         .as_ref()

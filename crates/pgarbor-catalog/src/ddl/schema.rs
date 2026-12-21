@@ -151,6 +151,7 @@ impl<'a> CatalogTxn<'a> {
         if is_reserved_name(new_name) {
             return Err(crate::errors::reserved_schema_name(new_name));
         }
+        self.require_no_rule_names(super::rule::Renamed::Schema { name: old_name })?;
         self.update_namespace(oid, |ns| {
             ns.name = new_name.to_string();
             Ok(())

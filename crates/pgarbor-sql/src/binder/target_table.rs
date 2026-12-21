@@ -122,9 +122,13 @@ pub fn open_target_table(
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
             }
+            // A view with an unconditional INSTEAD rule is a plain target: `rule_rewrite` replaces the
+            // statement.
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
-            return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
+            if !super::rule_rewrite::has_instead_rule(rel, kind) {
+                return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
+            }
         }
         RelKind::MatView => {
             return Err(reject(
