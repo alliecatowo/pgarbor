@@ -79,6 +79,8 @@
 INSERT INTO t VALUES (1, 'alpha'), (2, NULL);
 SELECT * FROM t ORDER BY id;</textarea>
 <p class="hint" id="keyboard-hint">Keyboard: press Ctrl+Enter (or ⌘+Enter on Mac) to run.</p>
+<label for="query-history">Recent queries (this tab)</label>
+<select id="query-history" aria-label="Recent executed SQL queries" disabled><option value="">No query history</option></select>
 </section>
 <section class="pane" aria-labelledby="results-title">
 <div class="output-head"><h2 id="results-title">Results</h2><div><button id="copy-results" type="button" disabled>Copy results</button> <button id="clear-output" type="button" disabled aria-label="Clear displayed SQL results; database state will be kept">Clear output</button></div></div>
@@ -96,6 +98,8 @@ const copyResults = document.getElementById('copy-results');
 const resultState = document.getElementById('result-state');
 const preset = document.getElementById('preset');
 const loadPreset = document.getElementById('load-preset');
+const queryHistory = document.getElementById('query-history');
+const history = [];
 const status = document.getElementById('status');
 const loadError = document.getElementById('load-error');
 const retry = document.getElementById('retry');
@@ -129,6 +133,7 @@ function setControlsEnabled(enabled) {
   run.disabled = !enabled;
   preset.disabled = !enabled;
   loadPreset.disabled = !enabled;
+  queryHistory.disabled = !enabled || history.length === 0;
 }
 
 function render(doc, transactionStatus, elapsedMs) {
@@ -205,9 +210,24 @@ async function loadEngine() {
 
 function runSql() {
   if (!wasm) return;
+  const executedSql = sql.value;
+  if (executedSql.trim()) {
+    const previous = history.indexOf(executedSql);
+    if (previous !== -1) history.splice(previous, 1);
+    history.unshift(executedSql);
+    history.length = Math.min(history.length, 5);
+    queryHistory.replaceChildren(element('option', 'Choose a recent query…'));
+    queryHistory.firstElementChild.value = '';
+    history.forEach((query, index) => {
+      const option = element('option', query.replace(/\s+/g, ' ').trim().slice(0, 80));
+      option.value = String(index);
+      queryHistory.append(option);
+    });
+    queryHistory.disabled = false;
+  }
   const started = performance.now();
   try {
-    const response = wasm.exec(sql.value);
+    const response = wasm.exec(executedSql);
     const transactionStatus = wasm.transaction_status();
     render(JSON.parse(response), transactionStatus, Math.round(performance.now() - started));
   } catch (error) {
@@ -218,6 +238,19 @@ function runSql() {
     status.textContent = 'The demo could not display the result.';
   }
 }
+
+queryHistory.addEventListener('change', () => {
+  const query = history[Number(queryHistory.value)];
+  if (query === undefined) return;
+  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this recent query? It will only be loaded; it will not run.')) {
+    queryHistory.value = '';
+    return;
+  }
+  sql.value = query;
+  loadedSql = query;
+  queryHistory.value = '';
+  sql.focus();
+});
 
 async function copyVisibleResults() {
   const tables = [...out.querySelectorAll('table')];
