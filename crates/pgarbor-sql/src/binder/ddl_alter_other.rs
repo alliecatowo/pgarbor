@@ -26,6 +26,8 @@
 //! Name resolution of the altered object uses `env.lookup_class` / `lookup_type` / schema lookup with
 //! the exact PG error texts (`relation "s" does not exist` 42P01, `type "t" does not exist` 42704,
 //! `schema "s" does not exist` 3F000, `sequence "s" does not exist`? -> 42P01 `relation`).
+use crate::extra_stmt::LargeObjectAction;
+use crate::ir::LargeObjectChange;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
@@ -492,6 +494,33 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     classify_alter_type(env, ty, &qn.display())?;
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
+}
+
+/// `ExtraStatement::LargeObject`. The OID follows PG `oidparse`: an integer constant wraps into the
+/// OID range (`-1` names 4294967295), anything wider is read by the OID input function.
+pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
+    let oid = match oid.parse::<i32>() {
+        Ok(v) => v as u32,
+        Err(_) if !oid.bytes().all(|c| c.is_ascii_digit() || c == b'+' || c == b'-') => {
+            return Err(PgError::new(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type oid: \"{oid}\""),
+            ));
+        }
+        Err(_) => oid.parse::<u32>().map_err(|_| {
+            PgError::new(
+                SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                format!("value \"{oid}\" is out of range for type oid"),
+            )
+        })?,
+    };
+    let change = match action {
+        LargeObjectAction::Comment(text) => {
+            LargeObjectChange::Comment(text.clone().filter(|s| !s.is_empty()))
+        }
+        LargeObjectAction::OwnerTo(role) => LargeObjectChange::Owner(ident_role(b, role)?),
+    };
+    Ok(BoundStatement::LargeObject { oid, change })
 }
 
 /// `ExtraStatement::AlterTableSetSchema`: `ALTER TABLE [IF EXISTS] [ONLY] t SET SCHEMA s`. A non-table

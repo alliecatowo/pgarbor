@@ -37,13 +37,13 @@
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch};
+use pgarbor_catalog::model::{FkAction, FkMatch, StoredExpr};
 use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_types::cast::{cast_datum, CastContext};
+use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::{not_distinct, sql_eq};
-use pgarbor_types::context::{FuncCtx, TypeEnv};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::{Datum, TypeId};
 
@@ -52,7 +52,6 @@ use crate::dml_delete::apply_delete;
 use crate::dml_update::apply_update;
 use crate::error::{fk_missing_parent, fk_still_referenced, key_description, row_lock_not_available};
 use crate::eval::eval;
-use crate::exec_session::ExecSessionContext;
 use crate::index_key::{entry_rowid, index_prefix};
 use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
@@ -248,16 +247,7 @@ fn cast_value(ex: &mut Executor, v: &Datum, from: TypeId, to: TypeId) -> Result<
     if from.oid == to.oid || v.is_null() {
         return Ok(v.clone());
     }
-    let session = ExecSessionContext::new(&ex.cx.se, &*ex.cx.txn);
-    let ctx = FuncCtx {
-        env: &ex.cx.se.env,
-        io: &ex.cx.se.io,
-        session: &session,
-        arg_types: &[],
-        result_type: to,
-        collation: 0,
-    };
-    cast_datum(v.clone(), from, to, CastContext::Implicit, &ctx)
+    crate::eval_cast::cast_value(ex.cx, v.clone(), from, to, CastContext::Implicit)
 }
 
 fn cast_all(ex: &mut Executor, values: &[Datum], from: &[TypeId], to: &[TypeId]) -> Result<Vec<Datum>> {
@@ -504,7 +494,7 @@ fn lock_matching(
 
 /// The default value of column `attnum` of the FK table, evaluated for `row` (NULL when none).
 fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datum]) -> Result<Datum> {
-    let default_sql: Option<String> = ex
+    let default: Option<StoredExpr> = ex
         .cx
         .se
         .env
@@ -512,11 +502,11 @@ fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datu
         .relation(fk_td.oid)
         .and_then(|rel| rel.columns.iter().find(|c| c.attnum == attnum))
         .and_then(|c| c.default.as_ref())
-        .map(|d| d.expr.sql.clone());
-    let Some(sql) = default_sql else {
+        .map(|d| d.expr.clone());
+    let Some(stored) = default else {
         return Ok(Datum::Null);
     };
-    let bound = bind_stored_text(&ex.cx.se, &sql, fk_td.oid)?;
+    let bound = bind_stored_text(&ex.cx.se, &stored, fk_td.oid)?;
     let expr = columns_to_input_refs(bound)?;
     let value = eval(ex, &expr, row)?;
     let col_ty = col_type(fk_td, attnum)?;

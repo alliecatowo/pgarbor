@@ -41,7 +41,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 
 use super::context::Binder;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_dependencies};
+use crate::deparse::query::{deparse_viewdef, query_casts, query_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -71,18 +71,19 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
     }
     let env = b.env;
     let snapshot = env.snapshot();
-    let sql = match snapshot.relation(view) {
+    let stored = match snapshot.relation(view) {
         Some(rel) => match rel.view.as_ref() {
-            Some(def) => def.query.sql.clone(),
+            Some(def) => def.query.clone(),
             None => return Err(PgError::internal(format!("view \"{}\" has no definition", rel.name))),
         },
         None => return Err(PgError::internal(format!("relation {view} missing from catalog snapshot"))),
     };
-    let parsed = crate::parser::parse_one(&sql)?;
+    let parsed = crate::parser::parse_one(&stored.sql)?;
     let query: &Query = match parsed.as_ast() {
         Some(Statement::Query(q)) => &**q,
         _ => return Err(PgError::internal("stored definition of a view is not a query")),
     };
+    let _casts = env.enter_stored_casts(&stored.casts);
     let mark = b.deps.len();
     let bound = bind_subselect(b, query, &[]);
     b.deps.truncate(mark);
@@ -198,7 +199,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         name: qn.name.clone(),
         owner: b.env.current_user(),
         columns,
-        query: StoredExpr::new(sql).with_deps(deps),
+        query: StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?),
         or_replace: cv.or_replace,
         materialized: cv.materialized,
         // `WITH NO DATA` leaves the matview unpopulated (scans fail 55000 until a plain REFRESH).

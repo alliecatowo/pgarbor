@@ -58,6 +58,7 @@ pub mod execute;
 pub mod explain_exec;
 pub mod fk;
 pub mod index_key;
+pub mod large_object;
 pub mod index_maint;
 pub mod memtxn;
 pub mod modify;

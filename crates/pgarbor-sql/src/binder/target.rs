@@ -428,7 +428,7 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
         Expr::Ceil { .. } => named("ceil"),
         Expr::Floor { .. } => named("floor"),
         Expr::Position { .. } => named("position"),
-        Expr::Substring { .. } => named("substring"),
+        Expr::Substring { shorthand, .. } => named(if *shorthand { "substr" } else { "substring" }),
         Expr::Trim { trim_where, .. } => match trim_where {
             Some(TrimWhereField::Leading) => named("ltrim"),
             Some(TrimWhereField::Trailing) => named("rtrim"),
