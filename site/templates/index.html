@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body_class %}home{% endblock body_class %}
+{% block body %}
+<main id="main-content">
+  <section class="hero">
+    <div>
+      <p class="kicker">Embedded relational database, written in Rust</p>
+      <h1>PostgreSQL without <em>the server.</em></h1>
+      <p class="lede">One <code>.pga</code> file, copy-on-write branches, and PostgreSQL 18 behavior as the target, checked against a real PostgreSQL 18.6.</p>
+      <div class="actions">
+        <a class="button primary" href="{{ get_url(path="@/docs/quickstart.md") }}">Quickstart →</a>
+        <a class="button" href="{{ config.base_url }}/demo/">Run it in your browser →</a>
+      </div>
+      <p class="warning"><strong>Pre-alpha.</strong> Compatibility is incomplete. Use disposable data.</p>
+    </div>
+    <div class="console" aria-label="Example session">
+      <div class="console-bar">dev.pga</div>
+<pre><code><b>$</b> pgarbor init dev.pga
+<b>$</b> pgarbor exec dev.pga -c "CREATE TABLE notes(id int PRIMARY KEY)"
+<b>$</b> pgarbor exec dev.pga -c "INSERT INTO notes VALUES (1),(2)"
+<b>$</b> pgarbor branch create feature --db dev.pga
+<b>$</b> pgarbor exec dev.pga -b feature -c "INSERT INTO notes VALUES (3)"
+<b>$</b> pgarbor exec dev.pga -c "SELECT count(*) FROM notes"
+ count
+-------
+     2
+(1 row)</code></pre>
+    </div>
+  </section>
+
+  <section class="ledger" aria-label="Features">
+    <a href="{{ get_url(path="@/docs/branching.md") }}"><h2>Branches</h2><p>Create, compare, snapshot, reset and export copy-on-write branches inside one file.</p></a>
+    <a href="{{ get_url(path="@/docs/cli.md") }}"><h2>CLI and wire server</h2><p>Run SQL from the shell, or serve a branch to PostgreSQL clients on localhost.</p></a>
+    <a href="{{ get_url(path="@/docs/embedding.md") }}"><h2>Embed it</h2><p>Rust crate, C ABI, Python, Node and in-memory WebAssembly.</p></a>
+    <a href="{{ get_url(path="@/docs/compatibility.md") }}"><h2>Measured, not promised</h2><p>3,465 of 5,837 differential cases pass (59.36%). See what that does and does not cover.</p></a>
+  </section>
+</main>
+{% endblock body %}

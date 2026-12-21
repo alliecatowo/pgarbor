@@ -385,10 +385,38 @@ fn missing_parent_error(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: 
 }
 
 fn still_referenced_error(ex: &mut Executor, fk: &FkDesc, ref_key: &[Datum], ref_types: &[TypeId]) -> Result<PgError> {
+    parent_reference_error(ex, fk, ref_key, ref_types, FkAction::NoAction)
+}
+
+fn parent_reference_error(
+    ex: &mut Executor,
+    fk: &FkDesc,
+    ref_key: &[Datum],
+    ref_types: &[TypeId],
+    action: FkAction,
+) -> Result<PgError> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let names = col_names(&ref_td, &fk.ref_cols)?;
     let desc = key_description(&ex.cx.se.io_ctx(), &names, ref_types, ref_key)?;
-    Ok(fk_still_referenced(&fk.fk_schema, &fk.ref_table_name, &fk.name, &fk.fk_table_name, &desc))
+    Ok(parent_reference_diagnostic(fk, &desc, action))
+}
+
+fn parent_reference_diagnostic(fk: &FkDesc, desc: &str, action: FkAction) -> PgError {
+    // PostgreSQL ri_triggers.c: ri_ReportViolation distinguishes RESTRICT from NO ACTION.
+    if action == FkAction::Restrict {
+        PgError::new(
+            SqlState::RESTRICT_VIOLATION,
+            format!(
+                "update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
+                fk.ref_table_name, fk.name, fk.fk_table_name
+            ),
+        )
+        .with_detail(format!("{desc} is referenced from table \"{}\".", fk.fk_table_name))
+        .with_table(fk.fk_schema.as_str(), fk.fk_table_name.as_str())
+        .with_constraint(fk.name.as_str())
+    } else {
+        fk_still_referenced(&fk.fk_schema, &fk.ref_table_name, &fk.name, &fk.fk_table_name, desc)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -566,7 +594,7 @@ fn apply_parent_action(ex: &mut Executor, fk: &FkDesc, old_key: &[Datum], new_ke
             if find_referencing(ex, &fk_td, fk, &fk_key, 1)?.is_empty() {
                 Ok(())
             } else {
-                Err(still_referenced_error(ex, fk, old_key, &ref_types)?)
+                Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
             }
         }
         FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => {
@@ -667,6 +695,24 @@ mod tests {
             validated: true,
             delete_set_columns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn restrict_and_no_action_have_distinct_parent_diagnostics() {
+        let fk = fk_with(FkMatch::Simple, vec![1]);
+        let restrict = parent_reference_diagnostic(&fk, "Key (a)=(1)", FkAction::Restrict);
+        assert_eq!(restrict.sqlstate, SqlState::RESTRICT_VIOLATION);
+        assert_eq!(restrict.message, "update or delete on table \"p\" violates RESTRICT setting of foreign key constraint \"c_a_fkey\" on table \"c\"");
+        assert_eq!(restrict.detail.as_deref(), Some("Key (a)=(1) is referenced from table \"c\"."));
+        assert_eq!(restrict.schema.as_deref(), Some("public"));
+        assert_eq!(restrict.table.as_deref(), Some("c"));
+        assert_eq!(restrict.constraint.as_deref(), Some("c_a_fkey"));
+        assert_eq!(restrict.position, None);
+
+        let no_action = parent_reference_diagnostic(&fk, "Key (a)=(1)", FkAction::NoAction);
+        assert_eq!(no_action.sqlstate, SqlState::FOREIGN_KEY_VIOLATION);
+        assert_eq!(no_action.message, "update or delete on table \"p\" violates foreign key constraint \"c_a_fkey\" on table \"c\"");
+        assert_eq!(no_action.detail.as_deref(), Some("Key (a)=(1) is still referenced from table \"c\"."));
     }
 
     #[test]

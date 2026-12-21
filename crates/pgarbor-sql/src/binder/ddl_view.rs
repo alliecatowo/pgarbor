@@ -142,8 +142,12 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
 
     // Column alias list: fewer names than columns is accepted (the rest keep their query names),
-    // more names than columns is 42601 (view.c `DefineView`).
+    // more names than columns is 42601. Materialized views use the CREATE TABLE AS diagnostic
+    // (commands/createas.c), while regular views use view.c `DefineView`.
     if cv.columns.len() > bq.output.len() {
+        if cv.materialized {
+            return Err(diag::syntax("too many column names were specified", None));
+        }
         return Err(diag::syntax("CREATE VIEW specifies more column names than columns", None));
     }
     for (i, col) in cv.columns.iter().enumerate() {
@@ -608,6 +612,56 @@ mod tests {
                 assert!(!v.spec.populated);
             }
             _ => panic!("expected CREATE MATERIALIZED VIEW"),
+        }
+    }
+
+    #[test]
+    fn excess_view_column_names_have_distinct_diagnostics() {
+        let regular = bind_sql("create view v(a, b) as select 1").unwrap_err();
+        assert_eq!(regular.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(regular.message, "CREATE VIEW specifies more column names than columns");
+
+        let materialized = bind_sql("create materialized view m(a, b) as select 1").unwrap_err();
+        assert_eq!(materialized.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(materialized.message, "too many column names were specified");
+    }
+
+    #[test]
+    fn materialized_view_column_list_errors() {
+        for (sql, state, message) in [
+            // Count validation precedes duplicate output name validation.
+            ("create materialized view m(a, b, c) as select 1 as x, 2 as x",
+             SqlState::SYNTAX_ERROR, "too many column names were specified"),
+            ("create materialized view m(a, b) as select 1 with no data",
+             SqlState::SYNTAX_ERROR, "too many column names were specified"),
+            ("create materialized view m(a, a) as select 1, 2",
+             SqlState::DUPLICATE_COLUMN, "column \"a\" specified more than once"),
+            ("create materialized view m as select 1 as x, 2 as x",
+             SqlState::DUPLICATE_COLUMN, "column \"x\" specified more than once"),
+            ("create materialized view m(y) as select 1 as x, 2 as y",
+             SqlState::DUPLICATE_COLUMN, "column \"y\" specified more than once"),
+        ] {
+            let error = bind_sql(sql).unwrap_err();
+            assert_eq!(error.sqlstate, state, "{sql}");
+            assert_eq!(error.message, message, "{sql}");
+        }
+    }
+
+    #[test]
+    fn materialized_view_column_lists_preserve_remaining_names() {
+        for (sql, expected) in [
+            ("create materialized view m(a, b) as select 1 as x, 2 as x", vec!["a", "b"]),
+            ("create materialized view m(a) as select 1 as x, 2 as y", vec!["a", "y"]),
+            ("create materialized view m as select 1 as x, 2 as y", vec!["x", "y"]),
+        ] {
+            match bind_sql(sql) {
+                Ok(BoundStatement::CreateView(v)) => {
+                    assert!(v.spec.materialized);
+                    let names: Vec<&str> = v.spec.columns.iter().map(|c| c.name.as_str()).collect();
+                    assert_eq!(names, expected, "{sql}");
+                }
+                result => panic!("expected CREATE MATERIALIZED VIEW for {sql}: {result:?}"),
+            }
         }
     }
 }

@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block body %}
+{% set docs = get_section(path="docs/_index.md") %}
+<div class="docs">
+  <nav class="sidebar" aria-label="Documentation">
+    <a href="{{ docs.permalink | safe }}" {% if section and section.path == docs.path %}aria-current="page"{% endif %}>{{ docs.title }}</a>
+    {% for p in docs.pages %}
+      <a href="{{ p.permalink | safe }}" {% if page and page.path == p.path %}aria-current="page"{% endif %}>{{ p.title }}</a>
+    {% endfor %}
+  </nav>
+  <main id="main-content">
+    <article>
+      {% if page %}{% set doc = page %}{% else %}{% set doc = section %}{% endif %}
+      <h1>{{ doc.title }}</h1>
+      {{ doc.content | safe }}
+    </article>
+  </main>
+</div>
+{% endblock body %}

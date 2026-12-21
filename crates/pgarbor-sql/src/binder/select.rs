@@ -39,9 +39,8 @@
 //! 3. Follow PG's `transformSelectStmt` order exactly (it fixes which error wins when several apply):
 //!    FROM (`WINDOW` definitions via `window::bind_window_clause` right after it) -> target list -> WHERE
 //!    (`expr::bind_boolean(.., ExprCtx::where_(), "WHERE")`) -> HAVING
-//!    (`ExprCtx::having()`, "HAVING") -> `group::bind_group_by` ->
-//!    `group::resolve_pending_groupings` -> DISTINCT / DISTINCT ON + ORDER BY via
-//!    `order::bind_order_by` (with `order::bind_distinct_on`) -> `group::check_grouping` (the 42803
+//!    (`ExprCtx::having()`, "HAVING") -> `order::bind_order_by` -> `group::bind_group_by` ->
+//!    `order::bind_distinct` -> `group::resolve_pending_groupings` -> `group::check_grouping` (the 42803
 //!    ungrouped-column check over target list, HAVING and ORDER BY expressions) -> unknown-type
 //!    resolution of output entries (`coerce::resolve_unknown_output`, only for non-junk entries and
 //!    only when `!qctx.keep_unknown_outputs`; `bind_select_block` therefore takes the flag).
@@ -652,9 +651,11 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
         Some(e) => Some(expr::bind_boolean(b, e, ExprCtx::having(), "HAVING")?),
         None => None,
     };
-    let group_by = group::bind_group_by(b, &sel.group_by, &mut target_list)?;
+    // PostgreSQL transforms ORDER BY before GROUP BY, so sort-expression errors win
+    // and grouping can reuse target entries added for sorting.
     let distinct_hint = if matches!(sel.distinct, Some(Distinct::Distinct)) { DistinctSpec::All } else { DistinctSpec::None };
     let sort_keys = order::bind_order_by(b, order_items, &mut target_list, &distinct_hint)?;
+    let group_by = group::bind_group_by(b, &sel.group_by, &mut target_list)?;
     let distinct = order::bind_distinct(b, sel.distinct.as_ref(), &mut target_list, &sort_keys)?;
     b.scope_mut()?.aggs_allowed_here = false;
     group::resolve_pending_groupings(b, &group_by, &mut target_list, having.as_mut())?;
@@ -857,6 +858,43 @@ mod tests {
             assert_eq!(err.message, "WITH TIES cannot be specified without ORDER BY clause");
             assert_eq!(err.position, Some(prefix.chars().count() as u32 + 1));
         }
+    }
+
+    #[test]
+    fn self_join_ambiguity_reports_order_by_before_group_by() -> Result<()> {
+        use pgarbor_catalog::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let ctx = crate::BindContext {
+            env: &env,
+            session: crate::BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let create = crate::parser::parse_one("CREATE TABLE tm (a int, b int, c text, d text)")?;
+        let BoundStatement::CreateTable(spec) = crate::bind(&create, &ctx)?.statement else {
+            return Err(PgError::internal("expected a CREATE TABLE statement"));
+        };
+        let (_, next_env) = testing::run(&mut kv, &env, |txn| txn.create_table(&spec).map(|_| ()))?;
+        let ctx = crate::BindContext { env: &next_env, ..ctx };
+
+        for (sql, position) in [
+            ("SELECT count(x.a) FROM tm x, tm y WHERE x.a = y.a GROUP BY b / 2 ORDER BY b / 2", 75),
+            ("SELECT count(*) FROM tm x, tm y WHERE x.a = y.a GROUP BY b ORDER BY b", 69),
+            ("SELECT count(*) FROM tm x, tm y WHERE x.a = y.a GROUP BY b", 58),
+        ] {
+            let stmt = crate::parser::parse_one(sql)?;
+            let err = crate::bind(&stmt, &ctx).expect_err("unqualified b is ambiguous");
+            assert_eq!(err.sqlstate, SqlState::AMBIGUOUS_COLUMN, "{sql}");
+            assert_eq!(err.message, "column reference \"b\" is ambiguous", "{sql}");
+            assert_eq!(err.position, Some(position), "{sql}");
+        }
+        let qualified = crate::parser::parse_one(
+            "SELECT count(x.a) FROM tm x, tm y WHERE x.a = y.a GROUP BY x.b / 2 ORDER BY x.b / 2",
+        )?;
+        crate::bind(&qualified, &ctx)?;
+        Ok(())
     }
 
     fn rel_entry(name: &str, rel_kind: RelKind) -> RangeEntry {

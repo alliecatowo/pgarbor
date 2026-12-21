@@ -953,7 +953,9 @@ fn init_deg_consts() -> DegConsts {
         one_minus_cos_60: 1.0 - (60.0 * RADIANS_PER_DEGREE).cos(),
         asin_0_5: 0.5f64.asin(),
         acos_0_5: 0.5f64.acos(),
-        atan_1_0: 1.0f64.atan(),
+        // PG hides this input from constant folding so the scaling constant
+        // uses the same runtime libm as atan/atan2 on the argument.
+        atan_1_0: std::hint::black_box(1.0f64).atan(),
         tan_45: 0.0,
         cot_45: 0.0,
     };
@@ -1027,10 +1029,17 @@ fn c_dasind(x: f64) -> Result<f64> {
 }
 
 fn c_datand(x: f64) -> Result<f64> {
+    // Apple's atan can round a radian one ulp above glibc's, which PG's
+    // degree scaling amplifies. The angle of (1, x) uses Apple's separate
+    // atan2 implementation and preserves signed zero and both infinities.
+    if cfg!(target_vendor = "apple") {
+        return c_datan2d(x, 1.0);
+    }
     if x.is_nan() {
         return Ok(f64::NAN);
     }
     let k = deg_consts();
+    // PG divides first, then multiplies: changing the order changes rounding.
     let r = (x.atan() / k.atan_1_0) * 45.0;
     if r.is_infinite() {
         return Err(overflow());
@@ -1638,6 +1647,61 @@ mod tests {
         assert_eq!(f8(run(2735, &[Datum::Float8(30.0)])), 0.5);
         assert_eq!(f8(run(2736, &[Datum::Float8(60.0)])), 0.5);
         assert_eq!(f8(run(2735, &[Datum::Float8(180.0)])), 0.0);
+    }
+
+    #[test]
+    fn degree_trig_recorded_case() {
+        for (x, expected) in [
+            (0.0, 0.0), (30.0, 0.5), (90.0, 1.0), (150.0, 0.5),
+            (180.0, 0.0), (210.0, -0.5), (270.0, -1.0),
+            (330.0, -0.5), (360.0, 0.0),
+        ] {
+            assert_eq!(f8(run(2735, &[Datum::Float8(x)])), expected);
+        }
+        for (x, expected) in [
+            (0.0, 1.0), (60.0, 0.5), (90.0, 0.0), (120.0, -0.5),
+            (180.0, -1.0), (240.0, -0.5), (270.0, 0.0),
+            (300.0, 0.5), (360.0, 1.0),
+        ] {
+            assert_eq!(f8(run(2736, &[Datum::Float8(x)])), expected);
+        }
+        for (x, asin, acos) in [
+            (-1.0, -90.0, 180.0), (-0.5, -30.0, 120.0),
+            (0.0, 0.0, 90.0), (0.5, 30.0, 60.0), (1.0, 90.0, 0.0),
+        ] {
+            assert_eq!(f8(run(2731, &[Datum::Float8(x)])), asin);
+            assert_eq!(f8(run(2732, &[Datum::Float8(x)])), acos);
+        }
+    }
+
+    #[test]
+    fn atand_uses_postgres_scaling_order() {
+        // Recorded PG18 values, including the two rows rejected by the host.
+        for (x, expected) in [
+            (-1.0, -45.0),
+            (-0.5, -26.565051177077986),
+            (0.0, 0.0),
+            (0.5, 26.565051177077986),
+            (1.0, 45.0),
+            (f64::NEG_INFINITY, -90.0),
+            (f64::INFINITY, 90.0),
+        ] {
+            assert_eq!(f8(run(2733, &[Datum::Float8(x)])), expected, "atand({x})");
+        }
+        // Check both sides of the rounding boundaries independently of host atan.
+        for (x, expected) in [
+            (f64::from_bits(0.5f64.to_bits() - 1), 26.565051177077986),
+            (f64::from_bits(0.5f64.to_bits() + 1), 26.565051177077997),
+            (f64::from_bits(1.0f64.to_bits() - 1), 45.0),
+            (f64::from_bits(1.0f64.to_bits() + 1), 45.00000000000001),
+            (2.0, 63.43494882292201),
+        ] {
+            for sign in [-1.0, 1.0] {
+                assert_eq!(f8(run(2733, &[Datum::Float8(sign * x)])), sign * expected);
+            }
+        }
+        assert!(f8(run(2733, &[Datum::Float8(f64::NAN)])).is_nan());
+        assert_eq!(f8(run(2733, &[Datum::Float8(-0.0)])).to_bits(), (-0.0f64).to_bits());
     }
 
     #[test]
