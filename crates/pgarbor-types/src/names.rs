@@ -730,6 +730,23 @@ mod tests {
     }
 
     #[test]
+    fn grammar_text_spells_keywords_as_catalog_types() {
+        for (name, text) in [
+            ("int", "pg_catalog.int4"),
+            ("int4", "int4"),
+            ("double precision", "pg_catalog.float8"),
+            ("character", "pg_catalog.bpchar"),
+            ("ms_m", "ms_m"),
+        ] {
+            assert_eq!(tn(name, &[]).grammar_text(), text);
+        }
+        assert_eq!(tn("float", &[10]).grammar_text(), "pg_catalog.float4");
+        assert_eq!(TypeName { array_dims: 2, ..tn("int", &[]) }.grammar_text(), "pg_catalog.int4[]");
+        assert_eq!(TypeName { quoted: true, ..tn("int", &[]) }.grammar_text(), "int");
+        assert_eq!(TypeName { schema: Some("s".into()), ..tn("int", &[]) }.grammar_text(), "s.int");
+    }
+
+    #[test]
     fn format_acceptance() {
         let e = builtin_env();
         assert_eq!(format_type(e, 1043, 14).unwrap(), "character varying(10)");

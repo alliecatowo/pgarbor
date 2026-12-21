@@ -89,7 +89,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_ddl_expr, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -872,8 +872,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
         // A column of a domain with a DEFAULT: existing rows take the domain's default as the
         // column's missing value (PG `ATExecAddColumn` uses `get_typdefault`).
         if let Some(stored) = domain_default(b, type_id.oid) {
-            let bound = bind_stored_expr(b, &stored, ev.oid, ExprCtx::column_default())?;
-            let coerced = super::coerce::coerce_assignment(b, &BoundArg::new(bound, None), &name, type_id)?;
+            let coerced = bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?;
             let (fast, volatile) = fast_default_of(b, &coerced)?;
             if !volatile {
                 spec.fast_default = fast;

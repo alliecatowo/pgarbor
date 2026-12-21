@@ -294,7 +294,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["SECURITY", "LABEL"], "SECURITY LABEL"),
     (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
     (&["COMMENT", "ON", "RULE"], "COMMENT ON RULE"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
@@ -3100,10 +3099,31 @@ mod tests {
             ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
             ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
         );
-        assert_eq!(
-            ok("SECURITY LABEL ON TABLE t IS 'x'"),
-            ExtraStatement::Unsupported { feature: "SECURITY LABEL".into() }
-        );
+    }
+
+    #[test]
+    fn security_label_grammar() {
+        let provider = |sql: &str| match ok(sql) {
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);
+        assert_eq!(provider("security label for 'p' on column s.t.c is null").as_deref(), Some("p"));
+        for object in [
+            "MATERIALIZED VIEW v", "FOREIGN DATA WRAPPER w", "EVENT TRIGGER e", "ACCESS METHOD m", "PROCEDURAL LANGUAGE l",
+            "TEXT SEARCH PARSER p", "STATISTICS s", "LARGE OBJECT 12", "AGGREGATE a(*)", "FUNCTION f(int, text)",
+            "ROLE r", "DATABASE d", "DOMAIN d", "TYPE t", "SCHEMA s", "COLLATION c", "CONVERSION c",
+        ] {
+            assert_eq!(provider(&format!("SECURITY LABEL ON {object} IS 'x'")), None);
+        }
+        for (sql, token) in [
+            ("SECURITY LABEL ON OPERATOR +(int, int) IS 'x'", "OPERATOR"),
+            ("SECURITY LABEL ON CAST (int AS text) IS 'x'", "CAST"),
+            ("SECURITY LABEL ON TEXT SEARCH t IS 'x'", "t"),
+            ("SECURITY LABEL ON TABLE t IS 5", "5"),
+        ] {
+            assert_eq!(err(sql).message, format!("syntax error at or near \"{token}\""), "{sql}");
+        }
     }
 
     #[test]

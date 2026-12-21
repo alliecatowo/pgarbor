@@ -60,7 +60,7 @@ use super::coerce::{coerce_assignment, coerce_to_boolean};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::from::relation_range_entry;
 use super::scope::{add_namespace_for_range, add_range_entry};
-use super::stored::bind_stored_expr;
+use super::stored::{bind_stored_default, bind_stored_expr};
 use crate::diag::with_position;
 use crate::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeEntry, TargetCheck, TargetColumn, TargetTable};
 
@@ -297,8 +297,7 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
             None => return Ok(None),
         },
     };
-    let bound = bind_stored_expr(b, &stored, rel.oid, ExprCtx::column_default())?;
-    let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+    let coerced = bind_stored_default(b, &stored, rel.oid, ExprCtx::column_default(), &c.name, c.type_id)?;
     // PG stores no pg_attrdef row for a bare NULL constant, so `SET DEFAULT NULL` on a view column
     // leaves the base table's default in effect.
     if rel.kind == RelKind::View && coerced.is_null_const() {

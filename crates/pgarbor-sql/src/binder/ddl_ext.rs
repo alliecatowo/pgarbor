@@ -454,6 +454,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             let names = names.iter().map(|n| b.ident(n)).collect();
             Ok(ext(ExtDdl::DropExtensions { if_exists: *if_exists, names, cascade: *cascade }))
         }
+        ExtStmt::SecurityLabel { provider } => {
+            Ok(ext(ExtDdl::SecurityLabel { provider: provider.as_ref().map(|p| b.ident(p)) }))
+        }
         ExtStmt::Comment { object, text } => {
             let text = match text {
                 Some(s) if !s.is_empty() => Some(s.clone()),

@@ -60,6 +60,22 @@ pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: E
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
 
+/// [`bind_stored_expr`] for a column or domain DEFAULT, then the assignment coercion to the column type
+/// (PG `build_column_default`). The stored text leaves that implicit cast out, so it too is looked up
+/// among the casts recorded with the expression.
+pub fn bind_stored_default(
+    b: &mut Binder,
+    stored: &StoredExpr,
+    rel_oid: Oid,
+    ec: ExprCtx,
+    col_name: &str,
+    col_type: TypeId,
+) -> Result<BoundExpr> {
+    let bound = bind_stored_expr(b, stored, rel_oid, ec)?;
+    let _casts = b.env.enter_stored_casts(&stored.casts);
+    coerce_assignment(b, &BoundArg::new(bound, None), col_name, col_type)
+}
+
 /// Bind an already parsed user expression (ON CONFLICT inference elements) in the scope of relation
 /// `rel_oid`, as [`bind_stored_expr`] does for catalog text. Unlike stored text, its errors belong to the
 /// user and are returned unchanged.
