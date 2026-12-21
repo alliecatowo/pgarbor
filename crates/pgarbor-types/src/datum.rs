@@ -13,6 +13,7 @@
 //! | float4 (700) / float8 (701)                      | `Float4` / `Float8`                 |
 //! | numeric (1700)                                   | `Numeric`                           |
 //! | text (25), varchar (1043), bpchar (1042, stored WITH its blank padding), name (19), unknown (705), cstring (2275), pg_node_tree (194), aclitem (1033, canonical text), enum labels (any enum type) | `Text` |
+//! | bit / varbit                                     | `Bits`                              |
 //! | bytea (17)                                       | `Bytea`                             |
 //! | uuid (2950)                                      | `Uuid`                              |
 //! | date (1082)                                      | `Date` days since 2000-01-01; `i32::MAX` = 'infinity', `i32::MIN` = '-infinity' |
@@ -35,7 +36,7 @@ use crate::array::Array;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
-use pgarbor_common::Oid;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -159,6 +160,7 @@ pub enum Datum {
     Numeric(Numeric),
     Text(String),
     Bytea(Vec<u8>),
+    Bits(BitString),
     Uuid([u8; 16]),
     Date(i32),
     Time(i64),
@@ -173,6 +175,71 @@ pub enum Datum {
     Oid(u32),
     Char(u8),
     Record(Vec<Datum>),
+}
+
+/// A logical bit string with zeroed low padding in its last byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitString {
+    len: u32,
+    bytes: Vec<u8>,
+}
+
+impl BitString {
+    pub(crate) fn zeroed(len: u32) -> Result<Self> {
+        if len > i32::MAX as u32 {
+            return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "bit string is too large"));
+        }
+        let mut bytes = Vec::new();
+        let size = (len as usize).div_ceil(8);
+        bytes.try_reserve_exact(size).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "bit string is too large")
+        })?;
+        bytes.resize(size, 0);
+        Ok(Self { len, bytes })
+    }
+
+    pub(crate) fn valid_packed(len: u32, bytes: &[u8]) -> bool {
+        len <= i32::MAX as u32
+            && bytes.len() == (len as usize).div_ceil(8)
+            && bytes.last().is_none_or(|b| b & !Self::last_mask(len) == 0)
+    }
+
+    pub(crate) fn last_mask(len: u32) -> u8 {
+        u8::MAX << ((8 - len % 8) % 8)
+    }
+
+    pub(crate) fn from_packed(len: u32, bytes: Vec<u8>) -> Self {
+        debug_assert!(Self::valid_packed(len, &bytes));
+        Self { len, bytes }
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn get(&self, index: u32) -> bool {
+        debug_assert!(index < self.len);
+        self.bytes[(index / 8) as usize] & (0x80 >> (index % 8)) != 0
+    }
+
+    pub(crate) fn set(&mut self, index: u32, bit: bool) {
+        debug_assert!(index < self.len);
+        let byte = &mut self.bytes[(index / 8) as usize];
+        let mask = 0x80 >> (index % 8);
+        *byte = (*byte & !mask) | if bit { mask } else { 0 };
+    }
+
+    pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.bytes.cmp(&other.bytes).then(self.len.cmp(&other.len))
+    }
 }
 
 /// `Date` value for 'infinity'.
@@ -282,6 +349,7 @@ impl Datum {
             Datum::Numeric(_) => "Numeric",
             Datum::Text(_) => "Text",
             Datum::Bytea(_) => "Bytea",
+            Datum::Bits(_) => "Bits",
             Datum::Uuid(_) => "Uuid",
             Datum::Date(_) => "Date",
             Datum::Time(_) => "Time",

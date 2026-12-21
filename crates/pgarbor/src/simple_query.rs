@@ -69,6 +69,7 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
         Datum::Numeric(_) => oids::NUMERIC,
         Datum::Text(_) => oids::TEXT,
         Datum::Bytea(_) => oids::BYTEA,
+        Datum::Bits(_) => oids::BIT,
         Datum::Uuid(_) => oids::UUID,
         Datum::Date(_) => oids::DATE,
         Datum::Time(_) => oids::TIME,
@@ -266,6 +267,41 @@ mod tests {
     use super::*;
     use crate::database::Database;
     use crate::types::SessionOptions;
+
+    #[test]
+    fn bit_strings_bind_store_and_evaluate() {
+        let db = Database::in_memory().unwrap();
+        let mut session = db.session("main", SessionOptions::default()).unwrap();
+        session.simple_query("CREATE TABLE bits (fixed bit(5), varying bit varying(9))").unwrap();
+        session.simple_query("INSERT INTO bits VALUES (B'00100', X'0a'), (B'00000', B'')").unwrap();
+        let result = session.simple_query(
+            "SELECT fixed::text, varying::text, length(fixed), (fixed << 1)::text, \
+             (fixed # B'00011')::text, (fixed || B'0')::text FROM bits ORDER BY fixed",
+        ).unwrap();
+        assert_eq!(result[0].result.rows(), &[
+            vec![
+                Datum::text("00000"), Datum::text(""), Datum::Int4(5),
+                Datum::text("00000"), Datum::text("00011"), Datum::text("000000"),
+            ],
+            vec![
+                Datum::text("00100"), Datum::text("00001010"), Datum::Int4(5),
+                Datum::text("01000"), Datum::text("00111"), Datum::text("001000"),
+            ],
+        ]);
+        for (sql, state) in [
+            ("INSERT INTO bits VALUES (B'1', B'')", "22026"),
+            ("INSERT INTO bits VALUES (B'00000', X'000')", "22001"),
+            ("SELECT B'001' & B'10'", "22026"),
+            ("SELECT B' 0'", "22P02"),
+            ("SELECT X'0 '", "22P02"),
+        ] {
+            let error = session.simple_query(sql).unwrap_err();
+            assert_eq!(error.sqlstate.code(), state, "{sql}");
+            if state == "22P02" {
+                assert_eq!(error.position, Some(8), "{sql}");
+            }
+        }
+    }
 
     #[test]
     fn param_oids_follow_datum_variants() {

@@ -157,6 +157,7 @@ fn variant_type(d: &Datum) -> TypeId {
         Datum::Numeric(_) => TypeId::NUMERIC,
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
+        Datum::Bits(_) => TypeId::of(oids::BIT),
         Datum::Uuid(_) => TypeId::UUID,
         Datum::Date(_) => TypeId::DATE,
         Datum::Time(_) => TypeId::TIME,
