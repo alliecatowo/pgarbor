@@ -78,6 +78,58 @@ fn ssl_request_is_refused_with_n() {
 }
 
 #[test]
+fn invalid_startup_sends_one_fatal_response_and_closes() {
+    use std::io::Write;
+
+    let (server, addr) = server();
+    for (packet, sqlstate) in [
+        (&b"\0\0\0\x03"[..], &b"C08P01"[..]),
+        (&b"\0\0\0\x09\0\x03\0\0\0"[..], &b"C28000"[..]),
+    ] {
+        let mut socket = TcpStream::connect(addr).expect("connect");
+        socket.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+        socket.write_all(packet).expect("send invalid startup packet");
+        assert_one_fatal_and_eof(&mut socket, sqlstate);
+    }
+    WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("subsequent startup");
+    server.shutdown().expect("shutdown");
+}
+
+fn assert_one_fatal_and_eof(socket: &mut TcpStream, sqlstate_field: &[u8]) {
+    use std::io::Read;
+
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).expect("fatal response and EOF");
+    assert_eq!(response[0], b'E');
+    let length = u32::from_be_bytes(response[1..5].try_into().expect("error length"));
+    assert_eq!(response.len(), 1 + length as usize);
+    let fields = &response[5..];
+    assert!(fields.split(|&byte| byte == 0).any(|field| field == b"SFATAL"));
+    assert!(fields.split(|&byte| byte == 0).any(|field| field == sqlstate_field));
+}
+
+#[test]
+fn password_policy_sends_one_fatal_when_role_has_no_password() {
+    use std::io::{Read, Write};
+
+    let db = Database::in_memory().expect("test database");
+    let mut cfg = ServerConfig::loopback("main");
+    cfg.auth = pgarbor_wire::AuthPolicy::Password;
+    let server = Server::start(db, cfg).expect("test server");
+    let mut socket = TcpStream::connect(server.tcp_addr().expect("TCP listener")).expect("connect");
+    socket.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+    let startup = b"\0\x03\0\0user\0postgres\0database\0postgres\0\0";
+    socket.write_all(&((startup.len() + 4) as u32).to_be_bytes()).expect("startup length");
+    socket.write_all(startup).expect("startup message");
+    let mut challenge = [0; 9];
+    socket.read_exact(&mut challenge).expect("password challenge");
+    assert_eq!(&challenge, b"R\0\0\0\x08\0\0\0\x03");
+    socket.write_all(b"p\0\0\0\x0fdisposable\0").expect("password message");
+    assert_one_fatal_and_eof(&mut socket, b"C28P01");
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
 fn protocol_30_and_32_backend_keys_have_the_negotiated_lengths() {
     use std::io::{Read, Write};
     let (server, addr) = server();
@@ -87,17 +139,20 @@ fn protocol_30_and_32_backend_keys_have_the_negotiated_lengths() {
 
     let mut socket = TcpStream::connect(addr).expect("3.2 connect");
     let mut payload = Vec::from(196_610u32.to_be_bytes());
-    payload.extend_from_slice(b"user\0postgres\0database\0postgres\0client_encoding\0UTF8\0\0");
+    // With no database parameter, startup defaults it to the user name.
+    payload.extend_from_slice(b"user\0postgres\0client_encoding\0UTF8\0\0");
     let length = (payload.len() + 4) as u32;
     socket.write_all(&length.to_be_bytes()).expect("startup length");
     socket.write_all(&payload).expect("startup packet");
     let mut found_key_len = None;
+    socket.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
     loop {
         let mut header = [0u8; 5];
         socket.read_exact(&mut header).expect("backend header");
         let body_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4;
         let mut body = vec![0u8; body_len];
         socket.read_exact(&mut body).expect("backend body");
+        assert_ne!(header[0], b'E', "unexpected startup error: {body:?}");
         if header[0] == b'K' { found_key_len = Some(body.len().saturating_sub(4)); }
         if header[0] == b'Z' { break; }
     }

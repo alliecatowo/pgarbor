@@ -62,7 +62,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             return Ok(());
         }
         Err(error) => {
-            if let WireError::Pg(pg) = &error { send_fatal(&mut io, pg.clone()); }
+            // Startup negotiation has already reported any protocol error.
             io.shutdown();
             return Err(error);
         }
@@ -84,7 +84,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     };
 
     if let Err(error) = crate::auth::authenticate(&mut io, shared, &startup, deadline) {
-        if let WireError::Pg(pg) = &error { send_fatal(&mut io, pg.clone()); }
+        // Authentication reports its own errors before returning.
         io.shutdown();
         return Err(error);
     }
