@@ -3,12 +3,22 @@ name: Rust workspace tests
 on:
   push:
     branches: [main]
+    paths:
+      - 'crates/**'
+      - 'include/**'
+      - 'contracts/reference/**' # pgarbor-catalog include_str!s from here
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/engine.yml'
   workflow_dispatch:
   pull_request:
     branches: [main]
     paths:
       - 'crates/**'
       - 'include/**'
+      - 'contracts/reference/**' # pgarbor-catalog include_str!s from here
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
