@@ -58,15 +58,21 @@ pub fn parse_timezone_setting(value: &str) -> Result<TimeZoneSetting> {
         }
         return Ok(TimeZoneSetting::Fixed { name: value.to_string(), secs_east: east as i32 });
     }
-    match zone::canonical_name(value) {
+    let canonical = zone::canonical_name(value);
+    // A POSIX TZ string that is not a file name: `<-07>+07`, `PST8PDT`, `CST7CDT,M4.1.0,M10.5.0`.
+    if canonical.is_none() {
+        if let Some(rules) = Zone::posix(value) {
+            return Ok(match rules.fixed_east() {
+                Some(secs_east) => TimeZoneSetting::Fixed { name: value.to_string(), secs_east },
+                None => TimeZoneSetting::Named(value.to_string()),
+            });
+        }
+    }
+    match canonical {
         Some(canon) => match etc_gmt_offset(canon) {
             Some(secs_east) => Ok(TimeZoneSetting::Fixed { name: canon.to_string(), secs_east }),
             None => Ok(TimeZoneSetting::Named(canon.to_string())),
         },
-        // A full POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`.
-        None if value.contains(',') && Zone::posix(value).is_some() => {
-            Ok(TimeZoneSetting::Named(value.to_string()))
-        }
         None => Err(tz_invalid(value)),
     }
 }
@@ -293,7 +299,10 @@ fn interval_setting(value: &str) -> Result<TimeZoneSetting> {
         .unwrap_or("")
         .trim_start()
         .strip_prefix('\'')
-        .and_then(|r| r.strip_suffix('\''))
+        .and_then(|r| r.split_once('\''))
+        // Field qualifiers (`HOUR TO MINUTE`) may follow the literal.
+        .filter(|(_, rest)| rest.bytes().all(|c| c.is_ascii_alphabetic() || c == b' '))
+        .map(|(inner, _)| inner)
         .ok_or_else(|| tz_invalid(value))?;
     if inner.bytes().any(|c| c.is_ascii_alphabetic()) {
         return Err(PgError::unimplemented("TYP-25", "INTERVAL-form TimeZone values with units"));
