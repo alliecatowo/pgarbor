@@ -33,6 +33,7 @@ pub mod formatting;
 pub mod func;
 pub mod io;
 pub mod json;
+pub mod jsonpath;
 pub mod keycodec;
 pub mod logic;
 pub mod names;

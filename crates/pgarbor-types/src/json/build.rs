@@ -277,14 +277,14 @@ fn is_valid_json_number(s: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Appends `YYYY-MM-DD` (display year) and returns true when the date is BC.
-fn push_date(out: &mut String, year: i32, mon: i32, mday: i32) -> bool {
+pub(crate) fn push_date(out: &mut String, year: i32, mon: i32, mday: i32) -> bool {
     let (disp, bc) = if year > 0 { (year, false) } else { (1 - year, true) };
     out.push_str(&format!("{:04}-{:02}-{:02}", disp, mon, mday));
     bc
 }
 
 /// XSD zone suffix `+HH:MM` (`:SS` only when seconds are nonzero); `west` is seconds WEST of UTC.
-fn push_xsd_zone(out: &mut String, west: i32) {
+pub(crate) fn push_xsd_zone(out: &mut String, west: i32) {
     let east = west.wrapping_neg();
     out.push(if east >= 0 { '+' } else { '-' });
     let a = east.unsigned_abs();
@@ -295,7 +295,7 @@ fn push_xsd_zone(out: &mut String, west: i32) {
     }
 }
 
-fn xsd_tm(tm: &Tm, tz_west: Option<i32>) -> String {
+pub(crate) fn xsd_tm(tm: &Tm, tz_west: Option<i32>) -> String {
     let mut s = String::with_capacity(32);
     let bc = push_date(&mut s, tm.year, tm.mon, tm.mday);
     s.push('T');

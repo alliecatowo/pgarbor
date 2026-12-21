@@ -107,6 +107,7 @@ fn starts_at(b: &[u8], i: usize, pat: &[u8]) -> bool {
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.input {
+        "jsonpath_in" => crate::jsonpath::canonicalize(s).map(Datum::Text),
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
         "aclitemin" => aclitem_in(s),
@@ -119,6 +120,10 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     let info = routine_info(ctx, ty)?;
     match info.output {
+        "jsonpath_out" => match d {
+            Datum::Text(path) => Ok(path.clone()),
+            other => Err(type_mismatch("jsonpath", other)),
+        },
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
         "aclitemout" => aclitem_out(d),
@@ -132,6 +137,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.receive {
+        "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
@@ -144,6 +150,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let info = routine_info(ctx, ty)?;
     match info.send {
+        "jsonpath_send" => crate::jsonpath::funcs::send(d),
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
         "anyarray_send" | "anycompatiblearray_send" => array_send(ctx, d),
@@ -155,6 +162,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 
 /// Function registry hook for implemented procs in the fallback catalog category.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    if let Some(found) = crate::jsonpath::funcs::lookup(proc) {
+        return Some(found);
+    }
     let function: ScalarFn = match proc.prosrc {
         "biteq" => |args, _| bit_compare(args, |o| o.is_eq()),
         "bitne" => |args, _| bit_compare(args, |o| o.is_ne()),
