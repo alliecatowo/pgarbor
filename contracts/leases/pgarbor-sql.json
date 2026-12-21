@@ -9,7 +9,8 @@
     "SQL-02"
    ],
    "files": [
-    "crates/pgarbor-sql/src/parser.rs"
+    "crates/pgarbor-sql/src/parser.rs",
+    "crates/pgarbor-sql/src/cursor.rs"
    ],
    "model_tier": "haiku",
    "summary": "[north-star] Statement splitting and parsing with sqlparser 0.63 (PostgreSqlDialect), source spans, PG syntax errors.",

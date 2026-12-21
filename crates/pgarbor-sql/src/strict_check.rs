@@ -304,7 +304,7 @@ fn token_text(src: &SourceMap, start: Location, end: Location) -> &str {
 
 /// Check a `ColId` at `sig[i]` and any `'.' ColId` continuation after it when `dotted` is set by the
 /// caller; returns the index of the first token after the name. EOF and non-identifiers are errors.
-fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result<usize> {
+pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result<usize> {
     let t = match sig.get(i) {
         Some(t) => *t,
         None => return Err(diag::syntax_error_eof(src.end_pos())),
