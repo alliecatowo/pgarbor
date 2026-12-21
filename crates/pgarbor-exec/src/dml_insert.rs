@@ -22,6 +22,7 @@
 //! (which calls `insert_row` when there is no conflict); else `insert_row`. Returns
 //! `Some(InsertedRow)` for rows that were inserted or updated, `None` for rows skipped by DO NOTHING.
 //! A plain failing row is an `Err` (the statement fails).
+use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::InsertSpec;
 use pgarbor_types::Datum;
@@ -93,19 +94,39 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     Ok(row)
 }
 
+/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it.
+pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    if !crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert) {
+        return Ok(Some(row));
+    }
+    let Some(row) = crate::triggers::before_row(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])? else {
+        return Ok(None);
+    };
+    if !crate::partition::check_partition_constraint(ex, leaf, &row)? {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+            "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
+        ));
+    }
+    Ok(Some(row))
+}
+
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         // Callers route first (`insert_routed`); a partitioned table stores no rows itself.
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row.to_vec())?;
-        return insert_row_ref(ex, &leaf, &leaf_row);
+        return match before_routed_insert(ex, &leaf, leaf_row)? {
+            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row),
+            None => Err(crate::ddl_objects::unsupported_trigger("skipping a routed row in COPY or CREATE TABLE AS")),
+        };
     }
     constraints::enforce(ex, td, row)?;
     crate::partition::check_direct_insert(ex, td, row)?;
     let rowid = rowstore::insert_heap(ex, td, row)?;
     let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
-    after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks)?;
+    after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
 }
@@ -128,9 +149,7 @@ pub fn insert_input_row(
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
-        if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
-            return Err(crate::ddl_objects::unsupported_trigger("row triggers on partition-routed INSERT"));
-        }
+        let Some(leaf_row) = before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(ex, &leaf, conflict, leaf_row, conflict_state)? {
@@ -145,9 +164,7 @@ pub fn insert_input_row(
             }
         };
     }
-    let Some(row) = crate::plpgsql::before_row(
-        ex.cx, td, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row,
-    )? else { return Ok(None) };
+    let Some(row) = crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row)?;

@@ -131,7 +131,9 @@ fn resolve_conflict(
         new_row[slot] = value;
         modified.push(*attnum);
     }
-    let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+        return Ok(ConflictOutcome::Skipped);
+    };
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, row: updated })
 }

@@ -79,7 +79,11 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     let ((), outcome) = run_ddl(cx, |ddl| {
         for cmd in &alter.commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
-            apply_command(ddl, table, cmd, &mut rewrites)?;
+            if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
+                ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
+            } else {
+                apply_command(ddl, table, cmd, &mut rewrites)?;
+            }
         }
         Ok(())
     })?;
@@ -205,6 +209,7 @@ fn apply_command(
     rewrites: &mut Vec<ColumnRewrite>,
 ) -> Result<()> {
     match cmd {
+        AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
         AlterTableCmd::AddColumn { spec, if_not_exists } => {
             if let Some(attnum) = ddl.add_column(table, spec, *if_not_exists)? {
                 if let Some(rw) = add_column_rewrite(spec, attnum) {
