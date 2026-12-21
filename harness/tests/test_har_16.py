@@ -19,12 +19,13 @@ OUT = Path("/srv/out")
 
 
 @pytest.fixture(autouse=True)
-def _pin_podman(monkeypatch: pytest.MonkeyPatch):
+def _pin_podman(request, monkeypatch: pytest.MonkeyPatch):
     """Argv assertions are written for podman; pin the runtime so they are deterministic."""
-    monkeypatch.setenv("PGARBOR_CONTAINER_RUNTIME", "podman")
-    config.container_runtime.cache_clear()
+    if request.node.get_closest_marker("oracle") or request.node.name == "test_container_runtime_selection_order":
+        yield
+        return
+    monkeypatch.setattr(config, "container_runtime", lambda: "podman")
     yield
-    config.container_runtime.cache_clear()
 
 
 def _argv(test: str = "boolean", db: str = "regression") -> list[str]:
