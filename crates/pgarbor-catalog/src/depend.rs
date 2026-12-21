@@ -216,6 +216,11 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     for f in data.functions.values() {
         note(ObjectAddress::proc(f.oid), Some(f.owner), f.acl.as_ref());
     }
+    for obj in data.ext.values() {
+        if let ExtObject::TsConfig(c) = obj {
+            note(ObjectAddress::new(ObjClass::TsConfig, c.oid), Some(c.owner), None);
+        }
+    }
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
     }
@@ -540,6 +545,10 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         }
         ExtObject::Collation(c) => {
             let me = ObjectAddress::new(ObjClass::Collation, c.oid);
+            push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+        }
+        ExtObject::TsConfig(c) => {
+            let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
         }
         ExtObject::Extension(x) => {
