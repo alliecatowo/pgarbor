@@ -184,9 +184,12 @@ fn analyze(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) ->
                 "could not determine polymorphic type because input has type unknown",
             ));
         }
-        if !anyenum {
-            elem = oids::TEXT;
+        if anyenum {
+            // An unknown argument cannot prove that it is an enum, so this
+            // overload is not a candidate. Let function resolution report 42883.
+            return Ok(None);
         }
+        elem = oids::TEXT;
     }
     if elem != 0 {
         if nonarray1 && is_array_type(env, base_type(env, elem)) {
@@ -377,6 +380,18 @@ mod tests {
     fn anyenum_requires_enum() {
         let env = builtin_env();
         assert!(!check_generic_type_consistency(env, &[oids::INT4], &[oids::ANYENUM]).unwrap());
+    }
+
+    #[test]
+    fn anyenum_unknown_rejects_candidate_but_strict_enforcement_errors() {
+        let env = builtin_env();
+        let declared = [oids::ANYENUM];
+        let actual = [oids::UNKNOWN];
+        assert!(!check_generic_type_consistency(env, &actual, &declared).unwrap());
+
+        let err = enforce_generic_type_consistency(env, &actual, &declared, oids::ANYENUM).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DATATYPE_MISMATCH);
+        assert_eq!(err.message, "could not determine polymorphic type because input has type unknown");
     }
 
     #[test]
