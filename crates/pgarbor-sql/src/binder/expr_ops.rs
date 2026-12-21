@@ -1011,6 +1011,18 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
+    let (compare_op, right, op_pos) = match (compare_op, right) {
+        (BinaryOperator::PGRegexMatch, Expr::Tuple(items))
+            if matches!(items.first(), Some(Expr::Identifier(id))
+                if id.value == crate::parser::QUANTIFIED_MULTIPLY_MARKER) =>
+        {
+            match items.as_slice() {
+                [marker, operand] => (&BinaryOperator::Multiply, operand, b.pos(marker).or(op_pos)),
+                _ => return Err(diag::syntax_error_near(",", op_pos)),
+            }
+        }
+        _ => (compare_op, right, op_pos),
+    };
     let name = match binary_op_name(compare_op) {
         Some(n) => n,
         None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
@@ -1208,6 +1220,33 @@ pub fn bind_at_time_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantified_multiplication_reports_wrong_object_type() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use pgarbor_types::context::IoConfig;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        for (sql, message) in [
+            ("SELECT 33 * ANY ('{1,2,3}')", "op ANY/ALL (array) requires operator to yield boolean"),
+            ("SELECT 33 * ALL (ARRAY[1])", "op ANY/ALL (array) requires operator to yield boolean"),
+            ("SELECT 33 * ANY (44)", "op ANY/ALL (array) requires array on right side"),
+        ] {
+            let raw = crate::parse_one(sql)?;
+            let err = crate::bind(&raw, &ctx).err().expect("quantified multiplication must fail");
+            assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE, "{sql}");
+            assert_eq!(err.message, message, "{sql}");
+            assert_eq!(err.position, Some(11), "{sql}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn binary_spelling_common_operators() {
