@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  {% set meta_title = config.title %}
+  {% set meta_description = config.description %}
+  {% set canonical_url = config.base_url %}
+  {% if page %}
+    {% set meta_title = page.title ~ " · " ~ config.title %}
+    {% set canonical_url = page.permalink %}
+    {% if page.description %}{% set meta_description = page.description %}{% endif %}
+  {% elif section and section.path != "/" %}
+    {% set meta_title = section.title ~ " · " ~ config.title %}
+    {% set canonical_url = section.permalink %}
+  {% endif %}
+  <title>{{ meta_title }}</title>
+  <meta name="description" content="{{ meta_description }}">
+  <link rel="canonical" href="{{ canonical_url | safe }}">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{ meta_title }}">
+  <meta property="og:description" content="{{ meta_description }}">
+  <meta property="og:url" content="{{ canonical_url | safe }}">
+  <link rel="icon" href="{{ get_url(path="favicon.svg") }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ get_url(path="main.css", cachebust=true) }}">
+</head>
+<body class="{% block body_class %}{% endblock body_class %}">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="{{ get_url(path="@/_index.md") }}"><img src="{{ get_url(path="favicon.svg") }}" width="28" height="28" alt="">PGArbor <span class="badge">{{ config.extra.version_label }}</span></a>
+    <nav aria-label="Primary">
+      <a href="{{ get_url(path="@/docs/_index.md") }}">Docs</a>
+      <a href="{{ get_url(path="@/docs/compatibility.md") }}">Compatibility</a>
+      <a href="{{ config.base_url }}/demo/">Demo</a>
+      <a href="{{ config.extra.repository_url }}">GitHub</a>
+    </nav>
+  </header>
+  {% block body %}{% endblock body %}
+  <footer class="site-footer">
+    <p>MIT OR Apache-2.0. PostgreSQL is a trademark of the PostgreSQL Community Association; PGArbor is not affiliated with or endorsed by the PostgreSQL project.</p>
+  </footer>
+</body>
+</html>
