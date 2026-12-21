@@ -128,6 +128,9 @@ pub fn insert_input_row(
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
+        if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
+            return Err(PgError::unimplemented("EXE-35", "row triggers on partition-routed INSERT"));
+        }
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(ex, &leaf, conflict, leaf_row, conflict_state)? {
@@ -142,6 +145,9 @@ pub fn insert_input_row(
             }
         };
     }
+    let Some(row) = crate::plpgsql::before_row(
+        ex.cx, td, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row,
+    )? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row)?;

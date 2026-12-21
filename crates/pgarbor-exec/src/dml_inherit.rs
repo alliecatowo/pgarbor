@@ -100,6 +100,9 @@ pub fn update_member(
         let root = table_desc(&*ex.cx, td.oid)?;
         let routed = partition::convert_row(&mtd, &root, &new_member);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
+        if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
+            return Err(PgError::unimplemented("EXE-35", "row triggers on partition movement"));
+        }
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         return Ok(Some((leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }

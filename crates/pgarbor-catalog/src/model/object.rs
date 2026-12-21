@@ -3,6 +3,23 @@
 //! Fully implemented, frozen (v1).
 use super::*;
 use pgarbor_common::Oid;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub oid: Oid,
+    pub relation: Oid,
+    pub function: Oid,
+    pub name: String,
+    pub events: Vec<TriggerEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
 
 /// Persisted object kind = the kind byte of its key (`persist::keys`).
 // CONTRACT
@@ -22,6 +39,7 @@ pub enum ObjKind {
     Description,
     /// Extensibility objects (`ExtObject`, amendment pgarbor-catalog-09).
     Ext,
+    Trigger,
 }
 
 impl ObjKind {
@@ -40,6 +58,7 @@ impl ObjKind {
             ObjKind::Database => b'd',
             ObjKind::Description => b'D',
             ObjKind::Ext => b'x',
+            ObjKind::Trigger => b'g',
         }
     }
     pub fn from_byte(b: u8) -> Option<ObjKind> {
@@ -56,11 +75,12 @@ impl ObjKind {
             b'd' => ObjKind::Database,
             b'D' => ObjKind::Description,
             b'x' => ObjKind::Ext,
+            b'g' => ObjKind::Trigger,
             _ => return None,
         })
     }
     /// All OID-keyed kinds (everything but Description).
-    pub const OID_KINDS: [ObjKind; 11] = [
+    pub const OID_KINDS: [ObjKind; 12] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -72,6 +92,7 @@ impl ObjKind {
         ObjKind::RoleMembership,
         ObjKind::Database,
         ObjKind::Ext,
+        ObjKind::Trigger,
     ];
 }
 
@@ -90,6 +111,7 @@ pub enum CatalogObject {
     RoleMembership(RoleMembership),
     Database(Database),
     Ext(ExtObject),
+    Trigger(Trigger),
 }
 
 impl CatalogObject {
@@ -105,6 +127,7 @@ impl CatalogObject {
             CatalogObject::Role(_) => ObjKind::Role,
             CatalogObject::RoleMembership(_) => ObjKind::RoleMembership,
             CatalogObject::Database(_) => ObjKind::Database,
+            CatalogObject::Trigger(_) => ObjKind::Trigger,
             CatalogObject::Ext(_) => ObjKind::Ext,
         }
     }
@@ -120,6 +143,7 @@ impl CatalogObject {
             CatalogObject::Role(o) => o.oid,
             CatalogObject::RoleMembership(o) => o.oid,
             CatalogObject::Database(o) => o.oid,
+            CatalogObject::Trigger(o) => o.oid,
             CatalogObject::Ext(o) => o.oid(),
         }
     }

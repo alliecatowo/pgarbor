@@ -54,12 +54,12 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, ValueWithSpan};
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -129,19 +129,16 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 0, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 1, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::SimilarTo { negated, expr, pattern, escape_char } => {
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 2, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 2, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::RLike { regexp, .. } => Err(diag::syntax_error_near(if *regexp { "REGEXP" } else { "RLIKE" }, pos)),
         Expr::AnyOp { left, compare_op, right, .. } => bind_any_all(b, left, compare_op, right, false, ec),
@@ -301,6 +298,15 @@ pub fn bind_cast(b: &mut Binder, operand: &Expr, data_type: &DataType, pos: Opti
     let separator = cast_separator_after(b.src, operand);
     let type_pos = separator.map(|i| cast_target_position(b.src, i)).or(pos);
     let resolved = types::resolve_data_type(b, data_type, type_pos)?;
+    if resolved.id.oid == pgarbor_types::oids::TRIGGER
+        && arg.is_unknown()
+        && matches!(arg.expr.kind, ExprKind::Const(_))
+    {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot accept a value of type trigger"),
+            arg.pos,
+        ));
+    }
     // A missing cast pathway is reported at ::. Input errors during an available cast still
     // use the operand location carried by BoundArg.
     coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
@@ -335,15 +341,6 @@ fn bind_any_all(
         return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
-}
-
-/// The escape character of LIKE/ILIKE/SIMILAR TO: only a literal is supported.
-fn escape_value(esc: Option<&Expr>) -> Result<Option<&ValueWithSpan>> {
-    match esc {
-        None => Ok(None),
-        Some(Expr::Value(v)) => Ok(Some(v)),
-        Some(_) => Err(PgError::unimplemented("SQL-10", "LIKE ... ESCAPE with a non-literal escape character")),
-    }
 }
 
 /// Position of the first character of `e`, looking through parentheses.

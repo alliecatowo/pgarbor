@@ -198,7 +198,7 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
         let toks = prefix_qualified_operators(toks, &src);
         let toks = tablesample_seed_exprs(toks);
         let toks = at_local(toks);
-        let toks = trigger_exec_args(toks);
+        let unsupported_trigger_args = trigger_has_args(&toks);
         let toks = legacy_named_arguments(toks);
         let toks = join_composite_compare_ops(toks);
 
@@ -226,7 +226,9 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
                 None => err,
             });
         }
-        let parsed = if parser_extra::is_extra_statement(&toks)? {
+        let parsed = if unsupported_trigger_args {
+            Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
+        } else if parser_extra::is_extra_statement(&toks)? {
             Parsed::Extra(parser_extra::parse_extra(toks, &src)?)
         } else {
             let (toks, ov) = extract_insert_overriding(toks, &src)?;
@@ -3354,49 +3356,31 @@ fn synth(token: Token, span: Span) -> TokenWithSpan {
     TokenWithSpan::new(token, span)
 }
 
-/// `CREATE TRIGGER .. EXECUTE FUNCTION|PROCEDURE f('a', 1)` (gram.y `TriggerFuncArgs`): sqlparser reads the
-/// argument list as parameter types and rejects literals. CREATE TRIGGER is rejected as unsupported later
-/// (`classify`), so the arguments are dropped and the statement reaches that 0A000.
-fn trigger_exec_args(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
-    let is_trigger = head.first().map(String::as_str) == Some("CREATE") && head.iter().skip(1).any(|w| w == "TRIGGER");
-    if !is_trigger {
-        return toks;
+/// sqlparser expects parameter types here; PostgreSQL supplies trigger arguments.
+fn trigger_has_args(toks: &[TokenWithSpan]) -> bool {
+    let head: Vec<_> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
+    if head.first().map(String::as_str) != Some("CREATE") || !head.iter().skip(1).any(|w| w == "TRIGGER") {
+        return false;
     }
-    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
-    let mut i = 0;
-    while i < toks.len() {
-        out.push(toks[i].clone());
-        if bare_word(&toks[i].token).as_deref() == Some("EXECUTE") {
-            let kind = next_significant(&toks, i + 1).filter(|&k| matches!(bare_word(&toks[k].token).as_deref(), Some("FUNCTION" | "PROCEDURE")));
-            if let Some(kind) = kind {
-                // Function name: words separated by periods, then `(`.
-                let mut k = kind + 1;
-                let mut open = None;
-                while let Some(p) = next_significant(&toks, k) {
-                    match &toks[p].token {
-                        Token::Word(_) | Token::Period => k = p + 1,
-                        Token::LParen => {
-                            open = Some(p);
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                if let Some(open) = open {
-                    let close = (open + 1..toks.len()).find(|&j| matches!(toks[j].token, Token::RParen));
-                    if let Some(close) = close {
-                        out.extend(toks[i + 1..=open].iter().cloned());
-                        out.push(toks[close].clone());
-                        i = close + 1;
-                        continue;
-                    }
-                }
+    for (i, token) in toks.iter().enumerate() {
+        if bare_word(&token.token).as_deref() != Some("EXECUTE") {
+            continue;
+        }
+        let Some(kind) = next_significant(toks, i + 1) else { continue };
+        if !matches!(bare_word(&toks[kind].token).as_deref(), Some("FUNCTION" | "PROCEDURE")) {
+            continue;
+        }
+        let mut next = next_significant(toks, kind + 1);
+        while let Some(pos) = next {
+            match &toks[pos].token {
+                Token::Word(_) | Token::Period => next = next_significant(toks, pos + 1),
+                Token::LParen => return next_significant(toks, pos + 1)
+                    .is_some_and(|arg| !matches!(toks[arg].token, Token::RParen)),
+                _ => break,
             }
         }
-        i += 1;
     }
-    out
+    false
 }
 
 /// `a_expr AT LOCAL` (gram.y, PG 18): the session time zone. sqlparser has no such form, so it is rewritten to
@@ -6308,10 +6292,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
-    fn parse_create_trigger_is_0a000() {
-        let err = parse("create trigger t before insert on x execute function f()").expect_err("unsupported");
-        assert_eq!(err.sqlstate.code(), "0A000");
+    fn parse_create_trigger_uses_ast() {
+        let raw = parse_one("create trigger t before insert on x for each row execute function f()").expect("trigger AST");
+        assert!(matches!(raw.as_ast(), Some(Statement::CreateTrigger(_))));
     }
 
     #[test]

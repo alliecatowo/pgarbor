@@ -26,6 +26,7 @@
 //!
 //! The "must not end with escape character" error is raised only when matching actually reaches the
 //! trailing escape: `'x' LIKE 'a\'` is simply false, `'ab\' LIKE 'ab\'` errors (oracle-verified).
+use super::funcs::simple_lower;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
 use crate::datum::{type_mismatch, Datum};
@@ -162,15 +163,6 @@ fn match_units<U: Unit>(t: &[U], p: &[U], depth: u32) -> Result<Matched> {
         Ok(Matched::True)
     } else {
         Ok(Matched::Abort)
-    }
-}
-
-/// Simple (single-char) lowercase mapping, as used by `lower()`: a multi-char mapping keeps the char.
-fn simple_lower(c: char) -> char {
-    let mut it = c.to_lowercase();
-    match (it.next(), it.next()) {
-        (Some(l), None) => l,
-        _ => c,
     }
 }
 
@@ -526,6 +518,8 @@ mod tests {
     fn ilike_case() {
         assert_eq!(ilike("ABC", "a%").unwrap(), true);
         assert_eq!(ilike("abc", "A_C").unwrap(), true);
+        assert!(ilike("İ", "i").unwrap());
+        assert!(!ilike("İ", "i_").unwrap());
         assert_eq!(ilike("ABC", "a\\_c").unwrap(), false);
     }
 
@@ -534,6 +528,15 @@ mod tests {
         assert_eq!(like_bytes(b"abc", b"a%").unwrap(), true);
         assert_eq!(like_bytes(b"a\xffc", b"a_c").unwrap(), true);
         assert_eq!(like_bytes(b"ab\\", b"ab\\").unwrap_err().sqlstate.code(), "22025");
+    }
+
+    #[test]
+    fn bytea_escape_uses_bytes_including_nul() {
+        let pattern = like_escape_units(b"a\0_", b"\0").unwrap();
+        assert!(like_bytes(b"a_", &pattern).unwrap());
+        assert!(!like_bytes(b"ax", &pattern).unwrap());
+        assert_eq!(like_escape_units(b"_", "é".as_bytes()).unwrap_err().sqlstate.code(), "22025");
+        assert!(like_bytes(b"\0", b"_").unwrap());
     }
 
     #[test]

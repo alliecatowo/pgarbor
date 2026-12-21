@@ -198,6 +198,40 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
 /// `ExtraStatement::Ext`.
 pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
     match stmt {
+        ExtStmt::CreateTsConfig { name, defs } => {
+            let name = qname(b, name)?;
+            let defs = defs.iter().map(|def| {
+                let value = match &def.arg {
+                    Some(DefArg::Type(dt)) => type_as_qname(b, dt).map_or(TsOptionValue::Invalid, TsOptionValue::Name),
+                    Some(DefArg::String(s) | DefArg::Keyword(s)) => TsOptionValue::Name(QName::new(None, s.clone())),
+                    Some(DefArg::Operator(o)) => TsOptionValue::Name(oper_qname(b, o)),
+                    None => TsOptionValue::Missing,
+                    _ => TsOptionValue::Invalid,
+                };
+                (def.name.clone(), value)
+            }).collect();
+            Ok(ext(ExtDdl::CreateTsConfig { name, defs }))
+        }
+        ExtStmt::AlterTsConfig { name, action } => {
+            Ok(ext(ExtDdl::AlterTsConfig { name: qname(b, name)?, action: alter_ext(b, action)? }))
+        }
+        ExtStmt::MapTsConfig { name, tokens, action } => {
+            let action = match action {
+                TsMappingAst::Drop { if_exists } => TsMapping::Drop { if_exists: *if_exists },
+                TsMappingAst::Set { overwrite, dictionaries } => TsMapping::Set {
+                    overwrite: *overwrite,
+                    dictionaries: dictionaries.iter().map(|d| qname(b, d)).collect::<Result<_>>()?,
+                },
+                TsMappingAst::Replace { old, new } => TsMapping::Replace { old: qname(b, old)?, new: qname(b, new)? },
+            };
+            let tokens = tokens.iter().map(|token| b.ident(token)).collect();
+            Ok(ext(ExtDdl::MapTsConfig { name: qname(b, name)?, tokens, action }))
+        }
+        ExtStmt::DropTsConfig { names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsConfig {
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+            cascade: *cascade,
+        })),
         ExtStmt::CreateOperator { name, defs } => {
             let name = oper_qname(b, name);
             let defs = def_items(b, defs)?;
