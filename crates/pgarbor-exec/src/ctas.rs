@@ -22,6 +22,7 @@
 //! are deleted (`rowstore::delete_relation_data` for the relation and each index), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
+use pgarbor_catalog::model::IndexMethod;
 use std::collections::HashMap;
 
 use pgarbor_catalog::snapshot::ClassRef;
@@ -179,6 +180,11 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         }
 
         let (n, _) = insert_query_rows(cx, &plan, &td)?;
+        // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
+        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+            let mut rt = Runtime::default();
+            crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?;
+        }
         Ok(n)
     })
 }

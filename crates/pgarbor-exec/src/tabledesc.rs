@@ -23,6 +23,7 @@
 //! (`error::relation_vanished`).
 use std::rc::Rc;
 
+use pgarbor_catalog::index_am::{key_rule, KeyRule};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind,
@@ -70,7 +71,7 @@ pub struct IdxKeyDesc {
     pub label: String,
 }
 
-/// A btree index as seen by DML.
+/// An index as seen by DML.
 // CONTRACT
 #[derive(Clone, Debug)]
 pub struct IndexDesc {
@@ -91,6 +92,12 @@ pub struct IndexDesc {
     /// The constraint this index backs (PK / UNIQUE): `(oid, name)`. Errors report the CONSTRAINT
     /// name when present, else the index name.
     pub constraint: Option<(Oid, String)>,
+    /// Access method. `index_key` describes btree data, `index_method` all other data.
+    pub method: IndexMethod,
+    /// How entries are made from each key, parallel to `keys` (`pgarbor_catalog::index_am`).
+    pub rules: Vec<KeyRule>,
+    /// Storage parameters, `name=value`.
+    pub options: Vec<String>,
 }
 
 impl IndexDesc {
@@ -320,13 +327,13 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
     })
 }
 
-/// Valid btree indexes of `table`: primary key first, then other unique, then the rest; ties by OID
+/// Valid indexes of `table`: primary key first, then other unique, then the rest; ties by OID
 /// (`constraints_of`/`indexes_of` are OID-sorted, and the sort below is stable).
 fn index_descs(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid) -> Result<Vec<IndexDesc>> {
     let mut indexes: Vec<&Index> = snap
         .indexes_of(table)
         .into_iter()
-        .filter(|i| i.method == IndexMethod::Btree && i.valid)
+        .filter(|i| i.valid)
         .collect();
     indexes.sort_by_key(|i| (index_group(i), i.oid));
     indexes.into_iter().map(|i| index_desc(se, snap, table, i)).collect()
@@ -345,7 +352,15 @@ fn index_group(i: &Index) -> u8 {
 fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) -> Result<IndexDesc> {
     let mut keys = Vec::with_capacity(i.key_columns().len());
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
+    let mut rules = Vec::with_capacity(i.key_columns().len());
     for k in i.key_columns() {
+        rules.push(match i.method {
+            IndexMethod::Btree => KeyRule::Ordered,
+            // CREATE INDEX accepts only operator classes that have a rule.
+            _ => key_rule(k.opclass).ok_or_else(|| {
+                PgError::internal(format!("index \"{}\" has unsupported operator class {}", i.name, k.opclass))
+            })?,
+        });
         keys.push(index_key_desc(se, table, k)?);
         key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first });
     }
@@ -366,6 +381,9 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         key_cols,
         predicate,
         constraint,
+        method: i.method,
+        rules,
+        options: i.options.clone(),
     })
 }
 

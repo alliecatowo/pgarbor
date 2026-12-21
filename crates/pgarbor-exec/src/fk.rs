@@ -55,7 +55,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch};
+use pgarbor_catalog::model::{IndexMethod, FkAction, FkMatch};
 use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -478,7 +478,8 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
 /// An index of the FK table whose leading plain key columns are exactly `attnums` (partial indexes
 /// are excluded: they do not contain every referencing row).
 fn index_leads_with(idx: &IndexDesc, attnums: &[i16]) -> bool {
-    idx.predicate.is_none()
+    idx.method == IndexMethod::Btree
+        && idx.predicate.is_none()
         && idx.keys.len() >= attnums.len()
         && idx.key_cols.len() >= attnums.len()
         && idx.keys.iter().zip(attnums.iter()).all(|(k, a)| k.column == Some(*a) && k.expr.is_none())
@@ -755,6 +756,9 @@ mod tests {
             key_cols: Vec::new(),
             predicate: None,
             constraint: None,
+            method: IndexMethod::Btree,
+            rules: Vec::new(),
+            options: Vec::new(),
         };
         assert_eq!(index_order(&idx, &[1, 2]).unwrap(), vec![1, 0]);
         assert!(index_order(&idx, &[1, 3]).is_err());

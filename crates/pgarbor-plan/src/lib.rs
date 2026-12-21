@@ -21,6 +21,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod agg;
+pub mod bitmap;
 pub mod build;
 pub mod build_dml;
 pub mod build_merge;

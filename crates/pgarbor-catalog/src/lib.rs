@@ -46,6 +46,7 @@ pub mod drop;
 pub mod env;
 pub mod errors;
 pub mod ext;
+pub mod index_am;
 pub mod invalidation;
 pub mod model;
 pub mod naming;
