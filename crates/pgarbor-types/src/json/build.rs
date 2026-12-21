@@ -171,6 +171,9 @@ fn variant_type(d: &Datum) -> TypeId {
         Datum::Char(_) => TypeId::CHAR,
         Datum::Record(_) => TypeId::RECORD,
         Datum::Geo(geo) => TypeId::of(geo.type_oid()),
+        Datum::Inet(_) => TypeId::of(crate::oids::INET),
+        Datum::MacAddr(_) => TypeId::of(crate::oids::MACADDR),
+        Datum::MacAddr8(_) => TypeId::of(crate::oids::MACADDR8),
     }
 }
 

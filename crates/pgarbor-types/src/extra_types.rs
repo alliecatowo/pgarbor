@@ -19,12 +19,13 @@
 //! - `bit` and `varbit` share packed bit strings and PostgreSQL text and binary I/O.
 //!
 //! Everything else is 0A000 via `PgError::unimplemented("TYP-42", ...)` naming the type or function
-//! (e.g. `type point is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
+//! (e.g. `type tid is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
 //! amendment request `contracts/amendments/pgarbor-types-03-datum-variants.md`.
 use crate::array;
 use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
 use crate::context::IoCtx;
 use crate::datum::{BitString, Datum, TypeId, type_mismatch};
+use crate::network;
 use crate::func::{FuncImpl, ScalarFn};
 use crate::geometry;
 use crate::oids;
@@ -113,6 +114,10 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "point_in" | "line_in" | "lseg_in" | "box_in" | "path_in" | "poly_in" | "circle_in" => {
             geometry::input(ty, s)
         }
+        "inet_in" => Ok(Datum::Inet(network::parse_inet(s, false)?)),
+        "cidr_in" => Ok(Datum::Inet(network::parse_inet(s, true)?)),
+        "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
+        "macaddr8_in" => Ok(Datum::MacAddr8(network::parse_macaddr8(s)?)),
         "aclitemin" => aclitem_in(s),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -128,6 +133,13 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
             geometry::output(ctx, d)
         }
+        "inet_out" => network::inet_out(d, false),
+        "cidr_out" => network::inet_out(d, true),
+        "macaddr_out" | "macaddr8_out" => match d {
+            Datum::MacAddr(v) => Ok(network::mac_text(v)),
+            Datum::MacAddr8(v) => Ok(network::mac_text(v)),
+            other => Err(type_mismatch("macaddr", other)),
+        },
         "aclitemout" => aclitem_out(d),
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -144,6 +156,16 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
             geometry::recv(ty, buf)
         }
+        "inet_recv" => network::inet_recv(buf, false),
+        "cidr_recv" => network::inet_recv(buf, true),
+        "macaddr_recv" => {
+            buf.try_into().map(Datum::MacAddr).map_err(|_| pg_io::invalid_binary(""))
+        }
+        "macaddr8_recv" => match *buf {
+            // Six bytes are accepted and widened, as for text input.
+            [a, b, c, d, e, f] => Ok(Datum::MacAddr8([a, b, c, 0xff, 0xfe, d, e, f])),
+            _ => buf.try_into().map(Datum::MacAddr8).map_err(|_| pg_io::invalid_binary("")),
+        },
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -159,6 +181,13 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         "point_send" | "line_send" | "lseg_send" | "box_send" | "path_send" | "poly_send" | "circle_send" => {
             geometry::send(d)
         }
+        "inet_send" => network::inet_send(d, false),
+        "cidr_send" => network::inet_send(d, true),
+        "macaddr_send" | "macaddr8_send" => match d {
+            Datum::MacAddr(v) => Ok(v.to_vec()),
+            Datum::MacAddr8(v) => Ok(v.to_vec()),
+            other => Err(type_mismatch("macaddr", other)),
+        },
         "anyarray_send" | "anycompatiblearray_send" => array_send(ctx, d),
         "-" => Err(no_binary_function(&type_name(ctx, ty), false)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
@@ -223,7 +252,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitfromint4" | "bitfromint8" => |args, _| bit_from_int(args),
         "bittoint4" => |args, _| Ok(Datum::Int4(bit_to_int(&args[0], 32, "integer")? as i32)),
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
-        _ => return None,
+        _ => return crate::money::lookup(proc)
+            .or_else(|| crate::pg_lsn::lookup(proc))
+            .or_else(|| network::lookup(proc)),
     };
     Some(FuncImpl::Scalar(function))
 }
@@ -819,7 +850,7 @@ mod tests {
 
     const MONEY: TypeId = TypeId::of(790);
     const ACLITEM: TypeId = TypeId::of(1033);
-    const POINT: TypeId = TypeId::of(600);
+    const TID: TypeId = TypeId::of(27);
     const ANYELEMENT: TypeId = TypeId::of(2283);
     const ANYARRAY: TypeId = TypeId::of(2277);
 
@@ -1058,9 +1089,9 @@ mod tests {
     #[test]
     fn unsupported_types_keep_the_lease_error() {
         with_ctx(|ctx| {
-            let e = err_of(pg_io::input(ctx, POINT, "(1,2)"));
+            let e = err_of(pg_io::input(ctx, TID, "(1,2)"));
             assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
-            assert_eq!(e.message, "type point is not supported by PGArbor yet");
+            assert_eq!(e.message, "type tid is not supported by PGArbor yet");
             assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: TYP-42"));
         });
     }
