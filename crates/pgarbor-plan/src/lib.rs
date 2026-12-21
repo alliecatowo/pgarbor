@@ -1,7 +1,7 @@
 //! PGArbor planner: bound IR -> logical plan -> optimized physical plan, plus EXPLAIN.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-plan.md` and `contracts/leases/pgarbor-plan.json` (PLN-01..).
+//! `contracts/crates/pgarbor-plan.md`.
 //!
 //! ## Pipeline (`planner::plan_statement`)
 //! ```text

@@ -1,8 +1,7 @@
 //! PGArbor catalog: the PostgreSQL-compatible system catalog of one branch.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-catalog.md` for the design, data formats and downstream usage and
-//! `contracts/leases/pgarbor-catalog.json` for the implementation leases (CAT-01..CAT-49).
+//! `contracts/crates/pgarbor-catalog.md` for the design, data formats and downstream usage.
 //!
 //! ## Module map
 //! | area | modules | role |

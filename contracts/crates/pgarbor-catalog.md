@@ -1,7 +1,6 @@
 # pgarbor-catalog — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-catalog.json`
-(CAT-01..CAT-49). Seed tasks: CAT-01..CAT-12. Amendments: `pgarbor-catalog-01-space3-subtag`,
+Status: RATIFIED skeleton (contract freeze). Feature ids: (CAT-01..CAT-49). Seed tasks: CAT-01..CAT-12. Amendments: `pgarbor-catalog-01-space3-subtag`,
 `-02-oid-allocation`, `-03-builtin-proc-columns`, `-04-sql-expression-rewriter`, `-05-space1-layout`.
 Depends on: pgarbor-common, pgarbor-types (never on storage, core or sql).
 

@@ -2,8 +2,7 @@
 //! (ARCHITECTURE §10, seed tasks EXEC-01..17).
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-exec.md` for the design, formats and downstream usage and
-//! `contracts/leases/pgarbor-exec.json` for the implementation leases (EXE-01..). Amendment:
+//! `contracts/crates/pgarbor-exec.md` for the design, formats and downstream usage. Amendments:
 //! `contracts/amendments/pgarbor-exec-01-unique-null-entries.md`, `pgarbor-exec-02-upstream-requirements.md`.
 //!
 //! ## Flow
