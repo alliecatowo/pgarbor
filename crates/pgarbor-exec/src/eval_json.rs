@@ -480,8 +480,10 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         JsonCtorKind::Encode => {
             return match args.pop() {
                 Some(Datum::Json(s)) => Ok(Datum::Bytea(s.into_bytes())),
-                Some(Datum::Jsonb(j)) => {
-                    Ok(Datum::Bytea(pgarbor_types::json::io::format_jsonb(&j)?.into_bytes()))
+                // PG 18 returns the leading bytes of its binary `jsonb` here, which has no
+                // counterpart in this representation.
+                Some(Datum::Jsonb(_)) => {
+                    Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of jsonb returning bytea"))
                 }
                 _ => Ok(Datum::Null),
             };

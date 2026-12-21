@@ -364,6 +364,12 @@ impl Drop for InlinePop {
     }
 }
 
+fn reads_columns(e: &BoundExpr) -> bool {
+    let mut found = matches!(e.kind, ExprKind::Column(_));
+    e.for_each_child(&mut |child| found |= reads_columns(child));
+    found
+}
+
 /// The indent level of the query being printed, `None` for single-line output.
 pub(super) fn layout() -> Option<i32> {
     INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
@@ -869,10 +875,10 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        // `JSON_TABLE` is implicitly lateral and never prints the keyword.
-        let json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
-            if matches!(funcs.first().map(|f| &f.expr.kind), Some(ExprKind::JsonTable(_))));
-        if entry.lateral && !json_table {
+        // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
+        let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_json_table {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {

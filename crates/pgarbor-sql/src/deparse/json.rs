@@ -131,7 +131,7 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
         JsonCtorKind::Array | JsonCtorKind::ArrayQuery => ("JSON_ARRAY(", ""),
         JsonCtorKind::UniqueKeys => ("JSON(", " WITH UNIQUE KEYS)"),
         JsonCtorKind::Encode => ("JSON_SERIALIZE(", " RETURNING bytea)"),
-        JsonCtorKind::Decode => ("JSON(", ")"),
+        JsonCtorKind::Decode => ("JSON(", " FORMAT JSON ENCODING UTF8)"),
     };
     out.push_str(head);
     if e.kind == JsonCtorKind::ArrayQuery {
