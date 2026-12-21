@@ -38,6 +38,13 @@ pub fn record_type(fields: impl IntoIterator<Item = TypeId>) -> Result<TypeId> {
 
 impl Shapes {
     fn intern(&mut self, fields: Arc<[TypeId]>) -> Result<i32> {
+        // Only already registered descriptors may be nested. Otherwise an unrecognized
+        // typmod could become a forward reference or a cycle after another insertion.
+        if fields.iter().any(|ty| {
+            ty.oid == oids::RECORD && ty.typmod >= 0 && ty.typmod as usize >= self.fields.len()
+        }) {
+            return Err(PgError::unimplemented("TYP-50", "using an unknown nested record descriptor"));
+        }
         if let Some(&typmod) = self.ids.get(&fields) {
             return Ok(typmod);
         }
@@ -77,6 +84,13 @@ mod tests {
         assert_eq!(narrow, record_type([TypeId::INT4]).unwrap());
         let nested = record_type([wide]).unwrap();
         assert_eq!(field_types(nested).as_deref(), Some([wide].as_slice()));
+    }
+
+    #[test]
+    fn registry_rejects_forward_references() {
+        let mut shapes = Shapes::default();
+        assert!(shapes.intern(vec![TypeId::new(oids::RECORD, 0)].into()).is_err());
+        assert_eq!(shapes.intern(vec![TypeId::INT4].into()).unwrap(), 0);
     }
 
     #[test]

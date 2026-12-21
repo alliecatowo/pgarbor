@@ -654,6 +654,14 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
     Ok(match kind {
         Kind::Json | Kind::Unsupported(_) => false,
         Kind::Array(k) => kind_orderable(env, k)?,
+        Kind::Anonymous(fields) => {
+            for &ty in fields.iter() {
+                if !is_orderable(env, ty)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
         Kind::Composite(oid) => {
             let fields = env
                 .composite_fields(*oid)
@@ -821,6 +829,16 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn shaped_record_orderability_checks_nested_fields() {
+        let env = crate::registry::builtin_env();
+        for ty in [TypeId::INT4, TypeId::of(oids::JSON), TypeId::of(oids::JSON_ARRAY)] {
+            let record = anon_record::record_type([ty]).unwrap();
+            let nested = anon_record::record_type([TypeId::INT4, record]).unwrap();
+            assert_eq!(is_orderable(env, nested).unwrap(), ty == TypeId::INT4);
+        }
     }
 
     #[test]

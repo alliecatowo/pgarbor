@@ -126,3 +126,13 @@ fn whole_row_keys_follow_the_range_output_order() {
         vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)]]
     );
 }
+
+#[test]
+fn grouping_nested_records_rejects_json_fields() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let result = s.simple_query(
+        "SELECT count(*) FROM (VALUES ('1'::json), ('2'::json)) t(j) GROUP BY row(row(j))",
+    );
+    assert_eq!(result.err().map(|err| err.sqlstate), Some(pgarbor_common::SqlState::UNDEFINED_FUNCTION));
+}

@@ -27,10 +27,10 @@ use std::collections::{HashMap, VecDeque};
 
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
-use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::anon_record::field_types;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::anon_record::{field_types, record_type};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
-use pgarbor_types::Datum;
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
@@ -118,12 +118,15 @@ impl HashJoinOp {
             if o.ty.oid != i.ty.oid {
                 return Err(PgError::internal("hash join key types differ"));
             }
-            let ty = match (field_types(o.ty), field_types(i.ty)) {
-                (Some(a), Some(b)) if a != b => {
+            let ty = if o.ty.oid == oids::RECORD {
+                let outer_ty = record_key_type(o)?;
+                let inner_ty = record_key_type(i)?;
+                if outer_ty != inner_ty {
                     return Err(PgError::unimplemented("EXE-17", "joining records of different column types"));
                 }
-                (None, Some(_)) => i.ty,
-                _ => o.ty,
+                outer_ty
+            } else {
+                o.ty
             };
             key_cols.push(KeyColumn::asc(ty));
         }
@@ -301,6 +304,21 @@ impl RowSource for HashJoinOp {
     }
 }
 
+/// A row constructor supplies its own field types, even if its result typmod was erased.
+fn record_key_type(expr: &BoundExpr) -> Result<TypeId> {
+    if field_types(expr.ty).is_some() {
+        return Ok(expr.ty);
+    }
+    if let ExprKind::Row(row) = &expr.kind {
+        let ty = record_type(row.args.iter().map(|arg| arg.ty))?;
+        if field_types(ty).is_some() {
+            return Ok(ty);
+        }
+    }
+    // A datum alone cannot distinguish text from bpchar, enums, or domains.
+    Err(PgError::unimplemented("EXE-17", "joining records of unknown column types"))
+}
+
 /// Key bytes of `row` under `exprs` (module docs), `None` when any key value is NULL. Every key
 /// expression is evaluated even after a NULL, as PG evaluates the whole key list.
 fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[Datum]) -> Result<Option<Vec<u8>>> {
@@ -437,23 +455,30 @@ mod tests {
     }
 
     #[test]
-    fn record_key_uses_the_known_descriptor_on_either_side() -> Result<()> {
+    fn record_key_recovers_the_descriptor_from_an_untyped_constructor() -> Result<()> {
         let shaped = pgarbor_types::anon_record::record_type([TypeId::INT4, TypeId::INT4])?;
         let matching = vec![Datum::Record(vec![Datum::Int4(1), Datum::Null])];
-        let other = vec![Datum::Record(vec![Datum::Int4(2), Datum::Null])];
-        for (outer, inner) in [(shaped, TypeId::RECORD), (TypeId::RECORD, shaped)] {
-            let mut op = HashJoinOp::new(
-                JoinType::Inner,
-                src(vec![matching.clone(), other.clone(), vec![Datum::Null]]),
-                src(vec![matching.clone(), vec![Datum::Null]]),
-                vec![BoundExpr::input_ref(0, outer)],
-                vec![BoundExpr::input_ref(0, inner)],
-                None,
-                1,
-                1,
-            )?;
-            assert_eq!(with_executor(|ex| drain(&mut op, ex))?, vec![cat(matching.clone(), matching.clone())]);
-        }
+        let untyped = BoundExpr::new(
+            ExprKind::Row(Box::new(pgarbor_sql::ir::RowExpr {
+                args: vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::null(TypeId::INT4)],
+                names: vec!["f1".into(), "f2".into()],
+            })),
+            TypeId::RECORD,
+        );
+        assert_eq!(record_key_type(&untyped)?, shaped);
+        let opaque = BoundExpr::input_ref(0, TypeId::RECORD);
+        assert_eq!(record_key_type(&opaque).unwrap_err().sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        let mut op = HashJoinOp::new(
+            JoinType::Inner,
+            src(vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]),
+            src(vec![matching.clone(), vec![Datum::Null]]),
+            vec![untyped],
+            vec![BoundExpr::input_ref(0, shaped)],
+            None,
+            1,
+            1,
+        )?;
+        assert_eq!(with_executor(|ex| drain(&mut op, ex))?, vec![cat(vec![Datum::Int4(1)], matching)]);
         Ok(())
     }
 

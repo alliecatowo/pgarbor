@@ -103,6 +103,16 @@ pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -
 /// Append the encoding of one column value (tag + body) to `out`.
 // CONTRACT
 pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut Vec<u8>) -> Result<()> {
+    encode_typed_value(env, col, value, false, out)
+}
+
+fn encode_typed_value(
+    env: &dyn TypeEnv,
+    col: &KeyColumn,
+    value: &Datum,
+    record_field: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if value.is_null() {
         out.push(if col.nulls_first { TAG_NULL_FIRST } else { TAG_NULL_LAST });
         return Ok(());
@@ -111,7 +121,7 @@ pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut
     out.push(TAG_VALUE);
     let body = match (anon_record::field_types(col.ty), value) {
         (Some(types), Datum::Record(fields)) => put_anonymous_record(env, &types, fields, out),
-        _ => encode_body(env, col.ty.oid, value, out),
+        _ => encode_body(env, col.ty.oid, value, record_field, out),
     };
     if let Err(e) = body {
         out.truncate(tag_pos);
@@ -130,7 +140,7 @@ fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], o
         return Err(anon_record::field_count_mismatch());
     }
     for (ty, v) in types.iter().zip(fields) {
-        encode_value(env, &KeyColumn::asc(*ty), v, out)?;
+        encode_typed_value(env, &KeyColumn::asc(*ty), v, true, out)?;
     }
     Ok(())
 }
@@ -250,7 +260,13 @@ fn unorderable(env: &dyn TypeEnv, oid: Oid) -> PgError {
 }
 
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
-fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Result<()> {
+fn encode_body(
+    env: &dyn TypeEnv,
+    oid: Oid,
+    d: &Datum,
+    record_field: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let base = registry::base_type(env, oid);
     match base {
         oids::BOOL => match d {
@@ -365,7 +381,12 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
                 }
             } else if info.is_array() {
                 match d {
-                    Datum::Array(a) => put_array(env, a, info.elem, out)?,
+                    Datum::Array(a) => {
+                        // Preserve ordinary array key bytes. Shaped record fields compare by
+                        // their descriptor, even when the array stores a different element OID.
+                        let elem = if record_field { info.elem } else { a.elem };
+                        put_array(env, a, elem, record_field, out)?;
+                    }
                     _ => return Err(type_mismatch("array", d)),
                 }
             } else if info.is_composite() {
@@ -384,15 +405,14 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
     Ok(())
 }
 
-fn put_array(env: &dyn TypeEnv, a: &Array, type_elem: Oid, out: &mut Vec<u8>) -> Result<()> {
-    // Comparison uses the element type of the key column, including for array fields in records.
+fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, record_field: bool, out: &mut Vec<u8>) -> Result<()> {
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, type_elem, item, out)?;
+            encode_body(env, elem, item, record_field, out)?;
         }
     }
     out.push(0x01);
@@ -484,6 +504,15 @@ mod tests {
     use crate::numeric::bigdecimal::BigDecimal;
     use proptest::prelude::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn ordinary_array_key_keeps_runtime_element_encoding() {
+        let array = Datum::array(Array::from_vec(oids::TEXT, vec![Datum::text("x ")]));
+        let declared = enc(TypeId::of(oids::BPCHAR_ARRAY), &array, false, false);
+        assert_eq!(declared, enc(TypeId::of(oids::TEXT_ARRAY), &array, false, false));
+        let unpadded = Datum::array(Array::from_vec(oids::TEXT, vec![Datum::text("x")]));
+        assert_ne!(declared, enc(TypeId::of(oids::BPCHAR_ARRAY), &unpadded, false, false));
+    }
 
     #[test]
     fn shaped_record_array_key_uses_declared_element_comparison() {
