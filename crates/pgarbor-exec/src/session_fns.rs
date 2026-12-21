@@ -88,12 +88,17 @@ const DAYS_PER_MONTH: i128 = 30;
 
 /// True if `proc` is implemented here (exact name match against [`EXEC_OWNED`]).
 pub fn handles(proc: &BuiltinProc) -> bool {
-    EXEC_OWNED.contains(&proc.name) || index_method::functions::NAMES.contains(&proc.name)
+    EXEC_OWNED.contains(&proc.name)
+        || crate::large_object::handles(proc.name)
+        || index_method::functions::NAMES.contains(&proc.name)
 }
 
 /// Evaluate an exec-owned scalar function (module docs).
 pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[TypeId]) -> Result<Datum> {
     let _ = arg_types;
+    if crate::large_object::handles(proc.name) {
+        return crate::large_object::call(ex, proc.name, args);
+    }
     call_named(ex, proc.name, args)
 }
 

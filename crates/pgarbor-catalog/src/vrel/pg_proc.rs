@@ -505,7 +505,7 @@ mod tests {
             name: name.to_string(),
             type_oid,
             mode,
-            default: default.map(|s| StoredExpr { sql: s.to_string(), bound: None, depends_on: Vec::new() }),
+            default: default.map(|s| StoredExpr::new(s)),
         }
     }
 

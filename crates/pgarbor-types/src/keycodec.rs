@@ -320,6 +320,18 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
             Datum::Uuid(u) => out.extend_from_slice(u),
             _ => return Err(type_mismatch("uuid", d)),
         },
+        oids::INET | oids::CIDR => match d {
+            Datum::Inet(v) => v.sort_key(out),
+            _ => return Err(type_mismatch("inet", d)),
+        },
+        oids::MACADDR => match d {
+            Datum::MacAddr(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr", d)),
+        },
+        oids::MACADDR8 => match d {
+            Datum::MacAddr8(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr8", d)),
+        },
         oids::DATE => match d {
             Datum::Date(v) => put_i32(out, *v),
             _ => return Err(type_mismatch("date", d)),

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::env::CatalogEnv;
-use crate::model::{ObjClass, ObjectAddress};
+use crate::model::{ObjClass, ObjectAddress, StoredCast};
 
 #[derive(Debug)]
 pub(crate) struct Frame {
@@ -44,6 +44,38 @@ pub struct StoredScope(Frames);
 impl Drop for StoredScope {
     fn drop(&mut self) {
         lock(&self.0).pop();
+    }
+}
+
+/// Conversions of the stored expressions being re-bound. A clone starts from a copy, so an env never
+/// sees the frames of another one.
+#[derive(Debug, Default)]
+pub(crate) struct CastFrames(Mutex<Vec<Vec<StoredCast>>>);
+
+impl CastFrames {
+    fn lock(&self) -> MutexGuard<'_, Vec<Vec<StoredCast>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The conversion the innermost stored expression recorded for this pair.
+    pub(crate) fn find(&self, source: Oid, target: Oid) -> Option<StoredCast> {
+        self.lock().last()?.iter().find(|c| c.source == source && c.target == target).copied()
+    }
+}
+
+impl Clone for CastFrames {
+    fn clone(&self) -> CastFrames {
+        CastFrames(Mutex::new(self.lock().clone()))
+    }
+}
+
+/// Restores the enclosing expression's conversions when dropped.
+#[must_use]
+pub struct StoredCastScope<'e>(&'e CastFrames);
+
+impl Drop for StoredCastScope<'_> {
+    fn drop(&mut self) {
+        self.0.lock().pop();
     }
 }
 
@@ -240,6 +272,13 @@ impl CatalogEnv {
         let frames = self.stored.as_ref()?;
         lock(frames).push(Frame { sql: sql.to_string(), deps: deps.to_vec() });
         Some(StoredScope(frames.clone()))
+    }
+
+    /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
+    /// take the place of the `pg_cast` rows for the same types.
+    pub fn enter_stored_casts(&self, casts: &[StoredCast]) -> StoredCastScope<'_> {
+        self.stored_casts.lock().push(casts.to_vec());
+        StoredCastScope(&self.stored_casts)
     }
 
     /// Recorded dependencies of `class` in the innermost stored expression.

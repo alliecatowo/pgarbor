@@ -205,7 +205,7 @@ fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, rt: u32) -> 
         };
         let src = SourceMap::new(&stored.sql);
         let mut binder = Binder::new(&ctx, &src);
-        match bind_stored_expr(&mut binder, &stored.sql, table, ExprCtx::index_expr()) {
+        match bind_stored_expr(&mut binder, stored, table, ExprCtx::index_expr()) {
             Ok(e) => e,
             Err(_) => return Ok(None),
         }
