@@ -373,9 +373,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_alter_other::bind_alter_type_rename_attribute(b, name, old, new, *cascade)
         }
         ExtraStatement::DropOwned { .. } | ExtraStatement::ReassignOwned { .. } => ddl_drop::bind_owned(b, stmt),
-        ExtraStatement::Maintenance { vacuum, options, table, columns } => {
-            utility::bind_maintenance_options(b, *vacuum, options, table.as_ref(), columns)
-        }
+        ExtraStatement::Maintenance { vacuum, options, targets } => utility::bind_vacuum(b, *vacuum, options, targets),
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
         }

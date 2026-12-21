@@ -413,6 +413,11 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     let mut c = ClassCols::new(rel.oid, &rel.name, rel.namespace, rel.owner, rel.kind.as_char());
     c.reltype = rel.rowtype;
     c.relam = if storage { HEAP_AM } else { 0 };
+    if let Some(stats) = snap.relation_stats(rel.oid) {
+        c.relpages = stats.pages;
+        c.reltuples = stats.tuples;
+        c.relallvisible = stats.all_visible;
+    }
     c.relfilenode = if rel.kind.has_storage() { rel.oid } else { 0 };
     c.relpersistence = rel.persistence.as_char();
     c.relnatts = count16(rel.columns.len());
@@ -488,12 +493,16 @@ impl VirtualRelation for PgTrigger {
 }
 
 /// Columns of a user index (`relkind` 'i', relnatts = all index columns including INCLUDE).
-fn index_class_cols(idx: &Index) -> ClassCols {
+fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     let mut c = ClassCols::new(idx.oid, &idx.name, idx.namespace, idx.owner, RelKind::Index.as_char());
     c.relam = idx.method.am_oid();
     c.relfilenode = idx.oid;
     c.relpages = 1;
     c.reltuples = 0.0;
+    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
+        c.relpages = stats.pages;
+        c.reltuples = stats.tuples;
+    }
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
@@ -517,7 +526,7 @@ fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static Sy
     let cols = match *entry {
         ClassEntry::System(r) => system_class_cols(r),
         ClassEntry::Relation(rel) => relation_class_cols(snap, rel),
-        ClassEntry::Index(idx) => index_class_cols(idx),
+        ClassEntry::Index(idx) => index_class_cols(snap, idx),
         ClassEntry::Sequence(seq) => sequence_class_cols(snap, seq),
     };
     cols.into_row(schema)

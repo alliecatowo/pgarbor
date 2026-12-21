@@ -225,6 +225,8 @@ pub enum ExtObject {
     Collation(Collation),
     Extension(Extension),
     TsConfig(TsConfig),
+    /// CREATE STATISTICS (amendment pgarbor-catalog-statistics); collected data is in `RelationStats`.
+    Statistic(super::stats::StatisticExt),
 }
 
 impl ExtObject {
@@ -240,6 +242,7 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::Statistic(s) => s.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

@@ -12,6 +12,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn run_ext(&mut self, stmt: &ExtDdl) -> Result<()> {
         use ExtDdl::*;
         match stmt {
+            CreateStatistics(spec) => self.create_statistics(spec),
+            AlterStatistics { name, action } => self.alter_statistics(name, action),
+            SetStatisticsTarget { name, if_exists, target } => self.set_statistics_target(name, *if_exists, *target),
+            DropStatistics { names, if_exists, cascade } => self.drop_statistics(names, *if_exists, *cascade),
             CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
             AlterTsConfig { name, action } => self.alter_ts_config(name, action),
             MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
@@ -86,6 +90,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::OpFamily
             | ObjClass::Conversion
             | ObjClass::Collation
+            | ObjClass::Statistic
             | ObjClass::Extension => {
                 if !addr.is_pinned() {
                     self.require_owner(addr)?;
@@ -185,6 +190,7 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             Err(e) if missing_ok && e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(None),
             Err(e) => Err(e),
         },
+        ExtObjRef::Statistic(name) => crate::ddl::statistics::resolve(env, name, missing_ok),
         ExtObjRef::Extension(name) => match env.extension_oid(name) {
             Some(o) => Ok(Some(ObjectAddress::new(ObjClass::Extension, o))),
             None if missing_ok => Ok(None),

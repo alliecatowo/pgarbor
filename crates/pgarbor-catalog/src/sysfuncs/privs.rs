@@ -501,6 +501,12 @@ fn column_check(
     Ok(Some(table.check(graph, user, mask)?))
 }
 
+/// `has_column_privilege(current_user, relation, attnum, 'SELECT')`, as the statistics views use it.
+pub(crate) fn can_select_column(env: &CatalogEnv, graph: &RoleGraph, relation: Oid, attnum: i16) -> Result<bool> {
+    let mask = PrivMask { plain: acl_mode::SELECT, grant: 0 };
+    Ok(column_check(env, graph, env.current_user(), relation, attnum, mask)?.unwrap_or(false))
+}
+
 // ------------------------------------------------------------------------------------------------
 // Object privilege functions
 // ------------------------------------------------------------------------------------------------

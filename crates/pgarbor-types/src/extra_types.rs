@@ -123,6 +123,15 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         "cash_out" => money_out(d),
         "aclitemout" => aclitem_out(d),
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
+        // The statistics views build these as their text form.
+        "pg_ndistinct_out" | "pg_dependencies_out" => match d {
+            Datum::Text(s) => Ok(s.clone()),
+            _ => Err(type_mismatch("Text", d)),
+        },
+        "pg_mcv_list_out" => match d {
+            Datum::Bytea(b) => crate::bytea::format_bytea(b, true),
+            _ => Err(type_mismatch("Bytea", d)),
+        },
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "display")),
         _ => Err(unsupported_type(ctx, ty)),
     }
@@ -452,10 +461,9 @@ fn array_type_for(ctx: &IoCtx, d: &Datum) -> Result<TypeId> {
         Datum::Array(a) => a,
         _ => return Err(type_mismatch("Array", d)),
     };
-    let array_oid = registry::array_type_of(ctx.env, a.elem).ok_or_else(|| {
-        PgError::internal(format!("element type {} of an array has no array type", a.elem))
-    })?;
-    Ok(TypeId::of(array_oid))
+    // Array I/O reads the element type from the value. An element that is itself an array (the
+    // `anyarray` statistics of an array column) has no array type of its own.
+    Ok(TypeId::of(registry::array_type_of(ctx.env, a.elem).unwrap_or(a.elem)))
 }
 
 /// `anyarray_out` is PG's `array_out`.

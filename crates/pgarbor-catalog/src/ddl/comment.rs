@@ -278,6 +278,12 @@ impl<'a> CatalogTxn<'a> {
             config.owner = new_owner;
             self.put_ext(ExtObject::TsConfig(config))?;
         }
+        let statistics: Vec<_> =
+            self.data().statistics_objects().filter(|s| old_roles.contains(&s.owner)).cloned().collect();
+        for mut s in statistics {
+            s.owner = new_owner;
+            self.put_ext(ExtObject::Statistic(s))?;
+        }
 
         // 5. ACL entries that name an old role (as grantee or grantor) are rewritten.
         self.rewrite_acls_for_reassign(old_roles, new_owner)

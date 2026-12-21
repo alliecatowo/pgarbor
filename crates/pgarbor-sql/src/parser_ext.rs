@@ -36,6 +36,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     {
         return true;
     }
+    if verb && at(1, "STATISTICS") {
+        return true;
+    }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
         return true;
     }
@@ -43,7 +46,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return true;
     }
     if at(0, "COMMENT") && at(1, "ON") {
-        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION"].iter().any(|w| at(2, w));
+        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS"].iter().any(|w| at(2, w));
     }
     false
 }
@@ -54,6 +57,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     if at(0, "COMMENT") {
         return parse_comment(cx);
+    }
+    if at(1, "STATISTICS") {
+        let stmt = parse_statistics(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
     }
     if at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
         let stmt = parse_ts_config(cx, at(0, "CREATE"), at(0, "DROP"))?;
@@ -962,7 +970,8 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         "CONVERSION" => ObjectRef::Conversion(cx.object_name()?),
         "COLLATION" => ObjectRef::Collation(cx.object_name()?),
         "EXTENSION" => ObjectRef::Extension(cx.ident()?),
-        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "EVENT" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
+        "STATISTICS" => ObjectRef::Statistics(cx.object_name()?),
+        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "EVENT" | "ACCESS" | "TEXT" | "TRANSFORM"
         | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
@@ -994,6 +1003,120 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
         })
         .collect()
 }
+
+/// `CreateStatsStmt`, `AlterStatsStmt` and the STATISTICS forms of RENAME / OWNER / SET SCHEMA / DROP.
+fn parse_statistics(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("STATISTICS")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropStatistics { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    if !create {
+        let if_exists = parse_if_exists(cx)?;
+        let name = cx.object_name()?;
+        if at_word(cx, "SET") && !is_word(&cx.p.peek_nth_token(1), "SCHEMA") {
+            cx.expect_word("SET")?;
+            cx.expect_word("STATISTICS")?;
+            let target = if cx.word("DEFAULT") { None } else { Some(cx.signed_int()?) };
+            return Ok(ExtStmt::SetStatisticsTarget { name, if_exists, target });
+        }
+        if if_exists {
+            // The grammar has IF EXISTS only for SET STATISTICS.
+            cx.expect_word("SET")?;
+            return Err(cx.fail_here());
+        }
+        return Ok(ExtStmt::AlterStatistics { name, action: alter_act(cx, true, true, true)? });
+    }
+    let if_not_exists = if_not_exists(cx)?;
+    let named = if_not_exists || !(at_word(cx, "ON") || cx.peek().token == Token::LParen);
+    let name = if named {
+        if at_word(cx, "ON") {
+            return Err(cx.fail_here());
+        }
+        Some(cx.object_name()?)
+    } else {
+        None
+    };
+    let kinds = if cx.token(&Token::LParen) {
+        if cx.peek().token == Token::RParen {
+            return Err(cx.fail_here());
+        }
+        let kinds = cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+        kinds
+    } else {
+        Vec::new()
+    };
+    cx.expect_word("ON")?;
+    if at_word(cx, "FROM") {
+        return Err(cx.fail_here());
+    }
+    let keys = cx.comma_list(stats_param)?;
+    cx.expect_word("FROM")?;
+    let from = cx.comma_list(stats_relation)?;
+    Ok(ExtStmt::CreateStatistics { if_not_exists, name, kinds, keys, from })
+}
+
+/// `stats_param`: `ColId | func_expr_windowless | '(' a_expr ')'`.
+fn stats_param(cx: &mut Cx<'_>) -> Result<StatsKeyAst> {
+    if cx.token(&Token::LParen) {
+        let e = cx.expr()?;
+        cx.expect_token(&Token::RParen)?;
+        return Ok(StatsKeyAst::Expr(e));
+    }
+    // A (qualified) name followed by `(` is a function call; `a.b` alone is not in the grammar.
+    let mut n = 1;
+    while cx.p.peek_nth_token(n).token == Token::Period {
+        n += 2;
+    }
+    if cx.p.peek_nth_token(n).token == Token::LParen {
+        let r = cx.p.parse_prefix();
+        return Ok(StatsKeyAst::Expr(cx.lift(r)?));
+    }
+    if n > 1 {
+        for _ in 0..n {
+            cx.p.next_token();
+        }
+        return Err(cx.fail_here());
+    }
+    Ok(StatsKeyAst::Column(cx.ident()?))
+}
+
+/// One `table_ref` of CREATE STATISTICS ... FROM. Only `[ONLY] name [*] [[AS] alias]` is a relation.
+fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
+    let simple = cx.p.maybe_parse(|p| {
+        let only = p.parse_keyword(sqlparser::keywords::Keyword::ONLY);
+        let parens = only && p.consume_token(&Token::LParen);
+        let name = p.parse_object_name(false)?;
+        if parens {
+            p.expect_token(&Token::RParen)?;
+        } else {
+            p.consume_token(&Token::Mul);
+        }
+        let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
+        let alias = match &p.peek_token().token {
+            Token::Word(w) if explicit || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
+                Some(p.parse_identifier()?)
+            }
+            _ => None,
+        };
+        match p.peek_token().token {
+            Token::Comma | Token::EOF => Ok((name, alias)),
+            _ => p.expected("end of the relation", p.peek_token()),
+        }
+    });
+    if let Some((name, alias)) = cx.lift(simple)? {
+        return Ok(StatsFromAst::Relation { name, alias });
+    }
+    let r = cx.p.parse_table_and_joins();
+    cx.lift(r)?;
+    Ok(StatsFromAst::Other)
+}
+
+/// Words that continue a `table_ref` instead of naming its alias.
+const JOIN_WORDS: &[&str] = &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "TABLESAMPLE", "ON", "USING"];
 
 fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
     cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;

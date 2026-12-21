@@ -2,7 +2,7 @@
 //! CREATE/ALTER/DROP OPERATOR [FAMILY|CLASS], AGGREGATE, CAST, CONVERSION, COLLATION, EXTENSION and
 //! COMMENT ON for those object kinds. Names are kept as written (`Ident` with quote style) so the
 //! binder applies PG's case folding and truncation; positions are 1-based character positions.
-use sqlparser::ast::{DataType, Ident, ObjectName, OperateFunctionArg};
+use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg};
 
 /// A possibly schema-qualified operator name (`schema.===`).
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +127,7 @@ pub enum ObjectRef {
     Conversion(ObjectName),
     Collation(ObjectName),
     Extension(Ident),
+    Statistics(ObjectName),
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
     Other { keyword: String },
 }
@@ -134,6 +135,18 @@ pub enum ObjectRef {
 /// One extensibility statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtStmt {
+    /// `CREATE STATISTICS [[IF NOT EXISTS] name] [(kinds)] ON keys FROM relations`.
+    CreateStatistics {
+        if_not_exists: bool,
+        name: Option<ObjectName>,
+        kinds: Vec<Ident>,
+        keys: Vec<StatsKeyAst>,
+        from: Vec<StatsFromAst>,
+    },
+    AlterStatistics { name: ObjectName, action: AlterAct },
+    /// `target = None` for DEFAULT.
+    SetStatisticsTarget { name: ObjectName, if_exists: bool, target: Option<i32> },
+    DropStatistics { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateTsConfig { name: ObjectName, defs: Vec<DefElem> },
     AlterTsConfig { name: ObjectName, action: AlterAct },
     MapTsConfig { name: ObjectName, tokens: Vec<Ident>, action: TsMappingAst },
@@ -180,6 +193,22 @@ pub enum ExtStmt {
     DropExtension { if_exists: bool, names: Vec<Ident>, cascade: bool },
 
     Comment { object: ObjectRef, text: Option<String> },
+}
+
+/// `stats_param` of CREATE STATISTICS.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatsKeyAst {
+    Column(Ident),
+    /// A function call or a parenthesized expression.
+    Expr(Expr),
+}
+
+/// One item of CREATE STATISTICS ... FROM.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatsFromAst {
+    Relation { name: ObjectName, alias: Option<Ident> },
+    /// A join, sub-select, function, ...: parses, but only plain relations are allowed.
+    Other,
 }
 
 /// ALTER OPERATOR actions.

@@ -18,7 +18,7 @@
 //! | `pg_get_serial_sequence(text, text)` | table name resolved via `reg_lookup_impl(Class)`, column by name (42703 `column "x" of relation "t" does not exist`), result via `deparse::serial_sequence`; a table that does not exist -> 42P01 |
 //! | `pg_get_userbyid(oid)` | role name, unknown -> `unknown (OID=<n>)` |
 //! | `pg_get_partkeydef`, `pg_get_partition_constraintdef`, `pg_get_replica_identity_index(oid)` | NULL / NULL / the replica-identity index regclass or NULL |
-//! | `pg_get_statisticsobjdef*` | NULL (no extended statistics) |
+//! | `pg_get_statisticsobjdef*` | `ddl::statistics`; NULL for an unknown OID |
 //! | `pg_describe_object(oid, oid, int)` | `describe::describe(ObjectAddress{class from classid, oid, sub_id})`; unknown -> NULL |
 //! | `pg_identify_object(oid, oid, int)` | record `(type text, schema text, name text, identity text)` using `describe::type_description` and the PG identity text (`public.t`, `public.t.col`, `postgres`) |
 //! | `pg_identify_object_as_address(oid, oid, int)` | record `(type, object_names text[], object_args text[])` |
@@ -142,8 +142,17 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 None => Datum::Null,
             })
         }
-        "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" | "pg_get_statisticsobjdef_expressions" => {
-            Ok(Datum::Null)
+        "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            let columns_only = proc.name == "pg_get_statisticsobjdef_columns";
+            Ok(opt_text(crate::ddl::statistics::statistics_definition(env, oid, columns_only)?))
+        }
+        "pg_get_statisticsobjdef_expressions" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(match crate::ddl::statistics::statistics_expressions(env, oid) {
+                Some(list) => crate::vrel::rowbuild::d::text_array(&list),
+                None => Datum::Null,
+            })
         }
         "pg_describe_object" => {
             let Some(addr) = address_args(args)? else { return Ok(Datum::Null) };
@@ -648,6 +657,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::Statistic => "statistics object",
     }
 }
 
@@ -809,6 +819,17 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 identity: qual(&schema, &config.name)?,
                 name: Some(config.name.clone()),
                 names: vec![schema, config.name],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::Statistic => {
+            let Some(s) = env.snapshot().statistic_ext(addr.oid) else { return Ok(None) };
+            let schema = nsname(env, s.namespace);
+            Ok(Some(Ident {
+                schema: Some(schema.clone()),
+                identity: qual(&schema, &s.name)?,
+                name: Some(s.name.clone()),
+                names: vec![schema, s.name.clone()],
                 args: Vec::new(),
             }))
         }

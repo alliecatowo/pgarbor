@@ -241,7 +241,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn default_btree_opclass(&mut self, type_oid: Oid) -> Result<Option<Oid>> {
         let env = self.env()?;
-        Ok(default_btree_opclass_in(&env, type_oid))
+        Ok(default_opclass_in(&env, type_oid, BTREE_AM))
     }
 
     /// Re-derive the `IndexKey` list entry for plain column `attnum` of `table` (type, collation,
@@ -418,11 +418,11 @@ fn base_type_oid(env: &CatalogEnv, mut oid: Oid) -> Oid {
     oid
 }
 
-/// The btree default opclass whose input type is exactly `intype`.
-fn find_default_btree(intype: Oid) -> Option<Oid> {
+/// The default opclass of access method `am` whose input type is exactly `intype`.
+fn find_default_opclass(intype: Oid, am: Oid) -> Option<Oid> {
     builtin::OPCLASSES.rows.iter().find_map(|row| {
         let cell = |i: usize| row.get(i).copied().flatten();
-        if cell(OPC_METHOD)?.parse::<Oid>().ok()? != BTREE_AM {
+        if cell(OPC_METHOD)?.parse::<Oid>().ok()? != am {
             return None;
         }
         if cell(OPC_DEFAULT)? != "t" {
@@ -435,34 +435,34 @@ fn find_default_btree(intype: Oid) -> Option<Oid> {
     })
 }
 
-/// PG `GetDefaultOpClass` for btree: exact default opclass of the (domain-stripped) type, else the
+/// PG `GetDefaultOpClass`: exact default opclass of the (domain-stripped) type, else the
 /// pseudo-type opclass that the type binary-coerces to (enum, array, composite), else `varchar` ->
 /// `text_ops`.
-fn default_btree_opclass_in(env: &CatalogEnv, type_oid: Oid) -> Option<Oid> {
+pub(crate) fn default_opclass_in(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
     let base = base_type_oid(env, type_oid);
-    if let Some(oc) = find_default_btree(base) {
+    if let Some(oc) = find_default_opclass(base, am) {
         return Some(oc);
     }
     if let Some(info) = env.type_info(base) {
         if info.typtype == b'e' {
-            return find_default_btree(ANYENUM);
+            return find_default_opclass(ANYENUM, am);
         }
         if info.elem != 0 {
-            return find_default_btree(ANYARRAY);
+            return find_default_opclass(ANYARRAY, am);
         }
         if info.typtype == b'c' {
-            return find_default_btree(ANYRECORD);
+            return find_default_opclass(ANYRECORD, am);
         }
     }
     if base == VARCHAR {
-        return find_default_btree(TEXT);
+        return find_default_opclass(TEXT, am);
     }
     None
 }
 
 /// Default btree opclass or 42704 `data type X has no default operator class for access method "btree"`.
 fn btree_opclass_for(env: &CatalogEnv, ty: TypeId) -> Result<Oid> {
-    match default_btree_opclass_in(env, ty.oid) {
+    match default_opclass_in(env, ty.oid, BTREE_AM) {
         Some(oc) => Ok(oc),
         None => Err(errors::no_default_opclass(&type_name(env, ty.oid)?, "btree")),
     }

@@ -1,0 +1,329 @@
+//! Sizes PostgreSQL would give to stored values, rows and pages (amendment
+//! `pgarbor-types-physical-size`).
+//!
+//! PGArbor stores rows in its own format. Several visible results are defined by PostgreSQL's heap
+//! format all the same: `pg_stats.avg_width`, `pg_class.relpages`, the sequential-scan cost that is
+//! computed from it, and which rows a `TABLESAMPLE` block holds. This module computes those numbers
+//! from the values themselves: varlena headers and alignment, the heap tuple header with its null
+//! bitmap, and line pointers on 8 kB pages.
+//!
+//! Limit: values are counted uncompressed. PostgreSQL compresses a value only when its row would
+//! exceed about 2 kB, so rows below that size are exact; for longer ones the widest values are counted
+//! as moved out of line, as PostgreSQL does when compression does not help.
+use crate::context::TypeEnv;
+use crate::datum::{Datum, TypeId};
+use crate::json::Jsonb;
+use crate::numeric::Numeric;
+use pgarbor_common::{Oid, PgError, Result};
+
+/// `BLCKSZ`.
+pub const PAGE_SIZE: usize = 8192;
+/// `SizeOfPageHeaderData`.
+pub const PAGE_HEADER: usize = 24;
+/// `sizeof(ItemIdData)`.
+pub const LINE_POINTER: usize = 4;
+/// `SizeofHeapTupleHeader`, before the null bitmap.
+pub const TUPLE_HEADER: usize = 23;
+/// `TOAST_TUPLE_THRESHOLD` = `TOAST_TUPLE_TARGET`.
+const TOAST_THRESHOLD: usize = 2032;
+/// `TOAST_POINTER_SIZE`.
+const TOAST_POINTER: usize = 18;
+/// Longest value (header excluded) that can take a 1-byte varlena header.
+const MAX_SHORT: usize = 126;
+
+/// `n` rounded up to a multiple of `align` (a power of two).
+pub const fn align_up(n: usize, align: usize) -> usize {
+    (n + align - 1) & !(align - 1)
+}
+
+/// `MAXALIGN`.
+pub const fn max_align(n: usize) -> usize {
+    align_up(n, 8)
+}
+
+const fn align_bytes(align: u8) -> usize {
+    match align {
+        b'c' => 1,
+        b's' => 2,
+        b'd' => 8,
+        _ => 4,
+    }
+}
+
+/// Storage properties of a type (`typlen`, `typalign`, `typstorage`), domains resolved.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    len: i16,
+    align: usize,
+    storage: u8,
+}
+
+fn shape(env: &dyn TypeEnv, oid: Oid) -> Result<Shape> {
+    let info = env.type_info(oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
+    Ok(Shape { len: info.len, align: align_bytes(info.align), storage: info.storage })
+}
+
+/// Bytes of a varlena value without its length header.
+fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
+    Ok(match d {
+        Datum::Null => 0,
+        Datum::Text(s) | Datum::Json(s) => s.len(),
+        Datum::Bytea(b) => b.len(),
+        Datum::Bits(b) => 4 + (b.len() as usize).div_ceil(8),
+        Datum::Numeric(n) => numeric_payload(n),
+        Datum::Jsonb(j) => jsonb_payload(j),
+        Datum::Array(a) => {
+            let elem = shape(env, a.elem)?;
+            let nulls = a.items.iter().any(Datum::is_null);
+            let bitmap = if nulls { a.items.len().div_ceil(8) } else { 0 };
+            // ArrayType: length word, ndim, data offset, element type, then dimensions and bounds.
+            let mut size = max_align(16 + 8 * a.dims.len() + bitmap);
+            if a.items.is_empty() {
+                size = 16;
+            }
+            for item in a.items.iter().filter(|i| !i.is_null()) {
+                size = align_up(size + value_size(env, a.elem, item)?, elem.align);
+            }
+            size - 4
+        }
+        Datum::Record(fields) => {
+            let types: Vec<TypeId> = match env.composite_fields(ty) {
+                Some(f) => f.iter().map(|c| c.type_id).collect(),
+                None => Vec::new(),
+            };
+            if types.len() != fields.len() {
+                return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
+            }
+            tuple_size_untoasted(env, &types, fields)? - 4
+        }
+        // A fixed-width variant under a varlena type cannot occur (datum.rs table).
+        other => return Err(PgError::internal(format!("{} value of a varlena type", other.variant_name()))),
+    })
+}
+
+/// Size of a value on its own: `typlen`, or the varlena size with a full 4-byte header
+/// (`pg_column_size` of a computed value).
+pub fn value_size(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
+    let s = shape(env, ty)?;
+    match s.len {
+        n if n > 0 => Ok(n as usize),
+        // cstring: the text and its terminator.
+        -2 => Ok(d.as_str().map_or(0, str::len) + 1),
+        _ => Ok(4 + payload(env, ty, d)?),
+    }
+}
+
+/// Size of a value inside a stored row (`VARSIZE_ANY`): short varlenas have a 1-byte header.
+pub fn stored_size(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
+    let s = shape(env, ty)?;
+    if s.len >= 0 || s.len == -2 {
+        return value_size(env, ty, d);
+    }
+    let n = payload(env, ty, d)?;
+    Ok(if n <= MAX_SHORT && s.storage != b'p' { n + 1 } else { n + 4 })
+}
+
+/// `NumericShort` (2-byte header) or `NumericLong` (4-byte) plus the base-10000 digits.
+fn numeric_payload(n: &Numeric) -> usize {
+    let Some(d) = n.as_decimal() else { return 2 };
+    let (groups, weight) = crate::numeric::funcs::nbase_groups(d);
+    let short = n.dscale() <= 63 && (-64..=63).contains(&weight);
+    (if short { 2 } else { 4 }) + 2 * groups.len()
+}
+
+/// The jsonb container format (`jsonb_util.c`): a scalar is stored as a one-element array.
+fn jsonb_payload(j: &Jsonb) -> usize {
+    match j {
+        Jsonb::Array(_) | Jsonb::Object(_) => jsonb_append(j, 0),
+        scalar => jsonb_append(scalar, 8),
+    }
+}
+
+/// End offset after writing `j` at offset `at`: containers and numerics are 4-byte aligned.
+fn jsonb_append(j: &Jsonb, at: usize) -> usize {
+    match j {
+        Jsonb::Null | Jsonb::Bool(_) => at,
+        Jsonb::String(s) => at + s.len(),
+        Jsonb::Number(n) => align_up(at, 4) + 4 + numeric_payload(n),
+        Jsonb::Array(items) => {
+            let start = align_up(at, 4) + 4 + 4 * items.len();
+            items.iter().fold(start, |at, v| jsonb_append(v, at))
+        }
+        Jsonb::Object(pairs) => {
+            let start = align_up(at, 4) + 4 + 8 * pairs.len();
+            let keys = pairs.iter().fold(start, |at, (k, _)| at + k.len());
+            pairs.iter().fold(keys, |at, (_, v)| jsonb_append(v, at))
+        }
+    }
+}
+
+/// `t_hoff`: the tuple header with the null bitmap, aligned.
+fn header_size(row: &[Datum]) -> usize {
+    let bitmap = if row.iter().any(Datum::is_null) { row.len().div_ceil(8) } else { 0 };
+    max_align(TUPLE_HEADER + bitmap)
+}
+
+/// `heap_compute_data_size` over already measured attributes.
+fn data_size(attrs: &[Option<(Shape, usize)>]) -> usize {
+    attrs.iter().flatten().fold(0, |at, (s, size)| {
+        // A varlena with a 1-byte header (or an out-of-line pointer) is not aligned.
+        let packed = s.len == -1 && (*size <= MAX_SHORT + 1 && s.storage != b'p');
+        (if packed { at } else { align_up(at, s.align) }) + size
+    })
+}
+
+fn measure(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<Vec<Option<(Shape, usize)>>> {
+    types
+        .iter()
+        .zip(row)
+        .map(|(ty, d)| match d {
+            Datum::Null => Ok(None),
+            d => Ok(Some((shape(env, ty.oid)?, stored_size(env, ty.oid, d)?))),
+        })
+        .collect()
+}
+
+fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
+    Ok(header_size(row) + data_size(&measure(env, types, row)?))
+}
+
+/// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
+/// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
+pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
+    let mut attrs = measure(env, types, row)?;
+    let header = header_size(row);
+    while header + data_size(&attrs) > TOAST_THRESHOLD {
+        let widest = attrs
+            .iter_mut()
+            .flatten()
+            .filter(|(s, size)| s.len == -1 && s.storage != b'p' && *size > max_align(TOAST_POINTER))
+            .max_by_key(|(_, size)| *size);
+        match widest {
+            Some((_, size)) => *size = TOAST_POINTER,
+            None => break,
+        }
+    }
+    Ok(header + data_size(&attrs))
+}
+
+/// Assigns heap positions to rows inserted one after the other (`RelationPutHeapTuple` with the free
+/// space rule of `RelationGetBufferForTuple`).
+#[derive(Clone, Debug)]
+pub struct HeapLayout {
+    reserve: usize,
+    blocks: u32,
+    offset: u16,
+    free: usize,
+}
+
+impl HeapLayout {
+    /// `fillfactor` in percent (100 = the default for tables).
+    pub fn new(fillfactor: u32) -> HeapLayout {
+        HeapLayout { reserve: PAGE_SIZE * (100 - fillfactor.min(100) as usize) / 100, blocks: 0, offset: 0, free: 0 }
+    }
+
+    /// `(block, offset number)` of the next row; blocks count from 0 and offsets from 1.
+    pub fn place(&mut self, tuple_size: usize) -> (u32, u16) {
+        let need = max_align(tuple_size) + LINE_POINTER;
+        // An empty page takes any row, whatever the fill factor.
+        if self.blocks == 0 || (self.offset > 0 && need + self.reserve > self.free) {
+            self.blocks = self.blocks.saturating_add(1);
+            self.offset = 0;
+            self.free = PAGE_SIZE - PAGE_HEADER;
+        }
+        self.offset += 1;
+        self.free = self.free.saturating_sub(need);
+        (self.blocks - 1, self.offset)
+    }
+
+    /// Pages used so far.
+    pub fn pages(&self) -> u32 {
+        self.blocks
+    }
+}
+
+/// Estimated pages of a btree over `entries` keys of `key_size` bytes each: the metapage, leaves filled to
+/// 90 %, and the levels above. An empty index has only the metapage.
+pub fn btree_pages(entries: u64, key_size: usize) -> u32 {
+    if entries == 0 {
+        return 1;
+    }
+    // Index tuple header 8; page header 24 and btree special space 16.
+    let item = max_align(8 + key_size) + LINE_POINTER;
+    let usable = PAGE_SIZE - PAGE_HEADER - 16;
+    let per_leaf = (usable * 9 / 10 / item).max(1) as u64;
+    let per_inner = (usable * 7 / 10 / item).max(2) as u64;
+    let mut level = entries.div_ceil(per_leaf);
+    let mut pages = 1 + level;
+    while level > 1 {
+        level = level.div_ceil(per_inner);
+        pages += level;
+    }
+    u32::try_from(pages).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{IoConfig, IoCtx};
+    use crate::io;
+    use crate::registry::builtin_env;
+
+    fn size(ty: Oid, text: &str) -> usize {
+        let cfg = IoConfig::default();
+        let d = io::input(&IoCtx::new(builtin_env(), &cfg), TypeId::of(ty), text).expect(text);
+        stored_size(builtin_env(), ty, &d).expect(text)
+    }
+
+    /// `pg_column_size` of stored columns on PostgreSQL 18.6.
+    #[test]
+    fn stored_sizes_match_postgres() {
+        for (text, want) in [("0", 3), ("1.5", 7), ("123456789.123", 11), ("1e100", 5), ("1e-73", 7), ("NaN", 3)] {
+            assert_eq!(size(1700, text), want, "numeric {text}");
+        }
+        assert_eq!(size(25, ""), 1);
+        assert_eq!(size(25, &"x".repeat(126)), 127);
+        assert_eq!(size(25, &"x".repeat(127)), 131);
+        for (text, want) in [("{}", 13), ("{1,2,3}", 33), ("{1,NULL,3}", 37), ("[5:6]={1,2}", 29)] {
+            assert_eq!(size(1007, text), want, "int4[] {text}");
+        }
+        for (text, want) in [("{a,bcd}", 37), ("{{a,b},{c,d}}", 61), ("{NULL}", 29)] {
+            assert_eq!(size(1009, text), want, "text[] {text}");
+        }
+        for (text, want) in [
+            ("{}", 5),
+            (r#"{"a":1,"b":"xy"}"#, 35),
+            ("[1,2.5,[true,null]]", 49),
+            (r#""str""#, 12),
+            (r#"{"a":{"b":[1,2,{"c":1.25}]},"long":"value"}"#, 108),
+            ("123", 17),
+        ] {
+            assert_eq!(size(3802, text), want, "jsonb {text}");
+        }
+        assert_eq!(size(1562, "101010101010"), 7);
+        assert_eq!(size(16, "t"), 1);
+        assert_eq!(size(1186, "1 day"), 16);
+    }
+
+    #[test]
+    fn rows_fill_pages_like_postgres() {
+        let env = builtin_env();
+        let types = [TypeId::INT4, TypeId::INT4];
+        let two_ints = tuple_size(env, &types, &[Datum::Int4(1), Datum::Int4(2)]).expect("size");
+        assert_eq!(two_ints, 32);
+        let mut heap = HeapLayout::new(100);
+        let positions: Vec<_> = (0..100_000).map(|_| heap.place(two_ints)).collect();
+        assert_eq!(positions[225], (0, 226));
+        assert_eq!(positions[226], (1, 1));
+        // PostgreSQL 18.6: relpages = 443.
+        assert_eq!(heap.pages(), 443);
+        // A NULL adds the bitmap; bigint after int is aligned.
+        assert_eq!(tuple_size(env, &types, &[Datum::Null, Datum::Int4(2)]).expect("size"), 28);
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::INT8], &[Datum::Int4(1), Datum::Int8(2)]).expect("size"), 40);
+        // A long value moves out of line.
+        let long = [Datum::Int4(1), Datum::Text("x".repeat(5000))];
+        assert_eq!(tuple_size(env, &[TypeId::INT4, TypeId::TEXT], &long).expect("size"), 24 + 4 + 18);
+        assert_eq!(btree_pages(0, 8), 1);
+        assert_eq!(btree_pages(50, 8), 2);
+    }
+}

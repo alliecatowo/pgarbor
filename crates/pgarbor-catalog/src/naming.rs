@@ -255,6 +255,14 @@ pub fn choose_index_name(
     Ok(choose_relation_name_impl(snapshot, namespace, table_name, Some(&addition), "idx", others, false))
 }
 
+/// PG `ChooseExtendedStatisticName` with `ChooseExtendedStatisticNameAddition`: `<table>_<keys>_stat`,
+/// then `stat1`, `stat2`, ... `keys` are the column names, `expr` for an expression.
+pub fn choose_statistics_name(snapshot: &CatalogSnapshot, namespace: Oid, table_name: &str, keys: &[String]) -> String {
+    choose_name_loop(table_name, Some(&join_names(keys)), "stat", 0, &[], |c| {
+        snapshot.statistic_in_namespace(namespace, c).is_some()
+    })
+}
+
 /// What an index key is, for `choose_index_column_names`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -158,8 +158,6 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
 
 pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Vacuum => Ok(ExecResult::command("VACUUM")),
-        MaintenanceKind::Analyze => analyze(cx, targets),
         MaintenanceKind::Cluster => cluster(cx, targets),
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
@@ -171,23 +169,6 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
 
 /// ANALYZE (PG `vacuum_is_permitted_for_relation`): a table the role may not MAINTAIN is skipped with a
 /// WARNING (SQLSTATE 01000), not an error. Other errors propagate.
-fn analyze(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
-    for &oid in targets {
-        match perm::require_relation_privilege(&cx.se, oid, acl_mode::MAINTAIN, &[]) {
-            Ok(()) => {}
-            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
-                let name = cx.se.env.snapshot().relation(oid).map(|r| r.name.clone()).unwrap_or_default();
-                cx.notice(
-                    PgError::new(SqlState::WARNING, format!("permission denied to analyze \"{name}\", skipping it"))
-                        .with_severity(Severity::Warning),
-                );
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(ExecResult::command("ANALYZE"))
-}
-
 /// CLUSTER: `targets` is `[table]` (plain) or `[table, index]` (`USING index`). The chosen index
 /// becomes the table's `indisclustered` index and clears the flag on its siblings (cluster.c
 /// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The physical
@@ -464,8 +445,6 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Vacuum, &[]).unwrap().tag(), "VACUUM");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Analyze, &[]).unwrap().tag(), "ANALYZE");
         assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster, &[]).unwrap().tag(), "CLUSTER");
         assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
     }

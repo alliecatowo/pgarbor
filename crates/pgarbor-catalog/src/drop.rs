@@ -546,6 +546,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::Statistic
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp
@@ -570,6 +571,7 @@ impl<'a> CatalogTxn<'a> {
     fn drop_pg_class(&mut self, oid: Oid) -> Result<()> {
         if let Some((kind, rowtype, array)) = self.data.relations.get(&oid).map(|r| (r.kind, r.rowtype, r.array_type)) {
             self.remove(ObjKind::Relation, oid)?;
+            self.forget_relation_stats(oid)?;
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
             }
@@ -578,8 +580,9 @@ impl<'a> CatalogTxn<'a> {
                     self.clear_descriptions(class_oid::PG_TYPE, ty)?;
                 }
             }
-        } else if self.data.indexes.contains_key(&oid) {
+        } else if let Some(table) = self.data.indexes.get(&oid).map(|i| i.table) {
             self.remove(ObjKind::Index, oid)?;
+            self.forget_index_stats(table, oid)?;
             self.follow_up(FollowUp::DropRelationData { relation: oid });
         } else if self.data.sequences.contains_key(&oid) {
             self.remove(ObjKind::Sequence, oid)?;
@@ -618,6 +621,7 @@ impl<'a> CatalogTxn<'a> {
             c.dropped = true;
             Ok(())
         })?;
+        self.forget_column_stats(rel, attnum)?;
         let key = DescriptionKey { objoid: rel, classoid: class_oid::PG_CLASS, objsubid: attnum as i32 };
         if self.data.descriptions.contains_key(&key) {
             self.set_description(key, None)?;

@@ -126,6 +126,7 @@ pub fn execute_with_channel(
         S::RefreshMatView { view, with_data, concurrently } => {
             ddl_objects::exec_refresh_matview(cx, *view, *with_data, *concurrently)
         }
+        S::Vacuum(v) => crate::analyze::exec_vacuum(cx, v),
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),

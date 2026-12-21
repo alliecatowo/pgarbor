@@ -38,6 +38,7 @@ pub mod logic;
 pub mod names;
 pub mod numeric;
 pub mod oids;
+pub mod physical;
 pub mod record;
 pub mod registry;
 pub mod resolve;

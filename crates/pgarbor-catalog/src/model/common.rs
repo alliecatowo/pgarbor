@@ -39,6 +39,7 @@ pub mod class_oid {
     pub const PG_AMPROC: Oid = 2603;
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
+    pub const PG_STATISTIC_EXT: Oid = 3381;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -76,6 +77,8 @@ pub enum ObjClass {
     AmProc,
     Conversion,
     TsConfig,
+    /// pg_statistic_ext (amendment pgarbor-catalog-statistics).
+    Statistic,
 }
 
 impl ObjClass {
@@ -106,6 +109,7 @@ impl ObjClass {
             ObjClass::AmProc => PG_AMPROC,
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
+            ObjClass::Statistic => PG_STATISTIC_EXT,
         }
     }
 
@@ -136,6 +140,7 @@ impl ObjClass {
             PG_AMPROC => ObjClass::AmProc,
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
+            PG_STATISTIC_EXT => ObjClass::Statistic,
             _ => return None,
         })
     }

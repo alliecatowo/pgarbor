@@ -225,6 +225,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         if let ExtObject::TsConfig(c) = obj {
             note(ObjectAddress::new(ObjClass::TsConfig, c.oid), Some(c.owner), None);
         }
+        if let ExtObject::Statistic(s) = obj {
+            note(ObjectAddress::new(ObjClass::Statistic, s.oid), Some(s.owner), None);
+        }
     }
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
@@ -555,6 +558,21 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsConfig(c) => {
             let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+        }
+        ExtObject::Statistic(s) => {
+            let me = ObjectAddress::new(ObjClass::Statistic, s.oid);
+            for key in &s.keys {
+                push(out, me, ObjectAddress::column(s.relation, *key), DepType::Auto);
+            }
+            // PG `CreateStatistics`: with expressions only, the object also hangs off the table itself.
+            if s.keys.is_empty() {
+                push(out, me, ObjectAddress::relation(s.relation), DepType::Auto);
+            }
+            for d in s.exprs.iter().flat_map(|e| &e.depends_on) {
+                let own = d.class == ObjClass::Relation && d.oid == s.relation;
+                push(out, me, *d, if own { DepType::Auto } else { DepType::Normal });
+            }
+            push(out, me, ObjectAddress::namespace(s.namespace), DepType::Normal);
         }
         ExtObject::Extension(x) => {
             let me = ObjectAddress::new(ObjClass::Extension, x.oid);
