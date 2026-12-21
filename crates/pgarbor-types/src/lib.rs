@@ -49,6 +49,7 @@ pub mod scalar;
 pub mod system_funcs;
 pub mod text;
 pub mod tuple;
+pub mod txid_snapshot;
 pub mod typmod;
 pub mod uuid;
 

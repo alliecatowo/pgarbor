@@ -1,8 +1,8 @@
 //! Type families and builtin procs PGArbor does not implement yet (TYPE-01 follow-ups). Lease TYP-42.
 //!
 //! Covers I/O for every type whose `typinput` is not routed by `crate::io` (geometric types, inet/cidr/
-//! macaddr, bit/varbit, ranges/multiranges, tsvector/tsquery, xml, jsonpath, txid_snapshot,
-//! pg_snapshot, tid, and the pseudo types), plus the procs classified `ImplModule::Unsupported` /
+//! macaddr, bit/varbit, ranges/multiranges, tsvector/tsquery, xml, jsonpath, pg_snapshot, tid, and
+//! the pseudo types), plus the procs classified `ImplModule::Unsupported` /
 //! `Window` / `External` that reach the scalar path.
 //!
 //! Implemented here (fit the frozen `Datum` without an amendment):
@@ -17,6 +17,8 @@
 //! - `refcursor` needs no code here: its typinput is `textin`, so `crate::io` routes it to `text::io`.
 //!
 //! - `bit` and `varbit` share packed bit strings and PostgreSQL text and binary I/O.
+//! - `txid_snapshot` text I/O and the `xmin`/`xmax`/`xip`/visibility accessors live in
+//!   `crate::txid_snapshot` (values held as canonical `Datum::Text`).
 //!
 //! Everything else is 0A000 via `PgError::unimplemented("TYP-42", ...)` naming the type or function
 //! (e.g. `type tid is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
@@ -119,6 +121,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
         "macaddr8_in" => Ok(Datum::MacAddr8(network::parse_macaddr8(s)?)),
         "aclitemin" => aclitem_in(s),
+        "txid_snapshot_in" => crate::txid_snapshot::input(s),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
     }
@@ -130,6 +133,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match info.output {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
+        "txid_snapshot_out" => crate::txid_snapshot::output(d),
         "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
             geometry::output(ctx, d)
         }
@@ -254,7 +258,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
         _ => return crate::money::lookup(proc)
             .or_else(|| crate::pg_lsn::lookup(proc))
-            .or_else(|| network::lookup(proc)),
+            .or_else(|| network::lookup(proc))
+            .or_else(|| crate::txid_snapshot::lookup(proc)),
     };
     Some(FuncImpl::Scalar(function))
 }
