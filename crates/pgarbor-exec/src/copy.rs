@@ -1089,6 +1089,9 @@ fn copy_from_rows(
                 continue;
             }
         }
+        let Some(row) = crate::plpgsql::before_row(
+            ex.cx, td, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row,
+        )? else { continue };
         dml_insert::insert_row(&mut ex, td, row)?;
         count += 1;
     }

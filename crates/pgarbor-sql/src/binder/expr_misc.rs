@@ -394,9 +394,9 @@ pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> 
 /// `COLLATION FOR (expr)` and `pg_collation_for(expr)` (PG `transformCollationFor`): the name of the collation
 /// of `expr`, as text. The argument's type must be collatable (42804 otherwise). An argument written
 /// `x COLLATE c` gives `c`. An expression with no collation-bearing node has the default collation, named
-/// `default`. The collation of a column, or of a collation inside a larger expression, is not tracked by the
-/// expression binder, so those are 0A000.
-pub fn bind_collation_for(b: &mut Binder, e: &Expr, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+/// `default` for a text expression. An untyped literal has no collation. Column
+/// collations and collations inside larger expressions are not tracked here.
+pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
     let arg_ty = arg.ty();
     let collatable = arg_ty.oid == oids::UNKNOWN || {
@@ -405,18 +405,22 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, pos: Option<u32>, ec: ExprCt
     };
     if !collatable {
         let msg = format!("collations are not supported by type {}", b.type_name(arg_ty));
-        return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
     }
-    let name = match &arg.expr.kind {
-        ExprKind::Collate(c) => match pgarbor_catalog::builtin::builtin_collation(c.collation) {
-            Some(coll) => coll.name.to_string(),
-            None => return Err(PgError::unimplemented("SQL-14", "collation name of a non-builtin collation")),
-        },
+    let collation = match &arg.expr.kind {
+        ExprKind::Collate(c) => c.collation,
         _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_))) => {
             return Err(PgError::unimplemented("SQL-14", "COLLATION FOR of a column or of an expression with a collation"));
         }
-        _ => "default".to_string(),
+        _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };
+    if collation == 0 {
+        return Ok(BoundExpr::null(TypeId::TEXT));
+    }
+    let name = b
+        .env
+        .format_collation(collation)
+        .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {collation}")))?;
     Ok(BoundExpr::constant(Datum::Text(name), TypeId::TEXT))
 }
 
@@ -739,6 +743,33 @@ fn interval_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collation_for_formats_names_and_untyped_literals() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use crate::ir::BoundStatement;
+        use pgarbor_types::context::IoConfig;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let raw = crate::parse_one(
+            r#"SELECT COLLATION FOR (NULL::text), COLLATION FOR ('a' COLLATE "C"), COLLATION FOR ('a')"#,
+        )?;
+        let BoundStatement::Query(query) = crate::bind(&raw, &ctx)?.statement else {
+            unreachable!("expected a query");
+        };
+        let targets = &query.as_select().expect("expected SELECT").target_list;
+        assert_eq!(targets[0].expr.kind, ExprKind::Const(Datum::Text(r#""default""#.into())));
+        assert_eq!(targets[1].expr.kind, ExprKind::Const(Datum::Text(r#""C""#.into())));
+        assert_eq!(targets[2].expr.kind, ExprKind::Const(Datum::Null));
+        Ok(())
+    }
 
     fn int4_const(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)

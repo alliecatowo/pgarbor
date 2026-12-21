@@ -2,7 +2,7 @@
 //!
 //! Table rows are stored as `[relid][rowid u64 BE]` → `encode_row(values)`. The encoding is
 //! SELF-DESCRIBING (each value carries a tag), so decoding needs no catalog: dropped columns, binary-
-//! compatible type changes and ADD COLUMN all keep working. ON-DISK FORMAT: frozen at v1.
+//! compatible type changes and ADD COLUMN all keep working. Rows containing bit strings use v2.
 //!
 //! Layout v1 (little-endian for fixed-width fields; `varint` = unsigned LEB128 u64, minimal length):
 //! ```text
@@ -31,6 +31,9 @@
 //! jsonb_payload   := u8 jkind: 0 null | 1 false | 2 true | 3 number numeric_payload | 4 string varint(len) utf8
 //!                    | 5 array varint(n) jsonb_payload*n | 6 object varint(n) (varint(klen) key jsonb_payload)*n
 //! ```
+//! Version 2 adds tag `0x18` with a varint logical bit count followed by packed MSB-first bytes.
+//! Rows without bit strings keep the version 1 encoding.
+//!
 //! Decoding errors (truncated input, unknown tag, bad UTF-8, varint overflow, trailing bytes) →
 //! XX001 `PgError::corruption("invalid tuple encoding: <what>")`. Unknown version byte → XX001
 //! `unsupported tuple format version N`. Decoded Numerics must satisfy the Numeric invariant.
@@ -44,7 +47,7 @@ use num_bigint::BigInt;
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
 
-/// Current tuple format version byte.
+/// Tuple format used for rows without bit strings.
 pub const TUPLE_FORMAT_V1: u8 = 0x01;
 
 /// Maximum nesting depth (records / arrays / jsonb) accepted by the encoder and decoder. Keeps
@@ -77,6 +80,8 @@ const T_ARRAY: u8 = 0x14;
 const T_OID: u8 = 0x15;
 const T_CHAR: u8 = 0x16;
 const T_RECORD: u8 = 0x17;
+const T_BITS: u8 = 0x18;
+const TUPLE_FORMAT_V2: u8 = 2;
 
 fn bad(what: &str) -> PgError {
     PgError::corruption(format!("invalid tuple encoding: {what}"))
@@ -205,6 +210,11 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             out.push(T_BYTEA);
             put_bytes(out, b);
         }
+        Datum::Bits(bits) => {
+            out.push(T_BITS);
+            put_varint(out, u64::from(bits.len()));
+            out.extend_from_slice(bits.bytes());
+        }
         Datum::Uuid(u) => {
             out.push(T_UUID);
             out.extend_from_slice(u);
@@ -291,7 +301,19 @@ pub fn encode_row(values: &[Datum]) -> Result<Vec<u8>> {
     for v in values {
         put_value(v, &mut out, 0)?;
     }
+    if values.iter().any(contains_bits) {
+        out[0] = TUPLE_FORMAT_V2;
+    }
     Ok(out)
+}
+
+fn contains_bits(value: &Datum) -> bool {
+    match value {
+        Datum::Bits(_) => true,
+        Datum::Array(array) => array.items.iter().any(contains_bits),
+        Datum::Record(fields) => fields.iter().any(contains_bits),
+        _ => false,
+    }
 }
 
 /// Append one value (tag + payload) — also used by `record_image_*` comparisons and `pg_column_size`.
@@ -312,6 +334,8 @@ pub fn encode_value(value: &Datum, out: &mut Vec<u8>) -> Result<()> {
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    version: u8,
+    saw_bits: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -405,6 +429,9 @@ impl<'a> Reader<'a> {
     }
 
     fn finish(&self) -> Result<()> {
+        if self.version == TUPLE_FORMAT_V2 && !self.saw_bits {
+            return Err(bad("tuple version 2 requires a bit value"));
+        }
         if self.pos != self.buf.len() {
             return Err(bad("trailing bytes"));
         }
@@ -414,13 +441,27 @@ impl<'a> Reader<'a> {
 
 /// Parse the version byte and column count.
 fn read_header(bytes: &[u8]) -> Result<(Reader<'_>, usize)> {
-    let mut r = Reader { buf: bytes, pos: 0 };
+    let mut r = Reader { buf: bytes, pos: 0, version: TUPLE_FORMAT_V1, saw_bits: false };
     let ver = r.u8()?;
-    if ver != TUPLE_FORMAT_V1 {
+    if !matches!(ver, TUPLE_FORMAT_V1 | TUPLE_FORMAT_V2) {
         return Err(PgError::corruption(format!("unsupported tuple format version {ver}")));
     }
+    r.version = ver;
     let n = r.count()?;
     Ok((r, n))
+}
+
+fn read_bits<'a>(r: &mut Reader<'a>) -> Result<(u32, &'a [u8])> {
+    if r.version != TUPLE_FORMAT_V2 {
+        return Err(bad("bit value requires tuple version 2"));
+    }
+    let len = u32::try_from(r.varint()?).map_err(|_| bad("bit length out of range"))?;
+    let bytes = r.take((len as usize).div_ceil(8))?;
+    if !crate::datum::BitString::valid_packed(len, bytes) {
+        return Err(bad("invalid packed bit string"));
+    }
+    r.saw_bits = true;
+    Ok((len, bytes))
 }
 
 /// Read a numeric payload. `allow_special` is false inside jsonb numbers.
@@ -605,6 +646,10 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
             let n = r.byte_len()?;
             Datum::Bytea(r.take(n)?.to_vec())
         }
+        T_BITS => {
+            let (len, bytes) = read_bits(r)?;
+            Datum::Bits(crate::datum::BitString::from_packed(len, bytes.to_vec()))
+        }
         T_UUID => Datum::Uuid(r.array::<16>()?),
         T_DATE => Datum::Date(r.i32()?),
         T_TIME => Datum::Time(r.i64()?),
@@ -680,6 +725,9 @@ fn skip_leaf(r: &mut Reader<'_>, tag: u8) -> Result<()> {
         T_TEXT | T_BYTEA | T_JSON => {
             let n = r.byte_len()?;
             r.take(n)?;
+        }
+        T_BITS => {
+            read_bits(r)?;
         }
         T_UUID => {
             r.take(16)?;
@@ -830,10 +878,10 @@ mod tests {
     }
 
     #[test]
-    fn version_2_rejected() {
-        let e = decode_row(&[2, 0]).unwrap_err();
+    fn unknown_version_rejected() {
+        let e = decode_row(&[3, 0]).unwrap_err();
         assert_eq!(e.sqlstate.code(), "XX001");
-        assert!(e.message.contains("unsupported tuple format version 2"));
+        assert!(e.message.contains("unsupported tuple format version 3"));
     }
 
     #[test]

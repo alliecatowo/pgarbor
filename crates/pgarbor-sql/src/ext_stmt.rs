@@ -134,6 +134,10 @@ pub enum ObjectRef {
 /// One extensibility statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtStmt {
+    CreateTsConfig { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsConfig { name: ObjectName, action: AlterAct },
+    MapTsConfig { name: ObjectName, tokens: Vec<Ident>, action: TsMappingAst },
+    DropTsConfig { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -185,4 +189,12 @@ pub enum AlterOperatorAction {
     SetSchema(Ident),
     /// `SET (option [= value|NONE], ...)`; `arg = None` for `NONE` or a bare option.
     Set(Vec<DefElem>),
+}
+
+/// Changes to the ordered dictionary chain for one or more token types.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsMappingAst {
+    Drop { if_exists: bool },
+    Set { overwrite: bool, dictionaries: Vec<ObjectName> },
+    Replace { old: ObjectName, new: ObjectName },
 }

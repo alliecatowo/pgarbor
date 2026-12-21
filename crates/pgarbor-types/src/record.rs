@@ -203,6 +203,7 @@ fn natural_type(d: &Datum) -> Option<TypeId> {
         Datum::Numeric(_) => TypeId::NUMERIC,
         Datum::Text(_) => TypeId::TEXT,
         Datum::Bytea(_) => TypeId::BYTEA,
+        Datum::Bits(_) => TypeId::of(crate::oids::BIT),
         Datum::Uuid(_) => TypeId::UUID,
         Datum::Date(_) => TypeId::DATE,
         Datum::Time(_) => TypeId::TIME,

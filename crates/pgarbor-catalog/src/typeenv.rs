@@ -49,8 +49,7 @@
 //!   parsed with type names through `parse_type_string`, exact IN-arg match; `Oper` → unique builtin
 //!   operator by name (42725 `more than one operator named <name>`); `Operator` → `op(left,right)`
 //!   with `NONE` for a missing side; `Namespace` → schema; `Role` → role; `Collation` → collation;
-//!   `Config`, `Dictionary` → `Err(PgError::unimplemented("CAT-05", "text search configuration lookup"))`
-//!   (text search is not supported in v1).
+//!   `Config`, `Dictionary` → lookup of built-in text search objects in `pg_catalog`.
 //! - `Ok(None)` when not found (the types crate raises the PG error).
 //! Output (`reg_name_impl`): `Class` → `quote_identifier(relname)`, schema-qualified when not
 //! visible (`qualified_class_name`); `Type` → `pgarbor_types::names::format_type(self, oid, -1)`;
@@ -69,6 +68,51 @@ use pgarbor_types::registry::{self, TypeInfo};
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
 use std::sync::Arc;
+
+// Configuration and dictionary identities from the pinned PG 18.6 UTF-8 oracle.
+// The language-specific objects are installed by initdb's Snowball script.
+const TEXT_SEARCH_BUILTINS: &[(&str, Oid, &str, Oid)] = &[
+    ("simple", 3748, "simple", 3765),
+    ("arabic", 13236, "arabic_stem", 13235),
+    ("armenian", 13238, "armenian_stem", 13237),
+    ("basque", 13240, "basque_stem", 13239),
+    ("catalan", 13242, "catalan_stem", 13241),
+    ("danish", 13244, "danish_stem", 13243),
+    ("dutch", 13246, "dutch_stem", 13245),
+    ("english", 13248, "english_stem", 13247),
+    ("estonian", 13250, "estonian_stem", 13249),
+    ("finnish", 13252, "finnish_stem", 13251),
+    ("french", 13254, "french_stem", 13253),
+    ("german", 13256, "german_stem", 13255),
+    ("greek", 13258, "greek_stem", 13257),
+    ("hindi", 13260, "hindi_stem", 13259),
+    ("hungarian", 13262, "hungarian_stem", 13261),
+    ("indonesian", 13264, "indonesian_stem", 13263),
+    ("irish", 13266, "irish_stem", 13265),
+    ("italian", 13268, "italian_stem", 13267),
+    ("lithuanian", 13270, "lithuanian_stem", 13269),
+    ("nepali", 13272, "nepali_stem", 13271),
+    ("norwegian", 13274, "norwegian_stem", 13273),
+    ("portuguese", 13276, "portuguese_stem", 13275),
+    ("romanian", 13278, "romanian_stem", 13277),
+    ("russian", 13280, "russian_stem", 13279),
+    ("serbian", 13282, "serbian_stem", 13281),
+    ("spanish", 13284, "spanish_stem", 13283),
+    ("swedish", 13286, "swedish_stem", 13285),
+    ("tamil", 13288, "tamil_stem", 13287),
+    ("turkish", 13290, "turkish_stem", 13289),
+    ("yiddish", 13292, "yiddish_stem", 13291),
+];
+
+fn text_search_objects(kind: RegKind) -> impl Iterator<Item = (&'static str, Oid)> {
+    TEXT_SEARCH_BUILTINS.iter().map(move |&(config, config_oid, dictionary, dictionary_oid)| {
+        if matches!(kind, RegKind::Config) {
+            (config, config_oid)
+        } else {
+            (dictionary, dictionary_oid)
+        }
+    })
+}
 
 fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
@@ -576,7 +620,29 @@ impl CatalogEnv {
                 }
             }
             RegKind::Config | RegKind::Dictionary => {
-                Err(PgError::unimplemented("CAT-05", "text search configuration lookup"))
+                let names = parse_names(name)?;
+                let (schema, object) = match names.as_slice() {
+                    [database, schema, object] => {
+                        let current = self.snapshot().database(self.database()).map(|db| db.name.as_str());
+                        if current != Some(database.as_str()) {
+                            return Err(PgError::new(
+                                SqlState::FEATURE_NOT_SUPPORTED,
+                                format!("cross-database references are not implemented: {}", names.join(".")),
+                            ));
+                        }
+                        (Some(schema.as_str()), object.as_str())
+                    }
+                    _ => schema_and_name(&names)?,
+                };
+                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
+                let in_catalog = match schema {
+                    Some(schema) => self.explicit_namespace(schema) == Some(catalog),
+                    None => self.search_path().contains(&catalog),
+                };
+                if !in_catalog {
+                    return Ok(None);
+                }
+                Ok(text_search_objects(kind).find(|&(name, _)| name == object).map(|(_, oid)| oid))
             }
         }
     }
@@ -651,7 +717,13 @@ impl CatalogEnv {
                 None => Ok(None),
             },
             RegKind::Collation => Ok(self.format_collation(oid)),
-            RegKind::Config | RegKind::Dictionary => Ok(None),
+            RegKind::Config | RegKind::Dictionary => {
+                let Some((name, _)) = text_search_objects(kind).find(|&(_, entry_oid)| entry_oid == oid) else {
+                    return Ok(None);
+                };
+                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
+                Ok(Some(self.qualified_if_invisible(catalog, name, self.search_path().contains(&catalog))?))
+            }
         }
     }
 }
@@ -714,6 +786,25 @@ mod tests {
     use crate::testing;
 
     #[test]
+    fn builtin_text_search_reg_names() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        assert_eq!(env.reg_lookup_impl(RegKind::Config, "English")?, Some(13248));
+        assert_eq!(env.reg_lookup_impl(RegKind::Config, "postgres.pg_catalog.english")?, Some(13248));
+        assert_eq!(env.reg_lookup_impl(RegKind::Dictionary, r#""pg_catalog"."simple""#)?, Some(3765));
+        assert_eq!(env.reg_name_impl(RegKind::Config, 13248)?.as_deref(), Some("english"));
+        assert_eq!(env.reg_name_impl(RegKind::Dictionary, 13247)?.as_deref(), Some("english_stem"));
+        assert_eq!(env.reg_lookup_impl(RegKind::Config, r#""English""#)?, None);
+        assert_eq!(env.reg_lookup_impl(RegKind::Dictionary, "public.simple")?, None);
+        assert_eq!(env.reg_lookup_impl(RegKind::Dictionary, "english")?, None);
+        assert_eq!(env.reg_name_impl(RegKind::Dictionary, 13248)?, None);
+        assert_eq!(
+            env.reg_lookup_impl(RegKind::Config, "otherdb.pg_catalog.english").unwrap_err().sqlstate,
+            SqlState::FEATURE_NOT_SUPPORTED,
+        );
+        Ok(())
+    }
+
+    #[test]
     fn split_names() {
         assert_eq!(split_qualified("public.t").unwrap(), vec!["public", "t"]);
         assert_eq!(split_qualified("\"Mixed\"").unwrap(), vec!["Mixed"]);
@@ -755,6 +846,48 @@ mod tests {
         assert_eq!(f.len(), 34);
         assert_eq!(f[0].name, "oid");
         assert!(env.composite_fields_of(23)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn documented_reg_names_round_trip_through_type_env() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        for (kind, name, oid) in [
+            (RegKind::Namespace, "pg_catalog", 11),
+            (RegKind::Config, "english", 13248),
+            (RegKind::Dictionary, "simple", 3765),
+            (RegKind::Collation, r#""POSIX""#, 951),
+            (RegKind::Role, "pg_monitor", 3373),
+        ] {
+            assert_eq!(env.reg_lookup(kind, name)?, Some(oid), "{name}");
+            assert_eq!(env.reg_name(kind, oid).as_deref(), Some(name), "{name}");
+        }
+        assert_eq!(env.reg_lookup(RegKind::Collation, "POSIX")?, None);
+        assert_eq!(env.reg_lookup(RegKind::Namespace, "pg_no_such_schema")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reg_text_search_keeps_configuration_and_dictionary_oids_separate() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let config = env.reg_lookup_impl(RegKind::Config, "simple")?.expect("simple configuration");
+        let dict = env.reg_lookup_impl(RegKind::Dictionary, "simple")?.expect("simple dictionary");
+        assert_ne!(config, dict);
+        for (kind, oid, other) in
+            [(RegKind::Config, config, dict), (RegKind::Dictionary, dict, config)]
+        {
+            assert_eq!(env.reg_lookup_impl(kind, "PG_CATALOG.SIMPLE")?, Some(oid));
+            assert_eq!(env.reg_lookup_impl(kind, r#"pg_catalog."Simple""#)?, None);
+            assert_eq!(env.reg_lookup_impl(kind, "public.simple")?, None);
+            assert_eq!(env.reg_name_impl(kind, oid)?.as_deref(), Some("simple"));
+            assert_eq!(env.reg_name_impl(kind, other)?, None);
+        }
+        for (kind, name) in [(RegKind::Config, "english"), (RegKind::Dictionary, "english_stem")] {
+            let oid = env.reg_lookup_impl(kind, name)?.expect("built-in text search object");
+            assert_eq!(env.reg_name_impl(kind, oid)?.as_deref(), Some(name));
+        }
+        assert_eq!(env.reg_lookup_impl(RegKind::Dictionary, "english")?, None);
+        assert_eq!(env.reg_lookup_impl(RegKind::Config, "english_stem")?, None);
         Ok(())
     }
 

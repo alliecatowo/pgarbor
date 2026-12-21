@@ -600,6 +600,7 @@ fn bind_column_clauses(
                 }
                 ColumnOption::Collation(name) => {
                     let qn = b.qual(name)?;
+                    let pos = super::expr::collate_keyword_before(b.src, name).or(qn.pos);
                     let ty = columns[i].type_id.clone();
                     let collatable = TypeEnv::type_info(b.env, ty.oid).is_some_and(|info| info.is_collatable());
                     if !collatable {
@@ -608,10 +609,11 @@ fn bind_column_clauses(
                                 SqlState::DATATYPE_MISMATCH,
                                 format!("collations are not supported by type {}", b.type_name(ty)),
                             ),
-                            super::expr::collate_keyword_before(b.src, name),
+                            pos,
                         ));
                     }
-                    let oid = b.env.collation_oid(qn.schema.as_deref(), &qn.name)?;
+                    let oid = b.env.collation_oid(qn.schema.as_deref(), &qn.name)
+                        .map_err(|e| diag::with_position(e, pos))?;
                     columns[i].collation = Some(oid);
                 }
                 ColumnOption::Generated { generated_as, sequence_options, generation_expr, generation_expr_mode, .. } => {

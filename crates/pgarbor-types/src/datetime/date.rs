@@ -188,37 +188,6 @@ fn cmp_date_tstz(d: i32, ts: i64, setting: &TimeZoneSetting) -> Result<Ordering>
     Ok(utc.cmp(&(ts as i128)))
 }
 
-/// Interval negation for `timestamp - interval` (PG `interval_um` semantics).
-fn negate_interval(iv: &Interval) -> Result<Interval> {
-    if *iv == Interval::INFINITY {
-        return Ok(Interval::NEG_INFINITY);
-    }
-    if *iv == Interval::NEG_INFINITY {
-        return Ok(Interval::INFINITY);
-    }
-    match (iv.months.checked_neg(), iv.days.checked_neg(), iv.micros.checked_neg()) {
-        (Some(m), Some(d), Some(u)) => Ok(Interval::new(m, d, u)),
-        _ => Err(PgError::new(SqlState::DATETIME_VALUE_OUT_OF_RANGE, "interval out of range")),
-    }
-}
-
-/// `ts + span` for a timestamp without zone; an infinite timestamp is returned unchanged.
-fn add_interval_ts(ts: i64, span: &Interval) -> Result<i64> {
-    if ts == TIMESTAMP_INFINITY || ts == TIMESTAMP_NEG_INFINITY {
-        return Ok(ts);
-    }
-    timestamp_add_interval(ts, span)
-}
-
-/// `ts - span` for a timestamp without zone; an infinite timestamp is returned unchanged.
-fn sub_interval_ts(ts: i64, span: &Interval) -> Result<i64> {
-    if ts == TIMESTAMP_INFINITY || ts == TIMESTAMP_NEG_INFINITY {
-        return Ok(ts);
-    }
-    let neg = negate_interval(span)?;
-    timestamp_add_interval(ts, &neg)
-}
-
 /// `date_in`.
 #[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
@@ -612,13 +581,13 @@ fn date_mi(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn date_pl_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let ts = date_to_timestamp(arg_date(args, 0)?)?;
     let span = arg_interval(args, 1)?;
-    Ok(Datum::Timestamp(add_interval_ts(ts, &span)?))
+    Ok(Datum::Timestamp(timestamp_add_interval(ts, &span)?))
 }
 
 fn date_mi_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let ts = date_to_timestamp(arg_date(args, 0)?)?;
     let span = arg_interval(args, 1)?;
-    Ok(Datum::Timestamp(sub_interval_ts(ts, &span)?))
+    Ok(Datum::Timestamp(timestamp_add_interval(ts, &super::interval::neg(&span)?)?))
 }
 
 // ---- casts and constructors ------------------------------------------------------------------
@@ -722,7 +691,8 @@ fn in_range_date_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     {
         return Ok(Datum::Bool(true));
     }
-    let sum = if sub { sub_interval_ts(base, &offset)? } else { add_interval_ts(base, &offset)? };
+    let span = if sub { super::interval::neg(&offset)? } else { offset };
+    let sum = timestamp_add_interval(base, &span)?;
     Ok(Datum::Bool(if less { val <= sum } else { val >= sum }))
 }
 
@@ -731,6 +701,22 @@ mod tests {
     use super::*;
     use crate::context::{IoConfig, TestSession};
     use crate::registry;
+
+    #[test]
+    fn date_interval_infinities_follow_timestamp_rules() {
+        let date = Datum::Date(DATE_INFINITY);
+        let finite = Datum::Interval(Interval::new(0, 1, 0));
+        assert_eq!(
+            call(date_pl_interval, &[date.clone(), finite]).expect("add finite interval"),
+            Datum::Timestamp(TIMESTAMP_INFINITY),
+        );
+        let opposite = Datum::Interval(Interval::NEG_INFINITY);
+        let err = call(date_pl_interval, &[date.clone(), opposite]).expect_err("opposite infinities");
+        assert_eq!(err.sqlstate, SqlState::DATETIME_VALUE_OUT_OF_RANGE);
+        let same = Datum::Interval(Interval::INFINITY);
+        let err = call(date_mi_interval, &[date, same]).expect_err("subtract matching infinities");
+        assert_eq!(err.sqlstate, SqlState::DATETIME_VALUE_OUT_OF_RANGE);
+    }
 
     fn parse(s: &str) -> Datum {
         let env = registry::builtin_env();

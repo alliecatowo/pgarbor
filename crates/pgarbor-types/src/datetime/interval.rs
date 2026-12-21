@@ -274,7 +274,7 @@ fn sub(a: &Interval, b: &Interval) -> Result<Interval> {
     finite_result(a.months.checked_sub(b.months), a.days.checked_sub(b.days), a.micros.checked_sub(b.micros))
 }
 
-fn neg(a: &Interval) -> Result<Interval> {
+pub(super) fn neg(a: &Interval) -> Result<Interval> {
     if *a == Interval::NEG_INFINITY {
         return Ok(Interval::INFINITY);
     }

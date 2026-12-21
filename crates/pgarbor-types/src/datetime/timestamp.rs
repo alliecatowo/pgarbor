@@ -32,7 +32,7 @@ use crate::catalog_data::BuiltinProc;
 use crate::compare;
 use crate::context::{FuncCtx, IoConfig, IoCtx, TimeZoneSetting};
 use crate::datetime::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp};
-use crate::datetime::encode;
+use crate::datetime::{encode, interval};
 use crate::datetime::tz;
 use crate::datetime::{
     DateTimeKind, END_TIMESTAMP, MAX_TIMESTAMP_PRECISION, MIN_TIMESTAMP, POSTGRES_EPOCH_JDATE,
@@ -309,11 +309,9 @@ fn split_local(local: i64) -> Result<(i32, i32, i32, i64)> {
 fn join_local(year: i32, mon: i32, mday: i32, tod: i64) -> Result<i64> {
     let jd = i64::from(date2j(year, mon, mday));
     let days = jd - i64::from(POSTGRES_EPOCH_JDATE);
-    let local = days
-        .checked_mul(USECS_PER_DAY)
+    days.checked_mul(USECS_PER_DAY)
         .and_then(|v| v.checked_add(tod))
-        .ok_or_else(out_of_range_ts)?;
-    ensure_valid(local)
+        .ok_or_else(out_of_range_ts)
 }
 
 /// Add calendar months to a local timestamp: same day of month, clamped to the target month's length.
@@ -321,9 +319,25 @@ fn add_months_local(local: i64, months: i32) -> Result<i64> {
     let (year, mon, mday, tod) = split_local(local)?;
     let total = i64::from(year) * 12 + i64::from(mon - 1) + i64::from(months);
     let new_year = i32::try_from(total.div_euclid(12)).map_err(|_| out_of_range_ts())?;
+    let (min_year, _, _) = j2date(0);
+    let (max_year, _, _) = j2date(TIMESTAMP_END_JULIAN);
+    if !(min_year..=max_year).contains(&new_year) {
+        return Err(out_of_range_ts());
+    }
     let new_mon = total.rem_euclid(12) as i32 + 1;
     let new_day = mday.min(days_in_month(new_year, new_mon));
     join_local(new_year, new_mon, new_day, tod)
+}
+
+fn add_days_local(local: i64, days: i32) -> Result<i64> {
+    // The day displacement can exceed i64 microseconds even when the resulting date fits.
+    let target = i128::from(local) + i128::from(days) * i128::from(USECS_PER_DAY);
+    let target = i64::try_from(target).map_err(|_| out_of_range_ts())?;
+    // PostgreSQL adds calendar days on a nonnegative Julian day axis.
+    if target < MIN_TIMESTAMP {
+        return Err(out_of_range_ts());
+    }
+    Ok(target)
 }
 
 /// `interval_justify_hours` restricted to a time-only span (days = whole 24h periods).
@@ -366,20 +380,6 @@ fn timestamp_diff(a: i64, b: i64) -> Result<Interval> {
     justify_hours(diff)
 }
 
-/// `-iv` (PG `interval_um`): infinities flip, overflow → 22008.
-fn negate_interval(iv: &Interval) -> Result<Interval> {
-    if *iv == Interval::INFINITY {
-        return Ok(Interval::NEG_INFINITY);
-    }
-    if *iv == Interval::NEG_INFINITY {
-        return Ok(Interval::INFINITY);
-    }
-    let months = iv.months.checked_neg().ok_or_else(interval_out_of_range)?;
-    let days = iv.days.checked_neg().ok_or_else(interval_out_of_range)?;
-    let micros = iv.micros.checked_neg().ok_or_else(interval_out_of_range)?;
-    Ok(Interval::new(months, days, micros))
-}
-
 /// Infinite-interval and infinite-timestamp rules shared by timestamp and timestamptz `+ interval`
 /// (PG `timestamp_pl_interval` / `timestamptz_pl_interval_internal`). `None` = compute normally.
 fn add_infinite_rules(ts: i64, iv: &Interval) -> Option<Result<i64>> {
@@ -399,12 +399,10 @@ fn add_infinite_rules(ts: i64, iv: &Interval) -> Option<Result<i64>> {
 fn add_interval_local(local: i64, iv: &Interval) -> Result<i64> {
     let mut ts = local;
     if iv.months != 0 {
-        ts = add_months_local(ts, iv.months)?;
+        ts = ensure_valid(add_months_local(ts, iv.months)?)?;
     }
     if iv.days != 0 {
-        let delta = i64::from(iv.days).checked_mul(USECS_PER_DAY).ok_or_else(out_of_range_ts)?;
-        ts = ts.checked_add(delta).ok_or_else(out_of_range_ts)?;
-        ts = ensure_valid(ts)?;
+        ts = ensure_valid(add_days_local(ts, iv.days)?)?;
     }
     let ts = ts.checked_add(iv.micros).ok_or_else(out_of_range_ts)?;
     ensure_valid(ts)
@@ -417,20 +415,19 @@ fn add_interval_tz(setting: &TimeZoneSetting, utc: i64, iv: &Interval) -> Result
         let local = utc_to_local(setting, t)?;
         let local2 = add_months_local(local, iv.months)?;
         let east2 = i64::from(tz::offset_at_local(setting, local2)?);
-        t = ensure_valid(local2.saturating_sub(east2 * USECS_PER_SEC))?;
+        t = ensure_valid(local2.checked_sub(east2 * USECS_PER_SEC).ok_or_else(out_of_range_ts)?)?;
     }
     if iv.days != 0 {
         let local = utc_to_local(setting, t)?;
-        let delta = i64::from(iv.days).checked_mul(USECS_PER_DAY).ok_or_else(out_of_range_ts)?;
-        let local2 = ensure_valid(local.checked_add(delta).ok_or_else(out_of_range_ts)?)?;
+        let local2 = add_days_local(local, iv.days)?;
         let east2 = i64::from(tz::offset_at_local(setting, local2)?);
-        t = ensure_valid(local2.saturating_sub(east2 * USECS_PER_SEC))?;
+        t = ensure_valid(local2.checked_sub(east2 * USECS_PER_SEC).ok_or_else(out_of_range_ts)?)?;
     }
     let t = t.checked_add(iv.micros).ok_or_else(out_of_range_ts)?;
     ensure_valid(t)
 }
 
-fn tz_add_interval(setting: &TimeZoneSetting, ts: i64, iv: &Interval) -> Result<i64> {
+pub(crate) fn tz_add_interval(setting: &TimeZoneSetting, ts: i64, iv: &Interval) -> Result<i64> {
     if let Some(r) = add_infinite_rules(ts, iv) {
         return r;
     }
@@ -459,9 +456,9 @@ fn in_range_impl(
     }
     let sum = match (with_tz, sub) {
         (false, false) => timestamp_add_interval(base, offset)?,
-        (false, true) => timestamp_add_interval(base, &negate_interval(offset)?)?,
+        (false, true) => timestamp_add_interval(base, &interval::neg(offset)?)?,
         (true, false) => tz_add_interval(setting, base, offset)?,
-        (true, true) => tz_add_interval(setting, base, &negate_interval(offset)?)?,
+        (true, true) => tz_add_interval(setting, base, &interval::neg(offset)?)?,
     };
     Ok(if less { val <= sum } else { val >= sum })
 }
@@ -715,7 +712,7 @@ fn ts_pl_iv(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 fn ts_mi_iv(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(arg(args, 0)?)?;
-    let iv = negate_interval(&iv_arg(arg(args, 1)?)?)?;
+    let iv = interval::neg(&iv_arg(arg(args, 1)?)?)?;
     Ok(Datum::Timestamp(timestamp_add_interval(ts, &iv)?))
 }
 
@@ -727,7 +724,7 @@ fn tz_pl_iv(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 
 fn tz_mi_iv(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let tstz = ts_arg(arg(args, 0)?)?;
-    let iv = negate_interval(&iv_arg(arg(args, 1)?)?)?;
+    let iv = interval::neg(&iv_arg(arg(args, 1)?)?)?;
     Ok(Datum::TimestampTz(tz_add_interval(&ctx.io.time_zone, tstz, &iv)?))
 }
 
@@ -1007,6 +1004,15 @@ mod tests {
         let base = ts_of(2024, 3, 1);
         let r = timestamp_add_interval(base, &Interval::new(0, 2, USECS_PER_SEC)).unwrap();
         assert_eq!(r, ts_of(2024, 3, 3) + USECS_PER_SEC);
+    }
+
+    #[test]
+    fn add_calendar_days_with_wide_displacement() {
+        let days = END_TIMESTAMP.div_euclid(USECS_PER_DAY) - MIN_TIMESTAMP.div_euclid(USECS_PER_DAY) - 1;
+        let span = Interval::new(0, i32::try_from(days).expect("Julian day difference fits i32"), 0);
+        let expected = END_TIMESTAMP - USECS_PER_DAY;
+        assert_eq!(timestamp_add_interval(MIN_TIMESTAMP, &span).expect("valid timestamp"), expected);
+        assert_eq!(tz_add_interval(&TimeZoneSetting::Utc, MIN_TIMESTAMP, &span).expect("valid timestamptz"), expected);
     }
 
     #[test]

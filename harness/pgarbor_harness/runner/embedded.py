@@ -10,16 +10,18 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from ..cases.loader import load_corpus
 from ..compare.classify import classify
 from ..compare.normalize import has_legacy_oid_values
 from ..compare.typed import compare_transcripts
 from ..config import DIFFERENTIAL_SESSION_GUCS
-from ..model import ExpectedFile, Transcript, expected_path
+from ..model import ExpectedFile, Outcome, Transcript, expected_path
 
 
 _VALID_RESULT_KINDS = frozenset({"rows", "command", "error", "empty", "description", "copy_out"})
@@ -348,8 +350,76 @@ def retry_main(argv=None):
     return 0 if all(r["retry"]["outcome"] == "PASS" for r in records) else 1
 
 
+def _load_baseline(path: Path) -> dict[str, str]:
+    prior = {}
+    with path.open(encoding="utf-8") as ledger:
+        for number, line in enumerate(ledger, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                case_id = record["case_id"]
+                outcome = Outcome(record["outcome"])
+                if not isinstance(case_id, str) or not case_id or case_id in prior:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError) as e:
+                raise ValueError(f"invalid baseline result at {path} line {number}") from e
+            prior[case_id] = outcome.value
+    return prior
+
+
+def _print_summary(summary, records, results, baseline_path, baseline):
+    totals = Counter()
+    for counts in summary["families"].values():
+        totals.update(counts)
+    selected = summary["selected"]
+    print(f"Embedded parity: {totals['PASS']}/{selected} passed, "
+          f"{selected - totals['PASS']} non-PASS, {totals['executed']} executed, "
+          f"{totals['reference_valid']} valid references")
+    other = [f"{outcome.value} {totals[outcome.value]}" for outcome in Outcome
+             if not outcome.is_pass and totals[outcome.value]]
+    if other:
+        print("Outcomes: " + ", ".join(other))
+    if baseline is not None:
+        shared = [r for r in records if r["case_id"] in baseline]
+        delta = Counter()
+        changed = 0
+        regressions = []
+        for record in shared:
+            previous = baseline[record["case_id"]]
+            current = record["outcome"]
+            if previous == current:
+                continue
+            changed += 1
+            delta[current] += 1
+            delta[previous] -= 1
+            if previous == "PASS" and current != "PASS":
+                regressions.append(record["case_id"])
+        changes = [f"{outcome.value} {delta[outcome.value]:+d}" for outcome in Outcome
+                   if delta[outcome.value]]
+        print(f"Baseline: {baseline_path}")
+        if shared:
+            counts = ", ".join(changes) or "outcome totals unchanged"
+            delta_text = f"{counts}, {changed} case(s) changed outcome"
+        else:
+            delta_text = "no overlap"
+        print(f"Delta ({len(shared)}/{selected} cases in both): {delta_text}")
+        print(f"Regressions (PASS to non-PASS): {len(regressions)}"
+              + (f" ({', '.join(regressions[:5])})" if regressions else ""))
+    else:
+        print("Delta and regressions: supply --baseline to compare")
+    process_crashes = sum(r["reason"].startswith("embedded_exit:") for r in records
+                          if r["outcome"] == "CRASH")
+    internal_errors = sum(r["reason"] == "crash:internal_error" for r in records)
+    print(f"Severe: CRASH {totals['CRASH']} ({process_crashes} process exits, "
+          f"{internal_errors} XX000), HANG {totals['HANG']}, "
+          f"CORRUPTION {totals['CORRUPTION']}, HARNESS_ERROR {totals['HARNESS_ERROR']}")
+    failures = [r["case_id"] for r in records if r["executed"] and r["outcome"] != "PASS"]
+    print("First executed non-PASS SQL cases: " + (", ".join(failures[:5]) or "none"))
+    print(f"Results: {results}")
+
+
 def main(argv=None):
-    import sys
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["retry"]:
         return retry_main(argv[1:])
@@ -359,7 +429,24 @@ def main(argv=None):
     p.add_argument("--family", action="append", default=[])
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--timeout", type=float, default=5)
+    p.add_argument("--baseline", type=Path, metavar="RESULTS_JSONL",
+                   help="prior embedded results ledger (for ./check, set "
+                        "PGARBOR_CHECK_BASELINE to its absolute path)")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", help="print a short human-readable report")
+    output.add_argument("--json", action="store_true", help="print the legacy JSON report")
     args = p.parse_args(argv)
+    baseline_path = args.baseline
+    if baseline_path is None and not args.json:
+        if configured_baseline := os.environ.get("PGARBOR_CHECK_BASELINE"):
+            baseline_path = Path(configured_baseline)
+    human = args.summary or (not args.json and (baseline_path is not None or sys.stdout.isatty()))
+    baseline = None
+    if baseline_path is not None and human:
+        try:
+            baseline = _load_baseline(baseline_path)
+        except (OSError, ValueError) as e:
+            p.error(str(e))
     root = Path(__file__).resolve().parents[3]
     binary = args.binary.resolve()
     out = args.out.resolve()
@@ -375,7 +462,9 @@ def main(argv=None):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     families = defaultdict(Counter)
     start = time.monotonic()
-    with (out / "results.jsonl").open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    results = out / "results.jsonl"
+    records = []
+    with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
         def execute(c):
             try:
                 return run_case(c, binary, root, out, args.timeout)
@@ -387,15 +476,20 @@ def main(argv=None):
             f = families[record["family"]]
             f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
                       "executed": int(record["executed"]), record["outcome"]: 1})
-            if i % 250 == 0:
-                print(f"{i}/{len(cases)} cases accounted", flush=True)
+            if human:
+                records.append({key: record[key] for key in ("case_id", "outcome", "reason", "executed")})
+            elif i % 250 == 0:
+                print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
     summary = dict(transport="embedded API, no wire", binary=str(binary),
                    binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                    elapsed_seconds=round(time.monotonic() - start, 2), invalid_files=len(corpus.invalid),
                    selected=len(cases), families=dict(families),
                    reference="existing recorded PG18 files; no live oracle verification or rerecord")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2))
+    if human:
+        _print_summary(summary, records, results, baseline_path, baseline)
+    else:
+        print(json.dumps(summary, indent=2))
     return 0 if all(f["PASS"] == f["selected"] for f in families.values()) else 1
 
 if __name__ == "__main__":
