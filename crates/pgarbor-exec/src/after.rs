@@ -46,6 +46,14 @@ pub enum AfterEvent {
 }
 
 impl AfterEvent {
+    /// The constraint the event enforces.
+    fn constraint(&self) -> Oid {
+        match self {
+            AfterEvent::FkCheck { fk, .. } | AfterEvent::FkAction { fk, .. } => *fk,
+            AfterEvent::UniqueRecheck { constraint, .. } => *constraint,
+        }
+    }
+
     /// The table whose modification caused the event.
     fn table(&self) -> Oid {
         match self {
@@ -187,14 +195,14 @@ impl DeferredState {
     }
 
     /// Mark the events selected by `due` as fired in a new pass and return them.
-    fn take_due(&mut self, mut due: impl FnMut(&AfterEvent) -> Result<bool>) -> Result<Vec<AfterEvent>> {
+    fn take_due(&mut self, due: impl Fn(&AfterEvent) -> bool) -> Vec<AfterEvent> {
         let pass = self.pass + 1;
         let mut out = Vec::new();
         if !self.has_pending() {
-            return Ok(out);
+            return out;
         }
         for q in &mut self.events {
-            if q.fired.is_none() && due(&q.event)? {
+            if q.fired.is_none() && due(&q.event) {
                 q.fired = Some(pass);
                 out.push(q.event.clone());
             }
@@ -203,7 +211,7 @@ impl DeferredState {
             self.pass = pass;
             self.fired += out.len();
         }
-        Ok(out)
+        out
     }
 }
 
@@ -243,22 +251,22 @@ fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid
 
 /// Is `event` deferred under `modes`? Only checks can be: a referential action that changes rows, and
 /// RESTRICT, always run with their statement.
-fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> Result<bool> {
-    let oid = match event {
-        AfterEvent::FkCheck { fk, .. } | AfterEvent::FkAction { fk, .. } => *fk,
-        AfterEvent::UniqueRecheck { constraint, .. } => *constraint,
-    };
-    let c = snap.constraint(oid).ok_or_else(|| PgError::internal(format!("could not find trigger {oid}")))?;
+fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> bool {
+    let Some(c) = snap.constraint(event.constraint()) else { return false };
     if let (AfterEvent::FkAction { new_key, .. }, Some(f)) = (event, &c.fk) {
         let action = if new_key.is_some() { f.on_update } else { f.on_delete };
         if action != FkAction::NoAction {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(modes.is_deferred(c))
+    modes.is_deferred(c)
 }
 
 fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
+    if ex.cx.se.env.snapshot().constraint(event.constraint()).is_none() {
+        // Dropped since (with the other table of a foreign key): there is nothing left to enforce.
+        return Ok(());
+    }
     match event {
         AfterEvent::FkCheck { fk, rowid, .. } => fk::fire_check(ex, fk, rowid),
         AfterEvent::FkAction { fk, old_key, new_key, .. } => fk::fire_action(ex, fk, &old_key, new_key.as_deref()),
@@ -285,7 +293,7 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
         let batch = std::mem::take(&mut cx.stmt.after);
         let mut due = Vec::with_capacity(batch.len());
         for event in batch {
-            if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event)? {
+            if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event) {
                 cx.stmt.deferred.defer(event);
             } else {
                 due.push(event);
@@ -318,7 +326,7 @@ fn fire_rounds(cx: &mut ExecContext, all: bool) -> Result<()> {
     loop {
         let snap = cx.se.env.snapshot().clone();
         let modes = cx.stmt.deferred.modes.clone();
-        let due = cx.stmt.deferred.take_due(|e| Ok(all || !is_deferred(&snap, &modes, e)?))?;
+        let due = cx.stmt.deferred.take_due(|e| all || !is_deferred(&snap, &modes, e));
         if due.is_empty() {
             return Ok(());
         }
@@ -392,13 +400,13 @@ fn find_constraints(cx: &ExecContext, qual: &QualName, deferred: bool, out: &mut
     Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{name}\" does not exist")))
 }
 
-/// 55006 when `table` has events that have not fired yet: DDL would change what they refer to
-/// (PG `CheckTableNotInUse`).
-pub fn check_no_pending_events(cx: &ExecContext, table: Oid, command: &str) -> Result<()> {
+/// 55006 when `table` (described by `snap`) has events that have not fired yet: DDL would change what
+/// they refer to (PG `CheckTableNotInUse`).
+pub fn check_no_pending_events(cx: &ExecContext, snap: &CatalogSnapshot, table: Oid, command: &str) -> Result<()> {
     if !cx.stmt.deferred.pending_on(table) {
         return Ok(());
     }
-    let name = cx.se.env.snapshot().relation(table).map(|r| r.name.as_str()).unwrap_or_default();
+    let name = snap.relation(table).map(|r| r.name.as_str()).unwrap_or_default();
     Err(PgError::new(
         SqlState::OBJECT_IN_USE,
         format!("cannot {command} \"{name}\" because it has pending trigger events"),
