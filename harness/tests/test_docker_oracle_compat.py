@@ -85,20 +85,15 @@ class _FakeClock:
 
 class DockerOracleContainerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._orig_runtime = os.environ.get("PGARBOR_CONTAINER_RUNTIME")
+        self._orig_runtime = config.container_runtime
         self._orig_time = oc.time
 
     def tearDown(self) -> None:
         oc.time = self._orig_time
-        if self._orig_runtime is None:
-            os.environ.pop("PGARBOR_CONTAINER_RUNTIME", None)
-        else:
-            os.environ["PGARBOR_CONTAINER_RUNTIME"] = self._orig_runtime
-        config.container_runtime.cache_clear()
+        config.container_runtime = self._orig_runtime
 
     def _set_runtime(self, rt: str) -> None:
-        os.environ["PGARBOR_CONTAINER_RUNTIME"] = rt
-        config.container_runtime.cache_clear()
+        config.container_runtime = lambda: rt
 
     def _install_fake_clock(self) -> None:
         clock = _FakeClock()

@@ -514,7 +514,9 @@ pub fn timestamp_add_interval(ts: i64, iv: &Interval) -> Result<i64> {
 // CONTRACT
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let with_tz = tz_flag(ty)?;
-    let type_name = if with_tz { "timestamp with time zone" } else { "timestamp without time zone" };
+    // PostgreSQL's input parser uses the diagnostic name `timestamp` for the
+    // without-time-zone type, while retaining the qualified timestamptz name.
+    let type_name = if with_tz { "timestamp with time zone" } else { "timestamp" };
     let dec = crate::datetime::decode::parse_date_time(s, ctx, type_name)?;
     let value = match dec.kind {
         DateTimeKind::Date => {
@@ -1057,6 +1059,16 @@ mod tests {
         let e = input(&ctx, TypeId::TIMESTAMP, "294277-01-01").unwrap_err();
         assert_eq!(e.sqlstate, SqlState::DATETIME_VALUE_OUT_OF_RANGE);
         assert_eq!(e.message, "timestamp out of range: \"294277-01-01\"");
+    }
+
+    #[test]
+    fn malformed_timestamp_uses_postgres_input_diagnostic_name() {
+        let cfg = IoConfig::default();
+        let ctx = IoCtx::new(crate::registry::builtin_env(), &cfg);
+        let err = input(&ctx, TypeId::TIMESTAMP, "not-a-timestamp").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_DATETIME_FORMAT);
+        assert!(err.message.contains("type timestamp"), "{}", err.message);
+        assert!(!err.message.contains("timestamp without time zone"), "{}", err.message);
     }
 
     #[test]
