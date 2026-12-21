@@ -13,6 +13,7 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
+use crate::extra_stmt::LargeObjectAction;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -147,6 +148,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
             Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
+            Known::LargeObject => parse_large_object(&mut cx),
         },
     }
 }
@@ -215,6 +217,8 @@ enum Known {
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
     Rule,
+    /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
+    LargeObject,
 }
 
 /// Where a chunk goes: a fully parsed statement, or a recognized-but-unsupported feature name.
@@ -245,6 +249,8 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["ALTER", "RULE"], Known::Rule),
     (&["DROP", "RULE"], Known::Rule),
     (&["COMMENT", "ON", "RULE"], Known::Rule),
+    (&["COMMENT", "ON", "LARGE"], Known::LargeObject),
+    (&["ALTER", "LARGE"], Known::LargeObject),
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
@@ -297,7 +303,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["SECURITY", "LABEL"], "SECURITY LABEL"),
     (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
@@ -980,6 +985,37 @@ fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     };
     cx.finish()?;
     Ok(ExtraStatement::CommentRoutine { kind, name, args, comment })
+}
+
+/// PG `ALTER LARGE OBJECT NumericOnly OWNER TO RoleSpec` and `COMMENT ON LARGE OBJECT NumericOnly IS
+/// {Sconst|NULL}`.
+fn parse_large_object(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let comment = cx.word("COMMENT");
+    if comment {
+        cx.expect_word("ON")?;
+    } else {
+        cx.expect_word("ALTER")?;
+    }
+    cx.expect_word("LARGE")?;
+    cx.expect_word("OBJECT")?;
+    let oid = cx.numeric()?;
+    let action = if comment {
+        cx.expect_word("IS")?;
+        if cx.word("NULL") {
+            LargeObjectAction::Comment(None)
+        } else {
+            match cx.string_const() {
+                Some(s) => LargeObjectAction::Comment(Some(s)),
+                None => return Err(cx.fail_here()),
+            }
+        }
+    } else {
+        cx.expect_word("OWNER")?;
+        cx.expect_word("TO")?;
+        LargeObjectAction::OwnerTo(role_spec(cx)?)
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::LargeObject { oid, action })
 }
 
 /// One argument of a routine named by COMMENT (PG `func_arg` without a default): `[mode] [name] type`.
@@ -3094,10 +3130,31 @@ mod tests {
             ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
             ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
         );
-        assert_eq!(
-            ok("SECURITY LABEL ON TABLE t IS 'x'"),
-            ExtraStatement::Unsupported { feature: "SECURITY LABEL".into() }
-        );
+    }
+
+    #[test]
+    fn security_label_grammar() {
+        let provider = |sql: &str| match ok(sql) {
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);
+        assert_eq!(provider("security label for 'p' on column s.t.c is null").as_deref(), Some("p"));
+        for object in [
+            "MATERIALIZED VIEW v", "FOREIGN DATA WRAPPER w", "EVENT TRIGGER e", "ACCESS METHOD m", "PROCEDURAL LANGUAGE l",
+            "TEXT SEARCH PARSER p", "STATISTICS s", "LARGE OBJECT 12", "AGGREGATE a(*)", "FUNCTION f(int, text)",
+            "ROLE r", "DATABASE d", "DOMAIN d", "TYPE t", "SCHEMA s", "COLLATION c", "CONVERSION c",
+        ] {
+            assert_eq!(provider(&format!("SECURITY LABEL ON {object} IS 'x'")), None);
+        }
+        for (sql, token) in [
+            ("SECURITY LABEL ON OPERATOR +(int, int) IS 'x'", "OPERATOR"),
+            ("SECURITY LABEL ON CAST (int AS text) IS 'x'", "CAST"),
+            ("SECURITY LABEL ON TEXT SEARCH t IS 'x'", "t"),
+            ("SECURITY LABEL ON TABLE t IS 5", "5"),
+        ] {
+            assert_eq!(err(sql).message, format!("syntax error at or near \"{token}\""), "{sql}");
+        }
     }
 
     #[test]

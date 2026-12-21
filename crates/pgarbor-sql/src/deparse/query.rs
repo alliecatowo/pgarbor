@@ -130,14 +130,16 @@
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
 
-use pgarbor_types::TypeId;
+use pgarbor_types::{TypeEnv, TypeId};
 
 use super::expr::deparse_expr;
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
+use crate::binder::stored::record_casts;
 use crate::ir::{
     BoundDelete, BoundInsert, BoundStatement, BoundUpdate, InsertSource, TargetEntry, TargetTable,
     BoundExpr, BoundQuery, BoundSelect, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
@@ -1637,6 +1639,8 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 struct DepCollector {
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
+    /// Plans of the casts met, for [`query_casts`].
+    casts: Vec<CastPlan>,
 }
 
 impl DepCollector {
@@ -1653,13 +1657,27 @@ impl DepCollector {
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
 pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(q)?.out)
+}
+
+/// The conversions a stored query uses (`StoredExpr::casts`).
+pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
+    let mut out = Vec::new();
+    for plan in &collect_references(q)?.casts {
+        record_casts(env, plan, &mut out);
+    }
+    Ok(out)
+}
+
+fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
     let mut d = DepCollector {
         out: Vec::new(),
         seen: HashSet::new(),
+        casts: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
-    Ok(d.out)
+    Ok(d)
 }
 
 /// Visits a query block: its own range table is visible to the expressions and sub-queries below it.
@@ -1832,6 +1850,12 @@ fn collect_expr<'q>(
                 if w.func >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Proc, w.func));
                 }
+            }
+            ExprKind::Cast(c) => {
+                for func in c.plan.user_functions() {
+                    d.add(ObjAddr::new(ObjClass::Proc, func));
+                }
+                d.casts.push(c.plan.clone());
             }
             ExprKind::Collate(c) => {
                 if c.collation >= FIRST_NORMAL_OBJECT_ID {

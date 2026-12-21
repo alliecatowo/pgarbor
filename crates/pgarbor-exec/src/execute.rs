@@ -111,6 +111,7 @@ pub fn execute_with_channel(
         S::Drop(d) => ddl_drop::exec_drop(cx, d),
         S::DropDatabase { name, if_exists, force } => ddl_drop::exec_drop_database(cx, name, *if_exists, *force),
         S::Comment { addr, text } => ddl_objects::exec_comment(cx, addr, text.as_deref()),
+        S::LargeObject { oid, change } => crate::large_object::exec_ddl(cx, *oid, change),
         S::Ext(e) => crate::ddl_ext::exec_ext(cx, e),
         S::Grant { specs, revoke } => ddl_objects::exec_grant(cx, specs, *revoke),
         S::GrantRole(specs) => ddl_objects::exec_grant_role(cx, specs),
