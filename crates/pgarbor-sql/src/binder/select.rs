@@ -63,6 +63,8 @@ use sqlparser::ast::{
     Distinct, Ident, LimitClause, LockClause, LockType, NonBlock, ObjectName, ObjectNamePart, OrderByExpr, OrderByKind, Query,
     Select, SelectFlavor, SetExpr, Spanned, Table, TableFactor, TableWithJoins,
 };
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::scope::{QueryScope, ScopeKind};
@@ -374,9 +376,51 @@ fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<Bound
     let (limit, offset, with_ties) =
         with_scope(b, ScopeKind::Empty, |b| order::bind_limit_clause(b, q.limit_clause.as_ref(), q.fetch.as_ref()))?;
     if with_ties && !has_order {
-        return Err(diag::syntax("WITH TIES cannot be specified without ORDER BY clause", None));
+        return Err(diag::syntax(
+            "WITH TIES cannot be specified without ORDER BY clause",
+            fetch_with_ties_position(b, q),
+        ));
     }
     Ok((limit, offset, with_ties))
+}
+
+/// PostgreSQL's insertSelectOptions reports the WITH token. sqlparser's Fetch span
+/// only covers the optional count, so recover the clause from the source tokens.
+fn fetch_with_ties_position(b: &Binder, q: &Query) -> Option<u32> {
+    let fetch = q.fetch.as_ref()?;
+    let start = b.pos(q.body.as_ref()).or_else(|| b.pos(fetch))?;
+    let tail = b.src.char_pos(fetch.span().end).or_else(|| b.src.char_pos(q.body.span().end))?;
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location().ok()?;
+    let tokens: Vec<_> = tokens
+        .iter()
+        .skip_while(|t| b.src.char_pos(t.span.start).is_some_and(|pos| pos < start))
+        .take_while(|t| t.token != Token::SemiColon)
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let word_is = |token: &Token, keyword: &str| {
+        matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
+    };
+    let mut depth = 0usize;
+    for window in tokens.windows(3) {
+        let [row, with, ties] = window else { continue };
+        match row.token {
+            Token::LParen => depth += 1,
+            // A query tail can have been merged from outside the body's parentheses.
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0
+            && (word_is(&row.token, "ROW") || word_is(&row.token, "ROWS"))
+            && word_is(&with.token, "WITH")
+            && word_is(&ties.token, "TIES")
+        {
+            let pos = b.src.char_pos(with.span.start)?;
+            if pos >= tail {
+                return Some(pos);
+            }
+        }
+    }
+    None
 }
 
 /// `TABLE name` (and `TABLE schema.name`): the same as `SELECT * FROM name`.
@@ -789,6 +833,30 @@ mod tests {
     fn with_ties_keyword_skips_identifiers_that_contain_with() {
         let text = "SELECT withdrawn FROM t ORDER BY withdrawn FETCH FIRST 1 ROW ONLY";
         assert!(find_with_ties_keyword(text, 0).is_none());
+    }
+
+    #[test]
+    fn with_ties_without_order_reports_the_fetch_with_token() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap catalog");
+        let ctx = crate::BindContext {
+            env: &env,
+            session: crate::BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        for prefix in [
+            "SELECT 1 FETCH FIRST 2 ROW ",
+            "SELECT 'é ROW WITH TIES' AS \"ROW WITH TIES\" FETCH FIRST ROWS /* ROW WITH TIES */\n",
+            "SELECT (SELECT 1 ORDER BY 1 FETCH FIRST ROW WITH TIES) FETCH NEXT ROW ",
+        ] {
+            let sql = format!("{prefix}WiTh /* comment */ TiEs");
+            let stmt = crate::parser::parse_one(&sql).expect("test SQL parses");
+            let err = crate::bind(&stmt, &ctx).expect_err("WITH TIES requires ORDER BY");
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+            assert_eq!(err.message, "WITH TIES cannot be specified without ORDER BY clause");
+            assert_eq!(err.position, Some(prefix.chars().count() as u32 + 1));
+        }
     }
 
     fn rel_entry(name: &str, rel_kind: RelKind) -> RangeEntry {
