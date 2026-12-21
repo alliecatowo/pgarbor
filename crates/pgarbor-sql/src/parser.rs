@@ -164,6 +164,8 @@ impl RawStatement {
 
 #[path = "cursor.rs"]
 pub mod cursor;
+#[path = "parser_copy.rs"]
+mod copy_stmt;
 
 /// Parse a query string into statements (module docs). Zero statements = empty query.
 ///
@@ -214,6 +216,20 @@ fn stage_statement(
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
+    if let Some(copy) = copy_stmt::parse(src, tokens, start, end)? {
+        return Ok(Staged {
+            parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
+            identity_groups: Vec::new(),
+            fk_set_groups: Vec::new(),
+            view_trailer: None,
+            overriding: None,
+            text: src.slice(byte_start, byte_end).to_string(),
+            byte_start,
+            byte_end,
+            pos,
+            first_text: src.slice(byte_start, first_end).to_string(),
+        });
+    }
 
     // Chunk tokens plus a terminating EOF located at the end of the last token.
     let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
@@ -276,7 +292,6 @@ fn stage_statement(
         let toks = strip_legacy_operator_options(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
-        let toks = copy_on_option_values(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
@@ -664,33 +679,6 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
 /// sqlparser 0.63 `WindowFrame` has no exclusion field, so the clause is removed from the tokens here
 /// (only directly after a frame bound, i.e. after `PRECEDING`, `FOLLOWING` or `CURRENT ROW`) and the
 /// binder re-reads it from the query text (`binder::window::frame_exclusion`).
-/// `COPY ... (HEADER on, FREEZE on)`: gram.y `copy_generic_opt_arg` takes `opt_boolean_or_string`,
-/// which includes the reserved word `ON`; sqlparser 0.63 does not, so a bare `ON` option value is
-/// replaced by the equivalent `true` (copy.c `defGetBoolean` treats both alike).
-fn copy_on_option_values(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COPY") {
-        return toks;
-    }
-    let mut depth = 0usize;
-    for k in 0..sig.len() {
-        match toks[sig[k]].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 || k == 0 || bare_word(&toks[sig[k]].token).as_deref() != Some("ON") {
-            continue;
-        }
-        let prev_is_name = matches!(toks[sig[k - 1]].token, Token::Word(_));
-        let next_ends = sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma | Token::RParen));
-        if prev_is_name && next_ends {
-            toks[sig[k]].token = Token::make_word("true", None);
-        }
-    }
-    toks
-}
-
 fn strip_frame_exclusion(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -3209,27 +3197,6 @@ fn drop_external_security(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         out.push(t.clone());
-    }
-    out
-}
-
-/// Rewrite `FORCE_QUOTE *` (COPY option, PG 12+) into `FORCE_QUOTE ("<FORCE_QUOTE_ALL_MARKER>")`.
-fn mark_force_quote_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(toks.len() + 2);
-    let mut i = 0;
-    while i < toks.len() {
-        out.push(toks[i].clone());
-        if bare_word(&toks[i].token).as_deref() == Some("FORCE_QUOTE") {
-            if let Some(m) = next_significant(toks, i + 1).filter(|&m| matches!(toks[m].token, Token::Mul)) {
-                out.extend(toks[i + 1..m].iter().cloned());
-                out.push(TokenWithSpan::new(Token::LParen, toks[m].span));
-                out.push(marker_word(FORCE_QUOTE_ALL_MARKER, toks[m].span));
-                out.push(TokenWithSpan::new(Token::RParen, toks[m].span));
-                i = m + 1;
-                continue;
-            }
-        }
-        i += 1;
     }
     out
 }
@@ -5836,7 +5803,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = mark_json_unique_keys(&toks);
     let toks = mark_rows_from(&toks);
     let toks = mark_paren_star(&toks);
-    let toks = mark_force_quote_star(&toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
@@ -6506,7 +6472,7 @@ mod tests {
             Some(Statement::CreateFunction(cf)) if matches!(cf.security, Some(sqlparser::ast::FunctionSecurity::Definer))
         ));
         let c = parse("COPY (SELECT 1) TO STDOUT (FORMAT csv, FORCE_QUOTE *)").expect("parse");
-        assert!(matches!(c[0].as_ast(), Some(Statement::Copy { .. })));
+        assert!(matches!(&c[0].parsed, Parsed::Extra(ExtraStatement::Copy(c)) if c.options[1].arg == Some(crate::extra_stmt::CopyArg::Star)));
         let o = parse("SELECT * FROM t c ORDER BY c.*, c.a").expect("parse");
         assert!(matches!(o[0].as_ast(), Some(Statement::Query(_))));
     }

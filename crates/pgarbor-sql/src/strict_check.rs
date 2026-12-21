@@ -35,6 +35,18 @@ const NON_COLID_KEYWORDS: &[&str] = &[
     "where", "window", "with",
 ];
 
+/// The members of [`NON_COLID_KEYWORDS`] that are `type_func_name_keyword`s (usable as a `NonReservedWord`).
+const TYPE_FUNC_NAME_KEYWORDS: &[&str] = &[
+    "authorization", "binary", "collation", "concurrently", "cross", "current_schema", "freeze", "full", "ilike",
+    "inner", "is", "isnull", "join", "left", "like", "natural", "notnull", "outer", "overlaps", "right", "similar",
+    "tablesample", "verbose",
+];
+
+/// Is this lower-case word a `reserved_keyword` of PostgreSQL 18?
+pub(crate) fn is_reserved(lower: &str) -> bool {
+    NON_COLID_KEYWORDS.contains(&lower) && !TYPE_FUNC_NAME_KEYWORDS.contains(&lower)
+}
+
 /// Run the checks for one statement chunk (`toks` ends with `Token::EOF`).
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     numeric_junk(toks, src)?;
@@ -62,27 +74,6 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                     return Err(at_token(sig[i + 1], src));
                 }
                 break;
-            }
-        }
-    }
-    // copy.c `defGetCopyHeaderChoice`: HEADER takes a Boolean (parse_bool spellings) or `match`.
-    if word(0) == "COPY" {
-        for i in 1..sig.len().saturating_sub(1) {
-            if word(i) != "HEADER" || !matches!(sig[i - 1].token, Token::LParen | Token::Comma) {
-                continue;
-            }
-            let value = match &sig[i + 1].token {
-                Token::Word(w) => w.value.to_ascii_lowercase(),
-                Token::SingleQuotedString(v) => v.to_ascii_lowercase(),
-                Token::Number(n, _) => n.clone(),
-                _ => continue,
-            };
-            let is_bool = !value.is_empty()
-                && ["true", "false", "yes", "no", "on", "off"].iter().any(|w| w.starts_with(value.as_str()) && value != "o")
-                || value == "1"
-                || value == "0";
-            if !is_bool && value != "match" {
-                return Err(pgarbor_common::PgError::syntax("header requires a Boolean value or \"match\"", None));
             }
         }
     }
@@ -187,7 +178,6 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 colid(&sig, start, src)?;
             }
         }
-        "COPY" => copy_clauses(&sig, src)?,
         "ALTER" if word(1) == "SCHEMA" => {
             let end = colid(&sig, 2, src)?;
             let next = word(end);
@@ -324,119 +314,6 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
     Ok(i + 1)
 }
 
-/// Option names `ProcessCopyOptions` (copy.c) accepts in PostgreSQL 18.
-const COPY_OPTION_NAMES: &[&str] = &[
-    "format", "freeze", "delimiter", "null", "default", "header", "quote", "escape", "force_quote",
-    "force_not_null", "force_null", "on_error", "reject_limit", "encoding", "log_verbosity",
-];
-
-/// `COPY` grammar checks that `sqlparser` cannot make: `COPY (query)` only has a TO form (gram.y
-/// `COPY '(' PreparableStmt ')' TO ...`), `WHERE` is rejected by the grammar action for COPY TO, and
-/// `ProcessCopyOptions` rejects an unknown `WITH (...)` option name at that name's position.
-fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let kw = |i: usize, s: &str| {
-        matches!(sig.get(i).map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s))
-    };
-    let is = |i: usize, f: fn(&Token) -> bool| sig.get(i).is_some_and(|t| f(&t.token));
-    let close_of = |open: usize| -> Option<usize> {
-        let mut depth = 0usize;
-        for (j, t) in sig.iter().enumerate().skip(open) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-    let mut i = 1;
-    if is(1, |t| matches!(t, Token::LParen)) {
-        let Some(close) = close_of(1) else { return Ok(()) };
-        if !kw(close + 1, "TO") {
-            return match sig.get(close + 1) {
-                Some(t) => Err(at_token(t, src)),
-                None => Ok(()),
-            };
-        }
-        i = close + 1;
-    } else {
-        // Table form: skip the optional column list, then find the direction keyword.
-        let mut depth = 0usize;
-        let mut found = None;
-        for (j, t) in sig.iter().enumerate().skip(1) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth = depth.saturating_sub(1),
-                _ if depth == 0 && (kw(j, "FROM") || kw(j, "TO")) => {
-                    found = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        match found {
-            Some(j) => i = j,
-            None => return Ok(()),
-        }
-    }
-    let is_to = kw(i, "TO");
-    let mut k = i + 1;
-    k += if kw(k, "PROGRAM") { 2 } else { 1 };
-    if kw(k, "WITH") {
-        k += 1;
-    }
-    if is_to {
-        let mut depth = 0usize;
-        for (j, t) in sig.iter().enumerate().skip(k) {
-            match t.token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth = depth.saturating_sub(1),
-                _ if depth == 0 && kw(j, "WHERE") => {
-                    return Err(diag::syntax("WHERE clause not allowed with COPY TO", src.char_pos(t.span.start)));
-                }
-                _ => {}
-            }
-        }
-    }
-    if is(k, |t| matches!(t, Token::LParen)) {
-        let Some(close) = close_of(k) else { return Ok(()) };
-        let mut p = k + 1;
-        while p < close {
-            if let Token::Word(w) = &sig[p].token {
-                let known = if w.quote_style.is_some() {
-                    COPY_OPTION_NAMES.contains(&w.value.as_str())
-                } else {
-                    COPY_OPTION_NAMES.contains(&w.value.to_ascii_lowercase().as_str())
-                };
-                if !known {
-                    return Err(diag::syntax(
-                        format!("option \"{}\" not recognized", w.value),
-                        src.char_pos(sig[p].span.start),
-                    ));
-                }
-            }
-            // Skip the value up to the next top-level comma.
-            let mut depth = 0usize;
-            while p < close {
-                match sig[p].token {
-                    Token::LParen => depth += 1,
-                    Token::RParen => depth = depth.saturating_sub(1),
-                    Token::Comma if depth == 0 => break,
-                    _ => {}
-                }
-                p += 1;
-            }
-            p += 1;
-        }
-    }
-    Ok(())
-}
-
 fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
     token_problem(t, src)
 }
@@ -459,23 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_header_requires_boolean_or_match() {
-        let (msg, pos) = reject("COPY t FROM STDIN WITH (header wrong_choice)");
-        assert_eq!((msg.as_str(), pos), ("header requires a Boolean value or \"match\"", None));
-        assert!(parse("COPY t FROM STDIN WITH (format csv, header on)").is_ok());
-    }
-
-    #[test]
     fn copy_grammar_errors_match_postgres() {
         assert_eq!(reject("COPY (SELECT 1 AS a) FROM STDIN"), ("syntax error at or near \"FROM\"".into(), Some(22)));
         assert_eq!(
             reject("COPY t TO STDOUT WHERE a > 0"),
             ("WHERE clause not allowed with COPY TO".into(), Some(18))
         );
-        assert_eq!(
-            reject("COPY t FROM STDIN WITH (nosuch true)"),
-            ("option \"nosuch\" not recognized".into(), Some(25))
-        );
+        // Option names and values are the binder's business (`binder::copy`).
+        assert!(parse("COPY t FROM STDIN WITH (nosuch true)").is_ok());
         assert!(parse("COPY t FROM STDIN WITH (format csv, header true)").is_ok());
     }
 

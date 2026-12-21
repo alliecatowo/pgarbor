@@ -1,9 +1,11 @@
 //! Test transport for the differential harness. Runs one case per process, without sockets.
 //! This tests embedded SQL semantics; it does not test PostgreSQL wire framing or client behavior.
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::io::{self, Read};
-use pgarbor::{Database, FormatCode, Session, SessionOptions, StatementResult};
-use pgarbor_common::{PgError, Result};
+use std::rc::Rc;
+use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, Session, SessionOptions, StatementResult};
+use pgarbor_common::{PgError, Result, SqlState};
 use serde_json::{json, Value};
 
 fn error(e: &PgError) -> Value {
@@ -14,6 +16,45 @@ fn error(e: &PgError) -> Value {
 }
 fn error_result(e: &PgError) -> Value {
     json!({"kind":"error","columns":[],"rows":[],"command_tag":null,"error":error(e),"param_type_oids":null})
+}
+/// The client side of COPY for one session. COPY TO STDOUT data is kept as the messages a client would
+/// receive; COPY FROM STDIN is refused with CopyFail, as the reference transport does (cases carry no data).
+#[derive(Default)]
+struct CopyState { out: Option<CopyOut> }
+struct CopyOut { binary: bool, chunks: Vec<Vec<u8>> }
+struct ClientCopy(Rc<RefCell<CopyState>>);
+impl CopyChannel for ClientCopy {
+    fn start(&mut self, direction: CopyDirection, binary: bool, _columns: usize) -> Result<()> {
+        self.0.borrow_mut().out=(direction==CopyDirection::To).then(||CopyOut{binary,chunks:Vec::new()});
+        Ok(())
+    }
+    fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Err(PgError::new(SqlState::QUERY_CANCELED,"COPY from stdin failed: pgarbor harness: COPY FROM STDIN data not supported"))
+    }
+    fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        let mut state=self.0.borrow_mut();
+        let out=state.out.as_mut().ok_or_else(||PgError::internal("COPY data before the COPY started"))?;
+        out.chunks.push(data.to_vec());
+        Ok(())
+    }
+}
+/// A session with its COPY endpoint.
+struct Client { session: Session, copy: Rc<RefCell<CopyState>> }
+impl Client {
+    fn open(db: &Database, options: &SessionOptions) -> Result<Client> {
+        let mut session=db.session("main",options.clone())?;
+        let copy=Rc::new(RefCell::new(CopyState::default()));
+        session.set_copy_channel(Some(Box::new(ClientCopy(copy.clone()))));
+        Ok(Client{session,copy})
+    }
+}
+fn hex(bytes: &[u8]) -> Value { json!({"hex":bytes.iter().map(|b|format!("{b:02x}")).collect::<String>()}) }
+fn copy_result(out: CopyOut, tag: Option<&str>) -> Value {
+    let rows:Vec<Value>=out.chunks.into_iter().map(|c| {
+        let value=if out.binary {hex(&c)} else {match String::from_utf8(c) {Ok(text)=>json!(text),Err(e)=>hex(e.as_bytes())}};
+        json!([value])
+    }).collect();
+    json!({"kind":"copy_out","columns":[],"rows":rows,"command_tag":tag,"error":null,"param_type_oids":null})
 }
 fn result(s: &Session, r: &StatementResult) -> Result<std::result::Result<Value,PgError>> {
     let mut v = json!({"kind":"command","columns":[],"rows":[],"command_tag":r.tag(),"error":null,"param_type_oids":null});
@@ -29,7 +70,7 @@ fn result(s: &Session, r: &StatementResult) -> Result<std::result::Result<Value,
                 if row.len()!=columns.len() {return Err(PgError::internal("row/descriptor width mismatch"));}
                 for (c,value) in columns.iter().zip(row) {
                     let bytes=match s.encode_value(pgarbor_types_id(c.type_oid,c.type_mod),value,FormatCode::Text) {Ok(bytes)=>bytes,Err(e)=>return Ok(Err(e))};
-                    values.push(match bytes {None=>Value::Null,Some(b)=>match String::from_utf8(b) {Ok(text)=>json!(text),Err(e)=>json!({"hex":e.into_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>()})}});
+                    values.push(match bytes {None=>Value::Null,Some(b)=>match String::from_utf8(b) {Ok(text)=>json!(text),Err(e)=>hex(e.as_bytes())}});
                 }
                 encoded.push(values);
             }
@@ -40,10 +81,12 @@ fn result(s: &Session, r: &StatementResult) -> Result<std::result::Result<Value,
 }
 // TypeId is re-exported by pgarbor for embedded callers.
 fn pgarbor_types_id(oid: u32, typmod: i32) -> pgarbor::TypeId { pgarbor::TypeId { oid, typmod } }
-fn observation(s: &mut Session, index: usize, name: &str, kind: &str, sql: &str) -> Result<Value> {
+fn observation(client: &mut Client, index: usize, name: &str, kind: &str, sql: &str) -> Result<Value> {
     let start = std::time::Instant::now();
     let mut results=Vec::new();let mut bridge_error=None;
+    let Client{session:s,copy}=client;
     let out=s.simple_query_raw_with(sql, |session, statement_result| {
+        if let Some(out)=copy.borrow_mut().out.take() {results.push(copy_result(out,Some(statement_result.tag())));return Ok(());}
         match result(session,statement_result) {
             Ok(Ok(value)) => {results.push(value);Ok(())}
             Ok(Err(error)) => Err(error),
@@ -56,6 +99,8 @@ fn observation(s: &mut Session, index: usize, name: &str, kind: &str, sql: &str)
     let mut notices=Vec::new();
     for statement in &out.statements {for n in &statement.notices {notices.push(error(n));}}
     for n in &out.error_notices {notices.push(error(n));}
+    // A COPY that failed half way: the data sent so far, then the error.
+    if let Some(out)=copy.borrow_mut().out.take() {results.push(copy_result(out,None));}
     if let Some(e)=&out.error {results.push(error_result(e));}
     Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":start.elapsed().as_millis()}))
 }
@@ -64,19 +109,19 @@ fn run(req: Value) -> Result<Value> {
     let mut options=SessionOptions::default();
     if let Some(gucs)=req["gucs"].as_object() {for (k,v) in gucs {if let Some(v)=v.as_str(){options.startup_gucs.push((k.clone(),v.into()));}}}
     let mut setup=Vec::new();
-    if let Some(sql)=req["setup"].as_str().filter(|s|!s.is_empty()) {let mut s=db.session("main",options.clone())?;setup.push(observation(&mut s,0,"setup","sql",sql)?);s.close();}
-    let mut sessions=HashMap::<String,Session>::new();let mut steps=Vec::new();
+    if let Some(sql)=req["setup"].as_str().filter(|s|!s.is_empty()) {let mut s=Client::open(&db,&options)?;setup.push(observation(&mut s,0,"setup","sql",sql)?);s.session.close();}
+    let mut sessions=HashMap::<String,Client>::new();let mut steps=Vec::new();
     let input=req["steps"].as_array().ok_or_else(||PgError::internal("missing steps"))?;
     for (index,step) in input.iter().enumerate() {
         let name=step["session"].as_str().ok_or_else(||PgError::internal("missing session"))?;
-        if !sessions.contains_key(name) {sessions.insert(name.into(),db.session("main",options.clone())?);}
+        if !sessions.contains_key(name) {sessions.insert(name.into(),Client::open(&db,&options)?);}
         let s=sessions.get_mut(name).ok_or_else(||PgError::internal("missing live session"))?;
         let kind=step["kind"].as_str().ok_or_else(||PgError::internal("missing step kind"))?;
-        if kind=="reconnect" {let replacement=db.session("main",options.clone())?; let old=std::mem::replace(s,replacement);old.close();steps.push(json!({"index":index,"session":name,"kind":kind,"results":[],"notices":[],"txn_status":"I"}));}
+        if kind=="reconnect" {let replacement=Client::open(&db,&options)?; let old=std::mem::replace(s,replacement);old.session.close();steps.push(json!({"index":index,"session":name,"kind":kind,"results":[],"notices":[],"txn_status":"I"}));}
         else if kind=="sql" {steps.push(observation(s,index,name,kind,step["sql"].as_str().ok_or_else(||PgError::internal("missing SQL"))?)?);}
         else {return Err(PgError::unimplemented("CLI-10","embedded bridge step kind"));}
     }
-    for (_,s) in sessions {s.close();}
+    for (_,s) in sessions {s.session.close();}
     db.close()?;
     Ok(json!({"case_id":req["id"],"endpoint":"target","setup":setup,"steps":steps}))
 }
@@ -142,6 +187,23 @@ mod tests {
         assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
         assert_eq!(t["steps"][3]["results"][0]["command_tag"],"ROLLBACK","{t}");
         assert_eq!(t["steps"][4]["results"][0]["rows"],json!([["0"]]),"{t}");
+    }
+
+    #[test]
+    fn copy_out_reports_one_message_per_row_and_keeps_partial_output() {
+        let t=run(json!({"id":"t","steps":[
+            sql("a","COPY (VALUES (1,'a'),(2,NULL)) TO STDOUT (HEADER)"),
+            sql("a","COPY (SELECT 1/(3-x) FROM generate_series(1,3) x) TO STDOUT"),
+            sql("a","CREATE TABLE t(a int); COPY t FROM STDIN")]})).unwrap();
+        let first=&t["steps"][0]["results"][0];
+        assert_eq!(first["kind"],"copy_out","{t}");
+        assert_eq!(first["command_tag"],"COPY 2","{t}");
+        assert_eq!(first["rows"],json!([["column1\tcolumn2\n"],["1\ta\n"],["2\t\\N\n"]]),"{t}");
+        let failed=t["steps"][1]["results"].as_array().cloned().unwrap_or_default();
+        assert_eq!(failed.len(),2,"{t}");
+        assert_eq!(failed[0]["command_tag"],Value::Null,"{t}");
+        assert_eq!(failed[1]["error"]["sqlstate"],"22012","{t}");
+        assert_eq!(t["steps"][2]["results"][1]["error"]["sqlstate"],"57014","{t}");
     }
 
     #[test]

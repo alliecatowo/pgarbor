@@ -123,6 +123,24 @@ pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type:
     Ok(value)
 }
 
+/// The domain constraints an input function applies to its result (PG `domain_in`): `value` was read as
+/// type `ty`, a domain, an array of a domain, or any other type (nothing to check).
+pub fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> Result<()> {
+    let Some(info) = ex.se().env.type_info(ty.oid) else { return Ok(()) };
+    if info.is_domain() {
+        return check_domain_value(ex, ty.oid, value);
+    }
+    let elem = info.elem;
+    if let Datum::Array(arr) = value {
+        if ex.se().env.type_info(elem).is_some_and(|e| e.is_domain()) {
+            for item in &arr.items {
+                check_domain_value(ex, elem, item)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
 /// violations and CHECK results of FALSE are errors; a NULL check result passes.
 fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<()> {

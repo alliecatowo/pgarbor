@@ -34,8 +34,14 @@
 //! string is NULL (input, unquoted); NULL is written as the null string. End-of-data marker `\.` on a
 //! line by itself ends input early. Column count errors: 22P04 `missing data for column "b"` / `extra
 //! data after last expected column`. Invalid values: the type input error (22P02 `invalid input syntax
-//! for type integer: "x"`) (PG adds `CONTEXT: COPY t, line 3, column a: "x"`; PgError has no context
-//! field yet - amendment pgarbor-types-02 - so omit it).
+//! for type integer: "x"`). Errors about a row carry the context `COPY t, line 3, column a: "x"` or
+//! `COPY t, line 3: "the line"`.
+//!
+//! ## Options that change the row pipeline
+//! * `DEFAULT 'marker'`: an unquoted field equal to the marker takes the column default.
+//! * `HEADER MATCH`: the header line must name the copied columns in order.
+//! * `ON_ERROR ignore`: a row whose input conversion fails is skipped (`REJECT_LIMIT` bounds how many;
+//!   `LOG_VERBOSITY` selects the NOTICEs). Constraint violations are still errors.
 //!
 //! ## CSV (`CopyFormat::Csv`, delimiter `,`, quote `"`, escape = quote, null string empty)
 //! Standard RFC4180 with PG's rules: quoted fields may contain delimiters/newlines; an unquoted field
@@ -56,6 +62,7 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{InsertSpec, Plan};
+use pgarbor_sql::ir::stmt::CopyLogVerbosity;
 use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, TargetTable};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
@@ -65,6 +72,7 @@ use crate::build::open_plan;
 use crate::context::ExecContext;
 use crate::dml_insert;
 use crate::eval;
+use crate::eval_cast;
 use crate::fk;
 use crate::perm;
 use crate::result::ExecResult;
@@ -75,9 +83,16 @@ use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 /// Byte channel between COPY and the client (module docs).
 // CONTRACT
 pub trait CopyChannel {
+    /// The COPY passed its checks and is about to exchange data with the client (PG `ReceiveCopyBegin` /
+    /// `SendCopyBegin`): direction, binary format, and the number of columns. Called once per statement,
+    /// before the first read or write; never called for file endpoints.
+    fn start(&mut self, _direction: CopyDirection, _binary: bool, _columns: usize) -> Result<()> {
+        Ok(())
+    }
     /// Next chunk of COPY data; `None` = end of data.
     fn read_chunk(&mut self) -> Result<Option<Vec<u8>>>;
-    /// Send COPY data to the client.
+    /// Send COPY data to the client: one data row per call (the text/CSV header line is a row of its own; the
+    /// binary header travels with the first row or the trailer).
     fn write_chunk(&mut self, data: &[u8]) -> Result<()>;
 }
 
@@ -133,6 +148,7 @@ struct Fmt<'a> {
     quote: u8,
     escape: u8,
     null: &'a [u8],
+    default: Option<&'a [u8]>,
 }
 
 impl<'a> Fmt<'a> {
@@ -144,6 +160,7 @@ impl<'a> Fmt<'a> {
             quote: one_byte(opts.quote, "quote")?,
             escape: one_byte(opts.escape, "escape")?,
             null: opts.null_string.as_bytes(),
+            default: opts.default_string.as_deref().map(str::as_bytes),
         })
     }
 
@@ -293,6 +310,8 @@ struct RawField {
     quoted: bool,
     /// The raw field matched the null string (text: before unescaping; CSV: decoded, unquoted or quoted).
     null_candidate: bool,
+    /// The raw unquoted field is the DEFAULT marker.
+    default_marker: bool,
 }
 
 /// A parsed record: its fields, or the end-of-data marker.
@@ -320,11 +339,15 @@ struct Reader {
     pos: usize,
     eof: bool,
     eol: Option<Eol>,
+    /// Lines read so far, the current record included.
+    line: u64,
+    /// Text of the current record without its terminator (text and CSV; for error contexts).
+    record: Option<Vec<u8>>,
 }
 
 impl Reader {
     fn new() -> Reader {
-        Reader { buf: Vec::new(), pos: 0, eof: false, eol: None }
+        Reader { buf: Vec::new(), pos: 0, eof: false, eol: None, line: 0, record: None }
     }
 
     fn fill(&mut self, chan: &mut dyn CopyChannel) -> Result<()> {
@@ -341,15 +364,31 @@ impl Reader {
 
     /// Next record (`None` = end of input).
     fn next_record(&mut self, chan: &mut dyn CopyChannel, fmt: &Fmt, ncols: usize) -> Result<Option<Parsed>> {
+        self.line += 1;
+        self.record = None;
         loop {
+            let rest = &self.buf[self.pos..];
             let attempt = match fmt.format {
-                CopyFormat::Text => parse_text(&self.buf[self.pos..], self.eof, fmt)?,
-                CopyFormat::Csv => parse_csv(&self.buf[self.pos..], self.eof, fmt)?,
-                CopyFormat::Binary => parse_binary_row(&self.buf[self.pos..], self.eof, ncols)?,
+                CopyFormat::Text => parse_text(rest, self.eof, fmt)?,
+                CopyFormat::Csv => match parse_csv(rest, self.eof, fmt) {
+                    Ok(attempt) => attempt,
+                    Err(e) => {
+                        self.record = Some(rest.to_vec());
+                        return Err(e);
+                    }
+                },
+                CopyFormat::Binary => parse_binary_row(rest, self.eof, ncols)?,
             };
             if let Some((parsed, used, term)) = attempt {
                 if let Some(t) = term {
                     self.note_eol(t)?;
+                }
+                if fmt.format != CopyFormat::Binary {
+                    let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
+                    let text = self.buf[self.pos..self.pos + used - ending].to_vec();
+                    // Line breaks inside quoted CSV fields count as lines.
+                    self.line += text.iter().filter(|b| **b == b'\n').count() as u64;
+                    self.record = Some(text);
                 }
                 self.pos += used;
                 return Ok(Some(parsed));
@@ -431,12 +470,14 @@ fn eol_error(pref: Eol, found: Eol) -> PgError {
 }
 
 fn text_field(raw: &[u8], fmt: &Fmt) -> RawField {
-    RawField { bytes: unescape_text(raw), quoted: false, null_candidate: raw == fmt.null }
+    let default_marker = fmt.default == Some(raw);
+    RawField { bytes: unescape_text(raw), quoted: false, null_candidate: raw == fmt.null, default_marker }
 }
 
 fn csv_field(bytes: Vec<u8>, quoted: bool, fmt: &Fmt) -> RawField {
     let null_candidate = bytes.as_slice() == fmt.null;
-    RawField { bytes, quoted, null_candidate }
+    let default_marker = !quoted && fmt.default == Some(bytes.as_slice());
+    RawField { bytes, quoted, null_candidate, default_marker }
 }
 
 fn finish_text(mut fields: Vec<RawField>, raw: &[u8], used: usize, term: Option<Eol>, fmt: &Fmt) -> (Parsed, usize, Option<Eol>) {
@@ -621,7 +662,7 @@ fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
         let len = i32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
         pos += 4;
         if len == -1 {
-            fields.push(RawField { bytes: Vec::new(), quoted: false, null_candidate: true });
+            fields.push(RawField { bytes: Vec::new(), quoted: false, null_candidate: true, default_marker: false });
             continue;
         }
         if len < 0 {
@@ -631,7 +672,7 @@ fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
         if buf.len() < pos + len {
             return need_more(eof);
         }
-        fields.push(RawField { bytes: buf[pos..pos + len].to_vec(), quoted: false, null_candidate: false });
+        fields.push(RawField { bytes: buf[pos..pos + len].to_vec(), quoted: false, null_candidate: false, default_marker: false });
         pos += len;
     }
     Ok(Some((Parsed::Row(fields), pos, None)))
@@ -826,12 +867,31 @@ fn format_row(ctx: &IoCtx<'_>, fmt: &Fmt, cols: &[OutCol], row: &[Datum], out: &
     Ok(())
 }
 
-fn flush_if_full(buf: &mut Vec<u8>, out: &mut dyn CopyChannel) -> Result<()> {
-    if buf.len() >= FLUSH_AT {
-        out.write_chunk(&buf[..])?;
-        buf.clear();
+/// Where COPY TO writes: the client gets one message per row (the protocol promises that), a file gets
+/// large writes.
+struct Sink<'a> {
+    out: &'a mut dyn CopyChannel,
+    per_row: bool,
+}
+
+impl Sink<'_> {
+    /// `buf` ends at a row boundary: send it if this sink is due.
+    fn row_done(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        if !buf.is_empty() && (self.per_row || buf.len() >= FLUSH_AT) {
+            self.out.write_chunk(&buf[..])?;
+            buf.clear();
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Send what is left.
+    fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        if !buf.is_empty() {
+            self.out.write_chunk(&buf[..])?;
+            buf.clear();
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -861,21 +921,37 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
         CopyEndpoint::File(p) => Some(FileChannel::create(p)?),
         _ => None,
     };
-    let out: &mut dyn CopyChannel = match file_out.as_mut() {
-        Some(f) => f,
-        None => &mut *chan,
-    };
+    let binary = fmt.format == CopyFormat::Binary;
     let count = match table_info {
-        Some((td, attnums)) => copy_to_table_rows(cx, &td, &attnums, &fmt, out)?,
+        Some((td, attnums)) => {
+            let mut sink = open_sink(&mut file_out, chan, binary, attnums.len())?;
+            copy_to_table_rows(cx, &td, &attnums, &fmt, &mut sink)?
+        }
         None => {
             let plan = plan.ok_or_else(|| PgError::internal("COPY (query) TO requires a planned query"))?;
-            copy_to_query_rows(cx, plan, &fmt, out)?
+            let mut sink = open_sink(&mut file_out, chan, binary, plan.output.len())?;
+            copy_to_query_rows(cx, plan, &fmt, &mut sink)?
         }
     };
     Ok(ExecResult::command(format!("COPY {count}")))
 }
 
-fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt: &Fmt, out: &mut dyn CopyChannel) -> Result<u64> {
+fn open_sink<'a>(
+    file: &'a mut Option<FileChannel>,
+    chan: &'a mut dyn CopyChannel,
+    binary: bool,
+    columns: usize,
+) -> Result<Sink<'a>> {
+    match file {
+        Some(f) => Ok(Sink { out: f, per_row: false }),
+        None => {
+            chan.start(CopyDirection::To, binary, columns)?;
+            Ok(Sink { out: chan, per_row: true })
+        }
+    }
+}
+
+fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt: &Fmt, out: &mut Sink<'_>) -> Result<u64> {
     let mut outcols = Vec::with_capacity(attnums.len());
     let mut names = Vec::with_capacity(attnums.len());
     let mut needed = vec![false; td.ncols()];
@@ -887,6 +963,9 @@ fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt
     }
     let mut buf: Vec<u8> = Vec::new();
     write_header(&mut buf, fmt, &names);
+    if fmt.format != CopyFormat::Binary {
+        out.row_done(&mut buf)?;
+    }
 
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
@@ -905,16 +984,14 @@ fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt
             format_row(&ctx, fmt, &outcols, &row, &mut buf)?;
         }
         count += 1;
-        flush_if_full(&mut buf, out)?;
+        out.row_done(&mut buf)?;
     }
     write_trailer(&mut buf, fmt);
-    if !buf.is_empty() {
-        out.write_chunk(&buf)?;
-    }
+    out.finish(&mut buf)?;
     Ok(count)
 }
 
-fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut dyn CopyChannel) -> Result<u64> {
+fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Sink<'_>) -> Result<u64> {
     let outcols: Vec<OutCol> = plan
         .output
         .iter()
@@ -924,6 +1001,9 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut dy
     let names: Vec<String> = plan.output.iter().map(|d| d.name.clone()).collect();
     let mut buf: Vec<u8> = Vec::new();
     write_header(&mut buf, fmt, &names);
+    if fmt.format != CopyFormat::Binary {
+        out.row_done(&mut buf)?;
+    }
 
     let mut stream = open_plan(plan, cx)?;
     let mut count = 0u64;
@@ -938,13 +1018,11 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut dy
                 format_row(&ctx, fmt, &outcols, row, &mut buf)?;
             }
             count += 1;
+            out.row_done(&mut buf)?;
         }
-        flush_if_full(&mut buf, out)?;
     }
     write_trailer(&mut buf, fmt);
-    if !buf.is_empty() {
-        out.write_chunk(&buf)?;
-    }
+    out.finish(&mut buf)?;
     Ok(count)
 }
 
@@ -987,9 +1065,29 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     };
     let input: &mut dyn CopyChannel = match file_in.as_mut() {
         Some(f) => f,
-        None => &mut *chan,
+        None => {
+            chan.start(CopyDirection::From, fmt.format == CopyFormat::Binary, attnums.len())?;
+            &mut *chan
+        }
     };
-    let count = copy_from_rows(cx, &td, &attnums, &spec, where_expr.as_ref(), &fmt, input)?;
+    let mut marker_defaults = Vec::with_capacity(attnums.len());
+    for a in &attnums {
+        let default = table.columns.iter().find(|tc| tc.attnum == *a).and_then(|tc| tc.default.clone());
+        marker_defaults.push(match default {
+            Some(e) if fmt.default.is_some() => Some(columns_to_input_refs(e)?),
+            _ => None,
+        });
+    }
+    let mut copy = CopyFrom {
+        td: &td,
+        attnums: &attnums,
+        spec: &spec,
+        marker_defaults,
+        where_expr: where_expr.as_ref(),
+        fmt: &fmt,
+        skipped: 0,
+    };
+    let count = copy.run(cx, input)?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }
 
@@ -1018,18 +1116,13 @@ fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
     Ok(InsertSpec { columns: attnums.to_vec(), defaults, generated, on_conflict: None })
 }
 
-/// Datum of one input field (NULL rules of the format, then the type's input or receive function).
-fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, td: &TableDesc, attnum: i16, f: &RawField) -> Result<Datum> {
-    let is_null = f.null_candidate
-        && if f.quoted {
-            fmt.force_null(attnum)
-        } else {
-            !fmt.force_not_null(attnum)
-        };
-    if is_null {
-        return Ok(Datum::Null);
-    }
-    let ty = col_of(td, attnum)?.ty;
+/// Is this field NULL (the null string, unless the FORCE options say otherwise)?
+fn field_is_null(fmt: &Fmt, attnum: i16, f: &RawField) -> bool {
+    f.null_candidate && if f.quoted { fmt.force_null(attnum) } else { !fmt.force_not_null(attnum) }
+}
+
+/// Datum of one non-NULL input field, through the type's input or receive function.
+fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, ty: TypeId, f: &RawField) -> Result<Datum> {
     match fmt.format {
         CopyFormat::Binary => io::recv(ctx, ty, &f.bytes),
         _ => {
@@ -1039,64 +1132,208 @@ fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, td: &TableDesc, attnum: i16, f: &RawF
     }
 }
 
-fn copy_from_rows(
-    cx: &mut ExecContext,
-    td: &TableDesc,
-    attnums: &[i16],
-    spec: &InsertSpec,
-    where_expr: Option<&BoundExpr>,
-    fmt: &Fmt,
-    input: &mut dyn CopyChannel,
-) -> Result<u64> {
-    let mut reader = Reader::new();
-    if fmt.format == CopyFormat::Binary {
-        reader.read_binary_header(input)?;
-    }
-    let skip_header = fmt.opts.header && fmt.format != CopyFormat::Binary;
+/// Would PostgreSQL's input function report this error softly, so that `ON_ERROR ignore` can skip the row?
+/// Those are errors about the value: data exceptions, domain constraints and unknown object names.
+fn is_soft_input_error(e: &PgError) -> bool {
+    matches!(e.sqlstate.class(), "22" | "23" | "42")
+}
 
-    let mut rt = Runtime::default();
-    let mut ex = Executor::new(&mut rt, cx);
-    let mut count = 0u64;
-    let mut ticks = 0u32;
-    let mut first = true;
-    loop {
-        let fields = match reader.next_record(input, fmt, attnums.len())? {
-            None | Some(Parsed::Eod) => break,
-            Some(Parsed::Row(fields)) => fields,
-        };
-        let was_first = std::mem::replace(&mut first, false);
-        if was_first && skip_header {
-            continue;
+/// Values in error contexts are cut like PG's `limit_printout_length`.
+const MAX_COPY_DATA_DISPLAY: usize = 100;
+
+fn printable(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= MAX_COPY_DATA_DISPLAY {
+        return text.into_owned();
+    }
+    let mut end = MAX_COPY_DATA_DISPLAY;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Position in the input for error contexts (`CopyFromErrorCallback`).
+struct Place {
+    line: u64,
+    record: Option<Vec<u8>>,
+    column: Option<(String, Option<Vec<u8>>)>,
+}
+
+impl Place {
+    fn describe(&self, relation: &str, binary: bool) -> String {
+        let at = format!("COPY {relation}, line {}", self.line);
+        match (&self.column, &self.record) {
+            (Some((name, _)), _) if binary => format!("{at}, column {name}"),
+            (Some((name, Some(value))), _) => format!("{at}, column {name}: \"{}\"", printable(value)),
+            (Some((name, None)), _) => format!("{at}, column {name}: null input"),
+            (None, Some(record)) if !binary => format!("{at}: \"{}\"", printable(record)),
+            _ => at,
         }
-        ex.tick(&mut ticks)?;
-        if fields.len() < attnums.len() {
-            let name = col_of(td, attnums[fields.len()])?.name.clone();
-            return Err(bad_format(format!("missing data for column \"{name}\"")));
+    }
+}
+
+/// `HEADER MATCH`: the header fields must be the names of the copied columns.
+fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField]) -> Result<()> {
+    if fields.len() != attnums.len() {
+        return Err(bad_format(format!(
+            "wrong number of fields in header line: got {}, expected {}",
+            fields.len(),
+            attnums.len()
+        )));
+    }
+    for (i, (f, a)) in fields.iter().zip(attnums).enumerate() {
+        let expected = &col_of(td, *a)?.name;
+        let n = i + 1;
+        if field_is_null(fmt, *a, f) {
+            return Err(bad_format(format!(
+                "column name mismatch in header line field {n}: got null value (\"{}\"), expected \"{expected}\"",
+                fmt.opts.null_string
+            )));
         }
-        if fields.len() > attnums.len() {
+        if f.bytes != expected.as_bytes() {
+            return Err(bad_format(format!(
+                "column name mismatch in header line field {n}: got \"{}\", expected \"{expected}\"",
+                String::from_utf8_lossy(&f.bytes)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// One COPY FROM statement.
+struct CopyFrom<'a> {
+    td: &'a TableDesc,
+    attnums: &'a [i16],
+    spec: &'a InsertSpec,
+    /// Default expressions of the copied columns, for the DEFAULT marker.
+    marker_defaults: Vec<Option<BoundExpr>>,
+    where_expr: Option<&'a BoundExpr>,
+    fmt: &'a Fmt<'a>,
+    /// Rows skipped by `ON_ERROR ignore`.
+    skipped: u64,
+}
+
+impl CopyFrom<'_> {
+    /// Values of the copied columns; `None` when `ON_ERROR ignore` skips the row.
+    fn row_values(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<Option<Vec<Datum>>> {
+        let opts = self.fmt.opts;
+        if fields.len() > self.attnums.len() {
             return Err(bad_format("extra data after last expected column"));
         }
-        let mut values: Vec<Datum> = Vec::with_capacity(attnums.len());
-        {
-            let ctx = ex.se().io_ctx();
-            for (f, a) in fields.iter().zip(attnums.iter()) {
-                values.push(field_datum(&ctx, fmt, td, *a, f)?);
-            }
-        }
-        let row = dml_insert::assemble_row(&mut ex, td, spec, &values)?;
-        if let Some(w) = where_expr {
-            if !eval::eval_qual(&mut ex, w, &row)? {
+        let mut values: Vec<Datum> = Vec::with_capacity(self.attnums.len());
+        for (i, a) in self.attnums.iter().enumerate() {
+            let col = col_of(self.td, *a)?;
+            let Some(f) = fields.get(i) else {
+                return Err(bad_format(format!("missing data for column \"{}\"", col.name)));
+            };
+            if f.default_marker {
+                let Some(default) = self.marker_defaults.get(i).and_then(Option::as_ref) else {
+                    return Err(bad_format("unexpected default marker in COPY data")
+                        .with_detail(format!("Column \"{}\" has no default value.", col.name)));
+                };
+                values.push(eval::eval(ex, default, &[])?);
                 continue;
             }
+            let is_null = field_is_null(self.fmt, *a, f);
+            place.column = Some((col.name.clone(), (!is_null).then(|| f.bytes.clone())));
+            let raw = if is_null { Ok(Datum::Null) } else { field_datum(&ex.se().io_ctx(), self.fmt, col.ty, f) };
+            let converted = match raw {
+                Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
+                Err(e) => Err(e),
+            };
+            match converted {
+                Ok(v) => values.push(v),
+                Err(e) if opts.on_error_ignore && is_soft_input_error(&e) => {
+                    self.skipped += 1;
+                    if opts.log_verbosity == CopyLogVerbosity::Verbose {
+                        let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&f.bytes)) };
+                        ex.cx.notice(PgError::notice(format!(
+                            "skipping row due to data type incompatibility at line {} for column \"{}\": {value}",
+                            place.line, col.name
+                        )));
+                    }
+                    if let Some(limit) = opts.reject_limit {
+                        if self.skipped > limit.unsigned_abs() {
+                            return Err(PgError::new(
+                                SqlState::INVALID_TEXT_REPRESENTATION,
+                                format!("skipped more than REJECT_LIMIT ({limit}) rows due to data type incompatibility"),
+                            ));
+                        }
+                    }
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+            place.column = None;
         }
-        let Some(row) = crate::plpgsql::before_row(
-            ex.cx, td, pgarbor_catalog::model::object::TriggerEvent::Insert, None, row,
-        )? else { continue };
-        dml_insert::insert_row(&mut ex, td, row)?;
-        count += 1;
+        Ok(Some(values))
     }
-    fk::run_pending(&mut ex)?;
-    Ok(count)
+
+    /// Convert, filter and insert one record; `false` when nothing was inserted.
+    fn copy_row(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<bool> {
+        let Some(values) = self.row_values(ex, fields, place)? else { return Ok(false) };
+        let row = dml_insert::assemble_row(ex, self.td, self.spec, &values)?;
+        if let Some(w) = self.where_expr {
+            if !eval::eval_qual(ex, w, &row)? {
+                return Ok(false);
+            }
+        }
+        let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
+        let Some(row) = crate::plpgsql::before_row(ex.cx, self.td, event, None, row)? else { return Ok(false) };
+        dml_insert::insert_row(ex, self.td, row)?;
+        Ok(true)
+    }
+
+    fn run(&mut self, cx: &mut ExecContext, input: &mut dyn CopyChannel) -> Result<u64> {
+        let binary = self.fmt.format == CopyFormat::Binary;
+        let mut reader = Reader::new();
+        if binary {
+            reader.read_binary_header(input)?;
+        }
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        let mut count = 0u64;
+        let mut ticks = 0u32;
+        let mut header = self.fmt.opts.header && !binary;
+        loop {
+            let next = reader.next_record(input, self.fmt, self.attnums.len());
+            let mut place = Place { line: reader.line, record: reader.record.take(), column: None };
+            let done = match next {
+                Ok(None | Some(Parsed::Eod)) if header && self.fmt.opts.header_match => {
+                    // An empty input has an empty header line.
+                    place.record.get_or_insert_with(Vec::new);
+                    check_header(self.td, self.attnums, self.fmt, &[csv_field(Vec::new(), true, self.fmt)]).map(|()| true)
+                }
+                Ok(None | Some(Parsed::Eod)) => Ok(true),
+                Ok(Some(Parsed::Row(fields))) if header => {
+                    header = false;
+                    if self.fmt.opts.header_match {
+                        check_header(self.td, self.attnums, self.fmt, &fields).map(|()| false)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Ok(Some(Parsed::Row(fields))) => {
+                    ex.tick(&mut ticks)?;
+                    self.copy_row(&mut ex, &fields, &mut place).map(|inserted| {
+                        count += u64::from(inserted);
+                        false
+                    })
+                }
+                Err(e) => Err(e),
+            };
+            if done.map_err(|e| e.with_context_line(place.describe(&self.td.name, binary)))? {
+                break;
+            }
+        }
+        if self.skipped > 0 && self.fmt.opts.log_verbosity != CopyLogVerbosity::Silent {
+            let rows = if self.skipped == 1 { "row was" } else { "rows were" };
+            ex.cx.notice(PgError::notice(format!("{} {rows} skipped due to data type incompatibility", self.skipped)));
+        }
+        fk::run_pending(&mut ex)?;
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -1145,6 +1382,10 @@ mod tests {
             encoding: None,
             freeze: false,
             default_string: None,
+            header_match: false,
+            on_error_ignore: false,
+            log_verbosity: CopyLogVerbosity::Default,
+            reject_limit: None,
         }
     }
 

@@ -180,10 +180,60 @@ pub enum AlterDatabaseAction {
     Set { name: String, value: Option<Vec<String>>, reset: bool },
 }
 
+/// `COPY` (see `parser_copy`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyStmt {
+    pub source: CopySourceAst,
+    pub is_from: bool,
+    pub target: CopyTargetAst,
+    /// Options in source order; the legacy spellings are reduced to the same names.
+    pub options: Vec<CopyOptionAst>,
+    /// `COPY ... FROM ... WHERE cond`.
+    pub where_: Option<sqlparser::ast::Expr>,
+}
+
+/// What COPY reads or writes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CopySourceAst {
+    Table { name: ObjectName, columns: Vec<Ident> },
+    /// `COPY (query) TO`; the statement may be a query, INSERT, UPDATE, DELETE or MERGE.
+    Query { statement: Box<sqlparser::ast::Statement>, overriding: Option<crate::ir::stmt::Overriding> },
+}
+
+/// The other side of COPY. The direction decides which of STDIN and STDOUT the pipe is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyTargetAst {
+    Pipe,
+    File(String),
+    Program(String),
+}
+
+/// One COPY option (PG `DefElem`) with the position of its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOptionAst {
+    pub name: String,
+    pub arg: Option<CopyArg>,
+    pub pos: Option<u32>,
+}
+
+/// Value of a COPY option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyArg {
+    /// A word (case-folded) or a string constant.
+    Text(String),
+    /// A numeric constant with its sign.
+    Number(String),
+    Star,
+    /// A parenthesized list, or the column list of a legacy FORCE option.
+    List(Vec<String>),
+}
+
 /// Statements parsed by `parser_extra`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtraStatement {
+    /// `COPY`.
+    Copy(Box<CopyStmt>),
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
     /// conversions, collations, extensions, COMMENT ON those): amendment pgarbor-sql-rewrite-rls-merge.
     Ext(crate::ext_stmt::ExtStmt),

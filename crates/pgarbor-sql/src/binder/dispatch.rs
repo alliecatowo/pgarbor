@@ -231,7 +231,6 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreatePolicy(p) => super::ddl_policy::bind_create_policy(b, p),
         Statement::AlterPolicy(p) => super::ddl_policy::bind_alter_policy(b, p),
         Statement::DropPolicy(p) => super::ddl_policy::bind_drop_policy(b, p),
-        Statement::Copy { .. } => copy::bind_copy(b, stmt),
         Statement::Truncate(_) => ddl_drop::bind_truncate(b, stmt),
 
         // --- CREATE ---
@@ -304,6 +303,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
 /// Route an `ExtraStatement` (the PostgreSQL statements `sqlparser` cannot parse).
 pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
+        ExtraStatement::Copy(c) => copy::bind_copy(b, c),
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)

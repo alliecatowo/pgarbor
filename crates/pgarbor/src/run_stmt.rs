@@ -291,14 +291,14 @@ impl Session {
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
     /// of `COPY (query) TO`. `None` for everything the executor runs without a plan.
     fn plan_statement(&self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
-        let copy_query: Option<BoundStatement> = match statement {
+        let copy_query: Option<&BoundStatement> = match statement {
             BoundStatement::Copy(copy) => match &copy.target {
-                CopyTarget::Query(q) => Some(BoundStatement::Query(q.clone())),
+                CopyTarget::Query(q) => Some(q),
                 CopyTarget::Table { .. } => None,
             },
             _ => None,
         };
-        let to_plan: &BoundStatement = match &copy_query {
+        let to_plan: &BoundStatement = match copy_query {
             Some(q) => q,
             None if statement.is_plannable() => statement,
             None => return Ok(None),
