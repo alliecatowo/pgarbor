@@ -1031,7 +1031,9 @@ fn c_datand(x: f64) -> Result<f64> {
         return Ok(f64::NAN);
     }
     let k = deg_consts();
-    let r = (x.atan() / k.atan_1_0) * 45.0;
+    // Match PostgreSQL's float8 atan conversion: scale the radians by 45
+    // before dividing by atan(1), preserving its rounding sequence.
+    let r = (x.atan() * 45.0) / k.atan_1_0;
     if r.is_infinite() {
         return Err(overflow());
     }
@@ -1638,6 +1640,13 @@ mod tests {
         assert_eq!(f8(run(2735, &[Datum::Float8(30.0)])), 0.5);
         assert_eq!(f8(run(2736, &[Datum::Float8(60.0)])), 0.5);
         assert_eq!(f8(run(2735, &[Datum::Float8(180.0)])), 0.0);
+    }
+
+    #[test]
+    fn atand_uses_postgres_scaling_order() {
+        let x = f64::from_bits(0x3ff0_0000_0000_0001);
+        let expected = (x.atan() * 45.0) / 1.0f64.atan();
+        assert_eq!(f8(run(2733, &[Datum::Float8(x)])), expected);
     }
 
     #[test]
