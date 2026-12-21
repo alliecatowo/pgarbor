@@ -33,8 +33,8 @@
 //!   itself is cast in the sub-select's target list (`coerce_output_column`). Set-operation and
 //!   VALUES bodies have no single target list to rewrite, so that case is 0A000.
 
-use pgarbor_types::anon_record::record_type;
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry::{array_type_of, is_array_type};
 use pgarbor_types::{oids, TypeEnv, TypeId};

@@ -111,7 +111,7 @@ fn encode_typed_value(
     env: &dyn TypeEnv,
     col: &KeyColumn,
     value: &Datum,
-    record_field: bool,
+    declared_elems: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if value.is_null() {
@@ -122,7 +122,7 @@ fn encode_typed_value(
     out.push(TAG_VALUE);
     let body = match (anon_record::field_types(col.ty), value) {
         (Some(types), Datum::Record(fields)) => put_anonymous_record(env, &types, fields, out),
-        _ => encode_body(env, col.ty.oid, value, record_field, out),
+        _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };
     if let Err(e) = body {
         out.truncate(tag_pos);
@@ -265,7 +265,7 @@ fn encode_body(
     env: &dyn TypeEnv,
     oid: Oid,
     d: &Datum,
-    record_field: bool,
+    declared_elems: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let base = registry::base_type(env, oid);
@@ -390,10 +390,10 @@ fn encode_body(
             } else if info.is_array() {
                 match d {
                     Datum::Array(a) => {
-                        // Preserve ordinary array key bytes. Shaped record fields compare by
-                        // their descriptor, even when the array stores a different element OID.
-                        let elem = if record_field { info.elem } else { a.elem };
-                        put_array(env, a, elem, record_field, out)?;
+                        // An array column keeps the element type it stores. Fields of a record or
+                        // composite compare by their declared type, whatever the array stores.
+                        let elem = if declared_elems || a.elem == 0 { info.elem } else { a.elem };
+                        put_array(env, a, elem, declared_elems, out)?;
                     }
                     _ => return Err(type_mismatch("array", d)),
                 }
@@ -413,14 +413,14 @@ fn encode_body(
     Ok(())
 }
 
-fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, record_field: bool, out: &mut Vec<u8>) -> Result<()> {
+fn put_array(env: &dyn TypeEnv, a: &Array, elem: Oid, declared_elems: bool, out: &mut Vec<u8>) -> Result<()> {
     for item in &a.items {
         out.push(0x02);
         if item.is_null() {
             out.push(0xFF);
         } else {
             out.push(0x80);
-            encode_body(env, elem, item, record_field, out)?;
+            encode_body(env, elem, item, declared_elems, out)?;
         }
     }
     out.push(0x01);
@@ -458,7 +458,7 @@ fn put_record(env: &dyn TypeEnv, type_oid: Oid, fields: &[Datum], out: &mut Vec<
         if def.dropped {
             continue;
         }
-        encode_value(env, &KeyColumn::asc(def.type_id), v, out)?;
+        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, true, out)?;
     }
     Ok(())
 }
@@ -520,6 +520,13 @@ mod tests {
         assert_eq!(declared, enc(TypeId::of(oids::TEXT_ARRAY), &array, false, false));
         let unpadded = Datum::array(Array::from_vec(oids::TEXT, vec![Datum::text("x")]));
         assert_ne!(declared, enc(TypeId::of(oids::BPCHAR_ARRAY), &unpadded, false, false));
+    }
+
+    #[test]
+    fn array_without_an_element_oid_uses_the_column_element_type() {
+        let array = |elem| Datum::array(Array::from_vec(elem, vec![Datum::Int4(1)]));
+        let ty = TypeId::of(oids::INT4_ARRAY);
+        assert_eq!(enc(ty, &array(0), false, false), enc(ty, &array(oids::INT4), false, false));
     }
 
     #[test]

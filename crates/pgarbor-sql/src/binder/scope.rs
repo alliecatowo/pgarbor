@@ -42,8 +42,8 @@
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
-use pgarbor_types::anon_record::record_type;
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::anon_record::record_type;
 use pgarbor_types::TypeId;
 
 use super::context::Binder;

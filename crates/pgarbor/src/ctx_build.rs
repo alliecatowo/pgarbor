@@ -77,7 +77,8 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
         // PG `SendRowDescriptionMessage`: a domain-typed column is described by its base type and typmod.
         let (oid, type_mod) = base_type_and_typmod(env, c.type_id.oid, c.type_id.typmod);
         // The typmod of an anonymous record is internal (`anon_record`); PostgreSQL reports -1.
-        let type_mod = if oid == pgarbor_types::oids::RECORD { -1 } else { type_mod };
+        let record = matches!(oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
+        let type_mod = if record { -1 } else { type_mod };
         let info = env
             .type_info(oid)
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;

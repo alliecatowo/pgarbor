@@ -136,3 +136,83 @@ fn grouping_nested_records_rejects_json_fields() {
     );
     assert_eq!(result.err().map(|err| err.sqlstate), Some(pgarbor_common::SqlState::UNDEFINED_FUNCTION));
 }
+
+/// A record whose column types are unknown until it runs cannot be a hash or merge join key, so
+/// the join compares the values. Records of known, differing column types fail as in PostgreSQL.
+#[test]
+fn record_joins_do_not_require_matching_descriptors() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f(int) RETURNS record LANGUAGE sql AS 'select row($1,2)'");
+    for left in ["row(x,2)", "f(x)"] {
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT {left} AS a FROM (VALUES (1),(2)) t(x)) l \
+             JOIN (SELECT f(y) AS b FROM (VALUES (1)) u(y)) r ON a = b"
+        );
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{left}");
+    }
+    for op in ["=", "<"] {
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT row(x::int8,2) AS a FROM (VALUES (1)) t(x)) l \
+             JOIN (SELECT row(y,2) AS b FROM (VALUES (1)) u(y)) r ON a {op} b"
+        );
+        let err = s.simple_query(&sql).expect_err("dissimilar columns");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::DATATYPE_MISMATCH, "{sql}");
+        assert_eq!(err.message, "cannot compare dissimilar column types bigint and integer at record column 1");
+    }
+    // An earlier unequal column decides before the dissimilar pair is reached.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a = b, a < b FROM (SELECT row(1, 2::int8) AS a) l, (SELECT row(2, 2) AS b) r"
+        ),
+        vec![vec![Datum::Bool(false), Datum::Bool(true)]]
+    );
+    // NULL columns of a known type compare as equal values.
+    assert_eq!(
+        rows(&mut s, "SELECT a = b FROM (SELECT row(1, NULL::int) AS a) l, (SELECT row(1, NULL::int) AS b) r"),
+        vec![vec![Datum::Bool(true)]]
+    );
+}
+
+/// Composite fields compare by their declared types, also inside an array of a shaped record.
+#[test]
+fn composite_array_fields_group_by_declared_type() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a char(3)[])");
+    for key in ["v", "row(v)"] {
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT DISTINCT {key} FROM \
+             (VALUES (row(ARRAY['a'])::c), (row(ARRAY['a '])::c)) t(v)) u"
+        );
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{key}");
+    }
+}
+
+/// Whole rows of a table with a dropped and a virtual column.
+#[test]
+fn whole_row_of_a_table_with_dropped_and_virtual_columns() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, gone int, b char(3), v int GENERATED ALWAYS AS (a+1) VIRTUAL)");
+    execute(&mut s, "ALTER TABLE t DROP gone");
+    execute(&mut s, "INSERT INTO t(a,b) VALUES (1,'x'),(1,'x')");
+    for from in ["t", "(SELECT * FROM t) t"] {
+        let sql = format!("SELECT count(*) FROM (SELECT DISTINCT t FROM {from}) u");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{from}");
+    }
+}
+
+/// The record typmod is internal: clients see -1, and no relation can store it.
+#[test]
+fn record_typmods_are_not_exported() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["SELECT row(1,2)", "SELECT ARRAY[row(1,2)]"] {
+        let out = s.simple_query(sql).unwrap();
+        let pgarbor::StatementResult::Rows { columns, .. } = &out[0].result else { panic!("no rows: {sql}") };
+        assert_eq!(columns[0].type_mod, -1, "{sql}");
+    }
+    assert!(s.simple_query("CREATE VIEW w AS SELECT row(1,2) AS r").is_err());
+}

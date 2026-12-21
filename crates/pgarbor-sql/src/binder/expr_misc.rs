@@ -48,8 +48,8 @@
 //!   `INTERVAL '1-2' YEAR TO MONTH`: build a typed literal of type `interval` with the `TypeName`
 //!   interval range/precision (same as `literal::bind_typed_string` with an `interval` type);
 //!   non-literal `value` expressions -> 0A000 (PG's grammar only allows string literals there).
-use pgarbor_types::anon_record::record_type;
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};

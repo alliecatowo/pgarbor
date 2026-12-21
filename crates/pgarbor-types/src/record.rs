@@ -26,6 +26,7 @@
 //! `hash_record(_extended)`. Field types come from `ctx.arg_types` (composite) — for anonymous records
 //! the binder must supply a resolvable type; otherwise 42883 `could not identify an equality operator
 //! for type unknown` (oracle text for `(1,null)::record = (1,null)::record`).
+use crate::anon_record;
 use crate::catalog_data::BuiltinProc;
 use crate::compare;
 use crate::context::{FuncCtx, IoCtx, TypeEnv};
@@ -37,6 +38,7 @@ use crate::oids;
 use crate::tuple;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// PG `FirstGenbkiObjectId`: type OIDs below this are built-in.
 const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
@@ -475,8 +477,13 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 /// Anonymous records: columns are compared in order up to the first NULL; a NULL column has no
 /// known type, so reaching one gives 42883 (PG's lookup of the unknown column's equality operator).
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
+    if let Some((lt, rt)) = differing_shapes(ctx) {
+        return Ok(shaped_cmp(ctx.env, &lt, &rt, a, b, true)? == Ordering::Equal);
+    }
     let ty = rec_type(ctx);
-    if ty.oid != oids::RECORD {
+    // A known column type says how to compare NULLs, so only a shapeless record needs the
+    // first-NULL handling below.
+    if ty.oid != oids::RECORD || anon_record::field_types(ty).is_some() {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
@@ -504,7 +511,63 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
-    compare::cmp_datums(ctx.env, rec_type(ctx), a, b)
+    match differing_shapes(ctx) {
+        Some((lt, rt)) => shaped_cmp(ctx.env, &lt, &rt, a, b, false),
+        None => compare::cmp_datums(ctx.env, rec_type(ctx), a, b),
+    }
+}
+
+type Shape = Arc<[TypeId]>;
+
+/// The column types of two anonymous operands, when both are known and they are not the same.
+fn differing_shapes(ctx: &FuncCtx) -> Option<(Shape, Shape)> {
+    let (l, r) = (*ctx.arg_types.first()?, *ctx.arg_types.get(1)?);
+    if l == r {
+        return None;
+    }
+    Some((anon_record::field_types(l)?, anon_record::field_types(r)?))
+}
+
+/// PG `record_cmp` / `record_eq` over two anonymous records of different shapes: columns are
+/// compared in order, and the first pair whose types differ is 42804 if the comparison gets there.
+fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Datum, eq: bool) -> Result<Ordering> {
+    let (x, y) = record_pair(a, b)?;
+    if x.len() != lt.len() || y.len() != rt.len() {
+        return Err(anon_record::field_count_mismatch());
+    }
+    for (i, ((&l, &r), (a, b))) in lt.iter().zip(rt).zip(x.iter().zip(y)).enumerate() {
+        if l.oid != r.oid {
+            return Err(PgError::new(
+                SqlState::DATATYPE_MISMATCH,
+                format!(
+                    "cannot compare dissimilar column types {} and {} at record column {}",
+                    names::display_name(env, l.oid),
+                    names::display_name(env, r.oid),
+                    i + 1
+                ),
+            ));
+        }
+        let order = match (a.is_null(), b.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => match (anon_record::field_types(l), anon_record::field_types(r)) {
+                (Some(ln), Some(rn)) if l != r => shaped_cmp(env, &ln, &rn, a, b, eq)?,
+                _ if eq => match compare::sql_eq(env, l, a, b)? {
+                    Some(true) => Ordering::Equal,
+                    _ => Ordering::Less,
+                },
+                _ => compare::cmp_datums(env, l, a, b)?,
+            },
+        };
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    if lt.len() != rt.len() {
+        return Err(column_count_error());
+    }
+    Ok(Ordering::Equal)
 }
 
 fn record_eq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
