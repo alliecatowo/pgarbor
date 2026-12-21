@@ -164,7 +164,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database => addr.class.classid(),
+            | ObjClass::Role | ObjClass::Database | ObjClass::Conversion => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })

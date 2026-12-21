@@ -201,7 +201,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         | ImplModule::AggOrderedSet => Some(FuncImpl::Aggregate),
         ImplModule::Window => Some(FuncImpl::Window),
         ImplModule::External => Some(FuncImpl::External),
-        ImplModule::Unsupported => extra_types::lookup(p),
+        ImplModule::Unsupported => text::encoding::lookup(p).or_else(|| extra_types::lookup(p)),
     }
 }
 

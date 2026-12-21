@@ -185,7 +185,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::CompoundFieldAccess { .. } => expr_misc::bind_field_access(b, e, ec),
         Expr::JsonAccess { .. } => Err(PgError::unimplemented("SQL-10", "JSON path access (-> shorthand)")),
         Expr::IsJson { .. } => Err(PgError::unimplemented("SQL-10", "IS [NOT] JSON")),
-        Expr::IsNormalized { .. } => Err(PgError::unimplemented("SQL-10", "IS [NOT] NORMALIZED")),
+        Expr::IsNormalized { .. } => expr_func::bind_special_syntax(b, e, ec),
         Expr::Prefixed { .. } => Err(PgError::unimplemented("SQL-10", "prefixed expression")),
         Expr::InUnnest { .. } => Err(diag::syntax_error_near("UNNEST", pos)),
         Expr::GroupingSets(_) => Err(diag::syntax_error_near("GROUPING SETS", pos)),

@@ -51,7 +51,7 @@ const DB_ENCODING_ID: usize = 6;
 
 // Encoding tables generated from PG 18.6 `common/encnames.c`, `common/wchar.c` and `include/mb/pg_wchar.h`.
 /// `pg_enc2name_tbl` (id = enum index in pg_wchar.h): (canonical name, maxmblen).
-const ENCODINGS: [(&str, i32); 42] = [
+pub(crate) const ENCODINGS: [(&str, i32); 42] = [
     ("SQL_ASCII", 1),
     ("EUC_JP", 3),
     ("EUC_CN", 3),
@@ -423,12 +423,17 @@ fn encoding_max_length_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// Normalization follows PG `clean_encoding_name`: ASCII alphanumerics only, lower-cased.
 fn char_to_encoding_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let name = text_at(args, 0)?;
+    Ok(Datum::Int4(encoding_id(name).unwrap_or(-1)))
+}
+
+/// Encoding id for a name or alias, normalized as PG `clean_encoding_name` does (ASCII
+/// alphanumerics only, lower-cased).
+pub(crate) fn encoding_id(name: &str) -> Option<i32> {
     if name.is_empty() || name.len() >= 64 {
-        return Ok(Datum::Int4(-1));
+        return None;
     }
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
-    let id = ENCODING_ALIASES.iter().find(|(alias, _)| *alias == key).map_or(-1, |(_, id)| *id);
-    Ok(Datum::Int4(id))
+    ENCODING_ALIASES.iter().find(|(alias, _)| *alias == key).map(|(_, id)| *id)
 }
 
 // ---------------------------------------------------------------------------------------------

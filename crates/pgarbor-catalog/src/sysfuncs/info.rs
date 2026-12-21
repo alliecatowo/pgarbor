@@ -292,6 +292,7 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_class" => class_oid::PG_CLASS,
         "pg_collation" => class_oid::PG_COLLATION,
         "pg_constraint" => class_oid::PG_CONSTRAINT,
+        "pg_conversion" => ObjClass::Conversion.classid(),
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
