@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH:/usr/local/bin"
+# Prefer actual executables over macOS xcrun dispatch shims.
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/Library/Developer/CommandLineTools/usr/bin:$PATH:/usr/local/bin"
+if [ -x "$HOME/.local/share/mise/installs/python/3.14/bin/python3" ]; then
+  export PATH="$HOME/.local/share/mise/installs/python/3.14/bin:$PATH"
+fi
 scratch="$root/target/paperclip"
 mkdir -p "$scratch"/{tmp,cache,modules,uv}
 # macOS Unix socket paths must fit in sockaddr_un even for long task names.
@@ -26,5 +30,9 @@ rev=$(git rev-parse --verify 'HEAD^{commit}')
 [ "$(git show -s --format=%H HEAD)" = "$rev" ] || exit 1
 echo "workspace=$root revision=$rev" >&2
 if [ "$#" -gt 0 ]; then "$@"; exit $?; fi
-mise exec -- cargo --version || echo 'Cargo unavailable' >&2
+if command -v mise >/dev/null 2>&1; then
+  mise exec -- cargo --version || echo 'Cargo unavailable locally, pending host checks' >&2
+else
+  echo 'mise unavailable in this session, pending host checks' >&2
+fi
 python3 scripts/container-runtime.py || echo 'Container unavailable; offline checks remain usable' >&2
