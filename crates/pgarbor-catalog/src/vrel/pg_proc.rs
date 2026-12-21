@@ -181,14 +181,14 @@ impl VirtualRelation for PgLanguage {
     fn oid(&self) -> Oid {
         relid::PG_LANGUAGE
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
-        for l in builtin::LANGUAGES.iter().filter(|l| oid.map_or(true, |o| l.oid == o)) {
+        for l in ctx.env.snapshot().languages().iter().filter(|l| oid.map_or(true, |o| l.oid == o)) {
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(l.oid))
-                .set("lanname", d::name(l.name))
+                .set("lanname", d::name(&l.name))
                 .set("lanowner", d::oid(l.owner))
                 .set("lanispl", d::bool_(l.is_pl))
                 .set("lanpltrusted", d::bool_(l.trusted))
@@ -505,7 +505,7 @@ mod tests {
             name: name.to_string(),
             type_oid,
             mode,
-            default: default.map(|s| StoredExpr { sql: s.to_string(), bound: None, depends_on: Vec::new() }),
+            default: default.map(|s| StoredExpr::new(s)),
         }
     }
 

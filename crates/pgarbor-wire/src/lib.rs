@@ -3,7 +3,7 @@
 //! `pgarbor::Session`): it contains NO SQL semantics. Thread per connection; no async runtime.
 //!
 //! CONTRACT: everything marked `// CONTRACT` is frozen at `contracts-v1`; see
-//! `contracts/crates/pgarbor-wire.md` and `contracts/leases/pgarbor-wire.json` (WIR-01..).
+//! `contracts/crates/pgarbor-wire.md`.
 //!
 //! ```ignore
 //! use pgarbor::{Database, OpenOptions};

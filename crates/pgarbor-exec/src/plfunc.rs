@@ -19,6 +19,7 @@ use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, ExprKind, QueryBody};
+use pgarbor_types::cast::{find_cast, CastContext, CastPathway};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -340,11 +341,14 @@ pub fn coerce_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId
     }
     let base_to = pgarbor_types::registry::base_type(&cx.se.env, to.oid);
     let target = if base_to != to.oid { TypeId { oid: base_to, typmod: to.typmod } } else { to };
-    let cast = crate::eval_call::with_func_ctx(cx, &[from], target, |fc| {
-        pgarbor_types::cast::apply::cast_datum(value.clone(), from, target, pgarbor_types::cast::CastContext::Assignment, fc)
-    });
-    let v = match cast {
+    let by_user_function = matches!(
+        find_cast(&cx.se.env, from.oid, target.oid, CastContext::Assignment)?,
+        Some(CastPathway::Func(f)) if f >= FIRST_USER_OID
+    );
+    let v = match crate::eval_cast::cast_value(cx, value.clone(), from, target, CastContext::Assignment) {
         Ok(v) => v,
+        // An error of a user's cast function is the result.
+        Err(e) if by_user_function => return Err(e),
         Err(e) if e.sqlstate == SqlState::CANNOT_COERCE || e.sqlstate == SqlState::DATATYPE_MISMATCH || e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
             // PL/pgSQL falls back to I/O conversion (COERCION_PLPGSQL).
             let io = cx.se.io_ctx();
@@ -512,9 +516,18 @@ fn shape_result_row(
             }
         }
         Some(fields) => {
-            // A single composite column of the right shape is the result itself.
+            // A single column that is, or converts by assignment to, the declared type is the result itself.
+            let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
+            if row.len() == 1 && result_type.oid != oids::RECORD {
+                if t.oid == result_type.oid || t.oid == oids::RECORD {
+                    return Ok(row.pop().unwrap_or(Datum::Null));
+                }
+                if cx.se.env.user_cast(t.oid, result_type.oid).is_some_and(|c| c.context <= CastContext::Assignment) {
+                    let v = row.pop().unwrap_or(Datum::Null);
+                    return crate::eval_cast::cast_value(cx, v, t, result_type, CastContext::Assignment);
+                }
+            }
             if row.len() == 1 && fields.len() != 1 {
-                let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
                 if t.oid == result_type.oid || t.oid == oids::RECORD || matches!(row[0], Datum::Record(_) | Datum::Null) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
                 }
