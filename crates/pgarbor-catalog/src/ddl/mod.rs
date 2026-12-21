@@ -45,6 +45,7 @@ pub mod constraint;
 pub mod drop_stmt;
 pub mod ext;
 pub mod ext_aggregate;
+pub mod ext_language;
 pub mod ext_misc;
 pub mod ext_opclass;
 pub mod ext_operator;
