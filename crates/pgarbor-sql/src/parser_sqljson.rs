@@ -1,0 +1,692 @@
+//! The SQL/JSON syntax sqlparser 0.63 cannot parse (PG `gram.y` `json_func_expr`, `json_table`,
+//! `json_predicate`, `json_array_constructor`), rewritten on the token stream.
+//!
+//! * `JSON_VALUE` / `JSON_QUERY` / `JSON_EXISTS` / `JSON_TABLE` calls become a call of the function
+//!   `"\0sqljson"` (PostgreSQL identifiers cannot hold NUL). Its first argument is a jsonb
+//!   description of the clauses; the expressions and type names follow as ordinary arguments
+//!   (`CAST(NULL AS type)` for a type), which the description refers to by number.
+//!   `binder::expr_sqljson` reads it back.
+//! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS DISTINCT FROM "\0isjson.."`.
+//! * `FORMAT JSON` on a constructor argument becomes a `::json` cast; `JSON(x ..)` with clauses
+//!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
+use pgarbor_common::{PgError, Result};
+use pgarbor_types::json::Jsonb;
+use pgarbor_types::numeric::Numeric;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
+
+use crate::source::SourceMap;
+
+/// Function name standing for a rewritten SQL/JSON call.
+pub const SQLJSON_MARKER: &str = "\0sqljson";
+/// Prefix of the identifier standing for an `IS JSON` predicate: `"\0isjson <not> <kind> <unique>"`.
+pub const IS_JSON_MARKER: &str = "\0isjson";
+/// Function name standing for `JSON(x ...)` with `WITH UNIQUE KEYS`.
+pub const JSON_CTOR_UNIQUE_MARKER: &str = "\0jsonunique";
+
+const MAX_NESTING: u32 = 64;
+
+/// Rewrite the SQL/JSON syntax of a statement; `None` when it has none.
+pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
+    let relevant = |t: &TokenWithSpan| match &t.token {
+        Token::Word(w) if w.quote_style.is_none() => {
+            let v = w.value.as_bytes();
+            v.len() >= 4 && v[..4].eq_ignore_ascii_case(b"json")
+        }
+        _ => false,
+    };
+    if !toks.iter().any(relevant) {
+        return Ok(None);
+    }
+    let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
+    Rewriter { src, depth: 0 }.expand(&sig).map(Some)
+}
+
+fn word(t: &TokenWithSpan) -> Option<String> {
+    match &t.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn str_value(s: &str) -> Jsonb {
+    Jsonb::String(s.to_string())
+}
+
+fn num_value(n: u64) -> Jsonb {
+    Jsonb::Number(Numeric::from_i64(n as i64))
+}
+
+fn object(pairs: Vec<(&str, Jsonb)>) -> Jsonb {
+    Jsonb::object_from_pairs(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// A position in a token slice.
+struct Cursor<'a> {
+    toks: &'a [TokenWithSpan],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn word(&self, k: usize) -> Option<String> {
+        self.toks.get(self.at + k).and_then(word)
+    }
+    fn is(&self, k: usize, w: &str) -> bool {
+        self.word(k).as_deref() == Some(w)
+    }
+    fn eat(&mut self, w: &str) -> bool {
+        if self.is(0, w) {
+            self.at += 1;
+            return true;
+        }
+        false
+    }
+    fn done(&self) -> bool {
+        self.at >= self.toks.len()
+    }
+    fn peek(&self) -> Option<&'a Token> {
+        self.toks.get(self.at).map(|t| &t.token)
+    }
+
+    /// Tokens up to the first position (at parenthesis depth 0, after the first token) where `stop`
+    /// holds, or to the end.
+    fn until(&mut self, stop: impl Fn(&Cursor<'a>) -> bool) -> &'a [TokenWithSpan] {
+        let start = self.at;
+        let mut depth = 0usize;
+        while let Some(t) = self.toks.get(self.at) {
+            if depth == 0 && self.at > start && stop(self) {
+                break;
+            }
+            match t.token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            self.at += 1;
+        }
+        &self.toks[start..self.at]
+    }
+}
+
+/// Index of the parenthesis closing the one at `open`.
+fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(open) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
+    let mut out = Vec::new();
+    let mut c = Cursor { toks, at: 0 };
+    while !c.done() {
+        let start = c.at;
+        let mut depth = 0usize;
+        while let Some(t) = c.peek() {
+            match t {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                Token::Comma if depth == 0 => break,
+                _ => {}
+            }
+            c.at += 1;
+        }
+        out.push(&toks[start..c.at]);
+        c.at += 1;
+    }
+    out
+}
+
+fn behavior_target(c: &Cursor, k: usize) -> bool {
+    c.is(k, "ON") && matches!(c.word(k + 1).as_deref(), Some("EMPTY" | "ERROR"))
+}
+
+/// Does a clause of a SQL/JSON function start here?
+fn starts_clause(c: &Cursor) -> bool {
+    match c.word(0).as_deref() {
+        Some("PASSING" | "RETURNING" | "KEEP" | "OMIT" | "DEFAULT") => true,
+        Some("WITH" | "WITHOUT") => matches!(c.word(1).as_deref(), Some("WRAPPER" | "CONDITIONAL" | "UNCONDITIONAL" | "ARRAY")),
+        Some("ERROR" | "NULL" | "TRUE" | "FALSE" | "UNKNOWN") => behavior_target(c, 1),
+        Some("EMPTY") => behavior_target(c, 1) || matches!(c.word(1).as_deref(), Some("ARRAY" | "OBJECT")),
+        Some("FORMAT") => c.is(1, "JSON"),
+        _ => false,
+    }
+}
+
+/// `FORMAT JSON [ENCODING name]`
+fn eat_format(c: &mut Cursor) -> bool {
+    if !(c.is(0, "FORMAT") && c.is(1, "JSON")) {
+        return false;
+    }
+    c.at += 2;
+    if c.eat("ENCODING") {
+        c.at += 1;
+    }
+    true
+}
+
+/// The expressions and types of a rewritten call, referred to by index.
+#[derive(Default)]
+struct Args {
+    list: Vec<Vec<TokenWithSpan>>,
+}
+
+struct Rewriter<'s> {
+    src: &'s SourceMap,
+    depth: u32,
+}
+
+fn synth(token: Token, like: &TokenWithSpan) -> TokenWithSpan {
+    TokenWithSpan::new(token, like.span)
+}
+
+fn quoted(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    synth(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), like)
+}
+
+fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    synth(Token::make_keyword(name), like)
+}
+
+impl Rewriter<'_> {
+    fn position(&self, t: &TokenWithSpan) -> u32 {
+        self.src.char_pos(t.span.start).unwrap_or(0)
+    }
+
+    fn error_at(&self, e: PgError, t: &TokenWithSpan) -> PgError {
+        match self.src.char_pos(t.span.start) {
+            Some(p) => e.with_position(p),
+            None => e,
+        }
+    }
+
+    fn near(&self, c: &Cursor, name: &TokenWithSpan) -> PgError {
+        match c.toks.get(c.at) {
+            Some(t) => {
+                let e = PgError::syntax(format!("syntax error at or near \"{}\"", t.token), None);
+                self.error_at(e, t)
+            }
+            None => self.error_at(PgError::syntax("syntax error at or near \")\"", None), name),
+        }
+    }
+
+    fn expand(&mut self, toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err(PgError::new(pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
+        }
+        let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        let mut i = 0;
+        while i < toks.len() {
+            let t = &toks[i];
+            let w = word(t);
+            if w.as_deref() == Some("IS") {
+                if let Some((marker, used)) = is_json(&toks[i..]) {
+                    out.push(t.clone());
+                    out.push(keyword("DISTINCT", t));
+                    out.push(keyword("FROM", t));
+                    out.push(quoted(&marker, &toks[i + used - 1]));
+                    i += used;
+                    continue;
+                }
+            }
+            let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
+            let call = !qualified && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            if let (true, Some(name), Some(end)) = (call, w.as_deref(), close_of(toks, i + 1)) {
+                let inner = &toks[i + 2..end];
+                let replaced = match name {
+                    "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {
+                        let inner = self.expand(inner)?;
+                        Some(self.query_function(name, t, &inner)?)
+                    }
+                    "JSON_TABLE" => {
+                        let inner = self.expand(inner)?;
+                        Some(self.table(t, &inner)?)
+                    }
+                    "JSON_ARRAY" if matches!(inner.first().and_then(word).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE")) => {
+                        let inner = self.expand(inner)?;
+                        Some(self.array_query(t, &inner)?)
+                    }
+                    "JSON" => {
+                        let inner = self.expand(inner)?;
+                        self.constructor(t, &inner)?
+                    }
+                    "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
+                        let inner = self.expand(inner)?;
+                        let mut call = vec![t.clone(), toks[i + 1].clone()];
+                        call.extend(format_as_cast(&inner));
+                        call.push(toks[end].clone());
+                        Some(call)
+                    }
+                    _ => None,
+                };
+                if let Some(replaced) = replaced {
+                    out.extend(replaced);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            out.push(t.clone());
+            i += 1;
+        }
+        self.depth -= 1;
+        Ok(out)
+    }
+
+    /// The `"\0sqljson"('<description>', args...)` call.
+    fn call(&self, name: &TokenWithSpan, spec: Jsonb, args: Args) -> Result<Vec<TokenWithSpan>> {
+        let text = pgarbor_types::json::io::format_jsonb(&spec)?;
+        let mut out = vec![
+            quoted(SQLJSON_MARKER, name),
+            synth(Token::LParen, name),
+            synth(Token::SingleQuotedString(text), name),
+        ];
+        for a in args.list {
+            out.push(synth(Token::Comma, name));
+            out.extend(a);
+        }
+        out.push(synth(Token::RParen, name));
+        Ok(out)
+    }
+
+    fn expr_arg(&self, args: &mut Args, expr: &[TokenWithSpan], near: &TokenWithSpan) -> Result<Jsonb> {
+        if expr.is_empty() {
+            return Err(self.error_at(PgError::syntax("syntax error at or near \")\"", None), near));
+        }
+        args.list.push(expr.to_vec());
+        Ok(num_value(args.list.len() as u64 - 1))
+    }
+
+    fn type_arg(&self, args: &mut Args, ty: &[TokenWithSpan], near: &TokenWithSpan) -> Result<Jsonb> {
+        let first = ty.first().unwrap_or(near);
+        let mut cast = vec![keyword("CAST", first), synth(Token::LParen, first), keyword("NULL", first), keyword("AS", first)];
+        cast.extend_from_slice(ty);
+        cast.push(synth(Token::RParen, ty.last().unwrap_or(near)));
+        self.expr_arg(args, &cast, near)
+    }
+
+    /// `[PASSING expr AS name, ...]`
+    fn passing(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan) -> Result<Jsonb> {
+        let mut list = Vec::new();
+        if c.eat("PASSING") {
+            loop {
+                let expr = c.until(|c| c.is(0, "AS") || matches!(c.peek(), Some(Token::Comma)));
+                if !c.eat("AS") {
+                    return Err(self.near(c, name));
+                }
+                let var = match c.peek() {
+                    Some(Token::Word(w)) if w.quote_style.is_some() => w.value.clone(),
+                    Some(Token::Word(w)) => w.value.to_ascii_lowercase(),
+                    _ => return Err(self.near(c, name)),
+                };
+                c.at += 1;
+                let arg = self.expr_arg(args, expr, name)?;
+                list.push(object(vec![("name", str_value(&var)), ("arg", arg)]));
+                if !matches!(c.peek(), Some(Token::Comma)) {
+                    break;
+                }
+                c.at += 1;
+            }
+        }
+        Ok(Jsonb::Array(list))
+    }
+
+    /// `[WITHOUT|WITH [CONDITIONAL|UNCONDITIONAL] [ARRAY] WRAPPER] [KEEP|OMIT QUOTES [ON SCALAR STRING]]`
+    fn wrapper_quotes(&self, c: &mut Cursor, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>) -> Result<bool> {
+        let mut wrapper = None;
+        if matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) {
+            let with = c.is(0, "WITH");
+            c.at += 1;
+            let mut kind = if with { "uncond" } else { "none" };
+            if with && c.eat("CONDITIONAL") {
+                kind = "cond";
+            } else if with {
+                c.eat("UNCONDITIONAL");
+            }
+            c.eat("ARRAY");
+            if !c.eat("WRAPPER") {
+                return Err(self.near(c, name));
+            }
+            wrapper = Some(kind);
+        }
+        let mut quotes = None;
+        if matches!(c.word(0).as_deref(), Some("KEEP" | "OMIT")) {
+            let keep = c.is(0, "KEEP");
+            c.at += 1;
+            if !c.eat("QUOTES") {
+                return Err(self.near(c, name));
+            }
+            if c.eat("ON") && !(c.eat("SCALAR") && c.eat("STRING")) {
+                return Err(self.near(c, name));
+            }
+            quotes = Some(if keep { "keep" } else { "omit" });
+        }
+        let conflict = quotes == Some("omit") && matches!(wrapper, Some("cond" | "uncond"));
+        if let Some(w) = wrapper {
+            pairs.push(("wrapper", str_value(w)));
+        }
+        if let Some(q) = quotes {
+            pairs.push(("quotes", str_value(q)));
+        }
+        Ok(conflict)
+    }
+
+    /// `[behavior ON EMPTY] [behavior ON ERROR]`, pushed as `empty` / `error`.
+    fn behaviors(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>) -> Result<()> {
+        let mut seen: Option<&str> = None;
+        while matches!(c.word(0).as_deref(), Some("ERROR" | "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "EMPTY" | "DEFAULT")) {
+            let start = &c.toks[c.at];
+            let first = c.word(0).unwrap_or_default();
+            c.at += 1;
+            let mut expr = None;
+            let behavior = match first.as_str() {
+                "EMPTY" if c.eat("OBJECT") => "empty_object",
+                "EMPTY" if c.eat("ARRAY") => "empty_array",
+                "EMPTY" => "empty",
+                "DEFAULT" => {
+                    let e = c.until(|c| behavior_target(c, 0));
+                    expr = Some(self.expr_arg(args, e, name)?);
+                    "default"
+                }
+                "ERROR" => "error",
+                "NULL" => "null",
+                "TRUE" => "true",
+                "FALSE" => "false",
+                _ => "unknown",
+            };
+            if !c.eat("ON") {
+                return Err(self.near(c, name));
+            }
+            let target = if seen.is_none() && c.eat("EMPTY") {
+                "empty"
+            } else if seen != Some("error") && c.eat("ERROR") {
+                "error"
+            } else {
+                return Err(self.near(c, name));
+            };
+            seen = Some(target);
+            let mut b = vec![("b", str_value(behavior)), ("at", num_value(u64::from(self.position(start))))];
+            if let Some(e) = expr {
+                b.push(("arg", e));
+            }
+            pairs.push((target, object(b)));
+        }
+        Ok(())
+    }
+
+    /// `JSON_VALUE | JSON_QUERY | JSON_EXISTS (context, path [clauses])`
+    fn query_function(&self, func: &str, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+        let mut c = Cursor { toks: inner, at: 0 };
+        let mut args = Args::default();
+        let context = c.until(|c| matches!(c.peek(), Some(Token::Comma)) || (c.is(0, "FORMAT") && c.is(1, "JSON")));
+        eat_format(&mut c);
+        if !matches!(c.peek(), Some(Token::Comma)) {
+            return Err(self.near(&c, name));
+        }
+        c.at += 1;
+        let path = c.until(starts_clause);
+        let mut pairs = vec![("fn", str_value(func)), ("at", num_value(u64::from(self.position(name))))];
+        pairs.push(("context", self.expr_arg(&mut args, context, name)?));
+        pairs.push(("path", self.expr_arg(&mut args, path, name)?));
+        pairs.push(("passing", self.passing(&mut c, &mut args, name)?));
+        if func != "JSON_EXISTS" && c.eat("RETURNING") {
+            let ty = c.until(starts_clause);
+            pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
+            if eat_format(&mut c) {
+                pairs.push(("format", Jsonb::Bool(true)));
+            }
+        }
+        if func == "JSON_QUERY" && self.wrapper_quotes(&mut c, name, &mut pairs)? {
+            let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
+            return Err(self.error_at(e, name));
+        }
+        self.behaviors(&mut c, &mut args, name, &mut pairs)?;
+        if !c.done() {
+            return Err(self.near(&c, name));
+        }
+        let call = self.call(name, object(pairs), args)?;
+        Ok(call)
+    }
+
+    fn table(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+        let mut c = Cursor { toks: inner, at: 0 };
+        let mut args = Args::default();
+        let context = c.until(|c| matches!(c.peek(), Some(Token::Comma)) || (c.is(0, "FORMAT") && c.is(1, "JSON")));
+        eat_format(&mut c);
+        if !matches!(c.peek(), Some(Token::Comma)) {
+            return Err(self.near(&c, name));
+        }
+        c.at += 1;
+        let path = c.until(|c| matches!(c.word(0).as_deref(), Some("AS" | "PASSING" | "COLUMNS")));
+        let mut pairs = vec![("fn", str_value("JSON_TABLE")), ("at", num_value(u64::from(self.position(name))))];
+        pairs.push(("context", self.expr_arg(&mut args, context, name)?));
+        pairs.push(("path", self.path_constant(path, name)?));
+        if c.eat("AS") {
+            pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
+        }
+        pairs.push(("passing", self.passing(&mut c, &mut args, name)?));
+        if !c.is(0, "COLUMNS") {
+            return Err(self.near(&c, name));
+        }
+        c.at += 1;
+        pairs.push(("columns", self.columns(&mut c, &mut args, name)?));
+        let error_at = c.at;
+        let mut tail = Vec::new();
+        if !c.done() {
+            self.behaviors(&mut c, &mut args, name, &mut tail).map_err(|e| self.top_level_error(e, inner, error_at))?;
+        }
+        if let Some((_, b)) = tail.iter().find(|(k, _)| *k == "error") {
+            let ok = matches!(b.get_key("b"), Some(Jsonb::String(s)) if matches!(s.as_str(), "empty" | "empty_array" | "error"));
+            if !ok {
+                return Err(self.top_level_error(PgError::syntax("", None), inner, error_at));
+            }
+        }
+        if !c.done() || tail.iter().any(|(k, _)| *k == "empty") {
+            return Err(self.near(&c, name));
+        }
+        pairs.extend(tail);
+        self.call(name, object(pairs), args)
+    }
+
+    fn top_level_error(&self, e: PgError, inner: &[TokenWithSpan], at: usize) -> PgError {
+        let has_on_error = inner[at.min(inner.len())..].windows(2).any(|w| word(&w[0]).as_deref() == Some("ON") && word(&w[1]).as_deref() == Some("ERROR"));
+        match inner.get(at) {
+            Some(t) if has_on_error => self.error_at(
+                PgError::syntax("invalid ON ERROR behavior", None)
+                    .with_detail("Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause."),
+                t,
+            ),
+            _ => e,
+        }
+    }
+
+    fn path_constant(&self, path: &[TokenWithSpan], name: &TokenWithSpan) -> Result<Jsonb> {
+        match path {
+            [TokenWithSpan { token: Token::SingleQuotedString(s), span }] => {
+                let at = self.src.char_pos(span.start).unwrap_or(0);
+                Ok(object(vec![("text", str_value(s)), ("at", num_value(u64::from(at)))]))
+            }
+            _ => Err(self.error_at(
+                PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "only string constants are supported in JSON_TABLE path specification"),
+                path.first().unwrap_or(name),
+            )),
+        }
+    }
+
+    fn identifier(&self, c: &mut Cursor, name: &TokenWithSpan) -> Result<String> {
+        let id = match c.peek() {
+            Some(Token::Word(w)) if w.quote_style.is_some() => w.value.clone(),
+            Some(Token::Word(w)) => w.value.to_ascii_lowercase(),
+            _ => return Err(self.near(c, name)),
+        };
+        c.at += 1;
+        Ok(id)
+    }
+
+    /// `( column, ... )` of `COLUMNS`.
+    fn columns(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan) -> Result<Jsonb> {
+        let Some(end) = matches!(c.peek(), Some(Token::LParen)).then(|| close_of(c.toks, c.at)).flatten() else {
+            return Err(self.near(c, name));
+        };
+        let body = &c.toks[c.at + 1..end];
+        c.at = end + 1;
+        let mut list = Vec::new();
+        let mut ordinality = false;
+        for item in split_commas(body) {
+            let mut c = Cursor { toks: item, at: 0 };
+            let first = item.first().unwrap_or(name);
+            let column = if c.is(0, "NESTED") && !matches!(item.get(1).map(|t| &t.token), None) && (c.is(1, "PATH") || matches!(item.get(1).map(|t| &t.token), Some(Token::SingleQuotedString(_)))) {
+                c.at += 1;
+                c.eat("PATH");
+                let path = c.until(|c| matches!(c.word(0).as_deref(), Some("AS" | "COLUMNS")));
+                let mut pairs = vec![("k", str_value("nested")), ("path", self.path_constant(path, name)?)];
+                if c.eat("AS") {
+                    pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
+                }
+                if !c.eat("COLUMNS") {
+                    return Err(self.near(&c, name));
+                }
+                pairs.push(("columns", self.columns(&mut c, args, name)?));
+                object(pairs)
+            } else {
+                let column = self.identifier(&mut c, name)?;
+                let mut pairs = vec![("name", str_value(&column)), ("at", num_value(u64::from(self.position(first))))];
+                if c.is(0, "FOR") && c.is(1, "ORDINALITY") {
+                    c.at += 2;
+                    if ordinality {
+                        return Err(self.error_at(PgError::syntax("only one FOR ORDINALITY column is allowed", None), first));
+                    }
+                    ordinality = true;
+                    pairs.push(("k", str_value("ordinality")));
+                } else {
+                    let ty = c.until(|c| starts_clause(c) || matches!(c.word(0).as_deref(), Some("PATH" | "EXISTS")));
+                    pairs.push(("type", self.type_arg(args, ty, name)?));
+                    let exists = c.eat("EXISTS");
+                    let format = !exists && eat_format(&mut c);
+                    if c.eat("PATH") {
+                        let path = c.until(starts_clause);
+                        pairs.push(("path", self.path_constant(path, name)?));
+                    }
+                    let conflict = !exists && self.wrapper_quotes(&mut c, name, &mut pairs)?;
+                    if conflict {
+                        let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
+                        return Err(self.error_at(e, first));
+                    }
+                    self.behaviors(&mut c, args, name, &mut pairs)?;
+                    pairs.push(("k", str_value(if exists { "exists" } else { "column" })));
+                    pairs.push(("format", Jsonb::Bool(format)));
+                }
+                object(pairs)
+            };
+            if !c.done() {
+                return Err(self.near(&c, name));
+            }
+            list.push(column);
+        }
+        if list.is_empty() {
+            return Err(self.near(c, name));
+        }
+        Ok(Jsonb::Array(list))
+    }
+
+    /// `JSON_ARRAY(query [FORMAT JSON] [RETURNING type [FORMAT JSON]])`
+    fn array_query(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+        let mut c = Cursor { toks: inner, at: 0 };
+        let query = c.until(|c| c.is(0, "RETURNING") || (c.is(0, "FORMAT") && c.is(1, "JSON")));
+        eat_format(&mut c);
+        let mut args = Args::default();
+        let mut array = vec![keyword("ARRAY", name), synth(Token::LParen, name)];
+        array.extend_from_slice(query);
+        array.push(synth(Token::RParen, name));
+        let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
+        pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
+        if c.eat("RETURNING") {
+            let ty = c.until(|c| c.is(0, "FORMAT") && c.is(1, "JSON"));
+            pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
+            eat_format(&mut c);
+        }
+        if !c.done() {
+            return Err(self.near(&c, name));
+        }
+        self.call(name, object(pairs), args)
+    }
+
+    /// `JSON(x [FORMAT JSON] [WITH|WITHOUT UNIQUE [KEYS]])`; `None` leaves a plain `json(x)` alone.
+    fn constructor(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Option<Vec<TokenWithSpan>>> {
+        let mut c = Cursor { toks: inner, at: 0 };
+        let clause = |c: &Cursor| (c.is(0, "FORMAT") && c.is(1, "JSON")) || (matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE"));
+        let value = c.until(clause);
+        if c.done() {
+            return Ok(None);
+        }
+        eat_format(&mut c);
+        let mut unique = false;
+        if matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE") {
+            unique = c.is(0, "WITH");
+            c.at += 2;
+            c.eat("KEYS");
+        }
+        if !c.done() {
+            return Err(self.near(&c, name));
+        }
+        let mut out = if unique { vec![quoted(JSON_CTOR_UNIQUE_MARKER, name)] } else { vec![name.clone()] };
+        out.push(synth(Token::LParen, name));
+        out.extend_from_slice(value);
+        out.push(synth(Token::RParen, name));
+        Ok(Some(out))
+    }
+}
+
+/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `value::json`.
+fn format_as_cast(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut c = Cursor { toks, at: 0 };
+    while let Some(t) = toks.get(c.at) {
+        // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
+        let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
+        if eat_format(&mut c) {
+            if !after_returning {
+                out.push(synth(Token::DoubleColon, t));
+                out.push(keyword("JSON", t));
+            }
+            continue;
+        }
+        out.push(t.clone());
+        c.at += 1;
+    }
+    out
+}
+
+/// `IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` at the start of `toks`:
+/// the marker identifier and the number of tokens consumed.
+fn is_json(toks: &[TokenWithSpan]) -> Option<(String, usize)> {
+    let mut c = Cursor { toks, at: 1 };
+    let negated = c.eat("NOT");
+    if !c.eat("JSON") {
+        return None;
+    }
+    let kind = match c.word(0).as_deref() {
+        Some(k @ ("VALUE" | "SCALAR" | "ARRAY" | "OBJECT")) => {
+            c.at += 1;
+            k.to_string()
+        }
+        _ => "VALUE".to_string(),
+    };
+    let mut unique = false;
+    if matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE") {
+        unique = c.is(0, "WITH");
+        c.at += 2;
+        c.eat("KEYS");
+    }
+    Some((format!("{IS_JSON_MARKER} {} {kind} {}", u8::from(negated), u8::from(unique)), c.at))
+}

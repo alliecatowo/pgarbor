@@ -621,6 +621,60 @@ fn array_to_json_pretty_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// SQL/JSON constructors (JSON_OBJECT, JSON_ARRAY)
+// ---------------------------------------------------------------------------------------------
+
+/// `JSON_OBJECT(k : v, ..)` (`object`, `args` alternate keys and values) or `JSON_ARRAY(v, ..)`.
+/// `absent` drops NULL values; `unique` rejects duplicate keys, including those of dropped values.
+pub fn sql_json_constructor(
+    args: &[Datum],
+    ctx: &FuncCtx,
+    object: bool,
+    absent: bool,
+    unique: bool,
+    jsonb: bool,
+) -> Result<Datum> {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
+    if object {
+        let mut seen = std::collections::HashSet::new();
+        for (p, kv) in args.chunks_exact(2).enumerate() {
+            let [k, v] = kv else { continue };
+            if k.is_null() {
+                return Err(null_key_error());
+            }
+            if unique {
+                let key = key_text(k, ctx.arg_type(2 * p), ctx)?;
+                if !seen.insert(key.clone()) {
+                    return Err(PgError::new(
+                        SqlState(*b"22030"),
+                        format!("duplicate JSON object key value: {}", parse::escape_json(&key)),
+                    ));
+                }
+            }
+            if !(absent && v.is_null()) {
+                kept.extend([k.clone(), v.clone()]);
+                types.extend([ctx.arg_type(2 * p), ctx.arg_type(2 * p + 1)]);
+            }
+        }
+    } else {
+        for (i, v) in args.iter().enumerate() {
+            if !(absent && v.is_null()) {
+                kept.push(v.clone());
+                types.push(ctx.arg_type(i));
+            }
+        }
+    }
+    let inner = ctx.with_types(&types, ctx.result_type);
+    match (object, jsonb) {
+        (true, false) => json_build_object_fn(&kept, &inner),
+        (true, true) => jsonb_build_object_fn(&kept, &inner),
+        (false, false) => json_build_array_fn(&kept, &inner),
+        (false, true) => jsonb_build_array_fn(&kept, &inner),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // json_build_* / jsonb_build_*
 // ---------------------------------------------------------------------------------------------
 

@@ -33,6 +33,7 @@ use super::expr::bind_arg;
 use super::expr_func::bind_function_call;
 use super::types;
 use crate::diag;
+use crate::ir::JsonCtorExpr;
 use crate::ir::{BoundExpr, CoercionForm};
 use crate::parser::JSON_UNIQUE_KEYS_MARKER;
 
@@ -147,6 +148,12 @@ fn unknown_as_text(e: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
 
 /// If `f` is an SQL/JSON constructor call (module docs), bind it and return the result.
 pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    if let Some(e) = super::expr_sqljson::bind_call(b, f, ec)? {
+        return Ok(Some(e));
+    }
+    if is_unique_json_ctor(f) {
+        return bind_unique_ctor(b, f, ec).map(Some);
+    }
     let Some((name, unique)) = call_name(f) else {
         return Ok(None);
     };
@@ -157,7 +164,11 @@ pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Resul
     let rewrite = match name.as_str() {
         "json_arrayagg" => rewrite_arrayagg(f, pos)?,
         "json_objectagg" => rewrite_objectagg(f, unique, pos)?,
-        "json_object" => rewrite_object(f, unique, pos)?,
+        "json_object" => match bind_checked_object(b, f, unique, ec)? {
+            Some(e) => return Ok(Some(e)),
+            None => rewrite_object(f, unique, pos)?,
+        },
+        "json_array" => return bind_array(b, f, pos, ec).map(Some),
         "json_serialize" => return bind_serialize(b, f, pos, ec).map(Some),
         "json_scalar" => rewrite_scalar(b, f)?,
         _ => None,
@@ -166,6 +177,74 @@ pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Resul
         Some(g) => bind_function_call(b, &g, ec).map(Some),
         None => Ok(None),
     }
+}
+
+fn is_unique_json_ctor(f: &Function) -> bool {
+    matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value == crate::parser_sqljson::JSON_CTOR_UNIQUE_MARKER)
+}
+
+/// `JSON(x WITH UNIQUE KEYS)`
+fn bind_unique_ctor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundExpr> {
+    let Some([FunctionArg::Unnamed(FunctionArgExpr::Expr(e))]) = argument_list(f).map(|l| l.args.as_slice()) else {
+        return Err(diag::syntax("syntax error", b.src.pos_of_span(name_span(f))));
+    };
+    let arg = bind_arg(b, e, ec)?;
+    let value = coerce::coerce_strict(b, &arg, TypeId::of(oids::JSON), CastContext::Explicit, CoercionForm::Implicit)?;
+    let ctor = JsonCtorExpr { args: vec![value], object: false, from_array: false, absent_on_null: false, unique_keys: true };
+    super::expr_sqljson::finish_ctor(b, ctor, TypeId::of(oids::JSON))
+}
+
+fn returning_type(b: &mut Binder, returning: Option<&DataType>, pos: Option<u32>) -> Result<TypeId> {
+    match returning {
+        None => Ok(TypeId::of(oids::JSON)),
+        Some(dt) => Ok(types::resolve_data_type(b, dt, pos)?.id),
+    }
+}
+
+/// `JSON_OBJECT` with `ABSENT ON NULL` or `WITH UNIQUE KEYS`; `None` for the plain form.
+fn bind_checked_object(b: &mut Binder, f: &Function, unique: bool, ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    let Some(list) = argument_list(f) else { return Ok(None) };
+    let (absent, returning, rest) = split_clauses(list);
+    let absent = absent.unwrap_or(false);
+    if !(absent || unique) || !rest.is_empty() {
+        return Ok(None);
+    }
+    let pos = b.src.pos_of_span(name_span(f));
+    let mut args = Vec::with_capacity(list.args.len() * 2);
+    for a in &list.args {
+        let Some((k, v)) = key_value(a) else { return Err(diag::syntax("syntax error", pos)) };
+        for e in [k, v] {
+            let arg = bind_arg(b, e, ec)?;
+            args.push(coerce::resolve_unknown_output(b, &arg)?);
+        }
+    }
+    let returning = returning_type(b, returning, pos)?;
+    let ctor = JsonCtorExpr { args, object: true, from_array: false, absent_on_null: absent, unique_keys: unique };
+    super::expr_sqljson::finish_ctor(b, ctor, returning).map(Some)
+}
+
+/// `JSON_ARRAY(v, .. [NULL|ABSENT ON NULL] [RETURNING t])`
+fn bind_array(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    let Some(list) = argument_list(f) else { return Err(diag::syntax("syntax error", pos)) };
+    let (absent, returning, rest) = split_clauses(list);
+    if !rest.is_empty() || list.duplicate_treatment.is_some() {
+        return Err(diag::syntax("syntax error", pos));
+    }
+    let mut args = Vec::with_capacity(list.args.len());
+    for a in &list.args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a else { return Err(diag::syntax("syntax error", pos)) };
+        let arg = bind_arg(b, e, ec)?;
+        args.push(coerce::resolve_unknown_output(b, &arg)?);
+    }
+    let returning = returning_type(b, returning, pos)?;
+    let ctor = JsonCtorExpr {
+        args,
+        object: false,
+        from_array: false,
+        absent_on_null: absent.unwrap_or(true),
+        unique_keys: false,
+    };
+    super::expr_sqljson::finish_ctor(b, ctor, returning)
 }
 
 /// `JSON_SCALAR(v)` is `to_json(v)` (NULL in, NULL out). `JSON_SCALAR()` is a syntax error at the `)`.

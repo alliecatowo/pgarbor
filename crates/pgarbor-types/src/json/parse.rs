@@ -75,6 +75,25 @@ pub fn parse_json_value(s: &str) -> Result<JsonValue> {
     run::<ValueBuilder>(s)
 }
 
+/// Whether any object in the value repeats a key.
+pub fn has_duplicate_keys(v: &JsonValue) -> bool {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            JsonValue::Array(items) => stack.extend(items),
+            JsonValue::Object(pairs) => {
+                let mut seen = std::collections::HashSet::new();
+                if !pairs.iter().all(|(k, _)| seen.insert(k.as_str())) {
+                    return true;
+                }
+                stack.extend(pairs.iter().map(|(_, v)| v));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Escape a string as a JSON string literal including quotes (PG `escape_json`):
 /// `"` → `\"`, `\` → `\\`, \b \f \n \r \t, other chars < 0x20 → `\u00XX` (lowercase hex), rest raw.
 pub fn escape_json(s: &str) -> String {
