@@ -182,7 +182,15 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 return bind_derived(b, subquery, true, alias.as_ref());
             }
             let (base, saved) = hide_earlier_items(b)?;
+            let hint_base = b.lateral_hint_items.len();
+            if !*lateral {
+                let level = b.scopes.len() - 1;
+                b.lateral_hint_items.extend(saved.iter().enumerate().filter_map(|(offset, &(only, ok))| {
+                    (!only || ok).then_some((level, base + offset))
+                }));
+            }
             let result = bind_derived(b, subquery, false, alias.as_ref());
+            b.lateral_hint_items.truncate(hint_base);
             for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
                 item.lateral_only = only;
                 item.lateral_ok = ok;
@@ -950,6 +958,33 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lateral_hint_requires_an_eligible_from_reference() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+        for (sql, expect_hint) in [
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT a.x) b", true),
+            ("SELECT * FROM (SELECT 1 AS x) a JOIN (SELECT a.*) b ON true", true),
+            ("SELECT * FROM (SELECT 1 AS x) a RIGHT JOIN (SELECT a.x) b ON true", false),
+            ("SELECT * FROM (SELECT 1 AS x) a FULL JOIN LATERAL (SELECT a.x) b ON true", false),
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT missing.x) b", false),
+            ("SELECT * FROM pg_catalog.pg_class, (SELECT wrong.pg_class.oid) b", false),
+            ("SELECT * FROM pg_catalog.pg_class AS a, (SELECT pg_class.oid) b", false),
+            ("SELECT * FROM (SELECT 1 AS x) a, (SELECT 2 AS y) b JOIN (SELECT 3 AS z) c ON a.x = c.z", false),
+        ] {
+            let raw = crate::parser::parse(sql).expect("parse");
+            let Err(error) = crate::binder::bind(&raw[0], &ctx) else {
+                panic!("{sql} must fail to bind");
+            };
+            let hint = "To reference that table, you must mark this subquery with LATERAL.";
+            assert_eq!(error.hint.as_deref() == Some(hint), expect_hint, "{sql}: {error:?}");
+            if expect_hint {
+                assert_eq!(error.sqlstate, SqlState::UNDEFINED_TABLE);
+                assert_eq!(error.message, "invalid reference to FROM-clause entry for table \"a\"");
+            }
         }
     }
 
