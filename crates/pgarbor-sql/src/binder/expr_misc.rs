@@ -99,7 +99,10 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         arm_results.push(bind_arg(b, &cw.result, ec)?);
     }
     let has_else = else_result.is_some();
-    let else_arg = else_result.map(|el| bind_arg(b, el, ec)).transpose()?;
+    let else_arg = match else_result {
+        Some(el) => Some(bind_arg(b, el, ec)?),
+        None => None,
+    };
     let mut results = Vec::with_capacity(arm_results.len() + 1);
     if let Some(el) = else_arg { results.push(el); }
     results.extend(arm_results);
