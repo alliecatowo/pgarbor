@@ -22,6 +22,8 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 #[path = "parser_ext.rs"]
 mod ext;
+#[path = "parser_routine.rs"]
+pub mod routine;
 
 use crate::diag;
 use crate::extra_stmt::{

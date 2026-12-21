@@ -62,6 +62,7 @@ use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
+use crate::extra_stmt::RoutineBody;
 use crate::classify;
 use crate::diag;
 use crate::extra_stmt::ExtraStatement;
@@ -175,6 +176,17 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     parse_ranges(src, &tokens, split_statements(&tokens))
 }
 
+/// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
+/// written by `deparse_routine_body`), ready to bind.
+pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    Ok(match crate::parser_extra::routine::routine_body(&tokens, &src)? {
+        RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
+        RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+    })
+}
+
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
@@ -203,7 +215,7 @@ fn parse_ranges(
         .collect()
 }
 
-fn stage_statement(
+pub(crate) fn stage_statement(
     src: &SourceMap,
     tokens: &[TokenWithSpan],
     start: usize,
@@ -256,6 +268,10 @@ fn stage_statement(
     }
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
+    } else if parser_extra::routine::is_create_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
+    } else if parser_extra::routine::is_alter_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_alter_routine(toks, src)?)
     } else if parser_extra::is_extra_statement(&toks)? {
         Parsed::Extra(parser_extra::parse_extra(toks, src)?)
     } else {
@@ -313,14 +329,14 @@ fn stage_statement(
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
 /// is reported before any "unsupported" error, as PostgreSQL's grammar phase does).
-struct Staged {
-    parsed: Parsed,
+pub(crate) struct Staged {
+    pub(crate) parsed: Parsed,
     identity_groups: Vec<IdentityGroup>,
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
-    overriding: Option<crate::ir::stmt::Overriding>,
-    text: String,
-    byte_start: usize,
+    pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    pub(crate) text: String,
+    pub(crate) byte_start: usize,
     byte_end: usize,
     pos: u32,
     first_text: String,
@@ -994,7 +1010,7 @@ pub const PCT_TYPE_MARKER: &str = "\0pgarbor pct type ";
 
 /// `CREATE FUNCTION|PROCEDURE` parameter and return types written `name.name[.name]%TYPE`: see
 /// [`PCT_TYPE_MARKER`]. Unquoted parts are lower-cased like identifiers; quoted parts keep their text.
-fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {

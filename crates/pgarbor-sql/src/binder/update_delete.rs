@@ -211,6 +211,9 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let returning = bind_returning(b, u.returning.as_deref())?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let mut upd = BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning };
+    if b.storing_definition {
+        return Ok(BoundStatement::Update(Box::new(upd)));
+    }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         super::view_dml::rewrite_update(b, &mut upd)?;
     } else {
@@ -232,6 +235,9 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     let returning = bind_returning(b, d.returning.as_deref())?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning };
+    if b.storing_definition {
+        return Ok(BoundStatement::Delete(Box::new(del)));
+    }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         super::view_dml::rewrite_delete(b, &mut del)?;
     } else {

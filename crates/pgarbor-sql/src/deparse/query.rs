@@ -139,10 +139,14 @@ use pgarbor_types::TypeId;
 use super::expr::deparse_expr;
 use super::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
+
+#[path = "dml.rs"]
+mod dml;
+pub use dml::{deparse_routine_body, statement_dependencies};
 
 /// `PRETTYINDENT_STD` (ruleutils.c): indentation step of the pretty printer.
 const PRETTYINDENT_STD: i32 = 8;
@@ -168,6 +172,10 @@ struct ScopeNamer<'a> {
     /// Qualify columns with the refname (PG `varprefix`).
     qualify: bool,
     transparent: bool,
+    /// This level has a range table in PostgreSQL's query tree (decides how routine parameters print).
+    has_range_table: bool,
+    /// Range-table index of the `merge_action()` pseudo entry of a MERGE, else 0.
+    merge_action_rt: u32,
 }
 
 impl ScopeNamer<'_> {
@@ -197,6 +205,9 @@ impl ColumnNamer for ScopeNamer<'_> {
                 ..*col
             };
             return self.outer?.column(&up);
+        }
+        if self.merge_action_rt != 0 && col.rt_index == self.merge_action_rt {
+            return Some("MERGE_ACTION()".to_string());
         }
         let idx = (col.rt_index as usize).checked_sub(1)?;
         if col.attnum <= 0 {
@@ -228,6 +239,9 @@ impl ColumnNamer for ScopeNamer<'_> {
     }
     fn outer_ref(&self, _outer: &OuterRef) -> Option<String> {
         None
+    }
+    fn param(&self, n: u32, qualified: bool) -> Option<String> {
+        self.outer?.param(n, qualified || self.has_range_table)
     }
 }
 
@@ -377,6 +391,8 @@ struct Printer<'e> {
     cte_stack: Vec<Vec<String>>,
     /// Enclosing refnames of the current query level (the `enclosing` list of `query_def`).
     cur_enc: Vec<String>,
+    /// The next select list belongs to a routine's `RETURN expr` (PG `Query.isReturn`).
+    is_return: bool,
 }
 
 impl<'e> Printer<'e> {
@@ -393,6 +409,7 @@ impl<'e> Printer<'e> {
             buf: String::new(),
             cte_stack: Vec::new(),
             cur_enc: Vec::new(),
+            is_return: false,
         }
     }
 
@@ -573,6 +590,8 @@ impl<'e> Printer<'e> {
             cols,
             qualify: nested || rt_size != 1,
             transparent,
+            has_range_table: rt_size > 0,
+            merge_action_rt: 0,
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -595,7 +614,7 @@ impl<'e> Printer<'e> {
         col_names_visible: bool,
     ) -> Result<()> {
         let scope_dyn: &dyn ColumnNamer = scope;
-        self.with_clause(q, Some(scope_dyn), enc)?;
+        self.with_items(&q.ctes, Some(scope_dyn), enc)?;
         match &q.body {
             QueryBody::Select(sel) => {
                 self.basic_select(sel, scope, enc, result_names, col_names_visible)?;
@@ -617,26 +636,26 @@ impl<'e> Printer<'e> {
     }
 
     /// `get_with_clause`.
-    fn with_clause(
+    fn with_items(
         &mut self,
-        q: &BoundQuery,
+        ctes: &[BoundCte],
         outer: Option<&dyn ColumnNamer>,
         enc: &[String],
     ) -> Result<()> {
-        if q.ctes.is_empty() {
+        if ctes.is_empty() {
             return Ok(());
         }
         if self.pretty {
             self.level += PRETTYINDENT_STD;
             self.buf.push(' ');
         }
-        let recursive = q.ctes.iter().any(|c| c.recursive);
+        let recursive = ctes.iter().any(|c| c.recursive);
         let mut sep = if recursive {
             "WITH RECURSIVE "
         } else {
             "WITH "
         };
-        for cte in &q.ctes {
+        for cte in ctes {
             self.buf.push_str(sep);
             let qname = quote_identifier(&cte.name)?;
             self.buf.push_str(&qname);
@@ -667,11 +686,7 @@ impl<'e> Printer<'e> {
             }
             match &cte.body {
                 CteBody::Query(bq) => self.query_def(bq, outer, enc, true, None, true)?,
-                CteBody::Modify(_) => {
-                    return Err(PgError::internal(
-                        "data-modifying WITH item cannot appear in a query definition",
-                    ));
-                }
+                CteBody::Modify(stmt) => self.statement(stmt, outer, enc)?,
             }
             if self.pretty {
                 self.keyword("", 0, 0, 0);
@@ -701,7 +716,8 @@ impl<'e> Printer<'e> {
             self.level += PRETTYINDENT_STD;
             self.buf.push(' ');
         }
-        self.buf.push_str("SELECT");
+        let is_return = std::mem::take(&mut self.is_return);
+        self.buf.push_str(if is_return { "RETURN" } else { "SELECT" });
         match &sel.distinct {
             DistinctSpec::None => {}
             DistinctSpec::All => self.buf.push_str(" DISTINCT"),
@@ -717,8 +733,15 @@ impl<'e> Printer<'e> {
                 self.buf.push(')');
             }
         }
+        if let (true, [tle]) = (is_return, sel.target_list.as_slice()) {
+            // The value of `RETURN expr` has no name, so it never gets an alias.
+            let (text, _) = self.target_text(sel, scope, &tle.expr, col_names_visible)?;
+            self.buf.push(' ');
+            self.buf.push_str(&text);
+            return Ok(());
+        }
         self.target_list(sel, scope, result_names, col_names_visible)?;
-        self.from_clause(sel, scope, enc)?;
+        self.from_clause(" FROM ", sel, scope, enc)?;
         if let Some(w) = &sel.where_ {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
             let t = self.expr(scope, w)?;
@@ -813,6 +836,7 @@ impl<'e> Printer<'e> {
     /// `get_from_clause`.
     fn from_clause(
         &mut self,
+        prefix: &str,
         sel: &BoundSelect,
         scope: &ScopeNamer<'_>,
         enc: &[String],
@@ -820,7 +844,7 @@ impl<'e> Printer<'e> {
         if sel.from.is_empty() {
             return Ok(());
         }
-        self.keyword(" FROM ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+        self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         for (i, item) in sel.from.iter().enumerate() {
             if i > 0 {
                 self.buf.push_str(", ");
@@ -1482,14 +1506,7 @@ fn collect_query_parts<'q>(
         }
     }
     for cte in &q.ctes {
-        match &cte.body {
-            CteBody::Query(bq) => collect_query(bq, stack, d)?,
-            CteBody::Modify(_) => {
-                return Err(PgError::internal(
-                    "data-modifying WITH item cannot appear in a query definition",
-                ));
-            }
-        }
+        collect_cte(cte, stack, d)?;
     }
     if let Some(l) = &q.limit {
         collect_expr(l, stack, d)?;
@@ -1500,28 +1517,36 @@ fn collect_query_parts<'q>(
     Ok(())
 }
 
+fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
+    match &cte.body {
+        CteBody::Query(bq) => collect_query(bq, stack, d),
+        CteBody::Modify(stmt) => dml::collect_statement(stmt, stack, d),
+    }
+}
+
+fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
+    match &entry.kind {
+        RangeKind::Relation { oid, .. } => {
+            // Pinned (pre-16384) catalog relations are never recorded, as in PG's pg_depend.
+            if *oid >= FIRST_NORMAL_OBJECT_ID {
+                d.add(ObjAddr::new(ObjClass::Relation, *oid));
+            }
+            Ok(())
+        }
+        RangeKind::Subquery { query } => collect_query(query, stack, d),
+        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
+        RangeKind::Values { values } => collect_values(values, stack, d),
+        RangeKind::Cte { .. } => Ok(()),
+    }
+}
+
 fn collect_select<'q>(
     s: &'q BoundSelect,
     stack: &mut Vec<&'q [RangeEntry]>,
     d: &mut DepCollector,
 ) -> Result<()> {
     for entry in &s.range_table {
-        match &entry.kind {
-            RangeKind::Relation { oid, .. } => {
-                // Pinned (pre-16384) catalog relations are never recorded, as in PG's pg_depend.
-                if *oid >= FIRST_NORMAL_OBJECT_ID {
-                    d.add(ObjAddr::new(ObjClass::Relation, *oid));
-                }
-            }
-            RangeKind::Subquery { query } => collect_query(query, stack, d)?,
-            RangeKind::Function { funcs, .. } => {
-                for f in funcs {
-                    collect_expr(&f.expr, stack, d)?;
-                }
-            }
-            RangeKind::Values { values } => collect_values(values, stack, d)?,
-            RangeKind::Cte { .. } => {}
-        }
+        collect_range_entry(entry, stack, d)?;
     }
     for item in &s.from {
         collect_from(item, stack, d)?;

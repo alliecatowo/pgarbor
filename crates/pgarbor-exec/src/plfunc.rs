@@ -408,10 +408,11 @@ pub fn call_sql_function(
     result_type: TypeId,
     want_set: bool,
 ) -> Result<CallOutput> {
-    if f.sql_body.is_some() && f.body.trim().is_empty() {
-        return Err(PgError::unimplemented("EXE-06", "SQL-standard function bodies (BEGIN ATOMIC / RETURN)"));
+    let stmts = match &f.sql_body {
+        Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
+        None => spi::parse(&f.body),
     }
-    let stmts = spi::parse(&f.body).map_err(|e| sql_fn_context(e, f, 0, None))?;
+    .map_err(|e| sql_fn_context(e, f, 0, None))?;
     let inline = inlinable(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });

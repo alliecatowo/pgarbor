@@ -320,8 +320,13 @@ fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
         ExprKind::Param(n) => {
-            out.push('$');
-            out.push_str(&n.to_string());
+            match ctx.namer.param(*n, false) {
+                Some(text) => out.push_str(&text),
+                None => {
+                    out.push('$');
+                    out.push_str(&n.to_string());
+                }
+            }
             Ok(())
         }
         ExprKind::Column(c) => push_named(out, ctx.namer.column(c)),
