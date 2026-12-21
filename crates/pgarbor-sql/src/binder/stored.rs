@@ -33,8 +33,11 @@
 //! (`StoreRelCheck`, `StoreAttrDefault`), `src/backend/parser/parse_expr.c`.
 use pgarbor_catalog::model::common::ObjClass;
 use pgarbor_catalog::model::{GeneratedKind, RelKind};
-use pgarbor_catalog::{ObjectAddress, StoredExpr};
+use pgarbor_catalog::{ObjectAddress, StoredCast, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_types::cast::{CastPlan, CastStep};
+use pgarbor_types::catalog_data::{builtin_cast, CastContext, CastMethod};
+use pgarbor_types::registry::{base_type, type_category};
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::ast::Expr;
@@ -52,8 +55,9 @@ use crate::parser::parse_expr_text;
 /// `TableExpr` scope over the relation's columns (`from::relation_range_entry`), parses and binds the
 /// text with `ec`, pops the scope. The caller applies the final coercion to the column type
 /// (`coerce::coerce_assignment`).
-pub fn bind_stored_expr(b: &mut Binder, sql: &str, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
-    with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, sql, ec))
+pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
+    let _casts = b.env.enter_stored_casts(&stored.casts);
+    with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
 
 /// Bind an already parsed user expression (ON CONFLICT inference elements) in the scope of relation
@@ -100,19 +104,19 @@ fn with_relation_scope<T>(b: &mut Binder, rel_oid: Oid, f: impl FnOnce(&mut Bind
 /// a table expression scope, which is where the generation expressions themselves are bound.
 pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> Result<Vec<(usize, BoundExpr)>> {
     let env = b.env;
-    let virtual_cols: Vec<(usize, String, TypeId, String)> = match env.snapshot().relation(rel_oid) {
+    let virtual_cols: Vec<(usize, String, TypeId, StoredExpr)> = match env.snapshot().relation(rel_oid) {
         Some(rel) => rel
             .columns
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.dropped && c.generated == Some(GeneratedKind::Virtual))
-            .filter_map(|(slot, c)| c.default.as_ref().map(|d| (slot, c.name.clone(), c.type_id, d.expr.sql.clone())))
+            .filter_map(|(slot, c)| c.default.as_ref().map(|d| (slot, c.name.clone(), c.type_id, d.expr.clone())))
             .collect(),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(virtual_cols.len());
-    for (slot, name, ty, sql) in virtual_cols {
-        let bound = bind_stored_expr(b, &sql, rel_oid, ExprCtx::generated())?;
+    for (slot, name, ty, stored) in virtual_cols {
+        let bound = bind_stored_expr(b, &stored, rel_oid, ExprCtx::generated())?;
         let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &name, ty)?;
         let relocated = coerced.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
             if let ExprKind::Column(c) = &mut e.kind {
@@ -157,7 +161,52 @@ pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_
     };
     let sql = deparse_expr(&ctx, bound)?;
     let depends_on = collect_dependencies(b, bound, table)?;
-    Ok(StoredExpr { sql, bound: None, depends_on })
+    let mut casts = Vec::new();
+    bound.walk(&mut |e: &BoundExpr| {
+        if let ExprKind::Cast(c) = &e.kind {
+            record_casts(b.env, &c.plan, &mut casts);
+        }
+        true
+    });
+    Ok(StoredExpr { sql, bound: None, depends_on, casts })
+}
+
+/// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a
+/// built-in `pg_cast` row (`StoredExpr::casts`).
+pub fn record_casts(env: &dyn TypeEnv, plan: &CastPlan, out: &mut Vec<StoredCast>) {
+    plan.for_each_step(&mut |p, step| {
+        let source = base_type(env, p.from.oid);
+        let target = base_type(env, p.to.oid);
+        if source == target || builtin_cast(source, target).is_some() {
+            return;
+        }
+        let row = match (env.user_cast(source, target), step) {
+            (Some(c), _) => StoredCast {
+                source,
+                target,
+                func: c.func,
+                context: match c.context {
+                    CastContext::Implicit => b'i',
+                    CastContext::Assignment => b'a',
+                    CastContext::Explicit => b'e',
+                },
+                method: match c.method {
+                    CastMethod::Function => b'f',
+                    CastMethod::Binary => b'b',
+                    CastMethod::InOut => b'i',
+                },
+            },
+            // The automatic conversion through text: an assignment cast to string types only.
+            (None, CastStep::ViaIo { .. }) => {
+                let context = if type_category(env, target) == b'S' { b'a' } else { b'e' };
+                StoredCast { source, target, func: 0, context, method: b'i' }
+            }
+            _ => return,
+        };
+        if !out.contains(&row) {
+            out.push(row);
+        }
+    });
 }
 
 /// PG records no dependency on a `regrole` constant (`find_expr_references_walker` in dependency.c
@@ -361,6 +410,11 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) {
         ExprKind::FuncCall(f) => {
             if user(f.func) {
                 push_dep(out, ObjectAddress::proc(f.func));
+            }
+        }
+        ExprKind::Cast(c) => {
+            for func in c.plan.user_functions() {
+                push_dep(out, ObjectAddress::proc(func));
             }
         }
         ExprKind::Collate(c) => {

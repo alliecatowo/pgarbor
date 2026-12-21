@@ -50,7 +50,7 @@
 //!   with the same 0A000 SQLSTATE as INSERT; the spec names only the INSERT text.
 use pgarbor_catalog::model::{Column, ConstraintKind, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
-use pgarbor_catalog::Relation;
+use pgarbor_catalog::{Relation, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -187,7 +187,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         }
         match (c.generated, c.default.as_ref()) {
             (Some(kind), Some(def)) => {
-                let bound = bind_stored_expr(b, &def.expr.sql, rel.oid, ExprCtx::generated())?;
+                let bound = bind_stored_expr(b, &def.expr, rel.oid, ExprCtx::generated())?;
                 let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
                 tc.generated = Some((kind, coerced));
             }
@@ -212,7 +212,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
             Some(st) => st,
             None => continue,
         };
-        let bound = bind_stored_expr(b, &st.sql, rel.oid, ExprCtx::check())?;
+        let bound = bind_stored_expr(b, st, rel.oid, ExprCtx::check())?;
         let expr = if bound.ty.oid == oids::BOOL {
             bound
         } else {
@@ -290,14 +290,14 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
     }
     // A column without its own default takes its domain's default (PG `build_column_default` ->
     // `get_typdefault`); the domain CHECKs then apply through the assignment coercion.
-    let stored_sql = match c.default.as_ref() {
-        Some(def) => def.expr.sql.clone(),
-        None => match domain_default_sql(b, c.type_id.oid) {
-            Some(sql) => sql,
+    let stored = match c.default.as_ref() {
+        Some(def) => def.expr.clone(),
+        None => match domain_default(b, c.type_id.oid) {
+            Some(stored) => stored,
             None => return Ok(None),
         },
     };
-    let bound = bind_stored_expr(b, &stored_sql, rel.oid, ExprCtx::column_default())?;
+    let bound = bind_stored_expr(b, &stored, rel.oid, ExprCtx::column_default())?;
     let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
     // PG stores no pg_attrdef row for a bare NULL constant, so `SET DEFAULT NULL` on a view column
     // leaves the base table's default in effect.
@@ -308,12 +308,12 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
 }
 
 /// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default_sql(b: &Binder, ty: Oid) -> Option<String> {
+fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
     let snap = b.env.snapshot();
     let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
     let obj = snap.type_obj(t)?;
     match &obj.def {
-        TypeDef::Domain { default: Some(d), .. } => Some(d.sql.clone()),
+        TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
         _ => None,
     }
 }
