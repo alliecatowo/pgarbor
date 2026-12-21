@@ -6,7 +6,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use super::expr::{expr, simple_quote_literal, type_display_name};
 use super::DeparseCtx;
 use crate::ir::{
-    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonTableColumn, JsonTableExpr,
+    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr,
     JsonTableLevel, JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 
@@ -126,16 +126,15 @@ pub(super) fn is_json(ctx: &DeparseCtx, e: &IsJsonExpr, out: &mut String) -> Res
 }
 
 pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &mut String) -> Result<()> {
-    if !e.object && !e.from_array && e.unique_keys {
-        out.push_str("JSON(");
-        if let Some(a) = e.args.first() {
-            expr(ctx, a, out)?;
-        }
-        out.push_str(" WITH UNIQUE KEYS)");
-        return Ok(());
-    }
-    out.push_str(if e.object { "JSON_OBJECT(" } else { "JSON_ARRAY(" });
-    if e.from_array {
+    let (head, tail) = match e.kind {
+        JsonCtorKind::Object => ("JSON_OBJECT(", ""),
+        JsonCtorKind::Array | JsonCtorKind::ArrayQuery => ("JSON_ARRAY(", ""),
+        JsonCtorKind::UniqueKeys => ("JSON(", " WITH UNIQUE KEYS)"),
+        JsonCtorKind::Encode => ("JSON_SERIALIZE(", " RETURNING bytea)"),
+        JsonCtorKind::Decode => ("JSON(", ")"),
+    };
+    out.push_str(head);
+    if e.kind == JsonCtorKind::ArrayQuery {
         let mut array = String::new();
         if let Some(a) = e.args.first() {
             expr(ctx, a, &mut array)?;
@@ -145,19 +144,23 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
     } else {
         for (i, a) in e.args.iter().enumerate() {
             if i > 0 {
-                out.push_str(if e.object && i % 2 == 1 { " : " } else { ", " });
+                out.push_str(if e.kind == JsonCtorKind::Object && i % 2 == 1 { " : " } else { ", " });
             }
             expr(ctx, a, out)?;
         }
-        if e.object && e.absent_on_null {
-            out.push_str(" ABSENT ON NULL");
-        }
-        if !e.object && !e.absent_on_null {
-            out.push_str(" NULL ON NULL");
-        }
-        if e.object && e.unique_keys {
-            out.push_str(" WITH UNIQUE KEYS");
-        }
+    }
+    if !tail.is_empty() {
+        out.push_str(tail);
+        return Ok(());
+    }
+    if e.kind == JsonCtorKind::Object && e.absent_on_null {
+        out.push_str(" ABSENT ON NULL");
+    }
+    if e.kind == JsonCtorKind::Array && !e.absent_on_null {
+        out.push_str(" NULL ON NULL");
+    }
+    if e.kind == JsonCtorKind::Object && e.unique_keys {
+        out.push_str(" WITH UNIQUE KEYS");
     }
     out.push_str(" RETURNING ");
     out.push_str(&type_display_name(ctx, ty)?);

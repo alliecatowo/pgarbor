@@ -641,7 +641,11 @@ pub fn sql_json_constructor(
         for (p, kv) in args.chunks_exact(2).enumerate() {
             let [k, v] = kv else { continue };
             if k.is_null() {
-                return Err(null_key_error());
+                return Err(if jsonb {
+                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("argument {}: key must not be null", 2 * p + 1))
+                } else {
+                    null_key_error()
+                });
             }
             if unique {
                 let key = key_text(k, ctx.arg_type(2 * p), ctx)?;

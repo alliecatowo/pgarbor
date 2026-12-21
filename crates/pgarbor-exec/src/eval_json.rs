@@ -2,7 +2,7 @@
 //! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{
-    BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonTableColumn, JsonTableExpr, JsonTableLevel,
+    BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 use pgarbor_types::json::parse::{self, JsonValue};
@@ -230,6 +230,14 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, item: Option<Item
         return finish(ex, e, Datum::Null, row);
     };
     let target = e.coerce_from.oid;
+    if target == oids::JSONB && e.omit_quotes {
+        // The unquoted string is the text of the result, read by the jsonb input function.
+        if let Item::Json(j) = &item {
+            if let Jsonb::String(s) = j.as_ref() {
+                return coerce_text(ex, e, s, row);
+            }
+        }
+    }
     if target == oids::JSONB {
         return finish(ex, e, Datum::Jsonb(item.to_jsonb()?), row);
     }
@@ -401,8 +409,15 @@ fn level_rows(
     Ok(())
 }
 
+fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\""))
+}
+
 pub fn eval_is_json(ex: &mut Executor, e: &IsJsonExpr, row: &[Datum]) -> Result<Datum> {
-    let value = eval(ex, &e.arg, row)?;
+    let value = match eval(ex, &e.arg, row)? {
+        Datum::Bytea(bytes) => Datum::Text(utf8(bytes)?),
+        other => other,
+    };
     let parsed = match &value {
         Datum::Null => return Ok(Datum::Null),
         Datum::Jsonb(j) => {
@@ -438,30 +453,53 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         args.push(eval(ex, a, row)?);
         types.push(a.ty);
     }
-    if e.from_array {
-        let Some(Datum::Array(array)) = args.pop() else { return Ok(Datum::Null) };
-        if array.items.is_empty() {
-            return Ok(Datum::Null);
-        }
-        if array.dims.len() > 1 {
-            return Err(PgError::unimplemented("SQL-10", "JSON_ARRAY over a query returning arrays"));
-        }
-        types = vec![TypeId::of(array.elem); array.items.len()];
-        args = array.items;
-    } else if !e.object && e.unique_keys {
-        // `JSON(x WITH UNIQUE KEYS)`
-        return match args.pop() {
-            Some(Datum::Json(s)) => {
-                if parse::has_duplicate_keys(&parse::parse_json_value(&s)?) {
-                    return Err(PgError::new(SqlState(*b"22030"), "duplicate JSON object key value"));
-                }
-                Ok(Datum::Json(s))
+    match e.kind {
+        JsonCtorKind::Object | JsonCtorKind::Array => {}
+        JsonCtorKind::ArrayQuery => {
+            let Some(Datum::Array(array)) = args.pop() else { return Ok(Datum::Null) };
+            if array.items.is_empty() {
+                return Ok(Datum::Null);
             }
-            _ => Ok(Datum::Null),
-        };
+            if array.dims.len() > 1 {
+                return Err(PgError::unimplemented("SQL-10", "JSON_ARRAY over a query returning arrays"));
+            }
+            types = vec![TypeId::of(array.elem); array.items.len()];
+            args = array.items;
+        }
+        JsonCtorKind::UniqueKeys => {
+            return match args.pop() {
+                Some(Datum::Json(s)) => {
+                    if parse::has_duplicate_keys(&parse::parse_json_value(&s)?) {
+                        return Err(PgError::new(SqlState(*b"22030"), "duplicate JSON object key value"));
+                    }
+                    Ok(Datum::Json(s))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
+        JsonCtorKind::Encode => {
+            return match args.pop() {
+                Some(Datum::Json(s)) => Ok(Datum::Bytea(s.into_bytes())),
+                Some(Datum::Jsonb(j)) => {
+                    Ok(Datum::Bytea(pgarbor_types::json::io::format_jsonb(&j)?.into_bytes()))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
+        JsonCtorKind::Decode => {
+            return match args.pop() {
+                Some(Datum::Bytea(bytes)) => {
+                    let text = utf8(bytes)?;
+                    parse::validate_json(&text)?;
+                    Ok(Datum::Json(text))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
     }
     let jsonb = ty.oid == oids::JSONB;
     with_func_ctx(&*ex.cx, &types, ty, |f| {
-        pgarbor_types::json::build::sql_json_constructor(&args, f, e.object, e.absent_on_null, e.unique_keys, jsonb)
+        let object = e.kind == JsonCtorKind::Object;
+        pgarbor_types::json::build::sql_json_constructor(&args, f, object, e.absent_on_null, e.unique_keys, jsonb)
     })
 }

@@ -304,6 +304,17 @@ pub(super) fn lex(src: &str) -> Result<Vec<Lexed>> {
             }
             Tok::Word(name)
         };
-        out.push(Lexed { tok, text: c.since(start).to_string() });
+        // PG's scanner ends a word on the blank run after it and a string on its closing quote;
+        // that last match is what "at or near" shows.
+        let text = match &tok {
+            Tok::Word(_) => {
+                let rest = c.src.get(c.pos..).unwrap_or_default();
+                let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                rest.get(..blanks).filter(|b| !b.is_empty()).unwrap_or(c.since(start))
+            }
+            Tok::Str(_) => "\"",
+            _ => c.since(start),
+        };
+        out.push(Lexed { tok, text: text.to_string() });
     }
 }

@@ -17,7 +17,7 @@ use super::expr::bind_arg;
 use super::types;
 use crate::diag;
 use crate::ir::{
-    BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonTableColumn,
+    BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn,
     JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp,
 };
 use crate::parser_sqljson::{IS_JSON_MARKER, SQLJSON_MARKER};
@@ -240,6 +240,17 @@ fn wrapper(spec: &Jsonb) -> JsonWrapper {
     }
 }
 
+/// The output column name of a rewritten call (PG `FigureColname`), `None` for other functions.
+pub(super) fn column_name(f: &Function) -> Option<String> {
+    let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
+    if id.value == crate::parser_sqljson::JSON_CTOR_UNIQUE_MARKER {
+        return Some("json".to_string());
+    }
+    let call = Call::of(f).ok()??;
+    let name = text(&call.spec, "fn")?.to_ascii_lowercase();
+    Some(name.strip_suffix("_query").filter(|n| *n == "json_array").map_or(name.clone(), str::to_string))
+}
+
 /// A rewritten SQL/JSON call in expression position, or `None` for any other function.
 pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Option<BoundExpr>> {
     let Some(call) = Call::of(f)? else { return Ok(None) };
@@ -289,19 +300,29 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
 
 /// `JSON_ARRAY(query)`: the rewritten argument is `ARRAY(query)`.
 fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExpr> {
-    let array = bind_arg(b, call.expr(number(&call.spec, "context"))?, ec)?;
+    let array = bind_arg(b, call.expr(number(&call.spec, "context"))?, ec).map_err(|e| {
+        if e.message == "subquery must return only one column" {
+            at(PgError { position: None, ..e }, number(&call.spec, "at"))
+        } else {
+            e
+        }
+    })?;
     let returning = match number(&call.spec, "returning") {
         Some(i) => call.returning(b, Some(i))?,
+        None if registry_is_jsonb_array(b.env, array.ty().oid) => TypeId::of(oids::JSONB),
         None => TypeId::of(oids::JSON),
     };
     let ctor = JsonCtorExpr {
+        kind: JsonCtorKind::ArrayQuery,
         args: vec![array.expr],
-        object: false,
-        from_array: true,
         absent_on_null: true,
         unique_keys: false,
     };
     finish_ctor(b, ctor, returning)
+}
+
+fn registry_is_jsonb_array(env: &dyn TypeEnv, oid: u32) -> bool {
+    pgarbor_types::registry::element_type_of(env, oid) == Some(oids::JSONB)
 }
 
 /// Build a constructor node, casting its json result to a non-json `RETURNING` type.
@@ -451,10 +472,7 @@ pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, right: &Expr, ec: ExprCt
     let ty = value.ty;
     let env: &dyn TypeEnv = b.env;
     let base = base_type_and_typmod(env, ty.oid, -1).0;
-    if !matches!(base, oids::JSON | oids::JSONB) && !is_string(env, base) {
-        if base == oids::BYTEA {
-            return Err(at(PgError::unimplemented("SQL-10", "IS JSON over bytea"), arg.pos));
-        }
+    if !matches!(base, oids::JSON | oids::JSONB | oids::BYTEA) && !is_string(env, base) {
         let msg = format!("cannot use type {} in IS JSON predicate", b.type_name(ty));
         return Err(at(PgError::new(SqlState(*b"42804"), msg), arg.pos));
     }

@@ -376,13 +376,29 @@ pub struct IsJsonExpr {
     pub unique_keys: bool,
 }
 
-/// `args` are `key, value` pairs for an object. `from_array` is `JSON_ARRAY(query)`, whose single
-/// argument is the query's rows as an array.
+/// Which SQL/JSON constructor a [`JsonCtorExpr`] is.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonCtorKind {
+    /// `JSON_OBJECT`: `args` alternate keys and values.
+    Object,
+    /// `JSON_ARRAY(value, ..)`.
+    Array,
+    /// `JSON_ARRAY(query)`: the one argument is `ARRAY(query)`.
+    ArrayQuery,
+    /// `JSON(x WITH UNIQUE KEYS)`.
+    UniqueKeys,
+    /// `JSON_SERIALIZE(x RETURNING bytea)`: the UTF-8 bytes of the json text.
+    Encode,
+    /// `JSON(x)` over `bytea`: the json text the UTF-8 bytes hold.
+    Decode,
+}
+
+// CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonCtorExpr {
+    pub kind: JsonCtorKind,
     pub args: Vec<BoundExpr>,
-    pub object: bool,
-    pub from_array: bool,
     pub absent_on_null: bool,
     pub unique_keys: bool,
 }

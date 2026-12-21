@@ -5601,6 +5601,8 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_multiply(&tokens);
+    let tokens = mark_json_unique_keys(&tokens);
+    let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let expr = parser.parse_expr().map_err(|_| fail())?;
     if !matches!(parser.peek_token().token, Token::EOF) {
