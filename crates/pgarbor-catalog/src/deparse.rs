@@ -952,12 +952,12 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         buf.push('\n');
     }
 
-    let lang = builtin::LANGUAGES
-        .iter()
-        .find(|l| l.oid == f.language)
+    let lang = env
+        .snapshot()
+        .language(f.language)
         .ok_or_else(|| errors::cache_lookup_failed("language", f.language))?;
     buf.push_str(" LANGUAGE ");
-    buf.push_str(&quote_identifier(lang.name)?);
+    buf.push_str(&quote_identifier(&lang.name)?);
     buf.push('\n');
 
     let oldlen = buf.len();

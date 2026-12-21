@@ -664,17 +664,14 @@ fn resolve_function(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
     Ok(owned_function(env.snapshot(), oid))
 }
 
-fn resolve_language(_env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
-    match r {
-        Ref::Name(s) => match builtin::LANGUAGES.iter().find(|l| l.name == s) {
-            Some(l) => Ok(Some(builtin_owned(l.owner, AclObject::Language))),
-            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{s}\" does not exist"))),
-        },
-        Ref::Id(o) => Ok(builtin::LANGUAGES
-            .iter()
-            .find(|l| l.oid == o)
-            .map(|l| builtin_owned(l.owner, AclObject::Language))),
-    }
+fn resolve_language(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
+    let lang = match r {
+        Ref::Name(s) => {
+            Some(env.snapshot().language_by_name(s).ok_or_else(|| crate::ext::language_does_not_exist(s))?)
+        }
+        Ref::Id(o) => env.snapshot().language(o),
+    };
+    Ok(lang.map(|l| Owned { owner: l.owner, acl: l.acl, kind: AclObject::Language }))
 }
 
 fn resolve_tablespace(_env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
