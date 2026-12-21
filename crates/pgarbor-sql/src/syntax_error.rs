@@ -253,6 +253,14 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     let loc_off = loc.and_then(|l| src.byte_offset(l));
     let loc_pos = loc.and_then(|l| src.char_pos(l));
 
+    // PostgreSQL's scanner rejects NUL within a string literal as an encoding error
+    // before the parser can report an unterminated string. Detect the first zero
+    // byte in any quoted literal, respecting doubled quotes and E-string escapes.
+    if let Some(off) = first_zero_in_string(text) {
+        return PgError::new(SqlState::new(*b"22021"), "invalid byte sequence for encoding \"UTF8\": 0x00")
+            .with_position(Some(src.pos_of_byte(off)));
+    }
+
     if message.contains("Unterminated string literal") || message.contains("Unterminated encoded string literal") {
         return match loc_off {
             Some(off) => diag::unterminated("unterminated quoted string", src.slice(off, text.len()), loc_pos),
@@ -317,6 +325,40 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
         Some(l) => error_at_location(l, src),
         None => diag::syntax("syntax error", None),
     }
+}
+
+/// Return the byte offset of NUL inside a SQL string literal. Comments and quoted
+/// identifiers are skipped so their contents do not trigger text encoding errors.
+fn first_zero_in_string(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
+                else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+        } else if b[i] == b'\'' || b[i] == b'"' {
+            let quote = b[i];
+            let escape = quote == b'\'' && i > 0 && (b[i - 1] == b'E' || b[i - 1] == b'e') && (i < 2 || !is_ident_byte(b[i - 2]));
+            i += 1;
+            while i < b.len() {
+                if quote == b'\'' && b[i] == 0 { return Some(i); }
+                if escape && b[i] == b'\\' { i = (i + 2).min(b.len()); continue; }
+                if b[i] == quote {
+                    if b.get(i + 1) == Some(&quote) { i += 2; continue; }
+                    i += 1; break;
+                }
+                i += 1;
+            }
+        } else { i += 1; }
+    }
+    None
 }
 
 #[cfg(test)]
