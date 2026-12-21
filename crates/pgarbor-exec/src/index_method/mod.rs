@@ -1,0 +1,144 @@
+//! Index methods other than btree: how a row turns into index data and how a search reads it.
+//!
+//! | method | module | stored per row |
+//! |---|---|---|
+//! | `hash` | [`entries`] | one entry (hash of the key), none for NULL |
+//! | `gin` | [`entries`] | one entry per distinct item of each key column |
+//! | `brin` | [`brin`] | nothing, or one entry when the summary of its range does not cover it |
+//!
+//! `index_maint` calls [`insert`] / [`delete`] / [`update`] / [`build`] for every index that is not a
+//! btree; `node_bitmap` calls [`search`]. What an operator class does is named by its
+//! `pgarbor_catalog::index_am::KeyRule` (`IndexDesc::rules`), never decided here from type names.
+//!
+//! The answer of a search is a [`Bitmap`]. It always contains every matching row that is visible to the
+//! reader; rows it may contain wrongly are in spans marked `recheck`.
+pub mod bitmap;
+pub mod brin;
+pub mod entries;
+pub mod functions;
+
+use std::ops::Bound;
+
+use pgarbor_catalog::index_am::KeyRule;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_common::{KvRead, PgError, Result};
+use pgarbor_types::Datum;
+
+pub use bitmap::{Bitmap, Span};
+
+use crate::index_key;
+use crate::runtime::Executor;
+use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::txn::kv_scan_vec;
+
+/// One evaluated condition on key column `column` (`pgarbor_plan::plan::IndexProbe`).
+#[derive(Clone, Debug)]
+pub struct Search {
+    pub column: usize,
+    pub test: SearchTest,
+}
+
+#[derive(Clone, Debug)]
+pub enum SearchTest {
+    /// `key OP value`, by operator family strategy.
+    Op(i16, Datum),
+    /// `key OP ANY (values)`.
+    AnyOf(i16, Vec<Datum>),
+    /// `key IS NULL` / `key IS NOT NULL`.
+    Null(bool),
+}
+
+/// Key values of `row` when it belongs in the index.
+fn keys_of(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option<Vec<Datum>>> {
+    if !index_key::row_in_index(ex, idx, row)? {
+        return Ok(None);
+    }
+    index_key::index_values(ex, idx, row).map(Some)
+}
+
+fn not_here(idx: &IndexDesc) -> PgError {
+    PgError::internal(format!("index \"{}\" of method {} is not kept by index_method", idx.name, idx.method.name()))
+}
+
+/// Add the index data of a new heap row.
+pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    let Some(keys) = keys_of(ex, idx, row)? else { return Ok(()) };
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin => entries::insert(ex, idx, rowid, &keys),
+        IndexMethod::Brin => brin::put_row(ex, idx, rowid, &keys, true),
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// Remove the index data of a deleted row, given the image that was stored.
+pub fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
+    let Some(keys) = keys_of(ex, idx, old_row)? else { return Ok(()) };
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin => entries::delete(ex, idx, rowid, &keys),
+        IndexMethod::Brin => brin::remove_row(ex, idx, rowid),
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// Replace the index data of an updated row.
+pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
+    let old = keys_of(ex, idx, old_row)?;
+    let new = keys_of(ex, idx, new_row)?;
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin => entries::update(ex, idx, rowid, old.as_deref(), new.as_deref()),
+        IndexMethod::Brin => match new {
+            Some(keys) => brin::put_row(ex, idx, rowid, &keys, false),
+            None => brin::remove_row(ex, idx, rowid),
+        },
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// Fill an index that has no data from the rows of the table. Returns the number of rows indexed.
+pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin => entries::build(ex, td, idx),
+        IndexMethod::Brin => brin::build(ex, td, idx),
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// Rows that pass every condition. Without conditions the search is a planner error.
+pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
+    if conds.is_empty() {
+        return Err(PgError::internal(format!("search of index \"{}\" without a condition", idx.name)));
+    }
+    // Every indexable operator is strict.
+    if conds.iter().any(|c| matches!(&c.test, SearchTest::Op(_, v) if v.is_null())) {
+        return Ok(Bitmap::default());
+    }
+    match idx.method {
+        IndexMethod::Hash | IndexMethod::Gin => entries::search(ex, idx, conds),
+        IndexMethod::Brin => brin::search(ex, idx, conds),
+        _ => Err(not_here(idx)),
+    }
+}
+
+/// The rule of key column `column`.
+fn rule(idx: &IndexDesc, column: usize) -> Result<KeyRule> {
+    idx.rules
+        .get(column)
+        .copied()
+        .ok_or_else(|| PgError::internal(format!("index \"{}\" has no key column {column}", idx.name)))
+}
+
+/// Range scan of index data as the running query sees it (`StmtState::view`).
+fn query_scan(ex: &Executor, lower: Bound<&[u8]>, upper: Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    match ex.cx.stmt.view.as_ref() {
+        Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, limit),
+        None => kv_scan_vec(&*ex.cx.txn, lower, upper, limit),
+    }
+}
+
+/// Point read of index data as the running query sees it.
+fn query_get(ex: &Executor, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    match ex.cx.stmt.view.as_ref() {
+        Some(view) => ex.cx.txn.view_get(view, key),
+        None => KvRead::get(&*ex.cx.txn, key),
+    }
+}

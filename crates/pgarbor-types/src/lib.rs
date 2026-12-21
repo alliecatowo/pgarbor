@@ -34,6 +34,7 @@ pub mod func;
 pub mod geometry;
 pub mod io;
 pub mod json;
+pub mod jsonpath;
 pub mod keycodec;
 pub mod logic;
 pub mod money;

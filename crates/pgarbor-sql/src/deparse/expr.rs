@@ -190,7 +190,7 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
 
 /// PG `simple_quote_literal` with the E-string rule of this module: `'` doubled; a value with a
 /// backslash gets the `E` prefix and doubled backslashes.
-fn simple_quote_literal(out: &mut String, s: &str) {
+pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
     if s.contains('\\') {
         out.push('E');
     }
@@ -316,9 +316,13 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
 
 // ------------------------------------------------------------------ expressions
 
-fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
+        ExprKind::SqlJson(j) => super::json::sql_json(ctx, j, e.ty, out),
+        ExprKind::IsJson(j) => super::json::is_json(ctx, j, out),
+        ExprKind::JsonCtor(j) => super::json::constructor(ctx, j, e.ty, out),
+        ExprKind::JsonTable(j) => super::json::table(ctx, j, super::query::layout(), out),
         ExprKind::Param(n) => {
             out.push('$');
             out.push_str(&n.to_string());
@@ -454,6 +458,8 @@ fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
             }
             Ok(())
         }
+        // Only an UPDATE target list holds this, and it has no expression form.
+        ExprKind::SubscriptAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing element assignment")),
         ExprKind::ScalarArrayOp(s) => {
             out.push('(');
             expr(ctx, &s.left, out)?;

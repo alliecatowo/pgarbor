@@ -367,6 +367,17 @@ impl Drop for InlinePop {
     }
 }
 
+fn reads_columns(e: &BoundExpr) -> bool {
+    let mut found = matches!(e.kind, ExprKind::Column(_));
+    e.for_each_child(&mut |child| found |= reads_columns(child));
+    found
+}
+
+/// The indent level of the query being printed, `None` for single-line output.
+pub(super) fn layout() -> Option<i32> {
+    INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
+}
+
 /// Pretty-printer state for one deparse (PG `deparse_context` + the `StringInfo` buffer).
 struct Printer<'e> {
     env: &'e pgarbor_catalog::CatalogEnv,
@@ -1043,7 +1054,10 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        if entry.lateral {
+        // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
+        let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_json_table {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
@@ -1128,6 +1142,18 @@ impl<'e> Printer<'e> {
                 }
                 if *with_ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
+                }
+                if let Some(ExprKind::JsonTable(table)) = funcs.first().map(|f| &f.expr.kind) {
+                    if refname != "json_table" {
+                        self.push_alias(&refname)?;
+                    }
+                    let declared = super::json::column_names(&table.root);
+                    let names: Vec<String> =
+                        funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
+                    if declared != names {
+                        self.push_col_list(&names)?;
+                    }
+                    return Ok(());
                 }
                 self.push_alias(&refname)?;
                 let fname = match funcs.first().map(|f| &f.expr.kind) {

@@ -109,6 +109,7 @@ fn starts_at(b: &[u8], i: usize, pat: &[u8]) -> bool {
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.input {
+        "jsonpath_in" => crate::jsonpath::canonicalize(s).map(Datum::Text),
         "bit_in" | "varbit_in" => bit_input(ty, s),
         "cash_in" => money_in(s),
         "point_in" | "line_in" | "lseg_in" | "box_in" | "path_in" | "poly_in" | "circle_in" => {
@@ -128,6 +129,10 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     let info = routine_info(ctx, ty)?;
     match info.output {
+        "jsonpath_out" => match d {
+            Datum::Text(path) => Ok(path.clone()),
+            other => Err(type_mismatch("jsonpath", other)),
+        },
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
         "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
@@ -151,6 +156,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.receive {
+        "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
@@ -176,6 +182,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let info = routine_info(ctx, ty)?;
     match info.send {
+        "jsonpath_send" => crate::jsonpath::funcs::send(d),
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
         "point_send" | "line_send" | "lseg_send" | "box_send" | "path_send" | "poly_send" | "circle_send" => {
@@ -197,6 +204,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 
 /// Function registry hook for implemented procs in the fallback catalog category.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    if let Some(found) = crate::jsonpath::funcs::lookup(proc) {
+        return Some(found);
+    }
     if let Some(found) = geometry::lookup(proc) {
         return Some(found);
     }

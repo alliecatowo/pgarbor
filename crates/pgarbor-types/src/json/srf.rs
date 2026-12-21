@@ -628,6 +628,12 @@ fn populate_field(
     io::input(&ctx.io_ctx(), ty, &text)
 }
 
+/// Convert one JSON value (given as text) into `ty` the way `json_populate_record` converts a
+/// column; SQL/JSON uses it for composite and array `RETURNING` types.
+pub fn populate_value(ctx: &FuncCtx, ty: TypeId, json: &str) -> Result<Datum> {
+    populate_field(ctx, ty, &parse_root(json)?, None, None)
+}
+
 /// PG array literal for a JSON array whose elements have element type `elem`.
 fn array_literal(ctx: &FuncCtx, elem: Oid, items: &[Node<'_>], colname: Option<&str>) -> Result<String> {
     let mut out = String::from("{");

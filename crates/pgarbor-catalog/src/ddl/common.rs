@@ -170,6 +170,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::TsDictionary => "text search dictionary",
+        ObjClass::Transform => "transform",
     }
 }
 
@@ -424,6 +425,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
+            | ObjClass::Language
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
@@ -488,6 +490,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
+            | ObjClass::Language
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),
