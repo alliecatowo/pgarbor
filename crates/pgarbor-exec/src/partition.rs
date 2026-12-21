@@ -136,7 +136,7 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
             });
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("partition key expression missing"))?;
-            let bound = columns_to_input_refs(bind_stored_text(&cx.se, &e.sql, row_rel)?)?;
+            let bound = columns_to_input_refs(bind_stored_text(&cx.se, e, row_rel)?)?;
             items.push(KeyItem::Expr(bound));
         }
     }

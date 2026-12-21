@@ -87,7 +87,7 @@ fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> 
     match step {
         CastStep::Relabel => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), value)),
         CastStep::DomainCheck { .. } => Ok(value),
-        CastStep::Func { proc, nargs } => apply_func(plan, *proc, *nargs, value, ctx),
+        CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
         CastStep::ViaIo { from, to } => {
             let text = io::output(&ctx.io_ctx(), *from, &value)?;
             let out = io::input(&ctx.io_ctx(), *to, &text)?;
@@ -150,10 +150,27 @@ fn apply_array(elem_plan: &CastPlan, value: Datum, ctx: &FuncCtx) -> Result<Datu
 }
 
 /// `RecordCoerce` step: field-wise coercion of a composite (or anonymous record) value.
+fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
+    let mut out = Vec::new();
+    for field in record_field_casts(plan, to, value, ctx)? {
+        out.push(match field {
+            Some((field_plan, v)) => apply_cast(&field_plan, v, ctx)?,
+            None => Datum::Null,
+        });
+    }
+    Ok(Datum::Record(out))
+}
+
+/// The cast and source value of each attribute a `RecordCoerce { to }` step produces.
 ///
 /// Field values are indexed by attribute position, dropped attributes included. Dropped target
-/// attributes come out as NULL.
-fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
+/// attributes are `None` and come out as NULL.
+pub fn record_field_casts(
+    plan: &CastPlan,
+    to: TypeId,
+    value: Datum,
+    ctx: &FuncCtx,
+) -> Result<Vec<Option<(CastPlan, Datum)>>> {
     let values = match value {
         Datum::Record(v) => v,
         other => return Err(type_mismatch("Record", &other)),
@@ -208,10 +225,10 @@ fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Res
         .collect();
     let mut live_source = live_source.into_iter();
 
-    let mut out: Vec<Datum> = Vec::with_capacity(to_fields.len());
+    let mut out = Vec::with_capacity(to_fields.len());
     for tf in to_fields.iter() {
         if tf.dropped {
-            out.push(Datum::Null);
+            out.push(None);
             continue;
         }
         // The counts were checked above, so a live target attribute always has a live source.
@@ -219,9 +236,9 @@ fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Res
             PgError::internal("record field count changed during coercion")
         })?;
         let field_plan = plan_cast(ctx.env, sf.type_id, tf.type_id, plan.context)?;
-        out.push(apply_cast(&field_plan, sv, ctx)?);
+        out.push(Some((field_plan, sv)));
     }
-    Ok(Datum::Record(out))
+    Ok(out)
 }
 
 /// 42846 `cannot cast type <from> to <to>` with the column-count DETAIL.

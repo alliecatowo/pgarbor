@@ -8,6 +8,6 @@
 pub mod apply;
 pub mod lookup;
 
-pub use apply::{apply_cast, cast_datum};
+pub use apply::{apply_cast, cast_datum, record_field_casts};
 pub use lookup::{find_cast, plan_cast, CastPathway, CastPlan, CastStep};
 pub use crate::catalog_data::CastContext;

@@ -450,6 +450,13 @@ pub struct Rule {
     /// The actions as canonical statement texts (empty = `NOTHING`).
     #[serde(default)]
     pub actions: Vec<String>,
+    /// The condition deparsed with every name schema-qualified: what the rewriter binds, so the rule keeps
+    /// its meaning under any search_path.
+    #[serde(default)]
+    pub exec_qual: Option<String>,
+    /// The actions, qualified like `exec_qual`.
+    #[serde(default)]
+    pub exec_actions: Vec<String>,
     /// Objects the rule's condition and actions reference (relations, columns, functions, types).
     #[serde(default)]
     pub depends_on: Vec<super::common::ObjectAddress>,

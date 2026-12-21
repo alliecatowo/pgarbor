@@ -16,6 +16,8 @@
 //! | bit / varbit                                     | `Bits`                              |
 //! | bytea (17)                                       | `Bytea`                             |
 //! | uuid (2950)                                      | `Uuid`                              |
+//! | inet (869) / cidr (650)                          | `Inet`                              |
+//! | macaddr (829) / macaddr8 (774)                   | `MacAddr` / `MacAddr8`              |
 //! | date (1082)                                      | `Date` days since 2000-01-01; `i32::MAX` = 'infinity', `i32::MIN` = '-infinity' |
 //! | time (1083)                                      | `Time` µs since midnight, 0..=86_400_000_000 |
 //! | timetz (1266)                                    | `TimeTz(µs since midnight, zone)` — zone uses PostgreSQL's convention: seconds WEST of UTC (`+05:30` is stored as `-19800`) |
@@ -28,12 +30,14 @@
 //! | "char" (18)                                      | `Char` (one raw byte; 0 means the empty string) |
 //! | tsvector (3614) / tsquery (3615)                 | `TsVector` / `TsQuery`              |
 //! | record (2249) and composite types                | `Record` (field values in attribute order) |
+//! | point, line, lseg, box, path, polygon, circle    | `Geo`                               |
 //!
 //! Equality: `#[derive(PartialEq)]` is STRUCTURAL equality for tests and caches only (for floats it
 //! is IEEE equality, so `NaN != NaN`). SQL semantics (`NaN = NaN`, `1.0 = 1.00`, `'a ' = 'a'` for
 //! bpchar, interval `'1 mon' = '30 days'`) live in `crate::compare`. `Datum` is deliberately not
 //! `Eq`/`Hash`; use `compare::hash_datum` for hash tables.
 use crate::array::Array;
+use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
@@ -178,6 +182,20 @@ pub enum Datum {
     Record(Vec<Datum>),
     TsVector(Box<crate::tsearch::TsVector>),
     TsQuery(Box<crate::tsearch::TsQuery>),
+    /// Any of the seven geometric types.
+    Geo(Box<Geo>),
+    /// inet and cidr (the SQL type decides which).
+    Inet(Inet),
+    MacAddr([u8; 6]),
+    MacAddr8([u8; 8]),
+}
+
+/// A network address with its mask length. IPv4 uses the first four bytes of `addr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inet {
+    pub v6: bool,
+    pub bits: u8,
+    pub addr: [u8; 16],
 }
 
 /// A logical bit string with zeroed low padding in its last byte.
@@ -368,6 +386,10 @@ impl Datum {
             Datum::Record(_) => "Record",
             Datum::TsVector(_) => "TsVector",
             Datum::TsQuery(_) => "TsQuery",
+            Datum::Geo(_) => "Geo",
+            Datum::Inet(_) => "Inet",
+            Datum::MacAddr(_) => "MacAddr",
+            Datum::MacAddr8(_) => "MacAddr8",
         }
     }
 }

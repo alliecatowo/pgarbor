@@ -83,6 +83,10 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
         Datum::Char(_) => oids::CHAR,
         Datum::TsVector(_) => oids::TSVECTOR,
         Datum::TsQuery(_) => oids::TSQUERY,
+        Datum::Geo(geo) => geo.type_oid(),
+        Datum::Inet(_) => oids::INET,
+        Datum::MacAddr(_) => oids::MACADDR,
+        Datum::MacAddr8(_) => oids::MACADDR8,
         Datum::Array(_) | Datum::Record(_) => {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,

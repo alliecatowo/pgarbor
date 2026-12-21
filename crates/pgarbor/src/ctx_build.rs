@@ -190,7 +190,17 @@ impl Session {
 
     /// `statement_timestamp()`.
     pub(crate) fn statement_timestamp(&self) -> Result<i64> {
-        now_pg_us()
+        let started = self
+            .handle
+            .shared()
+            .activity()
+            .query_start_ms
+            .map(|ms| (ms as i64) * 1000 - PG_EPOCH_OFFSET_US)
+            .filter(|&ts| ts >= self.txn_timestamp());
+        match started {
+            Some(ts) => Ok(ts),
+            None => now_pg_us(),
+        }
     }
 
     /// `BindContext` over `env` (module docs). The statement timestamp is the transaction start, so
