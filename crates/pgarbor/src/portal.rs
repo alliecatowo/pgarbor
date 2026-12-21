@@ -672,7 +672,7 @@ struct SqlCursor {
 }
 
 impl PortalStore {
-    fn name_taken(&self, name: &str) -> bool {
+    pub(crate) fn name_taken(&self, name: &str) -> bool {
         self.contains(name) || self.cursors.contains_key(name)
     }
 
@@ -709,6 +709,7 @@ impl SqlCursor {
             Direction::Absolute(n) => (if n < 0 { end + n } else { n }, false),
         };
         let current = (1..end).contains(&old);
+        // PostgreSQL re-fetches the current row by first scanning backwards.
         let backwards = match direction {
             Direction::Absolute(n) => n < 0 || (old > 0 && n <= old),
             Direction::Relative(n) | Direction::Scan(n) => n < 0 || (n == 0 && current && !moving),

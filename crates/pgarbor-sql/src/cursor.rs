@@ -15,18 +15,28 @@ pub enum Direction {
     Relative(i64),
 }
 
+enum StagedSimple {
+    Ordinary(Staged),
+    Declare {
+        name: String,
+        query: Staged,
+        hold: bool,
+        scroll: bool,
+        unsupported: Option<PgError>,
+    },
+    CursorCommand(SimpleStatement),
+}
+
 pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
     let src = Arc::new(SourceMap::new(sql));
     let tokens = tokenize_batch(sql, &src)?;
-    let mut out = Vec::new();
-    let ranges = split_statements(&tokens);
-    let mut offset = 0;
-    for (i, &(start, end)) in ranges.iter().enumerate() {
+    let mut staged = Vec::new();
+    for (start, end) in split_statements(&tokens) {
         let cmd = bare_word(&tokens[start].token);
         let Some(cmd @ ("DECLARE" | "FETCH" | "MOVE" | "CLOSE")) = cmd.as_deref() else {
+            staged.push(StagedSimple::Ordinary(stage_statement(&src, &tokens, start, end)?));
             continue;
         };
-        append_ordinary(&mut out, &src, &tokens, &ranges[offset..i])?;
         let mut p = Header {
             src: &src,
             tokens: &tokens,
@@ -34,33 +44,32 @@ pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
             end,
         };
         let stmt = match cmd {
-            "DECLARE" => p.declare(&src, out.len())?,
-            "CLOSE" => SimpleStatement::Close(if p.eat("ALL") { None } else { Some(p.name()?) }),
+            "DECLARE" => p.declare()?,
+            "CLOSE" => StagedSimple::CursorCommand(SimpleStatement::Close(
+                if p.eat("ALL") { None } else { Some(p.name()?) },
+            )),
             _ => {
                 let direction = p.direction()?;
                 if !p.eat("FROM") { p.eat("IN"); }
-                SimpleStatement::Read { name: p.name()?, direction, moving: cmd == "MOVE" }
+                StagedSimple::CursorCommand(SimpleStatement::Read {
+                    name: p.name()?, direction, moving: cmd == "MOVE",
+                })
             }
         };
         if !p.indices.is_empty() { return Err(p.error()); }
-        out.push(stmt);
-        offset = i + 1;
+        staged.push(stmt);
     }
-    append_ordinary(&mut out, &src, &tokens, &ranges[offset..])?;
-    Ok(out)
-}
 
-fn append_ordinary(
-    out: &mut Vec<SimpleStatement>,
-    src: &Arc<SourceMap>,
-    tokens: &[TokenWithSpan],
-    ranges: &[(usize, usize)],
-) -> Result<()> {
-    for mut raw in parse_ranges(Arc::clone(src), tokens, ranges.iter().copied())? {
-        raw.index = out.len();
-        out.push(SimpleStatement::Ordinary(raw));
-    }
-    Ok(())
+    staged.into_iter().enumerate().map(|(index, stmt)| match stmt {
+        StagedSimple::Ordinary(raw) => Ok(SimpleStatement::Ordinary(raw.finish(&src, index)?)),
+        StagedSimple::Declare { name, query, hold, scroll, unsupported } => {
+            if let Some(err) = unsupported {
+                return Err(err);
+            }
+            Ok(SimpleStatement::Declare { name, query: query.finish(&src, index)?, hold, scroll })
+        }
+        StagedSimple::CursorCommand(stmt) => Ok(stmt),
+    }).collect()
 }
 
 struct Header<'a> {
@@ -99,7 +108,9 @@ impl Header<'_> {
 
     fn number(&mut self) -> Result<i64> {
         let negative = matches!(self.peek(), Some(Token::Minus));
-        if negative { self.indices.pop_front(); }
+        if matches!(self.peek(), Some(Token::Plus | Token::Minus)) {
+            self.indices.pop_front();
+        }
         let Some(Token::Number(n, _)) = self.peek() else { return Err(self.error()) };
         let n = n.parse::<i32>().map_err(|_| self.error())? as i64;
         self.indices.pop_front();
@@ -117,28 +128,31 @@ impl Header<'_> {
         let sign = if self.eat("BACKWARD") { -1 } else { self.eat("FORWARD"); 1 };
         let count = if self.eat("ALL") {
             i64::MAX
-        } else if matches!(self.peek(), Some(Token::Number(..) | Token::Minus)) {
+        } else if matches!(self.peek(), Some(Token::Number(..) | Token::Plus | Token::Minus)) {
             self.number()?
         } else { 1 };
         Ok(Scan(sign * count))
     }
 
-    fn declare(&mut self, src: &Arc<SourceMap>, index: usize) -> Result<SimpleStatement> {
+    fn declare(&mut self) -> Result<StagedSimple> {
         let name = self.name()?;
         let mut scroll = None;
+        let mut conflicting_scroll = false;
         let mut insensitive = false;
+        let mut binary = false;
         while !self.eat("CURSOR") {
             if self.eat("INSENSITIVE") {
                 insensitive = true;
                 continue;
             }
             if self.eat("ASENSITIVE") { continue; }
-            if self.eat("BINARY") { return Err(PgError::unimplemented("SQL-01", "binary SQL cursor")); }
+            if self.eat("BINARY") {
+                binary = true;
+                continue;
+            }
             let yes = !self.eat("NO");
             if !self.eat("SCROLL") { return Err(self.error()); }
-            if scroll.replace(yes).is_some_and(|old| old != yes) {
-                return Err(diag::syntax("cannot specify both SCROLL and NO SCROLL", None));
-            }
+            conflicting_scroll |= scroll.replace(yes).is_some_and(|old| old != yes);
         }
         let hold = self.eat("WITH");
         if (hold || self.eat("WITHOUT")) && !self.eat("HOLD") { return Err(self.error()); }
@@ -148,36 +162,103 @@ impl Header<'_> {
             && !matches!(self.peek(), Some(Token::LParen)) {
             return Err(self.error());
         }
-        // Recognize row-lock clauses without treating a column named share as a lock.
-        let mut words = self.indices.iter().map(|&i| bare_word(&self.tokens[i].token));
-        while let Some(word) = words.next() {
-            match word.as_deref() {
-                Some("FOR") => {
-                    let mut rest = words.clone();
-                    let lock = match rest.next().flatten().as_deref() {
-                        Some("UPDATE") => "UPDATE",
-                        Some("SHARE") => "SHARE",
-                        Some("KEY") if rest.next().flatten().as_deref() == Some("SHARE") => "KEY SHARE",
-                        Some("NO") if rest.next().flatten().as_deref() == Some("KEY")
-                            && rest.next().flatten().as_deref() == Some("UPDATE") => "NO KEY UPDATE",
-                        _ => continue,
-                    };
-                    return Err(lock_error(lock, hold, scroll == Some(true), insensitive));
+        let (lock, omitted) = self.locks()?;
+        let query = if omitted.is_empty() {
+            stage_statement(self.src, self.tokens, start, self.end)?
+        } else {
+            // sqlparser only accepts UPDATE/SHARE and a single OF target.
+            // Retain the original lock strength for the unsupported diagnostic.
+            let tokens: Vec<_> = (start..self.end)
+                .filter(|i| omitted.binary_search(i).is_err())
+                .map(|i| self.tokens[i].clone())
+                .collect();
+            stage_statement(self.src, &tokens, 0, tokens.len())?
+        };
+        let Parsed::Ast(stmt) = &query.parsed else { return Err(self.error()) };
+        let Statement::Query(ast) = stmt.as_ref() else { return Err(self.error()) };
+        let unsupported = if conflicting_scroll {
+            Some(PgError::new(
+                pgarbor_common::SqlState(*b"42P11"),
+                "cannot specify both SCROLL and NO SCROLL",
+            ))
+        } else if binary {
+            Some(PgError::unimplemented("SQL-01", "binary SQL cursor"))
+        } else if modifying_query(ast) {
+            Some(PgError::unimplemented("SQL-01", "modifying cursor query"))
+        } else {
+            lock.map(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
+        };
+        self.indices.clear();
+        Ok(StagedSimple::Declare { name, query, hold, scroll: scroll.unwrap_or(true), unsupported })
+    }
+
+    fn locks(&self) -> Result<(Option<&'static str>, Vec<usize>)> {
+        // Keep rejecting locking clauses in nested SELECTs too.
+        let sig: Vec<_> = self.indices.iter().map(|&i| &self.tokens[i]).collect();
+        let word = |i: usize| sig.get(i).and_then(|t| bare_word(&t.token));
+        let token = |i: usize| sig.get(i).map(|t| &t.token);
+        let mut first = None;
+        let mut modifiers = Vec::new();
+        for i in 0..self.indices.len() {
+            if word(i).as_deref() != Some("FOR") {
+                continue;
+            }
+            let lock = match word(i + 1).as_deref() {
+                Some("UPDATE") => "UPDATE",
+                Some("SHARE") => "SHARE",
+                Some("KEY") if word(i + 2).as_deref() == Some("SHARE") => {
+                    modifiers.push(self.indices[i + 1]);
+                    "KEY SHARE"
                 }
-                Some("INSERT" | "DELETE" | "MERGE" | "INTO" | "UPDATE") => {
-                    return Err(PgError::unimplemented("SQL-01", "modifying cursor query"));
+                Some("NO") if word(i + 2).as_deref() == Some("KEY")
+                    && word(i + 3).as_deref() == Some("UPDATE") => {
+                    modifiers.extend([self.indices[i + 1], self.indices[i + 2]]);
+                    "NO KEY UPDATE"
                 }
-                _ => {}
+                _ => continue,
+            };
+            first.get_or_insert(lock);
+            let of = i + match lock {
+                "NO KEY UPDATE" => 4,
+                "KEY SHARE" => 3,
+                _ => 2,
+            };
+            if word(of).as_deref() == Some("OF") {
+                let name_end = |start| {
+                    let mut end = strict_check::colid(&sig, start, self.src)?;
+                    while matches!(token(end), Some(Token::Period)) {
+                        end = strict_check::colid(&sig, end + 1, self.src)?;
+                    }
+                    Ok::<usize, PgError>(end)
+                };
+                let keep = name_end(of + 1)?;
+                let mut end = keep;
+                while matches!(token(end), Some(Token::Comma)) {
+                    end = name_end(end + 1)?;
+                }
+                modifiers.extend((keep..end).map(|i| self.indices[i]));
             }
         }
-        let mut query = parse_ranges(Arc::clone(src), self.tokens, [(start, self.end)])?
-            .pop().ok_or_else(|| self.error())?;
-        if !matches!(query.as_ast(), Some(Statement::Query(_))) {
-            return Err(self.error());
-        }
-        query.index = index;
-        self.indices.clear();
-        Ok(SimpleStatement::Declare { name, query, hold, scroll: scroll.unwrap_or(true) })
+        modifiers.sort_unstable();
+        Ok((first, modifiers))
+    }
+}
+
+fn modifying_query(query: &sqlparser::ast::Query) -> bool {
+    modifying_body(&query.body)
+        || query.with.as_ref().is_some_and(|with| {
+            with.cte_tables.iter().any(|cte| modifying_query(&cte.query))
+        })
+}
+
+fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
+    use sqlparser::ast::SetExpr;
+    match body {
+        SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_) => true,
+        SetExpr::Select(select) => select.into.is_some(),
+        SetExpr::Query(query) => modifying_query(query),
+        SetExpr::SetOperation { left, right, .. } => modifying_body(left) || modifying_body(right),
+        _ => false,
     }
 }
 
@@ -197,4 +278,61 @@ fn lock_error(lock: &str, hold: bool, scroll: bool, insensitive: bool) -> PgErro
     };
     PgError::new(SqlState(*b"0A000"), format!("DECLARE {clause} ... FOR {lock} is not supported"))
         .with_detail(format!("{kind} cursors must be READ ONLY."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_query_distinguishes_keywords_from_modifying_statements() {
+        for sql in [
+            "DECLARE c CURSOR FOR SELECT 1 AS update",
+            "DECLARE c CURSOR FOR SELECT delete FROM t",
+            "DECLARE c CURSOR FOR SELECT update(1) AS into",
+            "DECLARE c CURSOR FOR WITH update AS (SELECT 1 AS delete) SELECT delete FROM update",
+        ] {
+            assert!(parse_simple(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "DECLARE c CURSOR FOR SELECT 1 INTO t",
+            "DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        ] {
+            let err = parse_simple(sql).err().expect("modifying cursor query");
+            assert_eq!(err.sqlstate.code(), "0A000", "{sql}");
+        }
+    }
+
+    #[test]
+    fn cursor_lock_strength_keeps_postgres_diagnostic() {
+        for lock in ["UPDATE", "SHARE", "NO KEY UPDATE", "KEY SHARE"] {
+            let sql = format!("DECLARE c SCROLL CURSOR FOR SELECT * FROM t, u FOR {lock} OF t, u");
+            let err = parse_simple(&sql).err().expect("locking cursor query");
+            assert_eq!(err.sqlstate.code(), "0A000");
+            assert_eq!(err.message, format!("DECLARE SCROLL CURSOR ... FOR {lock} is not supported"));
+        }
+    }
+
+    #[test]
+    fn cursor_batch_checks_all_grammar_before_support() {
+        for sql in [
+            "LOAD 'lib'; CLOSE c; SELECT 1 FROM;",
+            "LOAD 'lib'; DECLARE c CURSOR FOR SELECT 1 FROM;",
+            "DECLARE c BINARY CURSOR FOR SELECT 1; SELECT 1 FROM;",
+            "DECLARE c SCROLL NO SCROLL CURSOR FOR SELECT 1; SELECT 1 FROM;",
+            "DECLARE c SCROLL CURSOR FOR SELECT * FROM t FOR UPDATE; SELECT 1 FROM;",
+        ] {
+            let err = parse_simple(sql).err().expect("invalid SELECT");
+            assert_eq!(err.sqlstate.code(), "42601", "{sql}");
+        }
+        let conflict = parse_simple("DECLARE c SCROLL NO SCROLL CURSOR FOR SELECT 1")
+            .err().expect("conflicting options");
+        assert_eq!(conflict.sqlstate.code(), "42P11");
+
+        let batch = parse_simple("SELECT 1; DECLARE c CURSOR FOR SELECT 2; CLOSE c; SELECT 3")
+            .expect("valid cursor batch");
+        assert!(matches!(&batch[0], SimpleStatement::Ordinary(raw) if raw.index == 0));
+        assert!(matches!(&batch[1], SimpleStatement::Declare { query, .. } if query.index == 1));
+        assert!(matches!(&batch[3], SimpleStatement::Ordinary(raw) if raw.index == 3));
+    }
 }

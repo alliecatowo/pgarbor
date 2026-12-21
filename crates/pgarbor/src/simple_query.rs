@@ -321,6 +321,37 @@ mod tests {
     }
 
     #[test]
+    fn cursor_signed_counts() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let out = s.simple_query(
+            "BEGIN; DECLARE c SCROLL CURSOR FOR VALUES (1), (2), (3), (4);
+             FETCH +1 FROM c; MOVE FORWARD +2 FROM c;
+             FETCH ABSOLUTE +2 FROM c; FETCH RELATIVE +1 FROM c; COMMIT",
+        )?;
+        assert_eq!(out[2].result.rows(), &[vec![Datum::Int4(1)]]);
+        assert_eq!(out[3].result.tag(), "MOVE 2");
+        assert_eq!(out[4].result.rows(), &[vec![Datum::Int4(2)]]);
+        assert_eq!(out[5].result.rows(), &[vec![Datum::Int4(3)]]);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_no_scroll_zero_count() -> Result<()> {
+        for fetch in ["FETCH 0 FROM c", "FETCH RELATIVE 0 FROM c"] {
+            let db = Database::in_memory()?;
+            let mut s = db.session("main", SessionOptions::default())?;
+            s.simple_query("BEGIN; DECLARE c NO SCROLL CURSOR FOR VALUES (1), (2)")?;
+            assert_eq!(s.simple_query(fetch)?[0].result.tag(), "FETCH 0");
+            s.simple_query("FETCH NEXT FROM c")?;
+            assert_eq!(s.simple_query("MOVE 0 FROM c")?[0].result.tag(), "MOVE 1");
+            assert_eq!(s.simple_query(fetch).unwrap_err().sqlstate.code(), "55000");
+            s.simple_query("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cursor_savepoints_and_hold_scope() -> Result<()> {
         let db = Database::in_memory()?;
         let mut s = db.session("main", SessionOptions::default())?;
