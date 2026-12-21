@@ -59,7 +59,7 @@ use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -297,6 +297,15 @@ pub fn bind_cast(b: &mut Binder, operand: &Expr, data_type: &DataType, pos: Opti
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
     let type_pos = type_pos_after(b.src, operand).or(pos);
     let resolved = types::resolve_data_type(b, data_type, type_pos)?;
+    if resolved.id.oid == pgarbor_types::oids::TRIGGER
+        && arg.is_unknown()
+        && matches!(arg.expr.kind, ExprKind::Const(_))
+    {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot accept a value of type trigger"),
+            arg.pos,
+        ));
+    }
     coerce::coerce_strict(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)
 }
 

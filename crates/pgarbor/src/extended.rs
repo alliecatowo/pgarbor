@@ -158,7 +158,7 @@ impl Session {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
-        if !portal.is_empty() && self.portals.contains(portal) {
+        if !portal.is_empty() && self.portals.name_taken(portal) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal}\" already exists")));
         }
 
@@ -317,6 +317,18 @@ mod tests {
         assert_eq!(param_format(&[bin], 2), bin);
         assert_eq!(param_format(&[bin, text, bin], 1), text);
         assert_eq!(param_format(&[bin, text, bin], 2), bin);
+    }
+
+    #[test]
+    fn cursor_name_collision_precedes_parameter_decoding() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("BEGIN; DECLARE c CURSOR FOR SELECT 1")?;
+        s.parse("s", "SELECT $1::int", &[])?;
+        let err = s.bind("c", "s", &[], &[Some(b"invalid integer".to_vec())], &[]).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P03");
+        assert_eq!(err.message, "cursor \"c\" already exists");
+        Ok(())
     }
 
     #[test]
