@@ -49,8 +49,9 @@
 //! input` position 9; `select 'abc` -> `unterminated quoted string at or near "'abc"` position 8;
 //! `select 1 from` -> `syntax error at end of input` position 14.
 use pgarbor_common::{PgError, Result, SqlState};
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::ParserError;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 use crate::diag;
 use crate::source::SourceMap;
@@ -253,11 +254,12 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     let loc_off = loc.and_then(|l| src.byte_offset(l));
     let loc_pos = loc.and_then(|l| src.char_pos(l));
 
-    // PostgreSQL's scanner rejects NUL within a string literal as an encoding error
-    // before the parser can report an unterminated string. Detect the first zero
-    // byte (including decoded octal/hex escapes) in a quoted literal. The encoding
-    // diagnostic has no cursor position in the PostgreSQL recording.
-    if first_zero_in_string(text).is_some() {
+    // sqlparser reports a zero-valued E-string escape as an unterminated
+    // encoded literal, with the location at the E token prefix. PostgreSQL
+    // checks decoded octets when the literal closes (scan.l, state xqs).
+    if message.starts_with("Unterminated encoded string literal")
+        && loc_off.is_some_and(|off| has_zero_octet_escape(&text[off..]))
+    {
         return PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\": 0x00");
     }
 
@@ -327,68 +329,51 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
     }
 }
 
-/// Return the source offset of a zero byte or zero-valued octal/hex E-string escape.
-/// Comments, quoted identifiers, and dollar strings do not interpret these escapes.
-fn first_zero_in_string(text: &str) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
-        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1;
-            while i < b.len() && depth > 0 {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
-                else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
-                else { i += 1; }
-            }
-        } else if b[i] == b'\'' || b[i] == b'"' {
-            let quote = b[i];
-            let escape = quote == b'\'' && i > 0 && (b[i - 1] == b'E' || b[i - 1] == b'e') && (i < 2 || !is_ident_byte(b[i - 2]));
-            i += 1;
-            while i < b.len() {
-                if quote == b'\'' && b[i] == 0 { return Some(i); }
-                if escape && b[i] == b'\\' {
-                    let start = i;
-                    i += 1;
-                    let (radix, limit) = match b.get(i) {
-                        Some(b'0'..=b'7') => (8u32, 3),
-                        Some(b'x') => { i += 1; (16u32, 2) }
-                        _ => { i = (i + 1).min(b.len()); continue; }
-                    };
-                    let mut value = 0u32;
-                    let mut digits = 0;
-                    while digits < limit && i < b.len() {
-                        let Some(digit) = (b[i] as char).to_digit(radix) else { break; };
-                        value = value * radix + digit;
-                        digits += 1;
-                        i += 1;
-                    }
-                    // PG's scanner converts octal/hex escapes to a single byte.
-                    if digits > 0 && value & 0xff == 0 { return Some(start); }
-                    continue;
-                }
-                if b[i] == quote {
-                    if b.get(i + 1) == Some(&quote) { i += 2; continue; }
-                    i += 1; break;
-                }
-                i += 1;
-            }
-        } else if b[i] == b'$' && (i == 0 || !is_ident_byte(b[i - 1])) {
-            let mut j = i + 1;
-            while j < b.len() && is_tag_byte(b[j]) { j += 1; }
-            if b.get(j) == Some(&b'$') && !(j > i + 1 && b[i + 1].is_ascii_digit()) {
-                let tag = &text[i..=j];
-                // Dollar strings do not interpret backslash escapes or nested quotes.
-                i = match text[j + 1..].find(tag) {
-                    Some(off) => j + 1 + off + tag.len(),
-                    None => b.len(),
-                };
-            } else { i += 1; }
-        } else { i += 1; }
+/// Inspect the E-string reported by the tokenizer at its token boundary.
+fn has_zero_octet_escape(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    if !matches!(bytes, [b'E' | b'e', b'\'', ..]) {
+        return false;
     }
-    None
+    let Some(end) = skip_quoted(bytes, 1, b'\'', true) else {
+        return false;
+    };
+
+    let mut sanitized = None;
+    let mut content = bytes[..end - 1].iter().copied().enumerate().skip(2).peekable();
+    while let Some((_, byte)) = content.next() {
+        if byte != b'\\' {
+            continue;
+        }
+        let (mut last, mut value, radix, remaining) = match content.next() {
+            Some((i, first @ b'0'..=b'7')) => (i, u32::from(first - b'0'), 8, 2),
+            Some((i, b'x')) if content.peek().is_some_and(|(_, c)| c.is_ascii_hexdigit()) => (i, 0, 16, 2),
+            _ => continue,
+        };
+        for _ in 0..remaining {
+            let Some(&(i, c)) = content.peek() else { break; };
+            let Some(digit) = char::from(c).to_digit(radix) else {
+                break;
+            };
+            content.next();
+            last = i;
+            value = value * radix + digit;
+        }
+        // PostgreSQL casts octal and hex values to a byte before validation.
+        if value & 0xff == 0 {
+            sanitized.get_or_insert_with(|| bytes[..end].to_vec())[last] = b'1';
+        }
+    }
+    // The tokenizer uses the same diagnostic for other malformed escapes.
+    // Verify that removing the zero octets is enough to tokenize this literal.
+    sanitized
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|sql| {
+            matches!(
+                Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize().as_deref(),
+                Ok([Token::EscapedStringLiteral(_)])
+            )
+        })
 }
 
 #[cfg(test)]
@@ -402,9 +387,7 @@ mod tests {
         assert!(location_from_message("no location").is_none());
     }
 
-    use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
-    use sqlparser::tokenizer::Tokenizer;
 
     fn unwrap_translated(r: Result<PgError>) -> PgError {
         match r {
@@ -533,16 +516,40 @@ mod tests {
         assert_eq!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
         assert_eq!(e.message, "invalid byte sequence for encoding \"UTF8\": 0x00");
         assert_eq!(e.position, None);
-        for sql in ["select E'\\0'", "select e'\\00'", "select E'\\x00'", "select E'\\400'"] {
-            assert!(first_zero_in_string(sql).is_some(), "{sql}");
+        for sql in [
+            r"select E'\0'",
+            r"select e'\00'",
+            r"select E'\x00'",
+            r"select E'\400'",
+            r"select E'\0\x00'",
+        ] {
+            assert_eq!(failure(sql).sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE, "{sql}");
         }
-        assert!(first_zero_in_string("select 'a\\0b'::text").is_none());
-        assert!(first_zero_in_string("select /* \\0 */ 1 -- \\0").is_none());
-        assert!(first_zero_in_string("select \"a\\0b\"").is_none());
-        assert!(first_zero_in_string("select $$E'\\000'$$").is_none());
-        assert!(first_zero_in_string("select $body$E'\\000'$body$").is_none());
-        assert!(first_zero_in_string("select E'\\\\000'").is_none());
-        assert!(first_zero_in_string("select E'\\001\\x01'").is_none());
         assert!(crate::parser::parse("SELECT '\\x610062'::bytea AS b, length('\\x610062'::bytea) AS n").is_ok());
+    }
+
+    #[test]
+    fn zero_spellings_preserve_other_tokenizer_errors() {
+        for sql in [
+            r"select 'a\0b' /*",
+            r"select N'\000' /*",
+            r"select xE'\000' /*",
+            r"select U&'\0001' /*",
+            r#"select "E'\000'" /*"#,
+            r"select $$E'\000'$$ /*",
+            r"select E'\\000' /*",
+            r"select /* E'\000'",
+        ] {
+            let err = failure(sql);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{sql}");
+            assert!(err.message.starts_with("unterminated /* comment"), "{err:?}");
+        }
+        let err = failure(r"select E'\000");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.position, Some(8));
+        let err = failure(r"select E'\uZZZZ\000'");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        let err = failure(r"select /* unterminated E'\000'");
+        assert_eq!(err.position, Some(8));
     }
 }

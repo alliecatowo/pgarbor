@@ -189,6 +189,8 @@ pub struct Binder<'a> {
     pub params: ParamTable,
     /// Query scopes being bound, outermost first; `scopes.last()` is the innermost (`levels_up == 0`).
     pub scopes: Vec<QueryScope>,
+    /// (Scope index, namespace index) pairs hidden solely by a non-LATERAL derived table.
+    pub(super) lateral_hint_items: Vec<(usize, usize)>,
     /// WITH-clause name frames, outermost first (lookup goes innermost -> outermost).
     pub cte_frames: Vec<CteFrame>,
     /// Current nesting depth of `bind_expr` / `bind_query` recursion (guard: 54001).
@@ -230,6 +232,7 @@ impl<'a> Binder<'a> {
             notices: Vec::new(),
             params: ParamTable::new(&ctx.declared_params),
             scopes: Vec::new(),
+            lateral_hint_items: Vec::new(),
             cte_frames: Vec::new(),
             depth: 0,
             agg_depth: 0,

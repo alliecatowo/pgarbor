@@ -127,9 +127,15 @@ pub fn require_sequence_privilege(se: &SessionEnv, seq: Oid, mode: u32) -> Resul
 /// Require `EXECUTE` on user function `f` (PG `pg_proc_aclcheck`): superusers pass; otherwise the
 /// function's ACL (`acldefault(Function)` = PUBLIC may execute, when `acl` is None).
 pub fn require_function_privilege(se: &SessionEnv, f: &pgarbor_catalog::model::Function) -> Result<()> {
-    let snap = se.env.snapshot();
-    let user = se.env.current_user();
-    let graph = RoleGraph::build(snap, se.env.database())?;
+    require_function_privilege_as(se, f, se.env.current_user())
+}
+
+pub(crate) fn require_function_privilege_as(
+    se: &SessionEnv,
+    f: &pgarbor_catalog::model::Function,
+    user: Oid,
+) -> Result<()> {
+    let graph = RoleGraph::build(se.env.snapshot(), se.env.database())?;
     if graph.is_superuser(user) {
         return Ok(());
     }
@@ -137,7 +143,8 @@ pub fn require_function_privilege(se: &SessionEnv, f: &pgarbor_catalog::model::F
     if privilege_mask(&graph, user, f.owner, &acl, acl_mode::EXECUTE, false)? != 0 {
         return Ok(());
     }
-    Err(permission_denied_for("function", &f.name))
+    let word = if f.kind == pgarbor_catalog::model::FuncKind::Procedure { "procedure" } else { "function" };
+    Err(permission_denied_for(word, &f.name))
 }
 
 #[cfg(test)]
