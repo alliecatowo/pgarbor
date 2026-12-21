@@ -162,25 +162,41 @@ impl RawStatement {
     }
 }
 
+#[path = "cursor.rs"]
+pub mod cursor;
+
 /// Parse a query string into statements (module docs). Zero statements = empty query.
 ///
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    parse_ranges(src, &tokens, split_statements(&tokens))
+}
+
+fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
     let tokens = match Tokenizer::new(&dialect, sql).tokenize_with_location() {
         Ok(t) => t,
         Err(e) => {
-            let err = syntax_error::translate_tokenizer_error(&e.message, e.location, &src)?;
+            let err = syntax_error::translate_tokenizer_error(&e.message, e.location, src)?;
             return Err(err);
         }
     };
 
+    Ok(tokens)
+}
+
+fn parse_ranges(
+    src: Arc<SourceMap>,
+    tokens: &[TokenWithSpan],
+    ranges: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Vec<RawStatement>> {
     // Step 3 and 4, grammar phase for every chunk first (like pg_parse_query), analysis after.
     let mut staged: Vec<Staged> = Vec::new();
-    for (start, end) in split_statements(&tokens) {
+    for (start, end) in ranges {
         let first = &tokens[start];
         let last = &tokens[end - 1];
         let (byte_start, first_end) = token_bytes(&src, &first.span)?;
