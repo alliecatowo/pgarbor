@@ -1919,8 +1919,10 @@ mod tests {
         let ts = tstz("2024-01-31 23:00+00");
         let args = [ts.clone(), iv(0, 1, 0), txt("Mars/Base")];
         assert_eq!(err(call(timestamptz_pl_interval_at_zone, &args)).0, "22023");
-        let args = [ts, iv(0, 1, 0), txt("Europe/Warsaw")];
-        assert_eq!(err(call(timestamptz_pl_interval_at_zone, &args)).0, "0A000");
+        // One calendar day across the spring transition in Warsaw is 23 hours.
+        let args = [tstz("2024-03-30 12:00+00"), iv(0, 1, 0), txt("Europe/Warsaw")];
+        let shifted = call(timestamptz_pl_interval_at_zone, &args).expect("named zone");
+        assert_eq!(show_tstz(&shifted), "2024-03-31 11:00:00+00");
     }
 
     #[test]
