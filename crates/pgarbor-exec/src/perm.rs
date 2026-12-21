@@ -137,7 +137,8 @@ pub fn require_function_privilege(se: &SessionEnv, f: &pgarbor_catalog::model::F
     if privilege_mask(&graph, user, f.owner, &acl, acl_mode::EXECUTE, false)? != 0 {
         return Ok(());
     }
-    Err(permission_denied_for("function", &f.name))
+    let word = if f.kind == pgarbor_catalog::model::FuncKind::Procedure { "procedure" } else { "function" };
+    Err(permission_denied_for(word, &f.name))
 }
 
 #[cfg(test)]
