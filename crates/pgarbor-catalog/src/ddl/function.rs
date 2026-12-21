@@ -728,7 +728,7 @@ impl<'a> CatalogTxn<'a> {
         for obj in updates {
             self.put(obj)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&target), change, rewriter, &env)
     }
 }
 

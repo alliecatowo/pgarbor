@@ -191,7 +191,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::GroupingSets(_) => Err(diag::syntax_error_near("GROUPING SETS", pos)),
         Expr::Cube(_) => Err(diag::syntax_error_near("CUBE", pos)),
         Expr::Rollup(_) => Err(diag::syntax_error_near("ROLLUP", pos)),
-        Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => Err(diag::syntax_error_near("*", pos)),
+        Expr::Wildcard(_) => Err(diag::syntax_error_near("*", pos)),
+        // `t.*` as an operand is the whole row, as `t` is.
+        Expr::QualifiedWildcard(name, _) => expr_func::whole_row_arg(b, name).map(|row| row.expr),
         Expr::Struct { .. } => Err(diag::syntax_error_near("STRUCT", pos)),
         Expr::Named { .. } => Err(diag::syntax_error_near("=>", pos)),
         Expr::Dictionary(_) => Err(diag::syntax_error_near("{", pos)),

@@ -18,6 +18,7 @@ for sch, name, kind, const, oid in re.findall(r"/// `(\w+)\.(\w+)` \(relkind '(\
 # --- producers (file stem in src/vrel) -> relation names
 PRODUCERS = {
     "pg_class": ["pg_namespace", "pg_class", "pg_inherits", "pg_sequence", "pg_rewrite"],
+    "triggers": ["pg_trigger", "pg_event_trigger"],
     "pg_attribute": ["pg_attribute", "pg_attrdef"],
     "pg_type": ["pg_type", "pg_enum", "pg_range"],
     "pg_constraint": ["pg_index", "pg_constraint"],
@@ -40,7 +41,8 @@ PRODUCERS = {
 IS_PRODUCERS = {
     "is_core": ["schemata", "tables", "views", "sequences", "information_schema_catalog_name", "character_sets",
                 "collations", "collation_character_set_applicability", "enabled_roles", "applicable_roles",
-                "administrable_role_authorizations", "user_defined_types", "attributes"],
+                "administrable_role_authorizations", "user_defined_types", "attributes",
+                "triggers", "triggered_update_columns"],
     "is_columns": ["columns", "element_types", "domains", "domain_constraints", "column_domain_usage",
                    "column_udt_usage", "domain_udt_usage", "column_column_usage"],
     "is_constraints": ["table_constraints", "key_column_usage", "referential_constraints",
@@ -56,7 +58,6 @@ IS_PRODUCERS = {
 # --- relations that are correctly EMPTY because PGArbor has no such objects (reason shown in docs)
 EMPTY = {
     ("pg_catalog", "pg_default_acl"): "ALTER DEFAULT PRIVILEGES is unsupported (binder 0A000), so no default ACL rows can exist",
-    ("pg_catalog", "pg_event_trigger"): "event triggers are unsupported",
     ("pg_catalog", "pg_foreign_data_wrapper"): "foreign data wrappers are unsupported",
     ("pg_catalog", "pg_foreign_server"): "foreign servers are unsupported",
     ("pg_catalog", "pg_foreign_table"): "foreign tables are unsupported",
@@ -77,7 +78,6 @@ EMPTY = {
     ("pg_catalog", "pg_subscription"): "logical replication is unsupported",
     ("pg_catalog", "pg_subscription_rel"): "logical replication is unsupported",
     ("pg_catalog", "pg_transform"): "transforms are unsupported",
-    ("pg_catalog", "pg_trigger"): "triggers are unsupported in v1 (RI triggers are internal and not materialized)",
     ("pg_catalog", "pg_file_settings"): "there is no configuration file",
     ("pg_catalog", "pg_hba_file_rules"): "there is no pg_hba.conf",
     ("pg_catalog", "pg_ident_file_mappings"): "there is no pg_ident.conf",
@@ -117,8 +117,6 @@ EMPTY = {
     ("information_schema", "foreign_table_options"): "foreign tables are unsupported",
     ("information_schema", "foreign_tables"): "foreign tables are unsupported",
     ("information_schema", "transforms"): "transforms are unsupported",
-    ("information_schema", "triggered_update_columns"): "triggers are unsupported in v1",
-    ("information_schema", "triggers"): "triggers are unsupported in v1",
     ("information_schema", "user_mapping_options"): "user mappings are unsupported",
     ("information_schema", "user_mappings"): "user mappings are unsupported",
 }

@@ -242,8 +242,6 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreateType { .. } => ddl_objects::bind_create_type(b, stmt),
         Statement::CreateDomain(_) => ddl_objects::bind_create_domain(b, stmt),
         Statement::CreateDatabase { .. } => ddl_objects::bind_create_database(b, stmt),
-        Statement::CreateTrigger(t) => bind_create_trigger(b, t),
-        Statement::DropTrigger(t) => bind_drop_trigger(b, t),
         Statement::CreateFunction(_) | Statement::CreateProcedure { .. } => ddl_function::bind_create_function(b, stmt),
 
         // --- ALTER ---
@@ -305,6 +303,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
 pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
+        ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
         }
@@ -559,79 +558,4 @@ mod tests {
         let got: Vec<&str> = alter_action_starts(t).into_iter().map(|o| &t[o..o + 4]).collect();
         assert_eq!(got, vec!["SECU", "NOT ", "EXTE", "COST"]);
     }
-}
-
-fn trigger_name(b: &mut Binder<'_>, name: &sqlparser::ast::ObjectName) -> Result<String> {
-    match name.0.as_slice() {
-        [part] => part.as_ident().map(|id| b.ident(id))
-            .ok_or_else(|| PgError::unimplemented("SQL-04", "trigger name")),
-        _ => Err(PgError::unimplemented("SQL-04", "qualified trigger name")),
-    }
-}
-
-fn bind_create_trigger(b: &mut Binder<'_>, t: &sqlparser::ast::CreateTrigger) -> Result<BoundStatement> {
-    use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
-    use sqlparser::ast::{TriggerEvent as Event, TriggerObject, TriggerObjectKind, TriggerPeriod};
-
-    let unsupported = || PgError::unimplemented("SQL-04", "CREATE TRIGGER variant");
-    if t.or_alter || t.temporary || t.or_replace || t.is_constraint
-        || t.period != Some(TriggerPeriod::Before) || !t.period_before_table
-        || !matches!(t.trigger_object, Some(TriggerObjectKind::ForEach(TriggerObject::Row) | TriggerObjectKind::For(TriggerObject::Row)))
-        || t.condition.is_some() || t.characteristics.is_some()
-        || !t.referencing.is_empty() || t.referenced_table_name.is_some()
-        || t.statements.is_some() || t.statements_as
-    {
-        return Err(unsupported());
-    }
-    let name = trigger_name(b, &t.name)?;
-    let mut events = Vec::new();
-    for event in &t.events {
-        let event = match event {
-            Event::Insert => TriggerEvent::Insert,
-            Event::Update(cols) if cols.is_empty() => TriggerEvent::Update,
-            Event::Delete => TriggerEvent::Delete,
-            _ => return Err(unsupported()),
-        };
-        if events.contains(&event) {
-            return Err(PgError::new(SqlState::SYNTAX_ERROR, "duplicate trigger events specified"));
-        }
-        events.push(event);
-    }
-    if events.is_empty() {
-        return Err(unsupported());
-    }
-    let table = b.qual(&t.table_name)?;
-    super::types::check_database(b, &table)?;
-    let relation = b.env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
-    let body = t.exec_body.as_ref().ok_or_else(unsupported)?;
-    if body.func_desc.args.as_ref().is_some_and(|args| !args.is_empty()) {
-        return Err(unsupported());
-    }
-    let function_name = b.qual(&body.func_desc.name)?;
-    super::types::check_database(b, &function_name)?;
-    let function = b.env.function_candidates(function_name.schema.as_deref(), &function_name.name)?
-        .into_iter()
-        .filter(|f| f.arg_types.is_empty())
-        .min_by_key(|f| f.path_pos)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {}() does not exist", body.func_desc.name)))?;
-    if function.ret != pgarbor_types::oids::TRIGGER {
-        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("function {} must return type trigger", body.func_desc.name)));
-    }
-    Ok(BoundStatement::CreateTrigger(Trigger { oid: 0, relation, function: function.oid, name, events }))
-}
-
-fn bind_drop_trigger(b: &mut Binder<'_>, t: &sqlparser::ast::DropTrigger) -> Result<BoundStatement> {
-    let table_name = t.table_name.as_ref().ok_or_else(|| PgError::unimplemented("SQL-04", "DROP TRIGGER without ON"))?;
-    let table = b.qual(table_name)?;
-    super::types::check_database(b, &table)?;
-    let name = trigger_name(b, &t.trigger_name)?;
-    if t.option == Some(sqlparser::ast::ReferentialAction::Cascade) {
-        return Err(PgError::unimplemented("SQL-04", "DROP TRIGGER variant"));
-    }
-    let relation = match b.env.resolve_relation(table.schema.as_deref(), &table.name) {
-        Ok(rel) => Some(rel.oid),
-        Err(e) if t.if_exists && matches!(e.sqlstate.code(), "42P01" | "3F000") => None,
-        Err(e) => return Err(e),
-    };
-    Ok(BoundStatement::DropTrigger { relation, table: table_name.to_string(), name, if_exists: t.if_exists })
 }

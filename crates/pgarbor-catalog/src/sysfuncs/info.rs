@@ -13,7 +13,7 @@
 //! | `pg_get_indexdef(oid)`, `pg_get_indexdef(oid, int, bool)` | `deparse::indexdef`; the 3-arg form with column number |
 //! | `pg_get_viewdef(oid)`, `(oid, bool)`, `(oid, int)`, `(text)`, `(text, bool)` | `deparse::viewdef`; text forms resolve via `reg_lookup_impl(Class)`; non-view -> 42809? PG returns NULL for unknown OID and raises `"t" is not a view` for non-view relations: follow PG |
 //! | `pg_get_ruledef(oid [, bool])` | for view rules: `CREATE RULE "_RETURN" AS ON SELECT TO t DO INSTEAD <viewdef>`-style text from `pg_rewrite` row (rule OID = view OID); unknown -> NULL |
-//! | `pg_get_triggerdef(oid [, bool])` | no triggers: `XX000 could not find tuple for trigger <oid>` (PG wording, `errors::cache_lookup_failed`-style) |
+//! | `pg_get_triggerdef(oid [, bool])` | `deparse::triggerdef`; NULL for an unknown OID |
 //! | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)`, `pg_get_functiondef(oid)`, `pg_get_function_sqlbody(oid)`, `pg_get_function_arg_default(oid, int)` | `deparse::*`; builtin functions work too (`BuiltinProc`) |
 //! | `pg_get_serial_sequence(text, text)` | table name resolved via `reg_lookup_impl(Class)`, column by name (42703 `column "x" of relation "t" does not exist`), result via `deparse::serial_sequence`; a table that does not exist -> 42P01 |
 //! | `pg_get_userbyid(oid)` | role name, unknown -> `unknown (OID=<n>)` |
@@ -107,9 +107,11 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(ruledef(env, oid, pretty_arg(args, 1))?))
         }
-        // PG 18 `pg_get_triggerdef_worker` returns NULL for an unknown trigger OID (missing_ok);
-        // PGArbor has no triggers, so every OID is unknown.
-        "pg_get_triggerdef" => Ok(Datum::Null),
+        // NULL for an unknown trigger OID (PG `pg_get_triggerdef_worker` with missing_ok).
+        "pg_get_triggerdef" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(opt_text(deparse::triggerdef(env, oid, pretty_arg(args, 1))?))
+        }
         "pg_get_function_arguments" => func_text(args, |o| deparse::function_arguments(env, o)),
         "pg_get_function_identity_arguments" => func_text(args, |o| deparse::function_identity_arguments(env, o)),
         "pg_get_function_result" => func_text(args, |o| deparse::function_result(env, o)),
@@ -648,6 +650,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -812,6 +815,22 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::Trigger => {
+            let Some(t) = snap.trigger(addr.oid) else { return Ok(None) };
+            let Some((ns, table, _)) = snap.class_identity(t.relation) else { return Ok(None) };
+            let schema = nsname(env, ns);
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("{} on {}", qi(&t.name)?, qual(&schema, table)?),
+                names: vec![schema, table.to_string(), t.name.clone()],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::EventTrigger => match snap.event_trigger(addr.oid) {
+            Some(t) => Ok(Some(simple_ident(None, &t.name)?)),
+            None => Ok(None),
+        },
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator
@@ -819,7 +838,6 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         | ObjClass::Language
         | ObjClass::AccessMethod
         | ObjClass::Extension
-        | ObjClass::Trigger
         | ObjClass::Tablespace
         | ObjClass::OpClass
         | ObjClass::OpFamily

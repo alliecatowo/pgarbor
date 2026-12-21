@@ -239,6 +239,12 @@ impl CatalogSnapshot {
                 idx.fks_referencing.entry(fk.ref_table).or_default().push(c.oid);
             }
         }
+        for t in data.triggers.values() {
+            idx.triggers_by_table.entry(t.relation).or_default().push(t.oid);
+        }
+        for list in idx.triggers_by_table.values_mut() {
+            list.sort_by(|a, b| data.triggers[a].name.cmp(&data.triggers[b].name));
+        }
         for s in data.sequences.values() {
             if let Some(owner) = s.owned_by {
                 idx.sequences_by_owner.entry(owner).or_default().push(s.oid);
@@ -299,6 +305,11 @@ impl CatalogSnapshot {
         for f in data.functions.values() {
             if !idx.namespaces.contains_key(&f.namespace) {
                 return Err(corrupt("function", f.oid, "namespace", f.namespace));
+            }
+        }
+        for t in data.triggers.values() {
+            if !data.relations.contains_key(&t.relation) {
+                return Err(corrupt("trigger", t.oid, "table", t.relation));
             }
         }
         for c in data.constraints.values() {

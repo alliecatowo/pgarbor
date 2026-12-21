@@ -225,6 +225,7 @@ pub enum ExtObject {
     Collation(Collation),
     Extension(Extension),
     TsConfig(TsConfig),
+    EventTrigger(super::object::EventTrigger),
 }
 
 impl ExtObject {
@@ -240,6 +241,7 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::EventTrigger(t) => t.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

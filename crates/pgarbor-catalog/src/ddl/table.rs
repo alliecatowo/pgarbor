@@ -450,6 +450,9 @@ impl<'a> CatalogTxn<'a> {
             self.finish_inheritance(table_oid, m, spec)?;
         }
         self.finish_partitioning(table_oid, spec)?;
+        if let Some(p) = &spec.extra.partition_of {
+            self.clone_row_triggers_to_partition(p.parent, table_oid)?;
+        }
 
         // 7. result
         let indexes: Vec<Oid> =

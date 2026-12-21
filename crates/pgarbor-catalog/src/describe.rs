@@ -106,7 +106,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             .iter()
             .find(|a| a.oid == addr.oid)
             .map(|a| format!("access method {}", a.name))),
-        ObjClass::Extension | ObjClass::TsConfig => Ok(crate::ext::describe_ext(env, addr)?.flatten()),
+        ObjClass::Extension | ObjClass::TsConfig | ObjClass::EventTrigger => Ok(crate::ext::describe_ext(env, addr)?.flatten()),
         ObjClass::Rewrite => {
             // The `_RETURN` rule of a view or materialized view; its OID is the relation's OID.
             match snap.relation(addr.oid) {
@@ -117,7 +117,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
                 _ => Ok(None),
             }
         }
-        ObjClass::Trigger => match snap.data().triggers.get(&addr.oid) {
+        ObjClass::Trigger => match snap.trigger(addr.oid) {
             Some(t) => {
                 let name = quote_identifier(&t.name)?;
                 Ok(relation_description(env, t.relation)?.map(|rel| format!("trigger {name} on {rel}")))
@@ -166,6 +166,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Cast
         | ObjClass::Extension
         | ObjClass::TsConfig
+        | ObjClass::EventTrigger
         | ObjClass::OpClass
         | ObjClass::OpFamily
         | ObjClass::AmOp
@@ -174,7 +175,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::Language => builtin::LANGUAGES.iter().find(|l| l.oid == addr.oid).map(|_| "language"),
         ObjClass::AccessMethod => builtin::ACCESS_METHODS.iter().find(|a| a.oid == addr.oid).map(|_| "access method"),
         ObjClass::Rewrite => snap.relation(addr.oid).filter(|r| r.view.is_some()).map(|_| "rule"),
-        ObjClass::Trigger => None,
+        ObjClass::Trigger => snap.trigger(addr.oid).map(|_| "trigger"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };
     Ok(word)

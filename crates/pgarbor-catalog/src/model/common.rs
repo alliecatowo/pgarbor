@@ -39,6 +39,7 @@ pub mod class_oid {
     pub const PG_AMPROC: Oid = 2603;
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
+    pub const PG_EVENT_TRIGGER: Oid = 3466;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -76,6 +77,7 @@ pub enum ObjClass {
     AmProc,
     Conversion,
     TsConfig,
+    EventTrigger,
 }
 
 impl ObjClass {
@@ -106,6 +108,7 @@ impl ObjClass {
             ObjClass::AmProc => PG_AMPROC,
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
+            ObjClass::EventTrigger => PG_EVENT_TRIGGER,
         }
     }
 
@@ -136,6 +139,7 @@ impl ObjClass {
             PG_AMPROC => ObjClass::AmProc,
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
+            PG_EVENT_TRIGGER => ObjClass::EventTrigger,
             _ => return None,
         })
     }

@@ -38,6 +38,7 @@ pub mod ddl_objects;
 pub mod ddl_policy;
 pub mod ddl_partition;
 pub mod ddl_table;
+pub mod ddl_trigger;
 pub mod ddl_view;
 pub mod dispatch;
 pub mod expr;

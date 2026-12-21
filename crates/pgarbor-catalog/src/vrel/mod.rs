@@ -79,6 +79,7 @@ pub mod runtime;
 pub mod stats;
 pub mod unsupported;
 mod text_search;
+mod triggers;
 
 use crate::builtin::{self, SystemRel};
 use crate::env::CatalogEnv;
@@ -153,6 +154,7 @@ pub trait VirtualRelation: Sync + Send {
 
 const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     text_search::RELATIONS,
+    triggers::RELATIONS,
     pg_ext::RELATIONS,
     pg_policy::RELATIONS,
     pg_class::RELATIONS,

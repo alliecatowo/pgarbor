@@ -96,6 +96,7 @@ fn ensure_exists(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
         }
         ObjClass::Constraint => (snap.constraint(addr.oid).is_some(), "constraint"),
         ObjClass::Proc => (snap.function(addr.oid).is_some() || addr.is_pinned(), "function"),
+        ObjClass::Trigger => (snap.trigger(addr.oid).is_some(), "trigger"),
         ObjClass::Role => (snap.role(addr.oid).is_some() || builtin::builtin_role(addr.oid).is_some(), "role"),
         ObjClass::Database => {
             (snap.database(addr.oid).is_some() || builtin::builtin_database(addr.oid).is_some(), "database")
@@ -164,7 +165,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database => addr.class.classid(),
+            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
