@@ -340,7 +340,8 @@ pub fn bind_create_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundState
     if name.starts_with("pg_") {
         return Err(errors::reserved_schema_name(&name));
     }
-    Ok(BoundStatement::CreateSchema { name, owner, if_not_exists: *if_not_exists })
+    let elements = std::mem::take(&mut b.schema_elements);
+    Ok(BoundStatement::CreateSchema { name, owner, if_not_exists: *if_not_exists, elements })
 }
 
 /// Positions of the options of `CREATE SEQUENCE name <options>`, in written order (PG's `DefElem`

@@ -68,6 +68,7 @@ use crate::extra_stmt::ExtraStatement;
 use crate::fk_set_opts::{self, FkSetGroup};
 use crate::identity_opts::{self, IdentityGroup};
 use crate::parser_extra;
+use crate::schema_elements;
 use crate::source::SourceMap;
 use crate::strict_check;
 use crate::syntax_error;
@@ -88,7 +89,7 @@ pub enum Parsed {
 
 /// One statement of a submitted query string.
 // CONTRACT
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RawStatement {
     pub parsed: Parsed,
     /// Exact source text of the statement: from its first to its last non-whitespace token, without
@@ -107,6 +108,9 @@ pub struct RawStatement {
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
+    /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
+    /// for every other statement.
+    pub schema_elements: Vec<RawStatement>,
     /// Byte range of `text` inside `source.text()`.
     pub byte_start: usize,
     pub byte_end: usize,
@@ -209,6 +213,10 @@ fn stage_statement(
     start: usize,
     end: usize,
 ) -> Result<Staged> {
+    let elements = schema_elements::split(&tokens[start..end]);
+    if let Some((first_element, _)) = elements.first() {
+        return stage_create_schema(src, tokens, start, end, start + first_element, &elements);
+    }
     let first = &tokens[start];
     let last = &tokens[end - 1];
     let (byte_start, first_end) = token_bytes(src, &first.span)?;
@@ -234,26 +242,6 @@ fn stage_statement(
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
     let mut overriding = None;
-    if let Some(at) = create_schema_element_at(&toks) {
-        // Parsed and located, but not executed: schema elements need the binder to create objects in
-        // the new schema (PG `transformCreateSchemaStmtElements`). Reject the whole statement, so nothing
-        // is created (PG runs the elements in the same statement, atomically).
-        // gram.y: `CREATE SCHEMA IF NOT EXISTS ... <elements>` is 0A000 with its own message, not a gap.
-        let header: Vec<String> = toks[..at].iter().filter_map(|t| bare_word(&t.token)).collect();
-        let if_not_exists = header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS");
-        let err = if if_not_exists {
-            PgError::new(
-                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
-            )
-        } else {
-            PgError::unimplemented("SQL-01", "CREATE SCHEMA with schema elements")
-        };
-        return Err(match src.char_pos(toks[at].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
     } else if parser_extra::is_extra_statement(&toks)? {
@@ -303,12 +291,49 @@ fn stage_statement(
         fk_set_groups,
         view_trailer,
         overriding,
+        schema_elements: Vec::new(),
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
         byte_end,
         pos,
         first_text: src.slice(byte_start, first_end).to_string(),
     })
+}
+
+/// `CREATE SCHEMA ... schema_element ...`: the header (up to token `at`) and every element are staged
+/// as statements of their own; `elements` are token ranges relative to `start`.
+fn stage_create_schema(
+    src: &SourceMap,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    at: usize,
+    elements: &[(usize, usize)],
+) -> Result<Staged> {
+    let (_, header_end) = trim_range(tokens, start, at).ok_or_else(|| PgError::internal("empty CREATE SCHEMA"))?;
+    let header: Vec<String> = tokens[start..header_end].iter().filter_map(|t| bare_word(&t.token)).collect();
+    let mut staged = stage_statement(src, tokens, start, header_end)?;
+    for &(s, e) in elements {
+        let (s, e) = (start + s, start + e);
+        schema_elements::check_element(&tokens[s..e], src)?;
+        let element = stage_statement(src, tokens, s, e)?;
+        schema_elements::reject_table_as(&element.parsed, &tokens[s..e], src)?;
+        staged.schema_elements.push(element);
+    }
+    if header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS") {
+        let err = PgError::new(
+            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+            "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+        );
+        return Err(match src.char_pos(tokens[at].span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        });
+    }
+    let (_, byte_end) = token_bytes(src, &tokens[end - 1].span)?;
+    staged.text = src.slice(staged.byte_start, byte_end).to_string();
+    staged.byte_end = byte_end;
+    Ok(staged)
 }
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
@@ -319,6 +344,7 @@ struct Staged {
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
     overriding: Option<crate::ir::stmt::Overriding>,
+    schema_elements: Vec<Staged>,
     text: String,
     byte_start: usize,
     byte_end: usize,
@@ -335,6 +361,11 @@ impl Staged {
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
             overriding: self.overriding,
+            schema_elements: self
+                .schema_elements
+                .into_iter()
+                .map(|e| e.finish(src, index))
+                .collect::<Result<Vec<_>>>()?,
             text: self.text,
             byte_start: self.byte_start,
             byte_end: self.byte_end,
@@ -3963,31 +3994,6 @@ fn bracket_close(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
-/// Index (in `toks`) of the first schema element of `CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role]
-/// schema_element...` (PG gram.y `CreateSchemaStmt`), or `None` when the chunk is not a CREATE SCHEMA or has no
-/// elements. A schema element starts with an unquoted `CREATE` or `GRANT` at depth zero after the header; the
-/// header itself cannot contain either word unquoted, so the first such token is the element list.
-fn create_schema_element_at(toks: &[TokenWithSpan]) -> Option<usize> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let first = bare_word(&toks.get(*sig.first()?)?.token)?;
-    let second = bare_word(&toks.get(*sig.get(1)?)?.token)?;
-    if first != "CREATE" || second != "SCHEMA" {
-        return None;
-    }
-    let mut depth = 0usize;
-    for &i in sig.iter().skip(2) {
-        match toks[i].token {
-            Token::LParen | Token::LBracket => depth += 1,
-            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 && matches!(bare_word(&toks[i].token).as_deref(), Some("CREATE") | Some("GRANT")) {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /// Index of the first token at or after `from` that is the unquoted word `word` (uppercase) at parenthesis
 /// and bracket depth zero.
 fn find_depth0_word(toks: &[TokenWithSpan], from: usize, word: &str) -> Option<usize> {
@@ -6735,16 +6741,11 @@ mod tests {
     }
 
     #[test]
-    fn create_schema_elements_are_leased_0a000_at_the_element() {
-        // The element keyword is at character 19; PostgreSQL accepts the statement, PGArbor does not run it yet.
-        let e = parse("CREATE SCHEMA s20 CREATE SEQUENCE seq20").err().expect("unsupported");
-        assert_eq!(e.sqlstate.code(), "0A000");
-        assert_eq!(e.position, Some(19));
-        assert!(parse("CREATE SCHEMA s20").is_ok());
-        // gram.y: IF NOT EXISTS with elements has its own 0A000 message.
+    fn create_schema_if_not_exists_takes_no_elements() {
         let e = parse("CREATE SCHEMA IF NOT EXISTS s20 CREATE SEQUENCE seq20").err().expect("unsupported");
         assert_eq!(e.sqlstate.code(), "0A000");
         assert_eq!(e.message, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
+        assert_eq!(e.position, Some(33));
     }
 
     #[test]
