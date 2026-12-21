@@ -100,6 +100,10 @@ pub fn feq(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= EPSILON
 }
 
+pub fn fne(a: f64, b: f64) -> bool {
+    a != b && (a - b).abs() > EPSILON
+}
+
 pub fn flt(a: f64, b: f64) -> bool {
     a + EPSILON < b
 }

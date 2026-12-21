@@ -267,18 +267,7 @@ pub fn input(ty: TypeId, s: &str) -> Result<Datum> {
         oids::LINE => line_input(&mut input)?,
         oids::PATH => {
             let n = input.pair_count().ok_or_else(|| input.bad())?;
-            input.space();
-            // One extra parenthesis may wrap the whole path.
-            let mut depth = 0;
-            if input.peek() == b'(' && input.peek_at(input.after_space(input.pos + 1)) == b'(' {
-                input.pos += 1;
-                depth = 1;
-            }
             let (points, open) = input.path(true, n)?;
-            if depth == 1 {
-                input.expect(b')')?;
-                input.space();
-            }
             input.end()?;
             Geo::Path { closed: !open, points }
         }

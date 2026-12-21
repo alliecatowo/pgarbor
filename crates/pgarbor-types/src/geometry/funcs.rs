@@ -65,6 +65,11 @@ fn out_lseg(a: Point, b: Point) -> Result<Datum> {
     Ok(value(Geo::Lseg([a, b])))
 }
 
+/// A closest point is NULL when its distance is undefined.
+fn out_closest((p, distance): (Point, f64)) -> Result<Datum> {
+    out_maybe_point((!distance.is_nan()).then_some(p))
+}
+
 fn out_box(b: GeoBox) -> Result<Datum> {
     Ok(value(Geo::Box(b)))
 }
@@ -228,15 +233,17 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "lseg_distance" => |a, _| out_float(ops::closest_seg_to_seg(lseg(a, 0)?, lseg(a, 1)?)?.1),
 
         // Closest points.
-        "close_pl" => |a, _| out_maybe_point(ops::closest_on_line(line(a, 1)?, point(a, 0)?)?.0),
-        "close_ps" => |a, _| out_point(ops::closest_on_seg(lseg(a, 1)?, point(a, 0)?)?.0),
+        "close_pl" => |a, _| {
+            let (p, distance) = ops::closest_on_line(line(a, 1)?, point(a, 0)?)?;
+            out_maybe_point(p.filter(|_| !distance.is_nan()))
+        },
+        "close_ps" => |a, _| out_closest(ops::closest_on_seg(lseg(a, 1)?, point(a, 0)?)?),
         "close_lseg" => |a, _| {
             let (s, t) = (lseg(a, 0)?, lseg(a, 1)?);
             if ops::seg_slope(s)? == ops::seg_slope(t)? {
                 return Ok(Datum::Null);
             }
-            let (p, d) = ops::closest_seg_to_seg(t, s)?;
-            out_maybe_point((!d.is_nan()).then_some(p))
+            out_closest(ops::closest_seg_to_seg(t, s)?)
         },
         "close_ls" => |a, _| {
             let (l, s) = (line(a, 0)?, lseg(a, 1)?);
@@ -244,11 +251,10 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             if ops::seg_slope(s)? == ops::line_slope(l)? {
                 return Ok(Datum::Null);
             }
-            let (p, d) = ops::closest_seg_to_line(s, l)?;
-            out_maybe_point((!d.is_nan()).then_some(p))
+            out_closest(ops::closest_seg_to_line(s, l)?)
         },
-        "close_pb" => |a, _| out_point(ops::closest_on_box(boxv(a, 1)?, point(a, 0)?)?.0),
-        "close_sb" => |a, _| out_point(ops::closest_box_to_seg(boxv(a, 1)?, lseg(a, 0)?)?.0),
+        "close_pb" => |a, _| out_closest(ops::closest_on_box(boxv(a, 1)?, point(a, 0)?)?),
+        "close_sb" => |a, _| out_closest(ops::closest_box_to_seg(boxv(a, 1)?, lseg(a, 0)?)?),
 
         // Distances.
         "dist_pl" => |a, _| out_float(ops::closest_on_line(line(a, 1)?, point(a, 0)?)?.1),
@@ -472,7 +478,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "circle_above" => |a, _| circles(a, |c, d| Ok(fgt(mi(c.center.y, c.radius)?, pl(d.center.y, d.radius)?))),
         "circle_overabove" => |a, _| circles(a, |c, d| Ok(fge(mi(c.center.y, c.radius)?, mi(d.center.y, d.radius)?))),
         "circle_eq" => |a, _| areas(a, feq),
-        "circle_ne" => |a, _| areas(a, |x, y| !feq(x, y)),
+        "circle_ne" => |a, _| areas(a, fne),
         "circle_lt" => |a, _| areas(a, flt),
         "circle_le" => |a, _| areas(a, fle),
         "circle_gt" => |a, _| areas(a, fgt),

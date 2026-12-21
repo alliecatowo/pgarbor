@@ -191,7 +191,7 @@ fn line_inverse_slope(l: Line) -> Result<f64> {
 pub fn closest_on_line(l: Line, p: Point) -> Result<(Option<Point>, f64)> {
     let perpendicular = line_from(p, line_inverse_slope(l)?)?;
     match line_intersection(perpendicular, l)? {
-        Some(q) if !q.x.is_nan() && !q.y.is_nan() => Ok((Some(q), distance(p, q)?)),
+        Some(q) => Ok((Some(q), distance(p, q)?)),
         _ => Ok((None, f64::NAN)),
     }
 }
@@ -285,7 +285,10 @@ pub fn closest_seg_to_seg(on: Seg, to: Seg) -> Result<(Point, f64)> {
 // --- boxes -------------------------------------------------------------------------------------
 
 pub fn box_from(p: Point, q: Point) -> GeoBox {
-    GeoBox { high: pt(max(p.x, q.x), max(p.y, q.y)), low: pt(min(p.x, q.x), min(p.y, q.y)) }
+    // On a tie the second point supplies `high`, which shows with signed zeros.
+    let order = |a: f64, b: f64| if lt(b, a) { (a, b) } else { (b, a) };
+    let ((high_x, low_x), (high_y, low_y)) = (order(p.x, q.x), order(p.y, q.y));
+    GeoBox { high: pt(high_x, high_y), low: pt(low_x, low_y) }
 }
 
 /// Bounding box of a non-empty point list.
@@ -670,9 +673,10 @@ pub fn circle_polygon(npts: i32, c: Circle) -> Result<Vec<Point>> {
     (0..npts)
         .map(|i| {
             let angle = mul(f64::from(i), step)?;
+            let (sin, cos) = super::trig::sin_cos(angle);
             Ok(pt(
-                mi(c.center.x, mul(c.radius, angle.cos())?)?,
-                pl(c.center.y, mul(c.radius, angle.sin())?)?,
+                mi(c.center.x, mul(c.radius, cos)?)?,
+                pl(c.center.y, mul(c.radius, sin)?)?,
             ))
         })
         .collect()

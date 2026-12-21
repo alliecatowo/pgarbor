@@ -7,6 +7,7 @@ mod funcs;
 mod io;
 mod math;
 mod ops;
+mod trig;
 
 pub(crate) use funcs::lookup;
 pub use io::{input, output, recv, send};
@@ -96,5 +97,60 @@ impl Geo {
             // varlena header, npts, bounding box
             Geo::Polygon(points) => 40 + 16 * points.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{IoConfig, IoCtx};
+    use crate::datum::TypeId;
+    use crate::oids;
+    use crate::registry::builtin_env;
+    use crate::tuple::{decode_columns, decode_row, encode_row};
+
+    const SAMPLES: [(pgarbor_common::Oid, &str); 8] = [
+        (oids::POINT, "(1.5,-2)"),
+        (oids::LINE, "{1,-1,0}"),
+        (oids::LSEG, "[(0,0),(1,1)]"),
+        (oids::BOX, "(1,1),(0,0)"),
+        (oids::PATH, "[(0,0),(1,1),(2,0)]"),
+        (oids::PATH, "((0,0),(1,1))"),
+        (oids::POLYGON, "((0,0),(1,1),(2,0))"),
+        (oids::CIRCLE, "<(1,2),3>"),
+    ];
+
+    #[test]
+    fn text_binary_and_row_encodings_round_trip() {
+        let config = IoConfig::default();
+        let ctx = IoCtx::new(builtin_env(), &config);
+        for (oid, text) in SAMPLES {
+            let ty = TypeId::of(oid);
+            let value = crate::io::input(&ctx, ty, text).unwrap();
+            assert_eq!(crate::io::output(&ctx, ty, &value).unwrap(), text);
+            let wire = crate::io::send(&ctx, ty, &value).unwrap();
+            assert_eq!(crate::io::recv(&ctx, ty, &wire).unwrap(), value, "{text}");
+            assert!(crate::io::recv(&ctx, ty, &wire[..wire.len() - 1]).is_err(), "{text}");
+            let row = encode_row(&[value.clone(), Datum::Int4(7)]).unwrap();
+            assert_eq!(decode_row(&row).unwrap(), [value, Datum::Int4(7)]);
+            assert_eq!(decode_columns(&row, &[1], 2).unwrap(), [Datum::Int4(7)]);
+            assert!(decode_row(&row[..row.len() - 1]).is_err(), "{text}");
+        }
+    }
+
+    /// Forms PostgreSQL 18.6 accepts or rejects beyond the recorded cases.
+    #[test]
+    fn parenthesis_forms() {
+        let config = IoConfig::default();
+        let ctx = IoCtx::new(builtin_env(), &config);
+        let read = |oid, text: &str| {
+            let ty = TypeId::of(oid);
+            crate::io::input(&ctx, ty, text).and_then(|v| crate::io::output(&ctx, ty, &v))
+        };
+        assert_eq!(read(oids::PATH, "((1,2),3,4)").unwrap(), "((1,2),(3,4))");
+        assert_eq!(read(oids::PATH, "1,2,3,4").unwrap(), "((1,2),(3,4))");
+        assert!(read(oids::PATH, "(((1,2),(3,4)))").is_err());
+        assert!(read(oids::PATH, "[(1,2),(3,4)").is_err());
+        assert!(read(oids::PATH, "1,,2").is_err());
     }
 }
