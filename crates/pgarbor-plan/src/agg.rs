@@ -35,7 +35,7 @@
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, SortExpr};
-use pgarbor_types::{compare, TypeEnv, TypeId};
+use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -74,6 +74,29 @@ pub fn build_aggregate(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSel
             .get(idx)
             .ok_or_else(|| PgError::internal("GROUP BY refers to a missing target list entry"))?;
         group_exprs.push(entry.expr.clone());
+    }
+
+    if let Some(sets) = &sel.group_by.sets {
+        let group_types: Vec<_> =
+            group_exprs.iter().map(|expr| base_type(st.ctx.env, expr.ty.oid)).collect();
+        // PostgreSQL can use different strategies for different grouping sets. A set
+        // containing both a sort-only bit string and a hash-only xid has no strategy.
+        for set in sets {
+            let mut has_sort_only = false;
+            let mut has_hash_only = false;
+            for &index in set {
+                match group_types.get(index).copied() {
+                    Some(oids::BIT | oids::VARBIT) => has_sort_only = true,
+                    Some(oids::XID) => has_hash_only = true,
+                    Some(_) => {}
+                    None => return Err(PgError::internal("grouping set refers to a missing group key")),
+                }
+            }
+            if has_sort_only && has_hash_only {
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "could not implement GROUP BY")
+                    .with_detail("Some of the datatypes only support hashing, while others only support sorting."));
+            }
+        }
     }
 
     let mut exprs: Vec<&BoundExpr> = Vec::new();
@@ -482,6 +505,46 @@ mod tests {
             has_target_srfs: false,
             has_sublinks: false,
         }
+    }
+
+    #[test]
+    fn grouping_sets_reject_mixed_sort_only_and_hash_only_keys() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            table_rows: HashMap::new(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.enter_level(names());
+
+        for bit_oid in [oids::BIT, oids::VARBIT] {
+            let mut sel = select(
+                vec![
+                    BoundExpr::column(0, 1, 1, TypeId::of(bit_oid)),
+                    BoundExpr::column(0, 1, 2, TypeId::of(oids::XID)),
+                    agg("count", Vec::new(), true),
+                ],
+                vec![0, 1],
+                None,
+            );
+            sel.group_by.sets = Some(vec![vec![0, 1], vec![0], vec![]]);
+            let err = build_aggregate(&mut st, input_plan(), &sel)
+                .err()
+                .expect("mixed rollup must fail");
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+            assert_eq!(err.message, "could not implement GROUP BY");
+            assert_eq!(
+                err.detail.as_deref(),
+                Some("Some of the datatypes only support hashing, while others only support sorting.")
+            );
+
+            sel.group_by.sets = Some(vec![vec![0], vec![1], vec![]]);
+            build_aggregate(&mut st, input_plan(), &sel)?;
+        }
+        Ok(())
     }
 
     #[test]
