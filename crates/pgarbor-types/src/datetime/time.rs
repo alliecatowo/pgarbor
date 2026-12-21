@@ -37,7 +37,7 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::oids;
 use pgarbor_common::{PgError, Result, SqlState};
 
-const TIME_TYPE_NAME: &str = "time without time zone";
+const TIME_TYPE_NAME: &str = "time";
 const TIMETZ_TYPE_NAME: &str = "time with time zone";
 
 /// PG `TimeScales`: 10^(6 - precision).
@@ -770,6 +770,17 @@ mod tests {
         let err = input(&ctx, TypeId::TIME, "25:00").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::DATETIME_FIELD_OVERFLOW);
         assert_eq!(err.message, "date/time field value out of range: \"25:00\"");
+    }
+
+    #[test]
+    fn time_invalid_literal_uses_input_name_time() {
+        let cfg = IoConfig::default();
+        let ctx = io_ctx(&cfg);
+        for literal in ["bad", ""] {
+            let err = input(&ctx, TypeId::TIME, literal).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::INVALID_DATETIME_FORMAT);
+            assert_eq!(err.message, format!("invalid input syntax for type time: \\"{literal}\\""));
+        }
     }
 
     #[test]
