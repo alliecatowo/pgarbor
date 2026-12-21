@@ -29,6 +29,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
+        return true;
+    }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
     {
         return true;
@@ -51,6 +54,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     if at(0, "COMMENT") {
         return parse_comment(cx);
+    }
+    if at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
+        let stmt = parse_ts_config(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
     }
     let stmt = if at(0, "CREATE") {
         cx.expect_word("CREATE")?;
@@ -985,4 +993,51 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("TEXT")?;
+    cx.expect_word("SEARCH")?;
+    cx.expect_word("CONFIGURATION")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropTsConfig { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    let name = cx.object_name()?;
+    if create {
+        return Ok(ExtStmt::CreateTsConfig { name, defs: definition(cx)? });
+    }
+
+    let (tokens, action) = if cx.word("DROP") {
+        cx.expect_word("MAPPING")?;
+        let if_exists = parse_if_exists(cx)?;
+        cx.expect_word("FOR")?;
+        (cx.comma_list(|c| c.ident())?, TsMappingAst::Drop { if_exists })
+    } else if at_word(cx, "ADD") || at_word(cx, "ALTER") {
+        let overwrite = cx.word("ALTER");
+        if !overwrite {
+            cx.expect_word("ADD")?;
+        }
+        cx.expect_word("MAPPING")?;
+        let tokens = if overwrite && at_word(cx, "REPLACE") {
+            Vec::new()
+        } else {
+            cx.expect_word("FOR")?;
+            cx.comma_list(|c| c.ident())?
+        };
+        let action = if overwrite && cx.word("REPLACE") {
+            let old = cx.object_name()?;
+            cx.expect_word("WITH")?;
+            TsMappingAst::Replace { old, new: cx.object_name()? }
+        } else {
+            cx.expect_word("WITH")?;
+            TsMappingAst::Set { overwrite, dictionaries: cx.comma_list(|c| c.object_name())? }
+        };
+        (tokens, action)
+    } else {
+        return Ok(ExtStmt::AlterTsConfig { name, action: alter_act(cx, true, true, true)? });
+    };
+    Ok(ExtStmt::MapTsConfig { name, tokens, action })
 }

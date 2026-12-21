@@ -62,7 +62,9 @@ pub fn update_one(
 ) -> Result<Option<Vec<Datum>>> {
     let n = td.ncols();
     let assigned = assigned_attnums(spec);
-    let mode = if touches_key(td, &assigned) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let has_trigger = crate::plpgsql::has_before_trigger(ex.cx, td.oid, event);
+    let mode = if has_trigger || touches_key(td, &assigned) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
 
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
@@ -102,7 +104,11 @@ pub fn update_one(
         None => input,
     };
     let new_row = build_new_row(ex, td, target, spec, &old_row, eval_row)?;
-    let stored = apply_update(ex, td, rowid, &old_row, new_row, Some(assigned.as_slice()))?;
+    let Some(new_row) = crate::plpgsql::before_row(ex.cx, td, event, Some(&old_row), new_row)? else {
+        return Ok(None);
+    };
+    let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
+    let stored = store_update(ex, td, rowid, &old_row, new_row, modified)?;
     Ok(Some(stored))
 }
 
@@ -152,6 +158,20 @@ pub fn recompute_generated(ex: &mut Executor, generated: &[(i16, BoundExpr)], ro
 /// Row counting is NOT done here: the ModifyTable driver counts top-level rows only (PG does not count
 /// cascaded or conflict-action changes in the command's row count for FK actions).
 pub fn apply_update(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    old_row: &[Datum],
+    new_row: Vec<Datum>,
+    modified_cols: Option<&[i16]>,
+) -> Result<Vec<Datum>> {
+    if crate::plpgsql::has_before_trigger(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
+        return Err(crate::ddl_objects::unsupported_trigger("row trigger for indirect UPDATE"));
+    }
+    store_update(ex, td, rowid, old_row, new_row, modified_cols)
+}
+
+fn store_update(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,

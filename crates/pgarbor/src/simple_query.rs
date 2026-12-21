@@ -481,3 +481,147 @@ mod tests {
         assert_eq!(single.statements[0].notices[0].sqlstate.code(), "25P01");
     }
 }
+
+#[cfg(test)]
+mod row_trigger_tests {
+    use crate::{Database, SessionOptions};
+    use pgarbor_types::Datum;
+
+    #[test]
+    fn trigger_pseudotype_rejects_sql_functions_casts_and_declared_arguments() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        let err = s.simple_query("CREATE FUNCTION bad() RETURNS trigger LANGUAGE sql AS 'SELECT 1'").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P13");
+        assert_eq!(err.message, "SQL functions cannot return type trigger");
+
+        let err = s.simple_query("SELECT CAST(NULL AS trigger)").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert_eq!(err.message, "cannot accept a value of type trigger");
+        assert_eq!(err.position, Some(13));
+
+        let err = s.simple_query("CREATE FUNCTION f(a int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P13");
+        assert_eq!(err.message, "trigger functions cannot have declared arguments");
+        s.simple_query("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").unwrap();
+        assert_eq!(s.simple_query("SELECT f()").unwrap_err().sqlstate.code(), "0A000");
+    }
+
+    #[test]
+    fn before_row_trigger_rejects_a_returned_row_with_the_wrong_column_count() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (id int);
+            CREATE TYPE pair AS (x int, y int);
+            CREATE FUNCTION wrong_shape() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN ROW(1, 2)::pair; END $$;
+            CREATE TRIGGER check_shape BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION wrong_shape();
+        ").unwrap();
+        let err = s.simple_query("INSERT INTO t VALUES (1)").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42804");
+        assert_eq!(err.message, "returned row structure does not match the structure of the triggering table");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("Number of returned columns (2) does not match expected column count (1).")
+        );
+        let out = s.simple_query("SELECT id FROM t").unwrap();
+        assert!(out[0].result.rows().is_empty());
+    }
+
+    #[test]
+    fn before_row_triggers_rewrite_skip_and_rollback() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (n int);
+            CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    IF OLD.n > 10 THEN RETURN NULL; END IF;
+                    RETURN OLD;
+                END IF;
+                IF NEW.n IS NULL THEN RETURN NULL; END IF;
+                NEW.n := NEW.n + 10;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON t
+                FOR EACH ROW EXECUTE PROCEDURE bump();
+        ").unwrap();
+        let out = s.simple_query("INSERT INTO t VALUES (1), (NULL) RETURNING n").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(11)]]);
+        let out = s.simple_query("UPDATE t SET n = n + 1 RETURNING n").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(22)]]);
+        let out = s.simple_query("DELETE FROM t RETURNING n").unwrap();
+        assert!(out[0].result.rows().is_empty());
+        s.simple_query("BEGIN; DROP TRIGGER b ON t; DELETE FROM t; ROLLBACK").unwrap();
+        let out = s.simple_query("DELETE FROM t RETURNING n").unwrap();
+        assert!(out[0].result.rows().is_empty());
+        s.simple_query("DROP TRIGGER b ON t").unwrap();
+        let out = s.simple_query("DELETE FROM t RETURNING n").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(22)]]);
+        s.simple_query("BEGIN; CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bump(); ROLLBACK").unwrap();
+        let out = s.simple_query("INSERT INTO t VALUES (1) RETURNING n").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(1)]]);
+    }
+
+    #[test]
+    fn before_row_triggers_use_name_order_and_publish_catalog_rows() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (n int);
+            CREATE TABLE log (n int);
+            CREATE FUNCTION add_one() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO log VALUES (pg_trigger_depth());
+                NEW.n := NEW.n + 1;
+                RETURN NEW;
+            END $$;
+            CREATE FUNCTION double() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.n := NEW.n * 2; RETURN NEW; END $$;
+            CREATE TRIGGER z_double BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION double();
+            CREATE TRIGGER a_add_one BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_one();
+        ").unwrap();
+        let out = s.simple_query("SELECT tgname, tgtype FROM pg_trigger ORDER BY tgname").unwrap();
+        assert_eq!(out[0].result.rows(), &[
+            vec![Datum::Text("a_add_one".into()), Datum::Int2(7)],
+            vec![Datum::Text("z_double".into()), Datum::Int2(7)],
+        ]);
+        s.simple_query("BEGIN; INSERT INTO t VALUES (9); ROLLBACK").unwrap();
+        let out = s.simple_query("SELECT n FROM log").unwrap();
+        assert!(out[0].result.rows().is_empty());
+        let out = s.simple_query("INSERT INTO t VALUES (3) RETURNING n; SELECT n FROM log").unwrap();
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(8)]]);
+        assert_eq!(out[1].result.rows(), &[vec![Datum::Int4(1)]]);
+        s.simple_query("DROP TABLE t; DROP FUNCTION add_one(); DROP FUNCTION double()").unwrap();
+        let out = s.simple_query("SELECT tgname FROM pg_trigger").unwrap();
+        assert!(out[0].result.rows().is_empty());
+    }
+
+    #[test]
+    fn unsupported_trigger_definitions_fail_before_catalog_write() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("
+            CREATE TABLE t (n int);
+            CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+        ").unwrap();
+        for definition in [
+            "CREATE TRIGGER bad AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TRIGGER bad BEFORE INSERT ON t EXECUTE FUNCTION f()",
+            "CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f('arg')",
+            "CREATE TRIGGER bad BEFORE UPDATE OF n ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        ] {
+            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "0A000", "{definition}");
+        }
+        assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
+        s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()").unwrap();
+        assert_eq!(s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()")
+            .unwrap_err().sqlstate.code(), "42710");
+        assert_eq!(s.simple_query("DROP FUNCTION f()").unwrap_err().sqlstate.code(), "2BP01");
+        s.simple_query("DROP FUNCTION f() CASCADE").unwrap();
+        assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
+    }
+}

@@ -1929,12 +1929,13 @@ fn regex_substring(s: &str, p: &str) -> Result<Datum> {
 
 /// SQL-language `substring(string, pattern, escape)`: `textregexsubstr(s, similar_to_escape(p, e))`.
 fn substring_similar(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let conv = crate::func::call(1986, &[args[1].clone(), args[2].clone()], ctx)?;
-    match conv {
-        Datum::Null => Ok(Datum::Null),
-        Datum::Text(p) => regex_substring(txt(&args[0])?, &p),
-        other => Err(PgError::internal(format!("similar_to_escape returned {other:?}"))),
-    }
+    let result = crate::func::call(1986, &[args[1].clone(), args[2].clone()], ctx)
+        .and_then(|conv| match conv {
+            Datum::Null => Ok(Datum::Null),
+            Datum::Text(p) => regex_substring(txt(&args[0])?, &p),
+            other => Err(PgError::internal(format!("similar_to_escape returned {other:?}"))),
+        });
+    result.map_err(|e| e.with_context_line("SQL function \"substring\" statement 1"))
 }
 
 /// All matches (char-index capture slots), mirroring `setup_regexp_matches`.

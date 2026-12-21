@@ -38,6 +38,7 @@ pub mod class_oid {
     pub const PG_AMOP: Oid = 2602;
     pub const PG_AMPROC: Oid = 2603;
     pub const PG_CONVERSION: Oid = 2607;
+    pub const PG_TS_CONFIG: Oid = 3602;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -74,6 +75,7 @@ pub enum ObjClass {
     AmOp,
     AmProc,
     Conversion,
+    TsConfig,
 }
 
 impl ObjClass {
@@ -103,6 +105,7 @@ impl ObjClass {
             ObjClass::AmOp => PG_AMOP,
             ObjClass::AmProc => PG_AMPROC,
             ObjClass::Conversion => PG_CONVERSION,
+            ObjClass::TsConfig => PG_TS_CONFIG,
         }
     }
 
@@ -132,6 +135,7 @@ impl ObjClass {
             PG_AMOP => ObjClass::AmOp,
             PG_AMPROC => ObjClass::AmProc,
             PG_CONVERSION => ObjClass::Conversion,
+            PG_TS_CONFIG => ObjClass::TsConfig,
             _ => return None,
         })
     }

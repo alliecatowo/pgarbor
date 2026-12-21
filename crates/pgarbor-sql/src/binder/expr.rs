@@ -47,19 +47,19 @@
 //!
 //! ## Casts ([`bind_cast`])
 //! `expr::type` / `CAST(expr AS type)`: resolve the type (`types::resolve_data_type`), bind the
-//! operand, `coerce::coerce_strict(.., CastContext::Explicit, CoercionForm::Explicit)`.
+//! operand, and apply explicit coercion.
 //! Special cases: `'literal'::type` converts the literal immediately; `NULL::type` is a typed NULL;
 //! `$1::type` pins the parameter type to `type`; `expr::regclass` on a string constant resolves the
 //! relation NOW to an OID (`'t'::regclass` -> 42P01 `relation "t" does not exist`); casts to array
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, ValueWithSpan};
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -129,19 +129,16 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 0, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
                 return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
             }
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 1, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::SimilarTo { negated, expr, pattern, escape_char } => {
-            let esc = escape_value(escape_char.as_deref())?;
-            expr_ops::bind_like(b, 2, *negated, expr, pattern, esc, ec)
+            expr_ops::bind_like(b, 2, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::RLike { regexp, .. } => Err(diag::syntax_error_near(if *regexp { "REGEXP" } else { "RLIKE" }, pos)),
         Expr::AnyOp { left, compare_op, right, .. } => bind_any_all(b, left, compare_op, right, false, ec),
@@ -298,9 +295,28 @@ pub fn bind_cast(b: &mut Binder, operand: &Expr, data_type: &DataType, pos: Opti
     }
     let operand_expr = bind_expr(b, operand, ec)?;
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
-    let type_pos = type_pos_after(b.src, operand).or(pos);
+    let separator = cast_separator_after(b.src, operand);
+    let type_pos = separator.map(|i| cast_target_position(b.src, i)).or(pos);
     let resolved = types::resolve_data_type(b, data_type, type_pos)?;
-    coerce::coerce_strict(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)
+    if resolved.id.oid == pgarbor_types::oids::TRIGGER
+        && arg.is_unknown()
+        && matches!(arg.expr.kind, ExprKind::Const(_))
+    {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot accept a value of type trigger"),
+            arg.pos,
+        ));
+    }
+    // A missing cast pathway is reported at ::. Input errors during an available cast still
+    // use the operand location carried by BoundArg.
+    coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
+        .ok_or_else(|| {
+            let cast_pos = separator
+                .filter(|&i| b.src.text()[i..].starts_with("::"))
+                .map(|i| b.src.pos_of_byte(i))
+                .or(arg.pos);
+            diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(resolved.id), cast_pos)
+        })
 }
 
 /// Sub-links are forbidden in some clauses (`cannot use subquery in {clause}`, 0A000).
@@ -325,15 +341,6 @@ fn bind_any_all(
         return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
-}
-
-/// The escape character of LIKE/ILIKE/SIMILAR TO: only a literal is supported.
-fn escape_value(esc: Option<&Expr>) -> Result<Option<&ValueWithSpan>> {
-    match esc {
-        None => Ok(None),
-        Some(Expr::Value(v)) => Ok(Some(v)),
-        Some(_) => Err(PgError::unimplemented("SQL-10", "LIKE ... ESCAPE with a non-literal escape character")),
-    }
 }
 
 /// Position of the first character of `e`, looking through parentheses.
@@ -538,15 +545,21 @@ pub(super) fn collate_keyword_before(src: &SourceMap, name: &sqlparser::ast::Obj
 
 /// Position of the type name of a cast: after `::`, or after `AS` in `CAST(e AS t)`.
 fn type_pos_after(src: &SourceMap, operand: &Expr) -> Option<u32> {
+    cast_separator_after(src, operand).map(|i| cast_target_position(src, i))
+}
+
+fn cast_target_position(src: &SourceMap, separator: usize) -> u32 {
+    src.pos_of_byte(skip_blank(src.text(), separator + 2))
+}
+
+fn cast_separator_after(src: &SourceMap, operand: &Expr) -> Option<usize> {
     let text = src.text();
-    let mut i = skip_blank(text, byte_after_end(src, operand)?);
-    let tok = text.get(i..i + 2)?;
-    if tok == "::" || tok.eq_ignore_ascii_case("AS") {
-        i += 2;
-    } else {
-        return None;
-    }
-    Some(src.pos_of_byte(skip_blank(text, i)))
+    let span_end = src.byte_offset(operand.span().end)?;
+    [Some(span_end), byte_after_end(src, operand)]
+        .into_iter()
+        .flatten()
+        .map(|i| skip_blank(text, i))
+        .find(|&i| text.get(i..i + 2).is_some_and(|tok| tok == "::" || tok.eq_ignore_ascii_case("AS")))
 }
 
 #[cfg(test)]
@@ -627,6 +640,23 @@ mod tests {
         match parse("NOT x") {
             Expr::UnaryOp { expr, .. } => assert_eq!(unary_op_pos(&src, &expr), Some(1)),
             _ => unreachable!("test input is a unary operation"),
+        }
+    }
+
+    #[test]
+    fn uuid_cast_and_operator_diagnostics_use_postgres_positions() {
+        for (sql, code, position) in [
+            ("123::uuid", "42846", 4),
+            ("(123)\n ::uuid", "42846", 8),
+            ("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = 1", "42883", 46),
+            ("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid + 1", "42883", 46),
+            ("'nope'::uuid", "22P02", 1),
+        ] {
+            with_binder(sql, |b, e| {
+                let err = bind_expr(b, e, ExprCtx::select_list()).unwrap_err();
+                assert_eq!(err.sqlstate.code(), code, "{sql}");
+                assert_eq!(err.position, Some(position), "{sql}");
+            });
         }
     }
 

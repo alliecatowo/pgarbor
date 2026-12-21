@@ -25,7 +25,7 @@ use crate::datetime::calendar::{
     time2tm, timestamp2tm, tm2timestamp,
 };
 use crate::datetime::date::date_to_timestamp;
-use crate::datetime::timestamp::timestamp_add_interval;
+use crate::datetime::timestamp::{timestamp_add_interval, tz_add_interval};
 use crate::datetime::tz::{self, ZoneSpec};
 use crate::datetime::{
     dt_parse_error, interval, out_of_range, DtErr, Itm, Tm, MIN_TIMESTAMP, END_TIMESTAMP, POSTGRES_EPOCH_JDATE,
@@ -1565,48 +1565,23 @@ fn timetz_at_local(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // date_add / date_subtract with a zone
 // ---------------------------------------------------------------------------------------------
 
-fn negate_interval(iv: &Interval) -> Result<Interval> {
-    if *iv == Interval::NEG_INFINITY {
-        return Ok(Interval::INFINITY);
-    }
-    if *iv == Interval::INFINITY {
-        return Ok(Interval::NEG_INFINITY);
-    }
-    let m = iv.months.checked_neg().ok_or_else(interval_out_of_range)?;
-    let d = iv.days.checked_neg().ok_or_else(interval_out_of_range)?;
-    let t = iv.micros.checked_neg().ok_or_else(interval_out_of_range)?;
-    let r = Interval::new(m, d, t);
-    if r.is_infinite() {
-        return Err(interval_out_of_range());
-    }
-    Ok(r)
-}
-
-/// `timestamptz + interval` evaluated in a fixed zone (seconds EAST).
-fn tz_fixed_add(ts: i64, iv: &Interval, east: i32) -> Result<i64> {
-    if is_inf_ts(ts) || iv.is_infinite() {
-        return timestamp_add_interval(ts, iv);
-    }
-    let shift = i64::from(east) * USECS_PER_SEC;
-    let local = ts.checked_add(shift).ok_or_else(ts_out_of_range)?;
-    let moved = timestamp_add_interval(local, iv)?;
-    let utc = moved.checked_sub(shift).ok_or_else(ts_out_of_range)?;
-    valid_ts(utc)
+pub(crate) fn interval_zone(name: &str) -> Result<TimeZoneSetting> {
+    let secs_east = resolve_zone_name(name)?;
+    Ok(TimeZoneSetting::Fixed { name: name.to_string(), secs_east })
 }
 
 fn timestamptz_pl_interval_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 0)?;
     let iv = interval_arg(args, 1)?;
-    let east = resolve_zone_name(text_arg(args, 2)?)?;
-    Ok(Datum::TimestampTz(tz_fixed_add(ts, &iv, east)?))
+    let zone = interval_zone(text_arg(args, 2)?)?;
+    Ok(Datum::TimestampTz(tz_add_interval(&zone, ts, &iv)?))
 }
 
 fn timestamptz_mi_interval_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let ts = ts_arg(args, 0)?;
     let iv = interval_arg(args, 1)?;
-    let east = resolve_zone_name(text_arg(args, 2)?)?;
-    let neg = negate_interval(&iv)?;
-    Ok(Datum::TimestampTz(tz_fixed_add(ts, &neg, east)?))
+    let zone = interval_zone(text_arg(args, 2)?)?;
+    Ok(Datum::TimestampTz(tz_add_interval(&zone, ts, &interval::neg(&iv)?)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1900,6 +1875,42 @@ mod tests {
         let (code, msg) = err(call(timestamptz_zone, &[txt("Mars/Base"), tstz("2024-02-29 12:00+00")]));
         assert_eq!(code, "22023");
         assert_eq!(msg, "time zone \"Mars/Base\" not recognized");
+    }
+
+    #[test]
+    fn explicit_zone_interval_arithmetic() {
+        let added = call(
+            timestamptz_pl_interval_at_zone,
+            &[tstz("2024-01-31 23:00+00"), iv(1, 1, USECS_PER_SEC), txt("-02")],
+        )
+        .expect("calendar addition");
+        // The starting wall clock is February 1 in the specified zone.
+        assert_eq!(show_tstz(&added), "2024-03-01 23:00:01+00");
+        let subtracted = call(
+            timestamptz_mi_interval_at_zone,
+            &[added, iv(1, 1, USECS_PER_SEC), txt("-02")],
+        )
+        .expect("calendar subtraction");
+        assert_eq!(show_tstz(&subtracted), "2024-01-31 23:00:00+00");
+
+        let ts = tstz("2024-01-31 23:00+00");
+        let args = [ts.clone(), iv(0, 1, 0), txt("Mars/Base")];
+        assert_eq!(err(call(timestamptz_pl_interval_at_zone, &args)).0, "22023");
+        let args = [ts, iv(0, 1, 0), txt("Europe/Warsaw")];
+        assert_eq!(err(call(timestamptz_pl_interval_at_zone, &args)).0, "0A000");
+    }
+
+    #[test]
+    fn explicit_zone_interval_checks_utc_range() {
+        let zone = txt("-01");
+        for span in [iv(0, 1, 0), iv(0, 0, USECS_PER_DAY)] {
+            let start = Datum::TimestampTz(END_TIMESTAMP - USECS_PER_DAY - 1);
+            let result =
+                call(timestamptz_pl_interval_at_zone, &[start, span, zone.clone()]).expect("last UTC microsecond");
+            assert_eq!(result, Datum::TimestampTz(END_TIMESTAMP - 1));
+        }
+        let args = [Datum::TimestampTz(END_TIMESTAMP - 1), iv(0, 0, 1), zone];
+        assert_eq!(err(call(timestamptz_pl_interval_at_zone, &args)).0, "22008");
     }
 
     #[test]

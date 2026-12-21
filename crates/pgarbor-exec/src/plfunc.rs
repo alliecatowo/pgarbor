@@ -113,6 +113,18 @@ pub fn call_user_function(
 ) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
     crate::perm::require_function_privilege(&cx.se, &f)?;
+    call_checked_function(cx, f, args, arg_types, result_type, want_set)
+}
+
+/// Run a function after its EXECUTE privilege has been checked for the appropriate role.
+pub(crate) fn call_checked_function(
+    cx: &mut ExecContext,
+    f: Function,
+    args: Vec<Datum>,
+    arg_types: Vec<TypeId>,
+    result_type: TypeId,
+    want_set: bool,
+) -> Result<CallOutput> {
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }

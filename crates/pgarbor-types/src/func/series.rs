@@ -18,9 +18,8 @@
 //! `step size cannot be infinite`); timestamptz arithmetic in the session zone (or the given zone).
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TimeZoneSetting};
-use crate::datetime::timestamp::timestamp_add_interval;
-use crate::datetime::tz::{self, ZoneSpec};
-use crate::datetime::{dt_parse_error, out_of_range, DtErr};
+use crate::datetime::funcs::interval_zone;
+use crate::datetime::timestamp::{timestamp_add_interval, tz_add_interval};
 use crate::datum::{type_mismatch, Datum, Interval};
 use crate::func::{FuncImpl, SetFn, SetIter};
 use crate::numeric::arith;
@@ -46,8 +45,6 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
 pub(crate) fn unsupported(proc: &BuiltinProc) -> PgError {
     PgError::unimplemented("TYP-44", format!("function {}", proc.name))
 }
-
-const USECS_PER_SEC: i64 = 1_000_000;
 
 fn invalid_param(msg: &str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
@@ -219,53 +216,6 @@ fn series_numeric(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
 // timestamp / timestamptz series
 // ---------------------------------------------------------------------------------------------
 
-/// The zone used for timestamptz interval arithmetic.
-enum Zone {
-    /// The session `TimeZone` setting (`IoConfig::time_zone`).
-    Session(TimeZoneSetting),
-    /// A fixed offset from `AT TIME ZONE`, in seconds EAST of UTC.
-    Fixed(i32),
-}
-
-impl Zone {
-    /// Offset (seconds east) at UTC instant `utc` (µs since 2000-01-01).
-    fn offset_at_utc(&self, utc: i64) -> Result<i64> {
-        match self {
-            Zone::Session(setting) => Ok(i64::from(tz::offset_at_utc(setting, utc)?)),
-            Zone::Fixed(secs) => Ok(i64::from(*secs)),
-        }
-    }
-
-    /// Offset (seconds east) for local wall-clock time `local` (µs since 2000-01-01).
-    fn offset_at_local(&self, local: i64) -> Result<i64> {
-        match self {
-            Zone::Session(setting) => Ok(i64::from(tz::offset_at_local(setting, local)?)),
-            Zone::Fixed(secs) => Ok(i64::from(*secs)),
-        }
-    }
-}
-
-/// PG `timestamptz_pl_interval_internal`: months and days move the wall-clock time in `zone`, the
-/// micro part is added to the instant. Infinite values are returned unchanged.
-///
-/// Single conversion round trip: PG converts after the months step and again after the days step.
-/// The two differ only across a DST transition inside the interval, and zones with DST rules are
-/// not shipped yet (they fail with 0A000), so fixed and session-UTC zones give identical results.
-fn timestamptz_add_interval(zone: &Zone, ts: i64, iv: &Interval) -> Result<i64> {
-    if ts == i64::MAX || ts == i64::MIN {
-        return Ok(ts);
-    }
-    let mut result = ts;
-    if iv.months != 0 || iv.days != 0 {
-        let off = zone.offset_at_utc(ts)?.checked_mul(USECS_PER_SEC).ok_or_else(|| out_of_range("timestamp"))?;
-        let local = ts.checked_add(off).ok_or_else(|| out_of_range("timestamp"))?;
-        let shifted = timestamp_add_interval(local, &Interval::new(iv.months, iv.days, 0))?;
-        let back = zone.offset_at_local(shifted)?.checked_mul(USECS_PER_SEC).ok_or_else(|| out_of_range("timestamp"))?;
-        result = shifted.checked_sub(back).ok_or_else(|| out_of_range("timestamp"))?;
-    }
-    result.checked_add(iv.micros).ok_or_else(|| out_of_range("timestamp"))
-}
-
 #[derive(Clone, Copy)]
 enum TsKind {
     Timestamp,
@@ -276,7 +226,7 @@ enum TsKind {
 /// error replaces the row (as in PG). `zone` is only used for `TimestampTz`.
 struct TsSeries {
     kind: TsKind,
-    zone: Option<Zone>,
+    zone: Option<TimeZoneSetting>,
     cur: i64,
     finish: i64,
     step: Interval,
@@ -289,7 +239,7 @@ impl TsSeries {
         match self.kind {
             TsKind::Timestamp => timestamp_add_interval(ts, &self.step),
             TsKind::TimestampTz => match &self.zone {
-                Some(zone) => timestamptz_add_interval(zone, ts, &self.step),
+                Some(zone) => tz_add_interval(zone, ts, &self.step),
                 None => Err(PgError::internal("generate_series: timestamptz series without a zone")),
             },
         }
@@ -323,7 +273,7 @@ impl Iterator for TsSeries {
     }
 }
 
-fn ts_series(kind: TsKind, zone: Option<Zone>, start: i64, finish: i64, step: Interval) -> Result<SetIter> {
+fn ts_series(kind: TsKind, zone: Option<TimeZoneSetting>, start: i64, finish: i64, step: Interval) -> Result<SetIter> {
     let span = step.cmp_span();
     if span == 0 {
         return Err(invalid_param("step size cannot equal zero"));
@@ -359,19 +309,8 @@ fn series_timestamptz(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     let start = ts_arg(args, 0)?;
     let finish = ts_arg(args, 1)?;
     let step = interval_arg(args, 2)?;
-    let zone = Zone::Session(ctx.io.time_zone.clone());
+    let zone = ctx.io.time_zone.clone();
     ts_series(TsKind::TimestampTz, Some(zone), start, finish, step)
-}
-
-/// PG `lookup_timezone` for the zone argument of `generate_series(timestamptz, timestamptz, interval, text)`.
-/// Bare numeric zones use POSIX signs (`'+05'` is 5 hours WEST), which `tz::lookup_zone` implements.
-fn lookup_at_zone(name: &str) -> Result<Zone> {
-    let lower = name.to_ascii_lowercase();
-    match tz::lookup_zone(&lower)? {
-        Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(Zone::Fixed(secs_east)),
-        Ok(ZoneSpec::Region(region)) => Err(dt_parse_error(&DtErr::UnsupportedTimezone(region), name, "timestamp with time zone")),
-        Err(e) => Err(dt_parse_error(&e, name, "timestamp with time zone")),
-    }
 }
 
 fn series_timestamptz_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
@@ -379,7 +318,7 @@ fn series_timestamptz_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter>
     let finish = ts_arg(args, 1)?;
     let step = interval_arg(args, 2)?;
     let zone = match arg(args, 3)? {
-        Datum::Text(name) => lookup_at_zone(name)?,
+        Datum::Text(name) => interval_zone(name)?,
         other => return Err(type_mismatch("text", other)),
     };
     ts_series(TsKind::TimestampTz, Some(zone), start, finish, step)
@@ -389,6 +328,7 @@ fn series_timestamptz_at_zone(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter>
 mod tests {
     use super::*;
     use crate::context::{IoConfig, TestSession};
+    use crate::datetime::USECS_PER_SEC;
     use crate::datum::TypeId;
     use crate::func;
     use crate::registry;
@@ -516,6 +456,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.message, "step size cannot be infinite");
+    }
+
+    #[test]
+    fn timestamptz_series_with_numeric_zone() {
+        let day = 86_400 * USECS_PER_SEC;
+        let rows = collect(
+            GS_TIMESTAMPTZ_ZONE,
+            &[
+                Datum::TimestampTz(0),
+                Datum::TimestampTz(day),
+                Datum::Interval(Interval::new(0, 1, 0)),
+                Datum::Text("+05".to_string()),
+            ],
+        )
+        .expect("series in a fixed offset");
+        assert_eq!(rows, vec![Datum::TimestampTz(0), Datum::TimestampTz(day)]);
     }
 
     #[test]
