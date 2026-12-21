@@ -166,7 +166,7 @@ pub fn apply_update(
     modified_cols: Option<&[i16]>,
 ) -> Result<Vec<Datum>> {
     if crate::plpgsql::has_before_trigger(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
-        return Err(PgError::unimplemented("EXE-35", "row trigger for indirect UPDATE"));
+        return Err(crate::ddl_objects::unsupported_trigger("row trigger for indirect UPDATE"));
     }
     store_update(ex, td, rowid, old_row, new_row, modified_cols)
 }

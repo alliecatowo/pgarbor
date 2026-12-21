@@ -65,6 +65,11 @@ fn function_tag(kind: &FuncKind) -> &'static str {
     }
 }
 
+/// Unsupported trigger capabilities belong to EXE-35 across all statement paths.
+pub(crate) fn unsupported_trigger(feature: &'static str) -> pgarbor_common::PgError {
+    pgarbor_common::PgError::unimplemented("EXE-35", feature)
+}
+
 pub fn exec_create_schema(cx: &mut ExecContext, name: &str, owner: Oid, if_not_exists: bool) -> Result<ExecResult> {
     ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists))
 }

@@ -129,7 +129,7 @@ pub fn insert_input_row(
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
         if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
-            return Err(PgError::unimplemented("EXE-35", "row triggers on partition-routed INSERT"));
+            return Err(crate::ddl_objects::unsupported_trigger("row triggers on partition-routed INSERT"));
         }
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
