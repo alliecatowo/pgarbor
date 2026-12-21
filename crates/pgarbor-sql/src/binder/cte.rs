@@ -478,6 +478,15 @@ fn analyze_one(b: &mut Binder, with: &With, top_level: bool, names: &[String], i
     let recursive_with = with.recursive;
     match cte.query.body.as_ref() {
         SetExpr::Insert(st) | SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Merge(st) => {
+            if recursive_with {
+                // PostgreSQL rejects a recursive WITH containing a modifying item before
+                // analyzing any query-bodied recursive item (parse_cte.c: analyzeCTE).
+                return Err(err_at(
+                    SqlState::INVALID_RECURSION,
+                    format!("recursive query \"{name}\" must not contain data-modifying statements"),
+                    def_pos,
+                ));
+            }
             analyze_dml(b, cte, top_level, recursive_with, i, &name, def_pos, materialized, st)
         }
         _ => analyze_query(b, cte, recursive_with, i, &name, def_pos, materialized),
@@ -947,6 +956,17 @@ mod tests {
             err.message,
             "recursive reference to query \"r\" must not appear within its non-recursive term"
         );
+    }
+
+    #[test]
+    #[ignore = "needs SQL-16 and a catalog table t (create it with testing::run and a CreateTableSpec)"]
+    fn recursive_with_dml_reports_modifying_cte_error_at_definition() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let sql = "WITH RECURSIVE t AS (DELETE FROM t RETURNING *) SELECT * FROM t";
+        let err = bind_sql(&env, sql).expect_err("recursive DML is invalid");
+        assert_eq!(err.sqlstate, SqlState::INVALID_RECURSION);
+        assert_eq!(err.message, "recursive query \"t\" must not contain data-modifying statements");
+        assert_eq!(err.position, Some(16));
     }
 
     #[test]
