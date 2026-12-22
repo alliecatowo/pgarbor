@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
-use crate::binder::literal::decode_escape_string;
+use crate::binder::literal::{decode_escape_bytes, escaped_text};
 use crate::diag;
 use crate::source::SourceMap;
 
@@ -87,6 +87,11 @@ fn literal(
     let b = sql.as_bytes();
     let position = src.pos_of_byte(quote);
     let (mut quote, mut token) = (quote, token);
+    // The value belongs to the continued literal as a whole: one character may be split between
+    // fragments. The first fragment's token takes it and the others are left empty.
+    let mut bytes = Vec::new();
+    let mut tokens = Vec::new();
+    let mut escaped = false;
     loop {
         let end = escape_string_end(b, quote);
         let closed = end > quote + 1 && b[end - 1] == b'\'';
@@ -111,20 +116,24 @@ fn literal(
                 }
                 k += 1;
             }
-            if closed {
-                let at = Some(src.pos_of_byte(quote + 1 + slash));
-                let value = decode_escape_string(body, at).map_err(|mut e| {
-                    if e.sqlstate == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
-                        e.position = None;
-                    }
-                    e
-                })?;
-                values.insert(token, value);
-            }
+        }
+        if closed {
+            tokens.push(token);
+            escaped |= body.contains('\\');
+            let at = body.find('\\').map(|slash| src.pos_of_byte(quote + 1 + slash));
+            decode_escape_bytes(body, &mut bytes).map_err(|e| diag::with_position(e, at))?;
         }
         match continuation(b, end) {
             Some(next) if closed => (quote, token) = (next, next),
-            _ => return Ok(end),
+            _ => {
+                if escaped {
+                    let mut value = escaped_text(std::mem::take(&mut bytes))?;
+                    for token in tokens {
+                        values.insert(token, std::mem::take(&mut value));
+                    }
+                }
+                return Ok(end);
+            }
         }
     }
 }
