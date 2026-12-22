@@ -103,6 +103,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         output,
         param_types: ctx.param_types.clone(),
         deps,
+        unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
