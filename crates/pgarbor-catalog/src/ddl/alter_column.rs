@@ -316,10 +316,7 @@ fn check_option_value(name: &str, value: &str, ty: &OptTy) -> Result<()> {
             }
         }
         OptTy::Int(min, max) => {
-            let n: i64 = value.trim().parse().map_err(|_| invalid("integer"))?;
-            if n < i32::MIN as i64 || n > i32::MAX as i64 {
-                return Err(invalid("integer"));
-            }
+            let n = i64::from(crate::index_am::parse_reloption_int(value).ok_or_else(|| invalid("integer"))?);
             if n < *min || n > *max {
                 return Err(errors::option_out_of_bounds(value, name, &min.to_string(), &max.to_string()));
             }
@@ -1098,7 +1095,19 @@ impl<'a> CatalogTxn<'a> {
         if kind.has_rowtype() {
             let rowtype = self.snapshot()?.relation(rel).map(|r| r.rowtype).unwrap_or(0);
             if rowtype != 0 {
-                let tchange = NameChange::Type { oid: rowtype, old: old_name, new: new_name.to_string() };
+                let snap = self.snapshot()?;
+                let schema = snap
+                    .relation(rel)
+                    .and_then(|r| snap.namespace(r.namespace))
+                    .map(|n| n.name.clone())
+                    .ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
+                let tchange = NameChange::Type {
+                    oid: rowtype,
+                    old_schema: schema.clone(),
+                    old: old_name,
+                    new_schema: schema,
+                    new: new_name.to_string(),
+                };
                 self.rewrite_dependents(&[ObjectAddress::type_(rowtype)], &tchange, rewriter)?;
             }
         }

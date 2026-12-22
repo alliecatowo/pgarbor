@@ -170,6 +170,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::SetConstraints => parse_set_constraints(&mut cx),
             Known::Do => parse_do(&mut cx),
             Known::DropOwned => parse_drop_owned(&mut cx),
+            Known::DropDatabase => parse_drop_database(&mut cx),
             Known::ReassignOwned => parse_reassign_owned(&mut cx),
             Known::AlterSequence => parse_alter_sequence(&mut cx),
             Known::AlterOperator => parse_alter_operator(&mut cx),
@@ -220,6 +221,7 @@ enum Known {
     SetConstraints,
     Do,
     DropOwned,
+    DropDatabase,
     ReassignOwned,
     AlterSequence,
     AlterDomain,
@@ -290,6 +292,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["SET", "CONSTRAINTS"], Known::SetConstraints),
     (&["DO"], Known::Do),
     (&["DROP", "OWNED"], Known::DropOwned),
+    (&["DROP", "DATABASE"], Known::DropDatabase),
     (&["CREATE", "DATABASE"], Known::CreateDatabase),
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
@@ -1731,6 +1734,28 @@ fn parse_drop_owned(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     let cascade = parse_drop_behavior(cx);
     cx.finish()?;
     Ok(ExtraStatement::DropOwned { roles, cascade })
+}
+
+/// PG `DropdbStmt`: `DROP DATABASE [IF EXISTS] name [[WITH] (FORCE [, ...])]`.
+fn parse_drop_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("DROP")?;
+    cx.expect_word("DATABASE")?;
+    let if_exists = cx.word("IF");
+    if if_exists {
+        cx.expect_word("EXISTS")?;
+    }
+    let name = cx.ident()?;
+    let with = cx.word("WITH");
+    let mut force = false;
+    if cx.token(&Token::LParen) {
+        cx.comma_list(|cx| cx.expect_word("FORCE"))?;
+        cx.expect_token(&Token::RParen)?;
+        force = true;
+    } else if with {
+        return Err(cx.fail_here());
+    }
+    cx.finish()?;
+    Ok(ExtraStatement::DropDatabase { name, if_exists, force })
 }
 
 /// PG `ReassignOwnedStmt`: `REASSIGN OWNED BY role_list TO RoleSpec`.
@@ -3512,6 +3537,17 @@ mod tests {
         let e = err("DO");
         assert_eq!(e.message, "syntax error at end of input");
         assert_eq!(e.position, Some(3));
+    }
+
+    #[test]
+    fn drop_database_options() {
+        let force = |sql: &str| match ok(sql) {
+            ExtraStatement::DropDatabase { force, .. } => force,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(!force("DROP DATABASE d"));
+        assert!(force("DROP DATABASE IF EXISTS d WITH (FORCE)"));
+        assert!(force("DROP DATABASE d (force, force)"));
     }
 
     #[test]
