@@ -142,7 +142,9 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_is_in_recovery" | "pg_jit_available" => Ok(Datum::Bool(false)),
         "pg_postmaster_start_time" => Ok(Datum::TimestampTz(ctx.session.server_start_time())),
         "pg_conf_load_time" => Ok(Datum::TimestampTz(ctx.session.config_load_time())),
-        // PGArbor is never a standby: there is no replay position, and recovery control is refused.
+        // PGArbor is never a standby, so recovery control is refused. Opening a database replays no log
+        // even after a crash, so there is no replay position either; PostgreSQL keeps the one its
+        // crash recovery reached, and has NULL after a clean start.
         "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" | "pg_last_xact_replay_timestamp" => Ok(Datum::Null),
         "pg_wal_replay_pause" | "pg_wal_replay_resume" | "pg_is_wal_replay_paused"
         | "pg_get_wal_replay_pause_state" | "pg_promote" => Err(PgError::new(

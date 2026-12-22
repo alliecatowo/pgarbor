@@ -36,6 +36,7 @@ mod reindex_concurrently;
 mod copy_freeze;
 mod timezone_views;
 mod rename_stored_text;
+mod server_files;
 mod shared_catalog_ddl;
 mod sql_analyze_statistics;
 mod window_user_aggregate;

@@ -17,6 +17,7 @@
 //! | [`introspect`] | sequence info, updatability, relation/database sizes, index property functions, `pg_get_keywords`, `pg_options_to_table`, `pg_input_is_valid`/`pg_input_error_info`, `_pg_truetypid`/`_pg_truetypmod`, partition stubs |
 //! | [`privs`] | `has_*_privilege`, `pg_has_role`, `row_security_active` |
 //! | [`session_fns`] | `current_user`, `session_user`, `system_user`, `current_database`, `current_query`, `pg_backend_pid`, `pg_is_in_recovery`, server times, `pg_blocking_pids`, `pg_show_all_settings`, `pg_stat_get_activity`, `pg_lock_status`, `pg_cursor`, `pg_prepared_statement`, `pg_available_extensions*` |
+//! | [`server_files`] | `pg_read_file`, `pg_read_binary_file`, `pg_stat_file`, `pg_ls_*dir`, `pg_current_logfile` |
 //!
 //! ## `pg_node_tree` arguments
 //! Catalog columns of type `pg_node_tree` (`pg_attrdef.adbin`, `pg_constraint.conbin`,
@@ -27,6 +28,7 @@ pub mod info;
 pub mod introspect;
 pub mod mcv;
 pub mod privs;
+pub mod server_files;
 pub mod session_fns;
 pub mod text_search;
 pub mod visible;
@@ -54,6 +56,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || session_fns::NAMES.contains(&proc.name)
         || text_search::NAMES.contains(&proc.name)
         || mcv::NAMES.contains(&proc.name)
+        || server_files::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -75,6 +78,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         session_fns::call(ctx, proc, args)
     } else if text_search::NAMES.contains(&proc.name) {
         text_search::call(ctx, proc, args)
+    } else if server_files::NAMES.contains(&proc.name) {
+        server_files::call(ctx, proc, args)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog function", proc.name)))
     }
@@ -92,6 +97,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         text_search::call_set(ctx, proc, args)
     } else if mcv::SET_NAMES.contains(&proc.name) {
         mcv::call_set(ctx, proc, args)
+    } else if server_files::NAMES.contains(&proc.name) {
+        server_files::call_set(ctx, proc, args)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog set-returning function", proc.name)))
     }
