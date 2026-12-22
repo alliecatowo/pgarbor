@@ -101,6 +101,9 @@ fn a_partial_index_covers_the_condition_it_guarantees() {
     }
     assert_eq!(plan(&mut s, "SELECT a FROM p WHERE b = 1"), ["Index Only Scan using p_part on p"]);
     assert_eq!(plan(&mut s, "SELECT a, b FROM p WHERE b = 1"), ["Index Scan using p_part on p"]);
+    // The estimate keeps the condition that the plan no longer tests. PostgreSQL: 400.
+    let rows_read = estimate(&mut s, "SELECT a FROM p WHERE b = 1");
+    assert!((300.0..500.0).contains(&rows_read), "{rows_read}");
     assert_eq!(plan(&mut s, "SELECT c FROM p WHERE b = 1"), ["Index Scan using p_part on p"]);
     assert_eq!(rows(&mut s, "SELECT count(*), sum(a) FROM p WHERE b = 1"), [[Datum::Int8(400), Datum::Int8(399_400)]]);
 }

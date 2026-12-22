@@ -1340,6 +1340,7 @@ fn choose(
     // A condition the partial predicate already guarantees needs no filter. Rows that will be locked or
     // changed keep it, since it is rechecked against newer row versions.
     let Candidate { idx, predicate, mut m, dir, only, .. } = c;
+    let rows = cost::estimate_scan_rows(st, scan)?;
     let mut scan = scan.clone();
     if !scan.with_rowid && !predicate.is_empty() {
         match &mut m {
@@ -1347,7 +1348,6 @@ fn choose(
             None => scan.quals.retain(|q| !implied_by(&predicate, q)),
         }
     }
-    let rows = cost::estimate_scan_rows(st, &scan)?;
     let mut n = index_scan_node(st, &scan, table, idx, m, dir, only, out, vars, base);
     if let Some(c) = cost {
         n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
