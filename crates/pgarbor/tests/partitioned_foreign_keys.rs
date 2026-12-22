@@ -245,3 +245,18 @@ fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
     execute(s, "ALTER TABLE p DETACH PARTITION c2");
     fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"g_fk_1\"");
 }
+
+#[test]
+fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    let refused = |name: &str| format!("removing partition \"c1\" violates foreign key constraint \"{name}\"");
+    // The partition's own key to its parent.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        ALTER TABLE c1 ADD CONSTRAINT c1_fk FOREIGN KEY (ref) REFERENCES p;
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
+}
