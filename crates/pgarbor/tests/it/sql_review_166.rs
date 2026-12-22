@@ -110,3 +110,30 @@ fn xmltable_checks_the_domains_of_the_values_it_reads() {
     // PG 18 leaves a missing value NULL without asking the domain.
     assert_eq!(rows(&mut s,"SELECT * FROM XMLTABLE('/r' PASSING xml '<r/>' COLUMNS n required)"),vec![vec![Datum::Null]]);
 }
+
+#[test]
+fn exclusion_conflict_outside_the_transaction_snapshot_is_a_serialization_failure() {
+    let (db,mut s)=setup();
+    let mut other=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+    execute(&mut s,"INSERT INTO t VALUES ('[10,12)')");
+    for level in ["REPEATABLE READ","SERIALIZABLE"] {
+        execute(&mut s,&format!("BEGIN ISOLATION LEVEL {level}"));
+        assert_eq!(rows(&mut s,"SELECT count(*) FROM t WHERE r && '[1,5)'"),vec![vec![Datum::Int8(0)]]);
+        execute(&mut other,"INSERT INTO t VALUES ('[2,3)')");
+        let error=s.simple_query("INSERT INTO t VALUES ('[1,5)') ON CONFLICT DO NOTHING").expect_err(level);
+        assert_eq!((error.sqlstate.code(),error.message.as_str()),("40001","could not serialize access due to concurrent update"));
+        execute(&mut s,"ROLLBACK");
+        // A row the snapshot does see is still skipped.
+        execute(&mut s,&format!("BEGIN ISOLATION LEVEL {level}"));
+        execute(&mut s,"INSERT INTO t VALUES ('[11,13)') ON CONFLICT DO NOTHING");
+        execute(&mut s,"COMMIT");
+        execute(&mut other,"DELETE FROM t WHERE r = '[2,3)'");
+    }
+    execute(&mut s,"BEGIN");
+    assert_eq!(rows(&mut s,"SELECT count(*) FROM t"),vec![vec![Datum::Int8(1)]]);
+    execute(&mut other,"INSERT INTO t VALUES ('[2,3)')");
+    execute(&mut s,"INSERT INTO t VALUES ('[1,5)') ON CONFLICT DO NOTHING");
+    execute(&mut s,"COMMIT");
+    assert_eq!(rows(&mut s,"SELECT count(*) FROM t"),vec![vec![Datum::Int8(2)]]);
+}

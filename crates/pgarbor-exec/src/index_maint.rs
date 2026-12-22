@@ -300,8 +300,26 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             .with_constraint(&idx.name));
         }
         if !idx.exclusion.is_empty() {
-            if let Some(c) = crate::exclusion::find(ex, td, idx, None, row)? {
-                return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false }));
+            while let Some(c) = crate::exclusion::find(ex, td, idx, None, row)? {
+                // The search reads the latest rows. Locking the one found raises 40001 when a
+                // transaction snapshot cannot see it, as for a unique conflict (PG
+                // `ExecCheckTIDVisible`). The weakest row lock waits for the fewest holders.
+                match rowstore::lock_row(ex, td, c.rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
+                    RowLock::Current(img) => {
+                        return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: img, changed: false }));
+                    }
+                    RowLock::Changed(img) => {
+                        return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: img, changed: true }));
+                    }
+                    // Deleted while waiting for it: search again.
+                    RowLock::Gone => {}
+                    RowLock::NotAvailable => {
+                        return Err(PgError::internal(format!(
+                            "row lock for rowid {} not available under a blocking wait",
+                            c.rowid
+                        )));
+                    }
+                }
             }
             continue;
         }
