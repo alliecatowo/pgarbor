@@ -464,13 +464,27 @@ impl<'a> CatalogTxn<'a> {
                     ),
                 ));
             }
+            // One operator fills at most one slot per purpose (`pg_amop_opr_fam_index`).
+            let purpose = if m.sortfamily != 0 { b'o' } else { b's' };
+            if f.operators.iter().any(|o| o.operator == m.object && o.purpose == purpose) {
+                return Err(PgError::new(
+                    SqlState::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"pg_amop_opr_fam_index\"",
+                )
+                .with_detail(format!(
+                    "Key (amopopr, amoppurpose, amopfamily)=({}, {}, {family}) already exists.",
+                    m.object, purpose as char
+                ))
+                .with_table("pg_catalog", "pg_amop")
+                .with_constraint("pg_amop_opr_fam_index"));
+            }
             let oid = self.new_oid_avoiding(&f)?;
             f.operators.push(AmOpEntry {
                 oid,
                 lefttype: m.lefttype,
                 righttype: m.righttype,
                 strategy: m.number as i16,
-                purpose: if m.sortfamily != 0 { b'o' } else { b's' },
+                purpose,
                 operator: m.object,
                 sortfamily: m.sortfamily,
                 opclass: m.opclass,
