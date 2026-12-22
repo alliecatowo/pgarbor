@@ -228,6 +228,9 @@ mod tests {
         fn set(&self, _name: &str, value: &str, _is_local: bool) -> Result<String> {
             Ok(value.to_string())
         }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            crate::context::GucAccess::check_reset(&NoGuc, name)
+        }
         fn check_setting(&self, name: &str, value: &str) -> Result<()> {
             crate::context::GucAccess::check_setting(&NoGuc, name, value)
         }

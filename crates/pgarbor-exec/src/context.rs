@@ -76,6 +76,9 @@ pub trait GucAccess {
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
+    /// Validation of removing a stored `ALTER ... RESET` entry: unknown name 42704, a parameter the
+    /// current user may not set 42501 / 55P02. Nothing is assigned.
+    fn check_reset(&self, name: &str) -> Result<()>;
     /// Defines a custom placeholder parameter (`a.b`) with an empty value when it is not defined yet:
     /// PG's `ALTER DATABASE ... SET` validation creates it in the issuing session. Existing values are
     /// kept. Non-placeholder names are ignored.
@@ -115,6 +118,9 @@ impl GucAccess for NoGuc {
             pgarbor_common::SqlState::UNDEFINED_OBJECT,
             format!("unrecognized configuration parameter \"{name}\""),
         ))
+    }
+    fn check_reset(&self, name: &str) -> Result<()> {
+        self.check_setting(name, "")
     }
     fn check_setting(&self, name: &str, _value: &str) -> Result<()> {
         Err(PgError::new(
