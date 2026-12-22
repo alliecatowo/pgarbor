@@ -8,8 +8,6 @@
 //! carries a position that includes everything before it.
 use sqlparser::tokenizer::{Location, Span};
 
-use crate::string_mode::LexSettings;
-
 /// Line index of a query string.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -17,68 +15,9 @@ pub struct SourceMap {
     text: String,
     /// For each line: (character index of its first char, byte index of its first char).
     lines: Vec<(usize, usize)>,
-    /// Set when `text` is not exactly what the user sent (see `string_mode`).
-    submitted: Option<Submitted>,
-    settings: LexSettings,
-}
-
-/// The submitted text behind a rewritten one.
-#[derive(Clone, Debug, PartialEq)]
-struct Submitted {
-    text: String,
-    /// In order of `byte`.
-    marks: Vec<Mark>,
-}
-
-/// From byte `byte` of the rewritten text up to the next mark, text is copied from byte `original` of the
-/// submitted text on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Mark {
-    pub byte: usize,
-    pub original: usize,
-}
-
-impl Submitted {
-    fn byte(&self, byte: usize) -> usize {
-        let after = self.marks.partition_point(|m| m.byte <= byte);
-        let original = match after.checked_sub(1).and_then(|i| self.marks.get(i)) {
-            Some(m) => m.original + (byte - m.byte),
-            None => byte,
-        };
-        let mut original = original.min(self.text.len());
-        while !self.text.is_char_boundary(original) {
-            original -= 1;
-        }
-        original
-    }
 }
 
 impl SourceMap {
-    /// The map of `text`, a rewritten form of `submitted`: positions are those of `submitted`.
-    pub(crate) fn rewritten(text: &str, submitted: &str, marks: Vec<Mark>) -> SourceMap {
-        SourceMap { submitted: Some(Submitted { text: submitted.to_string(), marks }), ..SourceMap::new(text) }
-    }
-
-    pub(crate) fn with_settings(self, settings: LexSettings) -> SourceMap {
-        SourceMap { settings, ..self }
-    }
-
-    /// The literal settings the text was scanned with; routine bodies inside it are checked with the same.
-    pub fn settings(&self) -> &LexSettings {
-        &self.settings
-    }
-
-    /// The text the user sent for bytes `start..end` of [`SourceMap::text`], for error messages.
-    pub fn submitted(&self, start: usize, end: usize) -> &str {
-        match &self.submitted {
-            Some(s) => {
-                let start = s.byte(start);
-                &s.text[start..s.byte(end).max(start)]
-            }
-            None => self.slice(start, end),
-        }
-    }
-
     pub fn new(text: &str) -> SourceMap {
         let mut lines = vec![(0usize, 0usize)];
         let mut chars = 0usize;
@@ -88,7 +27,7 @@ impl SourceMap {
                 lines.push((chars, byte + ch.len_utf8()));
             }
         }
-        SourceMap { text: text.to_string(), lines, submitted: None, settings: LexSettings::default() }
+        SourceMap { text: text.to_string(), lines }
     }
 
     /// The full query text.
@@ -103,9 +42,6 @@ impl SourceMap {
             return None;
         }
         let (char_start, _) = *self.lines.get(loc.line as usize - 1)?;
-        if self.submitted.is_some() {
-            return self.byte_offset(loc).map(|byte| self.pos_of_byte(byte));
-        }
         Some((char_start as u64 + loc.column) as u32)
     }
 
@@ -138,15 +74,12 @@ impl SourceMap {
 
     /// Position one past the last character (for `syntax error at end of input`).
     pub fn end_pos(&self) -> u32 {
-        self.pos_of_byte(self.text.len())
+        (self.text.chars().count() + 1) as u32
     }
 
     /// Convert a byte offset into a 1-based character position.
     pub fn pos_of_byte(&self, byte: usize) -> u32 {
         let byte = byte.min(self.text.len());
-        if let Some(s) = &self.submitted {
-            return (s.text[..s.byte(byte)].chars().count() + 1) as u32;
-        }
         (self.text[..byte].chars().count() + 1) as u32
     }
 

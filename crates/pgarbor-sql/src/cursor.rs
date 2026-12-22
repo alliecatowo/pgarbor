@@ -29,16 +29,8 @@ enum StagedSimple {
 }
 
 pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
-    parse_simple_source(Arc::new(SourceMap::new(sql)))
-}
-
-/// [`parse_simple`] under the session's string literal settings (see [`super::parse_with`]).
-pub fn parse_simple_with(sql: &str, settings: &LexSettings, warnings: &mut Vec<PgError>) -> Result<Vec<SimpleStatement>> {
-    with_settings(sql, settings, warnings, parse_simple_source)
-}
-
-fn parse_simple_source(src: Arc<SourceMap>) -> Result<Vec<SimpleStatement>> {
-    let tokens = tokenize_batch(src.text(), &src)?;
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
     let mut staged = Vec::new();
     for (start, end) in split_statements(&tokens) {
         let cmd = bare_word(&tokens[start].token);

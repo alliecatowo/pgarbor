@@ -59,7 +59,6 @@ mod sql_view_defaults;
 mod group_by_row;
 mod case_collation;
 mod nondeterministic_match;
-mod string_literal_settings;
 mod ctas_no_data;
 mod plpgsql_call_targets;
 mod record_shape_paths;

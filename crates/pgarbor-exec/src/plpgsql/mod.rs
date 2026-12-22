@@ -25,7 +25,7 @@ use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_sql::plpgsql::{parse_body_with, PlBlock, PlFunction, PlSql, PlStmt, PlStmtKind};
+use pgarbor_sql::plpgsql::{parse_body, PlBlock, PlFunction, PlSql, PlStmt, PlStmtKind};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -43,17 +43,13 @@ thread_local! {
 /// that contains the body (PG `function_parse_error_transpose`), or reported as an internal position
 /// in the body; other compile errors get the `compilation of PL/pgSQL function "f" near line N`
 /// CONTEXT line.
-pub fn compile(cx: &ExecContext, body: &str, fname: &str, query: Option<&str>) -> Result<Rc<PlFunction>> {
-    let standard = crate::spi::lex_settings(cx).standard_conforming_strings;
-    if let Some(f) = PARSED.with(|p| p.borrow().get(body).filter(|_| standard).cloned()) {
+pub fn compile(body: &str, fname: &str, query: Option<&str>) -> Result<Rc<PlFunction>> {
+    if let Some(f) = PARSED.with(|p| p.borrow().get(body).cloned()) {
         return Ok(f);
     }
-    match parse_body_with(body, standard) {
+    match parse_body(body) {
         Ok(f) => {
             let f = Rc::new(f);
-            if !standard {
-                return Ok(f);
-            }
             PARSED.with(|p| {
                 let mut m = p.borrow_mut();
                 if m.len() > 512 {
@@ -159,7 +155,7 @@ pub fn call_function(
     arg_types: Vec<TypeId>,
     result_type: TypeId,
 ) -> Result<CallOutput> {
-    let ast = compile(cx, &f.body, &f.name, None)?;
+    let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     let is_procedure = f.kind == FuncKind::Procedure;
     let rejection = return_value_rejection(f.retset, has_out, is_procedure, result_type.oid == oids::VOID);
@@ -282,7 +278,7 @@ pub fn check_return_values(block: &PlBlock, body: &str, query: Option<&str>, rej
 /// Run a DO block (`inline_code_block`). `nonatomic`: transaction control is allowed.
 pub fn run_inline(cx: &mut ExecContext, code: &str, nonatomic: bool) -> Result<()> {
     let query = cx.se.services.current_query();
-    let ast = compile(cx, code, "inline_code_block", query.as_deref())?;
+    let ast = compile(code, "inline_code_block", query.as_deref())?;
     let _guard = plfunc::DepthGuard::enter()?;
     let mut interp = Interp::new("inline_code_block".to_string(), "inline_code_block".to_string(), 0, ast.options);
     interp.ret_type = TypeId::of(oids::VOID);
@@ -304,7 +300,7 @@ pub fn call_procedure(
     arg_types: Vec<TypeId>,
     nonatomic: bool,
 ) -> Result<Vec<Datum>> {
-    let ast = compile(cx, &f.body, &f.name, None)?;
+    let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), return_value_rejection(false, has_out, true, true))?;
     let sig = plfunc::signature(cx, f);
@@ -376,7 +372,7 @@ fn run_trigger_function(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
 ) -> Result<Option<Vec<Datum>>> {
-    let ast = compile(cx, &f.body, &f.name, None)?;
+    let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::TRIGGER);
@@ -504,7 +500,7 @@ pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str
 }
 
 fn run_event_trigger_function(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
-    let ast = compile(cx, &f.body, &f.name, None)?;
+    let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);

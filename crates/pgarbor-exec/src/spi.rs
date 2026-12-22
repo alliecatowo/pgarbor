@@ -17,7 +17,7 @@ use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
 use pgarbor_sql::ir::{BoundStatement, CopyTarget, SetValue};
-use pgarbor_sql::{BindContext, BindOutput, BindSession, LexSettings, RawStatement};
+use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -36,22 +36,9 @@ pub struct SpiResult {
     pub returns_rows: bool,
 }
 
-/// Parse SQL text into statements (42601 errors carry positions into `text`) under the session's string
-/// literal settings. Warnings of the scanner go to the client with `text` as their internal query.
-pub fn parse(cx: &ExecContext, text: &str) -> Result<Vec<RawStatement>> {
-    let mut warnings = Vec::new();
-    let parsed = pgarbor_sql::parse_with(text, &lex_settings(cx), &mut warnings);
-    for mut warning in warnings {
-        warning.internal_position = warning.position.take();
-        warning.internal_query = Some(text.to_string());
-        cx.se.notice(warning);
-    }
-    parsed
-}
-
-/// The session's current string literal settings.
-pub fn lex_settings(cx: &ExecContext) -> LexSettings {
-    LexSettings::read(|name| cx.se.guc.get(name))
+/// Parse SQL text into statements (42601 errors carry positions into `text`).
+pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
+    pgarbor_sql::parse(text)
 }
 
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
@@ -158,7 +145,7 @@ pub fn affected(tag: &str) -> u64 {
 
 /// Parse, bind, plan and execute one statement text with explicit `$n` parameters (no variables).
 pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Datum]) -> Result<Vec<SpiResult>> {
-    let stmts = parse(cx, text)?;
+    let stmts = parse(text)?;
     let mut out = Vec::with_capacity(stmts.len());
     for raw in &stmts {
         let bound = bind(cx, raw, types, None)?;
@@ -171,7 +158,7 @@ pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Da
 
 /// Run the single query a function takes as text, returning column types and rows.
 pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec<Datum>>)> {
-    let stmts = parse(cx, text)?;
+    let stmts = parse(text)?;
     let [raw] = stmts.as_slice() else {
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
     };

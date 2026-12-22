@@ -141,11 +141,6 @@ impl Session {
         std::mem::take(&mut self.pending_notices)
     }
 
-    /// How string literals in the next submitted text are read.
-    pub(crate) fn lex_settings(&self) -> pgarbor_sql::LexSettings {
-        pgarbor_sql::LexSettings::read(|name| pgarbor_exec::GucAccess::get(&self.guc, name))
-    }
-
     /// [`Session::take_notices`] without those below `client_min_messages`. The wire layer sends them
     /// before the error of a failed extended-protocol message, and before the ReadyForQuery of a Sync.
     pub fn take_client_notices(&mut self) -> Vec<PgError> {

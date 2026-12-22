@@ -164,10 +164,7 @@ fn duplicate_statement(name: &str) -> PgError {
 
 /// Parse the text of a statement to prepare: none = empty query (`None`), one = `Some`, more = 42601.
 fn parse_prepared_text(text: &str) -> Result<Option<RawStatement>> {
-    single_statement(pgarbor_sql::parse(text)?)
-}
-
-fn single_statement(mut stmts: Vec<RawStatement>) -> Result<Option<RawStatement>> {
+    let mut stmts = pgarbor_sql::parse(text)?;
     if stmts.len() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
     }
@@ -236,8 +233,7 @@ impl Session {
         if !name.is_empty() && self.prepared.get(name).is_some() {
             return Err(duplicate_statement(name));
         }
-        let settings = self.lex_settings();
-        let raw = single_statement(pgarbor_sql::parse_with(text, &settings, &mut self.pending_notices)?)?;
+        let raw = parse_prepared_text(text)?;
         if self.block == BlockState::Failed {
             // PG checks the failed block before analysis: only the exit statements get through.
             if !self.failed_block_accepts(raw.as_ref(), declared)? {

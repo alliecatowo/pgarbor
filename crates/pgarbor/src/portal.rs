@@ -305,8 +305,7 @@ impl Session {
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
-            // The text as it was scanned, so that running the portal reads literals the same way.
-            text: ps.raw.as_ref().map_or_else(|| ps.text.clone(), |raw| raw.source.text().to_string()),
+            text: ps.text.clone(),
             statement: ps.bound.clone(),
             plan,
             params,

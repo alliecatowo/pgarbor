@@ -46,12 +46,7 @@ struct Parser<'a> {
 
 /// Parse a routine body.
 pub fn parse_body(src: &str) -> std::result::Result<PlFunction, PlParseError> {
-    parse_body_with(src, true)
-}
-
-/// [`parse_body`] with the current value of `standard_conforming_strings`.
-pub fn parse_body_with(src: &str, standard_strings: bool) -> std::result::Result<PlFunction, PlParseError> {
-    let toks = tokenize(src, standard_strings).map_err(|e| {
+    let toks = tokenize(src).map_err(|e| {
         let off = e.internal_position.map(|p| p as usize);
         let mut e = e;
         e.internal_position = None;

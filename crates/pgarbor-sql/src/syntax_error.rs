@@ -146,7 +146,7 @@ pub(crate) fn token_problem(t: &TokenWithSpan, src: &SourceMap) -> PgError {
 /// Source text of a token (exclusive end location).
 fn token_source<'a>(src: &'a SourceMap, t: &TokenWithSpan) -> &'a str {
     match (src.byte_offset(t.span.start), src.byte_offset(t.span.end)) {
-        (Some(s), Some(e)) => src.submitted(s, e),
+        (Some(s), Some(e)) => src.slice(s, e),
         _ => "",
     }
 }
@@ -299,7 +299,7 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
 
     if message.contains("Unterminated string literal") || message.contains("Unterminated encoded string literal") {
         return match loc_off {
-            Some(off) => diag::unterminated("unterminated quoted string", src.submitted(off, text.len()), loc_pos),
+            Some(off) => diag::unterminated("unterminated quoted string", src.slice(off, text.len()), loc_pos),
             None => diag::syntax("syntax error", None),
         };
     }
@@ -322,7 +322,7 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
         };
         return match opener {
             Some(off) => {
-                let near = src.submitted(off, text.len());
+                let near = src.slice(off, text.len());
                 let pos = Some(src.pos_of_byte(off));
                 match want {
                     OpenKind::Comment => diag::unterminated("unterminated /* comment", near, pos),
@@ -350,7 +350,7 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
             }
             if start < off && (bytes[start].is_ascii_digit() || bytes[start] == b'.') {
                 return diag::syntax(
-                    format!("trailing junk after numeric literal at or near \"{}\"", src.submitted(start, end)),
+                    format!("trailing junk after numeric literal at or near \"{}\"", src.slice(start, end)),
                     Some(src.pos_of_byte(start)),
                 );
             }
