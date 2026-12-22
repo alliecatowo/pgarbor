@@ -452,6 +452,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         return Err(at(e, pos));
     }
     let only = crate::names::is_only_marked(name);
+    if !only {
+        b.inherited.push(rel.oid);
+    }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;

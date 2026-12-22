@@ -257,3 +257,23 @@ fn renaming_an_index_does_not_lock_its_table_but_dropping_it_does() {
     execute(&mut a, "ROLLBACK");
     execute(&mut b, "DROP INDEX k");
 }
+
+#[test]
+fn locking_a_view_locks_the_children_of_the_sources_it_reads_with_them() {
+    let (db, mut a) = setup();
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE p(a int)");
+    execute(&mut a, "CREATE TABLE c() INHERITS (p)");
+    execute(&mut a, "CREATE VIEW v AS SELECT * FROM p");
+    execute(&mut a, "CREATE VIEW vs AS SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM p)");
+    execute(&mut a, "CREATE VIEW vo AS SELECT * FROM ONLY p");
+    execute(&mut a, "CREATE VIEW vn AS SELECT * FROM vo");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "LOCK TABLE c");
+    for (sql, blocked) in [("v", true), ("ONLY v", true), ("vs", true), ("vo", false), ("vn", false)] {
+        execute(&mut b, "BEGIN");
+        let result = b.simple_query(&format!("LOCK TABLE {sql} NOWAIT"));
+        assert_eq!(result.err().map(|e| e.sqlstate.code().to_string()), blocked.then(|| "55P03".to_string()), "{sql}");
+        execute(&mut b, "ROLLBACK");
+    }
+}

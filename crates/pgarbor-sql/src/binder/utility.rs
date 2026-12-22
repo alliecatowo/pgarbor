@@ -662,7 +662,19 @@ fn lock_mode_of(mode: &LockTableMode) -> LockMode {
     }
 }
 
-/// LOCK TABLE. `ONLY` and `*` have no effect: PGArbor has no table inheritance.
+/// Add every inheritance descendant of `table` to `out`.
+fn push_descendants(env: &CatalogEnv, table: Oid, out: &mut Vec<Oid>) {
+    let mut pending = env.snapshot().inheritance_children(table);
+    while let Some(child) = pending.pop() {
+        if !out.contains(&child) {
+            out.push(child);
+            pending.extend(env.snapshot().inheritance_children(child));
+        }
+    }
+}
+
+/// LOCK TABLE. `ONLY` leaves out the named table's inheritance children; a view's sources follow the
+/// `ONLY` written in its own query (PG `LockViewRecurse`).
 pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let Statement::Lock(lock) = stmt else {
         return Err(PgError::internal("bind_lock called with a non-LOCK statement"));
@@ -706,14 +718,19 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         match rel.kind {
             RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
                 tables.push(rel.oid);
-                if !target.only {
-                    let mut pending = env.snapshot().inheritance_children(rel.oid);
-                    while let Some(child) = pending.pop() {
-                        if !descendants.contains(&child) {
-                            descendants.push(child);
-                            pending.extend(env.snapshot().inheritance_children(child));
-                        }
+                if rel.kind == RelKind::View {
+                    // Expanding the query records which relations it reads with their children.
+                    b.inherited.clear();
+                    match super::view_dml::bind_view_query(b, &rel) {
+                        // PG locks a self-referencing view without complaint.
+                        Err(e) if e.sqlstate != SqlState::INVALID_OBJECT_DEFINITION => return Err(e),
+                        _ => {}
                     }
+                    for source in std::mem::take(&mut b.inherited) {
+                        push_descendants(b.env, source, &mut descendants);
+                    }
+                } else if !target.only {
+                    push_descendants(env, rel.oid, &mut descendants);
                 }
             }
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
