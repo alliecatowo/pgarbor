@@ -82,10 +82,9 @@ jobs:
       - name: Doctests (nextest does not run them)
         if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --doc --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
-      # approx_constant: three hits in pgarbor-types on main; drop the flag once they are fixed there.
       - name: Lints denied in Cargo.toml
         if: runner.os == 'Linux'
-        run: cargo clippy --locked --workspace --lib --bins --target-dir "$RUNNER_TEMP/engine" -- -A warnings -A clippy::approx_constant
+        run: cargo clippy --locked --workspace --lib --bins --target-dir "$RUNNER_TEMP/engine" -- -A warnings
 
   wasm-demo:
     name: WASM demo build & Node smoke
