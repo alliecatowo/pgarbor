@@ -273,11 +273,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             Ok(Datum::Int8(bits(&args[0])?.bytes().iter().map(|b| i64::from(b.count_ones())).sum()))
         },
         "bitsubstr" | "bitsubstr_no_len" => |args, _| bit_substring(args),
-        "bitposition" => |args, _| {
-            let needle = bit_output(&args[0])?;
-            let haystack = bit_output(&args[1])?;
-            Ok(Datum::Int4(haystack.find(&needle).map_or(0, |i| i as i32 + 1)))
-        },
+        "bitposition" => |args, _| bit_position(&args[0], &args[1]),
         "bitgetbit" => |args, _| {
             let input = bits(&args[0])?;
             Ok(Datum::Int4(i32::from(input.get(bit_index(input, &args[1])?))))
@@ -440,6 +436,17 @@ fn bit_shift(args: &[Datum], direction: i64) -> Result<Datum> {
         let source = i64::from(i) + displacement;
         (0..i64::from(input.len())).contains(&source) && input.get(source as u32)
     })
+}
+
+/// PG `bitposition(str, substr)`: 1-based bit offset of the leftmost occurrence of `substr` in
+/// `str`, 0 when absent. An empty `str` yields 0 even for an empty `substr`.
+fn bit_position(haystack: &Datum, needle: &Datum) -> Result<Datum> {
+    let haystack = bit_output(haystack)?;
+    let needle = bit_output(needle)?;
+    if haystack.is_empty() {
+        return Ok(Datum::Int4(0));
+    }
+    Ok(Datum::Int4(haystack.find(&needle).map_or(0, |i| i as i32 + 1)))
 }
 
 fn bit_concat(left: &BitString, right: &BitString) -> Result<Datum> {
@@ -987,6 +994,12 @@ mod tests {
         assert_eq!(error.message, "cannot AND bit strings of different sizes");
         assert_eq!(bit_output(&bit_shift(&[padded.clone(), Datum::Int4(-1)], 1).unwrap()).unwrap(), "001");
         assert_eq!(bit_output(&bit_shift(&[padded, Datum::Int4(i32::MIN)], -1).unwrap()).unwrap(), "000");
+        let bits = |text: &str| bit_input(TypeId::of(oids::VARBIT), text).unwrap();
+        assert_eq!(bit_position(&bits("00001010"), &bits("1010")).unwrap(), Datum::Int4(5));
+        assert_eq!(bit_position(&bits("0000101"), &bits("1010")).unwrap(), Datum::Int4(0));
+        assert_eq!(bit_position(&bits("00001010"), &bits("")).unwrap(), Datum::Int4(1));
+        assert_eq!(bit_position(&bits(""), &bits("")).unwrap(), Datum::Int4(0));
+        assert_eq!(bit_position(&bits(""), &bits("0")).unwrap(), Datum::Int4(0));
     }
 
     #[test]

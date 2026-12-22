@@ -16,6 +16,7 @@ mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
 mod rename_stored_text;
+mod sql_analyze_statistics;
 mod sql_branch_admin;
 mod sql_branch_contract;
 mod sql_branch_listing;

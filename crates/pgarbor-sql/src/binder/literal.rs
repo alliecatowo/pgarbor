@@ -69,16 +69,7 @@ pub fn bind_value(b: &mut Binder, v: &ValueWithSpan, negate: bool) -> Result<Bou
             Ok(unknown_text(s))
         }
         Value::HexStringLiteral(digits) => {
-            // sqlparser yields `HexStringLiteral` for both `0x1F` (integer, PG 16+) and `X'1F'`
-            // (bit string); the source text tells them apart.
-            let is_hex_int = match raw_token(b.src, &v.span) {
-                Some(raw) => {
-                    let rb = raw.as_bytes();
-                    rb.len() >= 2 && rb[0] == b'0' && (rb[1] == b'x' || rb[1] == b'X')
-                }
-                None => false,
-            };
-            if is_hex_int {
+            if is_hex_integer(b.src, v) {
                 let text = format!("0x{digits}");
                 numeric_literal(b, &text, negate, pos)
             } else {
@@ -120,6 +111,18 @@ pub fn numeric_literal(b: &mut Binder, text: &str, negate: bool, pos: Option<u32
     let _ = b;
     let (datum, ty) = number_to_const(text, negate).map_err(|e| diag::with_position(e, pos))?;
     Ok(BoundExpr::constant(datum, ty))
+}
+
+/// Is this `HexStringLiteral` the integer `0x1F` (PG 16+) rather than the bit string `X'1F'`?
+/// sqlparser yields the same variant for both; the source text tells them apart.
+pub fn is_hex_integer(src: &SourceMap, v: &ValueWithSpan) -> bool {
+    match raw_token(src, &v.span) {
+        Some(raw) => {
+            let rb = raw.as_bytes();
+            rb.len() >= 2 && rb[0] == b'0' && (rb[1] == b'x' || rb[1] == b'X')
+        }
+        None => false,
+    }
 }
 
 /// Decode an `E'...'` escape-string body (the text between the quotes, still containing

@@ -20,7 +20,7 @@
 //! | `pg_collation_actual_version(oid)` | NULL for builtin collations |
 //! | `pg_input_is_valid(text, text)`, `pg_input_error_info(text, text)` | parse the type name with `names::parse_type_string`, call `io::input`; `is_valid` -> bool; `error_info` -> record `(message, detail, hint, sql_error_code)` (all NULL when valid); type-name errors still raise |
 //! | `_pg_truetypid(attribute record, type oid)`, `_pg_truetypmod(...)` | base type OID / typmod through domains (used by information_schema: arguments arrive as (atttypid, atttypmod)-derived values per `information_schema.sql`; implement `registry::base_type_and_typmod`) |
-//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | no partitions: `pg_partition_root(x)` -> NULL; tree/ancestors -> empty sets for tables, NULL root |
+//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; empty / NULL unless the argument is partitioned or a partition |
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
 use crate::errors;
@@ -100,8 +100,10 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "_pg_truetypmod" => {
             true_type(ctx, args).map(|found| found.map_or(Datum::Null, |(_, typmod)| Datum::Int4(typmod)))
         }
-        // No partitions exist, so no relation is a partition.
-        "pg_partition_root" => Ok(Datum::Null),
+        "pg_partition_root" => Ok(partition_member(ctx, args).map_or(Datum::Null, |rel| {
+            let root = ctx.env.snapshot().partition_ancestors(rel).last().copied().unwrap_or(rel);
+            Datum::Oid(root)
+        })),
         other => Err(PgError::internal(format!("function {other} is not a scalar introspection function"))),
     }
 }
@@ -113,13 +115,40 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
     match proc.name {
         "pg_get_keywords" => keyword_rows(),
         "pg_options_to_table" => options_rows(args),
-        // No partitions exist: the tree and the ancestry of any relation are empty.
-        "pg_partition_tree" | "pg_partition_ancestors" => Ok(Vec::new()),
+        "pg_partition_tree" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| partition_tree_rows(ctx, rel))),
+        "pg_partition_ancestors" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| {
+            std::iter::once(rel).chain(ctx.env.snapshot().partition_ancestors(rel)).map(Datum::Oid).collect()
+        })),
         "pg_get_catalog_foreign_keys" => {
             Err(PgError::unimplemented("CAT-49", "pg_get_catalog_foreign_keys (catalog foreign-key metadata)"))
         }
         other => Err(PgError::internal(format!("function {other} is not a set-returning introspection function"))),
     }
+}
+
+/// The argument, if it is a partitioned table or a partition (PG `check_rel_can_be_partition`).
+fn partition_member(ctx: &CatalogCallCtx, args: &[Datum]) -> Option<Oid> {
+    let rel = ctx.env.snapshot().relation(oid_arg(args, 0)?)?;
+    (rel.partition_of.is_some() || rel.partition_key.is_some()).then_some(rel.oid)
+}
+
+/// `pg_partition_tree` rows `(relid, parentrelid, isleaf, level)`, breadth first from `root`.
+fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
+    let snap = ctx.env.snapshot();
+    snap.inheritance_tree(root)
+        .into_iter()
+        .filter_map(|rel| {
+            let relation = snap.relation(rel)?;
+            let ancestors = snap.partition_ancestors(rel);
+            let level = ancestors.iter().position(|a| *a == root).map_or(0, |i| i + 1);
+            Some(Datum::Record(vec![
+                Datum::Oid(rel),
+                ancestors.first().copied().map_or(Datum::Null, Datum::Oid),
+                Datum::Bool(relation.partition_key.is_none()),
+                Datum::Int4(i32::try_from(level).unwrap_or(i32::MAX)),
+            ]))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- constants
@@ -206,8 +235,8 @@ fn sequence_data(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Record(vec![Datum::Null, Datum::Null]));
     };
     let (last, called) = match ctx.session.sequence_state(oid)? {
-        // A sequence that was never called reports its start value with is_called = false (PG).
-        Some(state) => (state.last_value.unwrap_or(state.start_value), state.is_called),
+        // The stored value also survives `setval(s, n, false)` and RESTART (is_called = false).
+        Some(state) => (state.stored_value, state.is_called),
         None => (seq.start, false),
     };
     Ok(Datum::Record(vec![Datum::Int8(last), Datum::Bool(called)]))

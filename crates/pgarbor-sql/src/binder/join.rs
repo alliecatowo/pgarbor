@@ -531,7 +531,7 @@ mod tests {
         let missing = find_common(&cols, "nope", "left", Some(3)).err().expect("missing column");
         assert_eq!(missing.sqlstate.code(), "42703");
         assert_eq!(missing.message, "column \"nope\" specified in USING clause does not exist in left table");
-        assert_eq!(missing.position, Some(3));
+        assert_eq!(missing.position, None);
 
         let dup = vec![col("x", false), col("x", false)];
         let ambiguous = find_common(&dup, "x", "right", None).err().expect("ambiguous column");

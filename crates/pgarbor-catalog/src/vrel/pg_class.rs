@@ -38,7 +38,7 @@
 //! | relrowsecurity / relforcerowsecurity | `Relation` fields |
 //! | relispopulated | `ViewDef::populated` for matviews, true otherwise |
 //! | relreplident | `ReplicaIdentity::as_char` for tables/matviews ('d' default); 'n' for views, indexes, sequences, composite types (oracle) |
-//! | relispartition / relrewrite | false / 0 |
+//! | relispartition / relrewrite | true for partitions / 0 |
 //! | relfrozenxid | `Oid(3)` for tables and matviews (FirstNormalTransactionId; PG shows the real xid), `Oid(0)` otherwise |
 //! | relminmxid | `Oid(1)` for tables and matviews, `Oid(0)` otherwise |
 //! | relacl | `d::acl_array(acl)` |
@@ -68,7 +68,7 @@ use crate::model::relation::{RelKind, Relation};
 use crate::model::sequence::Sequence;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeEnv};
 
 /// Producer for `pg_namespace`.
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +108,56 @@ impl VirtualRelation for PgInherits {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         pg_inherits_rows(ctx, req)
+    }
+}
+
+/// Producer for `pg_partitioned_table`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgPartitionedTable;
+
+impl VirtualRelation for PgPartitionedTable {
+    fn oid(&self) -> Oid {
+        relid::PG_PARTITIONED_TABLE
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
+        let mut rels: Vec<&Relation> = snap.user_relations().filter(|r| keep_oid(req, 0, r.oid)).collect();
+        rels.sort_by_key(|r| r.oid);
+        let mut rows = Vec::new();
+        for rel in rels {
+            let Some(key) = &rel.partition_key else { continue };
+            let method = if key.strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
+            let types = crate::partition::key_types(rel);
+            let mut classes = Vec::with_capacity(types.len());
+            let mut collations = Vec::with_capacity(types.len());
+            for (attnum, ty) in key.columns.iter().zip(&types) {
+                classes.push(crate::index_am::default_opclass(ctx.env, ty.oid, method).unwrap_or(0));
+                collations.push(match rel.column(*attnum) {
+                    Some(column) => column.collation,
+                    None => ctx.env.type_info(ty.oid).map_or(0, |t| t.collation),
+                });
+            }
+            let mut default = 0;
+            for (child, bound) in crate::partition::partitions_of(snap, rel.oid)? {
+                if bound == crate::partition::PartitionBound::Default {
+                    default = child;
+                }
+            }
+            let exprs: Vec<&str> = key.exprs.iter().map(|e| e.sql.as_str()).collect();
+            let exprs = exprs.join(", ");
+            let mut b = RowBuilder::new(schema);
+            b.set("partrelid", d::oid(rel.oid));
+            b.set("partstrat", d::char_(key.strategy));
+            b.set("partnatts", d::int2(count16(key.columns.len())));
+            b.set("partdefid", d::oid(default));
+            b.set("partattrs", d::int2vector(&key.columns));
+            b.set("partclass", d::oidvector(&classes));
+            b.set("partcollation", d::oidvector(&collations));
+            b.set("partexprs", d::opt_text(Some(exprs.as_str()).filter(|e| !e.is_empty())));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
     }
 }
 
@@ -423,8 +473,10 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && !snap.indexes_of(rel.oid).is_empty();
-    c.relhassubclass = !snap.inheritance_children(rel.oid).is_empty();
     c.relispartition = rel.partition_of.is_some();
+    c.relhassubclass = snap.data().relations.values().any(|r| {
+        r.inherits.contains(&rel.oid) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == rel.oid)
+    });
     c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
     c.relhastriggers = snap.data().triggers.values().any(|t| t.relation == rel.oid);
     c.relrowsecurity = rel.row_security;
@@ -549,6 +601,7 @@ fn pg_inherits_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         for (i, parent) in rel.inherits.iter().enumerate() {
             edges.push((rel.oid, count32(i + 1), *parent));
         }
+        // PARTITION OF also records the parent in `inherits`: one edge, not two.
         if let Some((parent, _)) = rel.partition_of.as_ref().filter(|(p, _)| !rel.inherits.contains(p)) {
             edges.push((rel.oid, 1, *parent));
         }
@@ -646,7 +699,7 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
 }
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgNamespace, &PgClass, &PgTrigger, &PgInherits, &PgSequence, &PgRewrite];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgNamespace, &PgClass, &PgTrigger, &PgInherits, &PgPartitionedTable, &PgSequence, &PgRewrite];
 
 /// Helper for tests/other producers: `pg_class.relisshared` set (module docs).
 pub const SHARED_CATALOGS: &[Oid] = &[

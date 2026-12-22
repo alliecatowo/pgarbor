@@ -163,6 +163,8 @@ pub struct SequenceStateRow {
     pub start_value: i64,
     pub log_cnt: i64,
     pub is_called: bool,
+    /// The stored value whether or not the sequence was called (`pg_get_sequence_data`).
+    pub stored_value: i64,
 }
 
 /// Which relation fork a size is requested for.
