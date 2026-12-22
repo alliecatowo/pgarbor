@@ -422,19 +422,26 @@ impl<'a> CatalogTxn<'a> {
         let change = self.acl_change(snap, AclObject::Table, &rel.name, rel.owner, rel.acl.as_ref(), bits, spec, revoke)?;
         let table_acl = self.take_change(change);
         let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::new();
+        // A table-level REVOKE also revokes from every column, system columns included, and warns
+        // about each one the grantor cannot revoke on (PG `expand_all_col_privileges`).
         if revoke && (bits & acl_mode::ALL_COLUMN) != 0 {
-            for col in rel.columns.iter().filter(|c| c.is_visible() && c.attnum > 0 && c.acl.is_some()) {
-                let ch = self.acl_change(
-                    snap,
-                    AclObject::Column,
-                    &col.name,
-                    rel.owner,
-                    col.acl.as_ref(),
-                    bits & acl_mode::ALL_COLUMN,
-                    spec,
-                    true,
-                )?;
-                col_acls.push((col.attnum, ch.acl));
+            let system: &[(i16, &str)] = if rel.kind.has_system_columns() {
+                &[(-6, "tableoid"), (-5, "cmax"), (-4, "xmax"), (-3, "cmin"), (-2, "xmin"), (-1, "ctid")]
+            } else {
+                &[]
+            };
+            let system = system.iter().map(|&(attnum, name)| (attnum, name, None));
+            let user = rel
+                .columns
+                .iter()
+                .filter(|c| c.is_visible() && c.attnum > 0)
+                .map(|c| (c.attnum, c.name.as_str(), c.acl.as_ref()));
+            for (attnum, name, current) in system.chain(user) {
+                let ch = self.column_acl_change(snap, &rel, name, current, bits & acl_mode::ALL_COLUMN, spec, true)?;
+                let acl = self.take_change(ch);
+                if current.is_some() {
+                    col_acls.push((attnum, acl));
+                }
             }
         }
         self.update_relation(rel.oid, |r| {
@@ -477,16 +484,7 @@ impl<'a> CatalogTxn<'a> {
                 Some(c) if c.is_visible() => c,
                 _ => return Err(missing_column(attnum, &rel.name)),
             };
-            let change = self.acl_change(
-                snap,
-                AclObject::Column,
-                &col.name,
-                rel.owner,
-                col.acl.as_ref(),
-                bits,
-                spec,
-                revoke,
-            )?;
+            let change = self.column_acl_change(snap, &rel, &col.name, col.acl.as_ref(), bits, spec, revoke)?;
             let acl = self.take_change(change);
             col_acls.push((attnum, acl));
         }
@@ -548,6 +546,35 @@ impl<'a> CatalogTxn<'a> {
         } else {
             acl::grant_privileges(&req)
         }
+    }
+
+    /// [`Self::acl_change`] for one column of `rel`.
+    #[allow(clippy::too_many_arguments)]
+    fn column_acl_change(
+        &self,
+        snap: &CatalogSnapshot,
+        rel: &Relation,
+        column: &str,
+        current: Option<&Acl>,
+        privileges: u32,
+        spec: &GrantSpec,
+        revoke: bool,
+    ) -> Result<AclChange> {
+        let table_acl = acl::effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
+        let req = AclRequest {
+            snapshot: snap,
+            kind: AclObject::Column,
+            object_name: column,
+            owner: rel.owner,
+            current,
+            caller: self.current_user(),
+            grantor: spec.grantor,
+            privileges,
+            grantees: &spec.grantees,
+            grant_option: spec.grant_option,
+            cascade: spec.cascade,
+        };
+        acl::column_privileges(&req, !revoke, &rel.name, &table_acl)
     }
 
     /// Queue the WARNINGs of an ACL change as notices and return the new ACL.

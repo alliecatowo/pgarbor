@@ -28,7 +28,7 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
-    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, GrantSpec, IndexSpec,
+    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, IndexSpec,
     MembershipSpec,
 };
 use pgarbor_catalog::model::FuncKind;
@@ -244,6 +244,10 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
         }
         Ok(())
     })
+}
+
+pub fn exec_alter_default_privileges(cx: &mut ExecContext, spec: &DefaultPrivilegesSpec) -> Result<ExecResult> {
+    ddl_command(cx, "ALTER DEFAULT PRIVILEGES", |ddl| ddl.alter_default_privileges(spec))
 }
 
 pub fn exec_grant_role(cx: &mut ExecContext, specs: &[MembershipSpec]) -> Result<ExecResult> {

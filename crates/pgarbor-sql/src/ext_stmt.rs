@@ -130,6 +130,9 @@ pub enum ObjectRef {
     Extension(Ident),
     Statistics(ObjectName),
     Trigger { name: Ident, table: ObjectName },
+    Policy { name: Ident, table: ObjectName },
+    /// ACCESS METHOD, SERVER, FOREIGN DATA WRAPPER, TEXT SEARCH DICTIONARY / CONFIGURATION (keyword upper-case).
+    Named { keyword: String, name: ObjectName },
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
     Other { keyword: String },
 }

@@ -111,6 +111,10 @@ pub struct StatementOutput {
     pub notices: Vec<PgError>,
     /// `(name, value)` of GUC_REPORT parameters that changed during the statement.
     pub param_status: Vec<(String, String)>,
+    /// Per-column formats of `Rows` results (the Bind rules: empty = all text, one = all columns,
+    /// else one per column). Only a FETCH from a BINARY SQL cursor sets it, to binary, because PG
+    /// sets the cursor portal's result format at DECLARE.
+    pub result_formats: Vec<FormatCode>,
 }
 
 /// Outcome of a simple Query message: the results of the statements that completed, then optionally

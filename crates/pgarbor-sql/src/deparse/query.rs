@@ -363,6 +363,8 @@ struct InlineFrame {
     level: i32,
     enclosing: Vec<String>,
     cte_stack: Vec<Vec<String>>,
+    /// The OVER clause of each window of the SELECT being printed (`BoundSelect::windows` order).
+    windows: Vec<String>,
 }
 
 thread_local! {
@@ -386,6 +388,11 @@ fn reads_columns(e: &BoundExpr) -> bool {
     found
 }
 
+/// The OVER clause of window `index` of the SELECT whose expression is being printed.
+pub(super) fn window_over(index: usize) -> Option<String> {
+    INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.windows.get(index).cloned()))
+}
+
 /// The indent level of the query being printed, `None` for single-line output.
 pub(super) fn layout() -> Option<i32> {
     INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
@@ -402,6 +409,7 @@ struct Printer<'e> {
     buf: String,
     /// CTE names of every enclosing query level, innermost last (`RangeKind::Cte::levels_up`).
     cte_stack: Vec<Vec<String>>,
+    cur_windows: Vec<String>,
     /// Enclosing refnames of the current query level (the `enclosing` list of `query_def`).
     cur_enc: Vec<String>,
     /// The next select list belongs to a routine's `RETURN expr` (PG `Query.isReturn`).
@@ -421,6 +429,7 @@ impl<'e> Printer<'e> {
             level: 0,
             buf: String::new(),
             cte_stack: Vec::new(),
+            cur_windows: Vec::new(),
             cur_enc: Vec::new(),
             is_return: false,
         }
@@ -465,6 +474,7 @@ impl<'e> Printer<'e> {
             level: self.level,
             enclosing: self.cur_enc.clone(),
             cte_stack: self.cte_stack.clone(),
+            windows: self.cur_windows.clone(),
         };
         INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
         let _pop = InlinePop;
@@ -725,6 +735,27 @@ impl<'e> Printer<'e> {
         result_names: Option<&[String]>,
         col_names_visible: bool,
     ) -> Result<()> {
+        let mut windows = Vec::with_capacity(sel.windows.len());
+        for def in &sel.windows {
+            windows.push(match &def.name {
+                Some(n) => quote_identifier(n)?,
+                None => self.window_spec(def, scope)?,
+            });
+        }
+        let saved = std::mem::replace(&mut self.cur_windows, windows);
+        let printed = self.basic_select_body(sel, scope, enc, result_names, col_names_visible);
+        self.cur_windows = saved;
+        printed
+    }
+
+    fn basic_select_body(
+        &mut self,
+        sel: &BoundSelect,
+        scope: &ScopeNamer<'_>,
+        enc: &[String],
+        result_names: Option<&[String]>,
+        col_names_visible: bool,
+    ) -> Result<()> {
         if self.pretty {
             self.level += PRETTYINDENT_STD;
             self.buf.push(' ');
@@ -748,7 +779,7 @@ impl<'e> Printer<'e> {
         }
         if let (true, [tle]) = (is_return, sel.target_list.as_slice()) {
             // The value of `RETURN expr` has no name, so it never gets an alias.
-            let (text, _) = self.target_text(sel, scope, &tle.expr, col_names_visible)?;
+            let (text, _) = self.target_text(scope, &tle.expr, col_names_visible)?;
             self.buf.push(' ');
             self.buf.push_str(&text);
             return Ok(());
@@ -772,7 +803,6 @@ impl<'e> Printer<'e> {
     /// Target-list entry text and its unqualified attribute name (PG `get_target_list` helper).
     fn target_text(
         &mut self,
-        sel: &BoundSelect,
         scope: &ScopeNamer<'_>,
         e: &BoundExpr,
         col_names_visible: bool,
@@ -791,20 +821,7 @@ impl<'e> Printer<'e> {
             let text = self.case_text(c, e.ty, scope)?;
             return Ok((text, non_var_attname));
         }
-        let mut text = self.expr(scope, e)?;
-        if let ExprKind::WindowFunc(w) = &e.kind {
-            if !text.contains(" OVER ") {
-                let def = sel.windows.get(w.window).ok_or_else(|| {
-                    PgError::internal("window function refers to a missing window definition")
-                })?;
-                let spec = match &def.name {
-                    Some(n) => quote_identifier(n)?,
-                    None => self.window_spec(def, scope)?,
-                };
-                text.push_str(" OVER ");
-                text.push_str(&spec);
-            }
-        }
+        let text = self.expr(scope, e)?;
         Ok((text, non_var_attname))
     }
 
@@ -820,7 +837,7 @@ impl<'e> Printer<'e> {
         let mut colno = 0usize;
         for tle in sel.target_list.iter().filter(|t| !t.junk) {
             colno += 1;
-            let (text, attname) = self.target_text(sel, scope, &tle.expr, col_names_visible)?;
+            let (text, attname) = self.target_text(scope, &tle.expr, col_names_visible)?;
             let colname = match result_names.and_then(|n| n.get(colno - 1)) {
                 Some(n) => n.clone(),
                 None => tle.name.clone(),

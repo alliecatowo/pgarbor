@@ -197,7 +197,8 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
     if target == oids::RECORD && st == b'c' {
         return Some(CastPathway::Relabel);
     }
-    if source == oids::RECORD && tt == b'c' {
+    // A child table's row converts to its parent's row type, columns matched by name.
+    if (source == oids::RECORD && tt == b'c') || (st == b'c' && tt == b'c' && env.rowtype_inherits(source, target)) {
         return Some(CastPathway::RecordCoerce);
     }
     None

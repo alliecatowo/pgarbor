@@ -45,7 +45,7 @@ pub fn encrypt_password(password: &str) -> String {
 }
 
 /// Hash a plaintext password for `role` honoring `password_encryption` (`md5` gives
-/// `md5` + md5(password || role) and queues PG's deprecation WARNING; anything else is SCRAM).
+/// `md5` + md5(password || role); anything else is SCRAM). The catalog warns about stored MD5.
 pub fn encrypt_password_for(se: &crate::context::SessionEnv<'_>, password: &str, role: &str) -> String {
     if password.is_empty() || is_verifier(password) {
         return password.to_string();
@@ -55,12 +55,6 @@ pub fn encrypt_password_for(se: &crate::context::SessionEnv<'_>, password: &str,
         let mut data = password.as_bytes().to_vec();
         data.extend_from_slice(role.as_bytes());
         if let Ok(digest) = pgarbor_types::crypto::md5(&data) {
-            se.notice(
-                pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"01P01"), "setting an MD5-encrypted password")
-                    .with_severity(pgarbor_common::Severity::Warning)
-                    .with_detail("MD5 password support is deprecated and will be removed in a future release of PostgreSQL.")
-                    .with_hint("Refer to the PostgreSQL documentation for details about migrating to another password type."),
-            );
             let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             return format!("md5{hex}");
         }

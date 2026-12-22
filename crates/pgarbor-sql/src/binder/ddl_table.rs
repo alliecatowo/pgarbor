@@ -1176,7 +1176,11 @@ fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
 /// at execution time, without a position.
 fn creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
     let target = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence);
-    let (ns, persistence) = target.map_err(|e| diag::with_position(e, qn.pos))?;
+    // The system-catalog refusal comes from `heap_create` in PG, after the callback is gone.
+    let (ns, persistence) = target.map_err(|e| match e.sqlstate {
+        SqlState::INSUFFICIENT_PRIVILEGE => e,
+        _ => diag::with_position(e, qn.pos),
+    })?;
     b.env.check_schema_create(ns).map_err(|e| diag::with_position(e, qn.pos))?;
     Ok((ns, persistence))
 }

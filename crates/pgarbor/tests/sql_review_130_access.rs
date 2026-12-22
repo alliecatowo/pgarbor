@@ -102,6 +102,22 @@ fn sql_drop_fires_only_for_the_command_that_dropped() {
 }
 
 #[test]
+fn column_grants_cover_counting_but_not_whole_rows() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 2)");
+    execute(&mut s, "CREATE ROLE col_reader");
+    execute(&mut s, "GRANT SELECT (a) ON t TO col_reader");
+    execute(&mut s, "SET ROLE col_reader");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(1)]]);
+    for sql in ["SELECT t FROM t", "SELECT count(t.*) FROM t", "SELECT b FROM t"] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "42501", "{sql}");
+    }
+}
+
+#[test]
 fn a_column_grant_lets_the_role_read_that_column_only() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");

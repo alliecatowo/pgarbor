@@ -665,6 +665,8 @@ struct SqlCursor {
     position: i64,
     scroll: bool,
     hold: bool,
+    // BINARY: FETCH returns binary-format columns (PG `PerformCursorOpen` sets the portal format).
+    binary: bool,
     // None means WITH HOLD committed in an earlier transaction.
     depth: Option<usize>,
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
@@ -683,7 +685,7 @@ impl PortalStore {
             name: name.clone(),
             statement: c.statement.clone(),
             is_holdable: c.hold,
-            is_binary: false,
+            is_binary: c.binary,
             is_scrollable: c.scroll,
             creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
         }).collect();
@@ -788,8 +790,10 @@ impl Session {
         let missing = |name: &str| PgError::new(
             SqlState::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"),
         );
+        // Formats of the result rows; only a FETCH from a BINARY cursor is not text.
+        let mut result_formats = Vec::new();
         let result = match stmt {
-            SimpleStatement::Declare { name, query, hold, scroll } => {
+            SimpleStatement::Declare { name, query, hold, scroll, binary } => {
                 if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
                 if self.portals.name_taken(name)
                     || self.txn.as_ref().is_some_and(|t| pgarbor_exec::cursors::exists(self.handle.id().0, t.id().0, name))
@@ -802,7 +806,7 @@ impl Session {
                 };
                 let shared = self.handle.shared().activity();
                 self.portals.cursors.insert(name.clone(), SqlCursor {
-                    columns, rows, position: 0, hold: *hold, scroll: *scroll,
+                    columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
                     creation_ms: shared.query_start_ms.unwrap_or(0),
@@ -812,7 +816,10 @@ impl Session {
             }
             SimpleStatement::Read { name, direction, moving } => {
                 match self.portals.cursors.get_mut(name) {
-                    Some(cursor) => cursor.read(*direction, *moving)?,
+                    Some(cursor) => {
+                        if cursor.binary { result_formats = vec![FormatCode::Binary]; }
+                        cursor.read(*direction, *moving)?
+                    }
                     None => self.read_procedural_cursor(name, *direction, *moving)?,
                 }
             }
@@ -835,7 +842,7 @@ impl Session {
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
         };
         Ok(StatementOutput {
-            result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(),
+            result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(), result_formats,
         })
     }
 }
@@ -854,6 +861,7 @@ mod sql_cursor_rows_tests {
                 position: 0,
                 scroll,
                 hold,
+                binary: false,
                 depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
                 creation_ms: 946_684_800_000,
