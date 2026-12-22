@@ -66,6 +66,15 @@ pub trait ExecTxn: KvWrite {
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
+    /// `COMMIT` / `ROLLBACK` inside a procedure (amendment pgarbor-exec-procedural): see
+    /// `Txn::end_and_restart`. Adapters that do not own a real transaction cannot.
+    fn end_and_restart(
+        &mut self,
+        _commit: bool,
+        _after_end: &mut dyn FnMut(bool) -> Result<Option<pgarbor_core::types::TxnOptions>>,
+    ) -> Result<()> {
+        Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    }
     /// Live transaction mode, or None for adapters that only expose the session setting.
     fn transaction_deferrable(&self) -> Option<bool> {
         None
@@ -271,6 +280,13 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn transaction_deferrable(&self) -> Option<bool> {
         Some(self.txn().is_deferrable())
+    }
+    fn end_and_restart(
+        &mut self,
+        commit: bool,
+        after_end: &mut dyn FnMut(bool) -> Result<Option<pgarbor_core::types::TxnOptions>>,
+    ) -> Result<()> {
+        self.txn_mut().end_and_restart(commit, after_end)
     }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()

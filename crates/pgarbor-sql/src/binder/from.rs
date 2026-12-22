@@ -1140,7 +1140,7 @@ fn bind_rows_from(
 /// OUT / INOUT / TABLE parameters; PG `build_function_result_tupdesc_t`). Empty when the function has
 /// fewer than two output parameters (a single OUT parameter is a scalar result). Polymorphic output
 /// types are resolved from the call's actual argument types; unnamed outputs are `columnN`.
-fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
+pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
     let Some(oid) = func_oid else { return Vec::new() };
     if oid < 16384 {
         return builtin_proc(oid)

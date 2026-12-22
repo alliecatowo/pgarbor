@@ -202,6 +202,7 @@ fn build_session(
         closed: false,
         copy_channel: None,
         deferred: Default::default(),
+        mid_statement_commit: false,
     };
     // Temporary objects a dead process left under this backend id.
     session.remove_temp_objects()?;
