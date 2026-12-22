@@ -134,7 +134,7 @@ impl Session {
     }
 
     /// Bind message body (module docs, "Bind").
-    fn bind_message(
+    pub(crate) fn bind_message(
         &mut self,
         portal: &str,
         statement: &str,

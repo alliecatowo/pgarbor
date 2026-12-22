@@ -28,8 +28,8 @@
 //!      Flush` -> `extended::handle`;
 //!    * `Terminate` -> return Ok;
 //!    * `CopyData/CopyDone/CopyFail` outside COPY mode -> ignored (PG accepts and ignores them);
-//!    * `FunctionCall` -> ErrorResponse `0A000` `fastpath function calls are not supported`, then
-//!      ReadyForQuery (PG parity gap, documented);
+//!    * `FunctionCall` -> `function_call::handle` (FunctionCallResponse or ErrorResponse, then
+//!      ReadyForQuery);
 //!    * `Password` -> FATAL `08P01` `invalid frontend message type 112`.
 //! 5. After every Query and every Sync: `notify_out::deliver` when idle (NotificationResponse after
 //!    ReadyForQuery, as PG does).
@@ -52,7 +52,7 @@ use crate::frontend::Frontend;
 use crate::param_report::ParamReporter;
 use crate::shared::Shared;
 use crate::framing::Polled;
-use crate::{extended, notify_out, result_encode, simple_query};
+use crate::{extended, function_call, notify_out, result_encode, simple_query};
 
 /// Connection I/O shared with the COPY channel (single-threaded: `Rc<RefCell<..>>`).
 pub type SharedIo = Rc<RefCell<ConnIo>>;
@@ -196,10 +196,7 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                     Action::Extended => extended::handle(ctx, session, msg)?,
                     Action::Terminate => return Ok(()),
                     Action::FunctionCall => {
-                        let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "fastpath function calls are not supported");
-                        let mut io = ctx.io.borrow_mut();
-                        result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;
-                        result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())?;
+                        if let Frontend::FunctionCall(body) = msg { function_call::handle(ctx, session, &body)?; }
                     }
                     Action::Password => {
                         let err = PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid frontend message type 112").with_severity(Severity::Fatal);
