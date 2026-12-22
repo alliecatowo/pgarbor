@@ -39,6 +39,15 @@ pub fn deep<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `limit` on the levels of a recursion that cannot call [`check`], for the stack that is left: all of
+/// it on a stack from [`deep`], in proportion on a smaller one or deep inside a statement.
+pub fn scaled(limit: usize) -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    return native::scaled(limit);
+    #[cfg(target_family = "wasm")]
+    limit
+}
+
 /// 54001 when a recursive pass has used three quarters of the stack [`deep`] gives it.
 pub fn check() -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
@@ -95,6 +104,14 @@ mod native {
             CURRENT.set(current);
         }
         left >= current.reserve
+    }
+
+    pub(super) fn scaled(limit: usize) -> usize {
+        // Less than `check` allows, so that what is in use when a statement starts makes no difference.
+        const FULL: usize = STACK_SIZE / 8 * 5;
+        let room = remaining().saturating_sub(CURRENT.get().reserve).min(FULL);
+        // In KB: the product fits in 64 bits, and in 32 for the limits in use.
+        limit.saturating_mul(room >> 10) / (FULL >> 10)
     }
 
     /// Puts the previous state back, also when the work panics.
@@ -251,6 +268,13 @@ mod tests {
             .expect("thread")
             .join()
             .expect("no overflow");
+    }
+
+    #[test]
+    fn limits_fit_the_stack() {
+        assert_eq!(deep(|| scaled(10_000)), 10_000);
+        let small = std::thread::Builder::new().stack_size(2 << 20).spawn(|| scaled(10_000)).expect("thread");
+        assert!((1..200).contains(&small.join().expect("no error")));
     }
 
     /// Address of a local of the caller's frame, more or less.

@@ -9,7 +9,7 @@
 //! * nothing else is deeper than [`MAX_DEPTH`] (54001).
 use std::ops::ControlFlow;
 
-use pgarbor_common::stack::depth_error;
+use pgarbor_common::stack::{depth_error, scaled};
 use pgarbor_common::{Result, SqlState};
 use sqlparser::ast::{BinaryOperator, Expr, Query, SetExpr, Value, VisitMut, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -35,23 +35,26 @@ const SHORT_CHAIN: usize = 64;
 /// A parser over `tokens`. 54001 when they could nest too deeply for it.
 pub(crate) fn parser<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>) -> Result<Parser<'a>> {
     check_tokens(&tokens)?;
-    Ok(Parser::new(dialect).with_recursion_limit(MAX_RECURSION).with_tokens_with_locations(tokens))
+    Ok(Parser::new(dialect).with_recursion_limit(scaled(MAX_RECURSION)).with_tokens_with_locations(tokens))
 }
 
 /// 54001 when `tokens` cannot become a tree of an allowed depth.
 pub(crate) fn check_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
+    let max_symbols = scaled(MAX_RECURSION);
     let mut at = Nesting::default();
+    let mut previous = &Token::EOF;
     for t in tokens {
         let keyword = match &t.token {
             Token::Whitespace(_) => continue,
-            Token::Word(w) if w.quote_style.is_none() => w.keyword,
+            // `case` is also a label or a field name.
+            Token::Word(w) if w.quote_style.is_none() && !names_follow(previous) => w.keyword,
             _ => Keyword::NoKeyword,
         };
+        previous = &t.token;
         match (&t.token, keyword) {
             (Token::LParen | Token::LBracket | Token::LBrace, _) => at.open(1),
             (_, Keyword::CASE) => at.open(CASE_SYMBOLS),
             (Token::RParen | Token::RBracket | Token::RBrace, _) => {
-                at.close_names();
                 at.close();
                 at.operand();
             }
@@ -65,24 +68,29 @@ pub(crate) fn check_tokens(tokens: &[TokenWithSpan]) -> Result<()> {
                 at.level.prefix += 1;
                 at.symbols += 1;
             }
-            (Token::Comma, _) => at.separate(),
-            (Token::SemiColon, _) => {
-                at.close_names();
-                at.separate();
-            }
+            (Token::Comma | Token::SemiColon, _) => at.separate(),
             _ => {
                 at.level.tokens += 1;
                 at.operand();
             }
         }
-        if at.symbols > MAX_RECURSION {
+        if at.symbols > max_symbols {
             return Err(depth_error());
         }
     }
     while !at.outer.is_empty() {
         at.close();
     }
-    if at.level.path() > MAX_PATH { Err(depth_error()) } else { Ok(()) }
+    if at.level.path() > scaled(MAX_PATH) { Err(depth_error()) } else { Ok(()) }
+}
+
+/// Whether any word after `t` is a name, reserved or not.
+fn names_follow(t: &Token) -> bool {
+    match t {
+        Token::Period => true,
+        Token::Word(w) => w.quote_style.is_none() && w.keyword == Keyword::AS,
+        _ => false,
+    }
 }
 
 /// Symbols a CASE leaves on the stack of PG's grammar while the CASE in its result is read.
@@ -136,13 +144,6 @@ impl Nesting {
         }
     }
 
-    /// `case` as a label or a field name, which no END closes, ends with what it is in.
-    fn close_names(&mut self) {
-        while self.level.opened == CASE_SYMBOLS {
-            self.close();
-        }
-    }
-
     /// The operand of the prefix operators is complete.
     fn operand(&mut self) {
         self.symbols -= std::mem::take(&mut self.level.prefix);
@@ -170,7 +171,7 @@ pub(crate) fn readable<T>(sql: String, parse: impl FnOnce(&str) -> Result<T>) ->
 
 /// Regroup long AND/OR chains; 54001 for a tree deeper than [`MAX_DEPTH`] (module docs).
 pub(crate) fn limit<T: VisitMut>(tree: &mut T) -> Result<()> {
-    match tree.visit(&mut Limiter { depth: 0 }) {
+    match tree.visit(&mut Limiter { depth: 0, max: scaled(MAX_DEPTH) }) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(TooDeep) => Err(depth_error()),
     }
@@ -180,12 +181,13 @@ struct TooDeep;
 
 struct Limiter {
     depth: usize,
+    max: usize,
 }
 
 impl Limiter {
     fn enter(&mut self) -> ControlFlow<TooDeep> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > self.max {
             return ControlFlow::Break(TooDeep);
         }
         ControlFlow::Continue(())
@@ -213,7 +215,7 @@ impl VisitorMut for Limiter {
             operations += 1;
             body = left;
         }
-        if operations > MAX_DEPTH {
+        if operations > self.max {
             return ControlFlow::Break(TooDeep);
         }
         self.enter()
@@ -277,11 +279,12 @@ fn regroup(e: &mut Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_common::stack::deep;
     use sqlparser::tokenizer::Tokenizer;
 
     fn allowed(sql: &str) -> bool {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokens");
-        check_tokens(&tokens).is_ok()
+        deep(|| check_tokens(&tokens).is_ok())
     }
 
     #[test]
@@ -291,7 +294,7 @@ mod tests {
         for open in ["(", "[", "not ", "- ", "case when a then ", "(not "] {
             assert!(!allowed(&open.repeat(n)), "{open}");
         }
-        for closed in ["(1),", "(1)", "- 1 ", "not a, ", "case when a then b end + ", "as case;", "(as case)", "a is not null and "] {
+        for closed in ["(1),", "(1)", "- 1 ", "not a, ", "case when a then b end + ", "1 as case, ", "1 as case union ", "t.case + ", "(as case)", "a is not null and "] {
             assert!(allowed(&closed.repeat(n)), "{closed}");
         }
     }
@@ -305,10 +308,26 @@ mod tests {
         assert!(allowed(&"(1, 2), ".repeat(n / 2)));
     }
 
+    /// A caller of this crate that does not go through `stack::deep` gets an error, not an overflow.
+    #[test]
+    fn a_small_stack_has_lower_limits() {
+        let nested = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        assert!(crate::parser::parse_expr_text(&nested(5)).is_ok());
+        for n in [60, 400, 9_000] {
+            for sql in [nested(n), format!("{}1", "not ".repeat(n)), format!("1{}", "+1".repeat(n))] {
+                if let Err(e) = crate::parser::parse_expr_text(&sql) {
+                    assert_eq!(e.sqlstate, SqlState::STATEMENT_TOO_COMPLEX, "{n}");
+                }
+            }
+        }
+        assert!(crate::parser::parse_expr_text(&nested(9_000)).is_err());
+        deep(|| assert!(crate::parser::parse_expr_text(&nested(9_000)).is_ok()));
+    }
+
     #[test]
     fn long_chains_become_shallow() {
         let chain = vec!["a"; 100_000].join(" or ");
-        let mut e = pgarbor_common::stack::deep(|| {
+        let mut e = deep(|| {
             let tokens = Tokenizer::new(&PostgreSqlDialect {}, &chain).tokenize_with_location().expect("tokens");
             let mut e = parser(&PostgreSqlDialect {}, tokens).expect("parser").parse_expr().expect("parses");
             limit(&mut e).expect("allowed");

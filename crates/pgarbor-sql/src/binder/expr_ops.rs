@@ -426,16 +426,16 @@ fn bind_connective(b: &mut Binder, left: &Expr, right: &Expr, op: BoolOp, ec: Ex
     Ok(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op, args })), TypeId::BOOL))
 }
 
-/// The operands of a chain, in order. A left operand of the same kind continues the chain with or
-/// without parentheses, as in PG. A right operand does only without them, which no source text
-/// parses to: that is a long chain as `nesting` regroups it.
+/// The operands of a chain, in order. As in PG, the first operand continues the chain if it is one of
+/// the same kind, with or without parentheses, and a later operand in parentheses is one operand.
+/// Without them a right operand of the same kind is part of a long chain as `nesting` regroups it.
 fn connective_operands<'e>(left: &'e Expr, right: &'e Expr, op: BoolOp) -> Vec<&'e Expr> {
     let mut operands = Vec::new();
-    // Operands still to take apart, the next one last, and whether they are on a left side.
+    // Operands still to take apart, the next one last, and whether the chain starts with them.
     let mut pending = vec![(right, false), (left, true)];
-    while let Some((e, is_left)) = pending.pop() {
-        match connective(if is_left { strip_nested(e) } else { e }) {
-            Some((kind, left, right)) if kind == op => pending.extend([(right, false), (left, true)]),
+    while let Some((e, is_first)) = pending.pop() {
+        match connective(if is_first { strip_nested(e) } else { e }) {
+            Some((kind, left, right)) if kind == op => pending.extend([(right, false), (left, is_first)]),
             _ => operands.push(e),
         }
     }
@@ -1283,5 +1283,16 @@ mod tests {
         assert_eq!(operands(&names.join(" or "), BoolOp::Or), names);
         assert_eq!(operands(&format!("({}) and x", names.join(" and ")), BoolOp::And).len(), 1001);
         assert_eq!(operands(&format!("x and ({})", names.join(" and ")), BoolOp::And).len(), 2);
+        // An operand in parentheses stays one, wherever regrouping puts it, unless it is the first.
+        for at in [0, 1, 2, 3, 4, 31, 32, 63, 64, 98, 99] {
+            let mut names = names[..100].to_vec();
+            names[at] = "(x AND y)".into();
+            let found = operands(&names.join(" and "), BoolOp::And);
+            if at == 0 {
+                assert_eq!((found.len(), found[0].as_str(), found[1].as_str()), (101, "x", "y"));
+            } else {
+                assert_eq!(found, names, "{at}");
+            }
+        }
     }
 }
