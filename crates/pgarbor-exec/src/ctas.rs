@@ -11,7 +11,8 @@
 //!    NOT NULL implied by nothing), counting rows. Plan output columns map 1:1 to the table's columns
 //!    (attnum order).
 //! 3. Tag `SELECT n` when the query ran (PG tags CTAS as `SELECT n`); `WITH NO DATA` keeps the
-//!    `CREATE TABLE AS` tag because the query never runs.
+//!    `CREATE TABLE AS` tag because the query never starts. `AS EXECUTE ... WITH NO DATA` does start
+//!    the prepared query (privileges are checked) and fetches nothing from it: tag `SELECT 0`.
 //! `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
@@ -56,7 +57,7 @@ const FETCH_BATCH: usize = 1000;
 const INTERRUPT_EVERY: u64 = 1024;
 
 /// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n` when the query ran, or
-/// `CREATE TABLE AS` for `WITH NO DATA` (the query never runs; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
+/// `CREATE TABLE AS` for a plain query `WITH NO DATA` (it never starts; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
@@ -67,7 +68,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     }
     crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
-    if bound.with_data && plan.is_none() {
+    if (bound.with_data || bound.from_execute) && plan.is_none() {
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
@@ -77,9 +78,13 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
-    // PG 18 tags `WITH NO DATA` as the utility itself (no rows are produced), `SELECT n` otherwise.
+    // PG 18 tags `WITH NO DATA` as the utility itself, unless the query is a prepared statement's.
     let plan = match plan {
         Some(p) if bound.with_data => p,
+        Some(p) if bound.from_execute => {
+            open_plan(p, cx)?;
+            return Ok(ExecResult::command("SELECT 0"));
+        }
         _ => return Ok(ExecResult::command("CREATE TABLE AS")),
     };
     let oid = match cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
@@ -91,8 +96,9 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
-/// `EXPLAIN ANALYZE` of `CREATE TABLE AS ... WITH DATA` (PG: `ExplainOneUtility` hands the query to
-/// `ExplainOnePlan` with the INTO clause, so the table is created and filled while the plan runs). The
+/// `EXPLAIN ANALYZE` of `CREATE TABLE AS` (PG: `ExplainOneUtility` hands the query to `ExplainOnePlan`
+/// with the INTO clause, so the table is created and filled while the plan runs; `WITH NO DATA` creates
+/// it and starts the plan without fetching, so every node reads `(never executed)`). The
 /// caller has set `collect_stats`. Returns `None` when `IF NOT EXISTS` skipped the table (PG prints no
 /// plan for it), else the actuals of the query plan.
 pub fn analyze_create_table_as(
@@ -113,11 +119,15 @@ pub fn analyze_create_table_as(
         Some(ClassRef::Relation(oid)) => oid,
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
-    let td = tabledesc::table_desc(&*cx, oid)?;
-    match insert_query_rows(&mut *cx, plan, &td, None)? {
-        (_, Some(actuals)) => Ok(Some(actuals)),
-        (_, None) => Err(PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")),
-    }
+    let actuals = if bound.with_data {
+        let td = tabledesc::table_desc(&*cx, oid)?;
+        insert_query_rows(&mut *cx, plan, &td, None)?.1
+    } else {
+        open_plan(plan, cx)?.actuals()
+    };
+    actuals
+        .map(Some)
+        .ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
@@ -196,6 +206,16 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             plan
         };
 
+        // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
+        // removed and the new rows written against the current one.
+        let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
+            let rows = query_rows(cx, &plan);
+            cx.txn.exchange_pinned_snapshot();
+            Some(rows?)
+        } else {
+            None
+        };
+
         // Remove the old contents: heap rows, then the entries of every index of the matview.
         {
             let mut rt = Runtime::default();
@@ -207,7 +227,13 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
         }
 
         let distinct = concurrently.then(HashSet::new);
-        let (n, _) = insert_query_rows(cx, &plan, &td, distinct)?;
+        let (n, _) = match pinned_rows {
+            Some(rows) => {
+                let mut rows = Some(rows);
+                insert_batches(cx, &td, distinct, |_| Ok(rows.take().unwrap_or_default())).map(|n| (n, None))?
+            }
+            None => insert_query_rows(cx, &plan, &td, distinct)?,
+        };
         // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
         for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
             let mut rt = Runtime::default();
@@ -219,9 +245,8 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
 
 /// Run `f` with search_path `pg_catalog, pg_temp` (PG `RestrictSearchPath`), as PG does for
 /// maintenance operations and index builds. `security_restricted` also marks the statement as a
-/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view and
-/// table-population maintenance; index builds only restrict the path). Stored expression text keeps
-/// binding with the caller's env (`SessionEnv::stored_env`).
+/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view
+/// maintenance, index builds, VACUUM and ANALYZE). Stored expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
 pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
@@ -285,16 +310,41 @@ fn insert_query_rows(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
-    mut distinct: Option<HashSet<Vec<u8>>>,
+    distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
+    let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
+    Ok((inserted, stream.actuals()))
+}
+
+/// Every output row of `plan`, collected.
+fn query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<Vec<Vec<Datum>>> {
+    let mut stream = open_plan(plan, &mut *cx)?;
+    let mut rows = Vec::new();
+    loop {
+        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        if batch.is_empty() {
+            return Ok(rows);
+        }
+        cx.check_interrupts()?;
+        rows.extend(batch);
+    }
+}
+
+/// Insert the rows `fetch` returns, batch by batch, until it returns an empty one.
+fn insert_batches(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    mut distinct: Option<HashSet<Vec<u8>>>,
+    mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
+) -> Result<u64> {
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
     let mut inserted: u64 = 0;
     // With a duplicate check, every row is checked before any reaches an index, as PG does.
     let mut staged = Vec::new();
     loop {
-        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        let batch = fetch(&mut *cx)?;
         if batch.is_empty() {
             break;
         }
@@ -324,7 +374,7 @@ fn insert_query_rows(
         insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
         inserted += 1;
     }
-    Ok((inserted, stream.actuals()))
+    Ok(inserted)
 }
 
 fn insert_output_row(

@@ -48,8 +48,10 @@
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
 use pgarbor_catalog::model::acl_mode;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::binder::rule_walk::walk_select;
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
+use crate::planner::CTID_ATTNUM;
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody, RulePrivilege,
@@ -112,10 +114,16 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     } else {
         sel
     };
-    let with_rowid = rowid_range_indexes(sel, q);
+    let locked = rowid_range_indexes(sel, q);
+    let mut refs = row_identity_refs(sel)?;
+    let mut ctids: Vec<u32> = refs.iter().filter(|r| r.1 == CTID_ATTNUM).map(|r| r.0).collect();
+    refs.retain(|r| r.1 != CTID_ATTNUM);
+    ctids.sort_unstable();
+    ctids.dedup();
+    let with_rowid: Vec<u32> = locked.iter().chain(&ctids).copied().collect();
     let mut plan = build_from_clause(st, sel, &with_rowid)?;
-    let refs = row_identity_refs(sel)?;
-    add_table_identity(&mut plan, sel, &refs, false)?;
+    check_ctid_scans(st, &plan, &ctids)?;
+    add_table_identity(&mut plan, sel, &refs, &locked, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -156,13 +164,55 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<Vec<(u32, i16, bool)>> {
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
+            if c.levels_up == depth && matches!(c.attnum, 0 | -6 | CTID_ATTNUM) {
                 refs.push((c.rt_index, c.attnum, depth > 0));
             }
         }
         Ok(false)
     })?;
     Ok(refs)
+}
+
+/// Range entries whose `ctid` the WHERE clause or the FROM items of an UPDATE, DELETE or MERGE read.
+pub(crate) fn ctid_refs(entries: &[RangeEntry], from: &[FromItem], quals: &[&BoundExpr]) -> Result<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut note = |e: &mut BoundExpr, depth: u32| {
+        if let ExprKind::Column(c) = &e.kind {
+            if c.levels_up == depth && c.attnum == CTID_ATTNUM && !out.contains(&c.rt_index) {
+                out.push(c.rt_index);
+            }
+        }
+        Ok(false)
+    };
+    for q in quals {
+        walk_expr(&mut (*q).clone(), 0, &mut note)?;
+    }
+    for item in from {
+        walk_from(&mut item.clone(), 0, &mut note)?;
+    }
+    walk_range(&mut entries.to_vec(), 0, &mut note)?;
+    Ok(out)
+}
+
+/// The scans of `ctids` must produce one `ctid` per stored row. Virtual relations have no stored rows,
+/// and the identity slot of an inheritance tree also names the member (`inherit::member_rowid`).
+pub(crate) fn check_ctid_scans(st: &PlannerState, plan: &LogicalPlan, ctids: &[u32]) -> Result<()> {
+    match &plan.node {
+        LogicalNode::Scan(scan) if ctids.contains(&scan.rt_index) => {
+            if matches!(scan.source, ScanSource::Table { is_virtual: true, .. }) {
+                return Err(PgError::unimplemented("PLN-01", "ctid of a system catalog or sequence"));
+            }
+            if st.is_inherit_scan(plan.level, scan.rt_index) {
+                return Err(PgError::unimplemented("PLN-01", "ctid of a partitioned table or inheritance parent"));
+            }
+            Ok(())
+        }
+        LogicalNode::Join(j) => {
+            check_ctid_scans(st, &j.left, ctids)?;
+            check_ctid_scans(st, &j.right, ctids)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Carry table identity through joins as a real slot, so outer joins null-extend it too.
@@ -173,6 +223,7 @@ fn add_table_identity(
     plan: &mut LogicalPlan,
     sel: &BoundSelect,
     refs: &[(u32, i16, bool)],
+    locked: &[u32],
     nullable: bool,
 ) -> Result<()> {
     match &mut plan.node {
@@ -185,7 +236,7 @@ fn add_table_identity(
                 return Ok(());
             }
             if refs.iter().any(|&(r, ..)| r == rt) {
-                if scan.with_rowid {
+                if scan.with_rowid && locked.contains(&rt) {
                     // Sub-queries can build the row from its columns; only a direct reference needs
                     // the identity slot.
                     if refs.iter().all(|&(r, _, nested)| r != rt || nested) {
@@ -200,8 +251,8 @@ fn add_table_identity(
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, refs, left_nullable)?;
-            add_table_identity(&mut j.right, sel, refs, right_nullable)?;
+            add_table_identity(&mut j.left, sel, refs, locked, left_nullable)?;
+            add_table_identity(&mut j.right, sel, refs, locked, right_nullable)?;
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }

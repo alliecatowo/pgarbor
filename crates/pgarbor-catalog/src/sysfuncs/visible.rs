@@ -18,7 +18,7 @@
 //! | `pg_my_temp_schema()` | `session.temp_namespace()` or 0 |
 //! | `pg_is_other_temp_schema(oid)` | false (no temp schemas of other sessions are visible) |
 use super::CatalogCallCtx;
-use crate::builtin::{OPCLASSES, OPFAMILIES, PG_CATALOG_NAMESPACE, TextRows, builtin_collation};
+use crate::builtin::{OPCLASSES, OPFAMILIES, PG_CATALOG_NAMESPACE, TextRows};
 use crate::errors;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -210,15 +210,15 @@ fn text_row_is_visible_fn(ctx: &CatalogCallCtx, args: &[Datum], table: &TextRows
     Ok(Datum::Bool(path_visible(&ctx.env.path().effective, ns, |_| false)))
 }
 
-/// `pg_collation_is_visible`: builtin collations only (PGArbor has no CREATE COLLATION objects).
+/// `pg_collation_is_visible`.
 fn collation_is_visible_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Some(oid) = oid_arg(args, 0)? else {
         return Ok(Datum::Null);
     };
-    let Some(coll) = builtin_collation(oid) else {
+    if ctx.env.collation_info(oid).is_none() {
         return Ok(Datum::Null);
-    };
-    Ok(Datum::Bool(path_visible(&ctx.env.path().effective, coll.namespace, |_| false)))
+    }
+    Ok(Datum::Bool(ctx.env.collation_is_visible(oid)))
 }
 
 /// PG visibility rule over an effective search order: the object's namespace must be on the path

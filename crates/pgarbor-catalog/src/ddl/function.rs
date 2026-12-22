@@ -595,7 +595,7 @@ impl<'a> CatalogTxn<'a> {
             let env = self.env()?;
             return Err(schema_clash_error(&env, &snap, old.namespace, new_name, &in_types)?);
         }
-        self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
+        let before = self.env()?;
         let mut renamed = old.clone();
         renamed.name = new_name.to_string();
         self.put(CatalogObject::Function(renamed))?;
@@ -603,7 +603,8 @@ impl<'a> CatalogTxn<'a> {
             ObjectAddress::proc(func),
             &NameChange::Function { oid: func, old: old.name.clone(), new: new_name.to_string() },
             rewriter,
-        )
+        )?;
+        self.rewrite_statement_texts(&before, &old.name, rewriter)
     }
 
     /// ALTER FUNCTION ... SET SCHEMA.
@@ -614,7 +615,7 @@ impl<'a> CatalogTxn<'a> {
         if old.namespace == new_schema {
             return Ok(());
         }
-        self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
+        let before = self.env()?;
         self.require_schema_create(new_schema)?;
         self.check_set_namespace(old.namespace, new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
@@ -644,7 +645,8 @@ impl<'a> CatalogTxn<'a> {
             ObjectAddress::proc(func),
             &NameChange::Function { oid: func, old: old_schema_name, new: new_schema_name },
             rewriter,
-        )
+        )?;
+        self.rewrite_statement_texts(&before, &old.name, rewriter)
     }
 
     /// ALTER FUNCTION ... OWNER TO.
@@ -769,9 +771,6 @@ impl<'a> CatalogTxn<'a> {
         for g in data.functions.values() {
             let mut x = g.clone();
             let mut hit = false;
-            if let Some(e) = x.sql_body.as_mut() {
-                hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;
-            }
             for a in x.args.iter_mut() {
                 if let Some(e) = a.default.as_mut() {
                     hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;

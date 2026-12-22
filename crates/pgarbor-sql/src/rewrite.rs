@@ -51,7 +51,7 @@
 //!   The view's column names then come from the OLD text's projection list.
 //! * **Text of older versions** is brought up to date by [`qualify_stored_definitions`].
 use pgarbor_catalog::ddl::spec::{ExprRewriter, NameChange};
-use pgarbor_catalog::model::{Function, Relation};
+use pgarbor_catalog::model::{Function, Relation, Rule};
 use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::{CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
@@ -67,6 +67,7 @@ use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
+use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
 use crate::binder::stored::{bind_stored_expr, store_expr, table_expr_scope};
 use crate::deparse::expr::deparse_expr;
@@ -120,6 +121,10 @@ impl ExprRewriter for SqlExprRewriter {
         };
         let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
         Ok(StoredExpr { sql, ..expr.clone() })
+    }
+
+    fn rewrite_rule(&self, table: Oid, rule: &Rule, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
+        reprint_rule(old, new, table, rule)
     }
 }
 
@@ -560,10 +565,6 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let lx = lex(sql)?;
     let sig = lx.significant();
     if owner.is_none() && sig.iter().any(|(_, t)| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value == "VALUE")) {
-        return Ok(new_sql);
-    }
-    // A policy with sublinks: `rewrite_query` follows relations and columns, so only other names are left.
-    if sig.iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
         return Ok(new_sql);
     }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;

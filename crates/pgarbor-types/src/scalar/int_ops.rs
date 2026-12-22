@@ -123,7 +123,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "int4abs" => op_abs::<O4>,
         "int8abs" => op_abs::<O8>,
         "int4inc" => op_inc::<O4>,
-        "int8inc" | "int8inc_any" => op_inc::<O8>,
+        "int8inc" | "int8inc_any" | "int8inc_float8_float8" => op_inc::<O8>,
         "int8dec" | "int8dec_any" => op_dec8,
         "int2larger" => op_larger::<O2>,
         "int4larger" => op_larger::<O4>,
@@ -348,7 +348,7 @@ fn op_abs<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_abs(), O::W)
 }
 
-/// `int4inc`, `int8inc`, `int8inc_any`: x + 1 (the `_any` form ignores its second argument).
+/// `int4inc`, `int8inc`, `int8inc_any`, `int8inc_float8_float8`: x + 1 (the other arguments are ignored).
 fn op_inc<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_add(1), O::W)
 }
@@ -595,6 +595,23 @@ mod tests {
     fn err(r: Result<Datum>) -> (String, String) {
         let e = r.expect_err("expected an error");
         (e.sqlstate.code().to_string(), e.message)
+    }
+
+    #[test]
+    fn count_transitions_are_callable_functions() {
+        let call = |name: &str, args: &[Datum]| {
+            let proc = crate::catalog_data::PROCS.iter().find(|p| p.name == name).expect("a pg_proc row");
+            match lookup(proc) {
+                Some(FuncImpl::Scalar(f)) if proc.module == crate::catalog_data::ImplModule::IntOps => run(f, args),
+                _ => Err(unsupported(proc)),
+            }
+        };
+        let five = Datum::Int8(5);
+        assert_eq!(call("int8inc", &[five.clone()]).expect("int8inc"), Datum::Int8(6));
+        let pair = [five.clone(), Datum::Float8(1.0), Datum::Float8(2.0)];
+        assert_eq!(call("int8inc_float8_float8", &pair).expect("int8inc_float8_float8"), Datum::Int8(6));
+        assert_eq!(call("int8dec_any", &[five, Datum::Int8(1)]).expect("int8dec_any"), Datum::Int8(4));
+        assert_eq!(err(call("int8inc", &[Datum::Int8(i64::MAX)])).1, "bigint out of range");
     }
 
     #[test]

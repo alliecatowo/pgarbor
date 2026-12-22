@@ -634,26 +634,28 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
         other => return Err(PgError::internal(format!("unexpected partition strategy: {other}"))),
     };
     let mut exprs = pk.exprs.iter();
+    let method = crate::partition::key_method(pk);
     let mut parts = Vec::with_capacity(pk.columns.len());
-    for (i, &attnum) in pk.columns.iter().enumerate() {
-        if attnum != 0 {
+    for (&attnum, item) in pk.columns.iter().zip(crate::partition::key_items(env, r)) {
+        let mut part = if attnum != 0 {
             let col = r
                 .column(attnum)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {rel}")))?;
-            let mut part = qi(&col.name)?;
-            if let Some(&collation) = pk.collations.get(i).filter(|c| **c != 0 && **c != col.collation) {
-                let name = env.format_collation(collation).ok_or_else(|| crate::errors::cache_lookup_failed("collation", collation))?;
-                part = format!("{part} COLLATE {name}");
-            }
-            parts.push(part);
+            qi(&col.name)?
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("too few entries in partexprs list"))?;
             if looks_like_function(&e.sql) {
-                parts.push(e.sql.clone());
+                e.sql.clone()
             } else {
-                parts.push(format!("({})", e.sql));
+                format!("({})", e.sql)
             }
+        };
+        if item.collation != 0 && item.collation != item.type_collation {
+            part.push_str(" COLLATE ");
+            part.push_str(&crate::deparse::collation_name(env, item.collation)?);
         }
+        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method, &mut part)?;
+        parts.push(part);
     }
     Ok(Some(format!("{strat} ({})", parts.join(", "))))
 }

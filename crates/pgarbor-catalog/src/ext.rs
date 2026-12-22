@@ -12,7 +12,7 @@ use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext, CastMethod, OprKind};
 use pgarbor_types::names::display_name;
 use pgarbor_types::resolve::oper::OperCandidate;
@@ -557,6 +557,37 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// `proacl` of a built-in routine: as GRANT and REVOKE left it, else as initdb set it (None = the default).
+    pub fn builtin_routine_acl(&self, oid: Oid) -> Option<Acl> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::BuiltinRoutineAcl(a)) => a.acl.clone(),
+            _ => builtin::proc_acl::builtin_proc_acl(oid),
+        }
+    }
+    /// Built-in collations whose compiled-in row is current. ALTER COLLATION stores a changed one under its own
+    /// OID, and it is then one of [`Self::user_collations`].
+    pub fn builtin_collations(&self) -> impl Iterator<Item = &'static builtin::BuiltinCollation> + '_ {
+        builtin::COLLATIONS.iter().filter(|c| self.user_collation(c.oid).is_none())
+    }
+    /// Collation by OID (built-in or user).
+    pub fn collation_info(&self, oid: Oid) -> Option<CollInfo> {
+        match self.user_collation(oid) {
+            Some(c) => Some(coll_from_user(c)),
+            None => builtin::builtin_collation(oid).map(coll_from_builtin),
+        }
+    }
+    /// Every `pg_collation` row: unchanged built-in ones, then stored ones. Stored rows of built-in collations
+    /// come last, where PostgreSQL's heap has the new version of an updated row.
+    pub fn all_collations(&self) -> Vec<CollInfo> {
+        let (changed, created): (Vec<&Collation>, Vec<&Collation>) =
+            self.user_collations().partition(|c| c.oid < FIRST_NORMAL_OID);
+        let stored = created.into_iter().chain(changed).map(coll_from_user);
+        self.builtin_collations().map(coll_from_builtin).chain(stored).collect()
+    }
+    /// Built-in conversions whose compiled-in row is current (see [`Self::builtin_collations`]).
+    fn builtin_conversion_oids(&self) -> impl Iterator<Item = (Oid, &'static str)> + '_ {
+        builtin::ext_rows::CONVERSIONS.iter().filter(|c| self.user_conversion(c.0).is_none()).map(|c| (c.0, c.1))
+    }
     pub fn user_collations(&self) -> impl Iterator<Item = &Collation> {
         self.ext_objects().filter_map(|e| match e {
             ExtObject::Collation(c) => Some(c),
@@ -973,17 +1004,14 @@ impl CatalogEnv {
 
     /// Collation by OID (builtin or user).
     pub fn collation_info(&self, oid: Oid) -> Option<CollInfo> {
-        if let Some(c) = builtin::builtin_collation(oid) {
-            return Some(coll_from_builtin(c));
-        }
-        self.snapshot().user_collation(oid).map(coll_from_user)
+        self.snapshot().collation_info(oid)
     }
 
     /// Collation usable with the database encoding (UTF8) named `name` in `ns`.
     pub fn collation_in_ns(&self, ns: Oid, name: &str) -> Option<Oid> {
         let usable = |enc: i32| enc == -1 || enc == builtin::UTF8_ENCODING;
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = builtin::COLLATIONS.iter().find(|c| c.name == name && usable(c.encoding)) {
+            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.encoding)) {
                 return Some(c.oid);
             }
         }
@@ -1044,7 +1072,7 @@ impl CatalogEnv {
 
     fn conversion_in_ns(&self, ns: Oid, name: &str) -> Option<Oid> {
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = builtin::ext_rows::CONVERSIONS.iter().find(|c| c.1 == name) {
+            if let Some(c) = self.snapshot().builtin_conversion_oids().find(|c| c.1 == name) {
                 return Some(c.0);
             }
         }
@@ -1064,7 +1092,7 @@ impl CatalogEnv {
     /// Every conversion (builtin then user).
     pub fn all_conversions(&self) -> Vec<ConvInfo> {
         let mut v: Vec<ConvInfo> =
-            builtin::ext_rows::CONVERSIONS.iter().filter_map(|c| self.conversion_info(c.0)).collect();
+            self.snapshot().builtin_conversion_oids().filter_map(|c| self.conversion_info(c.0)).collect();
         v.extend(self.snapshot().user_conversions().filter_map(|c| self.conversion_info(c.oid)));
         v
     }

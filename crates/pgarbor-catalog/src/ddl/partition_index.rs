@@ -34,8 +34,7 @@ impl<'a> CatalogTxn<'a> {
             (false, false) => "EXCLUDE",
         };
         let exclusion_ops = self.exclusion_operators(index);
-        let key_method = if key.strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
-        for (position, attnum) in key.columns.iter().enumerate() {
+        for (attnum, item) in key.columns.iter().zip(partition::key_items(&env, rel)) {
             if *attnum == 0 {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -44,13 +43,10 @@ impl<'a> CatalogTxn<'a> {
                 .with_detail(format!("{what} constraints cannot be used when partition keys include expressions.")));
             }
             let column = rel.column(*attnum).ok_or_else(|| errors::cache_lookup_failed("attribute", rel.oid))?;
-            let key_class = index_am::default_opclass(&env, column.type_id.oid, key_method);
-            let key_equality = key_class.and_then(|c| index_am::equality_operator(&env, c));
-            // Catalogs written before the key stored collations used the column's.
-            let collation = key.collations.get(position).copied().unwrap_or(column.collation);
+            let key_equality = index_am::equality_operator(&env, item.opclass);
             let mut found = false;
             for (i, k) in index.key_columns().iter().enumerate() {
-                if k.column != Some(*attnum) || k.collation != collation {
+                if k.column != Some(*attnum) || k.collation != item.collation {
                     continue;
                 }
                 let operator = if index.exclusion {

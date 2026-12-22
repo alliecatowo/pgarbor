@@ -29,9 +29,9 @@
 use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
 use std::collections::BTreeMap;
 use crate::error;
-use crate::sequence::store::SeqCacheKey;
+use crate::sequence::store::{SeqCacheKey, SeqEntries};
 use crate::sequence::{self, SequenceMerge, SequenceStore};
-use crate::txn::Txn;
+use crate::txn::{DatabaseOp, DatabaseSource, Txn};
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
@@ -134,6 +134,12 @@ impl Txn {
         let seq_relids = sequence_relids(self.overlay.as_map().keys());
 
         // 4. Apply onto the current head inside the single writer and make it durable.
+        // A database copy needs the template's sequence state in its tree. The entries are locked
+        // before the writer.
+        let copies = self.database_ops.iter().any(|op| matches!(op, DatabaseOp::Create { source: DatabaseSource::Copy(_), .. }));
+        if copies && entries.is_none() {
+            entries = Some(engine.sequences().lock_entries());
+        }
         let mut w = match engine.container().begin_write() {
             Ok(w) => w,
             Err(e) => {
@@ -141,7 +147,7 @@ impl Txn {
                 return Err(e);
             }
         };
-        if let Err(e) = apply_commit(&self, &mut w) {
+        if let Err(e) = flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &mut w) {
             w.abort();
             self.abandon_commit();
             return Err(e);
@@ -160,6 +166,9 @@ impl Txn {
         // 5. Durable: SSI commit record, invalidate cached sequence state, then release locks.
         crate::ssi::finish_txn(&self, true);
         if let Some(mut guard) = entries.take() {
+            if copies {
+                SequenceStore::forget_entries(&mut guard, &self.branch);
+            }
             for relid in seq_relids {
                 guard.remove(&SeqCacheKey { branch: self.branch, database: self.database, relid });
             }
@@ -177,6 +186,14 @@ impl Txn {
 
 /// Steps 4a-4d inside an open storage write (shared with tests that inject faults). Returns the new
 /// database root; does not commit `w`.
+fn flush_and_apply(txn: &Txn, seqs: Option<&mut SeqEntries>, w: &mut WriteTxn<'_>) -> Result<()> {
+    if let Some(seqs) = seqs {
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        SequenceStore::flush_branch(seqs, w, &ctx, &txn.branch)?;
+    }
+    apply_commit(txn, w).map(|_| ())
+}
+
 pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_common::PageId> {
     let dir = w.directory_root();
     let branch = txn.branch;
@@ -214,11 +231,31 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     if changed.is_empty() {
         changed.push((db, new_root));
     }
+    let mut created = Vec::new();
+    let mut dropped = Vec::new();
+    for op in &txn.database_ops {
+        match op {
+            DatabaseOp::Create { oid, source } => {
+                let root = match source {
+                    DatabaseSource::Copy(template) => root_of(*template)?,
+                    DatabaseSource::Fresh(batch) => w.apply(pgarbor_common::PageId::NONE, batch)?,
+                };
+                created.push((*oid, root));
+            }
+            DatabaseOp::Drop { oid } => dropped.push(*oid),
+        }
+    }
     let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
     let new_dir = {
         let mut t = w.tree(dir);
         for (database, root) in changed {
             ops::advance_head(&mut t, &ctx, &branch, txn.generation, database, root)?;
+        }
+        for (oid, root) in created {
+            ops::add_database(&mut t, &branch, oid, root)?;
+        }
+        for oid in dropped {
+            ops::remove_database(&mut t, &branch, oid)?;
         }
         t.root()
     };

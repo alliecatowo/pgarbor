@@ -352,7 +352,7 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method
         .lookup_opclass(method.am_oid(), qn.schema_str(), &qn.name)?
         .filter(|oid| builtin_opclass(*oid).is_none());
     let Some(oid) = user else {
-        return resolve_builtin_opclass(b, n, key_type, method).map(|(oid, _)| oid);
+        return resolve_builtin_opclass(b, n, key_type, method);
     };
     // A user class is usable only when the index would behave exactly as with a builtin one.
     let builtin = equivalent_btree_opclass(env, oid).and_then(builtin_opclass).ok_or_else(|| {
@@ -373,13 +373,13 @@ fn check_opclass_type(b: &mut Binder, qn: &QualName, key_type: Option<Oid>, inpu
     Ok(())
 }
 
-/// [`resolve_opclass`], also returning whether it is the default class of its input type.
-pub(super) fn resolve_builtin_opclass(
+/// [`resolve_opclass`] among the builtin classes only.
+fn resolve_builtin_opclass(
     b: &mut Binder,
     n: &ObjectName,
     key_type: Option<Oid>,
     method: IndexMethod,
-) -> Result<(Oid, bool)> {
+) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
     let visible = qn.schema_str().is_none_or(|s| s == "pg_catalog");
     let am = method.am_oid();
@@ -389,7 +389,7 @@ pub(super) fn resolve_builtin_opclass(
         // PG raises these without parser_errposition: no POSITION field.
         .ok_or_else(|| opclass_does_not_exist(&qn.display(), method.name()))?;
     check_opclass_type(b, &qn, key_type, row.input_type)?;
-    Ok((row.oid, row.is_default))
+    Ok(row.oid)
 }
 
 /// INCLUDE columns: plain existing columns (42703 otherwise).

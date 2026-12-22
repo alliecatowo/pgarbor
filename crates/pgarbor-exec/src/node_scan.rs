@@ -12,8 +12,7 @@
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
 //!   `needed` mask (`false` entries stay `Null`). Output row = table row (`ncols` slots; dropped
-//!   columns `Null`) and, if `with_rowid`, one trailing `Datum::Int8(rowid as i64)` (bit-for-bit
-//!   u64). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
+//!   columns `Null`) and, if `with_rowid`, one trailing `ctid` (`tid::from_rowid(rowid)`). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
 //! * `ex.check_interrupts()` at least once per 1024 rows examined.
 //!
 //! ## IndexScan (btree; entry layout in `index_key`)
@@ -62,7 +61,7 @@ use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::KeyColumn;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tid, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::error;
@@ -188,6 +187,7 @@ fn cartesian(lists: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
 /// Values of one equality column in index order. `Ok(None)` = no row can match (a NULL value).
 fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Option<Vec<Datum>>> {
     match eq {
+        KeyEq::IsNull => Ok(Some(vec![Datum::Null])),
         KeyEq::Value(e) => {
             let v = eval(ex, e, &[])?;
             if matches!(v, Datum::Null) {
@@ -350,7 +350,7 @@ impl RowSource for SeqScanSource {
                 }
             }
             if self.with_rowid {
-                row.push(Datum::Int8(rowid as i64));
+                row.push(tid::from_rowid(rowid)?);
             }
             if eval_opt_qual(ex, &self.filter, &row)? {
                 self.last = Some(rowid);
@@ -628,7 +628,7 @@ impl RowSource for IndexScanSource {
                 None => continue, // stale index entry
             };
             if self.with_rowid {
-                row.push(Datum::Int8(rowid as i64));
+                row.push(tid::from_rowid(rowid)?);
             }
             let mut keep = true;
             if self.recheck {

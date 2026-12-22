@@ -56,7 +56,7 @@ enum Kind {
     Bool,
     /// int2/int4/int8/money: signed integers.
     Int,
-    /// xid8, pg_lsn: `Datum::Int8` bits compared as u64.
+    /// xid8, pg_lsn, tid: `Datum::Int8` bits compared as u64.
     UInt64,
     Float4,
     Float8,
@@ -145,7 +145,7 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
     Ok(match oid {
         oids::BOOL => Kind::Bool,
         oids::INT2 | oids::INT4 | oids::INT8 | oids::MONEY => Kind::Int,
-        oids::XID8 | oids::PG_LSN => Kind::UInt64,
+        oids::XID8 | oids::PG_LSN | oids::TID => Kind::UInt64,
         oids::FLOAT4 => Kind::Float4,
         oids::FLOAT8 => Kind::Float8,
         oids::NUMERIC => Kind::Numeric,

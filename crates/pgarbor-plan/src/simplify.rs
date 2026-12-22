@@ -283,7 +283,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             } else if l.is_null() || r.is_null() {
                 true
             } else {
-                let h = match scalar_handle(d.eq.proc) {
+                let h = match scalar_handle(ctx, d.eq.proc) {
                     Some(h) => h,
                     None => return Ok(None),
                 };
@@ -306,7 +306,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if r.is_null() {
                 return Ok(Some(l.clone()));
             }
-            let h = match scalar_handle(n.eq.proc) {
+            let h = match scalar_handle(ctx, n.eq.proc) {
                 Some(h) => h,
                 None => return Ok(None),
             };
@@ -434,7 +434,7 @@ fn fold_call(ctx: &PlanContext, proc: Oid, args: &[BoundExpr], result_ty: TypeId
         Some(v) => v,
         None => return Ok(None),
     };
-    let h = match scalar_handle(proc) {
+    let h = match scalar_handle(ctx, proc) {
         Some(h) => h,
         None => return Ok(None),
     };
@@ -466,7 +466,7 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
     if lv.is_null() && s.op.strict {
         return Ok(Some(Datum::Null));
     }
-    let h = match scalar_handle(s.op.proc) {
+    let h = match scalar_handle(ctx, s.op.proc) {
         Some(h) => h,
         None => return Ok(None),
     };
@@ -493,8 +493,12 @@ fn const_values(args: &[BoundExpr]) -> Option<Vec<Datum>> {
 }
 
 /// The builtin implementation of `proc` when it is a plain scalar function (else `None`: the node
-/// is left for the executor, which reports the same error at run time).
-fn scalar_handle(proc: Oid) -> Option<FuncHandle> {
+/// is left for the executor, which reports the same error at run time). A routine with a stored ACL
+/// is also left for it: the executor checks EXECUTE.
+fn scalar_handle(ctx: &PlanContext, proc: Oid) -> Option<FuncHandle> {
+    if ctx.env.snapshot().builtin_routine_acl(proc).is_some() {
+        return None;
+    }
     match func::implementation(proc) {
         Ok(h) => {
             let is_scalar = matches!(h.imp, FuncImpl::Scalar(_));

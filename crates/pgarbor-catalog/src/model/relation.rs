@@ -354,9 +354,17 @@ pub struct PartitionKey {
     /// Result types of `exprs`, parallel to it (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub expr_types: Vec<TypeId>,
-    /// `COLLATE` written on a column key, parallel to `columns`; 0 = none (the column's collation).
+    /// Collations of `exprs`, parallel to it; empty means the default collation of each type
+    /// (amendment pgarbor-catalog-partition-key-classes).
+    #[serde(default)]
+    pub expr_collations: Vec<Oid>,
+    /// `COLLATE` written on each key item, parallel to `columns`; 0 or missing when there is none.
     #[serde(default)]
     pub collations: Vec<Oid>,
+    /// Operator class written on each key item, parallel to `columns`; 0 or missing means the default
+    /// class of its type.
+    #[serde(default)]
+    pub opclasses: Vec<Oid>,
 }
 
 /// A relation: table, partitioned table, view, materialized view, composite type, foreign table.

@@ -3,7 +3,7 @@
 //!
 //! ## Input and identity
 //! The ModifyTable input row is `table row (ncols) ++ rowid ++ extra FROM columns`;
-//! `rowid = input[rowid_slot]` (`Datum::Int8` -> u64). The first `ncols` slots are the old row image as
+//! `rowid = input[rowid_slot]` (a `ctid`, `tid::to_rowid`). The first `ncols` slots are the old row image as
 //! seen by the statement snapshot.
 //!
 //! ## `update_one` (one input row)

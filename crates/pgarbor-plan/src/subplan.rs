@@ -261,6 +261,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             for k in n.bounds.eq.iter_mut() {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => f(e)?,
+                    KeyEq::IsNull => {}
                 }
             }
             if let Some(r) = &mut n.bounds.lower {

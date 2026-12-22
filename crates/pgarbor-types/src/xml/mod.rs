@@ -3,6 +3,7 @@
 //! An xml value is its text (`Datum::Text`): input only checks well-formedness, so the text is kept
 //! as written. [`output`] drops a redundant XML declaration like `xml_out` does.
 pub(crate) mod funcs;
+pub mod mapping;
 pub mod parser;
 pub mod serialize;
 pub mod xpath;

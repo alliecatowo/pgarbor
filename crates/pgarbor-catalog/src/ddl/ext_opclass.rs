@@ -708,14 +708,14 @@ impl<'a> CatalogTxn<'a> {
 
     /// Dispatch of a generic ALTER action on an extensibility address.
     pub fn alter_ext_generic(&mut self, addr: &ObjectAddress, action: &AlterExt) -> Result<()> {
-        if addr.is_pinned() || !self.data().ext.contains_key(&addr.oid) {
-            // Builtin objects: only superusers pass the ownership check, and they cannot be changed.
+        if !self.data().ext.contains_key(&addr.oid) {
+            // Built-in objects: only superusers pass the ownership check.
             let env = self.env()?;
             if !self.current_is_superuser_ext()? {
                 let (_, word, n) = env.ext_owner_word_name(addr).unwrap_or((0, "object", addr.oid.to_string()));
                 return Err(errors::must_be_owner(word, &n));
             }
-            return Err(PgError::unimplemented("CAT-EXT-03", "altering a built-in catalog object"));
+            self.store_builtin_row(addr)?;
         }
         match action {
             AlterExt::Rename(n) => self.rename_ext(addr, n),
@@ -726,6 +726,43 @@ impl<'a> CatalogTxn<'a> {
                 self.set_ext_schema(addr, ns)
             }
         }
+    }
+
+    /// Store the compiled-in row of a built-in object under its own OID, so that ALTER can change it.
+    fn store_builtin_row(&mut self, addr: &ObjectAddress) -> Result<()> {
+        let env = self.env()?;
+        let row = match addr.class {
+            ObjClass::Collation => env.collation_info(addr.oid).map(|c| {
+                ExtObject::Collation(Collation {
+                    oid: c.oid,
+                    name: c.name,
+                    namespace: c.namespace,
+                    owner: c.owner,
+                    provider: c.provider,
+                    deterministic: c.deterministic,
+                    encoding: c.encoding,
+                    collate: c.collate,
+                    ctype: c.ctype,
+                    locale: c.locale,
+                    icu_rules: c.icu_rules,
+                    version: c.version,
+                })
+            }),
+            ObjClass::Conversion => env.conversion_info(addr.oid).map(|c| {
+                ExtObject::Conversion(Conversion {
+                    oid: c.oid,
+                    name: c.name,
+                    namespace: c.namespace,
+                    owner: c.owner,
+                    for_encoding: c.for_encoding,
+                    to_encoding: c.to_encoding,
+                    proc: c.proc,
+                    is_default: c.is_default,
+                })
+            }),
+            _ => return Err(PgError::unimplemented("CAT-EXT-03", "altering a built-in catalog object")),
+        };
+        self.put_ext(row.ok_or_else(|| errors::cache_lookup_failed("object", addr.oid))?)
     }
 
     /// DROP OPERATOR FAMILY / CLASS.

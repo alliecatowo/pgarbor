@@ -384,7 +384,33 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         }
         other => other,
     };
-    resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+    resolved.and_then(|e| reject_stored_ctid(ec, e, pos)).map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// `ctid` is readable in queries. The clauses DDL stores or evaluates apart from a scan have no row
+/// identity, so there it stays the unread-system-column error their callers translate to PG's.
+fn reject_stored_ctid(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<BoundExpr> {
+    let stored = matches!(
+        ec.clause,
+        ExprClause::CheckConstraint
+            | ExprClause::DomainCheck
+            | ExprClause::GeneratedColumn
+            | ExprClause::IndexExpression
+            | ExprClause::IndexPredicate
+            | ExprClause::StatisticsExpression
+            | ExprClause::PolicyExpression
+            | ExprClause::TriggerWhen
+            | ExprClause::CopyWhere
+            | ExprClause::ConflictTarget
+            | ExprClause::AlterColumnType
+    );
+    if stored && matches!(&e.kind, ExprKind::Column(c) if c.attnum == super::scope::CTID_ATTNUM) {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system column \"ctid\" is not supported by PGArbor yet"),
+            pos,
+        ));
+    }
+    Ok(e)
 }
 
 /// PG `ParseFuncOrColumn` on a missing column: `rel.f` is `f(rel.*)` when such a function exists

@@ -780,9 +780,9 @@ fn rowid_of(input: &[Datum], slot: Option<u32>) -> Result<Option<u64>> {
         None => return Err(PgError::internal("ModifyTable: missing rowid slot")),
     };
     match input.get(slot) {
-        Some(Datum::Int8(v)) => Ok(Some(*v as u64)),
+        Some(d @ Datum::Int8(_)) => Ok(Some(pgarbor_types::tid::to_rowid(d)?)),
         Some(Datum::Null) => Ok(None),
-        Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not int8")),
+        Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not a tid")),
         None => Err(PgError::internal("ModifyTable: rowid slot out of range")),
     }
 }
@@ -922,9 +922,9 @@ mod tests {
     }
 
     #[test]
-    fn rowid_of_reads_int8_and_null() {
-        let row = vec![Datum::Int4(1), Datum::Int8(-1), Datum::Null];
-        assert_eq!(rowid_of(&row, Some(1)).unwrap(), Some(u64::MAX));
+    fn rowid_of_reads_ctid_and_null() {
+        let row = vec![Datum::Int4(1), pgarbor_types::tid::from_rowid(1000).unwrap(), Datum::Null];
+        assert_eq!(rowid_of(&row, Some(1)).unwrap(), Some(1000));
         assert_eq!(rowid_of(&row, Some(2)).unwrap(), None);
         assert!(rowid_of(&row, Some(0)).is_err());
         assert!(rowid_of(&row, Some(9)).is_err());
