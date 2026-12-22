@@ -923,6 +923,7 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
     let parsed = crate::plpgsql::parse_body(text);
     if let Ok(parsed_fn) = &parsed {
         check_plpgsql_type_anchors(b, &parsed_fn.block, &names, &f.name)?;
+        check_plpgsql_returns(f, src, &parsed_fn.block)?;
     }
     if let Err(pe) = parsed {
         let mut err = pe.error;
@@ -948,6 +949,23 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         format!("unterminated /* comment at or near \"{near}\""),
         src.position(open),
     ))
+}
+
+/// PG refuses a RETURN that does not fit the routine while it compiles the body.
+fn check_plpgsql_returns(f: &Function, src: &BodySource, block: &crate::plpgsql::PlBlock) -> Result<()> {
+    let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
+    let is_procedure = f.kind == FuncKind::Procedure;
+    // A procedure and a function with OUT parameters take no value whatever their result type is.
+    let shape = crate::plpgsql::ReturnShape {
+        retset: f.retset,
+        has_out,
+        is_procedure,
+        is_void: f.ret == pgarbor_types::oids::VOID,
+    };
+    let Some((offset, mut err)) = shape.check_block(block, &src.text) else { return Ok(()) };
+    let idx = src.text.get(..offset.min(src.text.len())).map_or(0, |s| s.chars().count());
+    err.position = src.position(idx);
+    Err(err)
 }
 
 /// PL/pgSQL compile-time checks made without a PL/pgSQL parser (the PL/pgSQL interpreter is not

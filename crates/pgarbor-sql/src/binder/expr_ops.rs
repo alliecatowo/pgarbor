@@ -461,7 +461,7 @@ fn bind_connective(b: &mut Binder, left: &Expr, right: &Expr, op: BoolOp, ec: Ex
     let mut args = Vec::with_capacity(operands.len());
     for e in operands {
         let arg = bind_operand(b, e, ec)?;
-        args.push(if arg.ty().oid == oids::BOOL { arg.expr } else { coerce::coerce_to_boolean(b, &arg, what)? });
+        args.push(coerce::coerce_to_boolean(b, &arg, what)?);
     }
     Ok(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op, args })), TypeId::BOOL))
 }
@@ -925,12 +925,17 @@ fn in_array_test(
     for element in elements {
         let pos = element.pos;
         let expr = coerce_operand(b, element, common)?;
-        coerced.push(coerce_operand(b, BoundArg::new(expr, pos), resolved.right)?);
+        coerced.push(expr);
     }
-    let array = BoundExpr::new(
-        ExprKind::Array(Box::new(ArrayExpr { elements: coerced, elem_type: resolved.right, multidims: false })),
-        TypeId::of(array_type),
+    let Some(common_array) = registry::array_type_of(b.env, common) else { return Ok(None) };
+    let mut array = BoundExpr::new(
+        ExprKind::Array(Box::new(ArrayExpr { elements: coerced, elem_type: common, multidims: false })),
+        TypeId::of(common_array),
     );
+    // The array of the common type is then converted to what the operator takes, as a whole.
+    if common_array != array_type {
+        array = coerce_operand(b, BoundArg::new(array, pos), array_type)?;
+    }
     let test = ScalarArrayOp { op, use_or: !negated, left: left_expr, right: array };
     Ok(Some(BoundExpr::new(ExprKind::ScalarArrayOp(Box::new(test)), TypeId::BOOL)))
 }
@@ -1152,6 +1157,13 @@ fn distinct_pair(
 }
 
 /// `IS [NOT] NULL|TRUE|FALSE|UNKNOWN`. `test`: "null", "true", "false", "unknown".
+/// `e IS NULL` (`is_null`) or `e IS NOT NULL` without row semantics, also for a composite value.
+pub fn bind_scalar_null_test(b: &mut Binder, e: &Expr, is_null: bool, ec: ExprCtx) -> Result<BoundExpr> {
+    let a = bind_operand(b, e, ec)?;
+    let test = NullTest { arg: a.expr, is_null, row_semantics: false };
+    Ok(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL))
+}
+
 pub fn bind_is_test(
     b: &mut Binder,
     e: &Expr,

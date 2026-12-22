@@ -150,6 +150,8 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let else_expr = if else_result.is_some() { exprs.next() } else { None };
     // PG always fills the default: a typed NULL when there is no ELSE.
     let default = else_expr.unwrap_or_else(|| BoundExpr::null(common));
+    let parts = arg.iter().chain(conds.iter()).chain(exprs.as_slice()).chain([&default]);
+    reject_set(b, parts, "CASE")?;
     let arms: Vec<CaseArm> = conds
         .into_iter()
         .zip(exprs)
@@ -161,6 +163,21 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     ))
 }
 
+/// PG: CASE and COALESCE evaluate their arguments conditionally, so none may return a set.
+fn reject_set<'a>(b: &Binder, parts: impl IntoIterator<Item = &'a BoundExpr>, what: &str) -> Result<()> {
+    if !parts.into_iter().any(BoundExpr::contains_srf) {
+        return Ok(());
+    }
+    Err(diag::with_position(
+        PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("set-returning functions are not allowed in {what}"),
+        )
+        .with_hint("You might be able to move the set-returning function into a LATERAL FROM item."),
+        b.last_srf_pos,
+    ))
+}
+
 /// `coalesce(args)`.
 pub fn bind_coalesce(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.is_empty() {
@@ -168,6 +185,7 @@ pub fn bind_coalesce(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprC
     }
     let bound = bind_args(b, args, ec)?;
     let (exprs, ty) = coerce::coerce_to_common(b, bound, "COALESCE")?;
+    reject_set(b, &exprs, "COALESCE")?;
     Ok(BoundExpr::new(ExprKind::Coalesce(exprs), ty))
 }
 

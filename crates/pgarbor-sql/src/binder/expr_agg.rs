@@ -74,7 +74,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce::{coerce_strict, coerce_to_boolean};
 use super::expr::bind_expr;
 use super::expr_ops::{op_ref, resolve_named_op};
-use super::window::bind_window_spec;
+use super::window::{bind_window_spec, check_inline_frame};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
     Aggref, BoundExpr, BoundQuery, BoundSelect, BoundValues, CoercionForm, CteBody, ExprKind, FrameBound, FromItem,
@@ -410,6 +410,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
                 pos,
             ));
         }
+        check_inline_frame(b, over, sqlparser::ast::Spanned::span(f))?;
         return Err(at(
             PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("OVER is not supported for ordered-set aggregate {call_name}")),
             pos,

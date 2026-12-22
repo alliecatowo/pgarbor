@@ -259,6 +259,13 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
     Ok(())
 }
 
+/// The frame rules of the grammar for an `OVER (...)`, which hold ahead of any analysis error.
+pub fn check_inline_frame(b: &Binder, over: &WindowType, call: Span) -> Result<()> {
+    let WindowType::WindowSpec(spec) = over else { return Ok(()) };
+    let Some(f) = spec.window_frame.as_ref() else { return Ok(()) };
+    check_frame_shape(&f.start_bound, f.end_bound.as_ref()).map_err(|e| frame_err(b, SpecSite::Over(call), e))
+}
+
 /// Bind one `OVER` specification; returns its index in `QueryScope::windows`.
 ///
 /// `OVER w` returns the index of the named definition. An inline `OVER (...)` is merged and
@@ -298,6 +305,7 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
         && a.between == b.between
+        && a.copies == b.copies
 }
 
 fn is_offset_bound(bound: &WindowFrameBound) -> bool {
@@ -472,6 +480,8 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         exclusion,
         frame_is_default,
         between: frame.is_some_and(|f| f.end_bound.is_some()),
+        copied_order: !has_own_order && refwc.as_ref().is_some_and(|(_, rdef)| !rdef.order_by.is_empty()),
+        copies: refwc.map(|(ref_name, _)| ref_name),
     })
 }
 

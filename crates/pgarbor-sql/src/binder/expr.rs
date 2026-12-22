@@ -182,10 +182,24 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::IsNotUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", true, ec),
         Expr::IsDistinctFrom(l, r) => {
             let op_pos = binary_op_pos(b.src, l);
+            // PG `transformAExprDistinct`: against a bare NULL this is a scalar NULL test.
+            if is_null_literal(r) {
+                return expr_ops::bind_scalar_null_test(b, l, false, ec);
+            }
+            if is_null_literal(l) {
+                return expr_ops::bind_scalar_null_test(b, r, false, ec);
+            }
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
         Expr::IsNotDistinctFrom(l, r) => {
             let op_pos = binary_op_pos(b.src, l);
+            // PG `transformAExprDistinct`: against a bare NULL this is a scalar NULL test.
+            if is_null_literal(r) {
+                return expr_ops::bind_scalar_null_test(b, l, true, ec);
+            }
+            if is_null_literal(l) {
+                return expr_ops::bind_scalar_null_test(b, r, true, ec);
+            }
             expr_ops::bind_distinct_from(b, l, r, true, op_pos, ec)
         }
         Expr::InList { expr, list, negated } => {
@@ -503,9 +517,11 @@ pub fn bind_cast(
         }
     }
     // `ARRAY[..]::T[]` (PG transformTypeCast): each element is coerced to `T` on its own, with no common
-    // type of the elements first; the cast to the named type (a domain, a typmod) follows.
+    // type of the elements first; the cast to the named type (a domain, a typmod) follows. Not through
+    // parentheses: stored text prints a cast of a whole array value as `(ARRAY[..])::T[]`, and reading
+    // it back must not move the cast into the elements.
     let mut array_operand = None;
-    if let Expr::Array(arr) = bare {
+    if let Expr::Array(arr) = operand {
         if arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;

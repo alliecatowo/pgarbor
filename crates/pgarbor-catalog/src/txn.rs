@@ -206,10 +206,6 @@ impl<'a> CatalogTxn<'a> {
         self.outcome.written.extend(obj.address());
         let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
         self.changed_shared |= shared;
-        let analyzed = match &obj {
-            CatalogObject::Stats(stats) => Some(stats.relation),
-            _ => None,
-        };
         let key = (obj.oid(), obj.kind());
         self.data.insert(obj);
         match versions {
@@ -221,11 +217,13 @@ impl<'a> CatalogTxn<'a> {
         for parent in lost.unwrap_or_default() {
             self.set_sticky_flags(parent, |r| r.had_subclass = true)?;
         }
-        // ANALYZE brings both flags up to date.
-        if let Some(relation) = analyzed {
-            self.set_sticky_flags(relation, |r| (r.had_subclass, r.had_index) = (false, false))?;
-        }
         Ok(())
+    }
+
+    /// ANALYZE and VACUUM bring `relhassubclass`, `relhasindex` and `relhastriggers` up to date; other writes
+    /// of the statistics (an index build, a DROP) leave them.
+    pub fn clear_sticky_flags(&mut self, relation: Oid) -> Result<()> {
+        self.set_sticky_flags(relation, |r| (r.had_subclass, r.had_index, r.had_trigger) = (false, false, false))
     }
 
     /// Apply `f` to a stored relation, writing it back only when that changes it.
@@ -233,7 +231,7 @@ impl<'a> CatalogTxn<'a> {
         let Some(old) = self.data.relations.get(&oid) else { return Ok(()) };
         let mut new = Relation::clone(old);
         f(&mut new);
-        if (new.had_subclass, new.had_index) == (old.had_subclass, old.had_index) {
+        if (new.had_subclass, new.had_index, new.had_trigger) == (old.had_subclass, old.had_index, old.had_trigger) {
             return Ok(());
         }
         self.put(CatalogObject::Relation(new))
@@ -258,6 +256,17 @@ impl<'a> CatalogTxn<'a> {
             ObjKind::Index => self.data.indexes.get(&oid).map(|i| i.table),
             _ => None,
         };
+        // The tables that may lose their last trigger: a foreign key puts triggers on both of its tables.
+        let triggered: Vec<Oid> = match kind {
+            ObjKind::Trigger => self.data.triggers.get(&oid).map(|t| t.relation).into_iter().collect(),
+            ObjKind::Constraint => self
+                .data
+                .constraints
+                .get(&oid)
+                .and_then(|c| c.fk.as_ref().map(|fk| vec![c.table, fk.ref_table]))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
@@ -271,6 +280,9 @@ impl<'a> CatalogTxn<'a> {
         }
         if let Some(table) = indexed {
             self.set_sticky_flags(table, |r| r.had_index = true)?;
+        }
+        for table in triggered {
+            self.set_sticky_flags(table, |r| r.had_trigger = true)?;
         }
         Ok(())
     }

@@ -438,6 +438,8 @@ mod tests {
             exclusion: FrameExclusion::NoOthers,
             frame_is_default: true,
             between: false,
+            copies: None,
+            copied_order: false,
         }
     }
 

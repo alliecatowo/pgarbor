@@ -92,7 +92,9 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
         let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Insert));
         if !by_rule {
             super::view_dml::rewrite_insert(b, &mut bound)?;
-        } else if bound.on_conflict.as_ref().is_some_and(|c| matches!(c.arbiter.spec, ArbiterSpec::Inferred { .. })) {
+        } else if b.plain_view != Some(bound.target.oid)
+            && bound.on_conflict.as_ref().is_some_and(|c| matches!(c.arbiter.spec, ArbiterSpec::Inferred { .. }))
+        {
             // The view stays the target, and a view has no index to arbitrate with.
             return Err(on_conflict::no_arbiter_error());
         }

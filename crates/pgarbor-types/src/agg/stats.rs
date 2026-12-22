@@ -22,7 +22,8 @@
 //! variants compute the same values (their sums are integers, dscale 0).
 //!
 //! Float family (`float8_accum`/`float4_accum`): Youngs-Cramer updates in f64, in the same operation
-//! order as float.c so results match bit for bit.
+//! order as float.c so results match bit for bit. The pinned PostgreSQL build (aarch64) contracts
+//! `a * b + c` into one fused operation, so those steps use `mul_add`.
 //!
 //! Regression family (`float8_regr_accum`): Youngs-Cramer on X, Y and the cross term; the first argument
 //! is Y and the second is X, as in `regr_slope(y, x)`.
@@ -303,7 +304,7 @@ impl AggState for FloatStats {
         let sx = self.sx + newval;
         let mut sxx = self.sxx;
         if old_n > 0.0 {
-            let tmp = newval * n - sx;
+            let tmp = newval.mul_add(n, -sx);
             sxx += tmp * tmp / (n * old_n);
             if sx.is_infinite() || sxx.is_infinite() {
                 if !self.sx.is_infinite() && !newval.is_infinite() {
@@ -395,12 +396,13 @@ impl AggState for RegrStats {
         let mut syy = self.syy;
         let mut sxy = self.sxy;
         if old_n > 0.0 {
-            let tmp_x = x * n - sx;
-            let tmp_y = y * n - sy;
+            // Fused as in the reference build (see the module docs).
+            let tmp_x = x.mul_add(n, -sx);
+            let tmp_y = y.mul_add(n, -sy);
             let scale = 1.0 / (n * old_n);
-            sxx += tmp_x * tmp_x * scale;
-            syy += tmp_y * tmp_y * scale;
-            sxy += tmp_x * tmp_y * scale;
+            sxx = (tmp_x * tmp_x).mul_add(scale, sxx);
+            syy = (tmp_y * tmp_y).mul_add(scale, syy);
+            sxy = (tmp_x * tmp_y).mul_add(scale, sxy);
             if sx.is_infinite() || sxx.is_infinite() || sy.is_infinite() || syy.is_infinite() || sxy.is_infinite() {
                 let x_overflow = (sx.is_infinite() || sxx.is_infinite()) && !self.sx.is_infinite() && !x.is_infinite();
                 let y_overflow = (sy.is_infinite() || syy.is_infinite()) && !self.sy.is_infinite() && !y.is_infinite();
