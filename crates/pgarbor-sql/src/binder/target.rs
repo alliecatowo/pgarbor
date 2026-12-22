@@ -454,7 +454,7 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             }
         }
         Expr::Array(_) => named("array"),
-        Expr::Exists { .. } => named("exists"),
+        Expr::Exists { negated: false, .. } => named("exists"),
         Expr::Tuple(_) => named("row"),
         Expr::Subquery(q) => {
             let from_bound = match bound.map(|x| &x.kind) {

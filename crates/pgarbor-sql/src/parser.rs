@@ -429,6 +429,7 @@ fn stage_tokens(
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
+    let toks = not_before_exists(toks);
 
     let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
     let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
@@ -2086,6 +2087,56 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
         Some(last) => matches!(bare_word(&last.token).as_deref(), Some("OPERATOR" | "EXISTS")),
         None => false,
     }
+}
+
+/// `NOT EXISTS (...) IS NULL` is `NOT (EXISTS (...) IS NULL)`: every operator but `AND` and `OR` binds tighter
+/// than `NOT` (gram.y). sqlparser takes `NOT EXISTS (...)` as one operand, so an `EXISTS` with such an operator
+/// behind it goes in parentheses, which hide it from that rule.
+fn not_before_exists(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize| bare_word(&toks[i].token);
+    let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    for (at, w) in significant.windows(3).enumerate() {
+        let exists = word(w[1]).as_deref() == Some("EXISTS") && matches!(toks[w[2]].token, Token::LParen);
+        if !exists || word(w[0]).as_deref() != Some("NOT") {
+            continue;
+        }
+        // `IF NOT EXISTS` is no expression.
+        if at > 0 && word(significant[at - 1]).as_deref() == Some("IF") {
+            continue;
+        }
+        let Some(close) = closing_paren(&toks, w[2]) else { continue };
+        let operator = match next_significant(&toks, close + 1).map(|next| (&toks[next].token, word(next))) {
+            Some((Token::Word(_), Some(next))) => matches!(
+                next.as_str(),
+                "IS" | "ISNULL" | "NOTNULL" | "NOT" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" | "BETWEEN" | "COLLATE" | "AT"
+                    | "OPERATOR"
+            ),
+            Some((Token::Word(_), None) | (Token::EOF | Token::RParen | Token::RBracket | Token::Comma, _)) => false,
+            Some((Token::SemiColon | Token::Colon, _)) | None => false,
+            Some(_) => true,
+        };
+        if operator {
+            opens.push(w[1]);
+            closes.push(close);
+        }
+    }
+    if opens.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * opens.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        let span = t.span;
+        if opens.contains(&i) {
+            out.push(TokenWithSpan::new(Token::LParen, span));
+        }
+        out.push(t);
+        if closes.contains(&i) {
+            out.push(TokenWithSpan::new(Token::RParen, span));
+        }
+    }
+    out
 }
 
 /// `(VALUES ...)` written where an expression is expected is a subquery (gram.y `select_with_parens`),

@@ -68,3 +68,18 @@ fn a_sub_select_may_stand_in_an_aggregate_a_grouping_key_or_a_window_call() {
         assert_eq!(texts(&mut s, query), expected, "{query}");
     }
 }
+
+#[test]
+fn operators_bind_tighter_than_the_not_before_exists() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    for (query, expected) in [
+        ("SELECT NOT EXISTS (SELECT 1) IS NULL", "(t)"),
+        ("SELECT NOT EXISTS (SELECT 1) IS NOT NULL, NOT EXISTS (SELECT 1) = false", "(f,t)"),
+        ("SELECT NOT NOT EXISTS (SELECT 1) IS NOT TRUE OR false", "(f)"),
+        ("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t u WHERE u.a = t.a) IN (false) ORDER BY 1", "(1) (2) (3)"),
+    ] {
+        assert_eq!(texts(&mut s, query), expected, "{query}");
+    }
+}
