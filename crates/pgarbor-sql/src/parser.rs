@@ -4188,7 +4188,8 @@ fn table_statement_as_select(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan
     Some(out)
 }
 
-/// `ANY`, `ALL` or `SOME` followed by `( VALUES ...`: sqlparser 0.63 reads the parenthesized right operand as a
+/// `( VALUES ...` in expression position (after `ANY`, `ALL`, `SOME` or an operator, see
+/// [`opens_expression`]): sqlparser 0.63 reads the parenthesized right operand as a
 /// sub-query only when `SELECT` or `WITH` follows the `(` (`peek_sub_query`). A bare `VALUES` list is then parsed
 /// as one expression, and the operand fails at the comma after its first row. Each such list is rewritten to
 /// `( SELECT * FROM ( VALUES ... ) )`, the `select_with_parens` form PostgreSQL's gram.y reads.
@@ -4198,10 +4199,14 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut open: Vec<bool> = Vec::new();
     // Bare word (upper case) of the previous significant token.
     let mut prev: Option<String> = None;
+    // True when the previous significant token leaves the parenthesis in expression position
+    // (`SELECT (VALUES ..)`, `1 + (VALUES ..)`, `IN (VALUES ..)`) rather than in a FROM/JOIN/AS query slot.
+    let mut prev_opens_expression = false;
     for (i, t) in toks.iter().enumerate() {
         match t.token {
             Token::LParen => {
-                let wrap = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"))
+                let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
+                let wrap = (quantified || prev_opens_expression)
                     && next_significant(toks, i + 1).is_some_and(|j| bare_word(&toks[j].token).as_deref() == Some("VALUES"));
                 out.push(t.clone());
                 if wrap {
@@ -4221,10 +4226,26 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             _ => out.push(t.clone()),
         }
         if !matches!(t.token, Token::Whitespace(_)) {
+            prev_opens_expression = opens_expression(&t.token);
             prev = bare_word(&t.token);
         }
     }
     out
+}
+
+/// Whether a `(` after `tok` starts an expression operand: after an operator or punctuation, or after
+/// one of the keywords that introduce an expression. Identifiers and other words (`FROM`, `JOIN`, `AS`,
+/// table names) do not: sqlparser parses those query slots itself.
+fn opens_expression(tok: &Token) -> bool {
+    match tok {
+        Token::Word(w) if w.quote_style.is_none() => matches!(
+            w.value.to_ascii_uppercase().as_str(),
+            "SELECT" | "WHERE" | "AND" | "OR" | "NOT" | "ON" | "WHEN" | "THEN" | "ELSE" | "IN" | "EXISTS" | "HAVING"
+                | "RETURNING" | "BY" | "SET" | "IS"
+        ),
+        Token::Word(_) | Token::EOF => false,
+        _ => true,
+    }
 }
 
 pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
@@ -6227,6 +6248,12 @@ mod tests {
     fn quantified_values_operand_parses() {
         let stmts = parse("SELECT (1, 2) < ANY (VALUES (1, 3), (0, 9)) AS ra, (1, 2) = ALL (VALUES (1, NULL::int)) AS rd")
             .expect("parse");
+        assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn values_in_expression_parens_parse_as_subqueries() {
+        let stmts = parse("SELECT (VALUES (7)) AS v, 1 + (VALUES (10)) AS w, 2 IN (VALUES (1), (2))").expect("parse");
         assert_eq!(stmts.len(), 1);
     }
 
