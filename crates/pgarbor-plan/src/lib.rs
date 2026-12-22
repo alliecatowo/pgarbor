@@ -22,6 +22,7 @@
 
 pub mod agg;
 pub mod bitmap;
+mod bitmap_paths;
 pub mod build;
 pub mod build_dml;
 pub mod build_merge;

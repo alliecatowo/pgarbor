@@ -27,7 +27,7 @@ const DEFAULT_PAGES: f64 = 10.0;
 /// `DEFAULT_NUM_DISTINCT`.
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
-const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
     env: &'a CatalogEnv,
@@ -253,6 +253,12 @@ impl<'a> RelEstimate<'a> {
             Some(n) if n < 0.0 => (-n * whole).round().max(1.0),
             _ => whole.min(DEFAULT_DISTINCT),
         }
+    }
+
+    /// Number of distinct values, unless it would only be the default for a column nobody counted.
+    pub fn known_distinct(&self, attnum: i16) -> Option<f64> {
+        let known = self.is_unique(attnum) || self.column(attnum).is_some_and(|c| c.distinct != 0.0);
+        known.then(|| self.distinct(attnum))
     }
 
     fn is_unique(&self, attnum: i16) -> bool {

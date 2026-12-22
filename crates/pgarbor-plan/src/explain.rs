@@ -222,6 +222,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapHeapScan(s) => format!("Bitmap Heap Scan on {}", rel_display(&s.table, verbose)?),
         NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
+        NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
         NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
@@ -629,7 +630,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(s.filter.iter());
         }
         NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -1178,6 +1179,7 @@ mod tests {
             index,
             bounds: IndexBounds::default(),
             index_cond: Vec::new(),
+            tested: Vec::new(),
             recheck_index_cond: false,
             filter: None,
             direction,

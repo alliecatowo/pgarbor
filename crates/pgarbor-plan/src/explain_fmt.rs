@@ -451,7 +451,7 @@ impl<'a> Builder<'a> {
             (Some(i), Some(stats)) => stats.nodes.get(i).copied(),
             _ => None,
         };
-        let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapOr(_));
+        let is_append = matches!(node.kind, NodeKind::Append(_) | NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_));
         let is_binary = matches!(
             node.kind,
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::SetOp(_)
@@ -534,6 +534,7 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapHeapScan(s) => ("Bitmap Heap Scan", table_extra(&s.table, verbose)),
             NodeKind::BitmapIndexScan(s) => ("Bitmap Index Scan", vec![("Index Name", vstr(&s.index.name))]),
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
+            NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
             NodeKind::FunctionScan(s) => {
@@ -692,7 +693,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.probes.iter().filter_map(|p| p.test.value()));
             v.extend(n.bounds.iter().flat_map(|b| b.values()));
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
                 v.push(e);

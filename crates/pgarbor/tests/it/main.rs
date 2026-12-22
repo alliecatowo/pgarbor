@@ -94,6 +94,7 @@ mod nondeterministic_match;
 mod ctas_no_data;
 mod plpgsql_call_targets;
 mod plpgsql_results_and_plans;
+mod combined_bitmaps;
 mod index_conditions;
 mod sql_review_162c;
 mod sql_review_163;

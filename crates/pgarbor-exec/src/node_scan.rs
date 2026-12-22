@@ -30,6 +30,7 @@
 //! * `Backward`: ascending keys cannot be walked in reverse through `KvRead`; collect the keys of one
 //!   interval (entries only, not rows) into a `Vec` and iterate it from the end. Interval order is
 //!   reversed too.
+//! * Entries that fail a condition of `tested` are passed over, by the columns of the entry where it has them.
 //! * If `recheck_index_cond` evaluate every expression of `index_cond` over the produced row (all
 //!   must be TRUE), then `filter`. Output row as SeqScan (`with_rowid` appends the rowid).
 //! * Expression-index keys are not usable here in v1 (`IndexKeyRef::column == None` => XX000).
@@ -55,7 +56,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TransitionScan, ValuesScan, VirtualScan};
+use pgarbor_plan::plan::{BitmapIndexScan, IndexBounds, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TransitionScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
@@ -69,7 +70,7 @@ use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::exec_session::ExecSessionInfo;
 use crate::heap_space::Visibility;
-use crate::index_key::{self, entry_value, interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::index_key::{self, entry_value, interval_for_bounds, non_null_interval, rowid_of_entry_value, KeyInterval};
 use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
@@ -436,7 +437,13 @@ struct IndexScanSource {
     eq: Vec<KeyEq>,
     lower: Option<RangeEnd>,
     upper: Option<RangeEnd>,
+    /// Leave out the NULLs of key column `eq.len()` (`IndexBounds::not_null`).
+    not_null: bool,
     index_cond: Vec<BoundExpr>,
+    /// The conditions of `index_cond` the bounds do not enforce.
+    tested: Vec<BoundExpr>,
+    /// Position in `td.indexes` of the index, when its entries hold every column `tested` reads.
+    test_entries: Option<usize>,
     recheck: bool,
     filter: Option<BoundExpr>,
     backward: bool,
@@ -518,7 +525,7 @@ impl IndexScanSource {
         if let Some(idx) = compared {
             // The order is not that of the entry bytes: `compared` finds and orders the entries.
             if possible {
-                let bounds = compared::Bounds { eq: &lists, lower: lo.as_ref(), upper: hi.as_ref() };
+                let bounds = compared::Bounds { eq: &lists, lower: lo.as_ref(), upper: hi.as_ref(), not_null: self.not_null };
                 let found = compared::search(ex, idx, &bounds)?;
                 self.buf.extend(found.iter().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
                 self.searches += 1;
@@ -546,6 +553,9 @@ impl IndexScanSource {
         let combo: &[Datum] = &self.order[self.pos];
         let lo = self.range_lo.as_ref().map(|(d, inc)| (d, *inc));
         let hi = self.range_hi.as_ref().map(|(d, inc)| (d, *inc));
+        if self.not_null && lo.is_none() && hi.is_none() {
+            return non_null_interval(&ex.cx.se.env, self.index_oid, &self.key_cols, combo);
+        }
         interval_for_bounds(&ex.cx.se.env, self.index_oid, &self.key_cols, combo, lo, hi)
     }
 
@@ -622,11 +632,36 @@ impl IndexScanSource {
     /// be fetched: for any other scan, and for an entry written without its stored columns.
     ///
     /// The entries come from the same snapshot as the rows, with the transaction's own writes, so an entry is
-    /// there exactly when its row is visible. The row counts as read, as in PostgreSQL, which locks its page
-    /// for a serializable transaction.
-    fn row_of_entry(&mut self, ex: &mut Executor, rowid: u64, key: &[u8], value: &[u8]) -> Result<Option<Row>> {
+    /// there exactly when its row is visible.
+    fn row_of_entry(&self, ex: &Executor, key: &[u8], value: &[u8]) -> Result<Option<Row>> {
         let Some(idx) = self.entries.and_then(|i| self.td.indexes.get(i)) else { return Ok(None) };
-        if ex.cx.se.options.collect_stats {
+        index_key::entry_row(&ex.cx.se.env, idx, key, value, self.td.ncols())
+    }
+
+    /// Whether the entry `(key, value)` passes the conditions the bounds do not enforce. `None` when that takes
+    /// the row.
+    fn entry_passes(&self, ex: &mut Executor, key: &[u8], value: &[u8]) -> Result<Option<bool>> {
+        if self.tested.is_empty() {
+            return Ok(Some(true));
+        }
+        let Some(idx) = self.test_entries.and_then(|i| self.td.indexes.get(i)) else { return Ok(None) };
+        let row = index_key::entry_row(&ex.cx.se.env, idx, key, value, self.td.ncols())?;
+        row.map(|row| self.row_passes(ex, &row)).transpose()
+    }
+
+    fn row_passes(&self, ex: &mut Executor, row: &[Datum]) -> Result<bool> {
+        for cond in &self.tested {
+            if !eval_qual(ex, cond, row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Count the visit to row `rowid` that an index-only scan makes in PostgreSQL. A row made of its entry
+    /// (`unread`) counts as read, as in PostgreSQL, which locks its page for a serializable transaction.
+    fn note_entry(&mut self, ex: &mut Executor, rowid: u64, unread: bool) -> Result<()> {
+        if self.entries.is_some() && ex.cx.se.options.collect_stats {
             let visibility = match self.visibility.take() {
                 Some(v) => v,
                 None => Visibility::of(ex, &self.td)?,
@@ -634,11 +669,10 @@ impl IndexScanSource {
             self.heap_fetches += u64::from(!visibility.covers(rowid));
             self.visibility = Some(visibility);
         }
-        let row = index_key::entry_row(&ex.cx.se.env, idx, key, value, self.td.ncols())?;
-        if row.is_some() {
+        if unread {
             ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
         }
-        Ok(row)
+        Ok(())
     }
 }
 
@@ -669,7 +703,13 @@ impl RowSource for IndexScanSource {
                 }
             };
             let rowid = rowid_of_entry_value(&value)?;
-            let row = match self.row_of_entry(ex, rowid, &key, &value)? {
+            let passes = self.entry_passes(ex, &key, &value)?;
+            if passes == Some(false) {
+                continue;
+            }
+            let made = self.row_of_entry(ex, &key, &value)?;
+            let unread = made.is_some();
+            let row = match made {
                 Some(row) => row,
                 None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
                     Some((version, mut row)) => {
@@ -682,6 +722,10 @@ impl RowSource for IndexScanSource {
                     None => continue, // stale index entry
                 },
             };
+            if passes.is_none() && !self.row_passes(ex, &row)? {
+                continue;
+            }
+            self.note_entry(ex, rowid, unread)?;
             let mut keep = true;
             if self.recheck {
                 for cond in &self.index_cond {
@@ -736,18 +780,19 @@ impl RowSource for IndexScanSource {
 pub(crate) struct RowidSource(IndexScanSource);
 
 impl RowidSource {
-    pub fn new(table: &TableRef, index: &IndexRef, bounds: &IndexBounds, b: &mut BuildCtx) -> Result<RowidSource> {
+    pub fn new(n: &BitmapIndexScan, bounds: &IndexBounds, b: &mut BuildCtx) -> Result<RowidSource> {
         let scan = IndexScan {
-            table: table.clone(),
-            index: index.clone(),
+            table: n.table.clone(),
+            index: n.index.clone(),
             bounds: bounds.clone(),
-            index_cond: Vec::new(),
+            index_cond: n.index_cond.clone(),
+            tested: n.tested.clone(),
             recheck_index_cond: false,
             filter: None,
             direction: ScanDirection::Forward,
             with_rowid: false,
             system: Vec::new(),
-            needed: vec![false; table.ncols as usize],
+            needed: vec![false; n.table.ncols as usize],
             index_only: None,
         };
         index_scan_source(&scan, b).map(RowidSource)
@@ -762,9 +807,19 @@ impl RowidSource {
         }
         scan.start(ex)?;
         let mut rowids = Vec::new();
-        while let Some((_, value)) = scan.next_entry(ex)? {
+        while let Some((key, value)) = scan.next_entry(ex)? {
             ex.tick(&mut scan.counter)?;
-            rowids.push(rowid_of_entry_value(&value)?);
+            let rowid = rowid_of_entry_value(&value)?;
+            let passes = match scan.entry_passes(ex, &key, &value)? {
+                Some(passes) => passes,
+                None => match rowstore::get_row_for_query(ex, &scan.td, rowid)? {
+                    Some((_, row)) => scan.row_passes(ex, &row)?,
+                    None => false, // stale index entry
+                },
+            };
+            if passes {
+                rowids.push(rowid);
+            }
         }
         rowids.sort_unstable();
         rowids.dedup();
@@ -786,7 +841,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
 fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource> {
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();
-    let nrange = usize::from(n.bounds.lower.is_some() || n.bounds.upper.is_some());
+    let nrange = usize::from(n.bounds.lower.is_some() || n.bounds.upper.is_some() || n.bounds.not_null);
     let nused = n.bounds.eq.len() + nrange;
     if nused > nkeys {
         return Err(PgError::internal(format!(
@@ -803,6 +858,16 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         })?),
         None => None,
     };
+    let tested = n
+        .tested
+        .iter()
+        .map(|&i| n.index_cond.get(i).cloned())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| PgError::internal(format!("index scan on {} tests a condition it does not have", n.index.name)))?;
+    let test_entries = td.indexes.iter().position(|i| {
+        let holds = |slot: usize| i.keys.iter().chain(&i.include).any(|k| k.column.map(usize::try_from) == Some(Ok(slot + 1)));
+        i.oid == n.index.oid && !i.is_compared() && tested.iter().all(|c| !c.any(&mut |e| matches!(e.kind, IrKind::InputRef(s) if !holds(s as usize))))
+    });
     let key_cols: Vec<KeyColumn> = n
         .index
         .keys
@@ -819,7 +884,10 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         eq: n.bounds.eq.clone(),
         lower: n.bounds.lower.clone(),
         upper: n.bounds.upper.clone(),
+        not_null: n.bounds.not_null,
         index_cond: n.index_cond.clone(),
+        tested,
+        test_entries,
         recheck: n.recheck_index_cond,
         filter: n.filter.clone(),
         backward: matches!(n.direction, ScanDirection::Backward),

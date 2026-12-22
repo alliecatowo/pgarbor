@@ -465,7 +465,7 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
             }
             each_vec(&mut n.index_cond, Scope::Own, f)?;
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e, Scope::NoRow)?;
@@ -675,7 +675,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
             out.extend(n.bounds.iter().flat_map(|b| b.values()));
             out.extend(n.index_cond.iter());
         }
-        NodeKind::BitmapOr(_) => {}
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in &n.eq_filters {
                 out.push(e);
