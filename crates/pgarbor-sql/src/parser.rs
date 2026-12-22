@@ -6831,3 +6831,12 @@ mod operator_scan_tests {
         assert_eq!(err.position, Some(11));
     }
 }
+
+#[cfg(test)]
+mod language_grant_tests {
+    #[test]
+    fn language_grant_keeps_its_object_keyword() {
+        assert_eq!(super::grant_routine_text("GRANT USAGE ON LANGUAGE l TO r"), Some("language"));
+        assert_eq!(super::grant_routine_text("GRANT USAGE ON SCHEMA s TO r"), None);
+    }
+}
