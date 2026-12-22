@@ -18,7 +18,7 @@ use pgarbor_types::TypeId;
 use crate::build;
 use crate::build_dml::{
     is_triggered_view,
-    assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
+    assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, lower_returning, WholeRows, TABLEOID_ATTNUM,
     lower_value, remap_columns, returning_system, table_ref, target_alias, target_checks, with_ctes,
 };
 use crate::context::PlannerState;
@@ -106,6 +106,7 @@ fn input_extras(m: &BoundMerge) -> Result<build::ScanExtras> {
     let returned: Vec<&BoundExpr> = m.returning.iter().map(|t| &t.expr).collect();
     let returned = build::dml_extras(&[], &[], &returned)?;
     extras.system.extend(returned.system.into_iter().filter(|(rt, _)| *rt != m.target_rt));
+    extras.identity.extend(returned.identity.into_iter().filter(|(rt, _)| *rt != m.target_rt));
     extras.rowid.push(m.target_rt);
     Ok(extras)
 }
@@ -125,12 +126,14 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
     let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    build::add_table_identity(&mut target_lp, &extras.identity, by_target);
     // The rows of a view have no rowid: a marker of their own tells whether a target row joined.
     let target_marker = is_triggered_view(&m.range_table, m.target_rt).then(|| BoundExpr::bool_const(false));
     if let Some(marker) = &target_marker {
         target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
     }
-    let source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
+    let mut source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
+    build::add_table_identity(&mut source_lp, &extras.identity, by_source);
     let marker = BoundExpr::bool_const(true);
     let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
 
@@ -197,10 +200,12 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             if c.dropped { None } else { in_vars.iter().position(|v| same_col(v, &probe)).map(|p| p as u32) }
         })
         .collect();
+    let versions = [(m.target_rt, false), (m.old_rt, true), (m.new_rt, true)];
+    let rows = WholeRows { target, versions: &versions, input: &in_vars };
     let on_condition = {
         let c = simplify::simplify_expr(st, m.join_condition.clone())?;
         let c = subplan::process_sublinks(st, c)?;
-        Some(remap_columns(c, &input_map)?)
+        Some(remap_columns(rows.spell_out(c)?, &input_map)?)
     };
     let row_sources = last_row_sources(m);
     let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
@@ -210,7 +215,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             Some(c) => {
                 let c = simplify::simplify_expr(st, c.clone())?;
                 let c = subplan::process_sublinks(st, c)?;
-                Some(remap_columns(c, &input_map)?)
+                Some(remap_columns(rows.spell_out(c)?, &input_map)?)
             }
             None => None,
         };
@@ -243,7 +248,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
-                    mapped.push((attnum, remap_columns(e, &input_map)?));
+                    mapped.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
                 }
                 let generated = generated_exprs(st, target)?;
                 MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated })
@@ -257,7 +262,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                         continue;
                     }
                     let e = lower_value(st, v.clone(), target, *attnum)?;
-                    kept_vals.push(remap_columns(e, &input_map)?);
+                    kept_vals.push(remap_columns(rows.spell_out(e)?, &input_map)?);
                     kept_cols.push(*attnum);
                 }
                 let mut defaults = Vec::new();
@@ -326,8 +331,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             Ok(3 * ncols + input_map(c)?)
         }
     };
-    let entries = expand_whole_rows(&m.returning, target, &[(target_rt, false), (old_rt, true), (new_rt, true)])?;
-    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
+    let (returning, out) = lower_returning(st, &m.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
     let node = ModifyTableNode {

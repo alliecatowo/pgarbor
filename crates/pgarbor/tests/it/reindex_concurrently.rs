@@ -75,7 +75,7 @@ fn a_failed_rebuild_leaves_every_copy_behind() {
 /// A DROP INDEX that queued for the table while the rebuild waited for a writer must not run between
 /// the commit of the invalid copy and the rebuild.
 #[test]
-fn a_drop_of_the_original_waits_for_the_whole_rebuild() {
+fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
     let db = Database::in_memory().expect("create");
     let mut writer = session(&db, "main");
     let mut watcher = session(&db, "main");
@@ -101,9 +101,11 @@ fn a_drop_of_the_original_waits_for_the_whole_rebuild() {
         until_waiting(2);
         execute(&mut writer, "COMMIT");
         assert_eq!(reindex.join().expect("reindex thread"), Ok(()));
-        assert_eq!(drop.join().expect("drop thread"), Ok(()));
+        // The rebuild then waits for the snapshot of the drop, which waits for the rebuild's lock. PG 18.6 ends the
+        // drop, whose wait is the older one.
+        assert_eq!(drop.join().expect("drop thread"), Err("deadlock detected".into()));
     });
-    assert_eq!(indexes(&mut writer, "y"), Vec::<String>::new());
+    assert_eq!(indexes(&mut writer, "y").len(), 1);
     // The session locks of the rebuild are gone.
     let held = "SELECT count(*) FROM pg_locks WHERE relation = 'y'::regclass";
     assert_eq!(rows(&mut writer, held), [[Datum::Int8(0)]]);

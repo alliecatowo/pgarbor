@@ -1035,6 +1035,7 @@ mod derive_tests {
                 immediate: true,
                 clustered: false,
                 valid: true,
+                state: Default::default(),
                 replident: false,
                 predicate: None,
                 constraint: Some(CON),

@@ -53,7 +53,7 @@ use crate::sequence::state::SequenceState;
 use crate::session::SessionShared;
 use crate::shared_keys;
 use crate::types::{
-    AcquireResult, IsolationLevel, LockOutcome, SubXactId, TxnKind, TxnOptions, TxnState, WaitLimits, WaitPolicy,
+    AcquireResult, IsolationLevel, LockOutcome, SessionId, SubXactId, TxnKind, TxnOptions, TxnState, WaitLimits, WaitPolicy,
 };
 use crate::versions::TxnVersions;
 use pgarbor_common::{BranchId, CommitSeq, KvIter, KvRead, Oid, RelId, Result, TxnId};
@@ -110,6 +110,14 @@ fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> R
         Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
         _ => tree.get(key),
     }
+}
+
+/// See [`Txn::write_if_unchanged`].
+#[derive(Clone, Debug)]
+pub(crate) struct GuardedWrite {
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+    pub unchanged: Vec<Vec<u8>>,
 }
 
 /// The parts of PG's `pg_snapshot`: ids below `xmin` are finished, ids from `xmax` on are not yet
@@ -206,6 +214,12 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
+    pub(crate) guarded: Vec<GuardedWrite>,
+    /// Other sessions do not wait for this transaction's snapshot ([`Txn::hide_snapshot`]).
+    pub(crate) snapshot_hidden: bool,
+    /// Suspended queries of this transaction (`session::Running::cursors`).
+    pub(crate) cursors: Arc<std::sync::atomic::AtomicUsize>,
     /// Database trees to create or drop with the commit.
     pub(crate) database_ops: Vec<DatabaseOp>,
     /// Private sequence states after [`Txn::detach_sequences`].
@@ -247,6 +261,48 @@ impl Txn {
     /// - session activity: `xact_start_ms = now`, `txn = Some(id)`, `backend_xid = None`.
     /// - register `session_txn` for deadlock reports happens lazily in the lock manager.
     pub fn begin(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
+        let txn = Txn::prepare(engine, session, opts)?;
+        txn.start_running();
+        Ok(txn)
+    }
+
+    /// Let other sessions see this transaction as the one its session is in.
+    fn start_running(&self) {
+        self.session.update_activity(|a| {
+            a.xact_start_ms = Some(self.started_unix_ms);
+            a.txn = Some(self.id);
+            a.backend_xid = None;
+            a.wait = None;
+        });
+        let cursors = Arc::clone(&self.cursors);
+        *self.session.running() = Some(crate::session::Running { txn: self.id, snapshot: None, cursors });
+    }
+
+    /// The end of [`Txn::start_running`]. It comes before the locks go, so that whoever waits for this
+    /// transaction either sees it over or is woken by the release of its locks.
+    fn stop_running(&self) {
+        let mut running = self.session.running();
+        if running.as_ref().is_some_and(|r| r.txn == self.id) {
+            *running = None;
+        }
+    }
+
+    /// Tell other sessions which snapshot this transaction reads under. The oldest one counts while
+    /// a cursor may still use it.
+    fn publish_snapshot(&self) {
+        let mut running = self.session.running();
+        let Some(running) = running.as_mut().filter(|r| r.txn == self.id) else { return };
+        let suspended = self.cursors.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        if suspended && running.snapshot.is_some() {
+            return;
+        }
+        running.snapshot = self.snapshot.as_ref().filter(|_| !self.snapshot_hidden).map(|s| crate::session::HeldSnapshot {
+            commit_seq: s.commit_seq,
+            whole_transaction: !self.isolation.uses_statement_snapshot(),
+        });
+    }
+
+    fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
         let head = engine.branch_head(&session.branch, session.database_oid)?;
         if !head.record.is_active() {
             return Err(pgarbor_branches::error::branch_deleted(&head.record.name, &head.record.id));
@@ -254,12 +310,6 @@ impl Txn {
         let id = engine.next_txn_id();
         let now = now_unix_ms();
         let read_only = opts.read_only || engine.is_read_only();
-        session.update_activity(|a| {
-            a.xact_start_ms = Some(now);
-            a.txn = Some(id);
-            a.backend_xid = None;
-            a.wait = None;
-        });
         Ok(Txn {
             engine,
             branch: session.branch,
@@ -280,6 +330,9 @@ impl Txn {
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
+            guarded: Vec::new(),
+            snapshot_hidden: false,
+            cursors: Default::default(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
             last_subxact: 0,
@@ -310,10 +363,11 @@ impl Txn {
             read_only: self.read_only,
             deferrable: self.deferrable,
         };
-        let mut next = Txn::begin(Arc::clone(&self.engine), Arc::clone(&self.session), &chained)?;
+        let mut next = Txn::prepare(Arc::clone(&self.engine), Arc::clone(&self.session), &chained)?;
         next.limits = self.limits;
         let old = std::mem::replace(self, next);
         let ended = if commit { old.commit().map(drop) } else { old.rollback() };
+        self.start_running();
         let opts = after_end(commit && ended.is_ok());
         ended?;
         if let Some(opts) = opts? {
@@ -327,6 +381,83 @@ impl Txn {
     /// Forget a snapshot nothing has used; the next [`Txn::begin_statement`] takes another.
     pub fn release_snapshot(&mut self) {
         self.snapshot = None;
+        self.publish_snapshot();
+    }
+
+    /// From now on nobody waits for this transaction's snapshot: what it does gives the same result
+    /// whatever another session's index build leaves behind (PG `PROC_IN_SAFE_IC`).
+    pub fn hide_snapshot(&mut self) {
+        self.snapshot_hidden = true;
+        self.publish_snapshot();
+    }
+
+    /// Wait for the transactions that hold a lock on one of `relids` which conflicts with `mode`, without
+    /// keeping out new ones (PG `WaitForLockersMultiple`). This transaction gives up its snapshot, so
+    /// that nobody waits for it meanwhile; the next [`Txn::begin_statement`] takes another.
+    pub fn wait_for_lockers(&mut self, relids: &[RelId], mode: LockMode) -> Result<()> {
+        self.release_snapshot();
+        let mut holders = Vec::new();
+        for &relid in relids {
+            let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+            holders.extend(self.engine.locks().conflicting_transactions(self.session.id, &tag, mode)?);
+        }
+        for (session, txn) in holders {
+            self.wait_for_transaction(session, txn)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the transactions of this database that read under a snapshot as old as `limit` (PG
+    /// `WaitForOlderSnapshots`). Gives up this transaction's snapshot like [`Txn::wait_for_lockers`].
+    pub fn wait_for_older_snapshots(&mut self, limit: CommitSeq) -> Result<()> {
+        self.release_snapshot();
+        let readers: Vec<_> = self
+            .engine
+            .sessions()
+            .on_branch(&self.branch, Some(self.session.id))
+            .into_iter()
+            .filter(|s| s.database_oid == self.database)
+            .filter_map(|s| s.transaction_reading_as_of(limit).map(|txn| (s, txn)))
+            .collect();
+        for (session, txn) in readers {
+            // It may have finished with the snapshot while the ones before it were waited for.
+            if session.transaction_reading_as_of(limit) == Some(txn) {
+                self.wait_for_transaction(session.id, txn)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for_transaction(&mut self, session: SessionId, txn: TxnId) -> Result<()> {
+        let Some(holder) = self.engine.sessions().get(session) else { return Ok(()) };
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        self.engine.locks().wait_for_transaction(&self.session, scope, &holder, txn, &self.limits)
+    }
+
+    /// Store (`None`: delete) `key` at commit, if the keys of `unchanged` are committed then as this
+    /// transaction's snapshot has them; otherwise leave it. No lock is taken, nothing waits, and this
+    /// transaction does not read the write itself.
+    pub fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, unchanged: &[&[u8]]) -> Result<()> {
+        self.check_not_failed()?;
+        self.check_writable("this command")?;
+        if self.snapshot.is_none() || !self.savepoints.is_empty() {
+            return Err(error::internal("a guarded write needs a snapshot and no savepoint"));
+        }
+        self.guarded.push(GuardedWrite {
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(),
+        });
+        self.wrote = true;
+        self.request_xid();
+        Ok(())
+    }
+
+    /// The keys in `[lower, upper)` whose committed value in this transaction's snapshot is not the one
+    /// `since` has.
+    pub fn changed_keys(&self, since: &TxnSnapshot, lower: &[u8], upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+        let now = self.snapshot.as_ref().ok_or_else(|| error::internal("no snapshot: begin_statement was not called"))?;
+        pgarbor_branches::changed_keys(&since.tree, &now.tree, lower, upper)
     }
 
     pub fn id(&self) -> TxnId {
@@ -461,6 +592,7 @@ impl Txn {
         if self.savepoints.is_empty() {
             crate::ssi::finish_txn(self, false);
             self.finish_versions(false);
+            self.stop_running();
             let _ = self.engine.locks().release_txn(self.session.id, self.id);
         }
     }
@@ -524,6 +656,7 @@ impl Txn {
                 take()?
             };
             self.snapshot = Some(snapshot);
+            self.publish_snapshot();
             self.xid_snapshot = Some(self.current_xids());
         }
         self.versions.end_command()?;
@@ -811,11 +944,13 @@ impl Txn {
     pub fn release_all(&mut self) -> Result<()> {
         self.finish_versions(false);
         self.overlay.clear();
+        self.guarded.clear();
         self.savepoints.clear();
         self.held_keys.clear();
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
+        self.stop_running();
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res

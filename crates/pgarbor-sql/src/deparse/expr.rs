@@ -65,8 +65,11 @@
 //! The function is total over `ExprKind`: every variant either has a rule above or returns
 //! `PgError::unimplemented("SQL-43", "deparse of <variant>")` — never a silent fallback.
 use pgarbor_catalog::index_am;
+use pgarbor_catalog::model::ext::ExtObject;
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_types::cast::CastStep;
+use pgarbor_types::resolve::func::{resolve_function, FuncCall};
+use pgarbor_types::resolve::oper::resolve_operator;
 use pgarbor_types::catalog_data::{self, AggKind};
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
@@ -92,10 +95,11 @@ pub fn deparse_const(ctx: &DeparseCtx, value: &Datum, ty: TypeId) -> Result<Stri
     Ok(out)
 }
 
-/// `generate_function_name`: possibly schema-qualified, quoted function name for OID `func`.
-pub fn function_display_name(ctx: &DeparseCtx, func: Oid, name: &str) -> Result<String> {
+/// `generate_function_name`: the quoted name of function `func` as called with `args`, schema-qualified when
+/// the bare name would call something else there.
+fn function_display_name(ctx: &DeparseCtx, func: Oid, name: &str, args: &[BoundExpr], variadic: bool) -> Result<String> {
     let quoted = quote_identifier(name)?;
-    if !ctx.opts.qualify_non_visible || ctx.catalog.function_is_visible(func)? {
+    if !ctx.opts.qualify_non_visible || calls_by_bare_name(ctx, func, name, args, variadic)? {
         return Ok(quoted);
     }
     let ns = match catalog_data::builtin_proc(func) {
@@ -110,6 +114,25 @@ pub fn function_display_name(ctx: &DeparseCtx, func: Oid, name: &str) -> Result<
         None => return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", ns)),
     };
     Ok(format!("{}.{}", quote_identifier(&ns_name)?, quoted))
+}
+
+fn calls_by_bare_name(ctx: &DeparseCtx, func: Oid, name: &str, args: &[BoundExpr], variadic: bool) -> Result<bool> {
+    if !ctx.catalog.function_is_visible(func)? {
+        return Ok(false);
+    }
+    // Only a user overload can take a call the binder resolved to `func` away from it.
+    let others = ctx.catalog.snapshot().data().functions.values().any(|f| f.name == name && f.oid != func);
+    if !others {
+        return Ok(true);
+    }
+    let call = FuncCall {
+        name: name.to_string(),
+        arg_types: args.iter().map(|a| a.ty.oid).collect(),
+        arg_names: vec![None; args.len()],
+        variadic_keyword: variadic,
+    };
+    let candidates = ctx.catalog.function_candidates(None, name)?;
+    Ok(resolve_function(ctx.env, &call, &candidates).is_ok_and(|found| found.oid == func))
 }
 
 /// `generate_qualified_type_name`/`format_type_with_typemod` for casts: `character varying(10)`,
@@ -142,22 +165,43 @@ fn push_named(out: &mut String, text: Option<String>) -> Result<()> {
     }
 }
 
-/// PG `generate_operator_name`: the bare name when search_path resolves it to this operator,
-/// `OPERATOR(schema.name)` for a user operator it does not.
-fn op_name(ctx: &DeparseCtx, op: &OpRef) -> Result<String> {
-    if op.op < FIRST_NORMAL_OID {
+/// PG `generate_operator_name`: the operator's name when it finds that operator for operands of these types
+/// (`left` absent for a prefix operator), else `OPERATOR(schema.name)`.
+fn op_name(ctx: &DeparseCtx, op: &OpRef, left: Option<Oid>, right: Oid) -> Result<String> {
+    let builtin = op.op < FIRST_NORMAL_OID;
+    let user_overloads = || ctx.catalog.snapshot().data().ext.values().any(|o| matches!(o, ExtObject::Operator(o) if o.name == op.name));
+    if builtin && (!ctx.opts.qualify_non_visible || !user_overloads()) {
         return Ok(op.name.clone());
     }
     let Some(info) = ctx.catalog.operator_info(op.op) else {
         return Err(pgarbor_catalog::errors::cache_lookup_failed("operator", op.op));
     };
-    if !ctx.opts.qualify_non_visible || ctx.catalog.operator_is_visible(op.op) {
+    let candidates = ctx.catalog.operator_candidates(None, &info.name)?;
+    let found = resolve_operator(ctx.env, &info.name, left, right, &candidates);
+    if !ctx.opts.qualify_non_visible || found.is_ok_and(|found| found.oid == op.op) {
         return Ok(info.name);
     }
     let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| n.name.clone()) else {
         return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", info.namespace));
     };
     Ok(format!("OPERATOR({}.{})", quote_identifier(&ns)?, info.name))
+}
+
+/// The type a comparison with a sub-select tests first.
+fn tested_type(test: &BoundExpr) -> Oid {
+    match &test.kind {
+        ExprKind::Row(row) => row.args.first().map_or(test.ty.oid, |f| f.ty.oid),
+        _ => test.ty.oid,
+    }
+}
+
+/// [`op_name`] for the operands of an operator expression.
+fn op_name_for(ctx: &DeparseCtx, op: &OpRef, args: &[BoundExpr]) -> Result<String> {
+    match args {
+        [right] => op_name(ctx, op, None, right.ty.oid),
+        [left, right] => op_name(ctx, op, Some(left.ty.oid), right.ty.oid),
+        _ => Err(PgError::internal("operator without operands")),
+    }
 }
 
 /// Comma-separated list (`, `), with `VARIADIC ` in front of the last argument when `variadic`.
@@ -213,7 +257,7 @@ fn arith_rank(ctx: &DeparseCtx, op: &OpExpr) -> Option<ArithRank> {
     if op.args.len() != 2 {
         return None;
     }
-    match op_name(ctx, &op.op).ok()?.as_str() {
+    match op_name_for(ctx, &op.op, &op.args).ok()?.as_str() {
         "+" | "-" => Some(ArithRank::Additive),
         "*" | "/" | "%" => Some(ArithRank::Multiplicative),
         _ => None,
@@ -229,6 +273,11 @@ fn cast_is_call(c: &CastExpr, target: TypeId) -> bool {
 /// The cast ends in a length coercion function (`::varchar(3)`).
 fn casts_length(c: &CastExpr, target: TypeId) -> bool {
     target.typmod >= 0 && (c.arg.ty.oid != target.oid || c.arg.ty.typmod != target.typmod)
+}
+
+/// Whether `PRETTY_PAREN` parenthesizes `e` below a conversion that is not written out.
+pub(crate) fn wrapped_under_conversion(ctx: &DeparseCtx, e: &BoundExpr) -> bool {
+    ctx.opts.pretty_paren && !is_simple(ctx, e, Parent::Other)
 }
 
 /// `e` reads unambiguously under `parent` without parentheses (PG `isSimpleNode`).
@@ -326,7 +375,7 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
         let default = index_am::user_sort_operator(ctx.catalog, s.expr.ty.oid, s.descending);
         if let Some(op) = s.using_op.as_ref().filter(|o| Some(o.op) != default) {
             out.push_str(" USING ");
-            out.push_str(&op_name(ctx, op)?);
+            out.push_str(&op_name(ctx, op, Some(s.expr.ty.oid), s.expr.ty.oid)?);
         } else if s.descending {
             out.push_str(" DESC");
         }
@@ -585,7 +634,17 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::Row(r) => {
             out.push_str("ROW(");
-            expr_list(ctx, &r.args, out)?;
+            for (i, field) in r.args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                expr(ctx, field, out)?;
+                // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
+                if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
+                    out.push_str("::");
+                    out.push_str(&type_display_name(ctx, field.ty)?);
+                }
+            }
             out.push(')');
             if r.explicit_cast {
                 out.push_str("::");
@@ -648,7 +707,8 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             own_paren(ctx, '(', out);
             operand(ctx, &s.left, Parent::Other, true, out)?;
             out.push(' ');
-            out.push_str(&op_name(ctx, &s.op)?);
+            let element = ctx.env.type_info(s.right.ty.oid).map_or(0, |t| t.elem);
+            out.push_str(&op_name(ctx, &s.op, Some(s.left.ty.oid), element)?);
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
             operand(ctx, &s.right, Parent::Other, true, out)?;
             out.push(')');
@@ -747,7 +807,7 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
             }
         }
     }
-    out.push_str(&function_display_name(ctx, f.func, &f.name)?);
+    out.push_str(&function_display_name(ctx, f.func, &f.name, &f.args, f.variadic)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
     out.push(')');
@@ -755,7 +815,7 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
 }
 
 fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
-    let name = op_name(ctx, &op.op)?;
+    let name = op_name_for(ctx, &op.op, &op.args)?;
     let rank = arith_rank(ctx, op);
     own_paren(ctx, '(', out);
     match op.args.as_slice() {
@@ -867,7 +927,8 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
             out.push('(');
             argument(ctx, test, out)?;
-            let name = op_name(ctx, op)?;
+            let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
+            let name = op_name(ctx, op, Some(tested_type(test)), right)?;
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),
                 (any, name) => {
@@ -894,7 +955,7 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
             out.push('(');
             expr(ctx, test, out)?;
             out.push(' ');
-            out.push_str(&op_name(ctx, op)?);
+            out.push_str(&op_name(ctx, op, Some(tested_type(test)), tested_type(test))?);
             out.push_str(if p.kind == SubLinkKind::Any { " ANY " } else { " ALL " });
             out.push_str(&text);
             out.push(')');
@@ -907,7 +968,7 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
 fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()> {
     let over = super::query::window_over(w.window)
         .ok_or_else(|| PgError::unimplemented("SQL-43", "window function deparse outside its query"))?;
-    out.push_str(&function_display_name(ctx, w.func, &w.name)?);
+    out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?);
     out.push('(');
     if w.star {
         out.push('*');
@@ -929,7 +990,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
 }
 
 fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
-    out.push_str(&function_display_name(ctx, a.agg, &a.name)?);
+    out.push_str(&function_display_name(ctx, a.agg, &a.name, &a.args, a.variadic)?);
     out.push('(');
     match a.kind {
         AggKind::Normal => {

@@ -74,6 +74,7 @@ impl<'t> TxnKv<'t> {
         let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
         let mut view = self.txn.overlay.open_view();
         view.base = Some(std::sync::Arc::new(base));
+        view.mark = Some(std::sync::Arc::new(crate::session::CursorMark::new(&self.txn.cursors)));
         Ok(view)
     }
 

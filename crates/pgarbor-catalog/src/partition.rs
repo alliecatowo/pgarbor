@@ -10,6 +10,7 @@
 //!
 //! The partition key (`Relation::partition_key`) lists key column attnums (0 for an expression,
 //! consumed in order from `exprs`). Key types come from the columns or `PartitionKey::expr_types`.
+use crate::printer::{PrintStyle, TextOwner};
 use std::cmp::Ordering;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -493,7 +494,7 @@ pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<(TypeId, Oid)> {
 }
 
 /// Display names of the key items (column names; expression text for expressions).
-pub fn key_names(rel: &Relation) -> Vec<String> {
+pub fn key_names(env: &CatalogEnv, rel: &Relation) -> Vec<String> {
     let Some(key) = &rel.partition_key else { return Vec::new() };
     let mut exprs = key.exprs.iter();
     key.columns
@@ -502,7 +503,7 @@ pub fn key_names(rel: &Relation) -> Vec<String> {
             if *a > 0 {
                 rel.column(*a).map(|c| c.name.clone()).unwrap_or_default()
             } else {
-                exprs.next().map(|e| e.sql.clone()).unwrap_or_default()
+                exprs.next().map(|e| env.list_stored(TextOwner::Relation(rel.oid), e).into_owned()).unwrap_or_default()
             }
         })
         .collect()
@@ -732,9 +733,10 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
         let name = match prel.column(*attnum) {
             Some(column) => quote_identifier(&column.name)?,
             None => {
-                let sql = &exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?.sql;
-                if is_function_call(sql) {
-                    sql.clone()
+                let expr = exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?;
+                let sql = env.print_stored(TextOwner::Relation(parent), expr, PrintStyle::default())?;
+                if is_function_call(&sql) {
+                    sql.into_owned()
                 } else {
                     format!("({sql})")
                 }
