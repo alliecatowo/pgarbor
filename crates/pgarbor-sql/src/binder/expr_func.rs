@@ -422,7 +422,9 @@ pub fn resolve_and_build_call(
         .function_candidates(schema, name)
         .map_err(|e| diag::with_position(e, pos))?;
     let arg_oids: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
-    let resolved = resolve_with(b, &cands, name, arg_oids.clone(), arg_names, variadic_kw, pos)?;
+    // PG names a function it cannot resolve the way the call did, schema included.
+    let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
+    let resolved = resolve_with(b, &cands, &shown, arg_oids.clone(), arg_names, variadic_kw, pos)?;
     match resolved.kind {
         ProcKind::Function => {}
         ProcKind::Aggregate => return Err(diag::agg_not_allowed(ec.clause, pos)),

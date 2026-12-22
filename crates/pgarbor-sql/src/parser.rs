@@ -60,7 +60,7 @@ use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, Gener
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Whitespace, Word};
 
 use crate::extra_stmt::RoutineBody;
 use crate::classify;
@@ -325,6 +325,7 @@ fn stage_tokens(
         let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
+        let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
@@ -1047,6 +1048,53 @@ fn marker_set(marker: &str, value: Token) -> Vec<Token> {
         kw("TO", Keyword::TO),
         value,
     ]
+}
+
+/// `INTERVAL (p) 'str'` (gram.y `ConstInterval '(' Iconst ')' Sconst`, a cast of the constant):
+/// sqlparser drops the precision, so the tokens become `CAST('str' AS INTERVAL (p))`.
+fn interval_precision_literals(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let starts: Vec<usize> = sig
+        .windows(5)
+        .filter(|w| {
+            bare_word(&toks[w[0]].token).as_deref() == Some("INTERVAL")
+                && matches!(toks[w[1]].token, Token::LParen)
+                && matches!(toks[w[2]].token, Token::Number(..))
+                && matches!(toks[w[3]].token, Token::RParen)
+                && matches!(
+                    toks[w[4]].token,
+                    Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)
+                )
+        })
+        .map(|w| w[0])
+        .collect();
+    if starts.is_empty() {
+        return toks;
+    }
+    let kw = |s: &str, keyword: Keyword| Token::Word(Word { value: s.to_string(), quote_style: None, keyword });
+    let mut out = Vec::with_capacity(toks.len() + 8 * starts.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if !starts.contains(&i) {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(at) = sig.iter().position(|&s| s == i) else { return toks };
+        let value = sig[at + 4];
+        let (head, literal) = (toks[i].span, toks[value].span);
+        let space = TokenWithSpan::new(Token::Whitespace(Whitespace::Space), literal);
+        out.push(TokenWithSpan::new(kw("CAST", Keyword::CAST), head));
+        out.push(TokenWithSpan::new(Token::LParen, head));
+        out.push(toks[value].clone());
+        out.push(space.clone());
+        out.push(TokenWithSpan::new(kw("AS", Keyword::AS), literal));
+        out.push(space);
+        out.extend_from_slice(&toks[i..value]);
+        out.push(TokenWithSpan::new(Token::RParen, literal));
+        i = value + 1;
+    }
+    out
 }
 
 /// `CREATE OPERATOR op (.., SORT1 = x, SORT2 = x, LTCMP = x, GTCMP = x, ..)`: the obsolete sort options

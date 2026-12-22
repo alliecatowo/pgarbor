@@ -66,6 +66,8 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_current_xact_id_if_assigned",
     "txid_status",
     "pg_xact_status",
+    "txid_current_snapshot",
+    "pg_current_snapshot",
     "pg_last_committed_xact",
     "pg_notify",
     "pg_listening_channels",
@@ -415,6 +417,11 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             } else {
                 Ok(Datum::Null)
             }
+        }
+        "txid_current_snapshot" | "pg_current_snapshot" => {
+            let (xmin, xmax, running) = ex.txn().xid_snapshot();
+            let running: Vec<String> = running.iter().map(u64::to_string).collect();
+            Ok(Datum::text(format!("{xmin}:{xmax}:{}", running.join(","))))
         }
         "txid_status" | "pg_xact_status" => {
             // The argument is an xid8 (PG reads the int8 as unsigned): 0 is invalid -> NULL.

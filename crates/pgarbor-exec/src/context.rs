@@ -42,6 +42,10 @@ pub trait GucAccess {
     /// Current value in `SHOW` text form (`"ISO, MDY"`, `on`, `4MB`), `None` for an unknown name.
     /// Name matching is case-insensitive.
     fn get(&self, name: &str) -> Option<String>;
+    /// The seed of a `SET seed` not yet applied to the session PRNG.
+    fn take_seed(&self) -> Option<f64> {
+        None
+    }
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
@@ -294,8 +298,16 @@ impl<'a> SessionEnv<'a> {
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 
+    /// `setseed` / `SET seed`: restart the PRNG from `seed` (in [-1, 1]).
+    pub fn reseed(&self, seed: f64) {
+        self.rng.set((((seed + 1.0) * 1e15) as u64) | 1);
+    }
+
     /// Next uniform f64 in [0,1) from the session PRNG (xorshift64*).
     pub fn next_random(&self) -> f64 {
+        if let Some(seed) = self.guc.take_seed() {
+            self.reseed(seed);
+        }
         let mut x = self.rng.get();
         if x == 0 {
             x = 0x9E37_79B9_7F4A_7C15;
