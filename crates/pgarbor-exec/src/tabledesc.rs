@@ -21,6 +21,7 @@
 //! * non-btree indexes and invalid indexes (`valid == false`) are skipped for maintenance.
 //! Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
 //! (`error::relation_vanished`).
+use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
 use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule};
@@ -579,13 +580,15 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     })
 }
 
-/// Support function 1 of a user operator class. Like PostgreSQL, index code calls it with the collation
+/// Support function 1 of a user or extension operator class. Like PostgreSQL, index code calls it with the collation
 /// of the key (`indcollation`; 0 for those in code point order) and without looking at EXECUTE.
 fn support_function(se: &SessionEnv, opclass: Oid, collation: Oid, index: &str) -> Result<OpRef> {
     let proc = support_proc(&se.env, opclass, 1)
         .ok_or_else(|| PgError::internal(format!("missing support function 1 for index \"{index}\"")))?;
-    // The body of a user-defined routine does not learn the collation of its call.
-    if collation != 0 && proc >= crate::eval_call::FIRST_USER_OID {
+    // The body of a user-defined routine does not learn the collation of its call. The functions of an
+    // extension (C) are built in and do.
+    let has_body = || se.env.snapshot().function(proc).is_none_or(|f| ![LANG_INTERNAL, LANG_C].contains(&f.language));
+    if collation != 0 && proc >= crate::eval_call::FIRST_USER_OID && has_body() {
         return Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"));
     }
     Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation })

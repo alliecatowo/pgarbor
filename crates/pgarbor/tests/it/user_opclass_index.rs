@@ -182,7 +182,6 @@ fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
     assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v = 'Ab' ORDER BY v::text COLLATE \"C\""), "AB ab");
 }
 
-#[test]
 /// PostgreSQL calls the comparison function with the collation of the index key, which the body of a
 /// user-defined function cannot learn here: such an index is refused, not built in another order.
 #[test]
