@@ -6193,7 +6193,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "missing: BEGIN ATOMIC function bodies (0A000, SQL-01)"]
     fn parse_begin_atomic_is_one_statement() {
         let v = parse("create function f() returns int language sql begin atomic select 1; select 2; end")
             .expect("parses");
@@ -6492,8 +6491,10 @@ mod tests {
         ));
         let dollar = parse("CREATE PROCEDURE lp() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$").expect("parse");
         assert!(matches!(dollar[0].as_ast(), Some(Statement::CreateFunction(_))));
-        let atomic = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").err().expect("error");
-        assert_eq!(atomic.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        let atomic = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").expect("parse");
+        assert!(matches!(atomic.as_ast(), Some(Statement::CreateFunction(_))));
+        let open = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1 END").err().expect("error");
+        assert_eq!(open.message, "syntax error at or near \"END\"");
     }
 
     #[test]
