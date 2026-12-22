@@ -48,8 +48,8 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; for ADD/DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
-//! column declared with the composite type (see `typedef.rs`).
+//! all four functions; for DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
+//! column declared with the composite type (see `typedef.rs`). ADD ATTRIBUTE queues nothing.
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
 //! - unknown -> 42703 `column "x" does not exist` (note: no `of relation` here, oracle);
@@ -427,7 +427,8 @@ impl<'a> CatalogTxn<'a> {
         {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
-        if composite || rewrite || column.fast_default.is_some() {
+        // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
+        if !composite && (rewrite || column.fast_default.is_some()) {
             self.queue_composite_followups(&rel)?;
         }
         Ok(Some(attnum))
