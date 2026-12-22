@@ -85,7 +85,24 @@ const OID_DATUM_TYPES: &[Oid] = &[
 /// Run one step of `plan` on a non-NULL value.
 fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
     match step {
-        CastStep::Relabel => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), value)),
+        CastStep::Relabel => {
+            let target = base_type(ctx.env, plan.to.oid);
+            Ok(match value {
+                // A binary-coercible array takes the target's element type (PG ExecEvalArrayCoerce):
+                // comparisons and concatenation look at the one the value carries.
+                Datum::Array(mut array) => {
+                    if let Some(elem) = crate::registry::element_type_of(ctx.env, target) {
+                        if array.elem != elem {
+                            array.elem = elem;
+                            let items = std::mem::take(&mut array.items);
+                            array.items = items.into_iter().map(|item| relabel_variant(elem, item)).collect();
+                        }
+                    }
+                    Datum::Array(array)
+                }
+                other => relabel_variant(target, other),
+            })
+        }
         CastStep::DomainCheck { .. } => Ok(value),
         CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
         CastStep::ViaIo { from, to } => {

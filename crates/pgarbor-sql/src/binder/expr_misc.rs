@@ -232,7 +232,7 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
     let mut multidims = false;
     for e in elems {
         let arg = match e {
-            Expr::Array(inner) if !inner.named => {
+            Expr::Array(inner) => {
                 let inner_pos = b.pos(e);
                 multidims = true;
                 BoundArg::new(bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?, inner_pos)
@@ -253,7 +253,10 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
             None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
         }
     }
-    build_array(b, exprs, to, pos)
+    let mut array = build_array(b, exprs, to, pos)?;
+    // PG gives the node the named array type itself, which `int2vector` needs.
+    array.ty = target;
+    Ok(array)
 }
 
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without

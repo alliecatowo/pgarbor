@@ -321,9 +321,31 @@ fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
 pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
     let child = planner::plan_logical(st, &w.input)?;
 
+    // The calls first: PG numbers the sub-plans of their arguments before those of the clauses.
+    let mut calls = Vec::with_capacity(w.funcs.len());
+    for f in &w.funcs {
+        let mut call = window_call(f)?;
+        for e in call.args.iter_mut().chain(&mut call.filter) {
+            crate::subplan::process_sublinks_at(st, e)?;
+        }
+        calls.push(call);
+    }
+    // The window's own clauses may hold sub-queries; the node and its sort evaluate their sub-plans.
+    let mut partition_by = w.partition_by.clone();
+    let mut order_by = w.order_by.clone();
+    let (mut start, mut end) = (w.start.clone(), w.end.clone());
+    for e in partition_by.iter_mut().chain(order_by.iter_mut().map(|k| &mut k.expr)) {
+        crate::subplan::process_sublinks_at(st, e)?;
+    }
+    for bound in [&mut start, &mut end] {
+        if let FrameBound::Preceding(e) | FrameBound::Following(e) = bound {
+            crate::subplan::process_sublinks_at(st, e)?;
+        }
+    }
+
     // Required input order: partition keys then ORDER BY keys. Sort only when the child does not
     // already provide it.
-    let required = required_keys(&w.partition_by, &w.order_by);
+    let required = required_keys(&partition_by, &order_by);
     let input = if sort_limit::ordering_satisfies(&child.ordering, &required)? {
         child
     } else {
@@ -338,10 +360,6 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
         sort
     };
 
-    let mut calls = Vec::with_capacity(w.funcs.len());
-    for f in &w.funcs {
-        calls.push(window_call(f)?);
-    }
     let mut out = input.out.clone();
     for f in &w.funcs {
         let wf = as_window_func(f)?;
@@ -353,12 +371,12 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
 
     let node = WindowAggNode {
         input,
-        partition_by: w.partition_by.clone(),
-        order_by: w.order_by.clone(),
+        partition_by,
+        order_by,
         frame: FrameSpec {
             units: w.units,
-            start: w.start.clone(),
-            end: w.end.clone(),
+            start,
+            end,
             exclusion: w.exclusion,
             is_default: w.frame_is_default,
             between: w.between,
