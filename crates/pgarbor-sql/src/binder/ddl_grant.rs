@@ -27,12 +27,12 @@
 //! validates it like PG and yields `BoundStatement::AlterDefaultPrivileges`.
 //!
 //! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
-//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
+//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN | INHERIT | SET OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
 use pgarbor_catalog::acl::AclObject;
-use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
+use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::TypeDef;
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
@@ -425,8 +425,8 @@ pub fn bind_grant_role_extra(
     Ok(BoundStatement::GrantRole(specs))
 }
 
-/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. Only the
-/// `ADMIN OPTION FOR` form is executed; `INHERIT` / `SET OPTION FOR` are 0A000.
+/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. The
+/// `INHERIT` / `SET OPTION FOR` forms clear that option the same way.
 pub fn bind_revoke_role_extra(
     b: &mut Binder,
     option_for: Option<&Ident>,
@@ -435,16 +435,15 @@ pub fn bind_revoke_role_extra(
     grantor: Option<&Ident>,
     cascade: bool,
 ) -> Result<BoundStatement> {
-    let mut admin_option_only = false;
-    if let Some(name) = option_for {
-        match name.value.to_ascii_lowercase().as_str() {
-            "admin" => admin_option_only = true,
-            "inherit" | "set" => {
-                return Err(diag::unsupported_construct("REVOKE INHERIT/SET OPTION FOR role membership", b.pos_span(name.span)))
-            }
+    let option = match option_for {
+        None => None,
+        Some(name) => Some(match name.value.to_ascii_lowercase().as_str() {
+            "admin" => MembershipOption::Admin,
+            "inherit" => MembershipOption::Inherit,
+            "set" => MembershipOption::Set,
             _ => return Err(unrecognized_role_option(b, name)),
-        }
-    }
+        }),
+    };
     let grantor = match grantor {
         Some(id) => role_from_ident(b, id)?,
         None => 0,
@@ -460,7 +459,7 @@ pub fn bind_revoke_role_extra(
             specs.push(MembershipSpec { role, member, grantor, admin_option: None, inherit_option: None, set_option: None });
         }
     }
-    Ok(BoundStatement::RevokeRole { specs, admin_option_only, cascade })
+    Ok(BoundStatement::RevokeRole { specs, option, cascade })
 }
 
 /// 42601 `unrecognized role option "x"` at the option name.

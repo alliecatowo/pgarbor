@@ -146,8 +146,8 @@ fn dispatch(
         S::GrantRole(specs) => ddl_objects::exec_grant_role(cx, specs),
         S::AlterDefaultPrivileges(spec) => ddl_objects::exec_alter_default_privileges(cx, spec),
         S::ParameterGrant(grant) => ddl_objects::exec_parameter_grant(cx, grant),
-        S::RevokeRole { specs, admin_option_only, cascade } => {
-            ddl_objects::exec_revoke_role(cx, specs, *admin_option_only, *cascade)
+        S::RevokeRole { specs, option, cascade } => {
+            ddl_objects::exec_revoke_role(cx, specs, *option, *cascade)
         }
         S::ReassignOwned { old_roles, new_owner } => ddl_drop::exec_reassign_owned(cx, old_roles, *new_owner),
         S::DropOwned { roles, cascade } => ddl_drop::exec_drop_owned(

@@ -1245,8 +1245,9 @@ pub enum BoundStatement {
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
     /// `GRANT` / `REVOKE .. ON PARAMETER ..` (amendment pgarbor-catalog-parameter-acl).
     ParameterGrant(Box<BoundParameterGrant>),
-    /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
-    RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
+    /// `REVOKE [ADMIN | INHERIT | SET OPTION FOR] role FROM member`: one spec per pair. `option` is the
+    /// one option to clear, None for the whole membership.
+    RevokeRole { specs: Vec<MembershipSpec>, option: Option<pgarbor_catalog::ddl::spec::MembershipOption>, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },
