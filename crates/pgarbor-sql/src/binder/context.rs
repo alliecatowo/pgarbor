@@ -184,7 +184,7 @@ impl ExprCtx {
     /// The same context with aggregates/windows/SRFs/sublinks switched off (used for the argument of
     /// an aggregate: no nested aggregates, no windows).
     pub const fn inside_aggregate(self) -> ExprCtx {
-        ExprCtx { aggs_ok: false, windows_ok: false, ..self }
+        ExprCtx { aggs_ok: false, ..self }
     }
 }
 
