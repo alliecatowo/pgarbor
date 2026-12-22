@@ -18,7 +18,7 @@ use sqlparser::ast::{Expr, Ident, ObjectName};
 
 use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
-use super::ddl_policy::named_relation;
+use super::ddl_policy::{check_relation_database, named_relation};
 use super::expr::{bind_arg, bind_expr};
 use super::stored::{
     collect_dependencies, store_expr_as, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW,
@@ -123,7 +123,7 @@ fn cannot_have_triggers(name: &str, kind: &RelKind) -> PgError {
 /// PG `RangeVarCallbackForRenameTrigger`.
 fn relation_for_rename(b: &mut Binder, table: &ObjectName) -> Result<Oid> {
     let qn = b.qual(table)?;
-    check_database(b, &qn)?;
+    check_relation_database(b, &qn)?;
     let kind = match b.env.resolve_class(qn.schema.as_deref(), &qn.name)? {
         ClassRef::Relation(oid) => {
             let rel = relation(b.env, oid)?;
@@ -216,7 +216,7 @@ fn bind_create(b: &mut Binder, t: &CreateTrigger) -> Result<TriggerSpec> {
 /// The relation, or the kind of a relation that opens but is not stored as one (a sequence).
 fn trigger_target(b: &mut Binder, table: &ObjectName) -> Result<std::result::Result<Oid, RelKind>> {
     let qn = b.qual(table)?;
-    check_database(b, &qn)?;
+    check_relation_database(b, &qn)?;
     if let Some(ClassRef::Sequence(_)) = b.env.lookup_class(qn.schema.as_deref(), &qn.name)? {
         return Ok(Err(RelKind::Sequence));
     }

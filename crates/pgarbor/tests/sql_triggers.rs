@@ -314,3 +314,27 @@ fn referential_actions_fire_statement_triggers_once_per_query() {
     execute(&mut s, "DELETE FROM n");
     assert_eq!(log(&mut s), ["n BEFORE STATEMENT DELETE", "n AFTER STATEMENT DELETE"]);
 }
+
+#[test]
+fn a_relation_in_another_database_is_refused_even_with_if_exists() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(v int);
+        CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION note();
+        CREATE POLICY pol ON t USING (true)");
+    for (sql, name) in [
+        ("DROP TRIGGER tr ON other_db.public.t", "other_db.public.t"),
+        ("DROP TRIGGER IF EXISTS tr ON other_db.public.t", "other_db.public.t"),
+        ("DROP TRIGGER IF EXISTS tr ON other_db.nosch.nope", "other_db.nosch.nope"),
+        ("COMMENT ON TRIGGER tr ON other_db.public.t IS 'x'", "other_db.public.t"),
+        ("CREATE TRIGGER u BEFORE INSERT ON other_db.public.t EXECUTE FUNCTION note()", "other_db.public.t"),
+        ("ALTER TRIGGER tr ON other_db.public.t RENAME TO u", "other_db.public.t"),
+        ("DROP POLICY IF EXISTS pol ON other_db.public.t", "other_db.public.t"),
+        ("ALTER POLICY pol ON other_db.public.t USING (false)", "other_db.public.t"),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!(e.sqlstate.0, *b"0A000", "{sql}");
+        assert_eq!(e.message, format!("cross-database references are not implemented: \"{name}\""), "{sql}");
+    }
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(log(&mut s), ["t BEFORE ROW INSERT"]);
+}
