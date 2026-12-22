@@ -1905,6 +1905,18 @@ fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     } else if cx.word("ADD") {
         let cname = if cx.word("CONSTRAINT") { Some(cx.ident()?) } else { None };
+        if cx.word("NOT") {
+            cx.expect_word("NULL")?;
+            let not = cx.peek();
+            if cx.word("NOT") {
+                cx.expect_word("VALID")?;
+                let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "NOT NULL constraints cannot be marked NOT VALID");
+                e.position = cx.src.pos_of_span(not.span.clone());
+                return Err(e);
+            }
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterDomain { name, action: AlterDomainAction::AddNotNull { name: cname } });
+        }
         if !cx.word("CHECK") {
             // Other domain constraint forms exist in the grammar; PGArbor implements CHECK only.
             if cname.is_some() {

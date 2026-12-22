@@ -210,6 +210,8 @@ pub enum AlterDomainAction {
     SetDefault(sqlparser::ast::Expr),
     DropDefault,
     SetNotNull,
+    /// `ADD [CONSTRAINT name] NOT NULL`.
+    AddNotNull { name: Option<Ident> },
     DropNotNull,
     /// `ADD [CONSTRAINT n] CHECK (expr) [NOT VALID]`.
     AddCheck { name: Option<Ident>, expr: sqlparser::ast::Expr, not_valid: bool },
