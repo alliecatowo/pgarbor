@@ -597,6 +597,12 @@ impl<'a> CatalogTxn<'a> {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;
                     self.forget_extension_member(a)?;
+                    let holders: Vec<Extension> =
+                        self.snapshot()?.user_extensions().filter(|e| e.auto_dependents.contains(&a)).cloned().collect();
+                    for mut e in holders {
+                        e.auto_dependents.retain(|m| *m != a);
+                        self.put_ext(ExtObject::Extension(e))?;
+                    }
                     true
                 }
                 ObjClass::AccessMethod => self.drop_ext_object(a)?,
@@ -786,6 +792,7 @@ mod tests {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,

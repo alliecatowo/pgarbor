@@ -608,6 +608,7 @@ mod tests {
             predicate: None,
             constraint: None,
             method: pgarbor_catalog::model::IndexMethod::Btree,
+            exclusion: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
             options: Vec::new(),
         }
