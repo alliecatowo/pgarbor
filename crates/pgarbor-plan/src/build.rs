@@ -52,7 +52,7 @@ use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
 };
-use pgarbor_types::TypeId;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::agg;
 use crate::context::PlannerState;
@@ -98,7 +98,7 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
 pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     let with_rowid = rowid_range_indexes(sel, q);
     let mut plan = build_from_clause(st, sel, &with_rowid)?;
-    add_table_identity(&mut plan, sel)?;
+    add_table_identity(&mut plan, sel, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -152,13 +152,21 @@ fn select_exprs(sel: &BoundSelect) -> Vec<&BoundExpr> {
 
 /// Carry table identity through joins as a real slot, so outer joins null-extend it too.
 /// Whole-row references use the same slot to distinguish an absent tuple from an all-NULL tuple.
-fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect) -> Result<()> {
+/// Other row sources have no identity: where an outer join can null-extend one (`nullable`), a
+/// constant projected beside its columns stands in for it.
+fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect, nullable: bool) -> Result<()> {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
+            let rt = scan.rt_index;
             if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
+                let whole_row = |n: &BoundExpr| {
+                    matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == 0)
+                };
+                if nullable && rt != 0 && select_exprs(sel).into_iter().any(|e| e.any(&mut |n| whole_row(n))) {
+                    add_presence_marker(plan, rt);
+                }
                 return Ok(());
             }
-            let rt = scan.rt_index;
             let needed = select_exprs(sel).into_iter().any(|e| e.any(&mut |n| {
                 matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && matches!(c.attnum, 0 | -6))
             }));
@@ -171,14 +179,27 @@ fn add_table_identity(plan: &mut LogicalPlan, sel: &BoundSelect) -> Result<()> {
             }
         }
         LogicalNode::Join(j) => {
-            add_table_identity(&mut j.left, sel)?;
-            add_table_identity(&mut j.right, sel)?;
+            let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
+            let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
+            add_table_identity(&mut j.left, sel, left_nullable)?;
+            add_table_identity(&mut j.right, sel, right_nullable)?;
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Project a non-null constant under the identity column of range entry `rt`.
+fn add_presence_marker(plan: &mut LogicalPlan, rt: u32) {
+    let input = plan.clone();
+    let mut exprs = input.vars.clone();
+    exprs.push(BoundExpr::constant(Datum::Oid(1), TypeId::OID));
+    plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
+    plan.out.push(OutCol { name: "tableoid".into(), ty: TypeId::OID });
+    let n_visible = exprs.len();
+    plan.node = LogicalNode::Project(Box::new(LogicalProject { input, exprs, n_visible, has_srf: false }));
 }
 
 /// Copy of `sel` whose target list, HAVING and window expressions are constant-folded.
