@@ -88,3 +88,26 @@ fn cycling_sequence_advanced_equally_on_both_sides_is_a_conflict() {
     assert!(!report.applied);
     assert_eq!(report.conflicts, vec!["cycling sequence public.seq advanced on both sides".to_string()]);
 }
+
+#[test]
+fn rows_referring_to_each_other_are_deleted_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(a int, b int, peer_a int, peer_b int, PRIMARY KEY (a, b), \
+        FOREIGN KEY (peer_a, peer_b) REFERENCES t(a, b)); \
+        CREATE TABLE x(id int PRIMARY KEY, y_id int); CREATE TABLE y(id int PRIMARY KEY, x_id int REFERENCES x(id)); \
+        INSERT INTO t VALUES (1,1,2,2), (2,2,1,1), (3,3,NULL,NULL); \
+        INSERT INTO x VALUES (1,1); INSERT INTO y VALUES (1,1); \
+        ALTER TABLE x ADD FOREIGN KEY (y_id) REFERENCES y(id)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "DELETE FROM t WHERE a < 3; \
+        WITH gone AS (DELETE FROM x RETURNING id), other AS (DELETE FROM y RETURNING id) SELECT count(*) FROM gone");
+    for dry_run in [true, false] {
+        let report = db.apply_branch("feat", dry_run).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(report.deleted, 4);
+    }
+    assert_eq!(rows(&mut main, "SELECT a FROM t"), vec![vec![Datum::Int4(3)]]);
+    assert_eq!(rows(&mut main, "SELECT (SELECT count(*) FROM x) + (SELECT count(*) FROM y)"), vec![vec![Datum::Int8(0)]]);
+}

@@ -563,14 +563,28 @@ fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
     format!("INSERT INTO {} ({}){overriding} VALUES {}", t.table.sql, columns.join(", "), values.join(", "))
 }
 
+/// The condition selecting the parent's row of a change by its primary key.
+fn matching(shape: &Shape, change: &RowChange) -> String {
+    let terms: Vec<String> = shape.key.iter().zip(&change.key_values)
+        .filter_map(|(&i, v)| shape.columns.get(i).map(|c| format!("{c} = {}", literal(v)))).collect();
+    terms.join(" AND ")
+}
+
+/// OR of the conditions, nested as a balanced tree so that many rows do not nest deeply.
+fn any_of(conditions: &[String]) -> String {
+    match conditions {
+        [one] => format!("({one})"),
+        _ => {
+            let (left, right) = conditions.split_at(conditions.len() / 2);
+            format!("({} OR {})", any_of(left), any_of(right))
+        }
+    }
+}
+
 /// One UPDATE or DELETE carrying a change to the parent.
 fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
     let columns = &t.shape.columns;
-    let matching = || {
-        let terms: Vec<String> = t.shape.key.iter().zip(&change.key_values)
-            .filter_map(|(&i, v)| columns.get(i).map(|c| format!("{c} = {}", literal(v)))).collect();
-        terms.join(" AND ")
-    };
+    let matching = || matching(&t.shape, change);
     match (&change.before, &change.after) {
         (_, None) => Ok(format!("DELETE FROM ONLY {} WHERE {}", t.table.sql, matching())),
         (None, Some(row)) => Ok(insert_statement(t, &[row])),
@@ -586,9 +600,47 @@ fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
     }
 }
 
+/// One statement of the replay, with what it takes to run it together with others.
+struct Pending<'a> {
+    sql: String,
+    table: &'a TableChanges,
+    /// The change of a row the parent already has; `None` for inserted rows.
+    old: Option<&'a RowChange>,
+}
+
+/// Run one statement under a savepoint. The inner error is an integrity constraint violation
+/// (class 23), after which the transaction is as it was before the statement.
+fn attempt(target: &mut Session, sql: &str) -> Result<std::result::Result<(), PgError>> {
+    target.simple_query("SAVEPOINT pgarbor_apply")?;
+    let outcome = match target.simple_query(sql) {
+        Ok(_) => Ok(()),
+        Err(e) if e.sqlstate.0.starts_with(b"23") => {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_apply")?;
+            Err(e)
+        }
+        Err(e) => return Err(e),
+    };
+    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
+    Ok(outcome)
+}
+
+/// A single statement deleting the old rows of `pending`, so that constraints checked at the end
+/// of a statement see all of them gone, as for rows referring to each other.
+fn delete_together(pending: &[&Pending]) -> Option<String> {
+    let mut keys: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+    for p in pending {
+        let Some(change) = p.old else { continue };
+        keys.entry(p.table.table.oid).or_insert_with(|| (p.table, Vec::new())).1.push(matching(&p.table.shape, change));
+    }
+    let deletes: Vec<String> = keys.values().enumerate().map(|(n, (t, rows))| {
+        format!("d{n} AS (DELETE FROM ONLY {} WHERE {} RETURNING 1)", t.table.sql, any_of(rows))
+    }).collect();
+    (!deletes.is_empty()).then(|| format!("WITH {} SELECT count(*) FROM d0", deletes.join(", ")))
+}
+
 /// Run all row changes, deletes first. A statement that violates a constraint is retried after the
-/// others, so that rows referring to each other can go in any order; the error is reported when a
-/// whole pass makes no progress.
+/// others, so that rows referring to each other can go in any order. When a whole pass makes no
+/// progress, the remaining deletes run as one statement; if that fails too, the error is reported.
 fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
     let mut pending = Vec::new();
     let order: [fn(&RowChange) -> bool; 2] =
@@ -596,7 +648,7 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(statement(t, change)?);
+                pending.push(Pending { sql: statement(t, change)?, table: t, old: Some(change) });
                 if pass == 0 { report.deleted += 1; } else { report.updated += 1; }
             }
         }
@@ -604,36 +656,36 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for t in changed {
         let inserted: Vec<_> = t.changes.iter().filter(|c| c.before.is_none()).filter_map(|c| c.after.as_ref()).collect();
         report.inserted += inserted.len() as u64;
+        let insert = |sql| Pending { sql, table: t, old: None };
         if t.shape.writable.iter().any(|w| *w) {
             if !inserted.is_empty() {
-                pending.push(insert_statement(t, &inserted));
+                pending.push(insert(insert_statement(t, &inserted)));
             }
         } else {
-            pending.extend(inserted.iter().map(|row| insert_statement(t, &[*row])));
+            pending.extend(inserted.iter().map(|row| insert(insert_statement(t, &[*row]))));
         }
     }
     while !pending.is_empty() {
         let before = pending.len();
         let mut failed = Vec::new();
         let mut first_error = None;
-        for sql in pending {
-            target.simple_query("SAVEPOINT pgarbor_apply")?;
-            match target.simple_query(&sql) {
-                Ok(_) => {
-                    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
-                }
-                // Class 23: integrity constraint violation.
-                Err(e) if e.sqlstate.0.starts_with(b"23") => {
-                    target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_apply")?;
-                    target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
-                    first_error.get_or_insert(e);
-                    failed.push(sql);
-                }
-                Err(e) => return Err(e),
+        for p in pending {
+            if let Err(e) = attempt(target, &p.sql)? {
+                first_error.get_or_insert(e);
+                failed.push(p);
             }
         }
         if failed.len() == before {
-            return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            let deletes: Vec<&Pending> =
+                failed.iter().filter(|p| p.old.is_some_and(|c| c.after.is_none())).collect();
+            let together = match delete_together(&deletes) {
+                Some(sql) => attempt(target, &sql)?.is_ok(),
+                None => false,
+            };
+            if !together {
+                return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            }
+            failed.retain(|p| p.old.is_none_or(|c| c.after.is_some()));
         }
         pending = failed;
     }
