@@ -65,3 +65,14 @@ fn format_width_stops_at_the_string_buffer_limit() {
         Some("Cannot enlarge string buffer containing 3 bytes by 1999999999 more bytes.")
     );
 }
+
+#[test]
+fn length_coercion_functions_check_a_directly_passed_typmod() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    let error = s.simple_query("SELECT pg_catalog.\"timestamp\"('2024-01-01'::timestamp, 7)").expect_err("precision");
+    assert_eq!(error.sqlstate.code(), "22023");
+    assert_eq!(error.message, "timestamp(7) precision must be between 0 and 6");
+    let sql = "SELECT \"bit\"(B'0101', 0, false)::text, varbit(B'0101', 0, false)::text, \"bit\"(B'0101', -1, true)::text";
+    assert_eq!(row(&mut s, sql), ["0101"; 3].map(|v| Datum::Text(v.into())));
+}

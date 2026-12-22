@@ -422,6 +422,10 @@ fn bit_scale(args: &[Datum], oid: pgarbor_common::Oid) -> Result<Datum> {
     let [value, Datum::Int4(width), Datum::Bool(explicit)] = args else {
         return Err(PgError::internal("invalid bit coercion arguments"));
     };
+    // A length that is not positive leaves the value alone; only a direct call can pass one.
+    if *width <= 0 {
+        return Ok(value.clone());
+    }
     coerce_bits(TypeId::new(oid, *width), value.clone(), *explicit)
 }
 
