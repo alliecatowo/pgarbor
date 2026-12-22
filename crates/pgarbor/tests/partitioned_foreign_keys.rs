@@ -339,3 +339,21 @@ fn detach_looks_for_departed_keys_in_a_complete_index() {
         INSERT INTO p VALUES (1); INSERT INTO r VALUES (1)");
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", "removing partition \"c1\" violates foreign key constraint \"r_id_fkey_1\"");
 }
+
+#[test]
+fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY);
+        CREATE TABLE p(a int REFERENCES r, b int) PARTITION BY LIST (b);
+        CREATE TABLE c1(a int, b int, CONSTRAINT own FOREIGN KEY (a) REFERENCES r) PARTITION BY LIST (b);
+        CREATE TABLE c11 PARTITION OF c1 FOR VALUES IN (1);
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1)");
+    let row = |name: &str, table: &str| vec![Datum::text(name), Datum::text(table)];
+    assert_eq!(
+        rows(s, "SELECT conname::text, conrelid::regclass::text FROM pg_constraint
+            WHERE contype = 'f' ORDER BY 2"),
+        vec![row("own", "c1"), row("own", "c11"), row("p_a_fkey", "p")]
+    );
+}

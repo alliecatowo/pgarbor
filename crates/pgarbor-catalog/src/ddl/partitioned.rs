@@ -451,7 +451,14 @@ impl<'a> CatalogTxn<'a> {
                         && f.delete_set_columns == fk.delete_set_columns
                 })
         };
-        let existing = if creating { None } else { self.data().constraints.values().find(|c| same(c)).cloned() };
+        // Below an adopted constraint the partitions already hold rows derived from it.
+        let linked =
+            self.data().constraints.values().find(|c| c.table == partition && c.parent == key.oid).cloned();
+        let existing = match linked {
+            Some(linked) => Some(linked),
+            None if creating => None,
+            None => self.data().constraints.values().find(|c| same(c)).cloned(),
+        };
         let oid = match existing {
             Some(old) => {
                 self.update_constraint(old.oid, |c| {
