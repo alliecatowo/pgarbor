@@ -263,3 +263,36 @@ fn a_row_merge_or_update_moves_to_another_partition_meets_only_the_update_policy
     execute(&mut s, &merge("part = 2"));
     assert_eq!(count(&mut s, "SELECT part FROM t"), Datum::Int4(2));
 }
+
+// PG `ExecUpdateAct`: a row that leaves its partition is checked only after the destination's
+// BEFORE INSERT triggers, which may make it pass.
+#[test]
+fn a_moved_row_is_checked_after_the_destinations_trigger() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(k int, approved bool) PARTITION BY LIST (k)",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1)",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2)",
+        "CREATE TABLE t3 PARTITION OF t FOR VALUES IN (3)",
+        "INSERT INTO t VALUES (1, false)",
+        "CREATE FUNCTION approve() RETURNS trigger LANGUAGE plpgsql AS 'begin new.approved := true; return new; end'",
+        "CREATE TRIGGER a BEFORE INSERT ON t2 FOR EACH ROW EXECUTE FUNCTION approve()",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE t1 ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON t FOR SELECT USING (true)",
+        "CREATE POLICY w ON t FOR UPDATE USING (true) WITH CHECK (approved)",
+        "CREATE POLICY s1 ON t1 FOR SELECT USING (true)",
+        "CREATE POLICY w1 ON t1 FOR UPDATE USING (true) WITH CHECK (approved)",
+        "GRANT ALL ON t, t1 TO u",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(error(&mut s, "UPDATE t SET k = 3"), ("42501".into(), NEW_ROW.into()));
+    // Without a destination to move to, the partition constraint is the error.
+    let constraint = "new row for relation \"t1\" violates partition constraint";
+    assert_eq!(error(&mut s, "UPDATE t1 SET k = 2"), ("23514".into(), constraint.into()));
+    assert_eq!(rows(&mut s, "UPDATE t SET k = 2 RETURNING k, approved"), [[Datum::Int4(2), Datum::Bool(true)]]);
+}

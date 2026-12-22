@@ -129,8 +129,8 @@ pub(crate) fn update_or_move(
     let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
     let Some(new) = new else { return Ok(None) };
     if partition::is_partition(&*ex.cx, mtd.oid)? && !partition::check_partition_constraint(ex, mtd, &new)? {
-        // PG checks the UPDATE policies before the partition constraint.
-        crate::constraints::check_rls_wco(ex, mtd, &new, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
+        // PG `ExecUpdateAct` leaves the UPDATE policies to the insert at the destination, whose
+        // BEFORE INSERT triggers may still change the row.
         if td.kind != RelKind::PartitionedTable {
             return Err(partition::partition_constraint_error(ex, mtd, &new));
         }
@@ -144,7 +144,7 @@ pub(crate) fn update_or_move(
         let routed = partition::convert_row(mtd, &root, &new);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
-        // Checks the UPDATE policies again: a BEFORE INSERT trigger may have changed the row.
+        // Checks the UPDATE policies.
         dml_insert::insert_moved_row(ex, &leaf, &leaf_row)?;
         crate::fk::queue_moved_actions(ex, td, mtd, &leaf, old, &leaf_row)?;
         return Ok(Some((Some(leaf), leaf_row)));
