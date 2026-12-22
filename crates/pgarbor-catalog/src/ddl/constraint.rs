@@ -616,6 +616,8 @@ impl<'a> CatalogTxn<'a> {
             concurrently: false,
             only: false,
         };
+        // The trigger of a deferrable key follows its constraint, also in OID.
+        let triggers = if spec.deferrable { vec![self.new_oid()?] } else { Vec::new() };
         let index = match existing {
             None => self.create_index_internal(&ispec, Some(coid), primary, !spec.deferrable)?,
             Some(index) => {
@@ -636,7 +638,7 @@ impl<'a> CatalogTxn<'a> {
             }
         };
 
-        let mut con = Constraint {
+        let con = Constraint {
             oid: coid,
             name,
             namespace: rel.namespace,
@@ -657,9 +659,8 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: None,
             parent: 0,
-            triggers: Vec::new(),
+            triggers,
         };
-        con.triggers = self.trigger_oids(&con)?;
         self.put(CatalogObject::Constraint(con))?;
         if existing.is_none() {
             self.con_record_index_created(index);

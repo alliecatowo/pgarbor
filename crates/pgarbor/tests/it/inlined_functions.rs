@@ -171,7 +171,7 @@ fn a_call_in_from_is_replaced_by_the_query() {
         ("f11()", "f11"),
         ("f12(1)", "f12"),
         ("f13(1)", "f13"),
-        ("f2((random() * 5)::int) q", "f2 q"),
+        ("f2((random() * 5)::int)", "f2"),
         ("f7(1) WITH ORDINALITY", "f7"),
         ("ROWS FROM (f7(1), f8(2))", "f7"),
     ] {

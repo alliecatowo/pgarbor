@@ -1165,6 +1165,15 @@ fn scanned(node: &PlanNode) -> Option<(u32, u32)> {
     node.vars.iter().filter(|_| leaf).find_map(of_column)
 }
 
+/// The name a scan of a WITH query goes by.
+fn cte_alias(node: &mut PlanNode) -> Option<&mut String> {
+    match &mut node.kind {
+        NodeKind::CteScan(c) => Some(&mut c.alias),
+        NodeKind::WorkTableScan(w) => Some(&mut w.alias),
+        _ => None,
+    }
+}
+
 fn scanned_table(node: &mut PlanNode) -> Option<&mut TableRef> {
     match &mut node.kind {
         NodeKind::SeqScan(s) => Some(&mut s.table),
@@ -1241,6 +1250,8 @@ fn name_scans(st: &mut PlannerState<'_>, root: &mut PlanNode) {
         let Some((_, old, new)) = renamed.iter().find(|(k, ..)| *k == key) else { return };
         if let Some(table) = scanned_table(node).filter(|t| t.alias == *old) {
             table.alias.clone_from(new);
+        } else if let Some(alias) = cte_alias(node).filter(|a| *a == old) {
+            alias.clone_from(new);
         }
     });
 }

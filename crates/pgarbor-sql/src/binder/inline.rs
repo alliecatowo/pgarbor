@@ -154,7 +154,8 @@ fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
     let mut seen = vec![false; params];
     body.walk(&mut |e| {
         strict &= match &e.kind {
-            ExprKind::Param(_) | ExprKind::Const(_) => true,
+            // PostgreSQL does not count `CURRENT_DATE` and its like among the calls that are not strict.
+            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::SqlValue(_) => true,
             ExprKind::Cast(c) => c.plan.steps.iter().all(|step| match step {
                 CastStep::Func { proc, .. } => builtin_proc(*proc).is_some_and(|p| p.strict),
                 _ => true,
