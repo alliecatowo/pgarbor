@@ -5146,23 +5146,27 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
-/// `JOIN ... USING (cols) AS alias` (PG 14 `join_using_alias`): the alias names the merged USING columns.
-/// sqlparser's `JoinConstraint::Using` cannot carry it and the binder has no merged-column alias scope yet
-/// (lease SQL-18), so it is 0A000 at the `AS` instead of a syntax error. Only a plain column-name list
-/// matches, so `MERGE ... USING (SELECT ..) AS s` and `DELETE .. USING` are untouched.
-fn reject_using_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    for i in 0..toks.len() {
-        if bare_word(&toks[i].token).as_deref() != Some("USING") {
+/// Qualifier of the extra `USING` list entry that carries a join alias (no user identifier can hold
+/// a NUL-free control character written this way by accident).
+pub(crate) const USING_ALIAS_MARKER: &str = "\u{1}using_alias";
+
+/// `JOIN ... USING (cols) AS alias` (PG 14 `join_using_alias`), which sqlparser cannot carry. Only a
+/// plain column-name list matches, so `MERGE ... USING (SELECT ..) AS s` is untouched.
+fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut i = 0;
+    while i < toks.len() {
+        i += 1;
+        if bare_word(&toks[i - 1].token).as_deref() != Some("USING") {
             continue;
         }
-        let Some(open) = next_significant(toks, i + 1) else { continue };
+        let Some(open) = next_significant(&toks, i) else { continue };
         if !matches!(toks[open].token, Token::LParen) {
             continue;
         }
         let mut k = open + 1;
         let mut names = 0;
         let close = loop {
-            let Some(w) = next_significant(toks, k) else { break None };
+            let Some(w) = next_significant(&toks, k) else { break None };
             if !matches!(toks[w].token, Token::Word(_)) {
                 break None;
             }
@@ -5170,7 +5174,7 @@ fn reject_using_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 break None;
             }
             names += 1;
-            let Some(sep) = next_significant(toks, w + 1) else { break None };
+            let Some(sep) = next_significant(&toks, w + 1) else { break None };
             match toks[sep].token {
                 Token::Comma => k = sep + 1,
                 Token::RParen => break Some(sep),
@@ -5178,21 +5182,30 @@ fn reject_using_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         };
         let Some(close) = close else { continue };
-        let Some(as_at) = next_significant(toks, close + 1) else { continue };
+        let Some(as_at) = next_significant(&toks, close + 1) else { continue };
         if bare_word(&toks[as_at].token).as_deref() != Some("AS") {
             continue;
         }
-        let Some(alias) = next_significant(toks, as_at + 1) else { continue };
+        let Some(alias) = next_significant(&toks, as_at + 1) else { continue };
         if !matches!(toks[alias].token, Token::Word(_)) {
             continue;
         }
-        let err = PgError::unimplemented("SQL-01", "JOIN USING with a join alias");
-        return Err(match src.char_pos(toks[as_at].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
+        // `(a, b) AS x` becomes `(a, b, "<marker>".x)`; the binder takes the entry back out.
+        let (as_span, close_span) = (toks[as_at].span, toks[close].span);
+        let mut name = toks[alias].clone();
+        if let Token::Word(word) = &mut name.token {
+            word.keyword = Keyword::NoKeyword;
+        }
+        let entry = [
+            TokenWithSpan::new(Token::Comma, close_span),
+            TokenWithSpan::new(Token::make_word(USING_ALIAS_MARKER, Some('"')), close_span),
+            TokenWithSpan::new(Token::Period, as_span),
+            name,
+            TokenWithSpan::new(Token::RParen, close_span),
+        ];
+        toks.splice(close..=alias, entry);
     }
-    Ok(())
+    toks
 }
 
 /// `WHERE CURRENT OF cursor` (UPDATE or DELETE positioned on a cursor) is PostgreSQL grammar that
@@ -5777,7 +5790,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
-    reject_using_alias(&toks, src)?;
+    let toks = mark_using_alias(toks);
     reject_cte_search_cycle(&toks, src)?;
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
@@ -6673,9 +6686,8 @@ mod tests {
     }
 
     #[test]
-    fn join_using_alias_is_leased_unsupported() {
-        let e = parse("select * from a join b using (i) as x").err().expect("unsupported");
-        assert_eq!(e.sqlstate.code(), "0A000");
+    fn join_using_alias_parses() {
+        assert_eq!(parse("select * from a join b using (i) as x where x.i = 1").expect("parses").len(), 1);
     }
 
     #[test]
