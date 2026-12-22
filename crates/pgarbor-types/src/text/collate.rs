@@ -153,6 +153,31 @@ impl TextCollation {
         })
     }
 
+    /// `u_strToTitle` of ASCII letters, digits and white space, where the words are the runs without white
+    /// space.
+    pub fn title_ascii(&self, s: &str) -> String {
+        let dotless = self.dotless_i();
+        let dutch = self.icu.language == "nl";
+        let mut out = String::with_capacity(s.len());
+        let mut in_word = false;
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            let starts = !in_word;
+            in_word = c.is_ascii_alphanumeric();
+            match c {
+                'i' if starts && dotless => out.push('\u{130}'),
+                'I' if !starts && dotless => out.push('\u{131}'),
+                _ if starts => out.push(c.to_ascii_uppercase()),
+                _ => out.push(c.to_ascii_lowercase()),
+            }
+            // Dutch writes the digraph IJ as one letter.
+            if starts && dutch && matches!(c, 'i' | 'I') && chars.next_if(|next| matches!(next, 'j' | 'J')).is_some() {
+                out.push('J');
+            }
+        }
+        out
+    }
+
     /// `u_strFoldCase`: full case folding, given the simple one.
     pub fn fold(&self, s: &str, simple: fn(char) -> char) -> String {
         let mut out = String::with_capacity(s.len());
