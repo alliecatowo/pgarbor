@@ -97,7 +97,7 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
         None => {
             // No location suffix: `Expected: ..., found: EOF` (sqlparser's EOF_TOKEN has no span).
             return if msg.starts_with("Expected: ") && msg.contains(", found: EOF") {
-                diag::syntax_error_eof(src.end_pos())
+                eof_problem(tokens, src)
             } else {
                 diag::syntax("syntax error", None)
             };
@@ -108,6 +108,18 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
         Some(t) => token_problem(t, src),
         // No token starts here: fall back to the character at the location (EOF when past the text).
         None => error_at_location(loc, src),
+    }
+}
+
+/// An error found at the chunk's EOF. When the chunk was closed by `;`, stage_statement gives the EOF
+/// that `;`'s span (zero-width otherwise), so the error is `at or near ";"`; a statement with no `;`
+/// ends at end of input.
+fn eof_problem(tokens: &[TokenWithSpan], src: &SourceMap) -> PgError {
+    match tokens.last() {
+        Some(eof) if matches!(eof.token, Token::EOF) && eof.span.start != eof.span.end => {
+            diag::syntax_error_near(token_source(src, eof), src.char_pos(eof.span.start))
+        }
+        _ => diag::syntax_error_eof(src.end_pos()),
     }
 }
 
