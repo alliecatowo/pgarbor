@@ -186,6 +186,7 @@ fn cartesian(lists: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
 /// Values of one equality column in index order. `Ok(None)` = no row can match (a NULL value).
 fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Option<Vec<Datum>>> {
     match eq {
+        KeyEq::IsNull => Ok(Some(vec![Datum::Null])),
         KeyEq::Value(e) => {
             let v = eval(ex, e, &[])?;
             if matches!(v, Datum::Null) {

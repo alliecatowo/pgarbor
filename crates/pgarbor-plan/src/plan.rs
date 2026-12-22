@@ -396,6 +396,8 @@ pub enum KeyEq {
     /// `key = ANY (array)`: the array-valued expression yields values; the scan visits the sorted,
     /// de-duplicated non-NULL elements in key order (reverse for backward scans).
     AnyOf(BoundExpr),
+    /// `key IS NULL`: the NULL entries of the key.
+    IsNull,
 }
 
 /// One end of a range condition on a key column: `(value, inclusive)`.
