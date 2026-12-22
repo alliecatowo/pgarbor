@@ -1,27 +1,40 @@
-//! Indexes and PRIMARY KEY / UNIQUE constraints of partitioned tables (PostgreSQL `DefineIndex`
+//! Indexes and PRIMARY KEY / UNIQUE / EXCLUDE constraints of partitioned tables (PostgreSQL `DefineIndex`
 //! recursion and `AttachPartitionEnsureIndexes`): the index on a partitioned table has no storage,
 //! every partition carries a matching index linked to it by `Index::parent` (and, when a
 //! constraint owns it, a matching constraint linked by `Constraint::parent`).
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::catalog_data::builtin_operator;
 
 use crate::ddl::inherit::remap_expr;
 use crate::ddl::spec::FollowUp;
+use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, ObjectAddress, RelKind, Relation, StoredExpr};
+use crate::index_am;
+use crate::model::{
+    CatalogObject, Constraint, ConstraintKind, Index, IndexMethod, ObjectAddress, RelKind, Relation, StoredExpr,
+};
 use crate::naming;
 use crate::partition;
 use crate::txn::CatalogTxn;
 
 impl<'a> CatalogTxn<'a> {
-    /// A unique index of a partitioned table must include every partition key column.
-    pub(crate) fn check_partitioned_unique(&self, rel: &Relation, index: &Index) -> Result<()> {
+    /// A unique or exclusion index of a partitioned table must compare every partition key column
+    /// for equality, under the partition key's own collation and equality operator: only then can
+    /// two conflicting rows never be in different partitions.
+    pub(crate) fn check_partitioned_unique(&mut self, rel: &Relation, index: &Index) -> Result<()> {
         let Some(key) = &rel.partition_key else { return Ok(()) };
-        if !index.unique {
+        if !index.unique && !index.exclusion {
             return Ok(());
         }
-        let what = if index.primary { "PRIMARY KEY" } else { "UNIQUE" };
-        let key_columns = index.keys.iter().take(usize::from(index.n_key_columns));
+        let env = self.env()?;
+        let what = match (index.primary, index.unique) {
+            (true, _) => "PRIMARY KEY",
+            (false, true) => "UNIQUE",
+            (false, false) => "EXCLUDE",
+        };
+        let exclusion_ops = self.exclusion_operators(index);
+        let key_method = if key.strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
         for attnum in &key.columns {
             if *attnum == 0 {
                 return Err(PgError::new(
@@ -30,19 +43,75 @@ impl<'a> CatalogTxn<'a> {
                 )
                 .with_detail(format!("{what} constraints cannot be used when partition keys include expressions.")));
             }
-            if !key_columns.clone().any(|k| k.column == Some(*attnum)) {
-                let column = rel.column(*attnum).map(|c| c.name.clone()).unwrap_or_default();
+            let column = rel.column(*attnum).ok_or_else(|| errors::cache_lookup_failed("attribute", rel.oid))?;
+            let key_class = index_am::default_opclass(&env, column.type_id.oid, key_method);
+            let key_equality = key_class.and_then(|c| index_am::equality_operator(&env, c));
+            let mut found = false;
+            for (i, k) in index.key_columns().iter().enumerate() {
+                if k.column != Some(*attnum) || k.collation != column.collation {
+                    continue;
+                }
+                let operator = if index.exclusion {
+                    exclusion_ops.get(i).copied()
+                } else {
+                    index_am::equality_operator(&env, k.opclass)
+                };
+                if operator.is_some() && operator == key_equality {
+                    found = true;
+                    break;
+                }
+                if index.exclusion {
+                    let name = operator.and_then(builtin_operator).map(|o| o.name).unwrap_or("?");
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!(
+                            "cannot match partition key to index on column \"{}\" using non-equal operator \"{name}\"",
+                            column.name
+                        ),
+                    ));
+                }
+            }
+            if !found {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "unique constraint on partitioned table must include all partitioning columns",
                 )
                 .with_detail(format!(
-                    "{what} constraint on table \"{}\" lacks column \"{column}\" which is part of the partition key.",
-                    rel.name
+                    "{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.",
+                    rel.name, column.name
                 )));
             }
         }
         Ok(())
+    }
+
+    /// The operator of every key of an exclusion index; empty for any other index.
+    fn exclusion_operators(&self, index: &Index) -> Vec<Oid> {
+        let con = index.constraint.filter(|_| index.exclusion).and_then(|c| self.data().constraints.get(&c));
+        con.map(|c| c.exclusion_ops.clone()).unwrap_or_default()
+    }
+
+    /// PG `CompareIndexInfo`: `a` and `b`, indexes of one table, enforce and answer the same thing.
+    /// Key order (`DESC`, `NULLS FIRST`), storage parameters, deferrability and the names of index
+    /// columns make no difference.
+    fn same_index_definition(&self, env: &CatalogEnv, a: &Index, b: &Index) -> bool {
+        let key_columns = usize::from(a.n_key_columns);
+        a.method == b.method
+            && a.unique == b.unique
+            && a.nulls_not_distinct == b.nulls_not_distinct
+            && a.n_key_columns == b.n_key_columns
+            && a.keys.len() == b.keys.len()
+            && a.keys.iter().zip(&b.keys).enumerate().all(|(i, (x, y))| {
+                let compared = i < key_columns;
+                x.column == y.column
+                    && x.expr == y.expr
+                    && (!compared
+                        || x.collation == y.collation
+                            && index_am::opclass_family(env, x.opclass) == index_am::opclass_family(env, y.opclass))
+            })
+            && a.predicate == b.predicate
+            && a.exclusion == b.exclusion
+            && self.exclusion_operators(a) == self.exclusion_operators(b)
     }
 
     /// After `index` was created on a table: if that table is partitioned, validate the index and
@@ -56,10 +125,33 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.check_partitioned_unique(rel, idx)?;
+        let mut valid = true;
         for (child, _) in partition::partitions_of(&snap, table)? {
-            self.clone_index_to_partition(index, child, false)?;
+            valid &= self.clone_index_to_partition(index, child, false)?;
+        }
+        if !valid {
+            self.mark_index_invalid(index)?;
         }
         Ok(())
+    }
+
+    fn mark_index_invalid(&mut self, index: Oid) -> Result<()> {
+        self.update_index(index, |i| {
+            i.valid = false;
+            Ok(())
+        })
+    }
+
+    /// `ONLY` a partitioned table: no partition gets the index, so it is invalid if there are any.
+    pub(crate) fn leave_index_unpropagated(&mut self, index: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let idx = snap.index(index).ok_or_else(|| errors::cache_lookup_failed("index", index))?;
+        let rel = snap.relation(idx.table).ok_or_else(|| errors::cache_lookup_failed("relation", idx.table))?;
+        self.check_partitioned_unique(rel, idx)?;
+        if partition::partitions_of(&snap, idx.table)?.is_empty() {
+            return Ok(());
+        }
+        self.mark_index_invalid(index)
     }
 
     /// Give a newly created partition a counterpart of every index of its parent.
@@ -75,7 +167,8 @@ impl<'a> CatalogTxn<'a> {
 
     /// Adopt an equivalent index of `child` as the partition of `parent_index`, or create one.
     /// `new_table` marks a partition created by this statement (empty: nothing to build).
-    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<()> {
+    /// Returns whether the partition's index is valid.
+    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<bool> {
         let snap = self.snapshot()?;
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
@@ -110,28 +203,20 @@ impl<'a> CatalogTxn<'a> {
             *p = remap(p);
         }
 
+        let env = self.env()?;
         let existing = self
             .data()
             .indexes
             .values()
             .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index)
-            .filter(|i| {
-                i.method == wanted.method
-                    && i.keys == wanted.keys
-                    && i.n_key_columns == wanted.n_key_columns
-                    && i.unique == wanted.unique
-                    && i.nulls_not_distinct == wanted.nulls_not_distinct
-                    && i.predicate == wanted.predicate
-                    && i.immediate == wanted.immediate
-                    && i.valid
-            })
+            .filter(|i| self.same_index_definition(&env, i, &wanted))
             .filter(|i| {
                 let kind = i.constraint.and_then(|c| self.data().constraints.get(&c)).map(|c| c.kind);
                 pcon.as_ref().is_none_or(|p| kind == Some(p.kind))
             })
-            .map(|i| (i.oid, i.constraint))
+            .map(|i| (i.oid, i.constraint, i.valid))
             .min();
-        if let Some((oid, constraint)) = existing {
+        if let Some((oid, constraint, valid)) = existing {
             self.update_index(oid, |i| {
                 i.parent = parent_index;
                 Ok(())
@@ -145,28 +230,28 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })?;
             }
-            return self.propagate_index(oid);
+            // An adopted index of a partitioned partition already has its own partitions, or is invalid.
+            return Ok(valid);
         }
 
         let primary = wanted.primary;
         if primary && self.data().constraints.values().any(|c| c.table == child && c.kind == ConstraintKind::PrimaryKey) {
             return Err(errors::multiple_primary_keys(&crel.name));
         }
+        // The index columns keep the parent's names, even if the table's column was renamed since.
         let names: Vec<String> = wanted.keys.iter().map(|k| k.name.clone()).collect();
-        wanted.name = naming::choose_index_name(
-            &snap,
-            crel.namespace,
-            &crel.name,
-            &names,
-            primary,
-            pcon.is_some() && !primary,
-            &[],
-        )?;
+        wanted.name = if wanted.exclusion {
+            naming::choose_exclusion_name(&snap, crel.namespace, &crel.name, &names)
+        } else {
+            let unique_constraint = pcon.is_some() && !primary;
+            naming::choose_index_name(&snap, crel.namespace, &crel.name, &names, primary, unique_constraint, &[])?
+        };
         wanted.oid = self.new_oid()?;
         wanted.namespace = crel.namespace;
         wanted.owner = crel.owner;
         wanted.persistence = crel.persistence;
         wanted.parent = parent_index;
+        wanted.valid = true;
         wanted.clustered = false;
         wanted.replident = false;
 
@@ -190,6 +275,7 @@ impl<'a> CatalogTxn<'a> {
                 parent: p.oid,
                 is_local: false,
                 inh_count: 1,
+                no_inherit: false,
                 ..p.clone()
             });
         }
@@ -202,12 +288,13 @@ impl<'a> CatalogTxn<'a> {
             self.record_created(ObjectAddress::constraint(oid));
         }
         if crel.kind == RelKind::PartitionedTable {
-            return self.propagate_index(index);
+            self.propagate_index(index)?;
+            return Ok(self.data().indexes.get(&index).is_some_and(|i| i.valid));
         }
         if !new_table {
             self.follow_up(FollowUp::BuildIndex { index, table: child });
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The NOT NULL a primary key added to a partitioned table puts on a partition's column.

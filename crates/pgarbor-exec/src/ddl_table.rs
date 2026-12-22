@@ -131,51 +131,34 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         }
         _ => {}
     }
-    // Foreign keys of a partitioned table apply to its partitions without per-partition rows.
-    let partitioned_fk = rel.kind == RelKind::PartitionedTable
-        && match cmd {
+    // Foreign keys of a partitioned table apply to its partitions without per-partition rows, and
+    // plain inheritance children have foreign keys of their own: ALTER CONSTRAINT never recurses.
+    if only && rel.kind == RelKind::PartitionedTable {
+        match cmd {
             AlterTableCmd::AddConstraint(spec) => {
                 if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
-                    if only {
-                        let referenced = snap.relation(*ref_table).unwrap_or(rel);
-                        return Err(PgError::new(
-                            pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
-                            format!(
-                                "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
-                                rel.name, referenced.name
-                            ),
-                        ));
-                    }
+                    let referenced = snap.relation(*ref_table).unwrap_or(rel);
+                    return Err(PgError::new(
+                        pgarbor_common::SqlState::WRONG_OBJECT_TYPE,
+                        format!(
+                            "cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"",
+                            rel.name, referenced.name
+                        ),
+                    ));
                 }
-                false
             }
-            AlterTableCmd::AlterConstraint { name, .. } => snap
-                .constraints_of(table)
-                .iter()
-                .any(|c| &c.name == name && c.kind == ConstraintKind::ForeignKey),
-            _ => false,
-        };
-    // PRIMARY KEY / UNIQUE of a partitioned table: the catalog recurses into the partitions.
-    let index_constraint = rel.kind == RelKind::PartitionedTable
-        && match cmd {
-            AlterTableCmd::AddConstraint(spec) => {
-                matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. })
+            AlterTableCmd::AlterConstraint { .. } => {
+                return Err(invalid_table_definition("constraint must be altered in child tables too".into())
+                    .with_hint("Do not specify the ONLY keyword."));
             }
-            AlterTableCmd::DropConstraint { name, .. } => snap.constraints_of(table).iter().any(|c| {
-                c.name == *name && matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique)
-            }),
-            _ => false,
-        };
-    if index_constraint && only {
-        return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
+            _ => {}
+        }
     }
     let unrecursed = matches!(
         cmd,
-        AlterTableCmd::AlterConstraint { .. }
-            | AlterTableCmd::DropExpression { .. }
-            | AlterTableCmd::SetExpression { .. }
+        AlterTableCmd::DropExpression { .. } | AlterTableCmd::SetExpression { .. }
     );
-    if unrecursed && !partitioned_fk && !only && !snap.inheritance_children(table).is_empty() {
+    if unrecursed && !only && !snap.inheritance_children(table).is_empty() {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
     }
     Ok(())
