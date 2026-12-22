@@ -94,6 +94,26 @@ fn dump_import_restores_serial_identity_and_generated_columns() {
 }
 
 #[test]
+fn dump_import_restores_rows_naming_indexes() {
+    let c=Cli::new();c.init();
+    json_ok(c.sql("main",concat!(
+        "CREATE TABLE shape(r regclass); CREATE TABLE a_rows(plain regclass[], nested shape);",
+        "CREATE TABLE t(id serial PRIMARY KEY, idx regclass, u int UNIQUE); CREATE INDEX t_idx ON t((u+1));",
+        "INSERT INTO t(idx) VALUES ('t_pkey'), ('t_idx'), ('t_u_key');",
+        "INSERT INTO a_rows VALUES (ARRAY['t_pkey']::regclass[], ROW('t_idx')::shape);"
+    )));
+    let queries=["SELECT id, idx::text FROM t ORDER BY id","SELECT plain::text, nested::text FROM a_rows"];
+    let dump=c.dir.path().join("index_values.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    for query in queries {
+        let restored=json_ok(c.run(&["--json","exec",path(&dest),"-c",query]))["statements"][0]["rows"].clone();
+        assert_eq!(restored,c.rows("main",query));
+    }
+}
+
+#[test]
 fn malformed_copy_rolls_back_single_transaction_import() {
     let c=Cli::new();c.init();
     let output=c.input(&["import","-","--single-transaction","--db",path(&c.db)],"CREATE TABLE copied(id int);\nCOPY copied FROM stdin;\nnot-an-integer\n\\.\n");

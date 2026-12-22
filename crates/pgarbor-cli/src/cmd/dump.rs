@@ -500,7 +500,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             let ddl=format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?);
             match contype {
                 "f"=>foreign_keys.push(ddl),
-                "c"|"p"|"u"=>constraints.push(ddl),
+                "c"=>constraints.push((false,ddl)),
+                "p"|"u"=>constraints.push((true,ddl)),
                 _=>blockers.push(format!("{qualified} (table): constraint {} has an unsupported type",quote_ident(required(&c,0)?)?)),
             }
         }
@@ -521,9 +522,20 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults) {text.push_str(&ddl);}}
     let mut rows=0;
+    // Rows that name an index or an index-backed constraint only load once it exists, so such a dump
+    // builds them all before its rows. A row type may hold such a name in any of its fields.
+    let mut indexes_first=false;
+    if !args.data_only && !args.schema_only && !table_ddl.is_empty() {
+        let oids=table_ddl.iter().map(|t|t.oid.as_str()).collect::<Vec<_>>().join(", ");
+        indexes_first=!text_rows(s,&format!("SELECT 1 FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_type e ON e.oid=t.typelem WHERE a.attrelid IN ({oids}) AND a.attnum>0 AND NOT a.attisdropped AND (t.oid=2205 OR e.oid=2205 OR t.typtype='c' OR e.typtype='c') LIMIT 1"))?.is_empty();
+    }
+    let mut after_rows=Vec::new();
+    for (builds_index,ddl) in constraints.into_iter().chain(indexes.into_iter().map(|ddl|(true,ddl))) {
+        if indexes_first && builds_index {text.push_str(&ddl);} else {after_rows.push(ddl);}
+    }
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
     // Foreign keys go last so forward, self and mutual references find their target unique index.
-    if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
+    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     Ok((text,tables.len(),rows))
