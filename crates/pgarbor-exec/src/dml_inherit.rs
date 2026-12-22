@@ -97,6 +97,9 @@ pub fn update_member(
         return Ok(None);
     };
     if partition::is_partition(&*ex.cx, member)? && !partition::check_partition_constraint(ex, &mtd, &new_member)? {
+        // PG checks the UPDATE policies before the partition constraint; the insert below is checked
+        // only as an INSERT, which this statement has no policies for.
+        crate::constraints::check_rls_wco(ex, &mtd, &new_member, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         if td.kind != RelKind::PartitionedTable {
             return Err(partition::partition_constraint_error(ex, &mtd, &new_member));
         }
@@ -108,6 +111,8 @@ pub fn update_member(
         let routed = partition::convert_row(&mtd, &root, &new_member);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
+        // A BEFORE INSERT trigger of the destination may have changed the row.
+        crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
