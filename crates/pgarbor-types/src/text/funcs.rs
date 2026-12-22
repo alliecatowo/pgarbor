@@ -669,6 +669,15 @@ pub(crate) fn simple_lower(c: char) -> char {
 /// Simple uppercase mapping. A character whose full mapping is multi-character keeps itself
 /// (`ß` stays `ß`), which is the simple mapping for it.
 pub(super) fn simple_upper(c: char) -> char {
+    // Greek vowels with an iota subscript have one-letter mappings although their full ones are longer.
+    let subscript = match u32::from(c) {
+        n @ (0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => Some(n + 8),
+        n @ (0x1FB3 | 0x1FC3 | 0x1FF3) => Some(n + 9),
+        _ => None,
+    };
+    if let Some(upper) = subscript.and_then(char::from_u32) {
+        return upper;
+    }
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {
         (Some(u), None) => u,
@@ -1198,6 +1207,11 @@ mod tests {
         assert_eq!(call(874, &[t("hi"), i(5), t("xy")], &[]).unwrap(), t("hixyx"));
         assert_eq!(call(879, &[t("hello"), i(2)], &[]).unwrap(), t("he"));
         assert_eq!(call(873, &[t("hi"), i(5), t("")], &[]).unwrap(), t("hi"));
+    }
+
+    #[test]
+    fn initcap_capitalizes_with_the_uppercase_mapping() {
+        assert_eq!(call(872, &[t("\u{1c5} \u{1c6} \u{1fb3}")], &[]).unwrap(), t("\u{1c4} \u{1c4} \u{1fbc}"));
     }
 
     #[test]
