@@ -183,3 +183,18 @@ fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
     let got = rows(&mut s, "SELECT count(DISTINCT x), count(DISTINCT y) FROM stamps");
     assert_eq!(got, [[Datum::Int8(1), Datum::Int8(2)]]);
 }
+
+#[test]
+fn distinct_records_compare_only_as_far_as_they_must() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let count = |s: &mut Session, sql: &str| rows(s, sql).len();
+    assert_eq!(count(&mut s, "SELECT DISTINCT row(point '(1,1)')"), 1);
+    assert_eq!(count(&mut s, "SELECT DISTINCT row(x, point '(1,1)') FROM generate_series(1,3) x"), 3);
+    fails(
+        &mut s,
+        "SELECT DISTINCT row(x % 2, point '(1,1)') FROM generate_series(1,3) x",
+        "42883",
+        "could not identify a comparison function for type point",
+    );
+}
