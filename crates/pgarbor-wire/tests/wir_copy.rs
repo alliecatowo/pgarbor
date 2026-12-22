@@ -102,11 +102,31 @@ fn copy_from_stdin_reads_client_data_into_the_table() {
 fn copy_inside_a_multi_statement_string_is_refused_before_anything_runs() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
-    let response = client.simple_query("select 1; copy (select 2) to stdout").expect("query");
-    let error = response.error.as_ref().expect("error");
-    assert_eq!(error.sqlstate(), "0A000");
-    assert!(response.results.is_empty());
+    for sql in ["select 1; copy (select 2) to stdout", "select 1; copy/* comment */ (select 2) to stdout"] {
+        let response = client.simple_query(sql).expect("query");
+        let error = response.error.as_ref().expect("error");
+        assert_eq!(error.sqlstate(), "0A000");
+        assert!(response.results.is_empty());
+    }
     let after = client.simple_query("select 3").expect("query");
     assert!(after.error.is_none());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn rejected_multi_statement_copy_aborts_explicit_transaction() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    client.simple_query("create table t (v int)").expect("create");
+    assert_eq!(client.simple_query("begin; insert into t values (1)").expect("begin").status, b'T');
+    let rejected = client.simple_query("insert into t values (2); copy (select 3) to stdout").expect("query");
+    assert_eq!(rejected.error.as_ref().expect("error").sqlstate(), "0A000");
+    assert!(rejected.results.is_empty());
+    assert_eq!(rejected.status, b'E');
+    let failed = client.simple_query("select 1").expect("query");
+    assert_eq!(failed.error.as_ref().expect("error").sqlstate(), "25P02");
+    client.simple_query("commit").expect("rollback");
+    let rows = client.simple_query("select v from t").expect("select");
+    assert!(rows.results[0].rows.is_empty());
     server.shutdown().expect("shutdown");
 }

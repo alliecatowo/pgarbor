@@ -34,13 +34,12 @@ use crate::session_loop::SessionCtx;
 pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> WireResult<()> {
     // COPY data is written during execution, so it cannot follow the results of earlier statements in
     // the same string yet (amendment pgarbor-wire-01). Refuse before anything runs.
-    if pgarbor::copy_in_multi_statement(sql) {
+    let out = if pgarbor::copy_in_multi_statement(sql) {
         let error = PgError::unimplemented("WIR-13", "COPY in a multi-statement query string (needs amendment pgarbor-wire-01)");
-        let mut io = ctx.io.borrow_mut();
-        crate::result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &error, &[])?;
-        return crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status());
-    }
-    let out = session.simple_query_raw(sql);
+        session.reject_simple_query(sql, error)
+    } else {
+        session.simple_query_raw(sql)
+    };
 
     // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while
     // invoking the session, which may itself write COPY data.

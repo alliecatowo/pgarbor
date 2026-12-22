@@ -153,6 +153,10 @@ impl RawStatement {
             Parsed::Extra(_) => None,
         }
     }
+    /// Whether this statement uses COPY.
+    pub fn is_copy(&self) -> bool {
+        matches!(self.as_ast(), Some(Statement::Copy { .. }))
+    }
     /// The extra statement, if this is one.
     pub fn as_extra(&self) -> Option<&ExtraStatement> {
         match &self.parsed {

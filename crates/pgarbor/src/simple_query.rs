@@ -59,11 +59,7 @@ pub fn copy_in_multi_statement(sql: &str) -> bool {
     };
     statements.len() > 1
         && statements.iter().any(|statement| match statement {
-            SimpleStatement::Ordinary(raw) => raw
-                .text
-                .split(|c: char| c.is_whitespace() || c == '(')
-                .next()
-                .is_some_and(|word| word.eq_ignore_ascii_case("copy")),
+            SimpleStatement::Ordinary(raw) => raw.is_copy(),
             _ => false,
         })
 }
@@ -121,6 +117,22 @@ impl Session {
     /// Simple Query message (module docs).
     pub fn simple_query_raw(&mut self, sql: &str) -> SimpleQueryOutput {
         self.simple_query_raw_with(sql, |_, _| Ok(()))
+    }
+
+    /// Report a transport-level rejection of a simple Query before any statement in it runs.
+    pub fn reject_simple_query(&mut self, sql: &str, error: PgError) -> SimpleQueryOutput {
+        self.set_activity(BackendState::Active, Some(sql));
+        let mut out = SimpleQueryOutput {
+            statements: Vec::new(),
+            error: None,
+            error_notices: Vec::new(),
+            error_param_status: Vec::new(),
+            status: TxnStatus::Idle,
+        };
+        self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
+        self.set_activity(self.idle_activity(), None);
+        out.status = self.txn_status();
+        out
     }
 
     /// Run a result-output check before advancing to the next statement or committing this one.
