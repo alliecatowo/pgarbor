@@ -146,6 +146,9 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if mode != 0 {
         perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
     }
+    if n.op == ModifyOp::Insert {
+        perm::require_scan_select(&b.cx.se, &n.target.table)?;
+    }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {

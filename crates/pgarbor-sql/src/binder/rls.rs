@@ -47,7 +47,7 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     }
     let env = b.env;
     let snap = env.snapshot();
-    let user = env.current_user();
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
     if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
         return Ok(false);
     }
@@ -73,7 +73,7 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
 /// sorted by name (PG reads pg_policy through its (polrelid, polname) index).
 fn policies_for<'r>(b: &Binder, rel: &'r Relation, cmd: RlsCmd) -> Result<(Vec<&'r Policy>, Vec<&'r Policy>)> {
     let env = b.env;
-    let user = env.current_user();
+    let user = b.check_as.unwrap_or_else(|| env.current_user());
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let mut perm: Vec<&Policy> = Vec::new();
     let mut restr: Vec<&Policy> = Vec::new();
