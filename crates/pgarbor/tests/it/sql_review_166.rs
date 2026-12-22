@@ -786,3 +786,19 @@ fn xml_keywords_still_name_relations_and_aliases() {
         assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
     }
 }
+
+#[test]
+fn print_strict_params_lists_record_fields_by_field_name() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(id int, k int)");
+    execute(&mut s,"CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$
+#print_strict_params on
+DECLARE z int := 9; rec record; x int; y int := 5;
+BEGIN
+  SELECT 7 AS id, 'q'::text AS \"Na\" INTO rec;
+  SELECT id INTO STRICT x FROM t WHERE id = rec.id AND k = y AND k <> z AND rec.\"Na\" = 'q' AND rec.id = 7;
+END$$");
+    let error=s.simple_query("SELECT f()").expect_err("no rows");
+    assert_eq!(error.sqlstate.code(),"P0002");
+    assert_eq!(error.detail.as_deref(),Some("parameters: z = '9', y = '5', id = '7', Na = 'q'"));
+}
