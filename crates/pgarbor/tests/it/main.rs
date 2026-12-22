@@ -76,3 +76,4 @@ mod record_shape_paths;
 mod record_shape_reassign;
 mod index_conditions;
 mod sql_aclitem_roles;
+mod sql_privilege_checks;

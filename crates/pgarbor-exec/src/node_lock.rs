@@ -82,7 +82,9 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
                 LockStrength::Share => "SELECT FOR SHARE",
                 LockStrength::KeyShare => "SELECT FOR KEY SHARE",
             };
-            b.cx.txn.check_writable(what)?;
+            if !b.cx.se.options.explain_only {
+                b.cx.txn.check_writable(what)?;
+            }
         }
         targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols });
     }
