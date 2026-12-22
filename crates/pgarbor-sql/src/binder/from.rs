@@ -476,7 +476,10 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
-    if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
+    // Text that is only stored (a view's query, `keep_virtual_columns`) names the views it reads: they are expanded when
+    // it is read, so making a view costs the same whatever is below it.
+    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    if rel.kind == RelKind::View && !rel.is_virtual() && !stored_only {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {
@@ -493,9 +496,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    // Text that is only stored (a view's query, `keep_virtual_columns`) takes no policy: they apply
-    // when it is read.
-    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    // Stored text takes no policy: they apply when it is read.
     let entry = if stored_only { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }

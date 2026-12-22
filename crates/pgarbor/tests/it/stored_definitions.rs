@@ -194,3 +194,28 @@ fn a_materialized_view_is_filled_under_policies_it_does_not_store() {
     }
     check(&mut s, &[(kept, "1,2")]);
 }
+
+#[test]
+fn a_view_names_the_views_it_reads() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a int)",
+        "INSERT INTO t VALUES (1, 2), (2, 3)",
+        "CREATE VIEW v AS SELECT id, a FROM t",
+        "CREATE VIEW renamed AS SELECT x.p FROM v x(p, q) WHERE x.q > 2",
+        "CREATE VIEW locked AS SELECT id FROM v FOR UPDATE",
+        "CREATE VIEW whole AS SELECT v FROM v",
+        // A definition may even read itself: only reading the view fails.
+        "CREATE OR REPLACE VIEW v AS SELECT id, a FROM v",
+    ] {
+        execute(&mut s, sql);
+    }
+    check(&mut s, &[
+        ("SELECT pg_get_viewdef('locked'::regclass)", " SELECT id\n   FROM v\n FOR UPDATE OF v;"),
+        ("SELECT pg_get_viewdef('v'::regclass)", " SELECT id,\n    a\n   FROM v;"),
+        ("SELECT format_type(atttypid, NULL) FROM pg_attribute WHERE attrelid = 'whole'::regclass AND attnum = 1", "v"),
+    ]);
+    execute(&mut s, "CREATE OR REPLACE VIEW v AS SELECT id, a FROM t");
+    check(&mut s, &[("SELECT string_agg(p::text, ',') FROM renamed", "2")]);
+}
