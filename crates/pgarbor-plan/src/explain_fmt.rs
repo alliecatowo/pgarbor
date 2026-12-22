@@ -390,7 +390,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual,
-            props: with_removed_by_filter(&node.props, actual),
+            props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
             children,
         })
     }
@@ -733,15 +733,15 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
-/// no extra line.
-fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>) -> Vec<Prop> {
+/// no extra line, and the text format also omits it when no row was removed.
+fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool) -> Vec<Prop> {
     let mut out = props.to_vec();
-    let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops)));
+    let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops))).filter(|(n, _)| !text || *n > 0.0);
     if let (Some((total, loops)), Some(pos)) = (removed, props.iter().position(|p| p.key == "Filter")) {
         let per_loop = if loops == 0 { 0.0 } else { total / loops as f64 };
         out.insert(
             pos + 1,
-            Prop { key: "Rows Removed by Filter".to_string(), value: PropValue::Int(per_loop.round() as i64) },
+            Prop { key: "Rows Removed by Filter".to_string(), value: PropValue::Int(per_loop.round_ties_even() as i64) },
         );
     }
     out
@@ -1179,14 +1179,17 @@ mod tests {
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
         let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0) };
-        let out = with_removed_by_filter(&props, Some(actual));
+        let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");
         assert!(matches!(out[1].value, PropValue::Int(3)));
         // No count reported: no line.
         let none = NodeActual { removed_by_filter: None, ..actual };
-        assert_eq!(with_removed_by_filter(&props, Some(none)).len(), 1);
+        assert_eq!(with_removed_by_filter(&props, Some(none), true).len(), 1);
+        let zero = NodeActual { removed_by_filter: Some(0.0), ..actual };
+        assert_eq!(with_removed_by_filter(&props, Some(zero), true).len(), 1);
+        assert_eq!(with_removed_by_filter(&props, Some(zero), false).len(), 2);
         // A count without a Filter property has nowhere to go: no line.
-        assert_eq!(with_removed_by_filter(&[], Some(actual)).len(), 0);
+        assert_eq!(with_removed_by_filter(&[], Some(actual), true).len(), 0);
     }
 }
