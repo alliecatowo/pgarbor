@@ -22,7 +22,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     }
     let arg = *proc.arg_types.first()?;
     let ty = TYPES.iter().find(|t| t.oid == arg)?;
-    if ty.send != proc.prosrc {
+    // The array, range and record routines serve a pseudo-type argument.
+    if ty.send != proc.prosrc && !["array_send", "range_send", "multirange_send"].contains(&proc.prosrc) {
         return None;
     }
     let f: ScalarFn = send;

@@ -696,13 +696,44 @@ pub(crate) fn hash_array_value(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) 
     Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
 }
 
+/// `hash_array` over jsonb, whose element hash needs the call context (`jsonb_hash`).
+fn hash_jsonb_array(a: &Array, seed: Option<i64>, ctx: &FuncCtx) -> Result<Datum> {
+    const JSONB_HASH: Oid = 4045;
+    const JSONB_HASH_EXTENDED: Oid = 3416;
+    let mut result: u64 = 1;
+    for item in &a.items {
+        let hash = match seed {
+            _ if item.is_null() => 0,
+            None => match crate::func::call(JSONB_HASH, std::slice::from_ref(item), ctx)? {
+                Datum::Int4(h) => u64::from(h as u32),
+                other => return Err(type_mismatch("int4", &other)),
+            },
+            Some(seed) => match crate::func::call(JSONB_HASH_EXTENDED, &[item.clone(), Datum::Int8(seed)], ctx)? {
+                Datum::Int8(h) => h as u64,
+                other => return Err(type_mismatch("int8", &other)),
+            },
+        };
+        result = (result << 5).wrapping_sub(result).wrapping_add(hash);
+    }
+    Ok(match seed {
+        None => Datum::Int4(result as u32 as i32),
+        Some(_) => Datum::Int8(result as i64),
+    })
+}
+
 fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
+    if registry::base_type(ctx.env, a.elem) == oids::JSONB {
+        return hash_jsonb_array(a, None, ctx);
+    }
     Ok(Datum::Int4(hash_array_value(ctx.env, a, None)? as u32 as i32))
 }
 
 fn hash_array_extended_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
+    if registry::base_type(ctx.env, a.elem) == oids::JSONB {
+        return hash_jsonb_array(a, Some(int8_of(arg(args, 1)?)?), ctx);
+    }
     let seed = int8_of(arg(args, 1)?)? as u64;
     Ok(Datum::Int8(hash_array_value(ctx.env, a, Some(seed))? as i64))
 }

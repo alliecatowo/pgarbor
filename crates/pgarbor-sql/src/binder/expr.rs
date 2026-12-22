@@ -541,8 +541,13 @@ pub fn bind_cast(
     }
     // A missing cast pathway is reported at the cast itself. Input errors during an available cast still
     // use the operand location carried by BoundArg.
-    coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
-        .ok_or_else(|| {
+    // Not even an untyped constant has a path to `internal`.
+    let coerced = if resolved.id.oid == pgarbor_types::oids::INTERNAL && arg.is_unknown() {
+        None
+    } else {
+        coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
+    };
+    coerced.ok_or_else(|| {
             // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
             let cast_pos = match kind {
                 CastKind::DoubleColon => separator
@@ -552,7 +557,7 @@ pub fn bind_cast(
                 _ => cast_keyword_pos(b.src, operand).or(arg.pos),
             };
             diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(resolved.id), cast_pos)
-        })
+    })
 }
 
 /// Sub-links are forbidden in some clauses (`cannot use subquery in {clause}`, 0A000).
