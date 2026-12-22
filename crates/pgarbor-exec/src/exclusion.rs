@@ -91,6 +91,8 @@ pub(crate) fn find(
 fn violation(ex: &Executor, td: &TableDesc, idx: &IndexDesc, c: &Conflict, building: bool) -> Result<PgError> {
     let new = crate::index_maint::key_desc(ex, idx, &c.new_values)?;
     let old = crate::index_maint::key_desc(ex, idx, &c.values)?;
+    // `Key (a)=(1)` reads `key (a)=(1)` in the middle of the sentence.
+    let old = old.replacen("Key", "key", 1);
     let name = idx.violation_name();
     let (message, detail) = if building {
         (format!("could not create exclusion constraint \"{name}\""), format!("{new} conflicts with {old}."))
