@@ -339,3 +339,31 @@ fn alter_extension_checks_the_extension_before_its_member() {
     let error = outsider.simple_query(sql).expect_err("not owner");
     assert_eq!(error.message, "must be owner of extension plpgsql");
 }
+
+#[test]
+fn a_language_is_validated_by_its_validator_not_its_handler() {
+    let (_db, mut s) = setup();
+    for (name, validator) in [("l_sqlv", "fmgr_sql_validator"), ("l_intv", "fmgr_internal_validator")] {
+        execute(&mut s, &format!("CREATE LANGUAGE {name} HANDLER plpgsql_call_handler VALIDATOR {validator}"));
+    }
+    for (sql, code) in [
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE l_sqlv AS 'BEGIN RETURN 1; END;'", "42601"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE l_sqlv AS 'SELECT ''a''::text'", "42P13"),
+        ("CREATE FUNCTION f() RETURNS trigger LANGUAGE l_sqlv AS 'SELECT 1'", "42P13"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE l_intv AS 'BEGIN RETURN 1; END;'", "42883"),
+    ] {
+        let error = s.simple_query(sql).expect_err("rejected by the validator");
+        assert_eq!(error.sqlstate.code(), code, "{sql}: {}", error.message);
+    }
+    // The validator accepts SQL; the handler then compiles it as PL/pgSQL.
+    execute(&mut s, "CREATE FUNCTION g() RETURNS int LANGUAGE l_sqlv AS 'SELECT 1'");
+    let error = s.simple_query("SELECT g()").expect_err("not PL/pgSQL");
+    assert_eq!(error.sqlstate.code(), "42601", "{}", error.message);
+    execute(&mut s, "CREATE FUNCTION h() RETURNS int LANGUAGE l_intv AS 'int4pl'");
+    // Another validator cannot be run.
+    execute(&mut s, "CREATE LANGUAGE l_cv HANDLER plpgsql_call_handler VALIDATOR fmgr_c_validator");
+    let error = s.simple_query("CREATE FUNCTION i() RETURNS int LANGUAGE l_cv AS 'x'").expect_err("unsupported");
+    assert_eq!(error.sqlstate.code(), "0A000", "{}", error.message);
+    execute(&mut s, "SET check_function_bodies = off");
+    execute(&mut s, "CREATE FUNCTION j() RETURNS int LANGUAGE l_sqlv AS 'BEGIN RETURN 1; END;'");
+}

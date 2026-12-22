@@ -18,6 +18,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pgarbor_catalog::builtin::{INTERNAL_VALIDATOR, PLPGSQL_VALIDATOR, SQL_VALIDATOR};
 use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ext::LanguageEngine;
@@ -698,7 +699,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction { function, or_replace: cr.or_replace, config })))
 }
 
-/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`).
+/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`), chosen
+/// by the language's `lanvalidator` whatever handler runs the function.
 /// `analyzed` holds the statements of a SQL-standard body.
 fn validate(
     b: &mut Binder<'_>,
@@ -707,37 +709,35 @@ fn validate(
     source: Option<&BodySource>,
     analyzed: Option<Vec<BoundStatement>>,
 ) -> Result<()> {
-    // `ProcedureCreate` checks nothing for a `NO VALIDATOR` language.
-    if lang.validator == 0 {
-        return Ok(());
-    }
-    if lang.oid == LANG_INTERNAL {
-        if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
-            return Err(PgError::new(
-                SqlState::UNDEFINED_FUNCTION,
-                format!("there is no built-in function named \"{}\"", f.body),
-            ));
+    match lang.validator {
+        // `ProcedureCreate` checks nothing for a `NO VALIDATOR` language.
+        0 => return Ok(()),
+        INTERNAL_VALIDATOR => {
+            if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_FUNCTION,
+                    format!("there is no built-in function named \"{}\"", f.body),
+                ));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    if lang.oid == LANG_SQL {
-        return validate_sql(b, f, source, analyzed);
+        SQL_VALIDATOR => return validate_sql(b, f, source, analyzed),
+        PLPGSQL_VALIDATOR => {}
+        other => return Err(PgError::unimplemented("SQL-37", format!("language validator function with OID {other}"))),
     }
     let Some(source) = source else { return Ok(()) };
-    if lang.engine() == LanguageEngine::PlPgSql {
-        // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
-        let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
-        let refused = if shell(f.ret) {
-            Some(("return", f.ret))
-        } else {
-            f.args.iter().find(|a| shell(a.type_oid)).map(|a| ("accept", a.type_oid))
-        };
-        if let Some((verb, ty)) = refused {
-            let name = b.type_name(TypeId::of(ty));
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("PL/pgSQL functions cannot {verb} type {name}")));
-        }
+    // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
+    let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
+    let refused = if shell(f.ret) {
+        Some(("return", f.ret))
+    } else {
+        f.args.iter().find(|a| shell(a.type_oid)).map(|a| ("accept", a.type_oid))
+    };
+    if let Some((verb, ty)) = refused {
+        let name = b.type_name(TypeId::of(ty));
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("PL/pgSQL functions cannot {verb} type {name}")));
     }
-    if lang.engine() == LanguageEngine::PlPgSql && f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
+    if f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
@@ -745,7 +745,7 @@ fn validate(
     if !b.env.check_function_bodies() {
         return Ok(());
     }
-    if lang.engine() == LanguageEngine::PlPgSql && f.ret == oids::EVENT_TRIGGER && !f.in_arg_types().is_empty() {
+    if f.ret == oids::EVENT_TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
