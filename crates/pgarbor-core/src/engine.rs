@@ -573,6 +573,42 @@ mod tests {
     }
 
     #[test]
+    fn a_database_operation_is_refused_in_a_subtransaction() {
+        use crate::sequence::{state::SequenceParams, store};
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        // The sequence only gives the commit something to write.
+        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
+        store::create(&mut txn, 16384, &params).unwrap();
+        txn.commit().unwrap();
+        let mut req = SessionRequest::embedded("main");
+        req.database_oid = OTHER;
+        req.database_name = "other".into();
+
+        let block = TxnOptions { kind: crate::TxnKind::Explicit, ..Default::default() };
+        let mut txn = e.begin(&session, &block).unwrap();
+        txn.savepoint("s").unwrap();
+        let err = txn.create_database(16401, crate::txn::DatabaseSource::Copy(DB)).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "25001");
+        assert_eq!(err.message, "CREATE DATABASE cannot run inside a subtransaction");
+        let other = e.attach_session(&req).unwrap();
+        let err = txn.drop_database(OTHER, "other", true).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "25001");
+        assert_eq!(err.message, "DROP DATABASE cannot run inside a subtransaction");
+        // Refused before anything happened: the session lives and the gate is open.
+        assert!(!other.interrupts().is_terminating());
+        drop(e.attach_session(&req).unwrap());
+
+        // Once the savepoint is gone the transaction can queue operations again.
+        txn.release_savepoint("s").unwrap();
+        txn.create_database(16401, crate::txn::DatabaseSource::Fresh(Default::default())).unwrap();
+        txn.rollback().unwrap();
+    }
+
+    #[test]
     fn a_failed_database_operation_keeps_the_earlier_ones_closed() {
         use crate::sequence::{state::SequenceParams, store};
         const OTHER: Oid = 16400;

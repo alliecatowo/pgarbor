@@ -337,6 +337,7 @@ impl Txn {
     /// Add the data tree of database `oid` when this transaction commits.
     // CONTRACT
     pub fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
+        self.prevent_in_subtransaction("CREATE DATABASE")?;
         if let DatabaseSource::Copy(template) = source {
             // Closed until this transaction ends, so that the copy holds no later write.
             let others = self.close_database(template);
@@ -357,6 +358,7 @@ impl Txn {
     /// the other sessions connected to it.
     // CONTRACT
     pub fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
+        self.prevent_in_subtransaction("DROP DATABASE")?;
         // Closed before looking, so that nobody connects between this check and the commit.
         let others = self.close_database(oid);
         if !others.is_empty() {
@@ -375,6 +377,15 @@ impl Txn {
     // CONTRACT
     pub fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
         self.close_database(oid).iter().map(|s| s.authenticated_role).collect()
+    }
+
+    /// The queued database operations are not undone by `ROLLBACK TO`, so none is taken inside a
+    /// savepoint (xact.c PreventInTransactionBlock).
+    fn prevent_in_subtransaction(&self, command: &str) -> Result<()> {
+        if self.savepoints.is_empty() {
+            return Ok(());
+        }
+        Err(error::cannot_run_in_subtransaction(command))
     }
 
     fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
