@@ -49,6 +49,7 @@
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::anon_record;
 use crate::array::Array;
+use crate::compare;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
@@ -142,6 +143,8 @@ fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], o
         return Err(anon_record::field_count_mismatch());
     }
     for (ty, v) in types.iter().zip(fields) {
+        // A NULL never reaches its type's encoder, but PG still needs a comparison for the column.
+        compare::require_field_operator(env, ty.oid, false)?;
         encode_typed_value(env, &KeyColumn::asc(*ty), v, true, out)?;
     }
     Ok(())
@@ -518,6 +521,7 @@ mod tests {
     use crate::compare::cmp_sort;
     use crate::datum::Interval;
     use crate::numeric::bigdecimal::BigDecimal;
+    use pgarbor_common::SqlState;
     use proptest::prelude::*;
     use std::cmp::Ordering;
 
@@ -555,6 +559,16 @@ mod tests {
             assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());
             assert_eq!(out, [42]);
         }
+    }
+
+    #[test]
+    fn shaped_record_needs_a_comparison_for_a_null_column_too() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::JSON)]).unwrap();
+        let mut out = vec![42];
+        let value = Datum::Record(vec![Datum::Int4(1), Datum::Null]);
+        let err = encode_value(env(), &KeyColumn::asc(ty), &value, &mut out).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
+        assert_eq!(out, [42]);
     }
 
     fn env() -> &'static dyn TypeEnv {

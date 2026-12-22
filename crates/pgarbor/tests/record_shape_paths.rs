@@ -135,6 +135,12 @@ fn operators_of_shared_composite_types_are_looked_up_once() {
     }
     let sql = "SELECT a = b FROM (SELECT row(NULL::c40) a) l, (SELECT row(NULL::c40) b) r";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
+    // Orderability is settled from the types alone, before any row is read.
+    let sql = "SELECT count(*) FROM (SELECT row(NULL::c40) r WHERE false) s GROUP BY r";
+    assert!(rows(&mut s, sql).is_empty());
+    execute(&mut s, "CREATE TABLE c0_rows(x int)");
+    let sql = "SELECT row(NULL::c40) r FROM c0_rows ORDER BY r";
+    assert!(rows(&mut s, sql).is_empty());
 }
 
 #[test]

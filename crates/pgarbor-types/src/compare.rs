@@ -731,19 +731,19 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
 }
 
 fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
+    orderable_once(env, kind, &mut HashSet::new())
+}
+
+/// `seen` holds the column types already looked into: many columns can share one record or composite
+/// type, and an unorderable column ends the whole walk, so none needs a second visit.
+fn orderable_once(env: &dyn TypeEnv, kind: &Kind, seen: &mut HashSet<TypeId>) -> Result<bool> {
     Ok(match kind {
         Kind::Json | Kind::Unsupported(_) => false,
-        Kind::Array(k) => kind_orderable(env, k)?,
+        Kind::Array(k) => orderable_once(env, k, seen)?,
         Kind::Anonymous(fields) => {
-            // Many columns can share one nested shape: visit each only once.
-            let mut pending = fields.to_vec();
-            let mut seen = std::collections::HashSet::new();
-            while let Some(ty) = pending.pop() {
-                match anon_record::comparable_field_types(env, ty) {
-                    Some(nested) if seen.insert(ty.typmod) => pending.extend_from_slice(&nested),
-                    Some(_) => {}
-                    None if !is_orderable(env, ty)? => return Ok(false),
-                    None => {}
+            for &ty in fields.iter() {
+                if seen.insert(ty) && !orderable_once(env, &classify_type(env, ty)?, seen)? {
+                    return Ok(false);
                 }
             }
             true
@@ -753,8 +753,8 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
                 .composite_fields(*oid)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
             for f in fields.iter().filter(|f| !f.dropped) {
-                let k = classify(env, f.type_id.oid)?;
-                if !kind_orderable(env, &k)? {
+                let oid = f.type_id.oid;
+                if seen.insert(TypeId::of(oid)) && !orderable_once(env, &classify(env, oid)?, seen)? {
                     return Ok(false);
                 }
             }
