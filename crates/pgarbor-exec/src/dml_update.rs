@@ -171,9 +171,11 @@ pub fn apply_update(
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let updated = modified_cols.unwrap_or_default();
     let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
-    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, updated)? else {
+    let Some(mut new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, updated)? else {
         return Ok(None);
     };
+    // A referential action assigns only the key: the columns generated from it follow here.
+    recompute_generated(ex, &td.stored_generated, &mut new_row)?;
     // A trigger may have changed any column.
     // Stored generated columns were recomputed, so their indexes are maintained too. `UPDATE OF`
     // matching is given the assigned columns only and adds the generated ones itself.

@@ -115,9 +115,11 @@ pub(crate) fn update_or_move(
 ) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, mtd.oid, event);
-    let Some(new) = crate::triggers::before_row(ex.cx, mtd, event, Some(old), new, modified)? else {
+    let Some(mut new) = crate::triggers::before_row(ex.cx, mtd, event, Some(old), new, modified)? else {
         return Ok(None);
     };
+    // With the expressions of the relation that stores the row (PG `ExecComputeStoredGenerated`).
+    dml_update::recompute_generated(ex, &mtd.stored_generated, &mut new)?;
     if partition::is_partition(&*ex.cx, mtd.oid)? && !partition::check_partition_constraint(ex, mtd, &new)? {
         if td.kind != RelKind::PartitionedTable {
             return Err(partition::partition_constraint_error(ex, mtd, &new));
@@ -133,7 +135,9 @@ pub(crate) fn update_or_move(
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
         return Ok(Some((Some(leaf), leaf_row)));
     }
-    let hint = if has_trigger { None } else { Some(modified) };
+    let mut written = modified.to_vec();
+    written.extend(mtd.stored_generated.iter().map(|(attnum, _)| *attnum));
+    let hint = if has_trigger { None } else { Some(written.as_slice()) };
     let stored = dml_update::store_update(ex, mtd, rowid, old, new, hint, modified, LockMode::ForUpdate)?;
     Ok(Some((None, stored)))
 }

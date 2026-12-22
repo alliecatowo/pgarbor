@@ -91,3 +91,24 @@ fn referential_actions_move_rows_between_partitions() {
     assert_eq!(rows(s, placed), [[Datum::Text("r1".into()), Datum::Int4(3)]]);
     fails(s, "UPDATE k SET id = 50", "23514", "no partition of relation \"r\" found for row");
 }
+
+#[test]
+fn in_place_cascade_recomputes_generated_columns_of_the_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
+    execute(s, "CREATE TABLE r(k int REFERENCES k ON UPDATE CASCADE, g int GENERATED ALWAYS AS (k * 10) STORED) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE INDEX ON r(g)");
+    execute(s, "INSERT INTO k VALUES (1)");
+    execute(s, "INSERT INTO r VALUES (1)");
+    execute(s, "UPDATE k SET id = 2");
+    execute(s, "SET enable_seqscan = off");
+    let found = "SELECT k, g FROM r WHERE g = 20";
+    assert_eq!(rows(s, found), [[Datum::Int4(2), Datum::Int4(20)]]);
+    // The same index maintenance for an UPDATE through the partitioned table.
+    execute(s, "INSERT INTO k VALUES (3)");
+    execute(s, "UPDATE r SET k = 3");
+    assert_eq!(rows(s, "SELECT k, g FROM r WHERE g = 30"), [[Datum::Int4(3), Datum::Int4(30)]]);
+}
