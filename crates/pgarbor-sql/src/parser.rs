@@ -4313,7 +4313,7 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Whether a `(` after `tok` starts an expression operand: after an operator or punctuation, or after
+/// Whether a `(` after `tok` starts an expression operand: after an operator, or after
 /// one of the keywords that introduce an expression. Identifiers and other words (`FROM`, `JOIN`, `AS`,
 /// table names) do not: sqlparser parses those query slots itself.
 fn opens_expression(tok: &Token) -> bool {
@@ -4323,7 +4323,9 @@ fn opens_expression(tok: &Token) -> bool {
             "SELECT" | "WHERE" | "AND" | "OR" | "NOT" | "ON" | "WHEN" | "THEN" | "ELSE" | "IN" | "EXISTS" | "HAVING"
                 | "RETURNING" | "BY" | "SET" | "IS"
         ),
-        Token::Word(_) | Token::EOF => false,
+        // `,`, `(`, `)` and `;` can also precede a query slot (`FROM a, (VALUES ..)`, `((VALUES ..) x)`,
+        // `INSERT INTO t (a) (VALUES ..)`), so they say nothing about the parenthesis that follows.
+        Token::Word(_) | Token::EOF | Token::Comma | Token::LParen | Token::RParen | Token::SemiColon => false,
         _ => true,
     }
 }
