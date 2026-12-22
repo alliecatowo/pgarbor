@@ -30,7 +30,7 @@ use crate::describe;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::class_oid;
-use crate::model::{ArgMode, DescriptionKey, ObjClass, ObjectAddress, RelKind, ReplicaIdentity};
+use crate::model::{ArgMode, DescriptionKey, ObjClass, ObjectAddress, Persistence, RelKind, ReplicaIdentity};
 use crate::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::array::Array;
@@ -59,6 +59,7 @@ pub const NAMES: &[&str] = &[
     "pg_get_partkeydef",
     "pg_get_partition_constraintdef",
     "pg_get_replica_identity_index",
+    "pg_relation_is_publishable",
     "pg_get_statisticsobjdef",
     "pg_get_statisticsobjdef_columns",
     "pg_get_statisticsobjdef_expressions",
@@ -140,6 +141,19 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_partition_constraintdef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(crate::partition::constraint_def(env, oid)?))
+        }
+        "pg_relation_is_publishable" => {
+            // NULL for an OID with no pg_class row; otherwise true only for ordinary permanent
+            // tables and partitioned tables outside the system catalogs.
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(match env.snapshot().relation(oid) {
+                Some(r) => Datum::Bool(
+                    matches!(r.kind, RelKind::Table | RelKind::PartitionedTable)
+                        && r.persistence == Persistence::Permanent
+                        && oid >= pgarbor_common::FIRST_NORMAL_OID,
+                ),
+                None => Datum::Null,
+            })
         }
         "pg_get_replica_identity_index" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
@@ -981,6 +995,14 @@ mod tests {
         let d = run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(1)]).unwrap();
         assert_eq!(d, Datum::text("(a > 0)"));
         assert_eq!(run("pg_get_expr", &[Datum::Null, Datum::Oid(1)]).unwrap(), Datum::Null);
+    }
+
+    #[test]
+    fn relation_is_publishable_skips_catalogs_and_unknown_oids() {
+        // pg_class is a system catalog: never publishable. An OID with no pg_class row is NULL.
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Oid(1259)]).unwrap(), Datum::Bool(false));
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Oid(999_999)]).unwrap(), Datum::Null);
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Null]).unwrap(), Datum::Null);
     }
 
     #[test]
