@@ -369,3 +369,24 @@ fn drop_owned_revokes_grants_on_objects_it_does_not_drop() {
     // The role can go only once no ACL names it, the one of the language included.
     run(&mut s, "DROP ROLE g");
 }
+
+#[test]
+fn a_validator_rejects_an_action_before_a_later_one_is_applied() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+           IF $1 @> ARRAY['bad=1'] THEN RAISE EXCEPTION 'bad opt'; END IF;
+         END $$;
+         CREATE FOREIGN DATA WRAPPER uw;
+         CREATE SERVER us FOREIGN DATA WRAPPER uw;
+         CREATE FOREIGN TABLE t (a int) SERVER us;
+         ALTER FOREIGN DATA WRAPPER uw VALIDATOR uval",
+    );
+    expect(&mut s, "ALTER FOREIGN TABLE t OPTIONS (ADD bad '1'), ALTER a OPTIONS (DROP nosuch)", "P0001", "bad opt");
+    expect(&mut s, "ALTER FOREIGN TABLE t OPTIONS (ADD bad '1'), ALTER nocol OPTIONS (ADD y '1')", "P0001", "bad opt");
+    expect(&mut s, "ALTER FOREIGN TABLE t OPTIONS (ADD x '1'), ALTER a OPTIONS (DROP nosuch)", "42704", "option \"nosuch\" not found");
+    expect(&mut s, "ALTER FOREIGN TABLE t ALTER a OPTIONS (DROP nosuch), OPTIONS (ADD bad '1')", "42704", "option \"nosuch\" not found");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_table WHERE ftoptions IS NULL"), ["1"]);
+}
