@@ -53,7 +53,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
+use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec, WindowCall};
+use crate::node_window::WindowInput;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, ProcKind};
@@ -358,22 +359,22 @@ impl CatalogCall {
     }
 }
 
-/// Result of a user-defined aggregate window call for every row of a partition. `vals` holds the
-/// arguments of each row (`None` when FILTER rejects it). A frame whose head moves uses the
-/// moving-aggregate functions, as nodeWindowAgg.c does. With `peers_share_result` (the frame ends at
-/// CURRENT ROW or UNBOUNDED FOLLOWING and excludes nothing) a row whose frame has the same head as
-/// the previous one and already covers it takes that result without another final-function call.
+/// Result of a user-defined aggregate window call for every row of a partition. A frame whose head
+/// moves uses the moving-aggregate functions, as nodeWindowAgg.c does; `head_moves` is false when
+/// the call may not use them. With `peers_share_result` (the frame ends at CURRENT ROW or UNBOUNDED
+/// FOLLOWING and excludes nothing) a row whose frame has the same head as the previous one and
+/// already covers it takes that result without another final-function call. `restarts` reads every
+/// frame again from its rows.
 pub(crate) fn user_window_aggregate(
     ex: &mut Executor,
-    agg: Oid,
-    arg_types: &[TypeId],
-    result_type: TypeId,
+    call: &WindowCall,
     head_moves: bool,
     peers_share_result: bool,
-    vals: &[Option<Vec<Datum>>],
+    restarts: bool,
+    input: &WindowInput,
     frames: &[WinFrame],
 ) -> Result<Vec<Datum>> {
-    let catalog = CatalogCall::lookup(ex.cx, agg, &[], arg_types, result_type, head_moves)?;
+    let catalog = CatalogCall::lookup(ex.cx, call.func, &[], &call.arg_types, call.result_type, head_moves)?;
     let mut out: Vec<Datum> = Vec::with_capacity(frames.len());
     let mut state = catalog.start();
     // The state covers `[lo, hi)`.
@@ -389,10 +390,11 @@ pub(crate) fn user_window_aggregate(
         // A head that moved needs the inverse function, even when FILTER rejected every row that
         // left (nodeWindowAgg.c restarts such a frame).
         let head_kept = f.start == lo || (catalog.inverse.is_some() && f.start > lo && f.start < hi);
-        let mut reuse = f.excluded.is_empty() && head_kept && f.end >= hi;
+        let mut reuse = !restarts && f.excluded.is_empty() && head_kept && f.end >= hi;
         if reuse {
-            for args in vals[lo..f.start].iter().flatten() {
-                if !catalog.remove(ex, &mut state, args)? {
+            for row in lo..f.start {
+                let Some(args) = input.args(ex, row)? else { continue };
+                if !catalog.remove(ex, &mut state, &args)? {
                     reuse = false;
                     break;
                 }
@@ -405,8 +407,8 @@ pub(crate) fn user_window_aggregate(
         for row in hi..f.end {
             ex.tick(&mut counter)?;
             if f.excluded.binary_search(&row).is_err() {
-                if let Some(args) = &vals[row] {
-                    catalog.add(ex, &mut state, args)?;
+                if let Some(args) = input.args(ex, row)? {
+                    catalog.add(ex, &mut state, &args)?;
                 }
             }
         }
