@@ -2090,6 +2090,8 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
             }
             other => {
                 if let Some(action) = disallowed_action(kind, other) {
+                    // `lookup_target` calls every index an `Index`; the refusal names the real kind.
+                    let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k);
                     return Err(errors::alter_action_not_supported(
                         action,
                         &qn.name,
