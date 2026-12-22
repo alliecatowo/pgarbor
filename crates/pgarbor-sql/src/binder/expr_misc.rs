@@ -53,7 +53,9 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
-use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
+use sqlparser::ast::{
+    AccessExpr, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, IntervalFields, Subscript,
+};
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
@@ -65,6 +67,7 @@ use super::expr_ops::make_op;
 use super::literal::bind_typed_string;
 use crate::diag;
 use crate::ir::{
+    QueryBody, RangeKind,
     ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };
@@ -280,15 +283,35 @@ pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD))
 }
 
+/// The members of a written row, `(a, b)` or `ROW(a, b)`. `None` for anything else, including a
+/// `ROW` with a `t.*` member or decorations, which binds as an ordinary expression.
+pub fn row_literal_elems(e: &Expr) -> Option<Vec<Expr>> {
+    match e {
+        Expr::Tuple(elems) => Some(elems.clone()),
+        Expr::Function(f) if super::expr_func::is_row_keyword(f) && f.within_group.is_empty() => match &f.args {
+            FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => list
+                .args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
 /// fields stay unknown, and nested `ROW` fields are bound the same way, so `coerce_record_to_complex`
 /// can coerce each literal to its declared field type.
 pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
     let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
     for e in elems {
-        let arg = match e {
-            Expr::Tuple(inner) => bind_composite_row_literal(b, inner, ec)?,
-            _ => bind_arg(b, e, ec)?.expr,
+        let arg = match row_literal_elems(e) {
+            Some(inner) => bind_composite_row_literal(b, &inner, ec)?,
+            None => bind_arg(b, e, ec)?.expr,
         };
         args.push(arg);
     }
@@ -663,29 +686,36 @@ struct CompositeAttr {
     dropped: bool,
 }
 
+/// The attributes of a `record` column of a sub-SELECT whose output expression is `ROW(..)`
+/// (PG `expandRecordVariable`).
+fn subquery_row_attrs(b: &Binder<'_>, arg: &BoundExpr) -> Option<Vec<CompositeAttr>> {
+    let ExprKind::Column(var) = &arg.kind else { return None };
+    let level = b.scopes.len().checked_sub(1 + var.levels_up as usize)?;
+    let entry = b.scopes.get(level)?.range_table.get((var.rt_index as usize).checked_sub(1)?)?;
+    let RangeKind::Subquery { query } = &entry.kind else { return None };
+    let QueryBody::Select(select) = &query.body else { return None };
+    let column = usize::try_from(var.attnum).ok()?.checked_sub(1)?;
+    let output = select.target_list.iter().filter(|t| !t.junk).nth(column)?;
+    let ExprKind::Row(row) = &output.expr.kind else { return None };
+    Some(row_attrs(row))
+}
+
+fn row_attrs(row: &RowExpr) -> Vec<CompositeAttr> {
+    row.names
+        .iter()
+        .zip(row.args.iter())
+        .map(|(name, a)| CompositeAttr { name: name.clone(), ty: a.ty, dropped: false })
+        .collect()
+}
+
 /// Attributes of a composite-valued expression (`ROW(..)` values carry their own names).
 fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>) -> Result<Vec<CompositeAttr>> {
     if let ExprKind::Row(row) = &arg.kind {
-        return Ok(row
-            .names
-            .iter()
-            .zip(row.args.iter())
-            .map(|(name, a)| CompositeAttr { name: name.clone(), ty: a.ty, dropped: false })
-            .collect());
+        return Ok(row_attrs(row));
     }
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
     if base == oids::RECORD {
-        // A builtin with OUT parameters describes its record (PG `get_expr_result_type`).
-        if let ExprKind::FuncCall(call) = &arg.kind {
-            let outs = pgarbor_types::catalog_data::builtin_proc(call.func).map(|p| p.out_columns()).unwrap_or_default();
-            if outs.len() > 1 {
-                return Ok(outs
-                    .into_iter()
-                    .map(|(name, oid)| CompositeAttr { name: name.to_string(), ty: TypeId::of(oid), dropped: false })
-                    .collect());
-            }
-        }
         // A call of a function with several OUT parameters has their row type.
         if let ExprKind::FuncCall(call) = &arg.kind {
             let outs = super::from::function_out_columns(b, Some(call.func), arg);
@@ -695,6 +725,9 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
                     .map(|(name, ty)| CompositeAttr { name, ty: TypeId::of(ty), dropped: false })
                     .collect());
             }
+        }
+        if let Some(attrs) = subquery_row_attrs(b, arg) {
+            return Ok(attrs);
         }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }
@@ -726,7 +759,8 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg
     match field_expr {
         Expr::Identifier(id) => {
             let pos = b.pos_span(id.span);
-            let expr = select_field(b, cur.expr, id, pos)?;
+            // PG points an unknown field at the value it was taken from.
+            let expr = select_field(b, cur.expr, id, cur.pos.or(pos))?;
             Ok(BoundArg::new(expr, pos))
         }
         Expr::Wildcard(_) => Err(PgError::new(

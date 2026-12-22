@@ -51,10 +51,11 @@ use crate::txn_block::BlockState;
 use crate::types::{RoleAuth, SessionOptions};
 
 /// Bootstrap the catalog of `branch` (module docs). Returns true if it did work.
-pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
+pub(crate) fn bootstrap_branch(db: &Database, branch: &BranchRef) -> Result<bool> {
     let engine = &db.inner.engine;
     // Throw-away internal session; a missing or deleted branch fails here with the branches error.
-    let handle = engine.attach_session(&SessionRequest::embedded(branch))?;
+    let request = SessionRequest { branch: branch.clone(), ..SessionRequest::embedded("") };
+    let handle = engine.attach_session(&request)?;
     let mut txn = engine.begin(&handle, &TxnOptions { kind: TxnKind::Explicit, ..TxnOptions::default() })?;
     txn.begin_statement()?;
     let created = persist::bootstrap(&mut txn.kv("BOOTSTRAP"))?;
@@ -63,20 +64,20 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
 }
 
 /// Build a connected session (module docs).
-pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
+pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
     attach(db, branch, opts, false)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
 pub(crate) fn connect_internal(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, true)
+    attach(db, &BranchRef::name(branch), opts, true)
 }
 
-fn attach(db: &Database, branch: &str, opts: SessionOptions, internal: bool) -> Result<Session> {
+fn attach(db: &Database, branch: &BranchRef, opts: SessionOptions, internal: bool) -> Result<Session> {
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
-    let (branch_id, snapshot) = read_catalog(db, branch)?;
+    let (branch_id, snapshot) = read_catalog_of(db, branch)?;
 
     // 3: role.
     let role: CatRole = match snapshot.role_by_name(&opts.user) {
@@ -288,8 +289,13 @@ fn fatal_err(code: SqlState, message: String) -> PgError {
 /// not bootstrapped is bootstrapped first when the engine is writable; read-only engines fail with
 /// XX001 `database is not initialized`.
 pub(crate) fn read_catalog(db: &Database, branch: &str) -> Result<(BranchId, CatalogSnapshot)> {
+    read_catalog_of(db, &BranchRef::name(branch))
+}
+
+/// [`read_catalog`] of a branch given by name or identity.
+fn read_catalog_of(db: &Database, branch: &BranchRef) -> Result<(BranchId, CatalogSnapshot)> {
     let engine = &db.inner.engine;
-    let rec = engine.branches().get(&BranchRef::name(branch))?;
+    let rec = engine.branches().get(branch)?;
     let id = rec.id;
     let head = engine.branch_head(&id, POSTGRES_DATABASE_OID)?;
     if persist::is_bootstrapped(&head.tree)? {
@@ -299,15 +305,15 @@ pub(crate) fn read_catalog(db: &Database, branch: &str) -> Result<(BranchId, Cat
     if engine.is_read_only() {
         return Err(fatal_err(SqlState(*b"XX001"), "database is not initialized".to_string()));
     }
-    bootstrap_branch(db, branch)?;
+    bootstrap_branch(db, &BranchRef::id(id))?;
     let head = engine.branch_head(&id, POSTGRES_DATABASE_OID)?;
     let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
     Ok((id, snapshot))
 }
 
 /// Credentials lookup (module docs).
-pub(crate) fn lookup_role_auth(db: &Database, branch: &str, user: &str) -> Result<Option<RoleAuth>> {
-    let (_, snapshot) = read_catalog(db, branch)?;
+pub(crate) fn lookup_role_auth(db: &Database, branch: &BranchRef, user: &str) -> Result<Option<RoleAuth>> {
+    let (_, snapshot) = read_catalog_of(db, branch)?;
     Ok(snapshot.role_by_name(user).map(|r| RoleAuth {
         name: r.name.clone(),
         oid: r.oid,
@@ -369,7 +375,7 @@ mod tests {
     #[test]
     fn in_memory_database_is_already_bootstrapped() {
         let db = Database::in_memory().expect("in-memory database");
-        assert!(!bootstrap_branch(&db, "main").expect("bootstrap"));
+        assert!(!bootstrap_branch(&db, &BranchRef::name("main")).expect("bootstrap"));
     }
 
     #[test]
@@ -377,7 +383,7 @@ mod tests {
         let db = Database::in_memory().expect("in-memory database");
         let mut unknown = SessionOptions::default();
         unknown.user = "x".to_string();
-        match connect_session(&db, "main", unknown) {
+        match connect_session(&db, &BranchRef::name("main"), unknown) {
             Ok(_) => panic!("unknown role must not connect"),
             Err(e) => {
                 assert_eq!(e.sqlstate.code(), "28000");
@@ -386,13 +392,13 @@ mod tests {
         }
         let mut no_db = SessionOptions::default();
         no_db.database = "nope".to_string();
-        match connect_session(&db, "main", no_db) {
+        match connect_session(&db, &BranchRef::name("main"), no_db) {
             Ok(_) => panic!("unknown database must not connect"),
             Err(e) => assert_eq!(e.sqlstate.code(), "3D000"),
         }
         let mut named = SessionOptions::default();
         named.application_name = "tests".to_string();
-        let s = connect_session(&db, "main", named).expect("connect as postgres");
+        let s = connect_session(&db, &BranchRef::name("main"), named).expect("connect as postgres");
         assert_eq!(s.setting("application_name").expect("show"), "tests");
     }
 }

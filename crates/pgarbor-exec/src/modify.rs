@@ -36,7 +36,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{acl_mode, TriggerEvent};
+use pgarbor_catalog::model::{acl_mode, Persistence, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -47,6 +47,7 @@ use pgarbor_plan::plan::{
 use pgarbor_sql::ir::MergeMatchKind;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
+use crate::rowstore::{self, RowLock};
 
 use crate::build::BuildCtx;
 use crate::dml_conflict::ConflictState;
@@ -61,6 +62,8 @@ use crate::tabledesc::{table_desc, TableDesc};
 
 /// Runtime state of one `ModifyTable` operator (module docs). Owns copies of everything it needs.
 struct ModifyTableOp {
+    /// The target is a temporary relation, writable in a read-only transaction.
+    temp_target: bool,
     op: ModifyOp,
     target: ModifyTarget,
     input: Box<dyn RowSource>,
@@ -151,17 +154,22 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
             }
         }
     }
-    b.cx.txn.check_writable(command)?;
+    // PG `ExecCheckXactReadOnly`: a read-only transaction may still write its temporary tables.
+    let temp_target = b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.persistence == Persistence::Temp);
+    if !temp_target {
+        b.cx.txn.check_writable(command)?;
+    }
     let input = b.child(&n.input)?;
     let policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
-        // The MERGE input is a join: a concurrently changed target row is a serialization failure.
+        // MERGE re-checks its target row itself (`run_merge`, EvalPlanQual).
         ModifyOp::Merge => EpqPolicy { quals: None, merge: true },
     };
     Ok(Box::new(ModifyTableOp {
         op: n.op,
         target: n.target.clone(),
+        temp_target,
         input,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
@@ -272,7 +280,7 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            p.count = run_merge(ex, &p.td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            p.count = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut p.ticks)?;
             self.finish(ex, &p)?;
             for row in &kept {
                 ex.tick(&mut p.ticks)?;
@@ -425,7 +433,9 @@ impl RowSource for ModifyTableOp {
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             }
+            let outer = ex.cx.txn.set_temp_writes(self.temp_target);
             let result = self.advance(ex);
+            ex.cx.txn.set_temp_writes(outer);
             if pushed {
                 ex.cx.stmt.wco.pop();
             }
@@ -458,13 +468,16 @@ fn merge_twice() -> PgError {
 
 /// MERGE: classify each joined input row, run the first applicable WHEN action (plan.rs `MergeSpec`).
 /// Returns the number of rows inserted/updated/deleted; RETURNING input rows go to `kept`.
+///
+/// READ COMMITTED EvalPlanQual (see [`lock_merge_target`]): when a concurrent transaction deleted the
+/// target row, its source row is re-classified as NOT MATCHED BY TARGET; when it updated the row and
+/// the join condition still holds on the latest version, the WHEN clauses run again over that version.
 #[allow(clippy::too_many_arguments)]
 fn run_merge(
     ex: &mut Executor,
     td: &crate::tabledesc::TableDesc,
     target: &ModifyTarget,
     spec: &MergeSpec,
-    policy: &EpqPolicy,
     rowid_slot: Option<u32>,
     input_rows: &[Row],
     want_returning: bool,
@@ -473,11 +486,11 @@ fn run_merge(
 ) -> Result<u64> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
-    let mut touched: HashSet<u64> = HashSet::new();
+    let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
     let mut count: u64 = 0;
     let nulls = vec![Datum::Null; ncols];
-    let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str| -> Row {
+    let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str, table: pgarbor_common::Oid| -> Row {
         let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 3);
         r.extend_from_slice(image);
         r.extend_from_slice(old);
@@ -485,82 +498,208 @@ fn run_merge(
         r.extend_from_slice(input);
         r.push(Datum::Text(action.to_string()));
         for absent in [action == "INSERT", action == "DELETE"] {
-            r.push(if absent { Datum::Null } else { Datum::Oid(td.oid) });
+            r.push(if absent { Datum::Null } else { Datum::Oid(table) });
         }
         r
     };
-    for input_row in input_rows {
+    for source_row in input_rows {
         ex.tick(ticks)?;
-        let rowid = rowid_of(input_row, rowid_slot)?;
-        let has_source = input_row.get(marker).is_some_and(|d| !d.is_null());
-        let kind = match (rowid.is_some(), has_source) {
-            (true, true) => MergeMatchKind::Matched,
-            (true, false) => MergeMatchKind::NotMatchedBySource,
-            (false, true) => MergeMatchKind::NotMatchedByTarget,
-            (false, false) => continue,
-        };
-        for a in spec.actions.iter().filter(|a| a.match_kind == kind) {
-            if let Some(c) = &a.condition {
-                if !eval::eval_qual(ex, c, input_row)? {
-                    continue;
+        // Set when EvalPlanQual restarts this input row with the latest target image.
+        let mut restarted: Option<Row> = None;
+        // The latest target image once this input row's target row has been locked by a restart path.
+        let mut pinned: Option<Vec<Datum>> = None;
+        'row: loop {
+            let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
+            // A row of an inheritance child is identified by its relation as well as its rowid.
+            let identity = match rowid_slot.and_then(|s| input_row.get(s as usize)) {
+                Some(Datum::Record(_)) => crate::dml_inherit::row_identity(input_row, rowid_slot, td.oid)?,
+                _ => rowid_of(input_row, rowid_slot)?.map(|rowid| (td.oid, rowid)),
+            };
+            let rowid = identity.map(|(_, rowid)| rowid);
+            let member = identity.map_or(td.oid, |(member, _)| member);
+            let has_source = input_row.get(marker).is_some_and(|d| !d.is_null());
+            let kind = match (rowid.is_some(), has_source) {
+                (true, true) => MergeMatchKind::Matched,
+                (true, false) => MergeMatchKind::NotMatchedBySource,
+                (false, true) => MergeMatchKind::NotMatchedByTarget,
+                (false, false) => break 'row,
+            };
+            for a in spec.actions.iter().filter(|a| a.match_kind == kind) {
+                if let Some(c) = &a.condition {
+                    if !eval::eval_qual(ex, c, input_row)? {
+                        continue;
+                    }
                 }
+                match &a.kind {
+                    MergePlanActionKind::DoNothing => {}
+                    MergePlanActionKind::Update(u) => {
+                        let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
+                        // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                            return Err(merge_twice());
+                        }
+                        if member != td.oid {
+                            touched.insert((member, rowid));
+                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid)? {
+                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
+                                count += 1;
+                                ex.rt.modified_rows.insert((member, rowid));
+                                if want_returning {
+                                    kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in));
+                                }
+                            }
+                            break 'row;
+                        }
+                        // PG `GetTupleForTrigger` always says "updated".
+                        let change = if crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
+                        rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
+                        let mode = dml_update::update_lock_mode(ex, td, u);
+                        let old = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, mode, &mut pinned)? {
+                            TargetLock::Current(img) => img,
+                            TargetLock::Restart(next) => {
+                                restarted = Some(next);
+                                continue 'row;
+                            }
+                            TargetLock::Skip => break 'row,
+                        };
+                        touched.insert((member, rowid));
+                        crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
+                        if let Some((_, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
+                            count += 1;
+                            ex.rt.modified_rows.insert((member, rowid));
+                            if want_returning {
+                                kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid));
+                            }
+                        }
+                    }
+                    MergePlanActionKind::Delete => {
+                        let rowid = rowid.ok_or_else(|| PgError::internal("MERGE DELETE without a target row"))?;
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                            return Err(merge_twice());
+                        }
+                        if member != td.oid {
+                            touched.insert((member, rowid));
+                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid)? {
+                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
+                                count += 1;
+                                ex.rt.modified_rows.insert((member, rowid));
+                                if want_returning {
+                                    kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE", member));
+                                }
+                            }
+                            break 'row;
+                        }
+                        dml_delete::check_before_delete(ex, td, rowid, "updated or deleted")?;
+                        let existing = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                            TargetLock::Current(img) => img,
+                            TargetLock::Restart(next) => {
+                                restarted = Some(next);
+                                continue 'row;
+                            }
+                            TargetLock::Skip => break 'row,
+                        };
+                        touched.insert((member, rowid));
+                        crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
+                        if dml_delete::apply_delete(ex, td, rowid, &existing, "updated or deleted")? {
+                            count += 1;
+                            ex.rt.modified_rows.insert((member, rowid));
+                            if want_returning {
+                                kept.push(ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid));
+                            }
+                        }
+                    }
+                    MergePlanActionKind::Insert { values, spec: ins } => {
+                        let vals = eval::eval_exprs(ex, values, input_row)?;
+                        if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
+                            count += 1;
+                            if want_returning {
+                                kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", td.oid));
+                            }
+                        }
+                    }
+                }
+                break 'row;
             }
-            match &a.kind {
-                MergePlanActionKind::DoNothing => {}
-                MergePlanActionKind::Update(u) => {
-                    let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
-                    // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
-                    if !touched.insert(rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
-                        return Err(merge_twice());
-                    }
-                    let old: Vec<Datum> = spec
-                        .target_slots
-                        .iter()
-                        .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
-                        .collect();
-                    crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
-                    if let Some((_, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
-                        count += 1;
-                        ex.rt.modified_rows.insert((target.table.oid, rowid));
-                        if want_returning {
-                            kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE"));
-                        }
-                    }
-                }
-                MergePlanActionKind::Delete => {
-                    let rowid = rowid.ok_or_else(|| PgError::internal("MERGE DELETE without a target row"))?;
-                    // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
-                    if !touched.insert(rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
-                        return Err(merge_twice());
-                    }
-                    let existing: Vec<Datum> = spec
-                        .target_slots
-                        .iter()
-                        .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
-                        .collect();
-                    crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
-                    if let Some(old) = dml_delete::delete_one(ex, td, policy, input_row, rowid)? {
-                        count += 1;
-                        ex.rt.modified_rows.insert((target.table.oid, rowid));
-                        if want_returning {
-                            kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE"));
-                        }
-                    }
-                }
-                MergePlanActionKind::Insert { values, spec: ins } => {
-                    let vals = eval::eval_exprs(ex, values, input_row)?;
-                    if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
-                        count += 1;
-                        if want_returning {
-                            kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT"));
-                        }
-                    }
-                }
-            }
-            break;
+            break 'row;
         }
     }
     Ok(count)
+}
+
+/// What a MERGE action does with its target row after locking it (EvalPlanQual).
+enum TargetLock {
+    /// Locked; the image the action works on.
+    Current(Vec<Datum>),
+    /// Run this input row again from the start (the target changed or vanished).
+    Restart(Row),
+    /// The join no longer holds for the latest target version: the source row takes no action.
+    Skip,
+}
+
+/// Lock the target row `rowid` for a WHEN action and classify the outcome under READ COMMITTED.
+/// `pinned` holds the latest image once a restart has locked the row, so the lock is not taken again.
+/// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
+#[allow(clippy::too_many_arguments)]
+fn lock_merge_target(
+    ex: &mut Executor,
+    td: &TableDesc,
+    spec: &MergeSpec,
+    rowid_slot: Option<u32>,
+    input_row: &[Datum],
+    rowid: u64,
+    has_source: bool,
+    mode: LockMode,
+    pinned: &mut Option<Vec<Datum>>,
+) -> Result<TargetLock> {
+    if let Some(img) = pinned {
+        return Ok(TargetLock::Current(img.clone()));
+    }
+    match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)? {
+        RowLock::Current(img) => Ok(TargetLock::Current(img)),
+        RowLock::NotAvailable => Err(error::row_lock_not_available(&td.name)),
+        // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
+        RowLock::Gone => {
+            let mut row = input_row.to_vec();
+            if let Some(slot) = rowid_slot {
+                *input_slot_mut(&mut row, slot)? = Datum::Null;
+            }
+            for slot in spec.target_slots.iter().flatten() {
+                *input_slot_mut(&mut row, *slot)? = Datum::Null;
+            }
+            Ok(TargetLock::Restart(row))
+        }
+        RowLock::Changed(latest) => {
+            if latest.len() != td.ncols() {
+                return Err(PgError::internal(format!(
+                    "latest image of row {rowid} has {} values, table {} has {} attributes",
+                    latest.len(),
+                    td.name,
+                    td.ncols()
+                )));
+            }
+            let mut row = input_row.to_vec();
+            for (attnum, slot) in spec.target_slots.iter().enumerate() {
+                if let Some(slot) = slot {
+                    *input_slot_mut(&mut row, *slot)? = latest[attnum].clone();
+                }
+            }
+            // A matched source row must still join the latest version; an absent source has no join to re-check.
+            if has_source {
+                if let Some(on) = &spec.on_condition {
+                    if !eval::eval_qual(ex, on, &row)? {
+                        return Ok(TargetLock::Skip);
+                    }
+                }
+            }
+            *pinned = Some(latest);
+            Ok(TargetLock::Restart(row))
+        }
+    }
+}
+
+/// Mutable input slot `slot`, or an internal error when the planner's slot is out of range.
+fn input_slot_mut(row: &mut Row, slot: u32) -> Result<&mut Datum> {
+    row.get_mut(slot as usize).ok_or_else(|| PgError::internal("MERGE input row is shorter than its layout"))
 }
 
 /// Target rowid of an input row: `Ok(None)` for a NULL rowid slot (no target row).
@@ -667,6 +806,7 @@ mod tests {
         let table = TableRef {
             check_as: None,
             select_cols: Vec::new(),
+            select_acl: None,
             oid: 16400,
             schema: "public".to_string(),
             name: "t".to_string(),
@@ -728,5 +868,14 @@ mod tests {
         assert_eq!(out, vec![Datum::Int4(9), Datum::Int4(2), Datum::Int4(3)]);
         assert_eq!(returning_input(image.clone(), &input, None), image);
         assert_eq!(returning_input(image.clone(), &input, Some(7)), image);
+    }
+
+    #[test]
+    fn merge_restart_slot_out_of_layout_is_internal_error() {
+        // EvalPlanQual writes target values into the input row by planner slot; a slot past the row's end
+        // must be an internal error, never a panic.
+        let mut row: Row = vec![Datum::Int8(1)];
+        assert!(input_slot_mut(&mut row, 0).is_ok());
+        assert!(input_slot_mut(&mut row, 3).is_err());
     }
 }

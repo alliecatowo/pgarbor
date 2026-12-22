@@ -146,6 +146,11 @@ impl ColumnSpec {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstraintSpecKind {
+    /// `ALTER TABLE ... ADD [CONSTRAINT n] {PRIMARY KEY | UNIQUE} USING INDEX index`.
+    UsingIndex {
+        index: String,
+        primary: bool,
+    },
     PrimaryKey {
         columns: Vec<String>,
         /// `INCLUDE (...)` columns of the backing index.
@@ -295,6 +300,8 @@ pub struct CreateTableExtra {
     pub on_commit: OnCommitAction,
     /// `OF type`: OID of the composite type (`Relation::of_type`).
     pub of_type: Option<Oid>,
+    /// `USING name` (or `default_table_access_method`) naming a user-defined table access method.
+    pub access_method: Option<String>,
     /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
     /// table's own indexes and before its foreign keys.
     pub like_objects: Vec<LikeObject>,
@@ -396,6 +403,8 @@ pub struct IndexSpec {
     pub if_not_exists: bool,
     /// Accepted and ignored (`CREATE INDEX CONCURRENTLY` behaves as a plain build).
     pub concurrently: bool,
+    /// `ON ONLY table`: do not create the index on the partitions of a partitioned table.
+    pub only: bool,
 }
 
 /// CREATE [OR REPLACE] [MATERIALIZED] VIEW.
@@ -720,4 +729,11 @@ impl ExprRewriter for NoRewrite {
     ) -> pgarbor_common::Result<StoredExpr> {
         Ok(expr.clone())
     }
+}
+
+/// An index column named by `ALTER INDEX ... ALTER COLUMN`: its 1-based number or its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexColumnSpec {
+    Number(i16),
+    Name(String),
 }

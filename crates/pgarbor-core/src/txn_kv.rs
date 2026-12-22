@@ -135,7 +135,7 @@ impl<'t> TxnKv<'t> {
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
     fn prepare_write(&mut self, key: &[u8], lock: bool, overwrite: bool) -> Result<()> {
         self.txn.check_not_failed()?;
-        if self.txn.read_only {
+        if self.txn.read_only && !self.txn.temp_writes {
             return Err(error::read_only_transaction(self.command));
         }
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
