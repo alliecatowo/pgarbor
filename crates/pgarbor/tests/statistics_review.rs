@@ -310,3 +310,40 @@ fn skipped_analyze_keeps_no_lock_of_its_own() {
     execute(&mut holder, "COMMIT; BEGIN");
     assert_eq!(holder.simple_query("LOCK TABLE t NOWAIT").unwrap_err().sqlstate.code(), "55P03");
 }
+
+#[test]
+fn vacuum_and_analyze_hold_no_lock_on_a_finished_relation() {
+    for command in ["VACUUM a, b", "ANALYZE a, b"] {
+        let db = Database::in_memory().unwrap();
+        let mut holder = session(&db, "main");
+        execute(&mut holder, "CREATE TABLE a(x int)");
+        execute(&mut holder, "CREATE TABLE b(x int)");
+        execute(&mut holder, "BEGIN; LOCK TABLE b IN SHARE UPDATE EXCLUSIVE MODE");
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| execute(&mut session(&db, "main"), command));
+            let waiting = "SELECT count(*) FROM pg_locks WHERE relation = 'b'::regclass AND NOT granted";
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while rows(&mut holder, waiting) != vec![vec![Datum::Int8(1)]] {
+                assert!(std::time::Instant::now() < deadline, "{command} never waited for b");
+                std::thread::yield_now();
+            }
+            execute(&mut holder, "LOCK TABLE a IN SHARE UPDATE EXCLUSIVE MODE NOWAIT");
+            execute(&mut holder, "COMMIT");
+            worker.join().unwrap();
+        });
+    }
+}
+
+#[test]
+fn multi_relation_vacuum_runs_through_the_extended_protocol() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a(x int)");
+    execute(&mut s, "CREATE TABLE b(x int)");
+    execute(&mut s, "INSERT INTO a VALUES (1)");
+    s.parse("", "VACUUM (ANALYZE) a, b", &[]).unwrap();
+    s.bind("", "", &[], &[], &[]).unwrap();
+    s.execute("", 0).unwrap();
+    s.sync().unwrap();
+    assert_eq!(rows(&mut s, "SELECT reltuples FROM pg_class WHERE relname = 'a'"), vec![vec![Datum::Float4(1.0)]]);
+}

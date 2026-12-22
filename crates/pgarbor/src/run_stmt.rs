@@ -25,6 +25,7 @@
 //!      `session_utility::*`; `Prepare/Execute/Deallocate` -> `prepared::*`;
 //!    * `Lock` additionally requires a transaction block (`require_transaction_block("LOCK TABLE")`);
 //!      `Maintenance` of `Vacuum` inside a block: 25001 `VACUUM cannot run inside a transaction block`;
+//!      outside a block `Vacuum` runs in `vacuum_in_own_transactions`, one transaction per relation;
 //!      `CreateDatabase`/`DropDatabase`: 25001 `CREATE DATABASE cannot run inside a transaction block`
 //!      (then the executor's 0A000);
 //!    * `Explain` whose inner statement is `Execute`: substitute the prepared statement's bound inner
@@ -55,11 +56,11 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::{execute_with_channel, ExecResult};
+use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -283,6 +284,13 @@ impl Session {
             _ => {}
         }
 
+        // Outside a transaction block VACUUM and ANALYZE commit between relations.
+        if let BoundStatement::Vacuum(v) = &statement {
+            if self.block == BlockState::Started {
+                return self.vacuum_in_own_transactions(v, notices);
+            }
+        }
+
         let mut statement = statement;
         let mut values = params.values.clone();
         let mut types = param_types;
@@ -337,6 +345,51 @@ impl Session {
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
+    }
+
+    /// VACUUM / ANALYZE that is not part of a transaction block: with several relations, the
+    /// listing transaction is committed and each relation gets its own, so one relation's locks
+    /// are released before the next is waited for. An error keeps the work already committed.
+    fn vacuum_in_own_transactions(&mut self, v: &BoundVacuum, notices: &mut Vec<PgError>) -> Result<StatementResult> {
+        let command = if v.vacuum { "VACUUM" } else { "ANALYZE" };
+        let limits = self.live_txn()?.limits();
+        let env = self.refresh_env()?;
+        let (work, side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_work_list(cx, v))?;
+        notices.extend(side.notices);
+        let own_transactions = work.len() > 1;
+        if own_transactions {
+            self.end_transaction(true)?;
+        }
+        for item in &work {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                if own_transactions {
+                    self.ensure_txn()?;
+                    let txn = self.live_txn()?;
+                    txn.set_limits(limits);
+                    txn.begin_statement()?;
+                }
+                let env = self.refresh_env()?;
+                match self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_relation(cx, v, item)) {
+                    Ok(((), side)) => {
+                        notices.extend(side.notices);
+                        break;
+                    }
+                    // Only this relation is redone: the ones before it are committed.
+                    Err(e) if own_transactions && attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                        self.end_transaction(false)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if own_transactions {
+                self.end_transaction(true)?;
+            }
+        }
+        // The caller ends the statement's transaction as it does for any other.
+        self.ensure_txn()?;
+        Ok(StatementResult::Command { tag: command.to_string() })
     }
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query

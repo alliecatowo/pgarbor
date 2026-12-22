@@ -27,7 +27,7 @@ use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::{error, eval, index_key, perm, ExecResult};
 
 /// One relation to process.
-struct Work {
+pub struct VacuumWork {
     relation: Oid,
     /// Column names (empty = all).
     columns: Vec<String>,
@@ -37,10 +37,8 @@ struct Work {
 
 pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecResult> {
     let tag = if v.vacuum { "VACUUM" } else { "ANALYZE" };
-    if !v.only_database_stats {
-        for work in work_list(cx, v)? {
-            process(cx, v, &work)?;
-        }
+    for work in vacuum_work_list(cx, v)? {
+        vacuum_relation(cx, v, &work)?;
     }
     Ok(ExecResult::command(tag))
 }
@@ -55,7 +53,10 @@ fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
 
 /// Expand the written targets to partitions and inheritance children and drop what cannot be
 /// processed, with PG's warnings.
-fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
+pub fn vacuum_work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<VacuumWork>> {
+    if v.only_database_stats {
+        return Ok(Vec::new());
+    }
     let verb = if v.vacuum { "vacuum" } else { "analyze" };
     let snap = cx.se.env.snapshot().clone();
     let explicit = !v.targets.is_empty();
@@ -112,7 +113,7 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
                 Err(e) => return Err(e),
             }
             let inherited = snap.inheritance_tree(oid).len() > 1;
-            out.push(Work { relation: oid, columns: target.columns.clone(), inherited });
+            out.push(VacuumWork { relation: oid, columns: target.columns.clone(), inherited });
         }
     }
     Ok(out)
@@ -460,7 +461,9 @@ fn vacuum_index_stats(cx: &ExecContext, table: Oid, idx: &IndexDesc, total: usiz
     Ok(IndexStats { index: idx.oid, pages: i32::try_from(pages).unwrap_or(i32::MAX), tuples: entries as f32, columns: Vec::new() })
 }
 
-fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
+/// Process one item of [`vacuum_work_list`]. Its locks last as long as the transaction: outside a
+/// transaction block the session gives every item its own (PG `vacuum`, `use_own_xacts`).
+pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
     let oid = work.relation;
     let snap = cx.se.env.snapshot().clone();
     let Some(rel) = snap.relation(oid) else { return Ok(()) };
@@ -479,7 +482,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
     with_restricted_search_path(cx, rel.owner, |cx| process_as_owner(cx, v, work, &snap, rel))
 }
 
-fn process_as_owner(cx: &mut ExecContext, v: &BoundVacuum, work: &Work, snap: &CatalogSnapshot, rel: &Relation) -> Result<()> {
+fn process_as_owner(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork, snap: &CatalogSnapshot, rel: &Relation) -> Result<()> {
     let oid = work.relation;
     if v.vacuum {
         summarize_brin(cx, oid)?;
