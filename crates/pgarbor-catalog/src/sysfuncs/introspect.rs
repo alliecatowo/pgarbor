@@ -132,7 +132,7 @@ fn partition_member(ctx: &CatalogCallCtx, args: &[Datum]) -> Option<Oid> {
     (rel.partition_of.is_some() || rel.partition_key.is_some()).then_some(rel.oid)
 }
 
-/// `pg_partition_tree` rows `(relid, parentrelid, level, isleaf)`, breadth first from `root`.
+/// `pg_partition_tree` rows `(relid, parentrelid, isleaf, level)`, breadth first from `root`.
 fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
     let snap = ctx.env.snapshot();
     snap.inheritance_tree(root)
@@ -144,8 +144,8 @@ fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
             Some(Datum::Record(vec![
                 Datum::Oid(rel),
                 ancestors.first().copied().map_or(Datum::Null, Datum::Oid),
-                Datum::Int4(i32::try_from(level).unwrap_or(i32::MAX)),
                 Datum::Bool(relation.partition_key.is_none()),
+                Datum::Int4(i32::try_from(level).unwrap_or(i32::MAX)),
             ]))
         })
         .collect()
