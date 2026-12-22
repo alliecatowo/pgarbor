@@ -12,7 +12,7 @@ use crate::diag::{self, ExprClause};
 use crate::names::QualName;
 use crate::ir::{BoundStatement, PolicyStmt};
 
-fn policy_ctx() -> ExprCtx {
+pub(crate) fn policy_ctx() -> ExprCtx {
     ExprCtx {
         clause: ExprClause::PolicyExpression,
         aggs_ok: false,

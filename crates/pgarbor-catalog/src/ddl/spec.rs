@@ -686,6 +686,26 @@ pub trait ExprRewriter {
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
 
+    /// The view query (`owner` is the view) or policy condition (`owner` is its table) `expr` after a relation
+    /// or column was renamed or moved. `old` is the catalog before the change, in which the text still
+    /// binds; the result names the same objects as `new` does.
+    fn rewrite_query(
+        &self,
+        owner: Oid,
+        expr: &StoredExpr,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// [`ExprRewriter::rewrite_query`] for the SQL-standard body of `function`.
+    fn rewrite_routine_body(
+        &self,
+        function: &Function,
+        body: &StoredExpr,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
     /// [`ExprRewriter::rewrite`] for a trigger's WHEN condition, whose columns are written `old.x` and
     /// `new.x`.
     fn rewrite_trigger_condition(
@@ -708,6 +728,26 @@ impl ExprRewriter for NoRewrite {
         _env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr> {
         Ok(expr.clone())
+    }
+
+    fn rewrite_query(
+        &self,
+        _owner: Oid,
+        expr: &StoredExpr,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(expr.clone())
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        _function: &Function,
+        body: &StoredExpr,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(body.clone())
     }
 
     fn rewrite_trigger_condition(

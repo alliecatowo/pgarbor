@@ -216,6 +216,10 @@ pub struct Binder<'a> {
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
     pub storing_definition: bool,
+    /// Set while reading a definition that may have been stored before nested queries qualified their
+    /// references to the outermost level. A bare name in a nested query, or in ORDER BY where an output column
+    /// has the same name, is then a column of the outermost level; `Some(true)` once one was found.
+    pub bare_outer: Option<bool>,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
     /// Relations named in FROM without `ONLY`: their inheritance children are read too.
@@ -271,6 +275,7 @@ impl<'a> Binder<'a> {
             agg_depth: 0,
             expanding_views: Vec::new(),
             storing_definition: false,
+            bare_outer: None,
             views: Vec::new(),
             inherited: Vec::new(),
             also_view: None,

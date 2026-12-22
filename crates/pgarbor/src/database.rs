@@ -32,6 +32,7 @@ use pgarbor_catalog::persist::is_bootstrapped;
 use pgarbor_catalog::CatalogCache;
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::Engine;
+use pgarbor_sql::rewrite::qualify_stored_definitions;
 
 use crate::bootstrap;
 use crate::notify::NotifyHub;
@@ -72,7 +73,7 @@ impl Database {
         Database {
             inner: Arc::new(DbInner {
                 engine,
-                catalog_cache: CatalogCache::default(),
+                catalog_cache: CatalogCache::default().with_upgrade(qualify_stored_definitions),
                 notify: NotifyHub::new(),
                 opts,
                 path,

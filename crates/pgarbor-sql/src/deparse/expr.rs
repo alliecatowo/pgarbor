@@ -65,11 +65,11 @@
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, AggKind};
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::{io, names, oids, Datum, IoConfig, IoCtx, TypeId};
+use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
 use crate::ir::{
-    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ExprKind,
+    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ColumnRef, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
 use super::query::deparse_query_inline;
@@ -437,6 +437,13 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
+            // A field of a whole row is the column itself, as in PostgreSQL's parser.
+            if let ExprKind::Column(c) = &f.arg.kind {
+                if let Some(text) = (c.attnum == 0).then(|| ctx.namer.column(&ColumnRef { attnum: f.field, ..*c })).flatten() {
+                    out.push_str(&text);
+                    return Ok(());
+                }
+            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
@@ -446,7 +453,12 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 out.push(')');
             }
             out.push('.');
-            out.push_str(&quote_identifier(&f.field_name)?);
+            // The composite type can be a table's, whose column may have been renamed since binding.
+            let table = ctx.env.type_info(registry::base_type(ctx.env, f.arg.ty.oid)).map(|t| t.relid);
+            let column = table
+                .and_then(|oid| ctx.catalog.snapshot().relation(oid))
+                .and_then(|r| r.columns.iter().find(|c| c.attnum == f.field));
+            out.push_str(&quote_identifier(column.map_or(&f.field_name, |c| &c.name))?);
             Ok(())
         }
         ExprKind::Subscript(s) => {
