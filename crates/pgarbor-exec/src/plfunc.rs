@@ -20,6 +20,7 @@ use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, ExprKind, QueryBody};
+use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::cast::{find_cast, CastContext, CastPathway};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{oids, Datum, TypeId};
@@ -159,12 +160,8 @@ pub(crate) fn call_checked_function(
         }
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
-        let record_columns = cx.stmt.record_columns.take();
         let out = match engine {
-            Some(LanguageEngine::Sql) => {
-                cx.stmt.record_columns = record_columns;
-                call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args)
-            }
+            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args),
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
@@ -461,7 +458,8 @@ pub fn call_sql_function(
     want_set: bool,
     const_args: bool,
 ) -> Result<CallOutput> {
-    let record_columns = cx.stmt.record_columns.take();
+    // Taken before any statement of the body runs, which may call other functions.
+    let record_desc = cx.stmt.record_desc.take();
     let stmts = match &f.sql_body {
         Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
         None => spi::parse(&f.body),
@@ -517,24 +515,60 @@ pub fn call_sql_function(
     if !last.returns_rows {
         return Err(final_stmt_mismatch());
     }
-    // With a column definition list PG reports shape errors against the final statement.
-    let shape_context = record_columns.as_ref().map(|_| format!("SQL function \"{}\" statement {n}", f.name));
-    let fields = record_columns.or_else(|| result_fields(cx, f, result_type, arg_types));
+    let fields = result_fields(cx, f, result_type, arg_types);
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
+    // A `record` function takes its row shape from the caller's column definition list.
+    let fields = match fields {
+        None if result_type.oid == oids::RECORD => match record_desc {
+            // A single composite column is the result row itself.
+            Some(desc) if !(col_types.len() == 1 && is_row_type(cx, col_types[0].oid)) => {
+                check_record_columns(cx, f, n, &col_types, &desc)?;
+                Some(desc.into_iter().map(|ty| (String::new(), ty)).collect())
+            }
+            _ => None,
+        },
+        fields => fields,
+    };
     let mut out = Vec::new();
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
         let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline);
-        out.push(shaped.map_err(|e| match &shape_context {
-            Some(line) if e.sqlstate == SqlState(*b"42P13") => e.with_context_line(line.clone()),
-            _ => e,
-        })?);
+        out.push(shaped?);
     }
     if f.retset || want_set {
         Ok(CallOutput::Set(out))
     } else {
         Ok(CallOutput::Scalar(out.into_iter().next().unwrap_or(Datum::Null)))
     }
+}
+
+fn is_row_type(cx: &ExecContext, oid: Oid) -> bool {
+    oid == oids::RECORD || cx.se.env.type_info(oid).is_some_and(|t| t.is_composite())
+}
+
+/// PG `check_sql_fn_retval` against a column definition list: statement `stmt` (the last one) must
+/// give one assignment-coercible column per definition.
+fn check_record_columns(cx: &ExecContext, f: &Function, stmt: usize, actual: &[TypeId], declared: &[TypeId]) -> Result<()> {
+    let mismatch = |detail: String| {
+        PgError::new(SqlState(*b"42P13"), "return type mismatch in function declared to return record")
+            .with_detail(detail)
+            .with_context_line(format!("SQL function \"{}\" statement {stmt}", f.name))
+    };
+    for (i, (from, to)) in actual.iter().zip(declared).enumerate() {
+        if !can_coerce_type(&cx.se.env, &[from.oid], &[to.oid], CastContext::Assignment)? {
+            return Err(mismatch(format!(
+                "Final statement returns {} instead of {} at column {}.",
+                type_name(cx, *from),
+                type_name(cx, *to),
+                i + 1
+            )));
+        }
+    }
+    if actual.len() != declared.len() {
+        let many = if actual.len() < declared.len() { "few" } else { "many" };
+        return Err(mismatch(format!("Final statement returns too {many} columns.")));
+    }
+    Ok(())
 }
 
 /// CALL of a SQL procedure: `result_type` is `record` when it has OUT / INOUT parameters (their

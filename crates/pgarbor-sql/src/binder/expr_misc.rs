@@ -67,6 +67,7 @@ use super::expr_ops::make_op;
 use super::literal::bind_typed_string;
 use crate::diag;
 use crate::ir::{
+    QueryBody, RangeKind,
     ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };
@@ -659,15 +660,32 @@ struct CompositeAttr {
     dropped: bool,
 }
 
+/// The attributes of a `record` column of a sub-SELECT whose output expression is `ROW(..)`
+/// (PG `expandRecordVariable`).
+fn subquery_row_attrs(b: &Binder<'_>, arg: &BoundExpr) -> Option<Vec<CompositeAttr>> {
+    let ExprKind::Column(var) = &arg.kind else { return None };
+    let level = b.scopes.len().checked_sub(1 + var.levels_up as usize)?;
+    let entry = b.scopes.get(level)?.range_table.get((var.rt_index as usize).checked_sub(1)?)?;
+    let RangeKind::Subquery { query } = &entry.kind else { return None };
+    let QueryBody::Select(select) = &query.body else { return None };
+    let column = usize::try_from(var.attnum).ok()?.checked_sub(1)?;
+    let output = select.target_list.iter().filter(|t| !t.junk).nth(column)?;
+    let ExprKind::Row(row) = &output.expr.kind else { return None };
+    Some(row_attrs(row))
+}
+
+fn row_attrs(row: &RowExpr) -> Vec<CompositeAttr> {
+    row.names
+        .iter()
+        .zip(row.args.iter())
+        .map(|(name, a)| CompositeAttr { name: name.clone(), ty: a.ty, dropped: false })
+        .collect()
+}
+
 /// Attributes of a composite-valued expression (`ROW(..)` values carry their own names).
 fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>) -> Result<Vec<CompositeAttr>> {
     if let ExprKind::Row(row) = &arg.kind {
-        return Ok(row
-            .names
-            .iter()
-            .zip(row.args.iter())
-            .map(|(name, a)| CompositeAttr { name: name.clone(), ty: a.ty, dropped: false })
-            .collect());
+        return Ok(row_attrs(row));
     }
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
@@ -681,6 +699,9 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
                     .map(|(name, oid)| CompositeAttr { name: name.to_string(), ty: TypeId::of(oid), dropped: false })
                     .collect());
             }
+        }
+        if let Some(attrs) = subquery_row_attrs(b, arg) {
+            return Ok(attrs);
         }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }
@@ -712,9 +733,8 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg
     match field_expr {
         Expr::Identifier(id) => {
             let pos = b.pos_span(id.span);
-            // PG reports a missing field where the whole selected expression starts.
-            let pos = cur.pos.or(pos);
-            let expr = select_field(b, cur.expr, id, pos)?;
+            // PG points an unknown field at the value it was taken from.
+            let expr = select_field(b, cur.expr, id, cur.pos.or(pos))?;
             Ok(BoundArg::new(expr, pos))
         }
         Expr::Wildcard(_) => Err(PgError::new(

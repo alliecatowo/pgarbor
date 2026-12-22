@@ -48,7 +48,6 @@ use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
-    AccessExpr,
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
@@ -139,31 +138,14 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
     let mut subscripted: Vec<(i16, usize)> = Vec::new();
     for a in assignments {
         match &a.target {
-            AssignmentTarget::ColumnName(name) if is_subscript_target(name) => {
+            AssignmentTarget::ColumnName(name) if is_indirected_target(b, name, target) => {
                 let at = subscripted.len();
                 super::subscript_assign::bind(b, name, &a.value, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
                 if let Some(&(attnum, _)) = subscripted.get(at) {
                     mark_update(b, target_rt, attnum)?;
                 }
             }
-            AssignmentTarget::ColumnName(name) if field_target(b, name, target).is_some() => {
-                let idents = field_target(b, name, target).unwrap_or_default();
-                let at = subscripted.len();
-                let pos = b.pos(name);
-                super::subscript_assign::bind_field(b, &idents, &a.value, pos, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
-                if let Some(&(attnum, _)) = subscripted.get(at) {
-                    mark_update(b, target_rt, attnum)?;
-                }
-            }
             AssignmentTarget::ColumnName(name) => {
-                if let Some((col, chain)) = field_path(b, target, name) {
-                    let pos = b.pos(name);
-                    super::subscript_assign::bind_field(
-                        b, &col, &chain, &a.value, target, target_rt, pos, &mut seen, &mut subscripted, &mut out,
-                    )?;
-                    mark_update(b, target_rt, col.attnum)?;
-                    continue;
-                }
                 let col = resolve_set_column(b, target, target_rt, name)?;
                 claim(&mut seen, &col)?;
                 let is_default = is_default_keyword(&a.value);
@@ -344,51 +326,31 @@ impl SetCol {
     }
 }
 
-fn is_subscript_target(name: &ObjectName) -> bool {
+pub(super) fn is_subscript_target(name: &ObjectName) -> bool {
     matches!(
         name.0.last(),
         Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::SUBSCRIPT_TARGET_MARKER
     )
 }
 
-/// The identifiers of a `SET col.field` target: two or more names, the first one a column.
-fn field_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> Option<Vec<Ident>> {
-    let idents: Vec<Ident> = name
-        .0
-        .iter()
-        .map(|part| match part {
-            ObjectNamePart::Identifier(id) => Some(id.clone()),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    let column = b.ident(idents.first()?);
-    (idents.len() > 1 && target.live_columns().any(|c| c.name == column)).then_some(idents)
+/// A marked subscripted target, or `SET col.field = ..` on a column of the target.
+fn is_indirected_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> bool {
+    is_subscript_target(name)
+        || (name.0.len() > 1
+            && name.0.first().and_then(ObjectNamePart::as_ident).is_some_and(|first| {
+                let col = b.ident(first);
+                target.live_columns().any(|c| c.name == col)
+            }))
 }
 
 /// `SET a[2] = ..` / `SET c.f = ..`: the parser rewrites the indirection of a SET target into a trailing
-/// [`crate::parser::SUBSCRIPT_TARGET_MARKER`] part. Assigning into a subscript or field is not executed yet
+/// [`crate::parser::SUBSCRIPT_TARGET_MARKER`] part. A multiple-column item cannot assign into one yet
 /// (amendment pgarbor-sql-01), so it fails here with 0A000 instead of resolving a qualified column name.
 fn reject_indirected_target(name: &ObjectName) -> Result<()> {
     if is_subscript_target(name) {
         return Err(PgError::unimplemented("SQL-28", "subscript or field assignment in UPDATE"));
     }
     Ok(())
-}
-
-/// `SET col.field[.field..]`: the column and the fields, when the first of several names is a column
-/// of the target.
-fn field_path(b: &mut Binder, target: &TargetTable, name: &ObjectName) -> Option<(SetCol, Vec<AccessExpr>)> {
-    let mut idents = name.0.iter().map(|part| match part {
-        ObjectNamePart::Identifier(id) => Some(id),
-        _ => None,
-    });
-    let column = b.ident(idents.next()??);
-    let chain: Vec<AccessExpr> =
-        idents.map(|id| id.map(|id| AccessExpr::Dot(Expr::Identifier(id.clone())))).collect::<Option<_>>()?;
-    if chain.is_empty() {
-        return None;
-    }
-    target.live_columns().find(|c| c.name == column).map(|c| (SetCol::from_target(c), chain))
 }
 
 /// Resolve one SET target name against the DML target (PG `transformUpdateTargetList`).
@@ -421,8 +383,8 @@ pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt
             None => Err(diag::column_of_relation_missing(&col, &target.name, pos)),
         };
     }
-    // Qualified or indirected target: `bind_field` takes plain column fields; other forms reaching
-    // here with an existing column are not supported.
+    // Qualified target: a single assignment to a field of a column went to `subscript_assign`, so an
+    // existing column here is part of a multiple-column item, which is not executed yet.
     if target.live_columns().any(|c| c.name == col) {
         return Err(diag::unsupported_construct("field or subscript assignment in SET", pos));
     }
