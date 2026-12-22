@@ -147,3 +147,27 @@ fn a_sql_function_with_a_ddl_body_is_not_analyzed_for_inlining() {
         );
     }
 }
+
+// PG compares a row with the CYCLE path by the built-in record equality, not by the name `=`.
+#[test]
+fn cycle_ignores_a_record_equality_operator_that_shadows_the_built_in() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE SCHEMA mine",
+        "CREATE FUNCTION mine.never(record, record) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN false; END'",
+        "CREATE OPERATOR mine.= (FUNCTION = mine.never, LEFTARG = record, RIGHTARG = record)",
+        "SET search_path = mine, pg_catalog",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT ROW(1) = ANY(ARRAY[ROW(1)])"), [[Datum::Bool(false)]]);
+    // LIMIT: a traversal that misses its cycle would not end.
+    let walk = "WITH RECURSIVE t(a) AS (SELECT 1 UNION ALL SELECT 3 - a FROM t) CYCLE a SET m USING p \
+                SELECT a, m, p::pg_catalog.text FROM t LIMIT 10";
+    let expected: Vec<Vec<Datum>> = [(1, false, "{(1)}"), (2, false, "{(1),(2)}"), (1, true, "{(1),(2),(1)}")]
+        .iter()
+        .map(|(a, m, p)| vec![Datum::Int4(*a), Datum::Bool(*m), Datum::Text((*p).into())])
+        .collect();
+    assert_eq!(rows(&mut s, walk), expected);
+}

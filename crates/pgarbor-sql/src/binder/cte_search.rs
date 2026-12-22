@@ -13,7 +13,7 @@ use sqlparser::parser::Parser;
 
 use super::context::{Binder, ExprCtx};
 use super::{coerce, expr};
-use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER};
+use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
 
 struct Search {
     position: u32,
@@ -323,7 +323,10 @@ impl Clauses {
             let key = row(&c.columns);
             left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
-            right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {to} ELSE {default} END AS {mark}"));
+            // `{key} OPERATOR(pg_catalog.=) ANY({prev})`, in the marked form the statement parser gives
+            // it: sqlparser alone cannot read a qualified operator before ANY.
+            let seen = format!("{key} ~ ANY((\"{QUANTIFIED_OPERATOR_MARKER}pg_catalog.=\", {prev}))");
+            right_items.push(format!("CASE WHEN {seen} THEN {to} ELSE {default} END AS {mark}"));
             right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{key}]) AS {path}"));
             stop = Some(format!("SELECT {}.{mark} OPERATOR(pg_catalog.<>) {to}", quote(&alias)));
         }
