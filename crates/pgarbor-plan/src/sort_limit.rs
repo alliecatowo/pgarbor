@@ -85,9 +85,12 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
             cur = wrap_distinct(cur, key_slots, true);
         }
         _ => {
-            let keys = sort_key_specs(&q.order_by, &cur.vars)?;
-            if !keys.is_empty() {
-                cur = wrap_sort(cur, keys);
+            // With locking, `build_select` already sorted below LockRows (see `sorted_below_lock`).
+            if !sorted_below_lock(sel, q) {
+                let keys = sort_key_specs(&q.order_by, &cur.vars)?;
+                if !keys.is_empty() {
+                    cur = wrap_sort(cur, keys);
+                }
             }
         }
     }
@@ -292,7 +295,13 @@ fn wrap_plan(input: LogicalPlan, node: impl FnOnce(LogicalPlan) -> LogicalNode) 
     LogicalPlan { node: node(input), vars, out, rels, level }
 }
 
-fn wrap_sort(input: LogicalPlan, keys: Vec<SortKeySpec>) -> LogicalPlan {
+/// True when `build_select` already put the ORDER BY sort below LockRows: a locking select with
+/// ORDER BY. The sort must not run again above the lock, or LIMIT would see the wrong order.
+pub fn sorted_below_lock(sel: Option<&BoundSelect>, q: &BoundQuery) -> bool {
+    sel.is_some() && !q.locking.is_empty() && !q.order_by.is_empty()
+}
+
+pub(crate) fn wrap_sort(input: LogicalPlan, keys: Vec<SortKeySpec>) -> LogicalPlan {
     wrap_plan(input, |input| LogicalNode::Sort(Box::new(LogicalSort { input, keys })))
 }
 
