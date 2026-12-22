@@ -102,11 +102,15 @@ pub struct DropTarget {
     /// Routines only: the written argument list has no parameter mode at all, so PG's second
     /// `LookupFuncWithArgs` pass (PROCEDURE and ROUTINE) also matches all argument types, OUT included.
     pub all_args_lookup: bool,
+    /// Routines only: the written IN-argument types as PG `TypeNameToString` spells them (`int4`,
+    /// `pg_catalog.int4` for `integer`), used by the IF EXISTS NOTICE. `None` falls back to the
+    /// resolved type names.
+    pub arg_spellings: Option<Vec<String>>,
 }
 
 impl DropTarget {
     pub fn simple(name: impl Into<String>) -> DropTarget {
-        DropTarget { schema: None, name: name.into(), args: None, all_args_lookup: false }
+        DropTarget { schema: None, name: name.into(), args: None, all_args_lookup: false, arg_spellings: None }
     }
 }
 
@@ -417,10 +421,16 @@ impl<'a> CatalogTxn<'a> {
                     Some(c) => (c, signature_string(env, &qualified, types)?),
                     None => {
                         if if_exists {
-                            let mut names = Vec::with_capacity(types.len());
-                            for o in types {
-                                names.push(notice_type_name(env, *o)?);
-                            }
+                            let names = match &t.arg_spellings {
+                                Some(spelled) => spelled.clone(),
+                                None => {
+                                    let mut names = Vec::with_capacity(types.len());
+                                    for o in types {
+                                        names.push(notice_type_name(env, *o)?);
+                                    }
+                                    names
+                                }
+                            };
                             self.notice(skip_notice(format!(
                                 "{word} {qualified}({}) does not exist, skipping",
                                 names.join(",")
@@ -588,7 +598,7 @@ mod tests {
     #[test]
     fn missing_schema_if_exists_is_notice() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false };
+        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
         let (res, _) = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], true, DropBehavior::Restrict)
         })?;
@@ -600,7 +610,7 @@ mod tests {
     #[test]
     fn missing_schema_without_if_exists_is_3f000() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false };
+        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
         let err = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], false, DropBehavior::Restrict)
         })
@@ -617,7 +627,7 @@ mod tests {
             DropKind::MaterializedView, DropKind::ForeignTable];
         for kind in kinds {
             let (mut kv, env) = testing::bootstrapped()?;
-            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), args: None, all_args_lookup: false, arg_spellings: None };
             let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema.clone()], false, DropBehavior::Restrict))
                 .err().expect("missing schema must fail");
             assert_eq!(err.sqlstate.code(), "3F000");
@@ -626,7 +636,7 @@ mod tests {
             let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema], true, DropBehavior::Restrict))?;
             assert_eq!(res.outcome.notices[0].message, "schema \"zz_nos\" does not exist, skipping");
 
-            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), args: None, all_args_lookup: false };
+            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), args: None, all_args_lookup: false, arg_spellings: None };
             let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object.clone()], false, DropBehavior::Restrict))
                 .err().expect("missing relation must fail");
             assert_eq!(err.sqlstate.code(), if kind == DropKind::Index { "42704" } else { "42P01" });
@@ -694,7 +704,7 @@ mod tests {
     #[test]
     fn routine_with_args_if_exists_notice_uses_internal_names() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: None, name: "nosuch".to_string(), args: Some(vec![oids::INT4]), all_args_lookup: false };
+        let target = DropTarget { schema: None, name: "nosuch".to_string(), args: Some(vec![oids::INT4]), all_args_lookup: false, arg_spellings: None };
         let (res, _) = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Function, &[target], true, DropBehavior::Restrict)
         })?;
@@ -719,7 +729,7 @@ mod tests {
     #[test]
     fn system_relation_is_permission_denied() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("pg_catalog".to_string()), name: "pg_class".to_string(), args: None, all_args_lookup: false };
+        let target = DropTarget { schema: Some("pg_catalog".to_string()), name: "pg_class".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
         let err = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], false, DropBehavior::Restrict)
         })
