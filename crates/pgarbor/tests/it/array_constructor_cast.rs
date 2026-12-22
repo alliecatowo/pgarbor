@@ -17,3 +17,15 @@ fn cast_reaches_every_element_of_an_array_constructor() {
     let text = |t: &str| Datum::Text(t.into());
     assert_eq!(got, vec![vec![text("{{1,2},{NULL,NULL}}"), text("{{NULL,NULL},{1,2}}"), text("{1,a}"), text("{abc,a}")]]);
 }
+
+#[test]
+fn binary_coercible_array_cast_changes_the_element_type() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let got = rows(
+        &mut s,
+        "select '{a}' = ARRAY['a']::varchar[], ('{a}'::text[])::varchar[] = '{a}'::varchar[], \
+         (ARRAY['a']::varchar[] || array['b']::varchar(5)[])::text",
+    );
+    assert_eq!(got, vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Text("{a,b}".into())]]);
+}
