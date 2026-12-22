@@ -16,13 +16,12 @@ use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};
 use pgarbor_catalog::StoredExpr;
-use super::rule_walk;
-use super::scope::shift_levels;
+use super::rule_walk::walk_expr;
 use super::stored::{bind_stored_expr, virtual_generation_exprs};
 use crate::diag::ExprClause;
 use crate::ir::{
     AccessNeeded, BoolExpr, BoolOp, BoundExpr, BoundQuery, BoundSelect, ColumnOrigin, DistinctSpec, ExprKind,
-    FromItem, GroupBy, OutputColumn, QueryBody, RangeEntry, RangeKind, TargetEntry, TargetWco, WcoKind,
+    FromItem, GroupBy, OutputColumn, QueryBody, RangeEntry, RangeKind, RowExpr, TargetEntry, TargetWco, WcoKind,
 };
 
 /// The statement command a policy set is selected for.
@@ -132,23 +131,54 @@ fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Resu
     if open > 0 && e.contains_sublink() {
         return Err(recursion());
     }
-    let generated = virtual_generation_exprs(b, rel.oid, 1)?;
-    if !generated.is_empty() {
-        rule_walk::walk_expr(&mut e, 0, &mut |x, depth| {
-            let ExprKind::Column(c) = &x.kind else { return Ok(false) };
-            if c.levels_up != depth || c.rt_index != 1 {
-                return Ok(false);
-            }
-            let Some((_, value)) = generated.iter().find(|(slot, _)| *slot + 1 == c.attnum as usize) else { return Ok(false) };
-            *x = shift_levels(value.clone(), depth)?;
-            Ok(true)
-        })?;
-    }
+    compute_virtual_columns(b, rel, &mut e)?;
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)
     } else {
         super::coerce::coerce_to_boolean(b, &super::context::BoundArg::new(e, None), "POLICY")
     }
+}
+
+/// The rows that a policy is checked against have no value in their VIRTUAL columns: replace each read of one by its
+/// generation expression (PG `expand_generated_columns_in_expr`).
+fn compute_virtual_columns(b: &mut Binder, rel: &Relation, e: &mut BoundExpr) -> Result<()> {
+    let generated = virtual_generation_exprs(b, rel.oid, 1)?;
+    if generated.is_empty() {
+        return Ok(());
+    }
+    // The value of the column in `slot`, for an expression `depth` query levels below the policy.
+    let read = |slot: usize, depth: u32| -> Result<BoundExpr> {
+        let column = &rel.columns[slot];
+        if column.dropped {
+            return Ok(BoundExpr::null(TypeId::TEXT));
+        }
+        match generated.iter().find(|(at, _)| *at == slot) {
+            Some((_, value)) => value.clone().transform(&mut |mut e: BoundExpr| {
+                if let ExprKind::Column(c) = &mut e.kind {
+                    c.levels_up += depth;
+                }
+                Ok(e)
+            }),
+            None => Ok(BoundExpr::column(depth, 1, slot as i16 + 1, column.type_id)),
+        }
+    };
+    walk_expr(e, 0, &mut |e, depth| {
+        let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+        if c.levels_up != depth || c.attnum < 0 {
+            return Ok(false);
+        }
+        if c.attnum == 0 {
+            let args = (0..rel.columns.len()).map(|slot| read(slot, depth)).collect::<Result<Vec<_>>>()?;
+            let names = rel.columns.iter().map(|c| c.name.clone()).collect();
+            *e = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), e.ty);
+            return Ok(true);
+        }
+        let slot = c.attnum as usize - 1;
+        if generated.iter().any(|(at, _)| *at == slot) {
+            *e = read(slot, depth)?;
+        }
+        Ok(true)
+    })
 }
 
 fn or_all(mut parts: Vec<BoundExpr>) -> BoundExpr {

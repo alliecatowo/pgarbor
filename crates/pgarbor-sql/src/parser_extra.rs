@@ -13,7 +13,7 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
-use crate::extra_stmt::{LargeObjectAction, RoutineSetting};
+use crate::extra_stmt::{GrantedRole, LargeObjectAction, RoutineSetting};
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -789,9 +789,19 @@ fn role_spec(cx: &mut Cx<'_>) -> Result<Ident> {
             return Ok(Ident { value: (*kw).to_string(), quote_style: None, span: t.span.clone() });
         }
     }
-    // `GROUP` is a reserved word (not a RoleSpec); the role-membership forms have no GROUP noise word.
-    if is_word(&t, "GROUP") {
-        return Err(cx.fail_at(&t));
+    if let Token::Word(w) = &t.token {
+        // `RoleSpec: NonReservedWord`. The name "none" is refused however it is written.
+        let lower = w.value.to_ascii_lowercase();
+        if w.quote_style.is_none() && crate::strict_check::is_reserved(&lower) {
+            return Err(cx.fail_at(&t));
+        }
+        if w.value == "none" || (w.quote_style.is_none() && lower == "none") {
+            let e = PgError::new(SqlState::RESERVED_NAME, "role name \"none\" is reserved");
+            return Err(match cx.src.pos_of_span(t.span.clone()) {
+                Some(p) => e.with_position(p),
+                None => e,
+            });
+        }
     }
     cx.ident()
 }
@@ -1873,7 +1883,8 @@ fn parse_alter_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     if !cx.word("ROLE") {
         cx.expect_word("USER")?;
     }
-    let name = role_spec(cx)?;
+    let all = is_word(&cx.peek(), "ALL");
+    let name = if all { cx.ident()? } else { role_spec(cx)? };
     if ["IN", "SET", "RESET"].iter().any(|w| is_word(&cx.peek(), w)) {
         let database = if cx.word("IN") {
             cx.expect_word("DATABASE")?;
@@ -1887,6 +1898,9 @@ fn parse_alter_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         };
         cx.finish()?;
         return Ok(ExtraStatement::AlterRoleSetting { name, database, change });
+    }
+    if all {
+        return Err(cx.fail_here());
     }
     cx.word("WITH");
     let options = role_options(cx, false)?;
@@ -2692,12 +2706,47 @@ fn role_grant_form(tokens: &[TokenWithSpan]) -> Option<bool> {
     (!has_on && has_to).then_some(grant)
 }
 
+/// gram.y `privilege` where it names a role: `ColId`, or one of the reserved words that are privileges, with an
+/// optional column list (refused when the statement runs).
+fn granted_role(cx: &mut Cx<'_>) -> Result<GrantedRole> {
+    let t = cx.peek();
+    let mut name = cx.ident()?;
+    if let (Token::Word(w), None) = (&t.token, name.quote_style) {
+        let lower = w.value.to_ascii_lowercase();
+        if lower == "alter" && cx.word("SYSTEM") {
+            name.value = "alter system".to_string();
+            return Ok(GrantedRole { name, columns: false });
+        }
+        if crate::strict_check::NON_COLID_KEYWORDS.contains(&lower.as_str())
+            && !matches!(lower.as_str(), "select" | "references" | "create")
+        {
+            return Err(cx.fail_at(&t));
+        }
+    }
+    let columns = cx.token(&Token::LParen);
+    if columns {
+        cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+    }
+    Ok(GrantedRole { name, columns })
+}
+
+/// gram.y `privilege_list` of role names. `ALL [PRIVILEGES]` starts the other forms of the statement, which go on
+/// with `ON`.
+fn granted_roles(cx: &mut Cx<'_>) -> Result<Vec<GrantedRole>> {
+    if cx.word("ALL") {
+        cx.word("PRIVILEGES");
+        return Err(cx.fail_here());
+    }
+    cx.comma_list(granted_role)
+}
+
 /// `GRANT role, ... TO role, ... [WITH option, ...] [GRANTED BY role]` and
 /// `REVOKE [name OPTION FOR] role, ... FROM role, ... [GRANTED BY role] [CASCADE | RESTRICT]`.
 fn parse_grant_role(cx: &mut Cx<'_>, grant: bool) -> Result<ExtraStatement> {
     cx.expect_word(if grant { "GRANT" } else { "REVOKE" })?;
     if grant {
-        let roles = cx.comma_list(|c| c.ident())?;
+        let roles = granted_roles(cx)?;
         cx.expect_word("TO")?;
         let grantees = role_list(cx)?;
         let mut options = Vec::new();
@@ -2718,20 +2767,21 @@ fn parse_grant_role(cx: &mut Cx<'_>, grant: bool) -> Result<ExtraStatement> {
         cx.finish()?;
         return Ok(ExtraStatement::GrantRole { roles, grantees, options, grantor });
     }
-    // `REVOKE name OPTION FOR role ..` versus `REVOKE role [, role ...] ..`: the first name decides.
-    let first = cx.ident()?;
+    // `REVOKE name OPTION FOR role ..` versus `REVOKE role [, role ...] ..`: the word after the name decides.
     let mut option_for = None;
-    let mut roles = Vec::new();
-    if cx.word("OPTION") {
-        cx.expect_word("FOR")?;
-        option_for = Some(first);
-        roles = cx.comma_list(|c| c.ident())?;
-    } else {
-        roles.push(first);
-        while cx.token(&Token::Comma) {
-            roles.push(cx.ident()?);
+    if is_word(&cx.p.peek_nth_token(1), "OPTION") {
+        // `REVOKE GRANT OPTION FOR` takes privileges on an object, so `ON` is missing.
+        if cx.word("GRANT") {
+            cx.expect_word("OPTION")?;
+            cx.expect_word("FOR")?;
+            granted_roles(cx)?;
+            return Err(cx.fail_here());
         }
+        option_for = Some(granted_role(cx)?.name);
+        cx.expect_word("OPTION")?;
+        cx.expect_word("FOR")?;
     }
+    let roles = granted_roles(cx)?;
     cx.expect_word("FROM")?;
     let grantees = role_list(cx)?;
     let grantor = parse_granted_by(cx)?;
@@ -3132,6 +3182,10 @@ mod tests {
         Ident::new(s)
     }
 
+    fn granted(s: &str) -> GrantedRole {
+        GrantedRole { name: Ident::new(s), columns: false }
+    }
+
     fn is_extra(sql: &str) -> bool {
         is_extra_statement(&lex(sql)).expect("is_extra_statement")
     }
@@ -3265,12 +3319,36 @@ mod tests {
     }
 
     #[test]
+    fn role_membership_takes_names_and_not_role_keywords() {
+        for (sql, near) in [
+            ("GRANT current_user TO c", "current_user"),
+            ("GRANT a, session_user TO c", "session_user"),
+            ("GRANT user TO c", "user"),
+            ("REVOKE a, current_role FROM c", "current_role"),
+            ("REVOKE ADMIN OPTION FOR current_user FROM a", "current_user"),
+            ("GRANT ALL TO c", "TO"),
+            ("GRANT a TO user", "user"),
+        ] {
+            let e = err(sql);
+            assert_eq!(e.message, format!("syntax error at or near \"{near}\""), "{sql}");
+            assert_eq!(e.position, sql.rfind(near).map(|p| p as u32 + 1), "{sql}");
+        }
+        ok("GRANT \"current_user\", none, select TO current_user, session_user");
+        for sql in ["GRANT a TO none", "REVOKE a FROM \"none\""] {
+            let e = err(sql);
+            assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::RESERVED_NAME, "role name \"none\" is reserved"), "{sql}");
+        }
+        let ExtraStatement::GrantRole { roles, .. } = ok("GRANT a (x, y), b TO c") else { panic!("GRANT of roles") };
+        assert_eq!(roles.iter().map(|r| r.columns).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
     fn role_membership_grant_revoke_and_misc_alter_forms() {
         assert!(!is_extra("GRANT SELECT ON t TO r"));
         assert_eq!(
             ok("GRANT a, b TO m WITH ADMIN OPTION, INHERIT FALSE GRANTED BY g"),
             ExtraStatement::GrantRole {
-                roles: vec![ident("a"), ident("b")],
+                roles: vec![granted("a"), granted("b")],
                 grantees: vec![ident("m")],
                 options: vec![(ident("ADMIN"), true), (ident("INHERIT"), false)],
                 grantor: Some(ident("g")),
@@ -3280,7 +3358,7 @@ mod tests {
             ok("REVOKE ADMIN OPTION FOR a FROM m CASCADE"),
             ExtraStatement::RevokeRole {
                 option_for: Some(ident("ADMIN")),
-                roles: vec![ident("a")],
+                roles: vec![granted("a")],
                 grantees: vec![ident("m")],
                 grantor: None,
                 cascade: true,
@@ -3290,7 +3368,7 @@ mod tests {
             ok("REVOKE a, b FROM m"),
             ExtraStatement::RevokeRole {
                 option_for: None,
-                roles: vec![ident("a"), ident("b")],
+                roles: vec![granted("a"), granted("b")],
                 grantees: vec![ident("m")],
                 grantor: None,
                 cascade: false,

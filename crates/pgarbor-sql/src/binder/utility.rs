@@ -1094,7 +1094,9 @@ fn bind_reindex(
     let targets: Vec<Oid> = match kind {
         ReindexKind::Index => {
             let name = name.ok_or_else(|| diag::syntax_error_near(";", None))?;
-            vec![index_oid(b, name)?]
+            let index = index_oid(b, name)?;
+            b.env.check_index_maintain(index)?;
+            vec![index]
         }
         ReindexKind::Table => {
             let name = name.ok_or_else(|| diag::syntax_error_near(";", None))?;
@@ -1273,12 +1275,16 @@ fn bind_cluster(
             let qn = b.qual(name)?;
             check_database(b, &qn)?;
             let env: &CatalogEnv = b.env;
+            let not_table = || {
+                let message = format!("\"{}\" is not a table or materialized view", qn.name);
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
+            };
+            if !matches!(env.resolve_class(qn.schema.as_deref(), &qn.name)?, ClassRef::Relation(_)) {
+                return Err(not_table());
+            }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
             if !is_table_like(rel.kind) {
-                return Err(PgError::new(
-                    SqlState::WRONG_OBJECT_TYPE,
-                    format!("\"{}\" is not a table or materialized view", rel.name),
-                ));
+                return Err(not_table());
             }
             env.check_relation_privilege(&rel, acl_mode::MAINTAIN)?;
             targets.push(rel.oid);

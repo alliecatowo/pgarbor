@@ -53,7 +53,7 @@ use super::context::Binder;
 use super::dispatch::{GRANT_FURTHER_ROUTINES_KEY, GRANT_ROUTINE_KEY};
 use super::types;
 use crate::diag;
-use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, ParameterGrant};
+use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, GrantedRole, ParameterGrant};
 use crate::ir::{BoundParameterGrant, BoundStatement};
 use crate::names::QualName;
 
@@ -397,7 +397,7 @@ pub fn bind_grant_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
 /// names, grantor, grantees, then the granted roles.
 pub fn bind_grant_role_extra(
     b: &mut Binder,
-    roles: &[Ident],
+    roles: &[GrantedRole],
     grantees: &[Ident],
     options: &[(Ident, bool)],
     grantor: Option<&Ident>,
@@ -421,7 +421,7 @@ pub fn bind_grant_role_extra(
     }
     let mut specs = Vec::with_capacity(roles.len() * members.len());
     for r in roles {
-        let role = role_from_ident(b, r)?;
+        let role = granted_role_oid(b, r)?;
         for &member in &members {
             specs.push(MembershipSpec { role, member, grantor, admin_option, inherit_option, set_option });
         }
@@ -434,7 +434,7 @@ pub fn bind_grant_role_extra(
 pub fn bind_revoke_role_extra(
     b: &mut Binder,
     option_for: Option<&Ident>,
-    roles: &[Ident],
+    roles: &[GrantedRole],
     grantees: &[Ident],
     grantor: Option<&Ident>,
     cascade: bool,
@@ -459,12 +459,22 @@ pub fn bind_revoke_role_extra(
     }
     let mut specs = Vec::with_capacity(roles.len() * members.len());
     for r in roles {
-        let role = role_from_ident(b, r)?;
+        let role = granted_role_oid(b, r)?;
         for &member in &members {
             specs.push(MembershipSpec { role, member, grantor, admin_option: None, inherit_option: None, set_option: None });
         }
     }
     Ok(BoundStatement::RevokeRole { specs, admin_option_only, cascade })
+}
+
+/// A role that GRANT gives or REVOKE takes away. It is always a name: the keywords for the running role are not
+/// in this position (PG `GrantRole`).
+fn granted_role_oid(b: &mut Binder, role: &GrantedRole) -> Result<Oid> {
+    if role.columns {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "column names cannot be included in GRANT/REVOKE ROLE"));
+    }
+    let name = b.ident(&role.name);
+    b.env.role_oid(&name)
 }
 
 /// 42601 `unrecognized role option "x"` at the option name.

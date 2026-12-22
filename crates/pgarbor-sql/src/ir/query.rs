@@ -208,6 +208,24 @@ impl RangeEntry {
             _ => self,
         }
     }
+
+    /// The stored relation whose rows these are. With row security a sub-select stands for it, whose columns are
+    /// those of the table.
+    pub fn table_oid(&self) -> Option<pgarbor_common::Oid> {
+        match &self.kind {
+            RangeKind::Relation { oid, .. } => Some(*oid),
+            RangeKind::Subquery { query } if self.access.rls_wrapper => match &query.body {
+                QueryBody::Select(sel) => sel.range_table.first().and_then(RangeEntry::table_oid),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The table, view or sequence that the statement names here.
+    pub fn relation_oid(&self) -> Option<pgarbor_common::Oid> {
+        self.access.view.or_else(|| self.table_oid()).filter(|oid| *oid != 0)
+    }
 }
 
 /// Built-in tablesample methods.

@@ -105,6 +105,17 @@ fn plain_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     Ok(q)
 }
 
+/// [`plain_name`] where the grammar has `ColId`: an unquoted reserved word, like CURRENT_USER, is a syntax error.
+fn col_id_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
+    if let [ObjectNamePart::Identifier(id)] = name.0.as_slice() {
+        let reserved = crate::strict_check::NON_COLID_KEYWORDS.contains(&id.value.to_ascii_lowercase().as_str());
+        if id.quote_style.is_none() && reserved {
+            return Err(diag::syntax_error_near(&id.value, b.pos_span(id.span)));
+        }
+    }
+    plain_name(b, name)
+}
+
 /// The DROP target of a schema-qualifiable name without arguments (tables, types, domains, ...).
 fn plain_target(b: &mut Binder, name: &ObjectName) -> Result<DropTarget> {
     let q = name_of(b, name)?;
@@ -495,7 +506,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
 
 /// COMMENT ON SCHEMA name (never qualified in PG's grammar).
 fn comment_schema(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.lookup_namespace(&q.name) {
         Some(ns) => Ok(Resolved::Addr(ObjectAddress::namespace(ns))),
@@ -604,7 +615,7 @@ fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> Result<String> {
 
 /// COMMENT ON ROLE / USER name.
 fn comment_role(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.snapshot().role_by_name(&q.name) {
         Some(role) => Ok(Resolved::Addr(ObjectAddress::new(ObjClass::Role, role.oid))),
@@ -619,7 +630,7 @@ fn comment_role(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Re
 
 /// COMMENT ON DATABASE name.
 fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.snapshot().database_by_name(&q.name) {
         Some(db) => Ok(Resolved::Addr(ObjectAddress::new(ObjClass::Database, db.oid))),

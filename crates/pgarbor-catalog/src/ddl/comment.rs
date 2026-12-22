@@ -37,10 +37,10 @@
 //! Every object whose owner is in `old_roles` gets `new_owner`, in this order: schemas, relations
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
-//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or member of both `old_roles` and `new_owner`
-//! (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role "r"
-//! may reassign objects owned by it.`). Roles that own nothing are skipped. Pinned/builtin objects
-//! are never reassigned (owner `postgres` rows of system catalogs are not persisted).
+//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: the privileges of
+//! `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL `Only roles with
+//! privileges of role "r" may reassign objects owned by it.`). Roles that own nothing are skipped. The objects of
+//! `postgres` and of the predefined roles belong to the system: naming such a role is 2BP01.
 //!
 //! ## DROP OWNED BY roles [CASCADE]
 //! Drops every object owned by the roles (through `drop_objects` with the given behavior, so dependent
@@ -154,7 +154,8 @@ impl<'a> CatalogTxn<'a> {
             ensure_column_live(&snap, addr)?;
         }
         self.require_owner(addr)?;
-        if addr.is_pinned() && !self.current_is_superuser(&snap) {
+        // Roles have their own rule, which holds for predefined roles too.
+        if addr.is_pinned() && addr.class != ObjClass::Role && !self.current_is_superuser(&snap) {
             return Err(owner_error(&snap, addr));
         }
         // Empty text deletes the row (handled by set_description).
@@ -507,29 +508,38 @@ impl<'a> CatalogTxn<'a> {
             .or_else(|| d.indexes.get(&oid).map(|i| i.owner))
     }
 
-    /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): superuser, or the
-    /// current role has the privileges of every old role and is a member of the new owner.
+    /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): the current role has the
+    /// privileges of every old role and of the new owner.
+    ///
+    /// The objects of the bootstrap superuser and of the predefined roles belong to the system.
     fn check_reassign_permission(&mut self, old_roles: &[Oid], new_owner: Option<Oid>) -> Result<()> {
         let env = self.env()?;
         let snap = env.snapshot();
         let cur = self.current_user();
         let graph = RoleGraph::build(snap, env.database())?;
-        if graph.is_superuser(cur) {
-            return Ok(());
-        }
         let verb = if new_owner.is_some() { "reassign" } else { "drop" };
+        let denied = |detail: String| {
+            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects")).with_detail(detail))
+        };
         for &old in old_roles {
             if !graph.has_privs_of_role(cur, old)? {
                 let name = role_name(snap, old)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects"))
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it.")));
+                return denied(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it."));
             }
         }
         if let Some(new) = new_owner {
             if !graph.has_privs_of_role(cur, new)? {
                 let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects to it.")));
+                return denied(format!("Only roles with privileges of role \"{name}\" may reassign objects to it."));
+            }
+        }
+        for &old in old_roles {
+            if ObjectAddress::new(ObjClass::Role, old).is_pinned() {
+                let verb = if new_owner.is_some() { "reassign ownership of" } else { "drop" };
+                return Err(PgError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!("cannot {verb} objects owned by role {} because they are required by the database system", role_name(snap, old)?),
+                ));
             }
         }
         Ok(())

@@ -272,24 +272,16 @@ pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: boo
         .snapshot()
         .relation(oid)
         .ok_or_else(|| PgError::internal("ddl_view: relation missing from catalog snapshot"))?;
-    if matches!(rel.kind, RelKind::MatView | RelKind::Table | RelKind::PartitionedTable) {
-        b.env.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
+    if !matches!(rel.kind, RelKind::MatView | RelKind::Table | RelKind::PartitionedTable) {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("\"{}\" is not a table or materialized view", rel.name),
+        ));
     }
-    match rel.kind {
-        RelKind::MatView => {}
-        // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).
-        RelKind::Table | RelKind::PartitionedTable => {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("\"{}\" is not a materialized view", rel.name),
-            ))
-        }
-        _ => {
-            return Err(PgError::new(
-                SqlState::WRONG_OBJECT_TYPE,
-                format!("\"{}\" is not a table or materialized view", rel.name),
-            ))
-        }
+    b.env.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
+    // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).
+    if rel.kind != RelKind::MatView {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("\"{}\" is not a materialized view", rel.name)));
     }
     if concurrently && !with_data {
         return Err(PgError::new(

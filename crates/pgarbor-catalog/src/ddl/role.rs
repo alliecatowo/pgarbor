@@ -256,6 +256,22 @@ fn is_member_of_role_nosuper(d: &CatalogData, member: Oid, role: Oid) -> bool {
     member == role || roles_closure(&memberships(d), member, Recurse::Members, 0).0.contains(&role)
 }
 
+/// Who may act on a role as its "owner", as COMMENT ON ROLE does (PG `check_object_ownership`): superusers
+/// for a superuser, and otherwise a role that has CREATEROLE and the ADMIN option on it.
+pub(super) fn check_role_ownership(d: &CatalogData, current: Oid, role: Oid) -> Result<()> {
+    let denied = |detail: String| Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied").with_detail(detail));
+    if is_super(d, role) {
+        if !is_super(d, current) {
+            return denied("The current user must have the SUPERUSER attribute.".into());
+        }
+    } else if !has_createrole(d, current) {
+        return denied("The current user must have the CREATEROLE attribute.".into());
+    } else if !is_admin_of_role(d, current, role) {
+        return denied(format!("The current user must have the ADMIN option on role \"{}\".", name_of(d, role)));
+    }
+    Ok(())
+}
+
 /// PG `check_role_membership_authorization`.
 fn check_membership_authorization(d: &CatalogData, current: Oid, roleid: Oid, is_grant: bool) -> Result<()> {
     let rn = name_of(d, roleid);

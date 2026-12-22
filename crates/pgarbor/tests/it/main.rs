@@ -140,6 +140,8 @@ mod sql_xml_mapping;
 mod bundled_extensions;
 mod sql_aclitem_roles;
 mod sql_privilege_checks;
+mod sql_role_commands;
+mod secured_table_columns;
 mod plpgsql_legacy_strings;
 mod not_null_not_valid;
 mod acl_and_snapshot_functions;

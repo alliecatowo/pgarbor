@@ -43,7 +43,7 @@
 //! requires a unique index (55000 `cannot refresh materialized view "public.mv" concurrently` HINT
 //! `Create a unique index with no WHERE clause on one or more columns of the materialized view.`)
 //! and a populated matview (55000 `CONCURRENTLY cannot be used when the materialized view is not
-//! populated`) - checked by `check_refresh_concurrently`.
+//! populated`) - checked by `check_refresh_concurrently`. The MAINTAIN right is the caller's to check.
 //!
 //! Column defaults on views (`ALTER VIEW v ALTER COLUMN c SET DEFAULT`, used by auto-updatable
 //! views) go through `alter_column::set_column_default`, which accepts views.

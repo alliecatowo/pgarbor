@@ -333,6 +333,14 @@ pub enum DatabaseOptionValue {
 }
 
 
+/// A role in `GRANT role TO ..` or `REVOKE role FROM ..`, written where the other forms have a privilege.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrantedRole {
+    pub name: Ident,
+    /// A column list follows the name, which only privileges can have.
+    pub columns: bool,
+}
+
 /// Statements parsed by `parser_extra`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -442,10 +450,10 @@ pub enum ExtraStatement {
     AlterTypeSetSchema { name: ObjectName, schema: Ident },
     /// `GRANT role, ... TO member, ... [WITH {ADMIN|INHERIT|SET} {OPTION|TRUE|FALSE}, ...] [GRANTED BY r]`
     /// (gram.y `GrantRoleStmt`). `options` keep the written option name and its boolean value.
-    GrantRole { roles: Vec<Ident>, grantees: Vec<Ident>, options: Vec<(Ident, bool)>, grantor: Option<Ident> },
+    GrantRole { roles: Vec<GrantedRole>, grantees: Vec<Ident>, options: Vec<(Ident, bool)>, grantor: Option<Ident> },
     /// `REVOKE [{ADMIN|INHERIT|SET} OPTION FOR] role, ... FROM member, ... [GRANTED BY r] [CASCADE|RESTRICT]`
     /// (gram.y `RevokeRoleStmt`); `option_for` is the written option name.
-    RevokeRole { option_for: Option<Ident>, roles: Vec<Ident>, grantees: Vec<Ident>, grantor: Option<Ident>, cascade: bool },
+    RevokeRole { option_for: Option<Ident>, roles: Vec<GrantedRole>, grantees: Vec<Ident>, grantor: Option<Ident>, cascade: bool },
     /// `ALTER DEFAULT PRIVILEGES [FOR {ROLE|USER} r, ...] [IN SCHEMA s, ...] {GRANT ... | REVOKE [GRANT
     /// OPTION FOR] ...}` (gram.y `AlterDefaultPrivilegesStmt`). Bound by `binder::ddl_grant`, which
     /// validates it like PG and then reports 0A000 (default ACL storage is not implemented).

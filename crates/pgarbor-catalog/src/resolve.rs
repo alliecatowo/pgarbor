@@ -299,14 +299,34 @@ impl CatalogEnv {
 
     /// Whether the current user holds `mode` on `rel` (PG `pg_class_aclcheck`).
     pub fn has_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<bool> {
+        self.has_acl_privilege(rel.owner, rel.acl.as_ref(), mode)
+    }
+
+    /// `MAINTAIN` on the table of index `index` for the current user, else 42501 `permission denied for index
+    /// <name>` (PG `RangeVarCallbackForReindexIndex`).
+    pub fn check_index_maintain(&self, index: Oid) -> Result<()> {
+        let snap = self.snapshot();
+        // The tables of system indexes have no grants of this privilege.
+        let (owner, acl) = match snap.index(index).and_then(|i| snap.relation(i.table)) {
+            Some(table) => (table.owner, table.acl.as_ref()),
+            None => (builtin::BOOTSTRAP_SUPERUSER, None),
+        };
+        if self.has_acl_privilege(owner, acl, crate::model::acl_mode::MAINTAIN)? {
+            return Ok(());
+        }
+        let name = snap.class_identity(index).map(|(_, name, _)| name.to_string());
+        Err(crate::errors::permission_denied_for("index", &name.unwrap_or_else(|| index.to_string())))
+    }
+
+    fn has_acl_privilege(&self, owner: Oid, acl: Option<&crate::model::Acl>, mode: u32) -> Result<bool> {
         let cur = self.current_user();
         let snap = self.snapshot();
         if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
             return Ok(true);
         }
+        let eff = crate::acl::effective_acl(crate::acl::AclObject::Table, owner, acl)?;
         let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        let eff = crate::acl::effective_acl(crate::acl::AclObject::Table, rel.owner, rel.acl.as_ref())?;
-        crate::acl::has_privilege(&graph, cur, rel.owner, &eff, mode)
+        crate::acl::has_privilege(&graph, cur, owner, &eff, mode)
     }
 
     /// Type OID by catalog typname (builtin or user), honoring the search path (module docs).
