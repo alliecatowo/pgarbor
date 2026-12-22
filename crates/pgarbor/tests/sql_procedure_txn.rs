@@ -57,3 +57,33 @@ fn dynamic_execute_runs_nested_call_and_do_atomically() {
     // Nothing was committed on the way, and a static CALL may still commit.
     s.simple_query("DO $$ BEGIN ASSERT (SELECT count(*) FROM t) = 0; CALL child(); END $$").expect("static call");
 }
+
+#[test]
+fn a_transaction_boundary_ends_the_local_role_and_search_path_of_a_procedure() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE ROLE limited").expect("role");
+    s.simple_query("CREATE TABLE secret (a int)").expect("table");
+    s.simple_query("CREATE SCHEMA other").expect("schema");
+    s.simple_query(
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ \
+         DECLARE login name := current_user; path text := current_setting('search_path'); \
+         BEGIN \
+           FOR i IN 1..2 LOOP \
+             SET LOCAL ROLE limited; \
+             SET LOCAL search_path = other; \
+             ASSERT current_user = 'limited', 'role not set'; \
+             IF i = 1 THEN COMMIT; ELSE ROLLBACK; END IF; \
+             ASSERT current_user = login, 'role survived the boundary'; \
+             ASSERT current_setting('search_path') = path, 'path survived the boundary'; \
+             INSERT INTO secret VALUES (i); \
+           END LOOP; \
+           SET ROLE limited; \
+           COMMIT; \
+           ASSERT current_user = 'limited', 'session role lost'; \
+           RESET ROLE; \
+         END $$",
+    )
+    .expect("procedure");
+    s.simple_query("CALL p()").expect("call");
+}

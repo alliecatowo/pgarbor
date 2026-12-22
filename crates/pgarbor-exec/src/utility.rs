@@ -268,13 +268,35 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     })?;
     if commit {
         cx.se.env = cx.se.env.clone().with_committed(None);
-        cx.stmt.boundary_env = Some(cx.se.env.clone());
     } else if let Some(env) = &cx.stmt.boundary_env {
         cx.se.env = env.clone();
+    }
+    // The boundary ended `SET LOCAL` values, so the rest of the procedure runs as what is left.
+    adopt_session_role(cx)?;
+    if commit {
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
     }
     cx.stmt.deferred.end_transaction();
     cx.stmt.tables.borrow_mut().clear();
     cx.stmt.view = None;
+    Ok(())
+}
+
+/// Re-read the current user and `search_path` from the session settings.
+fn adopt_session_role(cx: &mut ExecContext) -> Result<()> {
+    let Some(role) = cx.se.guc.get("role_oid") else {
+        return Err(PgError::internal("session settings have no role_oid"));
+    };
+    let user = match role.parse::<Oid>() {
+        Ok(0) => cx.se.env.session_user(),
+        Ok(oid) => oid,
+        Err(_) => return Err(PgError::internal("role_oid setting is not an OID")),
+    };
+    let Some(path) = cx.se.guc.get("search_path") else {
+        return Err(PgError::internal("session settings have no search_path"));
+    };
+    let path = pgarbor_catalog::search_path::SearchPath::parse(&path)?;
+    cx.se.env = cx.se.env.with_current_user(user, &path)?;
     Ok(())
 }
 
