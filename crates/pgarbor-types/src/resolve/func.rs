@@ -270,11 +270,16 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     }
     // 1. Candidate expansion.
     let mut effs: Vec<Eff> = candidates.iter().enumerate().filter_map(|(i, c)| layout_candidate(i, c, call)).collect();
-    // Identical effective signatures: the one earlier in the search path hides the others.
+    // Identical effective signatures: the one earlier in the search path hides the others. A
+    // variadic candidate expanded to the same types as a non-variadic one (`f(int4range)` vs
+    // `f(VARIADIC int4range[])` called with one range) is hidden by the non-variadic one.
     let hidden: Vec<bool> = (0..effs.len())
         .map(|i| {
             effs.iter().enumerate().any(|(j, o)| {
-                j != i && o.args == effs[i].args && candidates[o.cand].path_pos < candidates[effs[i].cand].path_pos
+                j != i
+                    && o.args == effs[i].args
+                    && (candidates[o.cand].path_pos < candidates[effs[i].cand].path_pos
+                        || (effs[i].nvariadic > 0 && o.nvariadic == 0))
             })
         })
         .collect();
@@ -605,6 +610,15 @@ mod tests {
         let e = resolve("array_cat", &[1007, 1009]).unwrap_err();
         assert_eq!(e.sqlstate, SqlState::UNDEFINED_FUNCTION);
         assert_eq!(e.message, "function array_cat(integer[], text[]) does not exist");
+    }
+
+    #[test]
+    fn variadic_expansion_yields_to_declared_single_arg() {
+        // int4multirange(int4range) and int4multirange(VARIADIC int4range[]) both fit one range.
+        let r = resolve("int4multirange", &[oids::INT4RANGE]).unwrap();
+        assert_eq!(r.nvariadic, 0);
+        let two = resolve("int4multirange", &[oids::INT4RANGE, oids::INT4RANGE]).unwrap();
+        assert_eq!(two.nvariadic, 2);
     }
 
     #[test]

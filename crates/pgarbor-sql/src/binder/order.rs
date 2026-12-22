@@ -527,6 +527,10 @@ fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Opt
 }
 
 /// Equality operator required for DISTINCT / DISTINCT ON / sorting (PG `get_sort_group_operators`).
+pub(super) fn require_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
+    check_equality_op(b, ty, pos)
+}
+
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
     let op_ty = sort_group_type(b.env, ty);
     if lookup_op(b, "=", op_ty, pos)?.is_none() {

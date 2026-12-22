@@ -43,6 +43,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
     let bytea_output = parse_bytea_output(&g.show("bytea_output")?)?;
     let time_zone = time_zone_setting(&g.show("TimeZone")?);
     let xml_option_document = g.show("xmloption")?.eq_ignore_ascii_case("document");
+    let xml_binary_hex = g.show("xmlbinary")?.eq_ignore_ascii_case("hex");
     Ok(IoConfig {
         date_style,
         date_order,
@@ -51,6 +52,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         bytea_output,
         time_zone,
         xml_option_document,
+        xml_binary_hex,
     })
 }
 
@@ -133,6 +135,11 @@ fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
     let def = def_of(name)?;
     let text = g.show(name)?;
     guc_value::parse_int(def, &text)
+}
+
+/// `transform_null_equals`: whether `expr = NULL` means `expr IS NULL` (binder).
+pub fn transform_null_equals(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "transform_null_equals")
 }
 
 /// Boolean parameter; the stored form is `on` / `off`.

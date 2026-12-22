@@ -642,6 +642,30 @@ fn replica_identity_index(env: &CatalogEnv, rel: Oid) -> Option<Oid> {
 
 // ------------------------------------------------------------------ pg_identify_object
 
+/// The `pg_identify_object` columns of an existing object plus its `getObjectTypeDescription` word,
+/// as event-trigger listings (`pg_event_trigger_dropped_objects`, `pg_event_trigger_ddl_commands`) use them.
+pub struct ObjectIdentity {
+    pub type_word: &'static str,
+    pub schema: Option<String>,
+    pub name: Option<String>,
+    pub identity: String,
+    pub names: Vec<String>,
+    pub args: Vec<String>,
+}
+
+/// Identity of `addr` as seen in `env`; `Ok(None)` if the object does not exist there.
+pub fn object_identity(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<ObjectIdentity>> {
+    let Some(ty) = describe::type_description(env, addr)? else { return Ok(None) };
+    Ok(identify(env, addr)?.map(|i| ObjectIdentity {
+        type_word: ty,
+        schema: i.schema,
+        name: i.name,
+        identity: i.identity,
+        names: i.names,
+        args: i.args,
+    }))
+}
+
 /// Identity columns of an existing object.
 struct Ident {
     schema: Option<String>,

@@ -25,6 +25,7 @@ pub mod cast;
 pub mod catalog_data;
 pub mod compare;
 pub mod context;
+pub mod contrib;
 pub mod crypto;
 pub mod datetime;
 pub mod datum;

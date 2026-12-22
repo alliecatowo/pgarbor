@@ -53,13 +53,13 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
     SequenceOptions as CatSeqOpts, SerialKind,
 };
 use pgarbor_catalog::ddl::trigger::TriggerSelector;
-use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr, TriggerEnabled};
 use pgarbor_catalog::snapshot::ClassRef;

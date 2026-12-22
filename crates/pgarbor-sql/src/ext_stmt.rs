@@ -129,6 +129,7 @@ pub enum ObjectRef {
     Collation(ObjectName),
     Extension(Ident),
     Statistics(ObjectName),
+    Trigger { name: Ident, table: ObjectName },
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
     Other { keyword: String },
 }
@@ -200,6 +201,8 @@ pub enum ExtStmt {
     AlterExtensionSchema { name: Ident, schema: Ident },
     AlterExtensionMember { name: Ident, add: bool, object: ObjectRef },
     DropExtension { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    /// `ALTER {FUNCTION | TRIGGER | INDEX | ...} object [NO] DEPENDS ON EXTENSION name`.
+    DependsOnExtension { object: ObjectRef, no: bool, extension: Ident },
 
     /// `CREATE [OR REPLACE] [TRUSTED] LANGUAGE name HANDLER h [INLINE i] [VALIDATOR v | NO VALIDATOR]`.
     /// The form without `HANDLER` is [`ExtStmt::CreateExtension`], as in PG's grammar.

@@ -148,6 +148,7 @@ impl<'a> CatalogTxn<'a> {
             period: false,
             fk: None,
             check: None,
+            exclusion_ops: Vec::new(),
             parent: 0,
         }))?;
         self.record_created(ObjectAddress::constraint(oid));

@@ -10,11 +10,13 @@
 //! Rows above the TOAST target use the default PGLZ compression size for text, bytea and json
 //! byte payloads before externalization. For other varlena types the physical payload is modeled
 //! only by its uncompressed size; column-specific compression/storage choices are not modeled.
-use crate::range::Range;
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
+use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::range::Range;
+use crate::tsearch::query::Node;
 use pgarbor_common::{Oid, PgError, Result};
 
 /// `BLCKSZ`.
@@ -122,6 +124,20 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
         }
         // inet_struct: family, prefix length and the address bytes.
         Datum::Inet(a) => 2 + if a.v6 { 16 } else { 4 },
+        // Entry count and a 4-byte entry per lexeme; positions are a 2-byte aligned count and array.
+        Datum::TsVector(v) => {
+            let data = v.lexemes().iter().fold(0, |at, l| match l.positions.len() {
+                0 => at + l.word.len(),
+                n => align_up(at + l.word.len(), 2) + 2 + 2 * n,
+            });
+            4 + 4 * v.lexemes().len() + data
+        }
+        Datum::TsQuery(q) => 4 + q.root.as_ref().map_or(0, query_size),
+        Datum::Geo(g) => match g.as_ref() {
+            Geo::Path { points, .. } => 12 + 16 * points.len(),
+            Geo::Polygon(points) => 36 + 16 * points.len(),
+            _ => return Err(PgError::internal("fixed-width geometric value of a varlena type")),
+        },
         // A fixed-width variant under a varlena type cannot occur (datum.rs table).
         other => return Err(PgError::internal(format!("{} value of a varlena type", other.variant_name()))),
     })
@@ -145,6 +161,15 @@ fn bounds_end(env: &dyn TypeEnv, sub: Oid, r: &Range, mut at: usize) -> Result<u
         at = (if packed { at } else { align_up(at, s.align) }) + size;
     }
     Ok(at)
+}
+
+/// A `QueryItem` (12 bytes) per node, and each operand's text with its terminator.
+fn query_size(node: &Node) -> usize {
+    12 + match node {
+        Node::Val(v) => v.word.len() + 1,
+        Node::Not(a) => query_size(a),
+        Node::And(a, b) | Node::Or(a, b) | Node::Phrase(a, b, _) => query_size(a) + query_size(b),
+    }
 }
 
 /// Size of a value on its own: `typlen`, or the varlena size with a full 4-byte header

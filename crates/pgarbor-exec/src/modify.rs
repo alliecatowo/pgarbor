@@ -180,19 +180,37 @@ impl ModifyTableOp {
             }
             ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
             ModifyOp::Merge => {
-                let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE without an action spec"))?;
+                // PG fires one statement trigger per kind of WHEN action the MERGE contains, whether or
+                // not any row matches, in INSERT, UPDATE, DELETE order. DO NOTHING fires nothing.
+                let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
+                let (mut has_insert, mut has_delete, mut has_update) = (false, false, false);
+                let mut updated: Vec<i16> = Vec::new();
                 for action in &spec.actions {
-                    let (event, updated) = match &action.kind {
-                        MergePlanActionKind::Insert { .. } => (TriggerEvent::Insert, Vec::new()),
-                        MergePlanActionKind::Update(u) => (TriggerEvent::Update, dml_update::trigger_columns(u)?),
-                        MergePlanActionKind::Delete => (TriggerEvent::Delete, Vec::new()),
-                        MergePlanActionKind::DoNothing => continue,
-                    };
-                    if crate::triggers::has_statement_triggers(ex.cx, oid, event, &updated) {
-                        return Err(crate::ddl_objects::unsupported_trigger("statement triggers with MERGE"));
+                    match &action.kind {
+                        MergePlanActionKind::Insert { .. } => has_insert = true,
+                        MergePlanActionKind::Delete => has_delete = true,
+                        MergePlanActionKind::Update(u) => {
+                            has_update = true;
+                            for attnum in dml_update::trigger_columns(u)? {
+                                if !updated.contains(&attnum) {
+                                    updated.push(attnum);
+                                }
+                            }
+                        }
+                        MergePlanActionKind::DoNothing => {}
                     }
                 }
-                Vec::new()
+                let mut events = Vec::new();
+                if has_insert {
+                    events.push((TriggerEvent::Insert, Vec::new()));
+                }
+                if has_update {
+                    events.push((TriggerEvent::Update, updated));
+                }
+                if has_delete {
+                    events.push((TriggerEvent::Delete, Vec::new()));
+                }
+                events
             }
         })
     }

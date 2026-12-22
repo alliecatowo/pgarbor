@@ -976,6 +976,9 @@ pub enum LockMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundLock {
     pub tables: Vec<Oid>,
+    /// Inheritance descendants of the named tables not written `ONLY`: locked like their parent,
+    /// without a privilege check of their own.
+    pub descendants: Vec<Oid>,
     pub mode: LockMode,
     pub nowait: bool,
 }

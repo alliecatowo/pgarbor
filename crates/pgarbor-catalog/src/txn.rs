@@ -51,6 +51,10 @@ pub struct DdlOutcome {
     pub created: Vec<ObjectAddress>,
     /// Objects dropped by the statement (including cascades), in deletion order.
     pub dropped: Vec<ObjectAddress>,
+    /// The members of `dropped` the statement named (PG `original`).
+    pub dropped_original: Vec<ObjectAddress>,
+    /// The members of `dropped` reached through a normal dependency (PG `normal`).
+    pub dropped_normal: Vec<ObjectAddress>,
 }
 
 /// Result of [`CatalogTxn::finish_statement`].
@@ -301,7 +305,19 @@ impl<'a> CatalogTxn<'a> {
 
     /// Record a dropped object.
     pub fn record_dropped(&mut self, a: ObjectAddress) {
+        // A direct removal is one the statement named.
+        self.record_dropped_as(a, true, false);
+    }
+
+    /// Record a dropped object with how the deletion reached it.
+    pub(crate) fn record_dropped_as(&mut self, a: ObjectAddress, original: bool, normal: bool) {
         self.outcome.dropped.push(a);
+        if original {
+            self.outcome.dropped_original.push(a);
+        }
+        if normal {
+            self.outcome.dropped_normal.push(a);
+        }
     }
 
     /// Whether the statement has written anything yet.

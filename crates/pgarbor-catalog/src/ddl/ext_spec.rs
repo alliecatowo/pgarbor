@@ -139,6 +139,14 @@ pub enum ExtObjRef {
     Transform { for_type: TypeName, language: String },
     /// `DOMAIN name`: resolved by the catalog, which rejects every other kind of type (42809).
     Domain(TypeName),
+    /// TABLE, VIEW, SEQUENCE, ...: `relkind` is the one the keyword names.
+    Relation { keyword: String, name: QName },
+    /// TYPE or DOMAIN.
+    Type { domain: bool, name: TypeName },
+    Schema(String),
+    /// FUNCTION, PROCEDURE or ROUTINE.
+    Routine { keyword: String, func: FuncRef },
+    Trigger { name: String, table: QName },
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }
@@ -224,6 +232,7 @@ pub enum ExtDdl {
     AlterExtensionUpdate { name: String, version: Option<String> },
     AlterExtensionSchema { name: String, schema: String },
     AlterExtensionMember { name: String, add: bool, object: ExtObjRef },
+    DependsOnExtension { object: ExtObjRef, no: bool, extension: String, tag: &'static str },
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     /// CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler (`index` for TYPE INDEX).
@@ -330,6 +339,7 @@ impl ExtDdl {
             DropCollations { .. } => "DROP COLLATION",
             CreateExtension { .. } => "CREATE EXTENSION",
             AlterExtensionUpdate { .. } | AlterExtensionSchema { .. } | AlterExtensionMember { .. } => "ALTER EXTENSION",
+            DependsOnExtension { tag, .. } => tag,
             DropExtensions { .. } => "DROP EXTENSION",
             CreateAccessMethod { .. } => "CREATE ACCESS METHOD",
             DropAccessMethod { .. } => "DROP ACCESS METHOD",

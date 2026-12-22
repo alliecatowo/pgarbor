@@ -324,6 +324,7 @@ fn rewrite_one(
         io_config: b.ctx.io_config.clone(),
         statement_timestamp: b.ctx.statement_timestamp,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
 
     let needs = privileges_of(&stmt)?;

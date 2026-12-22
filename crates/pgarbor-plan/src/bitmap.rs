@@ -203,6 +203,7 @@ pub(crate) fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, r
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(&stored.sql);
         let mut binder = Binder::new(&ctx, &src);
@@ -331,8 +332,9 @@ fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr
             let elem = |oid: Oid| env.type_info(registry::base_type(env, oid)).map(|i| i.elem).filter(|e| *e != 0);
             same_encoding(env, elem(value.ty.oid)?, elem(k.ty.oid)?).then(|| value.clone())
         }
-        // The operators of these classes take fixed types (jsonb, text, text[]).
-        KeyRule::GinJsonb | KeyRule::GinJsonbPath => Some(value.clone()),
+        // The search does not look at the value (Scan), or the operators of the class take fixed types
+        // (jsonb, text, text[]).
+        KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => Some(value.clone()),
         // `@@` takes a tsquery on the right; any other type is left to the filter.
         KeyRule::TsVector => (registry::base_type(env, value.ty.oid) == oids::TSQUERY).then(|| value.clone()),
     }

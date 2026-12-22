@@ -103,10 +103,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "regclass" => regclass_input(ctx, args),
         "current_schema" => current_schema(ctx),
         "current_schemas" => current_schemas(ctx, args),
-        "pg_my_temp_schema" => Ok(Datum::Oid(ctx.session.temp_namespace().unwrap_or(0))),
+        "pg_my_temp_schema" => Ok(Datum::Oid(ctx.env.existing_temp_namespace().unwrap_or(0))),
         "pg_is_other_temp_schema" => match oid_arg(args, 0)? {
             None => Ok(Datum::Null),
-            Some(_) => Ok(Datum::Bool(false)),
+            Some(ns) => Ok(Datum::Bool(
+                ctx.env.path().temp_namespace != Some(ns)
+                    && ctx.env.snapshot().namespace(ns).is_some_and(|n| n.name.starts_with("pg_temp_")),
+            )),
         },
         other => Err(PgError::internal(format!("function {other} is not a visibility or name-resolution function"))),
     }
@@ -372,16 +375,9 @@ fn truncate_identifier(mut s: String) -> String {
 
 // ---------------------------------------------------------------- current_schema(s)
 
-/// Name of a namespace OID. Builtin/user schemas come from the snapshot. A session temp schema is not
-/// in the snapshot; it is named `pg_temp_<oid>` here (PGArbor does not model backend ids in names).
+/// Name of a namespace OID; `None` for a temporary namespace not created yet.
 fn namespace_name(ctx: &CatalogCallCtx, ns: Oid) -> Option<String> {
-    if let Some(n) = ctx.env.snapshot().namespace(ns) {
-        return Some(n.name.clone());
-    }
-    if ctx.env.path().temp_namespace == Some(ns) {
-        return Some(format!("pg_temp_{ns}"));
-    }
-    None
+    ctx.env.snapshot().namespace(ns).map(|n| n.name.clone())
 }
 
 /// `current_schema()`: name of the creation target (first explicit search_path schema), NULL if none.

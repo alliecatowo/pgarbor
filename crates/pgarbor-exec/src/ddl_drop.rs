@@ -123,9 +123,32 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let tag = drop_tag(d.kind);
     cx.txn.check_writable(&tag)?;
     let behavior = behavior_of(d.cascade);
+    crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
+    let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
+    crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
+}
+
+/// Empties the heap and indexes of each of `rels`.
+pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rels: &[Oid]) -> Result<()> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, &mut *cx);
+    for &oid in rels {
+        delete_relation_data(&mut ex, oid)?;
+        for idx in snap.indexes_of(oid) {
+            delete_relation_data(&mut ex, idx.oid)?;
+            // An empty BRIN index still knows the size of its ranges.
+            if idx.method == IndexMethod::Brin && idx.valid {
+                let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
+                if let Some(i) = td.index(idx.oid) {
+                    crate::index_maint::build_index(&mut ex, &td, i)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
@@ -197,23 +220,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
     }
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
-    {
-        let mut rt = Runtime::default();
-        let mut ex = Executor::new(&mut rt, &mut *cx);
-        for &oid in &rels {
-            delete_relation_data(&mut ex, oid)?;
-            for idx in snap.indexes_of(oid) {
-                delete_relation_data(&mut ex, idx.oid)?;
-                // An empty BRIN index still knows the size of its ranges.
-                if idx.method == IndexMethod::Brin && idx.valid {
-                    let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
-                    if let Some(i) = td.index(idx.oid) {
-                        crate::index_maint::build_index(&mut ex, &td, i)?;
-                    }
-                }
-            }
-        }
-    }
+    truncate_storage(cx, snap, &rels)?;
     for &oid in &rels {
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }

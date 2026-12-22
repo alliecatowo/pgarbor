@@ -483,7 +483,7 @@ mod tests {
     /// Run one aggregate over `rows` (one `Vec<Datum>` per input row) and return the final datum.
     fn run(oid: u32, arg_types: Vec<TypeId>, rows: Vec<Vec<Datum>>) -> Datum {
         let agg = catalog_data::builtin_aggregate(oid).expect("aggregate row");
-        let spec = AggSpec { agg_oid: oid, arg_types, result_type: TypeId::NUMERIC, direct_args: Vec::new() };
+        let spec = AggSpec { agg_oid: oid, arg_types, result_type: TypeId::NUMERIC, direct_args: Vec::new(), sort_orders: Vec::new() };
         let sess = TestSession::default();
         let io = IoConfig::default();
         let ctx = FuncCtx {

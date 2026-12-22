@@ -49,6 +49,23 @@ pub struct VarHook {
     conflict: PlConflict,
 }
 
+impl VarHook {
+    /// The distinct variables referenced by the statement bound last, in declaration order.
+    pub fn referenced(&self) -> Vec<(String, TypeId, Datum)> {
+        let vars = self.vars.borrow();
+        let mut out: Vec<(usize, String, TypeId, Datum)> = Vec::new();
+        for (r, (t, v)) in self.refs.borrow().iter().zip(self.extra.borrow().iter()) {
+            if let VarRef::Var(i) = r {
+                if !out.iter().any(|e| e.0 == *i) {
+                    out.push((*i, vars[*i].name.clone(), *t, v.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|e| e.0);
+        out.into_iter().map(|(_, n, t, v)| (n, t, v)).collect()
+    }
+}
+
 impl PlVarHook for VarHook {
     fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
@@ -157,7 +174,12 @@ impl Interp {
         let (ptypes, pvalues) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
+        // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
+        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+            return Err(spi::unsupported_transaction_command());
+        }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
+        self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
         let mut types = spi::merged_types(&ptypes, &bound.param_types);
         types.truncate(ptypes.len().max(bound.param_types.len()));

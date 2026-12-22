@@ -12,10 +12,12 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
+use crate::ddl::contrib;
 use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
+use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
 use crate::txn::CatalogTxn;
@@ -656,25 +658,163 @@ impl<'a> CatalogTxn<'a> {
 
     // ---------------------------------------------------------------- extensions
 
-    /// CREATE EXTENSION: `plpgsql` is installed; other names are unavailable (or contrib modules
-    /// PGArbor cannot load).
-    pub fn create_extension(&mut self, if_not_exists: bool, name: &str, schema: Option<&str>) -> Result<()> {
+    /// CREATE EXTENSION: `plpgsql` is installed, the bundled modules in [`contrib`] install
+    /// their objects, other names are unavailable (or contrib modules PGArbor does not have).
+    pub fn create_extension(
+        &mut self,
+        if_not_exists: bool,
+        name: &str,
+        schema: Option<&str>,
+        version: Option<&str>,
+        cascade: bool,
+    ) -> Result<()> {
         let env = self.env()?;
         if env.extension_oid(name).is_some() {
             if if_not_exists {
-                self.notice(PgError::notice(format!("extension \"{name}\" already exists, skipping")));
+                let msg = format!("extension \"{name}\" already exists, skipping");
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, msg).with_severity(Severity::Notice));
                 return Ok(());
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
         }
-        if let Some(s) = schema {
-            env.namespace_oid(s)?;
+        let Some(control) = contrib::control(name) else {
+            if let Some(s) = schema {
+                env.namespace_oid(s)?;
+            }
+            if CONTRIB_EXTENSIONS.contains(&name) {
+                return Err(PgError::unimplemented("CAT-EXT-05", format!("CREATE EXTENSION {name}")));
+            }
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
+                .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
+        };
+        if let Some(v) = version.filter(|v| *v != control.version) {
+            if control.other_versions.contains(&v) {
+                return Err(PgError::unimplemented("CAT-EXT-05", format!("version \"{v}\" of extension \"{name}\"")));
+            }
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("extension \"{name}\" has no installation script nor update path for version \"{v}\""),
+            ));
         }
-        if CONTRIB_EXTENSIONS.contains(&name) {
-            return Err(PgError::unimplemented("CAT-EXT-05", format!("CREATE EXTENSION {name}")));
+        self.require_extension_install(control)?;
+        let namespace = match schema {
+            Some(s) => env.namespace_oid(s)?,
+            None => env.creation_namespace_for(None, name)?,
+        };
+        let mut requires = Vec::new();
+        for dep in control.requires {
+            if self.env()?.extension_oid(dep).is_none() {
+                if !cascade {
+                    return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("required extension \"{dep}\" is not installed"))
+                        .with_hint("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
+                }
+                self.notice(PgError::notice(format!("installing required extension \"{dep}\"")));
+                // The VERSION clause is the requesting extension's alone; SCHEMA is shared.
+                self.create_extension(false, dep, schema, None, true)?;
+            }
+            if let Some(oid) = self.env()?.extension_oid(dep) {
+                requires.push(oid);
+            }
         }
-        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
-            .with_hint("The extension must first be installed on the system where PostgreSQL is running."))
+        let members = self.install_objects(control, namespace)?;
+        let oid = self.new_oid()?;
+        self.put_ext(ExtObject::Extension(Extension {
+            oid,
+            name: name.to_string(),
+            owner: self.current_user(),
+            namespace,
+            relocatable: control.relocatable,
+            version: control.version.to_string(),
+            members,
+            auto_dependents: Vec::new(),
+            requires,
+        }))
+    }
+
+    /// ALTER EXTENSION ... SET SCHEMA: move every member that lives in a schema. All members
+    /// must still be in the extension's schema.
+    pub fn alter_extension_schema(&mut self, name: &str, schema: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let env = self.env()?;
+        let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
+        // Errors and the built-in plpgsql are the general path's.
+        let Some(mut extension) = found else { return self.alter_extension(name, None, Some(schema)) };
+        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, extension.oid)).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let target = env.namespace_oid(schema)?;
+        let source = extension.namespace;
+        if target == source {
+            return Ok(());
+        }
+        let refused = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
+        if !extension.relocatable {
+            return Err(refused());
+        }
+        if extension.members.contains(&ObjectAddress::new(ObjClass::Namespace, target)) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot move extension \"{name}\" into schema \"{schema}\" because the extension contains the schema"),
+            ));
+        }
+        for member in extension.members.clone() {
+            let env = self.env()?;
+            let snap = env.snapshot();
+            let current = match member.class {
+                ObjClass::Type => snap.type_obj(member.oid).map(|t| t.namespace),
+                ObjClass::Proc => snap.function(member.oid).map(|f| f.namespace),
+                ObjClass::Relation => {
+                    let relation = snap.relation(member.oid).map(|r| r.namespace);
+                    relation.or_else(|| snap.sequence(member.oid).map(|s| s.namespace))
+                }
+                ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Conversion | ObjClass::Collation => {
+                    Some(self.ext_ns_owner(&member)?.0)
+                }
+                ObjClass::Cast => None,
+                _ => return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA with this member kind")),
+            };
+            let Some(current) = current else { continue };
+            if current != source {
+                let object = crate::describe::describe_existing(&env, &member)?;
+                let old = snap.namespace(source).map(|n| n.name.clone()).unwrap_or_default();
+                return Err(refused().with_detail(format!("{object} is not in the extension's schema \"{old}\"")));
+            }
+            match member.class {
+                ObjClass::Type => self.set_type_schema(member.oid, target, rewriter)?,
+                ObjClass::Proc => self.set_function_schema(member.oid, target, rewriter)?,
+                ObjClass::Relation => self.set_relation_schema(member.oid, target, rewriter)?,
+                _ => self.set_ext_schema(&member, target)?,
+            }
+        }
+        extension.namespace = target;
+        self.put_ext(ExtObject::Extension(extension))
+    }
+
+    /// ALTER ... [NO] DEPENDS ON EXTENSION: dropping the extension then drops the object.
+    pub fn alter_depends_on_extension(&mut self, object: &ExtObjRef, no: bool, name: &str) -> Result<()> {
+        let env = self.env()?;
+        let target = resolve_ext_object(&env, object, false)?
+            .ok_or_else(|| PgError::internal("DEPENDS ON EXTENSION target not resolved"))?;
+        match object {
+            // A trigger belongs to its table's owner.
+            ExtObjRef::Trigger { table, .. } => {
+                let relation = env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
+                self.require_owner(&ObjectAddress::relation(relation))?;
+            }
+            _ => self.require_owner(&target)?,
+        }
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        let mut extension = self
+            .snapshot()?
+            .user_extension(oid)
+            .cloned()
+            .ok_or_else(|| PgError::unimplemented("CAT-EXT-08", "DEPENDS ON EXTENSION with the built-in plpgsql"))?;
+        extension.auto_dependents.retain(|m| *m != target);
+        if !no {
+            extension.auto_dependents.push(target);
+        }
+        self.put_ext(ExtObject::Extension(extension))
     }
 
     /// DROP EXTENSION.
@@ -745,19 +885,17 @@ impl<'a> CatalogTxn<'a> {
             let member = addr.whole();
             let current = env.snapshot().extension_member_of(&addr);
             if add {
-                if addr.class == ObjClass::Namespace && addr.oid == ext.namespace {
-                    let schema = env.snapshot().namespace(addr.oid)
-                        .ok_or_else(|| errors::cache_lookup_failed("namespace", addr.oid))?;
-                    return Err(PgError::new(
-                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!("cannot add schema \"{}\" to extension \"{name}\" because the schema contains the extension", schema.name),
-                    ));
-                }
                 if let Some(other) = current {
                     let other_name = env.extension_name(other).unwrap_or_default();
                     return Err(PgError::new(
                         SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                         format!("{desc} is already a member of extension \"{other_name}\""),
+                    ));
+                }
+                if member == ObjectAddress::new(ObjClass::Namespace, ext.namespace) {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("cannot add {desc} to extension \"{name}\" because the schema contains the extension"),
                     ));
                 }
                 ext.members.push(member);
@@ -802,7 +940,7 @@ impl<'a> CatalogTxn<'a> {
                     format!("extension \"{name}\" does not support SET SCHEMA"),
                 ));
             }
-            return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA"));
+            return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA without an expression rewriter"));
         }
         let target = version.map(str::to_string).unwrap_or_else(|| cur_version.clone());
         if target == cur_version {

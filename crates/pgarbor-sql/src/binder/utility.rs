@@ -672,6 +672,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         Some(m) => lock_mode_of(m),
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
+    let mut descendants: Vec<Oid> = Vec::new();
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -703,11 +704,22 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         }
         let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
         match rel.kind {
-            RelKind::Table | RelKind::PartitionedTable | RelKind::View => tables.push(rel.oid),
+            RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
+                tables.push(rel.oid);
+                if !target.only {
+                    let mut pending = env.snapshot().inheritance_children(rel.oid);
+                    while let Some(child) = pending.pop() {
+                        if !descendants.contains(&child) {
+                            descendants.push(child);
+                            pending.extend(env.snapshot().inheritance_children(child));
+                        }
+                    }
+                }
+            }
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, descendants, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1225,6 +1237,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         }
     }
 
