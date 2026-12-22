@@ -615,9 +615,9 @@ impl Interp {
             let Some(raw) = raws.first() else {
                 return Ok(SpiResult::default());
             };
-            let tables = &self.transition_tables;
-            let dynhook = (!tables.is_empty()).then(|| Rc::new(DynamicHook(Rc::clone(tables))) as Rc<dyn PlVarHook>);
-            let mut bound = spi::bind(cx, raw, &types, dynhook).map_err(decorate)?;
+            // A `$n` beyond the USING values is 42P02.
+            let dynhook = Rc::new(DynamicHook(Rc::clone(&self.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+            let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
             // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
             if !types.is_empty()
                 && matches!(
@@ -671,7 +671,7 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
 }
 
 /// Binds dynamic SQL (EXECUTE), which sees the function's transition tables but not its variables.
-struct DynamicHook(Rc<TransitionTables>);
+struct DynamicHook(Rc<TransitionTables>, u32);
 
 impl PlVarHook for DynamicHook {
     fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
@@ -682,6 +682,9 @@ impl PlVarHook for DynamicHook {
     }
     fn transition_table(&self, name: &str) -> Option<TransitionTable> {
         self.0.get(name)
+    }
+    fn param_count(&self) -> Option<u32> {
+        Some(self.1)
     }
 }
 

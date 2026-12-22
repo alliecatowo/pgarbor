@@ -119,6 +119,7 @@ mod icu_collations;
 mod nondeterministic_match;
 mod ctas_no_data;
 mod plpgsql_call_targets;
+mod plpgsql_compile_rules;
 mod plpgsql_results_and_plans;
 mod combined_bitmaps;
 mod explain_triggers;

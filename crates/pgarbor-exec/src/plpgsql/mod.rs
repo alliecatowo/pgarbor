@@ -26,7 +26,7 @@ use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_sql::plpgsql::{parse_body, PlBlock, PlFunction, PlSql, PlStmt, PlStmtKind};
+use pgarbor_sql::plpgsql::{parse_body, rejected_return, PlBlock, PlFunction, ReturnShape};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -162,8 +162,8 @@ pub fn call_function(
     let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     let is_procedure = f.kind == FuncKind::Procedure;
-    let rejection = return_value_rejection(f.retset, has_out, is_procedure, result_type.oid == oids::VOID);
-    check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), rejection)?;
+    let shape = ReturnShape { retset: f.retset, has_out, is_procedure, is_void: result_type.oid == oids::VOID };
+    check_returns(&ast.block, &f.body, cx.se.services.current_query().as_deref(), shape)?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
@@ -221,53 +221,17 @@ pub fn call_function(
     }
 }
 
-/// PG `make_return_stmt`: why a RETURN with a value is rejected in a routine of this shape, or None
-/// when a value is allowed. The checks run in PG's order: set result, OUT parameters, procedure, void.
-pub fn return_value_rejection(retset: bool, has_out: bool, is_procedure: bool, is_void: bool) -> Option<&'static str> {
-    if retset {
-        Some("RETURN cannot have a parameter in function returning set")
-    } else if has_out {
-        Some("RETURN cannot have a parameter in function with OUT parameters")
-    } else if is_procedure {
-        Some("RETURN cannot have a parameter in a procedure")
-    } else if is_void {
-        Some("RETURN cannot have a parameter in function returning void")
-    } else {
-        None
-    }
-}
-
-/// The first RETURN with a value in a statement list, depth first in source order.
-fn first_return_value(stmts: &[PlStmt]) -> Option<&PlSql> {
-    stmts.iter().find_map(|s| match &s.kind {
-        PlStmtKind::Return { expr: Some(e) } => Some(e),
-        PlStmtKind::Block(b) => first_return_value_in_block(b),
-        PlStmtKind::If { arms, else_body } | PlStmtKind::Case { arms, else_body, .. } => arms
-            .iter()
-            .find_map(|(_, body)| first_return_value(body))
-            .or_else(|| else_body.as_deref().and_then(first_return_value)),
-        PlStmtKind::Loop { body, .. }
-        | PlStmtKind::While { body, .. }
-        | PlStmtKind::ForInt { body, .. }
-        | PlStmtKind::ForQuery { body, .. }
-        | PlStmtKind::ForCursor { body, .. }
-        | PlStmtKind::Foreach { body, .. } => first_return_value(body),
-        _ => None,
-    })
-}
-
-fn first_return_value_in_block(b: &PlBlock) -> Option<&PlSql> {
-    first_return_value(&b.body).or_else(|| b.handlers.as_ref().and_then(|hs| hs.iter().find_map(|h| first_return_value(&h.body))))
-}
+pub use pgarbor_sql::plpgsql::return_value_rejection;
 
 /// Compile-time RETURN check (PG rejects it while parsing, before any statement runs). Errors at the
 /// expression, positioned in the statement text when it can be mapped back to it.
-pub fn check_return_values(block: &PlBlock, body: &str, query: Option<&str>, rejection: Option<&'static str>) -> Result<()> {
-    let (Some(msg), Some(e)) = (rejection, first_return_value_in_block(block)) else {
+pub fn check_returns(block: &PlBlock, body: &str, query: Option<&str>, shape: ReturnShape) -> Result<()> {
+    let Some(rejected) = rejected_return(block, shape) else {
         return Ok(());
     };
-    let mut err = PgError::new(SqlState::DATATYPE_MISMATCH, msg);
-    let cursor = body.get(..e.offset.min(body.len())).map(|s| s.chars().count()).unwrap_or(0) + 1;
+    let mut err = PgError::new(SqlState::DATATYPE_MISMATCH, rejected.message);
+    err.hint = rejected.hint.map(str::to_string);
+    let cursor = body.get(..rejected.offset.min(body.len())).map(|s| s.chars().count()).unwrap_or(0) + 1;
     match query.and_then(|q| transpose_position(body, q, cursor)) {
         Some(p) => err.position = Some(p as u32),
         None => {
@@ -287,7 +251,8 @@ pub fn run_inline(cx: &mut ExecContext, code: &str, nonatomic: bool) -> Result<(
     interp.ret_type = TypeId::of(oids::VOID);
     interp.is_inline = true;
     interp.atomic = !nonatomic;
-    check_return_values(&ast.block, code, query.as_deref(), return_value_rejection(false, false, false, true))?;
+    let shape = ReturnShape { retset: false, has_out: false, is_procedure: false, is_void: true };
+    check_returns(&ast.block, code, query.as_deref(), shape)?;
     interp.push_scope(None);
     interp.declare_found(cx)?;
     let r = interp.run_block_top(cx, &ast.block);
@@ -305,7 +270,8 @@ pub fn call_procedure(
 ) -> Result<Vec<Datum>> {
     let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
-    check_return_values(&ast.block, &f.body, cx.se.services.current_query().as_deref(), return_value_rejection(false, has_out, true, true))?;
+    let shape = ReturnShape { retset: false, has_out, is_procedure: true, is_void: true };
+    check_returns(&ast.block, &f.body, cx.se.services.current_query().as_deref(), shape)?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;

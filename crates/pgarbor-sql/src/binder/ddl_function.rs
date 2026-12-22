@@ -923,6 +923,7 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
     let parsed = crate::plpgsql::parse_body(text);
     if let Ok(parsed_fn) = &parsed {
         check_plpgsql_type_anchors(b, &parsed_fn.block, &names, &f.name)?;
+        check_plpgsql_returns(&parsed_fn.block, f, src)?;
     }
     if let Err(pe) = parsed {
         let mut err = pe.error;
@@ -948,6 +949,23 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         format!("unterminated /* comment at or near \"{near}\""),
         src.position(open),
     ))
+}
+
+/// The RETURN rules of the routine's shape (PG `make_return_stmt` and its siblings).
+fn check_plpgsql_returns(block: &crate::plpgsql::PlBlock, f: &Function, src: &BodySource) -> Result<()> {
+    let shape = crate::plpgsql::ReturnShape {
+        retset: f.retset,
+        has_out: f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table)),
+        is_procedure: f.kind == FuncKind::Procedure,
+        is_void: f.ret == oids::VOID,
+    };
+    let Some(rejected) = crate::plpgsql::rejected_return(block, shape) else {
+        return Ok(());
+    };
+    let mut err = PgError::new(SqlState::DATATYPE_MISMATCH, rejected.message);
+    err.hint = rejected.hint.map(str::to_string);
+    err.position = src.position(src.text.get(..rejected.offset.min(src.text.len())).map_or(0, |s| s.chars().count()));
+    Err(err)
 }
 
 /// PL/pgSQL compile-time checks made without a PL/pgSQL parser (the PL/pgSQL interpreter is not
