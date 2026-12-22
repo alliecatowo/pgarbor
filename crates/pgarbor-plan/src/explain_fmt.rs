@@ -65,7 +65,7 @@
 //! ```
 //! (note the trailing space after `Plan:`).
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExprKind, FrameBound};
+use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
 
 use crate::explain::node_label;
 use crate::plan::{
@@ -81,6 +81,17 @@ pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
     pub planning_ms: f64,
     pub execution_ms: f64,
+    /// What `SERIALIZE` measured; `None` when the option is off.
+    pub serialization: Option<Serialization>,
+}
+
+/// The cost of turning the result rows into wire messages.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Serialization {
+    /// Bytes of the row message bodies.
+    pub bytes: u64,
+    pub time_ms: f64,
 }
 
 /// Actuals of one node.
@@ -172,6 +183,16 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
             if let Some(a) = actual {
                 if options.summary {
                     lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
+                }
+                if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
+                    let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
+                    lines.push(format!(
+                        "Serialization: {time}output={}kB  format={}",
+                        s.bytes.div_ceil(1024),
+                        serialize_name(format)
+                    ));
+                }
+                if options.summary {
                     lines.push(format!("Execution Time: {:.3} ms", a.execution_ms));
                 }
             }
@@ -192,12 +213,29 @@ fn build_and_emit(plan: &Plan, options: &ExplainOptions, actual: Option<&ActualS
     }
 }
 
+fn serialize_name(format: ExplainSerialize) -> &'static str {
+    match format {
+        ExplainSerialize::Text => "text",
+        ExplainSerialize::Binary => "binary",
+    }
+}
+
 /// Entries of the single top-level object: `Plan`, then the footer keys (ANALYZE only).
 fn top_entries(root: &TNode, options: &ExplainOptions, actual: Option<&ActualStats>) -> Vec<(String, Val)> {
     let mut top = vec![("Plan".to_string(), node_val(root, options))];
     if let Some(a) = actual {
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
+        }
+        if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
+            let mut entries = Vec::new();
+            if options.timing {
+                entries.push(("Time".to_string(), vnum(s.time_ms, 3)));
+            }
+            // PG rounds the volume up to whole kilobytes.
+            entries.push(("Output Volume".to_string(), vnum(s.bytes.div_ceil(1024) as f64, 0)));
+            entries.push(("Format".to_string(), vstr(serialize_name(format))));
+            top.push(("Serialization".to_string(), Val::Obj(entries)));
         }
         // PG: `Execution Time` is printed only with SUMMARY on (`es->summary && es->analyze`).
         if options.summary {
@@ -1003,6 +1041,21 @@ mod tests {
     }
 
     #[test]
+    fn serialization_line_rounds_up_to_kilobytes() {
+        let o = ExplainOptions { analyze: true, serialize: Some(ExplainSerialize::Text), ..opts(false) };
+        let actual = ActualStats {
+            nodes: Vec::new(),
+            planning_ms: 0.0,
+            execution_ms: 0.0,
+            serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
+        };
+        let entries = top_entries(&tn("Result", &[], vec![]), &o, Some(&actual));
+        let mut json = String::new();
+        json_write(&Val::Obj(entries), 0, &mut json);
+        assert!(json.contains("\"Output Volume\": 2"), "{json}");
+    }
+
+    #[test]
     fn text_hash_join_fixture() {
         let root = tn(
             "Hash Join",
@@ -1110,6 +1163,7 @@ mod tests {
     #[test]
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
+            serialization: None,
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None }],
             planning_ms: 0.1,
             execution_ms: 0.2,
