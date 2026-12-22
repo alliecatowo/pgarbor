@@ -340,6 +340,7 @@ pub(crate) fn default_expr(st: &mut PlannerState, target: &TargetTable, attnum: 
                     arg: null,
                     domain: col.ty.oid,
                     form: pgarbor_sql::ir::CoercionForm::Implicit,
+                    pos: None,
                 })),
                 col.ty,
             ))

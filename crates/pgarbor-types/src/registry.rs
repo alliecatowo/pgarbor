@@ -166,6 +166,32 @@ pub fn element_type_of(env: &dyn TypeEnv, oid: Oid) -> Option<Oid> {
     env.type_info(oid).filter(|t| t.is_array()).map(|t| t.elem)
 }
 
+/// True if a value of type `oid` can hold a domain value: the type is a domain, or an array or
+/// composite type with such a type among its element or (non-dropped) field types, at any depth.
+pub fn contains_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
+    contains_domain_at(env, oid, 0)
+}
+
+fn contains_domain_at(env: &dyn TypeEnv, oid: Oid, depth: u32) -> bool {
+    // Composite and array nesting is finite in a catalog; the bound guards against a corrupt cycle.
+    if depth > 64 {
+        return false;
+    }
+    let Some(info) = env.type_info(oid) else { return false };
+    if info.typtype == b'd' {
+        return true;
+    }
+    if info.is_array() {
+        return contains_domain_at(env, info.elem, depth + 1);
+    }
+    if info.is_composite() {
+        return env.composite_fields(oid).is_some_and(|fields| {
+            fields.iter().any(|f| !f.dropped && contains_domain_at(env, f.type_id.oid, depth + 1))
+        });
+    }
+    false
+}
+
 /// True if `oid` is an array type.
 pub fn is_array_type(env: &dyn TypeEnv, oid: Oid) -> bool {
     element_type_of(env, oid).is_some()
