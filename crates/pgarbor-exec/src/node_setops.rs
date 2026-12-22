@@ -233,7 +233,9 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         types.push(col.ty);
     }
     let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
-    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, node.est.rows, &[]) } else { None };
+    // The table is sized for the groups expected, not for the input rows the node shows.
+    let expected = pgarbor_plan::cost::estimate_distinct(node.est.rows, types.len())?;
+    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, expected, &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
         hashed,

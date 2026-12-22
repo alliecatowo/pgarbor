@@ -281,6 +281,16 @@ pub fn estimate_groups(input_rows: f64, n_keys: usize) -> Result<f64> {
     Ok(groups.min(input).max(1.0))
 }
 
+/// [`estimate_groups`] for keys of one table without statistics, which PostgreSQL holds to a tenth of the rows when
+/// there are several (`estimate_num_groups`).
+pub fn estimate_distinct(input_rows: f64, n_keys: usize) -> Result<f64> {
+    let groups = estimate_groups(input_rows, n_keys)?;
+    if n_keys < 2 {
+        return Ok(groups);
+    }
+    Ok(groups.min((sane_rows(input_rows) * 0.1).max(DEFAULT_NUM_DISTINCT)))
+}
+
 /// Estimated join output rows (`inner join: l*r*sel`, outer joins at least the preserved side).
 pub fn join_rows(left_rows: f64, right_rows: f64, join_type: JoinType, equi_keys: usize, other_quals: usize) -> Result<f64> {
     let l = sane_rows(left_rows);
