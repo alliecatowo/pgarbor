@@ -26,7 +26,7 @@ use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func;
 use crate::io;
 use crate::names::display_name;
-use crate::registry::base_type;
+use crate::registry::{base_type, element_type_of};
 use crate::oids;
 use crate::typmod;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -85,9 +85,30 @@ const OID_DATUM_TYPES: &[Oid] = &[
 /// Run one step of `plan` on a non-NULL value.
 fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
     match step {
-        CastStep::Relabel => Ok(relabel_variant(base_type(ctx.env, plan.to.oid), value)),
+        CastStep::Relabel => {
+            let target = base_type(ctx.env, plan.to.oid);
+            Ok(match value {
+                // `int4[] -> oid[]` and back relabels every element, not only the array.
+                Datum::Array(mut array) => {
+                    if let Some(elem) = element_type_of(ctx.env, target).map(|e| base_type(ctx.env, e)) {
+                        let oid_backed = |t: Oid| t == oids::INT4 || OID_DATUM_TYPES.contains(&t);
+                        if oid_backed(elem) && oid_backed(array.elem) && elem != array.elem {
+                            array.items = array.items.into_iter().map(|item| relabel_variant(elem, item)).collect();
+                            array.elem = elem;
+                        }
+                    }
+                    Datum::Array(array)
+                }
+                other => relabel_variant(target, other),
+            })
+        }
         CastStep::DomainCheck { .. } => Ok(value),
-        CastStep::Func { proc, nargs, .. } => apply_func(plan, *proc, *nargs, value, ctx),
+        // `int2 -> oid`/`reg*` runs `int4(int2)` and then relabels its result (PG: the function's int4
+        // is binary-coercible to the target).
+        CastStep::Func { proc, nargs, .. } => {
+            let out = apply_func(plan, *proc, *nargs, value, ctx)?;
+            Ok(relabel_variant(base_type(ctx.env, plan.to.oid), out))
+        }
         CastStep::ViaIo { from, to } => {
             let text = io::output(&ctx.io_ctx(), *from, &value)?;
             let out = io::input(&ctx.io_ctx(), *to, &text)?;
@@ -368,6 +389,19 @@ mod tests {
             let plan = plan_cast(ctx.env, TypeId::TEXT, TypeId::TEXT, CastContext::Explicit).expect("plan");
             assert!(plan.is_noop());
             assert_eq!(apply_cast(&plan, Datum::text("x"), ctx).expect("apply"), Datum::text("x"));
+        });
+    }
+
+    #[test]
+    fn oid_family_casts_change_the_datum_variant() {
+        with_ctx(|ctx| {
+            let cast = |v: Datum, from, to| {
+                cast_datum(v, TypeId::of(from), TypeId::of(to), CastContext::Explicit, ctx).expect("cast")
+            };
+            assert_eq!(cast(Datum::Int2(-1), oids::INT2, oids::OID), Datum::Oid(u32::MAX));
+            let ints = Datum::array(Array::from_vec(oids::INT4, vec![Datum::Int4(2)]));
+            let oids_array = Datum::array(Array::from_vec(oids::OID, vec![Datum::Oid(2)]));
+            assert_eq!(cast(ints, oids::INT4_ARRAY, oids::OID_ARRAY), oids_array);
         });
     }
 }
