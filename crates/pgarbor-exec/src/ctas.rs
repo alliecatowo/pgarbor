@@ -59,6 +59,7 @@ const INTERRUPT_EVERY: u64 = 1024;
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
+    crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
     if bound.with_data && plan.is_none() {
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));

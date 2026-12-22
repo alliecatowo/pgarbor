@@ -6,8 +6,20 @@ use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+
+/// PG `DefineRelation`: maintenance code running another user's functions may not create
+/// temporary tables in this session.
+pub(crate) fn check_temp_creation(cx: &ExecContext, persistence: Persistence) -> Result<()> {
+    if persistence == Persistence::Temp && cx.stmt.security_restricted {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "cannot create temporary table within security-restricted operation",
+        ));
+    }
+    Ok(())
+}
 
 /// Run the `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` actions of this session's temporary tables.
 pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
