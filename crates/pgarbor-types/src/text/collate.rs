@@ -104,13 +104,11 @@ impl TextCollation {
     /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
     /// starts there (PG `text_position_next` for a nondeterministic collation).
     pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
-        let weighted = self.icu.weighted_in(needle);
+        let limit = self.icu.search_limit(needle);
         text.char_indices().map(|(start, _)| start).find_map(|start| {
             let rest = &text[start..];
-            // A prefix with more letters and digits than the needle cannot equal it: without this bound,
-            // every position compares every prefix of what follows.
-            let reach = weighted.and_then(|count| rest.char_indices().filter(|&(_, c)| self.icu.weighted(c)).nth(count));
-            let reach = reach.map_or(rest.len(), |(i, _)| i);
+            // Without this bound, every position compares every prefix of what follows.
+            let reach = limit.map_or(rest.len(), |limit| self.icu.reach(rest, limit));
             let ends = std::iter::once(reach).chain(rest[..reach].char_indices().rev().map(|(i, _)| i));
             ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
         })
@@ -342,9 +340,9 @@ impl TypeEnv for CollatedEnv<'_> {
 /// An open ICU collation.
 pub struct IcuCollator {
     collator: CollatorBorrowed<'static>,
+    /// The same collator at primary strength.
+    primary: CollatorBorrowed<'static>,
     language: String,
-    /// `kn`: a run of digits is weighed as one number.
-    numeric: bool,
     custom: Option<Custom>,
 }
 
@@ -379,6 +377,9 @@ fn collator_key(collator: &CollatorBorrowed<'static>, s: &str) -> Vec<u8> {
     }
 }
 
+/// Ends a level of a sort key.
+const LEVEL_END: u8 = 1;
+
 /// Languages whose standard order is the root one, so that nothing but the rules contracts or expands.
 const ROOT_ORDER: &[&str] = &["und", "en", "de", "fr", "it", "nl", "pt"];
 
@@ -387,7 +388,6 @@ impl IcuCollator {
     pub fn open(tag: &str) -> Result<IcuCollator> {
         let locale = Locale::try_from_str(tag).map_err(|_| unsupported(tag))?;
         let mut options = CollatorOptions::default();
-        let mut numeric = false;
         for (key, value) in locale.extensions.unicode.keywords.iter() {
             let value = value.to_string();
             match (key.as_str(), value.as_str()) {
@@ -404,9 +404,8 @@ impl IcuCollator {
                 ("kv", "currency") => options.max_variable = Some(MaxVariable::Currency),
                 ("kc", "" | "true") => options.case_level = Some(CaseLevel::On),
                 ("kc", "false") => options.case_level = Some(CaseLevel::Off),
-                ("kn", "" | "true") => numeric = true,
                 // Read from the locale by the collator itself.
-                ("kn", "false") | ("kf", "upper" | "lower" | "false") | ("co", _) => {}
+                ("kn", "" | "true" | "false") | ("kf", "upper" | "lower" | "false") | ("co", _) => {}
                 // Canonically equivalent strings always compare equal here.
                 ("kk", "" | "true" | "false") | ("kb", "false") => {}
                 ("ks" | "ka" | "kv" | "kc" | "kn" | "kf" | "kk" | "kb" | "kh" | "kr" | "vt", _) => return Err(unsupported(tag)),
@@ -415,7 +414,9 @@ impl IcuCollator {
             }
         }
         let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator, language: locale.id.language.to_string(), numeric, custom: None })
+        options.strength = Some(Strength::Primary);
+        let primary = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
+        Ok(IcuCollator { collator, primary, language: locale.id.language.to_string(), custom: None })
     }
 
     /// [`IcuCollator::open`] with custom rules (`collicurules`).
@@ -436,6 +437,7 @@ impl IcuCollator {
         };
         if icu_rules::check(rules, false) == RuleCheck::NoTailoring {
             icu.collator = open(Strength::Tertiary)?;
+            icu.primary = open(Strength::Primary)?;
             return Ok(icu);
         }
         let region = locale.id.region.map(|r| r.to_string());
@@ -448,18 +450,36 @@ impl IcuCollator {
         Ok(icu)
     }
 
-    /// Whether `c` is an ASCII character that has a primary weight of its own in the root order.
-    fn weighted(&self, c: char) -> bool {
-        c.is_ascii_alphabetic() || (c.is_ascii_digit() && !self.numeric)
+    /// The primary weights of `s`, as the bytes of a sort key.
+    fn primary_weights(&self, s: &str) -> Vec<u8> {
+        let mut key = collator_key(&self.primary, s);
+        key.truncate(key.iter().position(|&b| b == LEVEL_END).unwrap_or(key.len()));
+        key
     }
 
-    /// How many primary weights of letters and digits `needle` has, where that is known: ASCII under the
-    /// root order, which neither contracts nor expands it.
-    fn weighted_in(&self, needle: &str) -> Option<usize> {
-        let plain = self.custom.is_none() && ROOT_ORDER.contains(&self.language.as_str()) && needle.is_ascii();
-        // A number is one weight however many digits it has.
-        let counted = !(self.numeric && needle.bytes().any(|b| b.is_ascii_digit()));
-        (plain && counted).then(|| needle.chars().filter(|&c| self.weighted(c)).count())
+    /// The most primary weight bytes a string equal to `needle` or a prefix of one can have. None under custom
+    /// rules, which can give a long string fewer weights than its prefixes.
+    fn search_limit(&self, needle: &str) -> Option<usize> {
+        // A contraction of the locale can weigh less than the characters it starts with, by a few bytes.
+        const CONTRACTION: usize = 8;
+        self.custom.is_none().then(|| self.primary_weights(needle).len() + CONTRACTION)
+    }
+
+    /// The length of a prefix of `text` that outweighs `limit`, at most about a quarter longer than the
+    /// shortest one, or of all of `text`. A longer prefix has at least its weights, so no match ends after it.
+    fn reach(&self, text: &str, limit: usize) -> usize {
+        let mut ends = text.char_indices().map(|(i, c)| i + c.len_utf8());
+        let (mut taken, mut chars) = (0, 0);
+        loop {
+            let step = (chars / 4).max(1);
+            let Some(end) = ends.by_ref().take(step).last() else { break };
+            taken = end;
+            if self.primary_weights(&text[..end]).len() > limit {
+                break;
+            }
+            chars += step;
+        }
+        taken
     }
 
     fn sort_key(&self, s: &str) -> Vec<u8> {
@@ -626,6 +646,12 @@ mod tests {
             ("und-u-kn", "a007b", "7", Some((1, 4))),
             ("und-u-kn", "a007b", "a7", Some((0, 4))),
             ("und", "abc", "abcd", None),
+            // Letters outside ASCII, an ignorable run, an expansion and Thai vowels written before their consonant.
+            ("und", "x\u{436}\u{438}\u{306}", "\u{439}", Some((3, 7))),
+            ("und", "-a\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}-", "a", Some((1, 20))),
+            ("und-u-ks-level1", "x\u{df}", "ss", Some((1, 3))),
+            ("und-u-ks-level1", "xss", "\u{df}", Some((1, 3))),
+            ("und", "x\u{e40}\u{e01}y", "\u{e40}\u{e01}", Some((1, 7))),
         ] {
             assert_eq!(open(tag).find(text, needle), found, "{tag} {text:?} {needle:?}");
         }
@@ -633,6 +659,10 @@ mod tests {
         let long = "a".repeat(100_000);
         assert_eq!(open("und").split(&long, "a").len(), 100_001);
         assert_eq!(open("und").find(&long, "b"), None);
+        // Whatever the letters are.
+        for letter in ["\u{e9}", "\u{436}", "\u{4e2d}"] {
+            assert_eq!(open("und").find(&letter.repeat(20_000), "z"), None, "{letter}");
+        }
     }
 
     #[test]
