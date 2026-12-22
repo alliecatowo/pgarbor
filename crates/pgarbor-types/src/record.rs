@@ -605,6 +605,13 @@ fn image_ord_value(a: &Datum, b: &Datum) -> Result<Ordering> {
 
 fn image_eq_value(a: &Datum, b: &Datum) -> Result<bool> {
     let (x, y) = record_pair(a, b)?;
+    values_image_eq(x, y)
+}
+
+/// Bitwise comparison of two lists of column values (`record_image_eq`): NULL matches only NULL,
+/// and non-NULL values must encode to identical bytes. Shared with the executor's builtin
+/// `suppress_redundant_updates_trigger`.
+pub fn values_image_eq(x: &[Datum], y: &[Datum]) -> Result<bool> {
     if x.len() != y.len() {
         return Err(column_count_error());
     }

@@ -175,6 +175,10 @@ const LARGE_OBJECT_PROCS: &[&str] = &[
     "lo_put",
 ];
 
+/// Builtin C trigger functions. Called directly (outside a trigger) they fail with 39P01; the
+/// executor runs them as triggers (`exec::triggers`). Routed to the executor like large objects.
+pub const TRIGGER_PROCS: &[&str] = &["suppress_redundant_updates_trigger"];
+
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
         ImplModule::Bool => scalar::bool::lookup(p),
@@ -212,6 +216,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::External => Some(FuncImpl::External),
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p)),
     }
