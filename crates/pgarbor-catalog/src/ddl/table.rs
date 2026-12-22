@@ -472,6 +472,11 @@ impl<'a> CatalogTxn<'a> {
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
         if spec.extra.partition_of.is_none() {
+            // Indexes that do not cover the partition key are refused before any foreign key is looked at.
+            if spec.extra.partition_key.is_some() {
+                self.set_partition_key(table_oid, spec)?;
+                self.check_partitioned_indexes(table_oid)?;
+            }
             constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
         }
 

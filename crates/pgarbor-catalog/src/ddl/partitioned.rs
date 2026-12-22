@@ -82,8 +82,9 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// Store the partition key and validate a new partition's bound against its siblings.
-    pub(crate) fn finish_partitioning(&mut self, table: Oid, spec: &CreateTableSpec) -> Result<()> {
+    /// Stores the partition key of a new table (nothing when it has none). Storing it twice is
+    /// harmless: `create_table` needs it early to check its indexes before the foreign keys.
+    pub(crate) fn set_partition_key(&mut self, table: Oid, spec: &CreateTableSpec) -> Result<()> {
         if let Some(key) = &spec.extra.partition_key {
             let rel = self.data().relations.get(&table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
             let mut columns = Vec::with_capacity(key.items.len());
@@ -119,6 +120,12 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    /// Store the partition key and validate a new partition's bound against its siblings.
+    pub(crate) fn finish_partitioning(&mut self, table: Oid, spec: &CreateTableSpec) -> Result<()> {
+        self.set_partition_key(table, spec)?;
         if let Some(p) = &spec.extra.partition_of {
             self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)?;
         }

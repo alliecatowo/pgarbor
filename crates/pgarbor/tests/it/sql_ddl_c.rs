@@ -26,3 +26,13 @@ fn alter_column_checks_the_column_before_its_new_definition() {
         "column \"e\" of relation \"t\" is not a generated column",
     );
 }
+
+#[test]
+fn a_partitioned_table_checks_its_keys_before_its_foreign_keys() {
+    fails(
+        "CREATE TABLE r(x int)",
+        "CREATE TABLE t(a int, b int, UNIQUE (b), FOREIGN KEY (a) REFERENCES r) PARTITION BY RANGE (a)",
+        "0A000",
+        "unique constraint on partitioned table must include all partitioning columns",
+    );
+}
