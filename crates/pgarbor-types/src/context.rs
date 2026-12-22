@@ -197,6 +197,8 @@ pub struct IoConfig {
     pub extra_float_digits: i32,
     pub bytea_output: ByteaOutput,
     pub time_zone: TimeZoneSetting,
+    /// `xmloption = document` (true) or `content` (false, the default).
+    pub xml_option_document: bool,
 }
 
 impl Default for IoConfig {
@@ -208,6 +210,7 @@ impl Default for IoConfig {
             extra_float_digits: 1,
             bytea_output: ByteaOutput::Hex,
             time_zone: TimeZoneSetting::Utc,
+            xml_option_document: false,
         }
     }
 }
