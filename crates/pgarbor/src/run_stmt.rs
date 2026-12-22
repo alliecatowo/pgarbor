@@ -616,6 +616,27 @@ mod tests {
     use pgarbor_common::SqlState;
 
     #[test]
+    fn view_locks_reject_stale_binding_even_without_waiting() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut reader = db.session("main", crate::types::SessionOptions::default())?;
+        let mut writer = db.session("main", crate::types::SessionOptions::default())?;
+        writer.simple_query("CREATE VIEW v AS SELECT 1")?;
+
+        // Model the interleaving between binding and acquiring the view lock.
+        reader.ensure_txn()?;
+        reader.live_txn()?.begin_statement()?;
+        reader.refresh_env()?;
+        let statement = pgarbor_sql::parse_one("SELECT * FROM v")?;
+        let bound = reader.bind_statement(&statement, &[])?;
+        assert!(!bound.views.is_empty());
+        writer.simple_query("DROP VIEW v")?;
+        let error = reader.lock_views(&bound.views).expect_err("stale catalog");
+        assert!(is_catalog_retry(&error));
+        reader.simple_query("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
     fn catalog_aggregate_overloads_and_transactional_drop() -> Result<()> {
         use pgarbor_types::Datum;
 
