@@ -836,12 +836,32 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 }
 
 /// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
-/// option form. VERBOSE and options change the output, which the AST cannot carry, so they are
-/// reported as unsupported.
+/// option form. Option names are checked as PG's grammar and `cluster.c` do (unknown names are
+/// 42601 at the name). VERBOSE changes the output (INFO progress lines), which the AST cannot
+/// carry, so it is reported as unsupported.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("CLUSTER with options"));
+    if cx.token(&Token::LParen) {
+        loop {
+            let t = cx.peek();
+            let Token::Word(w) = &t.token else {
+                return Err(cx.fail_at(&t));
+            };
+            let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+            if name != "verbose" {
+                let e = PgError::syntax(format!("unrecognized CLUSTER option \"{name}\""), None);
+                return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
+            }
+            cx.p.next_token();
+            if !matches!(cx.peek().token, Token::Comma | Token::RParen) {
+                cx.bool_value("VERBOSE")?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        cx.expect_token(&Token::RParen)?;
+        return Ok(unsupported("CLUSTER VERBOSE"));
     }
     if cx.word("VERBOSE") {
         return Ok(unsupported("CLUSTER VERBOSE"));
@@ -2809,6 +2829,11 @@ mod tests {
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
         assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        let e = err("CLUSTER (Bogus) t");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
+        assert_eq!(e.position, Some(10));
     }
 
     #[test]
