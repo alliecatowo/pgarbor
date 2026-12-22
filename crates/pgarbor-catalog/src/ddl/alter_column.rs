@@ -339,6 +339,12 @@ fn check_option_value(name: &str, value: &str, ty: &OptTy) -> Result<()> {
     Ok(())
 }
 
+/// Validate one heap storage parameter for `CREATE TABLE ... WITH (name = value)` (PG `heap_reloptions`):
+/// the names, types and ranges of `ALTER TABLE ... SET (..)` (`HEAP_OPTIONS`), with the same messages.
+pub fn check_heap_option(full_name: &str, value: &str) -> Result<()> {
+    validate_option(HEAP_OPTIONS, full_name, value)
+}
+
 /// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`.
 fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> {
     let (ns, base) = match full_name.split_once('.') {
