@@ -812,6 +812,15 @@ impl CatalogEnv {
         None
     }
 
+    /// C symbol of a function compiled into the server: a builtin, or a user function in
+    /// `LANGUAGE internal`.
+    pub fn internal_symbol(&self, func: Oid) -> Option<&str> {
+        if let Some(p) = pgarbor_types::catalog_data::builtin_proc(func) {
+            return (p.lang == builtin::LANG_INTERNAL).then_some(p.prosrc);
+        }
+        self.snapshot().function(func).filter(|f| f.language == builtin::LANG_INTERNAL).map(|f| f.body.as_str())
+    }
+
     pub fn opclass_info(&self, oid: Oid) -> Option<OpClassInfo> {
         if let Some(c) = self.snapshot().user_opclass(oid) {
             return Some(OpClassInfo {
@@ -1215,7 +1224,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(e) => Some(format!("extension {}", e.name)),
             None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
         },
-        ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|c| format!("text search configuration {}", c.name)),
+        ObjClass::TsConfig => match env.ts_config_by_oid(oid) {
+            Some(c) => Some(format!("text search configuration {}", env.ts_display_name(c.namespace, &c.name, env.ts_config_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsDictionary => match env.ts_dict_by_oid(oid) {
+            Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
+            None => None,
+        },
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
@@ -1245,6 +1261,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
+        ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         _ => return None,
@@ -1274,6 +1291,7 @@ impl CatalogEnv {
             ObjClass::EventTrigger => {
                 self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
             }
+            ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),

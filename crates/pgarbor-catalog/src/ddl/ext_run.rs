@@ -13,9 +13,19 @@ impl<'a> CatalogTxn<'a> {
         use ExtDdl::*;
         match stmt {
             CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
+            CreateType { name, definition } => match definition {
+                TypeDefinition::Shell => self.create_shell_type(name).map(|_| ()),
+                TypeDefinition::Base(defs) => self.create_base_type(name, defs).map(|_| ()),
+                TypeDefinition::Range(defs) => self.create_range_type(name, defs).map(|_| ()),
+            },
+            AlterTypeSet { ty, defs } => self.alter_base_type(*ty, defs),
             AlterTsConfig { name, action } => self.alter_ts_config(name, action),
             MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
             DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
+            CreateTsDictionary { name, defs } => self.create_ts_dict(name, defs),
+            AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
+            AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
+            DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
             CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
             AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
             AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),

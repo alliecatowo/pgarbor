@@ -73,6 +73,11 @@ fn clip_len(s: &str, limit: usize) -> usize {
     end
 }
 
+/// `s` cut to at most `limit` bytes, keeping whole characters.
+pub(crate) fn clip(s: &str, limit: usize) -> &str {
+    &s[..clip_len(s, limit)]
+}
+
 /// Infallible core of [`make_object_name`] (PG `makeObjectName`).
 fn object_name(name1: &str, name2: Option<&str>, label: Option<&str>) -> String {
     let mut overhead = 0usize;

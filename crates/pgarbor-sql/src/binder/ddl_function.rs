@@ -62,6 +62,7 @@ use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
     ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
@@ -293,47 +294,13 @@ fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<B
 
 /// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
 /// of a family that can deduce it. 42P13 `cannot determine result data type` with the PG DETAIL text.
-fn check_polymorphic_result(b: &Binder<'_>, ret: Oid, in_types: &[Oid]) -> Result<()> {
-    let has = |list: &[Oid]| in_types.iter().any(|t| list.contains(t));
-    let (ok, want) = match ret {
-        oids::ANYRANGE | oids::ANYMULTIRANGE => (
-            has(&[oids::ANYRANGE, oids::ANYMULTIRANGE]),
-            "anyrange or anymultirange",
-        ),
-        oids::ANYCOMPATIBLERANGE | oids::ANYCOMPATIBLEMULTIRANGE => (
-            has(&[oids::ANYCOMPATIBLERANGE, oids::ANYCOMPATIBLEMULTIRANGE]),
-            "anycompatiblerange or anycompatiblemultirange",
-        ),
-        oids::ANYELEMENT | oids::ANYARRAY | oids::ANYNONARRAY | oids::ANYENUM => (
-            has(&[
-                oids::ANYELEMENT,
-                oids::ANYARRAY,
-                oids::ANYNONARRAY,
-                oids::ANYENUM,
-                oids::ANYRANGE,
-                oids::ANYMULTIRANGE,
-            ]),
-            "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange",
-        ),
-        oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLEARRAY | oids::ANYCOMPATIBLENONARRAY => (
-            has(&[
-                oids::ANYCOMPATIBLE,
-                oids::ANYCOMPATIBLEARRAY,
-                oids::ANYCOMPATIBLENONARRAY,
-                oids::ANYCOMPATIBLERANGE,
-                oids::ANYCOMPATIBLEMULTIRANGE,
-            ]),
-            "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange",
-        ),
-        _ => return Ok(()),
-    };
-    if ok {
-        return Ok(());
+fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
+    match undetermined_result_detail(ret, in_types) {
+        None => Ok(()),
+        Some(detail) => {
+            Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(detail))
+        }
     }
-    Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(format!(
-        "A result of type {} requires at least one input of type {want}.",
-        b.type_name(TypeId::of(ret))
-    )))
 }
 
 /// PG `ProcedureCreate` / `sql_validator`: a SQL-language function cannot take a pseudo-type argument,
@@ -1833,7 +1800,7 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let in_types: Vec<Oid> = specs.iter().filter(|p| p.is_input()).map(|p| p.type_oid).collect();
     let n_defaults = specs.iter().filter(|p| p.default.is_some()).count();
     // PG ProcedureCreate: a polymorphic result must be deducible from the inputs (before the duplicate check).
-    check_polymorphic_result(b, ret, &in_types)?;
+    check_polymorphic_result(ret, &in_types)?;
     let existing = env
         .snapshot()
         .functions_in_namespace(ns, &qn.name)

@@ -59,7 +59,6 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
         || maintenance_kind(tokens).is_some()
-        || merge_returning_with(tokens)
         || ctas_execute(tokens))
 }
 
@@ -84,9 +83,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             src,
         };
         return ext::parse(&mut cx).map(ExtraStatement::Ext);
-    }
-    if merge_returning_with(&tokens) {
-        return Ok(unsupported("MERGE ... RETURNING WITH (OLD/NEW aliases)"));
     }
     if ctas_execute(&tokens) {
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
@@ -141,7 +137,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
-            Known::AlterTypeAttributes => parse_alter_type_attributes(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterDependsOnExtension => parse_alter_depends_on_extension(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
@@ -195,8 +190,6 @@ enum Known {
     AlterTableCluster,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
-    /// `ALTER TYPE name {ADD|DROP|ALTER} ATTRIBUTE ..., ...` (composite types; always 0A000 after parsing).
-    AlterTypeAttributes,
     /// `ALTER INDEX name [NO] DEPENDS ON EXTENSION ext` (always 0A000 after parsing).
     AlterDependsOnExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -265,7 +258,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
     (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
-    (&["CREATE", "LANGUAGE"], "CREATE LANGUAGE"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "TRANSFORM"], "CREATE TRANSFORM"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
@@ -284,7 +276,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "STATISTICS"], "ALTER STATISTICS"),
-    (&["ALTER", "LANGUAGE"], "ALTER LANGUAGE"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
@@ -297,7 +288,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "STATISTICS"], "DROP STATISTICS"),
-    (&["DROP", "LANGUAGE"], "DROP LANGUAGE"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "TRANSFORM"], "DROP TRANSFORM"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
@@ -482,7 +472,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("VIEW", Some("RENAME")) => Some(Known::AlterViewRename),
         ("VIEW", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterViewRename),
         ("TYPE", Some("RENAME")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeRenameAttribute),
-        ("TYPE", Some("ADD" | "ALTER" | "DROP")) if is(i + 1, "ATTRIBUTE") => Some(Known::AlterTypeAttributes),
         _ => None,
     }
 }
@@ -1047,17 +1036,6 @@ fn comment_routine_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
         (Some(id), cx.data_type()?)
     };
     Ok(OperateFunctionArg { mode, name, data_type, default_expr: None })
-}
-
-/// `MERGE ... RETURNING WITH (OLD AS o, NEW AS n)` (PG 18 old and new row images). sqlparser's RETURNING
-/// has no alias list and PGArbor does not execute MERGE, so such a chunk is reported as unsupported rather
-/// than as a syntax error at the `(`.
-fn merge_returning_with(tokens: &[TokenWithSpan]) -> bool {
-    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    if !sig.first().is_some_and(|t| is_word(t, "MERGE")) {
-        return false;
-    }
-    sig.windows(3).any(|w| is_word(w[0], "RETURNING") && is_word(w[1], "WITH") && matches!(w[2].token, Token::LParen))
 }
 
 /// PG `CheckPointStmt`: `CHECKPOINT` with no arguments.
@@ -2311,48 +2289,6 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER TYPE name ADD|DROP|ALTER ATTRIBUTE action, ...` (PG `AlterCompositeTypeStmt`). Parsed for
-/// its syntax; composite attribute changes are not executed yet, so the statement is 0A000.
-fn parse_alter_type_attributes(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("TYPE")?;
-    cx.object_name()?;
-    cx.comma_list(|c| composite_attribute_action(c))?;
-    cx.finish()?;
-    Ok(unsupported("ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE"))
-}
-
-/// One ALTER TYPE attribute action: `ADD ATTRIBUTE name type [COLLATE c]`, `DROP ATTRIBUTE [IF EXISTS]
-/// name`, or `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE c]`; each may end with CASCADE/RESTRICT.
-fn composite_attribute_action(cx: &mut Cx<'_>) -> Result<()> {
-    if cx.word("ADD") {
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    } else if cx.word("DROP") {
-        cx.expect_word("ATTRIBUTE")?;
-        parse_if_exists(cx)?;
-        cx.ident()?;
-    } else {
-        cx.expect_word("ALTER")?;
-        cx.expect_word("ATTRIBUTE")?;
-        cx.ident()?;
-        if cx.word("SET") {
-            cx.expect_word("DATA")?;
-        }
-        cx.expect_word("TYPE")?;
-        cx.data_type()?;
-        if cx.word("COLLATE") {
-            cx.object_name()?;
-        }
-    }
-    parse_drop_behavior(cx);
-    Ok(())
-}
-
 /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
 /// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
@@ -2484,6 +2420,24 @@ mod tests {
             ok("ALTER TABLE t SET WITHOUT CLUSTER"),
             ExtraStatement::AlterTableCluster { if_exists: false, name: name(&["t"]), index: None }
         );
+    }
+
+    #[test]
+    fn create_language_clauses_follow_gram_order() {
+        let stmt = ok("CREATE OR REPLACE TRUSTED PROCEDURAL LANGUAGE 'mylang' HANDLER h.f INLINE i NO VALIDATOR");
+        assert!(matches!(
+            stmt,
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::CreateLanguage {
+                or_replace: true,
+                trusted: true,
+                handler: Some(_),
+                inline: Some(_),
+                validator: None,
+                ..
+            })
+        ));
+        let e = err("CREATE LANGUAGE x HANDLER h VALIDATOR v INLINE i");
+        assert_eq!(e.sqlstate.code(), "42601");
     }
 
     #[test]
@@ -2705,10 +2659,13 @@ mod tests {
             })
         );
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword").sqlstate, SqlState::SYNTAX_ERROR);
-        assert_eq!(
-            ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)"),
-            ExtraStatement::Unsupported { feature: "ALTER TEXT SEARCH".into() }
-        );
+        let parsed = ok("ALTER TEXT SEARCH DICTIONARY d (STOPWORDS = english)");
+        let ExtraStatement::Ext(ExtStmt::AlterTsDictionaryOptions { name: n, defs }) = parsed else {
+            return assert!(false, "expected AlterTsDictionaryOptions");
+        };
+        assert_eq!(n, name(&["d"]));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "stopwords");
     }
 
     #[test]
@@ -2732,10 +2689,10 @@ mod tests {
             ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
             ExtraStatement::Unsupported { feature: "ALTER INDEX ... ALTER COLUMN SET STATISTICS".into() }
         );
-        assert_eq!(
+        assert!(matches!(
             ok("ALTER TYPE compfoo ALTER ATTRIBUTE f4 SET DATA TYPE bigint"),
-            ExtraStatement::Unsupported { feature: "ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE".into() }
-        );
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::AlterTypeAttributes { .. })
+        ));
         assert!(matches!(
             ok("ALTER TEXT SEARCH CONFIGURATION my_config ALTER MAPPING FOR asciiword, word REPLACE swedish WITH english"),
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::MapTsConfig { .. })
@@ -2885,10 +2842,6 @@ mod tests {
         assert!(matches!(
             ok("COMMENT ON FUNCTION f() IS 'x'"),
             ExtraStatement::CommentRoutine { args: Some(ref a), .. } if a.is_empty()
-        ));
-        assert!(matches!(
-            ok("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING WITH (OLD AS o, NEW AS n) o.id"),
-            ExtraStatement::Unsupported { .. }
         ));
     }
 

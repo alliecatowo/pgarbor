@@ -27,6 +27,7 @@ pub mod info;
 pub mod introspect;
 pub mod privs;
 pub mod session_fns;
+pub mod text_search;
 pub mod visible;
 
 use crate::env::CatalogEnv;
@@ -50,6 +51,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || introspect::NAMES.contains(&proc.name)
         || privs::NAMES.contains(&proc.name)
         || session_fns::NAMES.contains(&proc.name)
+        || text_search::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -69,6 +71,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         privs::call(ctx, proc, args)
     } else if session_fns::NAMES.contains(&proc.name) {
         session_fns::call(ctx, proc, args)
+    } else if text_search::NAMES.contains(&proc.name) {
+        text_search::call(ctx, proc, args)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog function", proc.name)))
     }
@@ -82,6 +86,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         introspect::call_set(ctx, proc, args)
     } else if session_fns::SET_NAMES.contains(&proc.name) {
         session_fns::call_set(ctx, proc, args)
+    } else if text_search::SET_NAMES.contains(&proc.name) {
+        text_search::call_set(ctx, proc, args)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog set-returning function", proc.name)))
     }

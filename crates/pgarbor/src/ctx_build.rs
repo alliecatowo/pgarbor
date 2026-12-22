@@ -261,12 +261,14 @@ impl Session {
         let statement_ts = self.statement_timestamp()?;
         let txn_ts = self.txn_timestamp();
         let database_name = self.database_name().to_string();
+        let in_block = self.prevent_in_transaction_block(command).is_err();
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
+            let read_only = txn.is_read_only();
             let mut kv = txn.kv(command);
             kv.set_no_key_update(false);
 
@@ -276,13 +278,25 @@ impl Session {
                 prepared: &*prepared,
                 listen: &*listen,
                 database_name,
+                in_block,
+                read_only,
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
             se.params = params;
             se.param_types = param_types;
 
             let mut cx = ExecContext::new(&mut kv, se);
-            let result = match f(&mut cx) {
+            // The transaction's postponed events. What a failed attempt did to them is undone, because
+            // the statement may be retried.
+            std::mem::swap(&mut cx.stmt.deferred, deferred);
+            let level = cx.stmt.deferred.begin_level();
+            let outcome = f(&mut cx);
+            match &outcome {
+                Ok(_) => cx.stmt.deferred.release_level(level),
+                Err(_) => cx.stmt.deferred.rollback_level(level),
+            }
+            std::mem::swap(&mut cx.stmt.deferred, deferred);
+            let result = match outcome {
                 Ok(r) => r,
                 Err(e) => {
                     // Notices raised before the error (e.g. RAISE NOTICE in a function) are still sent.
