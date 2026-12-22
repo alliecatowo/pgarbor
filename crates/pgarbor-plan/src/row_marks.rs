@@ -128,7 +128,7 @@ fn collect(item: &FromItem, nullable: bool, found: &mut dyn FnMut(u32, bool)) {
 }
 
 /// The conditions of other queries must not be mixed with those of a `security_barrier` view.
-fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
+pub(crate) fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
     let view = view.and_then(|oid| st.ctx.env.snapshot().relation(oid));
     view.is_some_and(|rel| pgarbor_sql::binder::ddl_view::is_security_barrier(rel))
 }

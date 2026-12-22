@@ -8,3 +8,5 @@
 * `ViewAccess.locked`: the statement locks the view's rows, which takes `UPDATE` on the view.
 * Locks on the side of an outer join that may have no row are refused with 0A000, after the planner has reduced the
   outer joins that its conditions allow.
+* `LogicalLockRows.barrier`: the query is a `security_barrier` view. A condition on its rows goes below the locks only if
+  it is leakproof.
