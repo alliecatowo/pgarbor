@@ -21,8 +21,9 @@
 //! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
 use std::cell::RefCell;
 
-use pgarbor_catalog::session::{ActivityRow, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
 use pgarbor_exec::EngineServices;
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub struct SessionServices<'a> {
     pub prepared: &'a PreparedStore,
     pub listen: &'a RefCell<ListenState>,
     pub database_name: String,
+    /// The statement runs inside a transaction block (explicit or implicit).
+    pub in_block: bool,
+    pub read_only: bool,
 }
 
 /// PostgreSQL epoch (2000-01-01 00:00:00 UTC) in unix microseconds.
@@ -187,6 +191,67 @@ impl EngineServices for SessionServices<'_> {
         });
         Ok(rows.collect())
     }
+    fn branch_admin(&self, op: BranchOp) -> Result<()> {
+        let what = match &op {
+            BranchOp::Create { .. } => "CREATE BRANCH",
+            BranchOp::Rename { .. } => "RENAME BRANCH",
+            BranchOp::Delete { .. } => "DELETE BRANCH",
+            BranchOp::Reset { .. } => "RESET BRANCH",
+            BranchOp::Snapshot { .. } => "CREATE SNAPSHOT",
+        };
+        // None of these can be rolled back.
+        if self.in_block {
+            return Err(PgError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                format!("{what} cannot run inside a transaction block"),
+            ));
+        }
+        if self.read_only {
+            return Err(PgError::new(
+                SqlState::READ_ONLY_SQL_TRANSACTION,
+                format!("cannot execute {what} in a read-only transaction"),
+            ));
+        }
+        let current = || self.current_branch()?.ok_or_else(|| PgError::internal("the session's branch is gone"));
+        // Deleting or resetting the branch underneath this session would take its data away.
+        let not_own = |name: &str, verb: &str| -> Result<()> {
+            if current()? == name {
+                return Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot {verb} the current branch \"{name}\""))
+                    .with_hint("Connect to another branch first."));
+            }
+            Ok(())
+        };
+        match op {
+            BranchOp::Create { name, from, snapshot } => {
+                let from = match from {
+                    Some(from) => from,
+                    None => current()?,
+                };
+                match snapshot {
+                    Some(label) => self.db.create_branch_from_snapshot(&name, &from, &label)?,
+                    None => self.db.create_branch(&name, &from)?,
+                };
+            }
+            BranchOp::Rename { name, new_name } => {
+                self.db.rename_branch(&name, &new_name)?;
+            }
+            BranchOp::Delete { name } => {
+                not_own(&name, "delete")?;
+                self.db.delete_branch(&name, false)?;
+            }
+            BranchOp::Reset { name, from, snapshot } => {
+                not_own(&name, "reset")?;
+                let target = match (from, snapshot) {
+                    (_, Some(label)) => ResetTarget::Snapshot(label),
+                    (Some(from), None) => ResetTarget::Branch(BranchRef::name(&from)),
+                    (None, None) => ResetTarget::Parent,
+                };
+                self.db.reset_branch(&name, target, false)?;
+            }
+            BranchOp::Snapshot { branch, label } => self.db.create_snapshot(&branch, &label)?,
+        }
+        Ok(())
+    }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         Ok(Vec::new())
     }
@@ -285,6 +350,8 @@ mod tests {
             prepared: &s.prepared,
             listen: &s.listen,
             database_name: "postgres".to_string(),
+            in_block: false,
+            read_only: false,
         };
         let rows = svc.activity().expect("activity");
         assert_eq!(rows.iter().filter(|r| r.pid == svc.backend_pid()).count(), 1);

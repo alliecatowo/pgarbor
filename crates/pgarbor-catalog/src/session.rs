@@ -138,6 +138,19 @@ pub struct BranchRow {
     pub is_default: bool,
 }
 
+/// A branch administration request from SQL.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchOp {
+    /// Fork `name` from `from` (the session's branch when `None`), or from a snapshot of it.
+    Create { name: String, from: Option<String>, snapshot: Option<String> },
+    Rename { name: String, new_name: String },
+    Delete { name: String },
+    /// Replace `name`'s data with its parent's head, another branch's head or one of its snapshots.
+    Reset { name: String, from: Option<String>, snapshot: Option<String> },
+    Snapshot { branch: String, label: String },
+}
+
 /// Mutable state of a sequence (`SELECT * FROM seq`, `pg_sequences.last_value`,
 /// `pg_sequence_last_value`).
 // CONTRACT
@@ -189,6 +202,11 @@ pub trait SessionInfo {
     /// `pg_locks` rows.
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
+    }
+    /// Carry out `op`. Privileges are the caller's to check.
+    fn branch_admin(&self, op: BranchOp) -> Result<()> {
+        let _ = op;
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     /// This session's prepared statements.
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
