@@ -68,7 +68,7 @@ delete from t where id = 4;";
 fn only_a_file_with_long_values_requires_the_feature_and_keeps_it() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("new.pga");
-    let db = Database::open(&path, OpenOptions::default()).expect("create");
+    let db = Database::create(&path, OpenOptions::default()).expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query("create table t (id int, x text); insert into t values (1, 'short')").expect("short");
     assert_eq!(feature_flags(&path), 0);

@@ -53,7 +53,7 @@ pub use container::{
 };
 pub use doctor::{DoctorReport, Issue, IssueSeverity, SpaceReport};
 pub use export::{ExportBuilder, ExportOptions, ExportReport};
-pub use format::{PageKind, SlotStatus, Superblock};
+pub use format::{FEATURE_LONG_VALUES, PageKind, SlotStatus, Superblock};
 pub use io::{FileIo, LockMode, MemFile, MemVfs, OpenMode, Vfs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{OsFile, OsVfs};

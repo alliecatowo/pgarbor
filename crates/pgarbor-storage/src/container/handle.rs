@@ -207,6 +207,7 @@ impl Container {
                 writer: Mutex::new(WriterState::default()),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
+                required_features: Default::default(),
                 recovery: rec.report,
             }),
         })

@@ -17,7 +17,7 @@ fn position(s: &mut Session) -> i64 {
 fn the_position_grows_with_each_commit_and_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal.pga");
-    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let db = Database::create(&path, OpenOptions::default()).unwrap();
     let mut s = session(&db, "main");
     let start = position(&mut s);
     assert!(start > 0);
