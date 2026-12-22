@@ -38,6 +38,9 @@
 //! no probe; `lock_and_read_latest` the probe (so the conflicting row cannot vanish/change under us);
 //! first index with a live value wins: return the conflicting `rowid` and the LATEST committed image
 //! of that heap row (via `rowstore::lock_row`), and keep the probe locks. No entries are written.
+//! An index with a user comparison function has one lock for all its keys, so that one is not kept: on
+//! a conflict the locks of the keys found free and of that index are released before the wait for the
+//! row, and the arbiters are probed again if the row was deleted or changed its key meanwhile.
 //! A probe that holds exclusion constraint locks never waits for a key or a writer: it gives its
 //! locks up, waits and starts over.
 //! An insert must not wait either while it holds the arbitration of an exclusion constraint: once the
@@ -330,17 +333,19 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
         let mut probed = Vec::new();
         let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
-                Some(blocker) => blocker,
+                Some(blocker) => Some(blocker),
                 None => return Ok(None),
             },
             Probe::Done(found) => return Ok(found),
-            Probe::Wait(writer) => Blocker::Writer(writer),
+            Probe::Wait(writer) => Some(Blocker::Writer(writer)),
+            Probe::Again => None,
         };
         // The other transaction may need any lock this probe took before it can finish.
         crate::exclusion::release_all(ex, td)?;
         for key in probed {
             ex.txn().release_key(&key)?;
         }
+        let Some(blocker) = blocker else { continue };
         match blocker {
             Blocker::Writer(writer) => {
                 ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
@@ -442,9 +447,11 @@ enum Probe {
     Done(Option<ConflictRow>),
     /// Wait for this key, holding none of the probe's locks, and probe again.
     Wait(Vec<u8>),
+    /// The conflicting row is gone or has another key now: probe again.
+    Again,
 }
 
-/// One pass over the arbiters. `probed` collects the unique keys this pass locked and found free.
+/// One pass over the arbiters. `probed` collects the unique locks this pass took and found free.
 fn probe_arbiters(
     ex: &mut Executor,
     td: &TableDesc,
@@ -476,6 +483,7 @@ fn probe_arbiters(
             }
         }
         if idx.is_compared() {
+            let lock = compared::lock_key(idx);
             let held = compared::index_lock_held(ex, idx);
             // Do not wait for the index while holding a constraint lock.
             if excluding {
@@ -484,18 +492,23 @@ fn probe_arbiters(
                 }
             }
             let found = compared::look(ex, idx, None, row)?;
-            // A lock taken here protects nothing: it goes when the probe has to wait.
-            if !held && !matches!(found, compared::Look::Conflict(..)) {
-                probed.push(index_key::index_prefix(idx.oid).to_vec());
+            if !held {
+                probed.push(lock);
             }
-            match found {
+            let entry = match found {
                 compared::Look::Clear => continue,
-                compared::Look::Conflict(entry, _) => {
-                    crate::exclusion::release_all(ex, td)?;
-                    return conflicting_row(ex, td, idx, entry.rowid).map(|row| Probe::Done(Some(row)));
-                }
                 compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
+                compared::Look::Conflict(entry, _) => entry,
+            };
+            crate::exclusion::release_all(ex, td)?;
+            // No insert follows. The holder of the row may need any of these locks before it ends.
+            for key in probed.drain(..) {
+                ex.txn().release_key(&key)?;
             }
+            return Ok(match conflicting_row(ex, td, idx, entry.rowid)? {
+                Some(c) if compared::same_key(ex, idx, row, &c.row)? => Probe::Done(Some(c)),
+                _ => Probe::Again,
+            });
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -530,24 +543,25 @@ fn probe_arbiters(
         let rowid = index_key::rowid_of_entry_value(&value)?;
         // A conflict: no insert follows, and the row may be locked by someone else.
         crate::exclusion::release_all(ex, td)?;
-        return conflicting_row(ex, td, idx, rowid).map(|row| Probe::Done(Some(row)));
+        return match conflicting_row(ex, td, idx, rowid)? {
+            Some(row) => Ok(Probe::Done(Some(row))),
+            None => Err(PgError::corruption(format!("index \"{}\" has a live entry for missing row {rowid}", idx.name))),
+        };
     }
     Ok(Probe::Done(None))
 }
 
-/// Lock the row a unique index led to and describe it.
-fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<ConflictRow> {
+/// Lock the row a unique index led to and describe it; `None` if it has been deleted.
+fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<Option<ConflictRow>> {
     let (row, changed) = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
         RowLock::Current(row) => (row, false),
         RowLock::Changed(row) => (row, true),
-        RowLock::Gone => {
-            return Err(PgError::corruption(format!("index \"{}\" has a live entry for missing row {rowid}", idx.name)));
-        }
+        RowLock::Gone => return Ok(None),
         RowLock::NotAvailable => {
             return Err(PgError::internal(format!("row lock for rowid {rowid} not available under a blocking wait")));
         }
     };
-    Ok(ConflictRow { index: idx.oid, rowid, row, changed })
+    Ok(Some(ConflictRow { index: idx.oid, rowid, row, changed }))
 }
 
 /// Point lookup in a UNIQUE index by key values (already cast to the index key types): the heap

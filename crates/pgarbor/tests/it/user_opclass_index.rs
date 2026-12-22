@@ -1,5 +1,9 @@
 //! Indexes on user operator classes: the comparison or hash function of the class decides what the
 //! index finds, in which order, and what a unique index refuses.
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
 use pgarbor::{Database, Session, SessionOptions, StatementResult};
 
 fn session(db: &Database) -> Session {
@@ -157,6 +161,43 @@ fn a_built_in_key_beside_a_user_class_keeps_its_collation() {
     assert!(plan.starts_with("Index Scan using u_i on u"), "{plan}");
     assert_eq!(column(&mut s, "SELECT s FROM u WHERE v |=| 1"), "a A b B");
 }
+
+/// Run `insert` while another transaction holds the row it conflicts with, then let that transaction run
+/// `meanwhile` and commit.
+fn insert_against_a_locked_row(meanwhile: &str, insert: &'static str) -> String {
+    let db = Arc::new(Database::in_memory().expect("database"));
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t WHERE id = 6; CREATE UNIQUE INDEX t_abs ON t (v abs_ops); SET lock_timeout = '10s'");
+    run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    let (done, finished) = mpsc::channel();
+    let writer = db.clone();
+    let b = thread::spawn(move || {
+        let mut b = session(&writer);
+        run(&mut b, "SET lock_timeout = '10s'");
+        run(&mut b, insert);
+        done.send(()).expect("receiver");
+    });
+    assert!(finished.recv_timeout(Duration::from_millis(500)).is_err(), "the insert must wait for the row");
+    run(&mut a, meanwhile);
+    run(&mut a, "COMMIT");
+    b.join().expect("the waiting insert");
+    column(&mut a, "SELECT id::text || ':' || v::text FROM t WHERE abs(v) IN (3, 100) ORDER BY id")
+}
+
+/// The wait for the conflicting row must not keep other writers out of the index. Results from
+/// PostgreSQL 18.6.
+#[test]
+fn on_conflict_waits_for_the_row_without_the_index_lock() {
+    let update = "INSERT INTO t VALUES (50, -3) ON CONFLICT (v) DO UPDATE SET id = t.id + 100";
+    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", update), "9:100 101:3");
+    assert_eq!(insert_against_a_locked_row("DELETE FROM t WHERE id = 1", update), "50:-3");
+    // A new key frees the old one.
+    assert_eq!(insert_against_a_locked_row("UPDATE t SET v = 100 WHERE id = 1", update), "1:100 50:-3");
+    let nothing = "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING";
+    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", nothing), "1:3 9:100");
+}
+
 /// citext has a key encoding of its own, which a class with another equality must not use.
 #[test]
 fn a_hash_class_on_an_extension_type_hashes_with_its_function() {

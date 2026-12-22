@@ -18,7 +18,8 @@
 //! index prefix, held to the end of the transaction, and the latest committed entries are compared
 //! (the same protocol as `exclusion`). A writer that deletes a row or changes its key does not take
 //! that lock, but holds the entry's key until it ends: a check that finds an equal entry so held gives
-//! up the index lock it took, waits for the writer and looks again.
+//! up the index lock it took, waits for the writer and looks again. ON CONFLICT, which writes no entry
+//! after a conflict, gives the lock up before it waits for the conflicting row.
 use std::cmp::Ordering;
 use std::ops::Bound;
 
@@ -251,6 +252,20 @@ pub(crate) fn search(ex: &mut Executor, idx: &IndexDesc, bounds: &Bounds<'_>) ->
 /// Whether another row may not have an equal key: NULLs are distinct unless NULLS NOT DISTINCT.
 fn can_conflict(idx: &IndexDesc, keys: &[Datum]) -> bool {
     idx.nulls_not_distinct || !keys.iter().any(Datum::is_null)
+}
+
+/// The key of the lock that serializes the writers of a unique index.
+pub(crate) fn lock_key(idx: &IndexDesc) -> Vec<u8> {
+    index_prefix(idx.oid).to_vec()
+}
+
+/// Whether two images of a row have keys that conflict with each other.
+pub(crate) fn same_key(ex: &mut Executor, idx: &IndexDesc, a: &[Datum], b: &[Datum]) -> Result<bool> {
+    let Some(a) = keys_of(ex, idx, a)?.filter(|k| can_conflict(idx, k)) else { return Ok(false) };
+    match keys_of(ex, idx, b)? {
+        Some(b) => equal(ex, idx, &a, &b),
+        None => Ok(false),
+    }
 }
 
 /// Take the lock [`find_equal`] needs for `row`, unless that means waiting: then its key.
