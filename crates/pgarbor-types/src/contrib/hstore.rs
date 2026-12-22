@@ -342,3 +342,26 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     };
     scalar(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Hstore;
+
+    #[test]
+    fn text_is_canonical() {
+        let h = Hstore::parse(r#"bb=>1, a=>2, a=>3, c=>nUlL, e=>"NULL", "D d"=>"q\"\\","#).unwrap();
+        assert_eq!(h.to_text(), r#""a"=>"2", "c"=>NULL, "e"=>"NULL", "bb"=>"1", "D d"=>"q\"\\""#);
+    }
+
+    #[test]
+    fn syntax_errors() {
+        for (input, message) in [
+            ("a", "syntax error in hstore: unexpected end of string"),
+            ("a=>1 b=>2", "syntax error in hstore, near \"b\" at position 5"),
+            ("=>1", "syntax error in hstore, near \"=\" at position 0"),
+            ("a=>1,,", "syntax error in hstore: unexpected end of string"),
+        ] {
+            assert_eq!(Hstore::parse(input).err().unwrap().message, message, "{input}");
+        }
+    }
+}
