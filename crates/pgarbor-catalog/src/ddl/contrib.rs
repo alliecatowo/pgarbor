@@ -206,21 +206,6 @@ impl<'a> CatalogTxn<'a> {
         for spec in script.functions.iter().filter(|s| !io(s.name)) {
             self.install_function(&mut x, spec)?;
         }
-        for a in script.aggregates {
-            let ty = x.type_name(a.ty);
-            let arg = AggArgSpec { name: String::new(), ty: ty.clone(), mode: b'i', explicit_mode: false };
-            let args = AggArgsSpec { args: vec![arg], order_by_at: -1, star: false };
-            let function = DefVal::Type { tn: ty.clone(), setof: false, qname: Some(x.qname(a.transfn)) };
-            let defs = [
-                def("sfunc", function.clone()),
-                def("stype", DefVal::Type { tn: ty, setof: false, qname: None }),
-                def("combinefunc", function),
-                def("sortop", DefVal::Oper(x.qname(a.sortop))),
-                def("parallel", DefVal::Str("safe".to_string())),
-            ];
-            let oid = self.create_aggregate(false, &x.qname(a.name), Some(&args), &defs)?;
-            x.members.push(ObjectAddress::proc(oid));
-        }
         for o in script.operators {
             let function = |n: &str| DefVal::Type { tn: x.type_name(o.right), setof: false, qname: Some(x.qname(n)) };
             let estimator = |n: &str| DefVal::Type {
@@ -250,6 +235,21 @@ impl<'a> CatalogTxn<'a> {
             }
             let oid = self.create_operator(&x.qname(o.name), &defs)?;
             x.members.push(ObjectAddress::new(ObjClass::Operator, oid));
+        }
+        for a in script.aggregates {
+            let ty = x.type_name(a.ty);
+            let arg = AggArgSpec { name: String::new(), ty: ty.clone(), mode: b'i', explicit_mode: false };
+            let args = AggArgsSpec { args: vec![arg], order_by_at: -1, star: false };
+            let function = DefVal::Type { tn: ty.clone(), setof: false, qname: Some(x.qname(a.transfn)) };
+            let defs = [
+                def("sfunc", function.clone()),
+                def("stype", DefVal::Type { tn: ty, setof: false, qname: None }),
+                def("combinefunc", function),
+                def("sortop", DefVal::Oper(x.qname(a.sortop))),
+                def("parallel", DefVal::Str("safe".to_string())),
+            ];
+            let oid = self.create_aggregate(false, &x.qname(a.name), Some(&args), &defs)?;
+            x.members.push(ObjectAddress::proc(oid));
         }
         for c in script.casts {
             let (source, target) = (x.type_name(c.source), x.type_name(c.target));
