@@ -583,9 +583,11 @@ fn find_with_ties_keyword(text: &str, start: usize) -> Option<usize> {
 }
 
 /// SELECT-level syntax that PostgreSQL does not have (42601), or that is not supported (0A000).
-fn reject_select_extensions(sel: &Select) -> Result<()> {
-    if sel.into.is_some() {
-        return Err(diag::syntax("SELECT ... INTO is not allowed here", None));
+fn reject_select_extensions(b: &Binder, sel: &Select) -> Result<()> {
+    if let Some(into) = &sel.into {
+        // PG reports this at the INTO target name (gram.y `into_clause` location).
+        let pos = into.targets.first().and_then(|t| b.pos(t));
+        return Err(diag::syntax("SELECT ... INTO is not allowed here", pos));
     }
     if sel.top.is_some() {
         return Err(diag::syntax_error_near("TOP", None));
@@ -634,7 +636,7 @@ fn reject_select_extensions(sel: &Select) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 
 fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr], keep_unknown_outputs: bool) -> Result<SelectBlock> {
-    reject_select_extensions(sel)?;
+    reject_select_extensions(b, sel)?;
     let from_items = from::bind_from_clause(b, &sel.from)?;
     // Named WINDOW definitions are bound after FROM (their PARTITION BY / ORDER BY reference its
     // columns) and before the target list, so that `OVER w` can refer to them.
