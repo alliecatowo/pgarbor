@@ -278,21 +278,32 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
     };
     let root_pos = b.pos(&**root);
     let mut rest: &[AccessExpr] = access_chain.as_slice();
-    let mut cur: BoundArg = match &**root {
-        Expr::Identifier(id) => {
-            let mut parts: Vec<Ident> = vec![id.clone()];
-            if let Some(AccessExpr::Dot(Expr::Identifier(field))) = rest.first() {
-                parts.push(field.clone());
-                rest = &rest[1..];
+    // `(t).col` is read as the column reference `t.col` (PG's grammar gives a bare identifier in
+    // parentheses followed by `.field` the same column-reference path), so `col` keeps its origin.
+    let ident_root = match &**root {
+        Expr::Identifier(id) => Some((id, root_pos)),
+        Expr::Nested(inner) => match (&**inner, rest.first()) {
+            (Expr::Identifier(id), Some(AccessExpr::Dot(Expr::Identifier(_)))) => Some((id, b.pos(&**inner))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut cur: BoundArg = if let Some((id, pos)) = ident_root {
+        let mut parts: Vec<Ident> = vec![id.clone()];
+        if let Some(AccessExpr::Dot(Expr::Identifier(field))) = rest.first() {
+            parts.push(field.clone());
+            rest = &rest[1..];
+        }
+        let expr = bind_column_ref(b, &parts, pos, ec)?;
+        BoundArg::new(expr, pos)
+    } else {
+        match &**root {
+            Expr::CompoundIdentifier(ids) => {
+                let expr = bind_column_ref(b, ids, root_pos, ec)?;
+                BoundArg::new(expr, root_pos)
             }
-            let expr = bind_column_ref(b, &parts, root_pos, ec)?;
-            BoundArg::new(expr, root_pos)
+            other => bind_arg(b, other, ec)?,
         }
-        Expr::CompoundIdentifier(ids) => {
-            let expr = bind_column_ref(b, ids, root_pos, ec)?;
-            BoundArg::new(expr, root_pos)
-        }
-        other => bind_arg(b, other, ec)?,
     };
 
     let mut idx = 0usize;
