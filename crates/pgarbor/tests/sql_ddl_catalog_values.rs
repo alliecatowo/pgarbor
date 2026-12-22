@@ -103,3 +103,24 @@ fn dropped_columns_keep_their_physical_layout() {
                WHERE attrelid = 't'::regclass AND attnum = 2";
     assert_eq!(rows(&mut s, sql), vec![vec![text("x"), Datum::Int4(100), Datum::Int4(-1), text("l")]]);
 }
+
+#[test]
+fn index_rows_describe_what_the_index_stores() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int[], b int, s text)");
+    execute(&mut s, "CREATE INDEX i ON t (a) INCLUDE (b)");
+    execute(&mut s, "CREATE INDEX h ON t USING hash (s)");
+    assert_eq!(
+        rows(&mut s, "SELECT attndims::int FROM pg_attribute WHERE attrelid = 'i'::regclass ORDER BY attnum"),
+        vec![vec![Datum::Int4(1)], vec![Datum::Int4(0)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT indoption::text FROM pg_index WHERE indexrelid = 'i'::regclass"),
+        vec![vec![text("0")]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'h'::regclass"),
+        vec![vec![text("integer")]]
+    );
+}

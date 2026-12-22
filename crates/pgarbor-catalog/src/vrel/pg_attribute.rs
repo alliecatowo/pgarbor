@@ -45,6 +45,7 @@
 //! see `sysfuncs::info`). Fast path: eq on `adrelid` (col 1).
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use crate::model::IndexMethod;
 use crate::builtin::{self, relid, SystemRel};
 use crate::errors;
 use crate::model::{Column, Index, Relation};
@@ -401,22 +402,27 @@ fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid,
 
 /// One row per index key and INCLUDE column (attnum 1..n), never NOT NULL.
 fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, out: &mut Vec<Row>) -> Result<()> {
+    let table = ctx.env.snapshot().relation(ix.table);
     for (i, key) in ix.keys.iter().enumerate() {
-        let info = type_meta(ctx, key.type_id.oid)?;
+        // A hash index stores hash codes, whatever the key is (PG `amkeytype`).
+        let stored = if ix.method == IndexMethod::Hash { TypeId::INT4 } else { key.type_id };
+        let info = type_meta(ctx, stored.oid)?;
+        // A column key has the column's dimensions, an expression has none.
+        let ndims = key.column.and_then(|a| table.and_then(|t| t.column(a))).map_or(0, |c| c.ndims as i16);
         out.push(attr_row(
             schema,
             AttrFields {
                 relid: ix.oid,
                 name: key.name.as_str(),
                 attnum: (i + 1) as i16,
-                type_oid: key.type_id.oid,
-                typmod: key.type_id.typmod,
+                type_oid: stored.oid,
+                typmod: stored.typmod,
                 len: info.len,
                 byval: info.byval,
                 align: info.align,
                 storage: info.storage,
                 compression: 0,
-                ndims: 0,
+                ndims,
                 not_null: false,
                 has_def: false,
                 has_missing: false,
