@@ -59,6 +59,21 @@ libc = "0.2"
 tempfile = "3"
 
 # Small dev and test builds: every worktree has its own target/, so keep each one cheap.
+# Every crate inherits these. `mise run lint` checks library and binary code; tests are exempt
+# (they are not compiled by it, and clippy.toml covers `--all-targets` runs).
+[workspace.lints.rust]
+unused = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Off while PgError is large; turn back on with https://github.com/alliecatowo/pgarbor/issues/134
+result_large_err = "allow"
+
 [profile.dev]
 debug = 0
 incremental = false

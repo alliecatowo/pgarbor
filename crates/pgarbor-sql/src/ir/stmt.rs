@@ -935,13 +935,37 @@ pub struct BoundCall {
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceKind {
-    Vacuum,
-    Analyze,
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
     ReindexConcurrently,
     Cluster,
     Checkpoint,
+}
+
+/// `VACUUM` or `ANALYZE` with its options checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundVacuum {
+    /// The command is VACUUM (else ANALYZE).
+    pub vacuum: bool,
+    /// Collect statistics (always for ANALYZE).
+    pub analyze: bool,
+    pub full: bool,
+    pub skip_locked: bool,
+    /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
+    pub only_database_stats: bool,
+    /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
+    pub verbose: Option<String>,
+    /// Empty = every table the role may maintain.
+    pub targets: Vec<VacuumTarget>,
+}
+
+/// One relation of the command, in written order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VacuumTarget {
+    /// Any `pg_class` OID; the executor skips kinds it cannot process with a WARNING.
+    pub relation: Oid,
+    pub only: bool,
+    pub columns: Vec<String>,
 }
 
 /// What a large-object DDL statement changes.
@@ -1014,6 +1038,8 @@ pub enum BoundStatement {
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },
     Maintenance { kind: MaintenanceKind, targets: Vec<Oid> },
+    /// `VACUUM` / `ANALYZE` (amendment pgarbor-sql-statistics).
+    Vacuum(Box<BoundVacuum>),
 
     // --- session / transaction / utility ---
     Transaction(TransactionStmt),
@@ -1113,9 +1139,8 @@ impl BoundStatement {
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
+            BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Vacuum => "VACUUM",
-                MaintenanceKind::Analyze => "ANALYZE",
                 MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
