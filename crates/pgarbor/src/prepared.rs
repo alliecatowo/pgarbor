@@ -791,6 +791,25 @@ mod tests {
     }
 
     #[test]
+    fn rule_actions_take_new_star_notify_and_a_with_list() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "CREATE TABLE l (a int)",
+            "CREATE RULE n AS ON INSERT TO t DO ALSO NOTIFY x",
+            "CREATE RULE r AS ON INSERT TO t DO INSTEAD INSERT INTO l VALUES (new.*)",
+            "DROP RULE n ON t",
+            "WITH w AS (SELECT 7 AS v) INSERT INTO t SELECT v FROM w",
+        ] {
+            let out = s.simple_query(sql).expect(sql);
+            assert!(!out.is_empty(), "{sql}");
+        }
+        let out = s.simple_query("SELECT a FROM l").unwrap();
+        assert_eq!(out.last().unwrap().result.rows().len(), 1);
+    }
+
+    #[test]
     fn parse_prepared_text_counts_statements() {
         assert!(parse_prepared_text("").unwrap().is_none());
         assert!(parse_prepared_text("SELECT 1").unwrap().is_some());
