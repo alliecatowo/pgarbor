@@ -103,3 +103,48 @@ fn a_nested_loop_checks_the_equalities_itself() {
     assert_eq!(pairs(&mut s, "SELECT x.k, y.v FROM few x JOIN parts y ON x.k = y.k"), 9);
     assert_eq!(pairs(&mut s, "SELECT x.k, y.v FROM few x LEFT JOIN parts y ON x.k = y.k"), 16);
 }
+
+/// Sub-queries of conditions become semijoins and antijoins; each query has the same rows as in PostgreSQL 18.6.
+#[test]
+fn conditions_with_sub_queries_are_joins() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TABLE few(k int, n text);
+         INSERT INTO few VALUES (5, 'a'), (77, 'b'), (9000, 'c'), (20000, 'd'), (NULL, 'e');
+         CREATE TABLE o(id int PRIMARY KEY, k int, v int);
+         INSERT INTO o SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 40 END, i FROM generate_series(1, 200) i;
+         CREATE TABLE l(o int, q int, s text);
+         INSERT INTO l SELECT i % 150, i % 9, 's' || i % 4 FROM generate_series(1, 600) i;
+         ANALYZE few; ANALYZE o; ANALYZE l",
+    )
+    .expect("setup");
+    shows(
+        &mut s,
+        "",
+        "SELECT * FROM o WHERE NOT EXISTS (SELECT * FROM l WHERE l.o = o.id AND l.q > 6)",
+        &[
+            "Hash Anti Join",
+            "  Hash Cond: (o.id = l.o)",
+            "  ->  Seq Scan on o",
+            "  ->  Hash",
+            "        ->  Seq Scan on l",
+            "              Filter: (q > 6)",
+        ],
+    );
+    for (condition, expected) in [
+        ("EXISTS (SELECT * FROM l WHERE l.o = o.id AND l.q > 6)", (100, 7500)),
+        ("NOT EXISTS (SELECT * FROM l WHERE l.o = o.id AND o.v > 50)", (101, 10200)),
+        ("EXISTS (SELECT * FROM l WHERE l.o < o.id AND l.q = o.k)", (37, 3389)),
+        ("k IN (SELECT q FROM l) AND v > 20", (32, 3363)),
+        ("(k, id) IN (SELECT q, o FROM l)", (15, 1019)),
+        ("k < ANY (SELECT q FROM l WHERE s = 's1')", (35, 3120)),
+        ("EXISTS (SELECT 1 FROM l WHERE l.o = o.id AND EXISTS (SELECT 1 FROM few WHERE few.k = l.q))", (50, 3775)),
+        ("EXISTS (SELECT 1 FROM l WHERE l.o = o.id AND NOT EXISTS (SELECT 1 FROM few WHERE few.k = l.q AND few.n = 'a'))", (149, 11175)),
+        ("EXISTS (SELECT 1 FROM l LEFT JOIN few ON few.k = l.q WHERE l.o = o.id AND few.k IS NULL)", (149, 11175)),
+        ("id IN (SELECT o FROM l GROUP BY o HAVING count(*) > 3)", (149, 11175)),
+    ] {
+        let found = rows(&mut s, &format!("SELECT count(*), sum(id) FROM o WHERE {condition}"));
+        assert_eq!(found, [[Datum::Int8(expected.0), Datum::Int8(expected.1)]], "{condition}");
+    }
+}

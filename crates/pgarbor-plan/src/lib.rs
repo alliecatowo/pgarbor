@@ -46,6 +46,7 @@ mod join_size;
 mod qual_order;
 mod relstats;
 mod scan_cost;
+mod semijoin;
 pub mod pushdown;
 pub mod setop;
 pub mod setrefs;

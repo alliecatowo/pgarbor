@@ -71,6 +71,7 @@ use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
 use crate::setop;
+use crate::semijoin;
 use crate::simplify;
 use crate::sort_limit;
 use crate::window;
@@ -118,8 +119,25 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
+    let (without, pulled) = match semijoin::pull_up(sel)?.filter(|_| q.locking.is_empty()) {
+        Some((sel, pulled)) => (Some(sel), pulled),
+        None => (None, Vec::new()),
+    };
+    let sel = without.as_ref().unwrap_or(sel);
+    if !pulled.is_empty() {
+        let level = st.current_level() as usize;
+        if let Some(names) = st.range_names.get_mut(level) {
+            *names = range_names(&sel.range_table);
+        }
+    }
     let locked = rowid_range_indexes(sel, q);
-    let (refs, extras) = row_identity_refs(sel)?;
+    let (refs, extras) = if pulled.is_empty() {
+        row_identity_refs(sel)?
+    } else {
+        let (mut from, mut quals) = (sel.from.clone(), sel.where_.iter().cloned().collect());
+        pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
+        row_identity_refs(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
+    };
     let extras = ScanExtras { rowid: locked.clone(), columns_known: true, ..extras };
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, sel, &refs, &locked, false)?;
@@ -128,8 +146,11 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if !quals.is_empty() {
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
-        note_columns_only_tested(st, &mut plan, sel)?;
+        if pulled.is_empty() {
+            note_columns_only_tested(st, &mut plan, sel)?;
+        }
     }
+    plan = join_pulled(st, plan, sel, &pulled, (&refs, &extras))?;
     narrow::note_above(&mut plan, extras.columns.get(..extras.outside_conditions).unwrap_or_default().to_vec());
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
@@ -155,6 +176,34 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         return project_targets(st, plan, sel);
     }
     project_targets(st, plan, sel)
+}
+
+/// `plan` joined with what became of `EXISTS` and `IN` conditions on its rows.
+fn join_pulled(
+    st: &mut PlannerState,
+    mut plan: LogicalPlan,
+    sel: &BoundSelect,
+    pulled: &[semijoin::PulledUp],
+    reads: (&[(u32, i16, bool)], &ScanExtras),
+) -> Result<LogicalPlan> {
+    let (refs, extras) = reads;
+    for p in pulled {
+        pgarbor_common::stack::check()?;
+        let mut right = build_from_clause(st, &BoundSelect { from: p.from.clone(), ..sel.clone() }, extras)?;
+        add_table_identity(&mut right, sel, refs, &[], false)?;
+        let quals = simplify::simplify_quals(st, p.quals.clone())?;
+        let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
+            let rels = pushdown::expr_relids(q);
+            !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
+        });
+        if !own.is_empty() {
+            right = pushdown::push_down_quals(st, right, own)?;
+        }
+        right = join_pulled(st, right, sel, &p.below, reads)?;
+        let join_type = if p.anti { JoinType::Anti } else { JoinType::Semi };
+        plan = make_join(st, plan, right, join_type, joining, false);
+    }
+    Ok(plan)
 }
 
 /// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
@@ -1067,11 +1116,13 @@ fn make_join(
     quals: Vec<BoundExpr>,
     lateral: bool,
 ) -> LogicalPlan {
-    let rels = merge_rels(&left.rels, &right.rels);
-    let mut vars: Vec<BoundExpr> = left.vars.clone();
-    vars.extend(right.vars.iter().cloned());
-    let mut out: Vec<OutCol> = left.out.clone();
-    out.extend(right.out.iter().cloned());
+    let (mut rels, mut vars, mut out) = (left.rels.clone(), left.vars.clone(), left.out.clone());
+    // Semijoins and antijoins return the rows of their left side.
+    if !matches!(join_type, JoinType::Semi | JoinType::Anti) {
+        rels = merge_rels(&left.rels, &right.rels);
+        vars.extend(right.vars.iter().cloned());
+        out.extend(right.out.iter().cloned());
+    }
     let level = st.current_level();
     LogicalPlan {
         node: LogicalNode::Join(Box::new(LogicalJoin {
