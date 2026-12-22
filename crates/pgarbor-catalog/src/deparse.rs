@@ -456,7 +456,18 @@ fn build_indexdef(
             if let Some(op) = exclusion_ops.and_then(|ops| ops.get(keyno)) {
                 let op = pgarbor_types::catalog_data::builtin_operator(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
                 buf.push_str(" WITH ");
-                buf.push_str(op.name);
+                // Resolve against the actual key type: even a concrete overload of a polymorphic
+                // builtin can shadow the stored operator at replay.
+                let visible = env.operator_candidates(None, op.name).and_then(|cands| {
+                    pgarbor_types::ops::resolve_operator(env, op.name, Some(keycoltype), keycoltype, &cands)
+                }).is_ok_and(|resolved| resolved.oid == op.oid);
+                if visible {
+                    buf.push_str(op.name);
+                } else {
+                    buf.push_str("OPERATOR(pg_catalog.");
+                    buf.push_str(op.name);
+                    buf.push(')');
+                }
             }
         }
     }
