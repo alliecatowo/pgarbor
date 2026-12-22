@@ -4,6 +4,7 @@
 mod support;
 
 mod agg_distinct_order;
+mod atomic_body;
 mod branch_fork_point;
 mod branch_live_contract;
 mod branch_reset_recovery;

@@ -201,7 +201,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
+        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)) {
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
     } else {
@@ -229,7 +229,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
+        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)) {
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
     } else {
@@ -364,6 +364,8 @@ pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt
     if !has_indirection {
         return match target.live_columns().find(|c| c.name == col) {
             Some(c) => Ok(SetCol::from_target(c)),
+            // A system column is a real attribute of the relation, so PG reports it as unassignable
+            // (`transformAssignedExpr`) rather than as a missing column.
             None if pgarbor_catalog::ddl::common::is_system_column_name(&col) => Err(diag::with_position(
                 PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot assign to system column \"{col}\"")),
                 pos,

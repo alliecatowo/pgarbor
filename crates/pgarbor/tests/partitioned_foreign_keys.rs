@@ -1,0 +1,73 @@
+//! Foreign keys declared on, or referencing, partitioned tables are enforced through the
+//! partitions, with PostgreSQL 18.6's constraint and relation names.
+mod support;
+use pgarbor::{Database, Session};
+use support::{execute, session};
+
+fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
+    let err = s.simple_query(sql).expect_err(sql);
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
+}
+
+#[test]
+fn referencing_partitioned_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
+    execute(s, "CREATE TABLE p(b int, a int) PARTITION BY RANGE (b)");
+    execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    execute(s, "INSERT INTO p VALUES (1, 2)");
+    fails(
+        s,
+        "ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES r",
+        "23503",
+        "insert or update on table \"p1\" violates foreign key constraint \"p_a_fkey\"",
+    );
+    fails(
+        s,
+        "ALTER TABLE ONLY p ADD FOREIGN KEY (a) REFERENCES r",
+        "42809",
+        "cannot use ONLY for foreign key on partitioned table \"p\" referencing relation \"r\"",
+    );
+    execute(s, "INSERT INTO r VALUES (2)");
+    execute(s, "ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES r");
+    fails(
+        s,
+        "INSERT INTO p VALUES (1, 3)",
+        "23503",
+        "insert or update on table \"p1\" violates foreign key constraint \"p_a_fkey\"",
+    );
+    fails(
+        s,
+        "DELETE FROM r",
+        "23503",
+        "update or delete on table \"r\" violates foreign key constraint \"p_a_fkey\" on table \"p\"",
+    );
+}
+
+#[test]
+fn referenced_partitioned_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE q(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE c(x int REFERENCES q)");
+    fails(
+        s,
+        "INSERT INTO c VALUES (5)",
+        "23503",
+        "insert or update on table \"c\" violates foreign key constraint \"c_x_fkey\"",
+    );
+    execute(s, "INSERT INTO q VALUES (5)");
+    execute(s, "INSERT INTO c VALUES (5)");
+    for sql in ["DELETE FROM q", "DELETE FROM q1", "UPDATE q SET a = 6"] {
+        fails(
+            s,
+            sql,
+            "23503",
+            "update or delete on table \"q1\" violates foreign key constraint \"c_x_fkey_1\" on table \"c\"",
+        );
+    }
+}

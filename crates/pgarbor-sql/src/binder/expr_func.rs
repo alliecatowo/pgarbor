@@ -61,7 +61,7 @@
 //!   `overlay`; `TRIM([BOTH|LEADING|TRAILING] [chars] FROM s)` -> `btrim`/`ltrim`/`rtrim` with
 //!   `(s [, chars])`; `CEIL(x)`/`FLOOR(x)` plain `ceil`/`floor` (the `CEIL(x TO field)` and
 //!   `DateTimeField` forms are not PG: 42601).
-//! * `COLLATION FOR (expr)`, `IS NORMALIZED`, `XMLELEMENT`...: 0A000.
+//! * `COLLATION FOR (expr)`, `IS NORMALIZED`...: 0A000. The XML constructs are bound in `expr_xml`.
 //!
 //! ## Helpers used by other modules
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
@@ -245,9 +245,8 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
     }
     let name: String = qn.name.clone();
-    if let Some(construct) = name.strip_prefix(crate::parser::XML_UNSUPPORTED_MARKER) {
-        let err = PgError::unimplemented("SQL-12", format!("{} (XML) expression", construct.to_ascii_uppercase()));
-        return Err(diag::with_position(err, pos));
+    if name == crate::parser_xml::XML_MARKER {
+        return super::expr_xml::bind_call(b, f, ec);
     }
     let schema: Option<&str> = qn.schema.as_deref();
     let qdisp: String = qn.display();

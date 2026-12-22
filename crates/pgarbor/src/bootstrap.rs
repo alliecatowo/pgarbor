@@ -177,10 +177,10 @@ fn build_session(
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
-    apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
+    let notices = apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
-    Ok(Session {
+    let mut session = Session {
         db: db.clone(),
         handle,
         opts,
@@ -194,14 +194,17 @@ fn build_session(
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
         rng: Cell::new(seed),
-        pending_notices: Vec::new(),
+        pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
         pipelining: false,
         closed: false,
         copy_channel: None,
         deferred: Default::default(),
-    })
+    };
+    // Temporary objects a dead process left under this backend id.
+    session.remove_temp_objects()?;
+    Ok(session)
 }
 
 /// A `role` given by startup options or stored settings takes effect like `SET ROLE`; one the login
@@ -226,24 +229,26 @@ fn apply_login_role(guc: &GucTable, snapshot: &CatalogSnapshot, role: &CatRole, 
 
 /// Startup GUC assignments in PG order: `application_name`, `startup_gucs`, database settings, role
 /// settings (PG `process_settings`: database-only before role-only, so the role wins), then
-/// `session_authorization` and `is_superuser` forced from the validated role.
-fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, database: &CatDatabase) -> Result<()> {
+/// `session_authorization` and `is_superuser` forced from the validated role. A stored setting that
+/// cannot be applied is skipped with a WARNING notice (returned), never a failed connection.
+fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, database: &CatDatabase) -> Result<Vec<PgError>> {
     guc.apply_startup("application_name", &opts.application_name, GucSource::Client)?;
     for (name, value) in &opts.startup_gucs {
         guc.apply_startup(name, value, GucSource::Client)?;
     }
+    let mut notices = Vec::new();
     for entry in &database.config {
         let (name, value) = split_setting(entry)?;
-        guc.apply_startup(name, value, GucSource::Database)?;
+        notices.extend(guc.apply_stored(name, value, GucSource::Database));
     }
     for entry in &role.config {
         let (name, value) = split_setting(entry)?;
-        guc.apply_startup(name, value, GucSource::User)?;
+        notices.extend(guc.apply_stored(name, value, GucSource::User));
     }
     guc.force_value("session_authorization", &opts.user)?;
     guc.force_value("session_authorization_oid", &role.oid.to_string())?;
     guc.force_value("is_superuser", if role.superuser { "on" } else { "off" })?;
-    Ok(())
+    Ok(notices)
 }
 
 /// Split a stored `name=value` setting at the first `=`.

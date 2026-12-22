@@ -44,7 +44,26 @@ pub struct VarHook {
     base: u32,
     /// Values of the variable references made so far (slot `base + i + 1`).
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
+    /// The variable each entry of `extra` refers to (same order).
+    refs: RefCell<Vec<VarRef>>,
     conflict: PlConflict,
+}
+
+impl VarHook {
+    /// The distinct variables referenced by the statement bound last, in declaration order.
+    pub fn referenced(&self) -> Vec<(String, TypeId, Datum)> {
+        let vars = self.vars.borrow();
+        let mut out: Vec<(usize, String, TypeId, Datum)> = Vec::new();
+        for (r, (t, v)) in self.refs.borrow().iter().zip(self.extra.borrow().iter()) {
+            if let VarRef::Var(i) = r {
+                if !out.iter().any(|e| e.0 == *i) {
+                    out.push((*i, vars[*i].name.clone(), *t, v.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|e| e.0);
+        out.into_iter().map(|(_, n, t, v)| (n, t, v)).collect()
+    }
 }
 
 impl PlVarHook for VarHook {
@@ -72,6 +91,7 @@ impl PlVarHook for VarHook {
         };
         let mut extra = self.extra.borrow_mut();
         extra.push((ty, value));
+        self.refs.borrow_mut().push(r.clone());
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
     }
     fn conflict(&self) -> PlConflict {
@@ -119,6 +139,7 @@ impl Interp {
             scopes: Rc::clone(&self.scopes),
             base: self.param_slots.len() as u32,
             extra: RefCell::new(Vec::new()),
+            refs: RefCell::new(Vec::new()),
             conflict,
         })
     }
@@ -153,7 +174,12 @@ impl Interp {
         let (ptypes, pvalues) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
+        // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
+        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+            return Err(spi::unsupported_transaction_command());
+        }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
+        self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
         let mut types = spi::merged_types(&ptypes, &bound.param_types);
         types.truncate(ptypes.len().max(bound.param_types.len()));
@@ -267,6 +293,57 @@ impl Interp {
         let r = self.run_bound_text(cx, text, &decorate, check);
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         Ok(r?.0)
+    }
+
+    /// CALL inside PL/pgSQL: bind the statement and return, in declared order, the variable that
+    /// receives each OUT / INOUT argument. An argument that is not a variable is 42601 (PG
+    /// `make_callstmt_target`); this is checked before the procedure runs.
+    pub fn call_targets(&mut self, cx: &mut ExecContext, text: &str) -> Result<Vec<VarRef>> {
+        let qt = text.to_string();
+        let decorate = move |mut err: PgError| -> PgError {
+            if let Some(p) = err.position.take() {
+                err.internal_position = Some(p);
+                err.internal_query = Some(qt.clone());
+                return err;
+            }
+            err.with_context_line(format!("SQL statement \"{}\"", qt))
+        };
+        let raws = parse_cached(text).map_err(&decorate)?;
+        let [raw] = raws.as_slice() else {
+            return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
+        };
+        let hook = self.make_hook();
+        let (ptypes, _) = self.param_values();
+        let dynhook: Rc<dyn PlVarHook> = hook.clone();
+        let bound = spi::bind(cx, raw, &ptypes, Some(dynhook)).map_err(&decorate)?;
+        let BoundStatement::Call(call) = &bound.statement else {
+            return Err(PgError::internal("CALL target is not a CALL statement"));
+        };
+        let proc_args = crate::plfunc::lookup(cx, call.procedure)?;
+        let names: Vec<String> = proc_args
+            .args
+            .iter()
+            .filter(|a| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
+            .map(|a| a.name.clone())
+            .collect();
+        let refs = hook.refs.borrow();
+        let mut targets = Vec::with_capacity(call.outputs.len());
+        for (name, arg) in names.iter().zip(call.outputs.iter()) {
+            let var = match arg.kind {
+                pgarbor_sql::ir::ExprKind::Param(p) => p.checked_sub(hook.base + 1).and_then(|i| refs.get(i as usize)).cloned(),
+                _ => None,
+            };
+            match var {
+                Some(v) => targets.push(v),
+                None => {
+                    return Err(PgError::new(
+                        SqlState::SYNTAX_ERROR,
+                        format!("procedure parameter \"{name}\" is an output parameter but corresponding argument is not writable"),
+                    ))
+                }
+            }
+        }
+        Ok(targets)
     }
 
     /// Run dynamic SQL (EXECUTE): no variables, `$n` = the USING values.

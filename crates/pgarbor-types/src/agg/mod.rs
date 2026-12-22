@@ -72,6 +72,9 @@ pub fn make_aggregate(spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>
     let agg = catalog_data::builtin_aggregate(spec.agg_oid).ok_or_else(|| {
         PgError::new(SqlState::UNDEFINED_FUNCTION, format!("aggregate with OID {} does not exist", spec.agg_oid))
     })?;
+    if agg.oid == 2901 {
+        return Ok(Box::new(crate::xml::funcs::XmlAgg::default()));
+    }
     match agg.module {
         ImplModule::AggBasic => basic::make(agg, spec, ctx),
         ImplModule::AggCollect => collect::make(agg, spec, ctx),

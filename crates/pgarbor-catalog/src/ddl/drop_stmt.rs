@@ -154,13 +154,26 @@ const SYSTEM_TYPE_SPELLINGS: &[&str] = &[
 /// Argument type as the NOTICE of an IF EXISTS skip prints it (PG `TypeNameListToString`).
 fn notice_type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if let Some(b) = builtin_type(oid) {
-        return Ok(if SYSTEM_TYPE_SPELLINGS.contains(&b.name) {
-            format!("pg_catalog.{}", b.name)
-        } else {
-            b.name.to_string()
-        });
+        // An array argument prints as its element spelling plus `[]` (the parser's TypeName keeps
+        // the array bounds, so `int[]` reads back as `pg_catalog.int4[]`).
+        if b.category == b'A' && b.elem != 0 {
+            if let Some(elem) = builtin_type(b.elem) {
+                let inner = notice_type_name_builtin(elem);
+                return Ok(format!("{inner}[]"));
+            }
+        }
+        return Ok(notice_type_name_builtin(b));
     }
     format_type(env, oid, -1)
+}
+
+/// Spelling of a builtin type in the skip NOTICE (system types get the `pg_catalog.` prefix).
+fn notice_type_name_builtin(b: &pgarbor_types::catalog_data::BuiltinType) -> String {
+    if SYSTEM_TYPE_SPELLINGS.contains(&b.name) {
+        format!("pg_catalog.{}", b.name)
+    } else {
+        b.name.to_string()
+    }
 }
 
 /// `schema.name` when qualified, else `name` (the name as NameListToString prints it).
@@ -204,6 +217,17 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
         DropKind::Sequence => actual == RelKind::Sequence,
         DropKind::ForeignTable => actual == RelKind::ForeignTable,
         _ => false,
+    }
+}
+
+/// Whether a routine named without an argument list can be the target of a DROP of `kind`: DROP FUNCTION
+/// does not see procedures and DROP PROCEDURE sees only procedures; aggregates stay visible to DROP FUNCTION
+/// (which then reports them as aggregates).
+fn bare_name_kind_matches(kind: DropKind, cand: &FuncCandidate) -> bool {
+    match kind {
+        DropKind::Function => !matches!(cand.kind, ProcKind::Procedure),
+        DropKind::Procedure => matches!(cand.kind, ProcKind::Procedure),
+        _ => true,
     }
 }
 
@@ -460,7 +484,10 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
             None => {
-                if cands.is_empty() {
+                // PG LookupFuncWithArgs without an argument list: only candidates of the kind being dropped
+                // count, so `DROP PROCEDURE f` with only a function f is "could not find a procedure named".
+                let matching: Vec<&FuncCandidate> = cands.iter().filter(|c| bare_name_kind_matches(kind, c)).collect();
+                if matching.is_empty() {
                     if if_exists {
                         self.notice(skip_notice(format!("{word} {qualified}() does not exist, skipping")));
                         return Ok(None);
@@ -474,7 +501,7 @@ impl<'a> CatalogTxn<'a> {
                         _ => errors::no_function_named("function", &qualified),
                     });
                 }
-                if cands.len() > 1 {
+                if matching.len() > 1 {
                     // PG LookupFuncWithArgs: the bare name of a procedure or routine is "not unique" in its own words.
                     return Err(match kind {
                         DropKind::Procedure | DropKind::Routine => {
@@ -485,7 +512,7 @@ impl<'a> CatalogTxn<'a> {
                         _ => errors::function_name_not_unique(&qualified),
                     });
                 }
-                (&cands[0], format!("{qualified}()"))
+                (matching[0], format!("{qualified}()"))
             }
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;

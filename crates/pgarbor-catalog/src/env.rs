@@ -95,6 +95,21 @@ impl CatalogEnv {
         Ok(CatalogEnv { path: Arc::new(resolved), current_user: user, ..self.clone() })
     }
 
+    /// Same env for the session whose temporary namespace is `temp` (the namespace need not exist
+    /// yet); `path` is the setting this env was resolved from.
+    pub fn with_temp_namespace(mut self, temp: Oid, path: &SearchPath) -> Result<CatalogEnv> {
+        let user_name = self.snapshot.role_name(self.current_user).unwrap_or("");
+        let resolved = resolve_search_path(&self.snapshot, path, user_name, Some(temp))?;
+        self.stored_path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.stored_path).clone() });
+        self.path = Arc::new(resolved);
+        Ok(self)
+    }
+
+    /// The session's temporary namespace, when it has been created.
+    pub fn existing_temp_namespace(&self) -> Option<Oid> {
+        self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
+    }
+
     /// Same env with explicit session user / database.
     pub fn with_session(mut self, session_user: Oid, database: Oid) -> CatalogEnv {
         self.session_user = session_user;

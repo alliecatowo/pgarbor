@@ -256,15 +256,15 @@ impl Interp {
     }
 }
 
-/// `SCROLL` cursors cannot use FOR UPDATE / FOR SHARE (0A000).
+/// `SCROLL` cursors cannot use FOR UPDATE / FOR SHARE (0A000). PL/pgSQL reports every row-lock
+/// strength under one message, raised by the executing SQL statement (`SQL statement "..."` context).
 fn check_scroll_for_update(scroll: Option<bool>, text: &str) -> Result<()> {
     if scroll == Some(true) {
         let l = text.to_ascii_lowercase();
-        for kw in ["for update", "for no key update", "for share", "for key share"] {
-            if l.contains(kw) {
-                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("DECLARE SCROLL CURSOR ... {} is not supported", kw.to_ascii_uppercase()))
-                    .with_detail("Scrollable cursors must be READ ONLY."));
-            }
+        if ["for update", "for no key update", "for share", "for key share"].iter().any(|kw| l.contains(kw)) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported")
+                .with_detail("Scrollable cursors must be READ ONLY.")
+                .with_context_line(format!("SQL statement \"{}\"", text.trim())));
         }
     }
     Ok(())

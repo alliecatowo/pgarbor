@@ -169,7 +169,7 @@ impl SupportFunction {
     fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId) -> Result<Datum> {
         if let Some(function) = &self.user_function {
             return crate::plfunc::call_checked_function(
-                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false,
+                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false, false,
             )
             .map(|output| output.into_scalar());
         }

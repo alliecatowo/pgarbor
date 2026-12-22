@@ -480,7 +480,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         cx.stmt.nonatomic = true;
-        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new() };
+        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new(), outputs: Vec::new() };
         assert!(exec_call(&mut cx, &call).is_err());
         assert!(!cx.stmt.nonatomic);
     }

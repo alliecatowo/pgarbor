@@ -1350,7 +1350,7 @@ impl<'a> Parser<'a> {
     fn parse_open(&mut self) -> PResult<PlStmt> {
         let line = self.line();
         self.pos += 1;
-        let c = self.next().filter(|c| c.is_ident()).ok_or_else(|| self.syntax_here())?;
+        let c = self.next().filter(is_cursor_name_tok).ok_or_else(|| self.syntax_here())?;
         let mut scroll = None;
         if self.at_word("no") && self.peek_at(1).is_some_and(|t| t.is_word("scroll")) {
             self.pos += 2;
@@ -1471,7 +1471,7 @@ impl<'a> Parser<'a> {
                 return Err(self.msg_here("expected FROM or IN"));
             }
         }
-        let c = self.next().filter(|c| c.is_ident()).ok_or_else(|| self.syntax_here())?;
+        let c = self.next().filter(is_cursor_name_tok).ok_or_else(|| self.syntax_here())?;
         let mut targets = Vec::new();
         if !is_move {
             if matches!(direction, FetchDirection::ForwardAll | FetchDirection::BackwardAll)
@@ -1539,4 +1539,10 @@ mod tests {
         assert!(parse_body("BEGIN RAISE NOTICE '%%', 1; END").is_err());
         assert!(parse_body("BEGIN RAISE NOTICE '%', 1; END").is_ok());
     }
+}
+
+/// A cursor variable in OPEN / FETCH / MOVE: an identifier, or a `$n` parameter reference
+/// (unnamed function arguments are variables named `$n`).
+fn is_cursor_name_tok(t: &Tok) -> bool {
+    t.is_ident() || t.kind == TokKind::Param
 }
