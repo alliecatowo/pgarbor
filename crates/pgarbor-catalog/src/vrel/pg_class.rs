@@ -27,7 +27,7 @@
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
-//! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
+//! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
 //! | relkind | `RelKind::as_char` (r i S v m c f p I t) |
 //! | relnatts | `columns.len()` (dropped columns included; indexes `keys.len()`; sequences 3; system: `SystemRel::columns.len()`) |
@@ -436,8 +436,7 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
         _ => 0,
     };
     c.relhasrules = r.kind == b'v';
-    // Only the shared catalogs themselves are flagged; their indexes are not detectable (false).
-    c.relisshared = r.kind == b'r' && SHARED_CATALOGS.contains(&r.oid);
+    c.relisshared = builtin::is_shared_relation(r.oid);
     if c.relisshared {
         c.reltablespace = builtin::GLOBAL_TABLESPACE;
     }

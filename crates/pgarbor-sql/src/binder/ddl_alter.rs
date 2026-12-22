@@ -457,7 +457,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
 /// `ATSimplePermissions`: the action word when `kind` does not support `op`, `None` when it does.
 /// Renames and owner changes are allowed on every non-composite relation.
 fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
+    let moves = matches!(op, AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER));
     match kind {
+        RelKind::MatView | RelKind::Index | RelKind::PartitionedIndex if moves => None,
         RelKind::Table | RelKind::PartitionedTable | RelKind::Toast => None,
         // The catalog decides which forms of ALTER COLUMN a foreign table takes.
         RelKind::ForeignTable if matches!(
@@ -2605,7 +2607,9 @@ pub fn bind_alter_view_options(
                 }
                 reset.extend(names.iter().cloned());
             }
-            RelOptionAction::SetTablespace(_) => return Err(diag::syntax_error_near("TABLESPACE", None)),
+            RelOptionAction::SetTablespace(_) => {
+                return Err(errors::alter_action_not_supported("SET TABLESPACE", &qn.name, kind_plural(RelKind::View)));
+            }
         }
     }
     check_alter_view_check_option(b, oid, &set)?;

@@ -104,6 +104,15 @@ pub fn partitioned_relations_in(data: &CatalogData, space: Oid) -> Vec<ObjectAdd
     oids.into_iter().map(ObjectAddress::relation).collect()
 }
 
+impl CatalogSnapshot {
+    /// Whether `role` may put a relation into `space` when it is connected to `database`.
+    pub fn may_create_in_tablespace(&self, space: &Tablespace, database: Oid, role: Oid) -> Result<bool> {
+        let graph = RoleGraph::build(self, database)?;
+        let acl = effective_acl(AclObject::Tablespace, space.owner, space.acl.as_ref())?;
+        has_privilege(&graph, role, space.owner, &acl, acl_mode::CREATE)
+    }
+}
+
 impl crate::env::CatalogEnv {
     /// PG `check_temp_tablespaces`: what `SET temp_tablespaces` accepts. Every named tablespace exists and the
     /// user has CREATE on it, unless it is the default of the database.

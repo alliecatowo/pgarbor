@@ -517,6 +517,7 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
             Some(Known::AlterPartitionCmd)
         }
         ("VIEW", Some("SET")) | ("VIEW", Some("RESET")) if lparen => Some(Known::AlterView),
+        ("VIEW", Some("SET")) if is(i + 1, "TABLESPACE") => Some(Known::AlterView),
         ("VIEW", Some("ALTER")) => Some(Known::AlterViewColumnDefault),
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
         ("TABLE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTableSetSchema),
@@ -2580,7 +2581,7 @@ fn parse_alter_view(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("VIEW")?;
     let if_exists = parse_if_exists(cx)?;
     let name = cx.object_name()?;
-    let actions = cx.comma_list(|c| rel_option_action(c, false))?;
+    let actions = cx.comma_list(|c| rel_option_action(c, true))?;
     cx.finish()?;
     Ok(ExtraStatement::AlterView { if_exists, name, actions })
 }

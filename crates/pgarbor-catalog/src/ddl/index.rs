@@ -196,8 +196,10 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let source = index_of(&env, index)?;
         let table = source.table;
+        // REINDEX (TABLESPACE name) has placed the copy.
+        let tablespace = self.data().indexes.get(&copy).map_or(source.tablespace, |i| i.tablespace);
         self.remove(ObjKind::Index, index)?;
-        self.put(CatalogObject::Index(Index { oid: copy, valid: true, ..source }))?;
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, tablespace, ..source }))?;
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
