@@ -1681,7 +1681,14 @@ impl<'e> Printer<'e> {
     fn window_spec(&self, w: &WindowDef, scope: &ScopeNamer<'_>) -> Result<String> {
         let mut out = String::from("(");
         let mut needspace = false;
-        if !w.partition_by.is_empty() {
+        if let Some(copied) = &w.copies {
+            out.push_str(&quote_identifier(copied)?);
+            needspace = true;
+        }
+        if !w.partition_by.is_empty() && w.copies.is_none() {
+            if needspace {
+                out.push(' ');
+            }
             out.push_str("PARTITION BY ");
             for (i, e) in w.partition_by.iter().enumerate() {
                 if i > 0 {
@@ -1692,7 +1699,7 @@ impl<'e> Printer<'e> {
             }
             needspace = true;
         }
-        if !w.order_by.is_empty() {
+        if !w.order_by.is_empty() && !w.copied_order {
             if needspace {
                 out.push(' ');
             }

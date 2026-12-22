@@ -305,6 +305,7 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
         && a.between == b.between
+        && a.copies == b.copies
 }
 
 fn is_offset_bound(bound: &WindowFrameBound) -> bool {
@@ -479,6 +480,8 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         exclusion,
         frame_is_default,
         between: frame.is_some_and(|f| f.end_bound.is_some()),
+        copied_order: !has_own_order && refwc.as_ref().is_some_and(|(_, rdef)| !rdef.order_by.is_empty()),
+        copies: refwc.map(|(ref_name, _)| ref_name),
     })
 }
 

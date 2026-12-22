@@ -372,6 +372,10 @@ pub struct WindowDef {
     pub frame_is_default: bool,
     /// The frame was written with `BETWEEN`; `ROWS UNBOUNDED PRECEDING` is deparsed as it was written.
     pub between: bool,
+    /// The named window this one copies (`OVER (w ...)`, `v AS (w ...)`), for the deparser.
+    pub copies: Option<String>,
+    /// The ORDER BY is the copied window's.
+    pub copied_order: bool,
 }
 
 /// One ORDER BY key of a query. `target_idx` indexes the body's target list (SELECT) or output
