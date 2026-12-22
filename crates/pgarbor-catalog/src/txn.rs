@@ -327,6 +327,22 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Relation(r))
     }
 
+    /// Change the ACLs of a relation, persisted or built in (`apply` must touch nothing else).
+    pub fn update_relation_acl(&mut self, oid: Oid, apply: impl FnOnce(&mut Relation) -> Result<()>) -> Result<()> {
+        let Some(builtin) = crate::builtin::builtin_relation(oid) else { return self.update_relation(oid, apply) };
+        let mut r = builtin.clone();
+        if let Some(crate::model::ExtObject::BuiltinRelationAcl(a)) = self.data.ext.get(&oid) {
+            r.acl = a.acl.clone();
+            for column in &mut r.columns {
+                column.acl = a.columns.iter().find(|(n, _)| *n == column.attnum).map(|(_, acl)| acl.clone());
+            }
+        }
+        apply(&mut r)?;
+        let columns = r.columns.iter().filter_map(|c| c.acl.clone().map(|acl| (c.attnum, acl))).collect();
+        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
+        self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
+    }
+
     /// Modify a persisted index.
     pub fn update_index(&mut self, oid: Oid, f: impl FnOnce(&mut Index) -> Result<()>) -> Result<()> {
         let mut r = self.data.indexes.get(&oid).cloned().ok_or_else(|| crate::errors::cache_lookup_failed("index", oid))?;

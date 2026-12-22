@@ -28,6 +28,9 @@ fn feature_flags(path: &std::path::Path) -> u64 {
     word(newest + 16)
 }
 
+/// `FEATURE_LONG_VALUES`.
+const LONG: u64 = 1 << 33;
+
 const CONTENT: &str = "select id, length(c), md5(c), length(e), md5(e) from t order by id";
 
 /// `tests/fixtures/long-values-acd39219.pga` was written by the build of commit acd39219, which keeps long
@@ -45,7 +48,7 @@ fn file_written_before_long_value_headers_opens_with_the_same_rows() {
     let expected = rows(&mut fresh, CONTENT);
     assert_eq!(expected.len(), 3);
     assert_eq!(rows(&mut s, CONTENT), expected);
-    assert_eq!(feature_flags(&path), 0);
+    assert_eq!(feature_flags(&path) & LONG, 0);
     // An old row is still updated, rewritten and compacted.
     s.simple_query("update t set c = c where id = 1").expect("update");
     s.simple_query("vacuum full t").expect("vacuum");
@@ -71,17 +74,17 @@ fn only_a_file_with_long_values_requires_the_feature_and_keeps_it() {
     let db = Database::create(&path, OpenOptions::default()).expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query("create table t (id int, x text); insert into t values (1, 'short')").expect("short");
-    assert_eq!(feature_flags(&path), 0);
+    assert_eq!(feature_flags(&path) & LONG, 0);
     s.simple_query("insert into t values (2, repeat('a', 10000))").expect("long");
-    // Required bit 32: a build that does not know it refuses the file ("unsupported features").
-    assert_eq!(feature_flags(&path), 1 << 32);
+    // Required bit 33: a build that does not know it refuses the file ("unsupported features").
+    assert_eq!(feature_flags(&path) & LONG, LONG);
     db.compact().expect("compact");
-    assert_eq!(feature_flags(&path), 1 << 32);
+    assert_eq!(feature_flags(&path) & LONG, LONG);
     drop(s);
     drop(db);
     let db = Database::open(&path, OpenOptions::default()).expect("reopen");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     assert_eq!(rows(&mut s, "select id, length(x) from t order by id"), ["1|5", "2|10000"]);
     s.simple_query("delete from t").expect("delete");
-    assert_eq!(feature_flags(&path), 1 << 32);
+    assert_eq!(feature_flags(&path) & LONG, LONG);
 }

@@ -308,6 +308,10 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
+        MaintenanceKind::ReindexNotOwner { schema, .. } => {
+            let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
+            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
+        }
     }
 }
 
@@ -465,7 +469,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     if taken.next().is_some() {
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
-    ex.txn().new_storage(td.oid);
+    rowstore::start_storage(ex, td.oid)?;
     for (to, r) in writes {
         ex.tick(&mut ticks)?;
         rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;

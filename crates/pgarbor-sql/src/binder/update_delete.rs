@@ -187,7 +187,7 @@ fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> 
     if super::target_table::names_view(b, target)? {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "WHERE CURRENT OF on a view is not implemented"));
     }
-    let name = crate::names::ident_name(cursor, &mut b.notices);
+    let name = b.ident(cursor);
     let variable = super::plhook::resolve_with_hook(b.src, &[], &name, None, || Ok(None))?;
     let cursor = match variable {
         Some(v) if v.ty.oid == oids::REFCURSOR => v,

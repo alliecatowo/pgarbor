@@ -32,6 +32,7 @@ fn tablespace_size_refuses_what_it_cannot_show() {
     let mut session = db.session("main", SessionOptions::default()).unwrap();
     let error = session.simple_query("SELECT pg_tablespace_size(999999)").unwrap_err();
     assert_eq!(error.sqlstate.code(), "42704");
+    session.simple_query("SELECT 1 / (pg_tablespace_size('pg_global') > 0)::int").unwrap();
     session.simple_query("CREATE ROLE nobody_special; SET ROLE nobody_special").unwrap();
     let error = session.simple_query("SELECT pg_tablespace_size('pg_global')").unwrap_err();
     assert_eq!(error.sqlstate.code(), "42501");

@@ -290,10 +290,10 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     }
     // Preserve the constraint evaluation order used by the executor.
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
+    rowstore::renumber_rows(ex, table)?;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
-    ex.txn().new_storage(table);
-    while let Some((rowid, old)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, version, old)) = cursor.next_version(ex, &td, None)? {
         ex.tick(&mut counter)?;
         let mut new_row: Vec<Datum> = old.clone();
         for step in &steps {
@@ -326,7 +326,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 return Err(error::check_violated_by_existing(&td.schema, &td.name, &check.name));
             }
         }
-        rowstore::rewrite_row(ex, &td, rowid, &new_row)?;
+        rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
 
     for idx in &td.indexes {

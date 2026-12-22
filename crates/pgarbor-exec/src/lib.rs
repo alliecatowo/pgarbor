@@ -37,6 +37,7 @@ pub mod build;
 mod gist_order;
 mod hash_memory;
 mod heap_space;
+mod row_order;
 mod catalog_update;
 pub mod constraints;
 pub mod context;

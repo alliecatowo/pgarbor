@@ -523,6 +523,7 @@ fn stage_tokens(
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
+        let toks = public_before_grantees(toks);
         reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
         recursive_view_needs_columns(&toks, src)?;
@@ -734,9 +735,15 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
     while k < sig.len() {
         match &toks[sig[k]].token {
             Token::LParen => {
+                // The name before the parenthesis may be schema-qualified: `(s.f(col))` is a function call,
+                // so look at what precedes the whole name.
+                let mut first = k.saturating_sub(1);
+                while first >= 2 && matches!(toks[sig[first - 1]].token, Token::Period) {
+                    first -= 2;
+                }
                 if depth == 1
                     && matches!(toks[sig[k - 1]].token, Token::Word(_))
-                    && !matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma)
+                    && !matches!(toks[sig[first.saturating_sub(1)]].token, Token::LParen | Token::Comma)
                 {
                     let mut d = 0usize;
                     let mut end = None;
@@ -1780,6 +1787,35 @@ fn utility_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// Uppercased value of an unquoted word token, `None` for every other token.
+/// sqlparser 0.63 keeps the `PUBLIC` grantee kind for the grantees after it, so `TO PUBLIC, r` fails to
+/// parse. A `PUBLIC` followed by a comma in a grantee list is read as the name `"public"`, which
+/// means the same to PostgreSQL.
+fn public_before_grantees(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let (mut start, mut acl, mut grantees) = (true, false, false);
+    for (k, &i) in sig.iter().enumerate() {
+        let word = bare_word(&toks[i].token);
+        if start {
+            acl = matches!(word.as_deref(), Some("GRANT" | "REVOKE" | "ALTER"));
+            grantees = false;
+        }
+        start = matches!(toks[i].token, Token::SemiColon);
+        if matches!(word.as_deref(), Some("TO" | "FROM")) {
+            grantees = acl;
+        } else if grantees
+            && word.as_deref() == Some("PUBLIC")
+            && matches!(sig.get(k + 1).map(|&n| &toks[n].token), Some(Token::Comma))
+        {
+            if let Token::Word(w) = &mut toks[i].token {
+                w.value = "public".to_string();
+                w.quote_style = Some('"');
+                w.keyword = sqlparser::keywords::Keyword::NoKeyword;
+            }
+        }
+    }
+    toks
+}
+
 fn bare_word(t: &Token) -> Option<String> {
     match t {
         Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
@@ -8620,5 +8656,21 @@ mod continuation_tests {
             assert!(super::parse(sql).is_ok(), "{sql}");
         }
         assert!(super::parse("select E'a' 'b'").is_err());
+    }
+}
+
+#[cfg(test)]
+mod grantee_and_index_tests {
+    use super::*;
+
+    #[test]
+    fn public_first_grantee_and_qualified_index_function_parse() {
+        for sql in [
+            "REVOKE SELECT ON t FROM PUBLIC, r1",
+            "GRANT SELECT ON t TO public, r1",
+            "CREATE INDEX ON t (s.f(a))",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
     }
 }

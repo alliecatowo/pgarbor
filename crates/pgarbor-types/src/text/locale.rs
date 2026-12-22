@@ -165,7 +165,7 @@ fn single(mut mapped: impl Iterator<Item = char>, c: char) -> char {
 }
 
 /// The full titlecase mapping of `c`.
-fn push_title(c: char, out: &mut String) {
+pub(super) fn push_title(c: char, out: &mut String) {
     let upper: Vec<char> = c.to_uppercase().collect();
     let simple = simple_title(c);
     match upper.as_slice() {

@@ -28,6 +28,7 @@ use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
 use pgarbor_core::overlay::ReadView;
+use pgarbor_core::versions::NewRows;
 use pgarbor_core::{IsolationLevel, LockOutcome, TxnKv, WaitPolicy};
 
 /// Answer of [`ExecTxn::lock_and_read_latest`].
@@ -114,9 +115,9 @@ pub trait ExecTxn: KvWrite {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// Row ids and slots (`ctid`) of `n` new rows (amendment pgarbor-common-row-versions). The defaults
     /// of the version methods describe a view without other transactions.
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
         let rowids = self.alloc_rowids(relid, n)?;
-        Ok((rowids.clone(), rowids))
+        Ok(NewRows { slots: rowids.clone(), reused: Vec::new(), rowids })
     }
     /// What was written to `relid` so far (core `Txn::rows_written`); `None` if nobody counts.
     fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
@@ -124,6 +125,17 @@ pub trait ExecTxn: KvWrite {
     }
     /// Slots for the new versions of `n` existing rows.
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
+    /// The slot of the new version of one existing row, whose old version is on the page with the slots
+    /// `page` (core `Txn::alloc_slot_near`).
+    fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>) -> Result<u64> {
+        Ok(self.alloc_slots(relid, 1)?.start)
+    }
+    /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
+    fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+        Ok(None)
+    }
+    /// It found these, given as ranges (core `Txn::free_slots`).
+    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>]) {}
     /// The table is about to be written again from empty: its slots start at 1.
     fn new_storage(&mut self, _relid: RelId) {}
     /// Id of the current (sub)transaction, which stamps the rows it writes.
@@ -148,6 +160,10 @@ pub trait ExecTxn: KvWrite {
     /// id just returned by [`ExecTxn::alloc_rowids`], or a brand-new index entry of such a row's
     /// non-unique index): no key lock, no outcome check (core `TxnKv::put_fresh`).
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    /// Delete a key only the holder of a row it already locked writes (core `TxnKv::delete_fresh`).
+    fn delete_fresh(&mut self, key: &[u8]) -> Result<()> {
+        self.delete(key).map(|_| ())
+    }
     /// Write an existing heap row with an explicitly selected NO KEY UPDATE mode.
     fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.put(key, value)
@@ -460,8 +476,17 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         pgarbor_core::alloc::next_rowids(self.txn(), relid, n)
     }
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
         self.txn_mut().alloc_rows(relid, n)
+    }
+    fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>) -> Result<u64> {
+        self.txn_mut().alloc_slot_near(relid, page)
+    }
+    fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+        self.txn_mut().begin_free_slots(relid)
+    }
+    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>]) {
+        self.txn_mut().free_slots(relid, runs);
     }
     fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
         self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
@@ -486,6 +511,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
         self.txn().version_state(relid, v)
+    }
+    fn delete_fresh(&mut self, key: &[u8]) -> Result<()> {
+        TxnKv::delete_fresh(self, key)
     }
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         TxnKv::put_fresh(self, key, value)

@@ -851,7 +851,7 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
         None | Some(OrderBySort::Asc) => (false, user_sort_op(b, ty, false)?),
         Some(OrderBySort::Desc) => (true, user_sort_op(b, ty, true)?),
         Some(OrderBySort::Using(name)) => {
-            let op_name = bare_name(name);
+            let op_name = super::expr_ops::using_operator_name(name);
             let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
             (index_am::ordering_operator(b.env, op.op).unwrap_or(op_name == ">"), Some(op))
         }

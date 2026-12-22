@@ -40,6 +40,7 @@ pub mod txn;
 pub mod txn_kv;
 pub mod types;
 pub mod versions;
+mod free_slots;
 
 pub use alloc::IdAllocator;
 pub use pgarbor_storage::FEATURE_LONG_VALUES;

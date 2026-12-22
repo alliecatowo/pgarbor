@@ -29,7 +29,7 @@
 //!   name, and its encoding. `pg_has_role(r, 'USAGE')` = `graph.has_privs_of_role(current_user, r)`;
 //!   `pg_has_role(m, r, 'USAGE')` = `graph.has_privs_of_role(m, r)` (never called with PUBLIC = 0).
 //! - Relations are enumerated as user relations plus `builtin::builtin_relations()` (owner 10,
-//!   `acl` None), sorted by OID. Routines are the builtin `PROCS` (owner 10, `proacl` NULL) plus user
+//!   the ACLs initdb and GRANT left), sorted by OID. Routines are the builtin `PROCS` (owner 10, `proacl` NULL) plus user
 //!   functions. Types are the builtin `TYPES` (typacl NULL) plus user domains/enums and the rowtypes of
 //!   user relations.
 //! - Every view is a list of exploded grants passed through the same resolution: an inner join to the
@@ -465,7 +465,7 @@ fn is_table_like(kind: RelKind) -> bool {
 fn all_relations(snap: &CatalogSnapshot) -> Vec<&Relation> {
     let mut rels: Vec<&Relation> = Vec::new();
     rels.extend(snap.user_relations());
-    rels.extend(builtin::builtin_relations().iter());
+    rels.extend(builtin::builtin_relations().iter().map(|r| snap.relation(r.oid).unwrap_or(r)));
     rels.sort_by_key(|r| r.oid);
     rels
 }
@@ -912,7 +912,7 @@ mod tests {
     /// The default ACL of a builtin table is the owner's seven table privileges, all grantable,
     /// with WITH HIERARCHY only for SELECT.
     #[test]
-    fn default_table_acl_yields_seven_owner_rows() {
+    fn builtin_table_acl_yields_owner_rows_and_public_select() {
         let (_kv, env) = crate::testing::bootstrapped().expect("bootstrap");
         let session = NullSessionInfo;
         let io = IoConfig::default();
@@ -925,16 +925,28 @@ mod tests {
                     && cell_text(relid::IS_TABLE_PRIVILEGES, r, "table_name") == "pg_class"
             })
             .collect();
-        let privs: Vec<String> = mine.iter().map(|r| cell_text(relid::IS_TABLE_PRIVILEGES, r, "privilege_type")).collect();
-        assert_eq!(privs, ["INSERT", "SELECT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]);
-        for r in &mine {
-            assert_eq!(cell_text(relid::IS_TABLE_PRIVILEGES, r, "grantor"), "postgres");
-            assert_eq!(cell_text(relid::IS_TABLE_PRIVILEGES, r, "grantee"), "postgres");
-            assert_eq!(cell_text(relid::IS_TABLE_PRIVILEGES, r, "is_grantable"), "YES");
-            let hierarchy = cell_text(relid::IS_TABLE_PRIVILEGES, r, "with_hierarchy");
-            let expected = if cell_text(relid::IS_TABLE_PRIVILEGES, r, "privilege_type") == "SELECT" { "YES" } else { "NO" };
-            assert_eq!(hierarchy, expected);
-        }
+        let shown: Vec<String> = mine
+            .iter()
+            .map(|r| {
+                ["grantor", "grantee", "privilege_type", "is_grantable", "with_hierarchy"]
+                    .map(|column| cell_text(relid::IS_TABLE_PRIVILEGES, r, column))
+                    .join("|")
+            })
+            .collect();
+        // PostgreSQL 18.6 for pg_catalog.pg_class.
+        assert_eq!(
+            shown,
+            [
+                "postgres|postgres|INSERT|YES|NO",
+                "postgres|postgres|SELECT|YES|YES",
+                "postgres|postgres|UPDATE|YES|NO",
+                "postgres|postgres|DELETE|YES|NO",
+                "postgres|postgres|TRUNCATE|YES|NO",
+                "postgres|postgres|REFERENCES|YES|NO",
+                "postgres|postgres|TRIGGER|YES|NO",
+                "postgres|PUBLIC|SELECT|NO|YES",
+            ]
+        );
     }
 
     /// Every builtin procedure grants EXECUTE to PUBLIC, not grantable, unless initdb revoked it.

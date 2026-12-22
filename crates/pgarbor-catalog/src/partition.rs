@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{IoConfig, IoCtx};
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::catalog_data::builtin_operator;
@@ -487,6 +488,11 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
         .collect()
 }
 
+/// The type and collation of each key item, which the order of bounds and rows depends on.
+pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<(TypeId, Oid)> {
+    key_items(env, rel).iter().map(|item| (item.ty, item.collation)).collect()
+}
+
 /// Display names of the key items (column names; expression text for expressions).
 pub fn key_names(rel: &Relation) -> Vec<String> {
     let Some(key) = &rel.partition_key else { return Vec::new() };
@@ -768,7 +774,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
                     }
                     let mut failed = None;
                     values.sort_by(|a, b| {
-                        cmp_datums(env, k.ty, &a.0, &b.0).unwrap_or_else(|e| {
+                        with_collation(env, k.collation, |env| cmp_datums(env, k.ty, &a.0, &b.0)).unwrap_or_else(|e| {
                             failed = Some(e);
                             Ordering::Equal
                         })
@@ -816,16 +822,26 @@ pub fn partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, Pa
 // Comparisons
 // ---------------------------------------------------------------------------------------------
 
+/// `a` against `b` as values of key item `i`, in the order of its collation.
+fn cmp_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
+    let (ty, collation) = keys.get(i).copied().unwrap_or((TypeId::TEXT, 0));
+    with_collation(env, collation, |env| cmp_datums(env, ty, a, b))
+}
+
+fn key_types_only(keys: &[(TypeId, Oid)]) -> Vec<TypeId> {
+    keys.iter().map(|k| k.0).collect()
+}
+
 /// Compare a range bound value list with a key tuple's prefix: `bound` vs `key` (PG
 /// `partition_rbound_datum_cmp`, sign reversed: this returns the ordering of the BOUND).
-fn cmp_bound_key(env: &dyn TypeEnv, types: &[TypeId], bound: &[RangeDatum], key: &[Datum]) -> Result<Ordering> {
+fn cmp_bound_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], bound: &[RangeDatum], key: &[Datum]) -> Result<Ordering> {
     for (i, b) in bound.iter().enumerate() {
         let o = match b {
             RangeDatum::MinValue => Ordering::Less,
             RangeDatum::MaxValue => Ordering::Greater,
             RangeDatum::Value(v) => {
                 let k = key.get(i).cloned().unwrap_or(Datum::Null);
-                cmp_datums(env, types.get(i).copied().unwrap_or(TypeId::TEXT), v, &k)?
+                cmp_key(env, keys, i, v, &k)?
             }
         };
         if o != Ordering::Equal {
@@ -836,7 +852,7 @@ fn cmp_bound_key(env: &dyn TypeEnv, types: &[TypeId], bound: &[RangeDatum], key:
 }
 
 /// Compare two range bound value lists (MINVALUE < any value < MAXVALUE).
-fn cmp_bounds(env: &dyn TypeEnv, types: &[TypeId], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
+fn cmp_bounds(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
     for i in 0..a.len().max(b.len()) {
         let rank = |d: Option<&RangeDatum>| match d {
             Some(RangeDatum::MinValue) => 0,
@@ -846,7 +862,7 @@ fn cmp_bounds(env: &dyn TypeEnv, types: &[TypeId], a: &[RangeDatum], b: &[RangeD
         let (x, y) = (a.get(i), b.get(i));
         let o = match (x, y) {
             (Some(RangeDatum::Value(p)), Some(RangeDatum::Value(q))) => {
-                cmp_datums(env, types.get(i).copied().unwrap_or(TypeId::TEXT), p, q)?
+                cmp_key(env, keys, i, p, q)?
             }
             _ => rank(x).cmp(&rank(y)),
         };
@@ -865,7 +881,7 @@ fn cmp_bounds(env: &dyn TypeEnv, types: &[TypeId], a: &[RangeDatum], b: &[RangeD
 /// treats it as "no other partition matched"). `hash` computes the combined row hash.
 pub fn bound_accepts(
     env: &dyn TypeEnv,
-    types: &[TypeId],
+    keys: &[(TypeId, Oid)],
     bound: &ResolvedBound,
     key: &[Datum],
     row_hash: &mut dyn FnMut() -> Result<u64>,
@@ -874,12 +890,11 @@ pub fn bound_accepts(
         ResolvedBound::Default => Ok(false),
         ResolvedBound::List(vals) => {
             let k = key.first().cloned().unwrap_or(Datum::Null);
-            let ty = types.first().copied().unwrap_or(TypeId::TEXT);
             for v in vals {
                 if v.is_null() != k.is_null() {
                     continue;
                 }
-                if k.is_null() || cmp_datums(env, ty, v, &k)? == Ordering::Equal {
+                if k.is_null() || cmp_key(env, keys, 0, v, &k)? == Ordering::Equal {
                     return Ok(true);
                 }
             }
@@ -889,8 +904,8 @@ pub fn bound_accepts(
             if key.iter().any(|d| d.is_null()) {
                 return Ok(false);
             }
-            Ok(cmp_bound_key(env, types, lower, key)? != Ordering::Greater
-                && cmp_bound_key(env, types, upper, key)? == Ordering::Greater)
+            Ok(cmp_bound_key(env, keys, lower, key)? != Ordering::Greater
+                && cmp_bound_key(env, keys, upper, key)? == Ordering::Greater)
         }
         ResolvedBound::Hash { modulus, remainder } => {
             let h = row_hash()?;
@@ -947,7 +962,7 @@ pub fn hash_extended_proc(env: &dyn TypeEnv, ty: Oid) -> Option<Oid> {
 /// `existing` lists `(name, bound)` of the parent's current partitions; `pos` gives error cursors.
 pub fn check_new_partition_bound(
     env: &dyn TypeEnv,
-    types: &[TypeId],
+    keys: &[(TypeId, Oid)],
     new_name: &str,
     new_bound: &ResolvedBound,
     existing: &[(String, ResolvedBound)],
@@ -977,14 +992,13 @@ pub fn check_new_partition_bound(
             }
         }
         ResolvedBound::List(vals) => {
-            let ty = types.first().copied().unwrap_or(TypeId::TEXT);
             for (i, v) in vals.iter().enumerate() {
                 for (name, b) in existing {
                     if let ResolvedBound::List(other) = b {
                         for o in other {
                             let same = match (v.is_null(), o.is_null()) {
                                 (true, true) => true,
-                                (false, false) => cmp_datums(env, ty, v, o)? == Ordering::Equal,
+                                (false, false) => cmp_key(env, keys, 0, v, o)? == Ordering::Equal,
                                 _ => false,
                             };
                             if same {
@@ -996,15 +1010,15 @@ pub fn check_new_partition_bound(
             }
         }
         ResolvedBound::Range { lower, upper } => {
-            if let Some(i) = first_difference_gt(env, types, lower, upper)? {
+            if let Some(i) = first_difference_gt(env, keys, lower, upper)? {
                 let e = PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     format!("empty range bound specified for partition \"{new_name}\""),
                 )
                 .with_detail(format!(
                     "Specified lower bound {} is greater than or equal to upper bound {}.",
-                    range_text(env, types, lower)?,
-                    range_text(env, types, upper)?
+                    range_text(env, &key_types_only(keys), lower)?,
+                    range_text(env, &key_types_only(keys), upper)?
                 ));
                 return Err(match pos.lower.get(i).copied().flatten() {
                     Some(p) => e.with_position(p),
@@ -1016,14 +1030,14 @@ pub fn check_new_partition_bound(
             let mut next: Option<(&String, &Vec<RangeDatum>)> = None;
             for (name, b) in existing {
                 if let ResolvedBound::Range { lower: l2, upper: u2 } = b {
-                    if cmp_bounds(env, types, l2, lower)? != Ordering::Greater && cmp_bounds(env, types, lower, u2)? == Ordering::Less {
+                    if cmp_bounds(env, keys, l2, lower)? != Ordering::Greater && cmp_bounds(env, keys, lower, u2)? == Ordering::Less {
                         containing = Some(name);
                         break;
                     }
-                    if cmp_bounds(env, types, l2, lower)? == Ordering::Greater {
+                    if cmp_bounds(env, keys, l2, lower)? == Ordering::Greater {
                         let better = match next {
                             None => true,
-                            Some((_, nl)) => cmp_bounds(env, types, l2, nl)? == Ordering::Less,
+                            Some((_, nl)) => cmp_bounds(env, keys, l2, nl)? == Ordering::Less,
                         };
                         if better {
                             next = Some((name, l2));
@@ -1032,15 +1046,15 @@ pub fn check_new_partition_bound(
                 }
             }
             if let Some(name) = containing {
-                let at = match diff_index(env, types, lower, existing_lower(existing, name))? {
+                let at = match diff_index(env, keys, lower, existing_lower(existing, name))? {
                     Some(i) => pos.lower.get(i).copied().flatten(),
                     None => pos.lower.first().copied().flatten(),
                 };
                 return Err(overlap(name, at));
             }
             if let Some((name, nl)) = next {
-                if cmp_bounds(env, types, nl, upper)? == Ordering::Less {
-                    let at = match diff_index(env, types, upper, nl)? {
+                if cmp_bounds(env, keys, nl, upper)? == Ordering::Less {
+                    let at = match diff_index(env, keys, upper, nl)? {
                         Some(i) => pos.upper.get(i).copied().flatten(),
                         None => pos.upper.first().copied().flatten(),
                     };
@@ -1121,9 +1135,9 @@ fn existing_lower<'a>(existing: &'a [(String, ResolvedBound)], name: &str) -> &'
 }
 
 /// Index of the first column where `a` and `b` differ (None when equal).
-fn diff_index(env: &dyn TypeEnv, types: &[TypeId], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
+fn diff_index(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
     for i in 0..a.len().min(b.len()) {
-        if cmp_bounds(env, types, &a[i..=i], &b[i..=i])? != Ordering::Equal {
+        if cmp_bounds(env, keys.get(i..).unwrap_or_default(), &a[i..=i], &b[i..=i])? != Ordering::Equal {
             return Ok(Some(i));
         }
     }
@@ -1132,11 +1146,11 @@ fn diff_index(env: &dyn TypeEnv, types: &[TypeId], a: &[RangeDatum], b: &[RangeD
 
 /// For an empty range check: the column index where `lower >= upper` is decided, `None` when
 /// lower < upper.
-fn first_difference_gt(env: &dyn TypeEnv, types: &[TypeId], lower: &[RangeDatum], upper: &[RangeDatum]) -> Result<Option<usize>> {
-    if cmp_bounds(env, types, lower, upper)? == Ordering::Less {
+fn first_difference_gt(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], lower: &[RangeDatum], upper: &[RangeDatum]) -> Result<Option<usize>> {
+    if cmp_bounds(env, keys, lower, upper)? == Ordering::Less {
         return Ok(None);
     }
-    Ok(Some(diff_index(env, types, lower, upper)?.unwrap_or(0)))
+    Ok(Some(diff_index(env, keys, lower, upper)?.unwrap_or(0)))
 }
 
 /// `(1, MAXVALUE)` style text of a resolved range bound (error details).
@@ -1199,7 +1213,8 @@ mod tests {
 /// keep OID order.
 pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec<Oid>) -> Vec<Oid> {
     let env = crate::env::CatalogEnv::with_default_path(snap.clone());
-    let types = key_types(parent);
+    let keys = key_orders(&env, parent);
+    let types = key_types_only(&keys);
     let mut items: Vec<(Oid, ResolvedBound)> = Vec::with_capacity(children.len());
     for c in &children {
         let Some((_, text)) = snap.relation(*c).and_then(|r| r.partition_of.clone()) else { return children };
@@ -1220,7 +1235,7 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
                     let better = match &best {
                         None => true,
                         Some(cur) => {
-                            cmp_datums(&env, types.first().copied().unwrap_or(TypeId::TEXT), d, cur).ok() == Some(Ordering::Less)
+                            cmp_key(&env, &keys, 0, d, cur).ok() == Some(Ordering::Less)
                         }
                     };
                     if better {
@@ -1239,11 +1254,11 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
         }
         let o = match (a, b) {
             (ResolvedBound::Range { lower: la, .. }, ResolvedBound::Range { lower: lb, .. }) => {
-                cmp_bounds(&env, &types, la, lb).unwrap_or(Ordering::Equal)
+                cmp_bounds(&env, &keys, la, lb).unwrap_or(Ordering::Equal)
             }
             (ResolvedBound::List(_), ResolvedBound::List(_)) => match (first(a), first(b)) {
                 (Some(x), Some(y)) => {
-                    cmp_datums(&env, types.first().copied().unwrap_or(TypeId::TEXT), &x, &y).unwrap_or(Ordering::Equal)
+                    cmp_key(&env, &keys, 0, &x, &y).unwrap_or(Ordering::Equal)
                 }
                 _ => Ordering::Equal,
             },

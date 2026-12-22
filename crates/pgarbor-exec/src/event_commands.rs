@@ -413,7 +413,8 @@ fn reindex(kind: MaintenanceKind, targets: &[Oid], before: &CatalogEnv, after: &
         MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => false,
         MaintenanceKind::ReindexConcurrently { .. } => true,
         MaintenanceKind::ReindexEmptySchema { .. } => return Some(Vec::new()),
-        MaintenanceKind::Cluster { .. } | MaintenanceKind::Checkpoint => return None,
+        // ReindexNotOwner ends in its error: it completes no command to list.
+        MaintenanceKind::Cluster { .. } | MaintenanceKind::Checkpoint | MaintenanceKind::ReindexNotOwner { .. } => return None,
     };
     if targets.is_empty() {
         return None;

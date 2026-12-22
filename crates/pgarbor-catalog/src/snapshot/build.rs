@@ -270,6 +270,16 @@ impl CatalogSnapshot {
             idx.toast_tables.insert(table.oid, table);
             idx.toast_indexes.insert(index.oid, index);
         }
+        for object in data.ext.values() {
+            let crate::model::ExtObject::BuiltinRelationAcl(a) = object else { continue };
+            if let Some(mut rel) = crate::builtin::builtin_relation(a.oid).cloned() {
+                rel.acl = a.acl.clone();
+                for column in &mut rel.columns {
+                    column.acl = a.columns.iter().find(|(n, _)| *n == column.attnum).map(|(_, acl)| acl.clone());
+                }
+                idx.regranted.insert(a.oid, rel);
+            }
+        }
         sort_lists(&mut idx.indexes_by_table);
         sort_lists(&mut idx.constraints_by_table);
         sort_lists(&mut idx.constraints_by_domain);

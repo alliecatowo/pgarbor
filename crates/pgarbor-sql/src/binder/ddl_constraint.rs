@@ -485,15 +485,14 @@ fn fk_spec(
     let ref_table: Oid = if is_self {
         SELF_REL
     } else {
-        match b.env.resolve_relation(qn.schema.as_deref(), &qn.name) {
-            Ok(rel) => rel.oid,
-            Err(mut e) => {
-                if e.position.is_none() {
-                    e.position = qn.pos;
-                }
-                return Err(e);
+        // PG looks the referenced table up with no parser position (`RangeVarGetRelid`), and a
+        // missing or forbidden schema is reported before the relation.
+        if let Some(schema) = qn.schema.as_deref() {
+            if !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
+                b.env.namespace_for_use(schema)?;
             }
         }
+        b.env.resolve_relation(qn.schema.as_deref(), &qn.name)?.oid
     };
 
     let ref_columns = ident_list(b, &fk.referred_columns);

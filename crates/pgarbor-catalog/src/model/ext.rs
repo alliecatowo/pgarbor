@@ -342,6 +342,16 @@ pub struct BuiltinRoutineAcl {
     pub acl: Option<Acl>,
 }
 
+/// `relacl` and `attacl` of a built-in relation that GRANT or REVOKE changed. The rest of its rows stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinRelationAcl {
+    /// The relation's `pg_class` OID.
+    pub oid: Oid,
+    pub acl: Option<Acl>,
+    /// The columns that have an ACL, by attribute number.
+    pub columns: Vec<(i16, Acl)>,
+}
+
 /// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite
 /// types included). There is no entry while the ACL is the default one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +419,7 @@ pub enum ExtObject {
     // Appended after TypeAcl (persisted encoding).
     BuiltinNamed(BuiltinNamed),
     // Appended last (persisted encoding).
+    BuiltinRelationAcl(BuiltinRelationAcl),
     BuiltinSchemaAcl(BuiltinSchemaAcl),
 }
 
@@ -453,6 +464,7 @@ impl ExtObject {
             ExtObject::DroppedBuiltin(oid) => *oid,
             ExtObject::TypeAcl(a) => a.oid,
             ExtObject::BuiltinNamed(b) => b.oid,
+            ExtObject::BuiltinRelationAcl(a) => a.oid,
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
         }
     }
@@ -485,6 +497,7 @@ impl ExtObject {
             ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
             ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
             ExtObject::UserMapping(_) => ObjClass::UserMapping,
+            ExtObject::BuiltinRelationAcl(_) => ObjClass::Relation,
             ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
         };
         Some(super::ObjectAddress::new(class, self.oid()))

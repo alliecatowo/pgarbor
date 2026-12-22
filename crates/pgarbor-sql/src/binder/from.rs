@@ -493,7 +493,10 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    let entry = if b.storing_definition { entry } else { super::rls::wrap_select(b, rel, entry)? };
+    // Text that is only stored (a view's query, `keep_virtual_columns`) takes no policy: they apply
+    // when it is read.
+    let stored_only = b.storing_definition || b.keep_virtual_columns;
+    let entry = if stored_only { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }
 

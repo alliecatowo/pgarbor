@@ -52,7 +52,7 @@
 //! duplicates among the rows themselves (hash set of probes; NOT through the transaction lock path,
 //! the table is being scanned under the DDL's AccessExclusive lock) and fail with
 //! `error::unique_build_violation(schema, table, index_name, key_description)` (`Key (a)=(1) is
-//! duplicated.`); the first duplicate in rowid order is reported. Entries are `put_fresh`-style bulk
+//! duplicated.`); the first duplicate in physical order is reported. Entries are `put_fresh`-style bulk
 //! writes (use plain `put` when the index already has entries, e.g. REINDEX).
 use std::collections::HashMap;
 use std::ops::Bound;

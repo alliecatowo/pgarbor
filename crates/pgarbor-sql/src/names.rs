@@ -8,6 +8,7 @@
 //! * An identifier longer than 63 BYTES is truncated at a character boundary and a NOTICE
 //!   `identifier "<orig>" will be truncated to "<trunc>"` (00000, severity NOTICE) is raised
 //!   (verified: `create table <70 chars>` -> NOTICE, not an error).
+use pgarbor_types::text::encoding::clip_identifier;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart};
 
@@ -24,22 +25,16 @@ pub fn fold_ident(id: &Ident) -> String {
     }
 }
 
-/// Truncate to 63 bytes at a char boundary; `None` when no truncation was needed.
-pub fn truncate_ident(name: &str) -> Option<String> {
-    if name.len() <= MAX_IDENT_BYTES {
-        return None;
-    }
-    let mut end = MAX_IDENT_BYTES;
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(name[..end].to_string())
+/// Truncate to 63 bytes of the database encoding; `None` when no truncation was needed.
+pub fn truncate_ident(name: &str, encoding: i32) -> Option<String> {
+    let clipped = clip_identifier(encoding, name);
+    (clipped.len() < name.len()).then(|| clipped.to_string())
 }
 
 /// Fold + truncate; pushes the truncation NOTICE onto `notices`.
-pub fn ident_name(id: &Ident, notices: &mut Vec<PgError>) -> String {
+pub fn ident_name(id: &Ident, encoding: i32, notices: &mut Vec<PgError>) -> String {
     let folded = fold_ident(id);
-    match truncate_ident(&folded) {
+    match truncate_ident(&folded, encoding) {
         Some(t) => {
             let mut n = PgError::notice(format!(
                 "identifier \"{folded}\" will be truncated to \"{t}\""
@@ -100,7 +95,7 @@ pub fn without_only_marker(name: &ObjectName) -> ObjectName {
 /// function-valued parts (`ObjectNamePart::Function`) -> 42601 syntax error.
 /// Cross-database references (3 parts whose first part is not `current_database`) are rejected by
 /// the caller (`diag::cross_database`) because only it knows the database name.
-pub fn qual_name(name: &ObjectName, src: &SourceMap, notices: &mut Vec<PgError>) -> Result<QualName> {
+pub fn qual_name(name: &ObjectName, src: &SourceMap, encoding: i32, notices: &mut Vec<PgError>) -> Result<QualName> {
     let mut parts: Vec<&Ident> = Vec::with_capacity(name.0.len());
     for p in &name.0 {
         match p {
@@ -112,7 +107,7 @@ pub fn qual_name(name: &ObjectName, src: &SourceMap, notices: &mut Vec<PgError>)
         }
     }
     let pos = parts.first().and_then(|i| src.pos_of_span(i.span));
-    let folded: Vec<String> = parts.iter().map(|i| ident_name(i, notices)).collect();
+    let folded: Vec<String> = parts.iter().map(|i| ident_name(i, encoding, notices)).collect();
     match folded.len() {
         0 => Err(PgError::syntax("syntax error", pos)),
         1 => Ok(QualName { catalog: None, schema: None, name: folded[0].clone(), pos }),
@@ -136,6 +131,7 @@ pub fn qual_name(name: &ObjectName, src: &SourceMap, notices: &mut Vec<PgError>)
 
 #[cfg(test)]
 mod tests {
+    use pgarbor_types::text::encoding::UTF8;
     use super::*;
 
     #[test]
@@ -145,10 +141,10 @@ mod tests {
         let q = Ident::with_quote('"', "FooBar");
         assert_eq!(fold_ident(&q), "FooBar");
         let long = "a".repeat(70);
-        assert_eq!(truncate_ident(&long).unwrap().len(), 63);
+        assert_eq!(truncate_ident(&long, UTF8).unwrap().len(), 63);
         let mut n = Vec::new();
         let id = Ident::new(long.clone());
-        assert_eq!(ident_name(&id, &mut n).len(), 63);
+        assert_eq!(ident_name(&id, UTF8, &mut n).len(), 63);
         assert_eq!(n.len(), 1);
     }
 }
