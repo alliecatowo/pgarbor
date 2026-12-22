@@ -38,6 +38,13 @@
 //! no probe; `lock_and_read_latest` the probe (so the conflicting row cannot vanish/change under us);
 //! first index with a live value wins: return the conflicting `rowid` and the LATEST committed image
 //! of that heap row (via `rowstore::lock_row`), and keep the probe locks. No entries are written.
+//! A probe that holds exclusion constraint locks never waits for a key or a writer: it gives its
+//! locks up, waits and starts over.
+//! An insert must not wait either while it holds the arbitration of an exclusion constraint: once the
+//! arbiters are clear, [`find_conflict`] takes the keys of the other unique indexes and looks at the
+//! other exclusion constraints, so any waiting happens before a row or entry is written, and
+//! arbitrates again afterwards. A conflict found there is reported at once: the insert would run
+//! without the arbitration, and could fail on an arbiter instead of skipping the row.
 //! The caller (`dml_conflict`) then either skips the row (DO NOTHING) or updates the existing row.
 //!
 //! ## Building (`build_index`, FollowUp::BuildIndex)
@@ -79,7 +86,7 @@ pub struct ConflictRow {
 }
 
 /// `Key (a, b)=(1, 2)` for the key columns of `idx` and the given evaluated values.
-fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> {
+pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> {
     let names: Vec<String> = idx.keys.iter().map(|k| k.label.clone()).collect();
     let types: Vec<TypeId> = idx.keys.iter().map(|k| k.ty).collect();
     error::key_description(&ex.se().io_ctx(), &names, &types, values)
@@ -88,6 +95,12 @@ fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> 
 /// Write the entry `e` (rowid `rowid`) of index `idx`, enforcing uniqueness when `e` has a probe
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
 /// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
+/// The 23505 for a key another row of `idx` holds.
+fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+    let desc = key_desc(ex, idx, values)?;
+    Ok(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
+}
+
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
     let value = index_key::entry_value(rowid);
     match &e.probe {
@@ -101,11 +114,15 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
             Ok(owned)
         }
         Some(probe) => {
-            let latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+            let mut latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::NoWait)?;
+            if matches!(latest, LatestRead::NotAvailable) {
+                // An ON CONFLICT probe may have left constraint locks, which the holder may need.
+                crate::exclusion::release_all(ex, td)?;
+                latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+            }
             match latest {
                 LatestRead::Locked { value: Some(_), .. } => {
-                    let desc = key_desc(ex, idx, &e.values)?;
-                    Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
+                    Err(taken_key(ex, td, idx, &e.values)?)
                 }
                 LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, &value).map(|()| false),
                 LatestRead::NotAvailable => Err(PgError::internal(format!(
@@ -143,6 +160,9 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
     let td = table_desc(&*ex.cx, table)?;
     let idx = td.index(index).ok_or_else(|| PgError::internal(format!("cache lookup failed for index {index}")))?;
     let Some(row) = rowstore::get_row(ex, &td, rowid)? else { return Ok(()) };
+    if !idx.exclusion.is_empty() {
+        return crate::exclusion::check(ex, &td, idx, rowid, &row);
+    }
     let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
     let Some(probe) = &e.probe else { return Ok(()) };
     let own = index_key::with_rowid(probe, rowid);
@@ -184,13 +204,36 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
                 rechecks.push(idx.oid);
             }
         }
+        check_exclusion(ex, td, idx, rowid, row, &mut rechecks)?;
     }
     Ok(rechecks)
+}
+
+/// Enforce the exclusion constraint of `idx` on a stored row, or note that it is checked later.
+fn check_exclusion(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    rowid: u64,
+    row: &[Datum],
+    rechecks: &mut Vec<Oid>,
+) -> Result<()> {
+    if idx.exclusion.is_empty() {
+        return Ok(());
+    }
+    if idx.deferrable {
+        rechecks.push(idx.oid);
+        return Ok(());
+    }
+    crate::exclusion::check(ex, td, idx, rowid, row)
 }
 
 /// Remove the entries of the old image of row `rowid` from every index.
 pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
     for idx in &td.indexes {
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
+        }
         if idx.method != IndexMethod::Btree {
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
@@ -232,8 +275,12 @@ pub fn update_entries(
                 continue;
             }
         }
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
+        }
         if idx.method != IndexMethod::Btree {
             index_method::update(ex, idx, rowid, old_row, new_row)?;
+            check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
             continue;
         }
         let old_e = index_key::make_entry(ex, idx, rowid, old_row)?;
@@ -254,18 +301,127 @@ pub fn update_entries(
                 rechecks.push(idx.oid);
             }
         }
+        check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
     }
     Ok(rechecks)
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
-    for idx in td.unique_indexes() {
-        if let Some(list) = arbiters {
-            if !list.contains(&idx.oid) {
-                continue;
+    let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty() && is_arbiter(i, arbiters));
+    let mut ticks = 0u32;
+    loop {
+        ex.tick(&mut ticks)?;
+        crate::exclusion::lock_all(ex, td)?;
+        let mut probed = Vec::new();
+        let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
+                Some(blocker) => blocker,
+                None => return Ok(None),
+            },
+            Probe::Done(found) => return Ok(found),
+            Probe::Wait(writer) => Blocker::Writer(writer),
+        };
+        // The other transaction may need any lock this probe took before it can finish.
+        crate::exclusion::release_all(ex, td)?;
+        for key in probed {
+            ex.txn().release_key(&key)?;
+        }
+        match blocker {
+            Blocker::Writer(writer) => {
+                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+            }
+            Blocker::UniqueKey(idx, key, values) => {
+                // A key that is now taken fails the insert (PG does not arbitrate again).
+                if let LatestRead::Locked { value: Some(_), .. } =
+                    ex.txn().lock_and_read_latest(&key, LockMode::ForUpdate, WaitPolicy::Block)?
+                {
+                    return Err(taken_key(ex, td, idx, &values)?);
+                }
+                ex.txn().release_key(&key)?;
+            }
+            Blocker::Exclusion(idx, mut writer) => loop {
+                ex.tick(&mut ticks)?;
+                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+                let look = crate::exclusion::look(ex, td, idx, None, row, false)?;
+                crate::exclusion::release_all(ex, td)?;
+                match look {
+                    crate::exclusion::Look::Wait(next) => writer = next,
+                    // The insert fails on this constraint.
+                    crate::exclusion::Look::Conflict(c) => return Err(crate::exclusion::violation(ex, td, idx, &c, false)?),
+                    crate::exclusion::Look::Clear => break,
+                }
+            },
+        }
+    }
+}
+
+fn is_arbiter(idx: &IndexDesc, arbiters: Option<&[Oid]>) -> bool {
+    (idx.unique || !idx.exclusion.is_empty()) && arbiters.is_none_or(|list| list.contains(&idx.oid))
+}
+
+/// What an insert whose arbiters are clear would have to wait for.
+enum Blocker<'a> {
+    /// The unfinished writer of an arbiter's row.
+    Writer(Vec<u8>),
+    /// A key of another unique index, with the values it encodes.
+    UniqueKey(&'a IndexDesc, Vec<u8>, Vec<Datum>),
+    /// The unfinished writer of a row of another exclusion constraint.
+    Exclusion(&'a IndexDesc, Vec<u8>),
+}
+
+/// Go through the indexes that do not arbitrate, in the order the insert will: take their unique
+/// keys, so that the insert does not wait for one, and find the first thing it would wait for. A
+/// conflict is the insert's error.
+fn blocked_insert<'a>(
+    ex: &mut Executor,
+    td: &'a TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+) -> Result<Option<Blocker<'a>>> {
+    for idx in td.indexes.iter().filter(|i| !i.deferrable && !is_arbiter(i, arbiters)) {
+        if !idx.exclusion.is_empty() {
+            match crate::exclusion::look(ex, td, idx, None, row, false)? {
+                crate::exclusion::Look::Clear => {}
+                crate::exclusion::Look::Wait(writer) => return Ok(Some(Blocker::Exclusion(idx, writer))),
+                crate::exclusion::Look::Conflict(c) => {
+                    let error = crate::exclusion::violation(ex, td, idx, &c, false)?;
+                    crate::exclusion::release_all(ex, td)?;
+                    return Err(error);
+                }
+            }
+        } else if idx.unique {
+            let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
+            let Some(probe) = entry.probe else { continue };
+            match ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, WaitPolicy::NoWait)? {
+                LatestRead::Locked { value: None, .. } => {}
+                LatestRead::Locked { value: Some(_), .. } => {
+                    crate::exclusion::release_all(ex, td)?;
+                    return Err(taken_key(ex, td, idx, &entry.values)?);
+                }
+                LatestRead::NotAvailable => return Ok(Some(Blocker::UniqueKey(idx, probe, entry.values))),
             }
         }
+    }
+    Ok(None)
+}
+
+enum Probe {
+    Done(Option<ConflictRow>),
+    /// Wait for this key, holding none of the probe's locks, and probe again.
+    Wait(Vec<u8>),
+}
+
+/// One pass over the arbiters. `probed` collects the unique keys this pass locked and found free.
+fn probe_arbiters(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    probed: &mut Vec<Vec<u8>>,
+) -> Result<Probe> {
+    let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
+    for idx in td.indexes.iter().filter(|i| is_arbiter(i, arbiters)) {
         if idx.deferrable {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -273,6 +429,19 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             )
             .with_table(&td.schema, &td.name)
             .with_constraint(&idx.name));
+        }
+        if !idx.exclusion.is_empty() {
+            match crate::exclusion::look(ex, td, idx, None, row, false)? {
+                crate::exclusion::Look::Clear => continue,
+                crate::exclusion::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
+                crate::exclusion::Look::Conflict(c) => {
+                    // Only DO NOTHING arbitrates on an exclusion constraint: the row is left alone,
+                    // and no insert follows.
+                    crate::exclusion::release_all(ex, td)?;
+                    crate::exclusion::check_visible(ex, td, &c)?;
+                    return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false })));
+                }
+            }
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -284,10 +453,19 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             Some(p) => p.clone(),
             None => continue,
         };
-        let latest = ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+        // Do not wait for a key while holding a constraint lock.
+        let policy = if excluding { WaitPolicy::NoWait } else { WaitPolicy::Block };
+        let held = ex.txn().holds_key(&probe);
+        let latest = ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, policy)?;
         let value = match latest {
             LatestRead::Locked { value: Some(v), .. } => v,
-            LatestRead::Locked { value: None, .. } => continue,
+            LatestRead::Locked { value: None, .. } => {
+                if !held {
+                    probed.push(probe);
+                }
+                continue;
+            }
+            LatestRead::NotAvailable if excluding => return Ok(Probe::Wait(probe)),
             LatestRead::NotAvailable => {
                 return Err(PgError::internal(format!(
                     "unique probe lock on index \"{}\" not available under a blocking wait",
@@ -296,12 +474,14 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             }
         };
         let rowid = index_key::rowid_of_entry_value(&value)?;
+        // A conflict: no insert follows, and the row may be locked by someone else.
+        crate::exclusion::release_all(ex, td)?;
         match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
             RowLock::Current(img) => {
-                return Ok(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false }));
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false })));
             }
             RowLock::Changed(img) => {
-                return Ok(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: true }));
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: true })));
             }
             RowLock::Gone => {
                 return Err(PgError::corruption(format!(
@@ -316,7 +496,7 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             }
         }
     }
-    Ok(None)
+    Ok(Probe::Done(None))
 }
 
 /// Point lookup in a UNIQUE index by key values (already cast to the index key types): the heap
@@ -354,6 +534,9 @@ pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result
 
 /// The index build itself, with the search_path already restricted by [].
 fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    if !idx.exclusion.is_empty() {
+        crate::exclusion::check_all(ex, td, idx)?;
+    }
     if idx.method != IndexMethod::Btree {
         return index_method::build(ex, td, idx);
     }
@@ -444,6 +627,7 @@ mod tests {
                 predicate: None,
                 constraint: None,
                 method: pgarbor_catalog::model::IndexMethod::Btree,
+                exclusion: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
                 options: Vec::new(),
             }],
@@ -552,6 +736,29 @@ mod tests {
             assert_eq!(found.rowid, rowid);
             assert_eq!(found.row, vec![Datum::Int4(9)]);
             assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn find_conflict_reports_a_non_arbiter_conflict_while_it_arbitrates_exclusion() -> Result<()> {
+        // The arbiter is an exclusion constraint on `a`, so the insert must not run unprotected.
+        let mut td = test_table();
+        let mut arbiter = td.indexes[0].clone();
+        arbiter.oid = 16402;
+        arbiter.name = "arb".into();
+        arbiter.unique = false;
+        // int4eq; with no row in the heap it is never called.
+        arbiter.exclusion = vec![pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true }];
+        td.indexes.push(arbiter);
+        let mut txn = MemTxn::new();
+        run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
+            let key = index_key::make_entry(ex, &td.indexes[0], 1, &[Datum::Int4(9)])?
+                .ok_or_else(|| PgError::internal("expected an entry"))?;
+            ex.txn().put(&key.key, &index_key::entry_value(1))?;
+            // No row is in the heap, so the arbiter is clear; `t_a_key` holds the key.
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], Some(&[16402]));
+            assert_eq!(found.err().map(|e| e.sqlstate), Some(SqlState::UNIQUE_VIOLATION));
             Ok(())
         })
     }

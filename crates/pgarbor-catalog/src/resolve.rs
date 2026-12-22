@@ -49,9 +49,9 @@
 use crate::stored_names::NameUse;
 use crate::builtin;
 use crate::env::CatalogEnv;
-use crate::model::{ArgMode, Relation};
+use crate::model::{ArgMode, Persistence, Relation};
 use crate::snapshot::{ClassRef, UserTypeRef};
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, BuiltinProc};
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::FuncCandidate;
@@ -60,7 +60,8 @@ use pgarbor_types::resolve::func::FuncCandidate;
 const ANY_OID: Oid = 2276;
 
 impl CatalogEnv {
-    /// Schema OID by name, or None.
+    /// Schema OID by name, or None (PG `get_namespace_oid`: `pg_temp` is no schema's name; see
+    /// `explicit_namespace` for references to objects inside one).
     // CONTRACT
     pub fn lookup_namespace(&self, name: &str) -> Option<Oid> {
         self.snapshot().namespace_by_name(name).map(|n| n.oid)
@@ -70,6 +71,11 @@ impl CatalogEnv {
     // CONTRACT
     pub fn namespace_oid(&self, name: &str) -> Result<Oid> {
         self.lookup_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))
+    }
+
+    /// [`Self::explicit_namespace`], or 3F000 `schema "x" does not exist`.
+    pub fn explicit_namespace_oid(&self, name: &str) -> Result<Oid> {
+        self.explicit_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))
     }
 
     /// pg_class object by possibly-qualified name (see module docs), `Ok(None)` when not found.
@@ -155,6 +161,34 @@ impl CatalogEnv {
         Ok(ns)
     }
 
+    /// Target schema and persistence of a new relation (PG `RangeVarAdjustRelationPersistence`):
+    /// `TEMP` goes to the session's temporary namespace, and a relation created there is temporary.
+    pub fn relation_creation_target(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        persistence: Persistence,
+    ) -> Result<(Oid, Persistence)> {
+        let temp = self.path().temp_namespace;
+        let ns = match (schema, persistence, temp) {
+            (None, Persistence::Temp, Some(t)) => t,
+            (None, Persistence::Temp, None) => return Err(PgError::unimplemented("CAT-11", "temporary tables")),
+            _ => self.creation_namespace_for(schema, name)?,
+        };
+        let own = temp == Some(ns);
+        let other = !own && self.snapshot().namespace(ns).is_some_and(|n| n.name.starts_with("pg_temp_"));
+        let invalid = |message: &str| Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, message));
+        if other {
+            return invalid("cannot create relations in temporary schemas of other sessions");
+        }
+        match persistence {
+            Persistence::Temp if !own => invalid("cannot create temporary relation in non-temporary schema"),
+            Persistence::Unlogged if own => invalid("only temporary relations may be created in temporary schemas"),
+            _ if own => Ok((ns, Persistence::Temp)),
+            _ => Ok((ns, persistence)),
+        }
+    }
+
     /// CREATE privilege on schema `ns` for the current user (superuser, owner or ACL grant), else 42501
     /// `permission denied for schema <name>`. Lets the binder raise the error with a source position
     /// (PG `RangeVarGetAndCheckCreationNamespace`); the catalog transaction re-checks at execution.
@@ -174,6 +208,9 @@ impl CatalogEnv {
         let cur = self.current_user();
         let snap = self.snapshot();
         if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
+            return Ok(());
+        }
+        if self.path().temp_namespace == Some(ns) {
             return Ok(());
         }
         let Some(schema) = snap.namespace(ns) else {
@@ -237,7 +274,7 @@ impl CatalogEnv {
                 let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
                 vec![(ns, 0)]
             }
-            None => self.path().effective.iter().enumerate().map(|(i, ns)| (*ns, i as u32)).collect(),
+            None => self.path().routine_path().enumerate().map(|(i, ns)| (ns, i as u32)).collect(),
         };
         let pos_of = |ns: Oid| searched.iter().find(|(n, _)| *n == ns).map(|(_, p)| *p);
 
@@ -417,11 +454,9 @@ impl CatalogEnv {
         } else {
             return Ok(false);
         };
-        let pos = match self.path().position(ns) {
-            Some(p) => p as usize,
-            None => return Ok(false),
-        };
-        for earlier in &self.path().effective[..pos] {
+        let path: Vec<Oid> = self.path().routine_path().collect();
+        let Some(pos) = path.iter().position(|n| *n == ns) else { return Ok(false) };
+        for earlier in &path[..pos] {
             if catalog_data::procs_named(&name).any(|p| p.namespace == *earlier && p.arg_types == args.as_slice()) {
                 return Ok(false);
             }
@@ -474,8 +509,9 @@ impl CatalogEnv {
 
     // ------------------------------------------------------------------ private helpers
 
-    /// Schema by name, with `pg_temp` meaning the session's temp schema when one exists.
-    pub(crate) fn explicit_namespace(&self, name: &str) -> Option<Oid> {
+    /// Schema named in a reference to an object inside it or as a creation target (PG
+    /// `LookupNamespaceNoError`): `pg_temp` means the session's temporary namespace.
+    pub fn explicit_namespace(&self, name: &str) -> Option<Oid> {
         if name == "pg_temp" {
             if let Some(t) = self.path().temp_namespace {
                 return Some(t);

@@ -427,7 +427,20 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             return register_entry(b, entry);
         }
     }
-    let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, pos))?;
+    let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
+        Ok(rel) => rel,
+        Err(e) if qn.schema.is_none() && qn.catalog.is_none() && cte::is_future_cte(b, &qn.name) => {
+            // PG `errorMissingRTE`: a WITH item that cannot be referenced from here (forward or self reference).
+            let e = e
+                .with_detail(format!(
+                    "There is a WITH item named \"{}\", but it cannot be referenced from this part of the query.",
+                    qn.name
+                ))
+                .with_hint("Use WITH RECURSIVE, or re-order the WITH items to remove forward references.");
+            return Err(at(e, pos));
+        }
+        Err(e) => return Err(at(e, pos)),
+    };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
     if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
@@ -439,6 +452,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         return Err(at(e, pos));
     }
     let only = crate::names::is_only_marked(name);
+    if !only {
+        b.inherited.push(rel.oid);
+    }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
@@ -491,6 +507,9 @@ fn expand_view(
         if !b.deps.contains(&dep) {
             b.deps.push(dep);
         }
+    }
+    if !b.views.contains(&rel.oid) {
+        b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
@@ -572,8 +591,13 @@ fn bind_function_factor(
     with_ordinality: bool,
     alias: Option<&TableAlias>,
 ) -> Result<FromItem> {
+    // PG `parser_errposition` at the function name of the FROM item.
+    let pos = b.pos(name);
     if is_marker_name(name, crate::parser_sqljson::SQLJSON_MARKER) {
         return bind_json_table(b, &args, with_ordinality, alias);
+    }
+    if is_marker_name(name, crate::parser_xml::XML_MARKER) && super::expr_xml::is_table(&args) {
+        return bind_xml_table(b, name, args, with_ordinality, alias);
     }
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
@@ -614,7 +638,7 @@ fn bind_function_factor(
         columns
     } else if !outs.is_empty() {
         if any_typed {
-            return Err(only_record_error());
+            return Err(only_record_error(pos));
         }
         outs.iter()
             .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
@@ -622,14 +646,14 @@ fn bind_function_factor(
     } else if is_record {
         let defs = match alias {
             Some(a) if all_typed => &a.columns,
-            _ => return Err(required_record_error()),
+            _ => return Err(required_record_error(pos)),
         };
         names_from_defs = true;
         let mut cols = Vec::with_capacity(defs.len());
         for d in defs {
             let dt = match &d.data_type {
                 Some(dt) => dt,
-                None => return Err(required_record_error()),
+                None => return Err(required_record_error(pos)),
             };
             let col_name = b.ident(&d.name);
             let ty = types::resolve_data_type(b, dt, None)?.id;
@@ -638,7 +662,7 @@ fn bind_function_factor(
         cols
     } else if composite {
         if any_typed {
-            return Err(only_record_error());
+            return Err(only_record_error(pos));
         }
         let fields = b
             .env
@@ -650,7 +674,7 @@ fn bind_function_factor(
             .collect()
     } else {
         if any_typed {
-            return Err(only_record_error());
+            return Err(only_record_error(pos));
         }
         // Single scalar result: named after the table alias, else the function name.
         let col_name = table_alias.clone().unwrap_or_else(|| qn.name.clone());
@@ -684,14 +708,47 @@ fn bind_function_factor(
 
 /// `FROM JSON_TABLE(..)`: a function item whose columns the table itself declares.
 fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, alias: Option<&TableAlias>) -> Result<FromItem> {
-    let (call, mut columns) = super::expr_sqljson::bind_table(b, args)?;
+    let (call, columns) = super::expr_sqljson::bind_table(b, args)?;
+    register_table(b, "json_table", call, columns, with_ordinality, alias)
+}
+
+fn bind_xml_table(
+    b: &mut Binder,
+    name: &ObjectName,
+    args: Vec<FunctionArg>,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
+    let func = Function {
+        name: name.clone(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    };
+    let (call, columns) = super::expr_xml::bind_table(b, &func)?;
+    register_table(b, "xmltable", call, columns, with_ordinality, alias)
+}
+
+/// The range entry of a table function written as syntax (`JSON_TABLE`, `XMLTABLE`).
+fn register_table(
+    b: &mut Binder,
+    default_name: &str,
+    call: BoundExpr,
+    mut columns: Vec<RangeColumn>,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
     let count = columns.len();
     if with_ordinality {
         columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
-        alias: alias.map_or_else(|| "json_table".to_string(), |a| b.ident(&a.name)),
+        alias: alias.map_or_else(|| default_name.to_string(), |a| b.ident(&a.name)),
         columns,
         lateral: true,
         visible: true,
@@ -972,8 +1029,10 @@ fn bind_rows_from(
     with_ordinality: bool,
     alias: Option<&TableAlias>,
 ) -> Result<FromItem> {
+    // ROWS FROM members carry no name position here; the errors are raised without one.
+    let pos: Option<u32> = None;
     if alias.is_some_and(|a| a.columns.iter().any(|c| c.data_type.is_some())) {
-        return Err(only_record_error());
+        return Err(only_record_error(pos));
     }
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
     let nfuncs = args.len();
@@ -997,14 +1056,14 @@ fn bind_rows_from(
         let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
         let columns: Vec<RangeColumn> = if !outs.is_empty() {
             if !defs.is_empty() {
-                return Err(only_record_error());
+                return Err(only_record_error(pos));
             }
             outs.iter()
                 .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
                 .collect()
         } else if is_record {
             if defs.is_empty() {
-                return Err(required_record_error());
+                return Err(required_record_error(pos));
             }
             let mut cols = Vec::with_capacity(defs.len());
             for (name, dt) in &defs {
@@ -1015,7 +1074,7 @@ fn bind_rows_from(
             cols
         } else if composite {
             if !defs.is_empty() {
-                return Err(only_record_error());
+                return Err(only_record_error(pos));
             }
             let fields = b
                 .env
@@ -1027,7 +1086,7 @@ fn bind_rows_from(
                 .collect()
         } else {
             if !defs.is_empty() {
-                return Err(only_record_error());
+                return Err(only_record_error(pos));
             }
             let col_name = match (&table_alias, nfuncs) {
                 (Some(a), 1) => a.clone(),
@@ -1140,18 +1199,22 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
 }
 
-fn only_record_error() -> PgError {
-    PgError::new(
+fn only_record_error(pos: Option<u32>) -> PgError {
+    let mut e = PgError::new(
         SqlState::SYNTAX_ERROR,
         "a column definition list is only allowed for functions returning \"record\"",
-    )
+    );
+    e.position = pos;
+    e
 }
 
-fn required_record_error() -> PgError {
-    PgError::new(
+fn required_record_error(pos: Option<u32>) -> PgError {
+    let mut e = PgError::new(
         SqlState::SYNTAX_ERROR,
         "a column definition list is required for functions returning \"record\"",
-    )
+    );
+    e.position = pos;
+    e
 }
 
 #[cfg(test)]
@@ -1195,6 +1258,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         }
     }
 

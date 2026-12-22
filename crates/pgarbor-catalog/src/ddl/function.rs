@@ -614,6 +614,7 @@ impl<'a> CatalogTxn<'a> {
         }
         self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
         self.require_schema_create(new_schema)?;
+        self.check_set_namespace(old.namespace, new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
         let in_types = old.in_arg_types();
         let snap = self.snapshot()?;
@@ -716,6 +717,11 @@ impl<'a> CatalogTxn<'a> {
             }
             if let Some(pk) = r.partition_key.as_mut() {
                 for e in pk.exprs.iter_mut() {
+                    hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;
+                }
+            }
+            for p in r.policies.iter_mut() {
+                for e in [&mut p.using, &mut p.with_check].into_iter().flatten() {
                     hit |= rewrite_if_depends(e, target, change, rewriter, &env)?;
                 }
             }

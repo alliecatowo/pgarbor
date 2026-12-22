@@ -116,6 +116,7 @@ impl Session {
             let (_, snap) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
             let sp = guc_derive::search_path(&self.guc)?;
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
+                .with_temp_namespace(self.temp_namespace_oid(), &sp)?
                 .with_session(self.session_user_oid, self.database_oid)
                 .with_row_security(guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
@@ -163,7 +164,7 @@ impl Session {
                 && old.row_security() == row_security
                 && old.check_function_bodies() == check_bodies
             {
-                let candidate = CatalogEnv::new(snap.clone(), &sp, user)?;
+                let candidate = CatalogEnv::new(snap.clone(), &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?;
                 if candidate.search_path() == old.search_path()
                     && candidate.creation_namespace().ok() == old.creation_namespace().ok()
                 {
@@ -182,7 +183,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -222,6 +223,7 @@ impl Session {
             io_config: guc_derive::io_config(&self.guc)?,
             statement_timestamp: self.txn_timestamp(),
             declared_params: declared,
+            transform_null_equals: guc_derive::transform_null_equals(&self.guc)?,
         })
     }
 
@@ -274,7 +276,7 @@ impl Session {
         let in_block = self.prevent_in_transaction_block(command).is_err();
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, portals, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -290,6 +292,7 @@ impl Session {
                 database_name,
                 in_block,
                 read_only,
+                cursors: portals.cursor_rows(),
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
             se.params = params;

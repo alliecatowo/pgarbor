@@ -230,6 +230,7 @@ fn eval_json_array(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: b
         .ok_or_else(|| PgError::internal("JSON_ARRAY sub-plan has no output column"))?;
     let spec = pgarbor_types::agg::AggSpec {
         agg_oid: 6276, // pg_catalog.json_agg_strict
+        sort_orders: Vec::new(),
         arg_types: vec![elem],
         result_type: TypeId::of(pgarbor_types::oids::JSON),
         direct_args: Vec::new(),

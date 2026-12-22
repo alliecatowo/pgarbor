@@ -128,12 +128,49 @@ pub trait ExecTxn: KvWrite {
         self.scan(lower, upper)?.collect()
     }
 
+    /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
+    /// that hold a lock excluding concurrent writers of what they read.
+    fn latest_scan_vec(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let it: KvIter<'_> = self.scan(lower, upper)?;
+        it.take(limit).collect()
+    }
+
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
     /// subject to lock_timeout / deadlock detection / cancel.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;    /// Show `value` to other transactions under `key` until this one ends
+    /// (`pgarbor_core::Txn::announce`). A single-session implementation has nobody to tell.
+    fn announce(&mut self, _key: &[u8], _item: u64, _value: Vec<u8>) {}
+    /// What other unfinished transactions announced under `key`.
+    fn announced_by_others(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
+    }
+    /// This transaction and its current subtransaction, to name a lock that stands for what the
+    /// subtransaction did. A single-session implementation has nobody to tell apart.
+    fn writer_id(&self) -> (u64, u32) {
+        (0, 0)
+    }
+    /// Whether this transaction already holds a lock on `key`. A single-session implementation
+    /// keeps no locks to give up.
+    fn holds_key(&self, _key: &[u8]) -> bool {
+        false
+    }
+    /// Release a lock that protects nothing read or written yet.
+    fn release_key(&mut self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
+    /// when `policy` does not block and there is such a writer.
+    fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
+        Ok(true)
+    }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
@@ -208,6 +245,22 @@ pub fn kv_scan_vec(
     Ok(out)
 }
 
+/// ROW EXCLUSIVE on a sequence being advanced (PG `init_sequence`), so ALTER SEQUENCE and DROP wait.
+/// After a wait the caller's sequence parameters may be stale: the statement starts again. Unlike DML
+/// this does not look at the catalog otherwise: `nextval` keeps working in an older snapshot.
+fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
+    kv.txn().check_not_failed()?;
+    let mode = LockMode::RowExclusive;
+    if kv.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
+        return Ok(());
+    }
+    kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
+    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().snapshot_matches_head(None)? {
+        return Err(crate::error::catalog_retry());
+    }
+    Ok(())
+}
+
 impl ExecTxn for TxnKv<'_> {
     fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         TxnKv::put_no_key_update(self, key, value)
@@ -279,6 +332,39 @@ impl ExecTxn for TxnKv<'_> {
         TxnKv::scan_frozen(self, at, lower, upper)
     }
 
+    fn latest_scan_vec(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.txn().scan_latest(lower, upper, limit)
+    }
+
+    fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
+        self.txn_mut().announce(key, item, value)
+    }
+
+    fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().announced_by_others(key)
+    }
+
+    fn writer_id(&self) -> (u64, u32) {
+        (self.txn().id().0, self.txn().current_subxact().0)
+    }
+
+    fn holds_key(&self, key: &[u8]) -> bool {
+        self.txn().holds_key(key)
+    }
+
+    fn release_key(&mut self, key: &[u8]) -> Result<()> {
+        self.txn_mut().release_key(key)
+    }
+
+    fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
+        self.txn_mut().wait_for_key(key, policy)
+    }
+
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
         self.txn().check_not_failed()?;
         let outcome = self.txn_mut().lock_key(key, mode, policy)?;
@@ -311,17 +397,30 @@ impl ExecTxn for TxnKv<'_> {
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
         self.txn().check_not_failed()?;
-        match self.txn_mut().lock_relation(relid, mode, policy)? {
-            pgarbor_core::AcquireResult::Acquired { .. } => {
-                if mode == LockMode::RowExclusive
-                    && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?
-                {
-                    return Err(crate::error::catalog_retry());
-                }
-                Ok(true)
-            }
-            pgarbor_core::AcquireResult::NotAvailable => Ok(false),
+        // Ask without waiting first: what a statement must redo depends on whether it waited.
+        let mut waited = false;
+        let mut res = self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)?;
+        if res == pgarbor_core::AcquireResult::NotAvailable && policy == WaitPolicy::Block {
+            res = self.txn_mut().lock_relation(relid, mode, policy)?;
+            waited = true;
         }
+        if res == pgarbor_core::AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
+        // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
+        // Transaction snapshots keep their view.
+        // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
+        let stale_reader = waited
+            && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
+            && self.txn().isolation().uses_statement_snapshot()
+            && !self.txn().snapshot_matches_head(None)?;
+        let stale_writer = mode == LockMode::RowExclusive
+            && !self.txn().snapshot_matches_head(Some(&pgarbor_catalog::ddl_lock_key()))?;
+        if stale_reader || stale_writer {
+            return Err(crate::error::catalog_retry());
+        }
+        Ok(true)
     }
 
     fn ensure_rewrite_snapshot(&self) -> Result<()> {
@@ -352,9 +451,11 @@ impl ExecTxn for TxnKv<'_> {
         pgarbor_core::alloc::next_oid(self.txn(), seed)
     }
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
+        lock_sequence(self, relid)?;
         seqstore::nextval(self.txn_mut(), relid, params)
     }
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
+        lock_sequence(self, relid)?;
         seqstore::setval(self.txn_mut(), relid, params, value, is_called)
     }
     fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {

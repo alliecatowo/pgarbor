@@ -139,6 +139,12 @@ const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
 /// clauses, key constraints, the relation itself (`DefineRelation`), then defaults, partitioning, CHECKs
 /// and foreign keys.
 pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    if ct.global == Some(true) {
+        let pos = b.pos(&ct.name);
+        let warning = PgError::new(SqlState::WARNING, "GLOBAL is deprecated in temporary table creation")
+            .with_severity(pgarbor_common::Severity::Warning);
+        b.notice(diag::with_position(warning, pos));
+    }
     if ct.query.is_some() {
         return bind_create_table_as(b, ct);
     }
@@ -147,17 +153,16 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     let layout = b.table_layout.take().unwrap_or_default();
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
-    let namespace = creation_namespace(b, &qn)?;
-    remember_identity_table(b, namespace, &qn.name);
-    let table = qn.name.clone();
-    let temporary = is_temporary(ct);
-    let persistence = if temporary {
+    let written = if ct.temporary {
         Persistence::Temp
     } else if ct.unlogged {
         Persistence::Unlogged
     } else {
         Persistence::Permanent
     };
+    let (namespace, persistence) = creation_target(b, &qn, written)?;
+    remember_identity_table(b, namespace, &qn.name);
+    let table = qn.name.clone();
     let mut spec = CreateTableSpec {
         namespace,
         name: table.clone(),
@@ -212,7 +217,7 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     let mut constraints = bind_key_constraints(b, &pending, &tctx)?;
 
     // DefineRelation.
-    spec.extra.on_commit = ddl_partition::bind_on_commit(ct, temporary)?;
+    spec.extra.on_commit = ddl_partition::bind_on_commit(ct, persistence == Persistence::Temp)?;
     if ct.partition_by.is_some() {
         spec.kind = RelKind::PartitionedTable;
         if !hierarchy.inherits.is_empty() {
@@ -845,11 +850,6 @@ fn bind_generated(
     Ok(())
 }
 
-/// `CREATE TEMP|TEMPORARY|LOCAL TEMP TABLE` (GLOBAL TEMP is accepted with PG's warning elsewhere).
-fn is_temporary(ct: &CreateTable) -> bool {
-    ct.temporary
-}
-
 /// The identity option list of the next `AS IDENTITY` in the statement: the parsed group from
 /// `identity_opts` (its options and `SEQUENCE NAME`), or, when the statement was not extracted, the
 /// sqlparser option list with no name.
@@ -885,7 +885,6 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
     };
     let pos = b.pos(&ct.name);
     reject_unsupported_table(ct, pos)?;
-    ddl_partition::bind_on_commit(ct, is_temporary(ct))?;
     for (set, what) in [
         (ct.inherits.is_some(), "INHERITS"),
         (ct.partition_by.is_some(), "PARTITION BY"),
@@ -906,7 +905,15 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
     }
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
-    let namespace = ctas_creation_namespace(b, &qn)?;
+    let persistence = if ct.temporary {
+        Persistence::Temp
+    } else if ct.unlogged {
+        Persistence::Unlogged
+    } else {
+        Persistence::Permanent
+    };
+    let (namespace, persistence) = ctas_creation_target(b, &qn, persistence)?;
+    let on_commit = ddl_partition::bind_on_commit(ct, persistence == Persistence::Temp)?;
     let options = bind_table_options(&ct.table_options)?;
     let aliases: Vec<String> = ct.columns.iter().map(|c| b.ident(&c.name)).collect();
     let bq = select::bind_query(
@@ -928,7 +935,6 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
     let with_data = ct.with_data.as_ref().map_or(true, |w| w.data);
-    let persistence = if ct.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
         namespace,
         name: qn.name,
@@ -940,7 +946,7 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         options,
         if_not_exists: ct.if_not_exists,
         inherits: Vec::new(),
-        extra: Default::default(),
+        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { on_commit, ..Default::default() },
     };
     Ok(BoundStatement::CreateTableAs(Box::new(BoundCreateTableAs { table, query: Box::new(bq), with_data, select_into: false })))
 }
@@ -971,24 +977,27 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         _ => return Err(diag::syntax_error_near("INTO", None)),
     };
     let pos = b.pos(target);
-    if into.temporary {
-        return Err(diag::unsupported_construct("temporary tables", pos));
-    }
     let qn = into_name(b, target, pos)?;
     check_catalog(b, &qn)?;
-    let namespace = ctas_creation_namespace(b, &qn)?;
+    let persistence = if into.temporary {
+        Persistence::Temp
+    } else if into.unlogged {
+        Persistence::Unlogged
+    } else {
+        Persistence::Permanent
+    };
+    let (namespace, persistence) = ctas_creation_target(b, &qn, persistence)?;
     let inner = query_without_into(q);
     let bq = select::bind_query(
         b,
         &inner,
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
-    let columns = ctas_columns(&bq, &[])?;
-    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
+    // PG checks the target after analyzing the query and before planning it or defining columns.
     if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
-    let persistence = if into.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
+    let columns = ctas_columns(&bq, &[])?;
     let table = CreateTableSpec {
         namespace,
         name: qn.name,
@@ -1014,8 +1023,8 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
     if ct.or_replace {
         return Err(diag::syntax_error_near("TABLE", pos));
     }
-    if ct.temporary || ct.global.is_some() {
-        return Err(diag::unsupported_construct("temporary tables", pos));
+    if ct.global.is_some() && !ct.temporary {
+        return Err(diag::syntax_error_near(if ct.global == Some(true) { "GLOBAL" } else { "LOCAL" }, pos));
     }
     let checks: &[(bool, &str)] = &[
         (ct.external, "EXTERNAL TABLE"),
@@ -1123,10 +1132,11 @@ fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
 /// Plain CREATE TABLE reports the RangeVar location (`transformCreateStmt` installs a parser
 /// errposition callback); CREATE TABLE AS / SELECT INTO resolve the namespace in `DefineRelation`
 /// at execution time, without a position.
-fn creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
-    let ns = b.env.creation_namespace_for(qn.schema.as_deref(), &qn.name).map_err(|e| diag::with_position(e, qn.pos))?;
+fn creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
+    let target = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence);
+    let (ns, persistence) = target.map_err(|e| diag::with_position(e, qn.pos))?;
     b.env.check_schema_create(ns).map_err(|e| diag::with_position(e, qn.pos))?;
-    Ok(ns)
+    Ok((ns, persistence))
 }
 
 /// The table whose identity `SEQUENCE NAME` options are about to bind (`identity_option_list`).
@@ -1138,10 +1148,10 @@ pub(super) fn remember_identity_table(b: &mut Binder, namespace: Oid, relname: &
     b.scratch.insert("identity_relname", relname.to_string());
 }
 
-fn ctas_creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
-    let ns = b.env.creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
+fn ctas_creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
+    let (ns, persistence) = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence)?;
     b.env.check_schema_create(ns)?;
-    Ok(ns)
+    Ok((ns, persistence))
 }
 
 /// Target of `SELECT ... INTO name`: one to three identifiers.

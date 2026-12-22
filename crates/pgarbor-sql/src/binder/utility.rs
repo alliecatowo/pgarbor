@@ -662,7 +662,8 @@ fn lock_mode_of(mode: &LockTableMode) -> LockMode {
     }
 }
 
-/// LOCK TABLE. `ONLY` and `*` have no effect: PGArbor has no table inheritance.
+/// LOCK TABLE. `ONLY` leaves out the named table's inheritance children; a view's sources follow the
+/// `ONLY` written in its own query (PG `LockViewRecurse`).
 pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let Statement::Lock(lock) = stmt else {
         return Err(PgError::internal("bind_lock called with a non-LOCK statement"));
@@ -672,6 +673,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         Some(m) => lock_mode_of(m),
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
+    let mut recursive: Vec<Oid> = Vec::new();
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -703,11 +705,25 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         }
         let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
         match rel.kind {
-            RelKind::Table | RelKind::PartitionedTable | RelKind::View => tables.push(rel.oid),
+            RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
+                tables.push(rel.oid);
+                if rel.kind == RelKind::View {
+                    // Expanding the query records which relations it reads with their children.
+                    b.inherited.clear();
+                    match super::view_dml::bind_view_query(b, &rel) {
+                        // PG locks a self-referencing view without complaint.
+                        Err(e) if e.sqlstate != SqlState::INVALID_OBJECT_DEFINITION => return Err(e),
+                        _ => {}
+                    }
+                    recursive.append(&mut b.inherited);
+                } else if !target.only {
+                    recursive.push(rel.oid);
+                }
+            }
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, recursive, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1225,6 +1241,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         }
     }
 

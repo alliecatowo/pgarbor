@@ -222,6 +222,33 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
     }
 }
 
+/// Whether a routine named without an argument list can be the target of a DROP of `kind`: DROP FUNCTION
+/// does not see procedures and DROP PROCEDURE sees only procedures; aggregates stay visible to DROP FUNCTION
+/// (which then reports them as aggregates).
+/// Validate a resolved DROP relation's kind before the executor takes a lock.
+pub fn check_drop_relation_kind(snap: &crate::CatalogSnapshot, kind: DropKind, class: ClassRef, name: &str) -> Result<Oid> {
+    let (oid, actual) = match class {
+        ClassRef::Relation(oid) => {
+            let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            (oid, rel.kind)
+        }
+        ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
+        ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
+    };
+    if !accepts_relation(kind, actual) {
+        return Err(errors::wrong_object_type_for_drop(name, relation_word(kind), actual));
+    }
+    Ok(oid)
+}
+
+fn bare_name_kind_matches(kind: DropKind, cand: &FuncCandidate) -> bool {
+    match kind {
+        DropKind::Function => !matches!(cand.kind, ProcKind::Procedure),
+        DropKind::Procedure => matches!(cand.kind, ProcKind::Procedure),
+        _ => true,
+    }
+}
+
 /// PG `RemoveObjects` / `LookupFuncWithArgs` kind checks for a found routine. `sig` is the
 /// `name(argtypes)` text PG prints in these errors, `qualified` the name as written.
 fn check_routine_kind(kind: DropKind, cand: &FuncCandidate, qualified: &str, sig: &str) -> Result<()> {
@@ -291,7 +318,7 @@ impl<'a> CatalogTxn<'a> {
     /// the NOTICE `schema "x" does not exist, skipping`. Returns `false` when the target is skipped.
     fn qualifier_exists(&mut self, env: &CatalogEnv, schema: Option<&str>, if_exists: bool) -> Result<bool> {
         match schema {
-            Some(s) if env.lookup_namespace(s).is_none() => {
+            Some(s) if env.explicit_namespace(s).is_none() => {
                 if if_exists {
                     self.notice(errors::schema_does_not_exist_skipping(s));
                     Ok(false)
@@ -328,17 +355,7 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let snap = env.snapshot();
-        let (oid, actual) = match class {
-            ClassRef::Relation(oid) => {
-                let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-                (oid, rel.kind)
-            }
-            ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
-            ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
-        };
-        if !accepts_relation(kind, actual) {
-            return Err(errors::wrong_object_type_for_drop(&t.name, word, actual));
-        }
+        let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
         self.require_owner(&addr)?;
         let (namespace, _, _) =
@@ -475,7 +492,10 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
             None => {
-                if cands.is_empty() {
+                // PG LookupFuncWithArgs without an argument list: only candidates of the kind being dropped
+                // count, so `DROP PROCEDURE f` with only a function f is "could not find a procedure named".
+                let matching: Vec<&FuncCandidate> = cands.iter().filter(|c| bare_name_kind_matches(kind, c)).collect();
+                if matching.is_empty() {
                     if if_exists {
                         self.notice(skip_notice(format!("{word} {qualified}() does not exist, skipping")));
                         return Ok(None);
@@ -489,7 +509,7 @@ impl<'a> CatalogTxn<'a> {
                         _ => errors::no_function_named("function", &qualified),
                     });
                 }
-                if cands.len() > 1 {
+                if matching.len() > 1 {
                     // PG LookupFuncWithArgs: the bare name of a procedure or routine is "not unique" in its own words.
                     return Err(match kind {
                         DropKind::Procedure | DropKind::Routine => {
@@ -500,7 +520,7 @@ impl<'a> CatalogTxn<'a> {
                         _ => errors::function_name_not_unique(&qualified),
                     });
                 }
-                (&cands[0], format!("{qualified}()"))
+                (matching[0], format!("{qualified}()"))
             }
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;

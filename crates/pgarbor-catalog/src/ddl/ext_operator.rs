@@ -729,7 +729,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_operator_schema(&mut self, op_ref: &OperRef, schema: &str) -> Result<()> {
         let env = self.env()?;
         let oid = lookup_oper_with_args(&env, op_ref, false)?.unwrap_or(0);
-        let ns = env.namespace_oid(schema)?;
+        let ns = env.explicit_namespace_oid(schema)?;
         self.set_ext_schema(&ObjectAddress::new(ObjClass::Operator, oid), ns)
     }
 
@@ -752,7 +752,7 @@ impl<'a> CatalogTxn<'a> {
                 }
                 None => {
                     if let Some(s) = &op.name.schema {
-                        if env.lookup_namespace(s).is_none() {
+                        if env.explicit_namespace(s).is_none() {
                             self.notice(PgError::notice(format!("schema \"{s}\" does not exist, skipping")));
                             continue;
                         }

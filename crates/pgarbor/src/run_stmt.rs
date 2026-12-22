@@ -50,7 +50,8 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
-use pgarbor_core::{BackendState, Txn};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
 use pgarbor_catalog::model::RelKind;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
@@ -173,6 +174,32 @@ impl Session {
         pgarbor_sql::bind(raw, &ctx)
     }
 
+    /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and
+    /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
+    /// the lock holder may have changed: bind it again.
+    fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
+        if views.is_empty() || self.block == BlockState::Failed {
+            return Ok(());
+        }
+        let txn = self.live_txn()?;
+        let mut waited = false;
+        for &view in views {
+            let mode = LockMode::AccessShare;
+            if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
+                txn.lock_relation(view, mode, WaitPolicy::Block)?;
+                waited = true;
+            }
+        }
+        // A catalog change can commit before even the nonblocking grant, so
+        // validate the binding after every lock has been acquired.
+        let catalog_key = pgarbor_catalog::ddl_lock_key();
+        let key = if waited { None } else { Some(catalog_key.as_slice()) };
+        if txn.isolation().uses_statement_snapshot() && !txn.snapshot_matches_head(key)? {
+            return Err(pgarbor_exec::error::catalog_retry());
+        }
+        Ok(())
+    }
+
     /// Everything of `run_statement` between the activity bookkeeping (module docs, steps 1-8).
     fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
@@ -241,8 +268,9 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices } = bound;
+        let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
         notices.extend(bind_notices);
+        self.lock_views(&views)?;
 
         if let BoundStatement::Drop(drop) = &statement {
             if raw.drops_index_concurrently()? {
@@ -261,7 +289,7 @@ impl Session {
         match &statement {
             BoundStatement::Lock(_) => self.require_transaction_block("LOCK TABLE")?,
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
-            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
             BoundStatement::Vacuum(v) if v.vacuum => {
@@ -270,7 +298,7 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets, .. } => {
                 let env = self.refresh_env()?;
                 pgarbor_exec::utility::check_partitioned_reindex(env.snapshot(), targets, |command| {
                     self.prevent_in_transaction_block(command)
@@ -586,6 +614,66 @@ fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use pgarbor_common::SqlState;
+
+    #[test]
+    fn views_read_inside_functions_stay_locked() -> Result<()> {
+        use pgarbor_types::Datum;
+
+        let db = crate::database::Database::in_memory()?;
+        let mut session = db.session("main", crate::types::SessionOptions::default())?;
+        session.simple_query(
+            "CREATE TABLE t(a int);
+             CREATE VIEW v_static AS SELECT a FROM t;
+             CREATE VIEW v_expr AS SELECT a FROM t;
+             CREATE VIEW v_loop AS SELECT a FROM t;
+             CREATE VIEW v_inner AS SELECT a FROM t;
+             CREATE VIEW v_dynamic AS SELECT a FROM v_inner;
+             CREATE VIEW v_sql AS SELECT a FROM t;
+             CREATE VIEW v_text AS SELECT a::text::tsvector FROM t;
+             CREATE FUNCTION read_plpgsql() RETURNS void LANGUAGE plpgsql AS $$
+             DECLARE n bigint; r record;
+             BEGIN
+                 PERFORM * FROM v_static;
+                 n := (SELECT count(*) FROM v_expr);
+                 FOR r IN SELECT * FROM v_loop LOOP END LOOP;
+                 EXECUTE 'SELECT * FROM v_dynamic';
+             END $$;
+             CREATE FUNCTION read_sql() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM v_sql';",
+        )?;
+        session.simple_query("BEGIN")?;
+        session.simple_query("SELECT read_plpgsql(), read_sql()")?;
+        session.simple_query("SELECT * FROM ts_stat('SELECT * FROM v_text')")?;
+        let locked = session.query(
+            "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+             WHERE c.relkind = 'v' AND c.relname LIKE 'v\\_%' AND l.mode = 'AccessShareLock' ORDER BY 1",
+            &[],
+        )?;
+        let expected = ["v_dynamic", "v_expr", "v_inner", "v_loop", "v_sql", "v_static", "v_text"];
+        assert_eq!(locked.rows(), expected.map(|v| vec![Datum::Text(v.into())]));
+        session.simple_query("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
+    fn view_locks_reject_stale_binding_even_without_waiting() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut reader = db.session("main", crate::types::SessionOptions::default())?;
+        let mut writer = db.session("main", crate::types::SessionOptions::default())?;
+        writer.simple_query("CREATE VIEW v AS SELECT 1")?;
+
+        // Model the interleaving between binding and acquiring the view lock.
+        reader.ensure_txn()?;
+        reader.live_txn()?.begin_statement()?;
+        reader.refresh_env()?;
+        let statement = pgarbor_sql::parse_one("SELECT * FROM v")?;
+        let bound = reader.bind_statement(&statement, &[])?;
+        assert!(!bound.views.is_empty());
+        writer.simple_query("DROP VIEW v")?;
+        let error = reader.lock_views(&bound.views).expect_err("stale catalog");
+        assert!(is_catalog_retry(&error));
+        reader.simple_query("ROLLBACK")?;
+        Ok(())
+    }
 
     #[test]
     fn catalog_aggregate_overloads_and_transactional_drop() -> Result<()> {

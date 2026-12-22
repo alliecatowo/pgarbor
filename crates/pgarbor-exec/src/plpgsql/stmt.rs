@@ -59,7 +59,7 @@ impl Interp {
     fn exec_block_inner(&mut self, cx: &mut ExecContext, block: &PlBlock) -> Result<Flow> {
         // Declarations (defaults evaluated at every block entry).
         let saved_site = self.err_site.clone();
-        self.err_site = ErrSite::Stmt { line: block.line, what: "statement block" };
+        self.set_site(ErrSite::Stmt { line: block.line, what: "statement block" });
         self.flush_notices(cx);
         for d in &block.decls {
             self.declare(cx, d, block.line)?;
@@ -68,7 +68,7 @@ impl Interp {
         let Some(handlers) = &block.handlers else {
             let r = self.exec_stmts(cx, &block.body);
             if r.is_ok() {
-                self.err_site = saved_site;
+                self.set_site(saved_site);
             }
             return r;
         };
@@ -87,7 +87,7 @@ impl Interp {
                 cx.txn.subxact_release(token)?;
                 cx.se.guc.release_nest()?;
                 cx.stmt.deferred.release_level(level);
-                self.err_site = saved_site;
+                self.set_site(saved_site);
                 Ok(flow)
             }
             Err(err) => {
@@ -106,7 +106,7 @@ impl Interp {
                     let line = self.site_line();
                     handled = handled.with_context_line(line);
                 }
-                self.err_site = saved_site;
+                self.set_site(saved_site);
                 self.push_scope(None);
                 let sqlstate_v = self.declare_var(cx, "sqlstate", TypeId::TEXT, Datum::Text(handled.sqlstate.code().to_string()))?;
                 let sqlerrm_v = self.declare_var(cx, "sqlerrm", TypeId::TEXT, Datum::Text(handled.message.clone()))?;
@@ -137,8 +137,8 @@ impl Interp {
                         self.assign_var(cx, idx, v, t)
                     })();
                     if let Err(e) = r {
-                        self.err_site = ErrSite::Stmt { line: block_line, what: "statement block" };
-                        self.err_site = ErrSite::Text(format!("line {block_line} during statement block local variable initialization"));
+                        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+                        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
                         return Err(e);
                     }
                 } else if tid.oid != oids::RECORD {
@@ -235,11 +235,11 @@ impl Interp {
         cx.check_interrupts()?;
         let saved = self.err_site.clone();
         self.flush_notices(cx);
-        self.err_site = ErrSite::Stmt { line: s.line, what: s.type_name() };
+        self.set_site(ErrSite::Stmt { line: s.line, what: s.type_name() });
         let r = self.exec_stmt_inner(cx, s);
         self.flush_notices(cx);
         let f = r?;
-        self.err_site = saved;
+        self.set_site(saved);
         Ok(f)
     }
 
@@ -348,7 +348,7 @@ impl Interp {
             }
             PlStmtKind::Perform { query } => {
                 let text = format!("SELECT {}", query.text);
-                let r = self.run_sql(cx, &text, &|_| Ok(()))?;
+                let r = self.run_sql(cx, &text, query.offset, &|_| Ok(()))?;
                 self.row_count = r.processed;
                 self.set_found(r.processed > 0);
                 Ok(Flow::Normal)
@@ -627,7 +627,7 @@ impl Interp {
     /// Run the query of FOR / RETURN QUERY / OPEN.
     pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
         match q {
-            PlQuery::Static(sql) => self.run_sql(cx, &sql.text, &|stmt| {
+            PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
                 }
@@ -724,13 +724,20 @@ impl Interp {
     }
 
     /// Set INTO targets to NULLs (no row).
-    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget]) -> Result<()> {
+    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
         if targets.len() == 1 {
             if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
-                let is_comp = {
-                    let vars = self.vars.borrow();
-                    vars[i].is_record() || vars[i].rec_fields.is_some()
-                };
+                let is_rec = self.vars.borrow()[i].is_record();
+                if is_rec {
+                    // A record takes the result's column structure even when no row came back,
+                    // and every field reads as NULL.
+                    let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
+                    let mut vars = self.vars.borrow_mut();
+                    vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
+                    vars[i].rec_fields = Some(rec_fields);
+                    return Ok(());
+                }
+                let is_comp = self.vars.borrow()[i].rec_fields.is_some();
                 if is_comp {
                     self.vars.borrow_mut()[i].value = Datum::Null;
                     return Ok(());
@@ -744,29 +751,51 @@ impl Interp {
     }
 
     /// INTO handling shared by SQL statements and EXECUTE.
-    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool) -> Result<()> {
+    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool, params: &[(String, TypeId, Datum)]) -> Result<()> {
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
         let n = r.rows.len();
         if n == 0 {
             if strict {
-                return Err(PgError::new(sqlstate("P0002"), "query returned no rows"));
+                let e = PgError::new(sqlstate("P0002"), "query returned no rows");
+                return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
             }
-            return self.assign_nulls(cx, targets);
+            return self.assign_nulls(cx, targets, &types, &names);
         }
         if n > 1 && (strict || is_dml) {
-            return Err(PgError::new(sqlstate("P0003"), "query returned more than one row")
-                .with_hint("Make sure the query returns a single row, or use LIMIT 1."));
+            let mut e = PgError::new(sqlstate("P0003"), "query returned more than one row");
+            // EXECUTE reports the bare error; static statements add the hint.
+            if !dynamic {
+                e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.");
+            }
+            return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
+    }
+
+    /// `print_strict_params`: the DETAIL of a failed INTO (STRICT, or DML returning too many rows), listing parameter values.
+    fn strict_params_detail(&self, cx: &ExecContext, params: &[(String, TypeId, Datum)]) -> Result<Option<String>> {
+        if self.options.print_strict_params != Some(true) || params.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(params.len());
+        for (name, ty, v) in params {
+            let text = if v.is_null() {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", self.to_text(cx, v, *ty)?.replace('\'', "''"))
+            };
+            parts.push(format!("{name} = {text}"));
+        }
+        Ok(Some(format!("parameters: {}", parts.join(", "))))
     }
 
     fn exec_sql(&mut self, cx: &mut ExecContext, sql: &PlSql, into: Option<&(bool, Vec<PlTarget>)>, first_word: &str) -> Result<Flow> {
         if first_word == "call" {
             return self.exec_call_stmt(cx, sql);
         }
-        let r = self.run_sql(cx, &sql.text, &|stmt| {
+        let r = self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
             if let BoundStatement::Copy(c) = stmt {
                 if matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot COPY to/from client in PL/pgSQL"));
@@ -783,7 +812,8 @@ impl Interp {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
                 }
                 let any = !r.rows.is_empty();
-                self.store_into(cx, r, *strict, targets, is_dml)?;
+                let params = std::mem::take(&mut self.last_refs);
+                self.store_into(cx, r, *strict, targets, is_dml, false, &params)?;
                 self.set_found(any);
             }
             None => {
@@ -817,35 +847,29 @@ impl Interp {
             if !r.returns_rows {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
             }
-            let dml = !r.tag.starts_with("SELECT");
-            self.store_into(cx, r, *strict, targets, dml && false)?;
+            let params: Vec<(String, TypeId, Datum)> = if *strict {
+                args.into_iter().enumerate().map(|(k, (v, t))| (format!("${}", k + 1), t, v)).collect()
+            } else {
+                Vec::new()
+            };
+            self.store_into(cx, r, *strict, targets, false, true, &params)?;
         }
         Ok(Flow::Normal)
     }
 
     fn exec_return(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
-        if self.retset {
-            if expr.is_some() {
-                return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN cannot have a parameter in function returning set"));
-            }
+        let Some(e) = expr else {
             self.returned = true;
             return Ok(Flow::Return);
+        };
+        let is_void = self.ret_type.oid == oids::VOID;
+        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
-        match expr {
-            None => {
-                self.returned = true;
-                Ok(Flow::Return)
-            }
-            Some(e) => {
-                if self.is_procedure {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN cannot have a parameter in a procedure"));
-                }
-                let (v, t) = self.eval_expr(cx, e, None)?;
-                self.retval = Some((v, t));
-                self.returned = true;
-                Ok(Flow::Return)
-            }
-        }
+        let (v, t) = self.eval_expr(cx, e, None)?;
+        self.retval = Some((v, t));
+        self.returned = true;
+        Ok(Flow::Return)
     }
 
     fn exec_return_next(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
@@ -1132,7 +1156,7 @@ impl Interp {
             let (v, t): (Datum, TypeId) = match item {
                 DiagItem::RowCount => (Datum::Int8(self.row_count as i64), TypeId::INT8),
                 DiagItem::PgRoutineOid => (Datum::Oid(self.fn_oid), TypeId::OID),
-                DiagItem::PgContext => (Datum::Text(self.site_line()), TypeId::TEXT),
+                DiagItem::PgContext => (Datum::Text(self.context_stack()), TypeId::TEXT),
                 _ => {
                     let e = self.handling.last().cloned().unwrap_or_else(|| PgError::new(SqlState::SUCCESSFUL_COMPLETION, ""));
                     let s = match item {
@@ -1158,8 +1182,8 @@ impl Interp {
 
     /// CALL inside PL/pgSQL: INOUT / OUT arguments that are variables receive the results.
     fn exec_call_stmt(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Flow> {
-        let targets = self.call_targets(cx, &sql.text)?;
-        let r = self.run_sql(cx, &sql.text, &|_| Ok(()))?;
+        let targets = self.call_targets(cx, sql)?;
+        let r = self.run_sql(cx, &sql.text, sql.offset, &|_| Ok(()))?;
         if r.returns_rows {
             // The output row holds the OUT / INOUT arguments in declared order.
             if let Some(row) = r.rows.into_iter().next() {
@@ -1197,7 +1221,7 @@ impl Interp {
             return Ok(CallOutput::Scalar(self.out_row()));
         }
         if !self.returned {
-            self.err_site = ErrSite::None;
+            self.set_site(ErrSite::None);
             return Err(PgError::new(sqlstate("2F005"), "control reached end of function without RETURN")
                 .with_context_line(self.site_line()));
         }
@@ -1250,4 +1274,12 @@ fn resolve_relation(cx: &mut ExecContext, text: &str) -> Result<pgarbor_common::
         PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{text}\" does not exist"))
     })?;
     Ok(ty.oid)
+}
+
+/// Attach a DETAIL line when there is one.
+fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
+    match detail {
+        Some(d) => e.with_detail(d),
+        None => e,
+    }
 }

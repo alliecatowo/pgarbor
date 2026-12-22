@@ -140,10 +140,12 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::deparse_expr;
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{
+use crate::ir::{XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
+InsertSource,
+TargetEntry,
 };
 
 #[path = "dml.rs"]
@@ -386,6 +388,19 @@ impl Drop for InlinePop {
         INLINE_FRAMES.with(|f| {
             f.borrow_mut().pop();
         });
+    }
+}
+
+/// For a table function written as syntax, the name its range entry has without an alias and the
+/// column names it declares.
+fn table_syntax(e: &BoundExpr) -> Option<(&'static str, Vec<String>)> {
+    match &e.kind {
+        ExprKind::JsonTable(table) => Some(("json_table", super::json::column_names(&table.root))),
+        ExprKind::Xml(x) => match &x.op {
+            XmlOp::Table { columns, .. } => Some(("xmltable", columns.iter().map(|c| c.name.clone()).collect())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -932,10 +947,11 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
-        let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
-            if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
-        if entry.lateral && !uncorrelated_json_table {
+        // `JSON_TABLE` and `XMLTABLE` are implicitly lateral; PG prints the keyword only when they
+        // read an earlier item.
+        let uncorrelated_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if funcs.first().is_some_and(|f| table_syntax(&f.expr).is_some() && !reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_table {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
@@ -1029,12 +1045,11 @@ impl<'e> Printer<'e> {
                 if *with_ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                if let Some(ExprKind::JsonTable(table)) = funcs.first().map(|f| &f.expr.kind) {
-                    let declared = super::json::column_names(&table.root);
+                if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
                     let names: Vec<String> =
                         funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
                     // A column list can only follow an alias, whatever the alias is called.
-                    if refname != "json_table" || declared != names {
+                    if refname != default_name || declared != names {
                         self.push_alias(&refname)?;
                     }
                     if declared != names {
@@ -1571,6 +1586,55 @@ impl DepCollector<'_> {
 /// occurrence, de-duplicated.
 pub fn query_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
     Ok(collect_references(env, q)?.out)
+}
+
+/// [`query_dependencies`] of a query or a data-changing statement; nothing for other statements.
+pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundStatement) -> Result<Vec<ObjAddr>> {
+    let mut sel = BoundSelect::empty();
+    let target = |expr: &BoundExpr| TargetEntry { expr: expr.clone(), name: String::new(), junk: false, origin: None };
+    let mut out = Vec::new();
+    let written = match stmt {
+        BoundStatement::Query(q) => return query_dependencies(env, q),
+        BoundStatement::Insert(i) => {
+            sel.range_table = i.range_table.clone();
+            match &i.source {
+                InsertSource::Values(values) => sel.target_list.extend(values.iter().flatten().map(target)),
+                InsertSource::Query(q) => out = query_dependencies(env, q)?,
+                InsertSource::DefaultValues => {}
+            }
+            sel.target_list.extend(i.returning.iter().map(|t| target(&t.expr)));
+            i.target.oid
+        }
+        BoundStatement::Update(u) => {
+            sel.range_table = u.range_table.clone();
+            sel.from = u.from.clone();
+            sel.where_ = u.where_.clone();
+            sel.target_list.extend(u.assignments.iter().map(|a| target(&a.value)));
+            sel.target_list.extend(u.returning.iter().map(|t| target(&t.expr)));
+            u.target.oid
+        }
+        BoundStatement::Delete(d) => {
+            sel.range_table = d.range_table.clone();
+            sel.from = d.using.clone();
+            sel.where_ = d.where_.clone();
+            sel.target_list.extend(d.returning.iter().map(|t| target(&t.expr)));
+            d.target.oid
+        }
+        _ => return Ok(out),
+    };
+    out.push(ObjAddr::relation(written));
+    let query = BoundQuery {
+        ctes: Vec::new(),
+        body: QueryBody::Select(Box::new(sel)),
+        output: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_with_ties: false,
+        locking: Vec::new(),
+    };
+    out.extend(query_dependencies(env, &query)?);
+    Ok(out)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).

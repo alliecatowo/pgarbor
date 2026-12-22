@@ -3,6 +3,11 @@
 use crate::ddl::ext_operator::{lookup_oper_with_args, resolve_tn};
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
+use crate::snapshot::ClassRef;
+use crate::errors;
+use pgarbor_types::catalog_data::ProcKind;
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::names::display_name;
 use crate::model::*;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -84,12 +89,13 @@ impl<'a> CatalogTxn<'a> {
             DropCollations { if_exists, names, cascade } => {
                 self.drop_named_ext(ObjClass::Collation, "collation", *if_exists, names, *cascade)
             }
-            CreateExtension { if_not_exists, name, schema, .. } => {
-                self.create_extension(*if_not_exists, name, schema.as_deref())
+            CreateExtension { if_not_exists, name, schema, version, cascade } => {
+                self.create_extension(*if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)
             }
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
             AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
+            DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
             DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
@@ -202,6 +208,28 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             }
             Ok(Some(ObjectAddress::type_(oid)))
         }
+        ExtObjRef::Relation { keyword, name } => resolve_relation_member(env, keyword, name).map(Some),
+        ExtObjRef::Type { domain, name } => {
+            let oid = crate::ddl::ext_operator::resolve_tn(env, name)?;
+            if *domain && env.type_info(oid).is_none_or(|t| t.typtype != b'd') {
+                let shown = display_name(env, oid);
+                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{shown}\" is not a domain")));
+            }
+            Ok(Some(ObjectAddress::type_(oid)))
+        }
+        ExtObjRef::Trigger { name, table } => {
+            let relation = env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
+            let found = env.snapshot().data().triggers.values().find(|t| t.relation == relation && t.name == *name);
+            match found {
+                Some(t) => Ok(Some(ObjectAddress::new(ObjClass::Trigger, t.oid))),
+                None => Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("trigger \"{name}\" for table \"{}\" does not exist", table.name),
+                )),
+            }
+        }
+        ExtObjRef::Schema(name) => Ok(Some(ObjectAddress::new(ObjClass::Namespace, env.namespace_oid(name)?))),
+        ExtObjRef::Routine { keyword, func } => resolve_routine_member(env, keyword, func).map(Some),
         ExtObjRef::Operator(op) => {
             Ok(lookup_oper_with_args(env, op, missing_ok)?.map(|o| ObjectAddress::new(ObjClass::Operator, o)))
         }
@@ -277,5 +305,65 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             None if missing_ok => Ok(None),
             None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist"))),
         },
+    }
+}
+
+fn resolve_relation_member(env: &CatalogEnv, keyword: &str, name: &QName) -> Result<ObjectAddress> {
+    use RelKind::*;
+    let wanted: &[RelKind] = match keyword.to_ascii_lowercase().as_str() {
+        "table" => &[Table, PartitionedTable],
+        "view" => &[View],
+        "materialized view" => &[MatView],
+        "sequence" => &[Sequence],
+        "index" => &[Index, PartitionedIndex],
+        "foreign table" => &[ForeignTable],
+        _ => return Err(PgError::unimplemented("CAT-EXT-08", format!("ALTER EXTENSION with a {keyword}"))),
+    };
+    let class = env.resolve_class(name.schema.as_deref(), &name.name)?;
+    let (oid, kind) = match class {
+        ClassRef::Sequence(oid) => (oid, Some(Sequence)),
+        ClassRef::Index(oid) => (oid, env.snapshot().index(oid).map(|_| Index)),
+        ClassRef::Relation(oid) => (oid, env.snapshot().relation(oid).map(|r| r.kind)),
+        ClassRef::SystemIndex(oid) => (oid, None),
+    };
+    if !kind.is_some_and(|k| wanted.contains(&k)) {
+        let article = if keyword.eq_ignore_ascii_case("index") { "an" } else { "a" };
+        let word = keyword.to_ascii_lowercase();
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not {article} {word}", name.name)));
+    }
+    Ok(ObjectAddress::relation(oid))
+}
+
+fn resolve_routine_member(env: &CatalogEnv, keyword: &str, func: &FuncRef) -> Result<ObjectAddress> {
+    if keyword.eq_ignore_ascii_case("function") {
+        return Ok(ObjectAddress::proc(crate::ddl::ext_operator::lookup_func_ref(env, func)?));
+    }
+    let procedure = keyword.eq_ignore_ascii_case("procedure");
+    let shown = func.name.display();
+    let types = match &func.args {
+        Some(args) => Some(args.iter().map(|a| crate::ddl::ext_operator::resolve_tn(env, a)).collect::<Result<Vec<Oid>>>()?),
+        None => None,
+    };
+    let cands = env.function_candidates(func.name.schema.as_deref(), &func.name.name)?;
+    // PG names the signature whenever an argument list was written, even an empty one.
+    let signature = types.as_ref().map(|t| crate::ddl::ext_operator::func_signature(env, &func.name, t));
+    let written = signature.as_deref().unwrap_or(&shown);
+    let mut found = cands.iter().filter(|c| match &types {
+        Some(t) => c.arg_types == *t,
+        None => !procedure || c.kind == ProcKind::Procedure,
+    });
+    match (found.next(), found.next()) {
+        (Some(c), None) if procedure && c.kind != ProcKind::Procedure => Err(errors::wrong_routine_kind(written, "procedure")),
+        (Some(c), None) => Ok(ObjectAddress::proc(c.oid)),
+        (Some(_), Some(_)) => Err(errors::function_name_not_unique(&shown)),
+        _ => {
+            // PG words a missing ROUTINE as a missing function.
+            let kind = if procedure { "procedure" } else { "function" };
+            Err(match &signature {
+                Some(s) if procedure => errors::procedure_does_not_exist(s),
+                Some(s) => errors::function_does_not_exist(s),
+                None => errors::no_function_named(kind, &shown),
+            })
+        }
     }
 }

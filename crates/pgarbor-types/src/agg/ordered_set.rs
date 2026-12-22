@@ -15,10 +15,8 @@
 //! - Percentiles buffer the non-NULL sort values (PG's tuplesort does the same) and index them.
 //! - `mode()` is streaming: sorted input means equal values form runs.
 //! - Hypothetical-set aggregates keep every row (NULLs included, as PG does). The sort direction and
-//!   NULLS placement of each WITHIN GROUP column are not part of `AggSpec`, so they are inferred from
-//!   the sorted input (first informative adjacent pair). A comparison that needs a direction the input
-//!   cannot reveal is reported as unimplemented rather than guessed.
-use super::{AggSpec, AggState};
+//!   NULLS placement of each WITHIN GROUP column come from `AggSpec::sort_orders`.
+use super::{AggSpec, AggState, SortOrder};
 use crate::array::Array;
 use crate::catalog_data::BuiltinAggregate;
 use crate::compare;
@@ -81,10 +79,19 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
             if spec.direct_args.len() != spec.arg_types.len() {
                 return Err(PgError::unimplemented("TYP-48", "multi-column hypothetical-set aggregate"));
             }
+            let orders: Vec<ColOrder> = spec
+                .sort_orders
+                .iter()
+                .map(|o| ColOrder { desc: o.descending, nulls_first: o.nulls_first })
+                .collect();
+            if orders.len() != spec.arg_types.len() {
+                return Err(arity_error(agg, "sort-order count", orders.len()));
+            }
             Ok(Box::new(HypoState {
                 kind,
                 types: spec.arg_types.clone(),
                 hypo: spec.direct_args.clone(),
+                orders,
                 rows: Vec::new(),
             }))
         }
@@ -101,13 +108,6 @@ fn single_sort_type(agg: &BuiltinAggregate, spec: &AggSpec) -> Result<TypeId> {
         return Err(arity_error(agg, "sort-column count", spec.arg_types.len()));
     }
     Ok(spec.arg_types[0])
-}
-
-fn undeterminable_order() -> PgError {
-    PgError::unimplemented(
-        LEASE,
-        "hypothetical-set aggregate over input whose WITHIN GROUP sort direction cannot be determined",
-    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -391,44 +391,17 @@ struct HypoState {
     types: Vec<TypeId>,
     /// The hypothetical row (direct arguments).
     hypo: Vec<Datum>,
+    /// Sort direction and NULLS placement of each sort column.
+    orders: Vec<ColOrder>,
     /// Every input row, NULLs included, in sorted order.
     rows: Vec<Vec<Datum>>,
 }
 
-/// Sort direction and NULLS placement of one column, as far as the sorted input reveals them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Sort direction and NULLS placement of one WITHIN GROUP column (from `AggSpec::sort_orders`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ColOrder {
-    desc: Option<bool>,
-    nulls_first: Option<bool>,
-}
-
-fn infer_orders(env: &dyn TypeEnv, types: &[TypeId], rows: &[Vec<Datum>]) -> Result<Vec<ColOrder>> {
-    let mut orders = vec![ColOrder::default(); types.len()];
-    for pair in rows.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        for k in 0..types.len() {
-            let (x, y) = (&a[k], &b[k]);
-            if x.is_null() && y.is_null() {
-                continue;
-            }
-            if x.is_null() != y.is_null() {
-                // The earlier row holds the NULL, so NULLs sort first in this column.
-                if orders[k].nulls_first.is_none() {
-                    orders[k].nulls_first = Some(x.is_null());
-                }
-                break;
-            }
-            let c = compare::cmp_datums(env, types[k], x, y)?;
-            if c == Ordering::Equal {
-                continue;
-            }
-            if orders[k].desc.is_none() {
-                orders[k].desc = Some(c == Ordering::Greater);
-            }
-            break;
-        }
-    }
-    Ok(orders)
+    desc: bool,
+    nulls_first: bool,
 }
 
 /// Lexicographic comparison of one stored row against the hypothetical row, using the inferred order.
@@ -444,7 +417,7 @@ fn cmp_to_hypo(
         let o = match (x.is_null(), y.is_null()) {
             (true, true) => Ordering::Equal,
             (true, false) | (false, true) => {
-                let nulls_first = orders[k].nulls_first.ok_or_else(undeterminable_order)?;
+                let nulls_first = orders[k].nulls_first;
                 if x.is_null() {
                     if nulls_first {
                         Ordering::Less
@@ -462,7 +435,7 @@ fn cmp_to_hypo(
                 if c == Ordering::Equal {
                     Ordering::Equal
                 } else {
-                    let desc = orders[k].desc.ok_or_else(undeterminable_order)?;
+                    let desc = orders[k].desc;
                     if desc {
                         c.reverse()
                     } else {
@@ -511,7 +484,7 @@ impl AggState for HypoState {
             });
         }
         let env = ctx.env;
-        let orders = infer_orders(env, &self.types, &self.rows)?;
+        let orders = &self.orders;
         // `less`: rows strictly before the hypothetical row; `le`: rows before or peer to it;
         // `distinct`: distinct sort values among the rows strictly before it.
         let mut less: usize = 0;
@@ -555,9 +528,21 @@ mod tests {
     }
 
     fn run(oid: Oid, sort: &[TypeId], rt: TypeId, direct: Vec<Datum>, rows: Vec<Vec<Datum>>) -> Result<Datum> {
+        let asc = sort.iter().map(|_| SortOrder { descending: false, nulls_first: false }).collect();
+        run_ordered(oid, sort, rt, direct, rows, asc)
+    }
+
+    fn run_ordered(
+        oid: Oid,
+        sort: &[TypeId],
+        rt: TypeId,
+        direct: Vec<Datum>,
+        rows: Vec<Vec<Datum>>,
+        sort_orders: Vec<SortOrder>,
+    ) -> Result<Datum> {
         let io = IoConfig::default();
         let s = TestSession::default();
-        let spec = AggSpec { agg_oid: oid, arg_types: sort.to_vec(), result_type: rt, direct_args: direct };
+        let spec = AggSpec { agg_oid: oid, arg_types: sort.to_vec(), result_type: rt, direct_args: direct, sort_orders };
         let c = ctx(&io, &s, sort);
         let mut st = crate::agg::make_aggregate(&spec, &c)?;
         for r in &rows {
@@ -667,7 +652,8 @@ mod tests {
 
     #[test]
     fn hypothetical_rank_descending_input() {
-        let r = run(3986, &[TypeId::INT4], TypeId::INT8, vec![Datum::Int4(2)], i4s(&[4, 2, 2, 1]));
+        let desc = vec![SortOrder { descending: true, nulls_first: false }];
+        let r = run_ordered(3986, &[TypeId::INT4], TypeId::INT8, vec![Datum::Int4(2)], i4s(&[4, 2, 2, 1]), desc);
         assert_eq!(r.ok(), Some(Datum::Int8(2)));
     }
 

@@ -33,6 +33,7 @@ use sqlparser::ast::{Query, SetExpr, SetOperator, SetQuantifier};
 
 use super::coerce;
 use super::context::{Binder, BoundArg};
+use super::order;
 use super::select::{self, QueryCtx};
 use super::values;
 use crate::diag;
@@ -337,6 +338,11 @@ pub fn bind_set_operation(
         let lexpr = exprs.pop().ok_or_else(|| PgError::internal("set operation: missing coerced column"))?;
         write_column(b, &mut l, i, lexpr, common, word)?;
         write_column(b, &mut r, i, rexpr, common, word)?;
+        // Duplicate elimination (UNION/INTERSECT/EXCEPT without ALL) needs an equality operator
+        // for the column type (PG reports it at the left column).
+        if !all {
+            order::require_equality_op(b, common, lpos.get(i).copied().flatten())?;
+        }
         types.push(common);
     }
 

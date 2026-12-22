@@ -348,7 +348,12 @@ impl<'a> CatalogTxn<'a> {
             namespace: spec.namespace,
             kind,
             owner: spec.owner,
-            persistence: Persistence::Permanent,
+            persistence: if self.env()?.path().temp_namespace == Some(spec.namespace) {
+                Persistence::Temp
+            } else {
+                Persistence::Permanent
+            },
+            on_commit: Default::default(),
             columns,
             rowtype,
             array_type: array_oid,

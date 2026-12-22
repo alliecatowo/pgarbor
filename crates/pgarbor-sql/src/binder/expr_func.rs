@@ -61,7 +61,7 @@
 //!   `overlay`; `TRIM([BOTH|LEADING|TRAILING] [chars] FROM s)` -> `btrim`/`ltrim`/`rtrim` with
 //!   `(s [, chars])`; `CEIL(x)`/`FLOOR(x)` plain `ceil`/`floor` (the `CEIL(x TO field)` and
 //!   `DateTimeField` forms are not PG: 42601).
-//! * `COLLATION FOR (expr)`, `IS NORMALIZED`, `XMLELEMENT`...: 0A000.
+//! * `COLLATION FOR (expr)`, `IS NORMALIZED`...: 0A000. The XML constructs are bound in `expr_xml`.
 //!
 //! ## Helpers used by other modules
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
@@ -245,9 +245,8 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
     }
     let name: String = qn.name.clone();
-    if let Some(construct) = name.strip_prefix(crate::parser::XML_UNSUPPORTED_MARKER) {
-        let err = PgError::unimplemented("SQL-12", format!("{} (XML) expression", construct.to_ascii_uppercase()));
-        return Err(diag::with_position(err, pos));
+    if name == crate::parser_xml::XML_MARKER {
+        return super::expr_xml::bind_call(b, f, ec);
     }
     let schema: Option<&str> = qn.schema.as_deref();
     let qdisp: String = qn.display();
@@ -699,9 +698,9 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            // Without FROM or FOR, gram.y reads `SUBSTRING(...)` as an ordinary call to `substring`,
-            // so resolution errors are reported at the keyword rather than at the argument.
-            let call_pos = if substring_from.is_none() && substring_for.is_none() {
+            // Comma form, or no FROM/FOR: gram.y reads `SUBSTRING(...)`/`SUBSTR(...)` as an ordinary
+            // call, so resolution errors are reported at the function name rather than at the argument.
+            let call_pos = if *shorthand || (substring_from.is_none() && substring_for.is_none()) {
                 substring_keyword_pos(b.src, expr).or(pos)
             } else {
                 pos
@@ -772,7 +771,7 @@ struct CallFlags {
 }
 
 /// Is this argument the parser's `VARIADIC` marker (`crate::parser::VARIADIC_MARKER`)?
-fn is_variadic_marker(a: &FunctionArg) -> bool {
+pub(super) fn is_variadic_marker(a: &FunctionArg) -> bool {
     let id = match a {
         FunctionArg::Named { name, .. } => Some(name),
         FunctionArg::ExprNamed { name: Expr::Identifier(id), .. } => Some(id),
@@ -783,7 +782,7 @@ fn is_variadic_marker(a: &FunctionArg) -> bool {
 
 /// Does the call use the VARIADIC keyword (`f(a, VARIADIC arr)`)? PG grammar allows it only as the
 /// last argument, so a marker anywhere else is a syntax error.
-fn variadic_call(f: &Function, pos: Option<u32>) -> Result<bool> {
+pub(super) fn variadic_call(f: &Function, pos: Option<u32>) -> Result<bool> {
     let FunctionArguments::List(list) = &f.args else {
         return Ok(false);
     };
@@ -1101,7 +1100,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(name);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(name.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1111,7 +1110,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(id);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1377,6 +1376,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
 
         let call = crate::parse_one("SELECT text(ROW(3,4))")?;

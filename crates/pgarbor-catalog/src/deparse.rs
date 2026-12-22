@@ -353,14 +353,24 @@ fn collation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
 
 // ---------------------------------------------------------------- indexes
 
-fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> Result<String> {
+fn build_indexdef(
+    env: &CatalogEnv,
+    idx: &Index,
+    colno: usize,
+    pretty: bool,
+    exclusion_ops: Option<&[Oid]>,
+) -> Result<String> {
     let snap = env.snapshot();
     let rel = snap.relation(idx.table);
     let attrs_only = colno != 0;
     let nkey = idx.n_key_columns as usize;
     let mut buf = String::new();
 
-    if !attrs_only {
+    if let Some(_) = exclusion_ops {
+        buf.push_str("EXCLUDE USING ");
+        buf.push_str(&quote_identifier(idx.method.name())?);
+        buf.push_str(" (");
+    } else if !attrs_only {
         let tbl = if pretty {
             env.qualified_class_name(idx.table)?
         } else {
@@ -443,6 +453,22 @@ fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> 
                     buf.push_str(" NULLS FIRST");
                 }
             }
+            if let Some(op) = exclusion_ops.and_then(|ops| ops.get(keyno)) {
+                let op = pgarbor_types::catalog_data::builtin_operator(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
+                buf.push_str(" WITH ");
+                // Resolve against the actual key type: even a concrete overload of a polymorphic
+                // builtin can shadow the stored operator at replay.
+                let visible = env.operator_candidates(None, op.name).and_then(|cands| {
+                    pgarbor_types::ops::resolve_operator(env, op.name, Some(keycoltype), keycoltype, &cands)
+                }).is_ok_and(|resolved| resolved.oid == op.oid);
+                if visible {
+                    buf.push_str(op.name);
+                } else {
+                    buf.push_str("OPERATOR(pg_catalog.");
+                    buf.push_str(op.name);
+                    buf.push(')');
+                }
+            }
         }
     }
 
@@ -457,8 +483,14 @@ fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> 
             buf.push(')');
         }
         if let Some(p) = &idx.predicate {
-            buf.push_str(" WHERE ");
-            buf.push_str(&p.sql);
+            if exclusion_ops.is_some() {
+                buf.push_str(" WHERE (");
+                buf.push_str(&p.sql);
+                buf.push(')');
+            } else {
+                buf.push_str(" WHERE ");
+                buf.push_str(&p.sql);
+            }
         }
     }
     Ok(buf)
@@ -468,7 +500,7 @@ fn build_indexdef(env: &CatalogEnv, idx: &Index, colno: usize, pretty: bool) -> 
 // CONTRACT
 pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: bool) -> Result<Option<String>> {
     match env.snapshot().index(index) {
-        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty).map(Some),
+        Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None).map(Some),
         None => Ok(None),
     }
 }
@@ -572,11 +604,8 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         }
         ConstraintKind::Trigger => buf.push_str("TRIGGER"),
         ConstraintKind::Exclusion => {
-            // Exclusion constraints cannot be created in PGArbor v1 (no operator list in the model).
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "exclusion constraints are not supported".to_string(),
-            ));
+            let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
+            buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops))?);
         }
     }
     if c.deferrable {
@@ -1131,7 +1160,7 @@ pub fn serial_sequence(env: &CatalogEnv, table: Oid, column: &str) -> Result<Opt
 /// (used by `diff.rs` and tests).
 // CONTRACT
 pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
-    build_indexdef(env, index, 0, false)
+    build_indexdef(env, index, 0, false, None)
 }
 
 #[cfg(test)]
@@ -1338,6 +1367,7 @@ mod tests {
             kind: RelKind::Table,
             owner: 10,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns: Vec::new(),
             rowtype: oid + 1,
             array_type: 0,

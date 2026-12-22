@@ -196,11 +196,23 @@ pub fn call_function(
     invoke(ex, handle, false, args, arg_types, result_type)
 }
 
+/// An argument PG would have folded to a constant at plan time: a literal, possibly cast, or an
+/// ARRAY of such literals.
+fn is_constant_arg(arg: &BoundExpr) -> bool {
+    match &arg.kind {
+        ExprKind::Const(_) => true,
+        ExprKind::Cast(c) => is_constant_arg(&c.arg),
+        ExprKind::Array(a) => a.elements.iter().all(is_constant_arg),
+        _ => false,
+    }
+}
+
 /// Evaluate a `FuncCall` expression node over `row`.
 pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     if f.func >= FIRST_USER_OID {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;
-        return crate::plfunc::call_user_function(&mut *ex.cx, f.func, args, arg_types, result_type, false)
+        let const_args = f.args.iter().all(is_constant_arg);
+        return crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args)
             .map(|o| o.into_scalar());
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;

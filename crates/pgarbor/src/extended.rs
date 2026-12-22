@@ -161,7 +161,11 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            values.push(self.decode_param(*ty, bytes.as_deref(), format)?);
+            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|error| {
+                let text = bytes.as_deref().filter(|_| format == FormatCode::Text);
+                self.parameter_context(error, portal, index, text)
+            })?;
+            values.push(value);
         }
         if let Some(columns) = ps.columns.as_ref() {
             check_result_formats(result_formats.len(), columns.len())?;
@@ -173,6 +177,23 @@ impl Session {
             ParamValues { types: param_types, values },
             result_formats.to_vec(),
         )
+    }
+
+    /// PG `bind_param_error_callback`: name the parameter whose value was rejected. A text value is
+    /// shown cut to `log_parameter_max_length_on_error` bytes (default 0: only "..."; -1: in full).
+    fn parameter_context(&self, error: PgError, portal: &str, index: usize, text: Option<&[u8]>) -> PgError {
+        let subject = if portal.is_empty() { "unnamed portal".to_string() } else { format!("portal \"{portal}\"") };
+        let number = index + 1;
+        let line = match text.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+            Some(value) => {
+                // SHOW prints the setting with a unit (`1kB`). If it cannot be read, show nothing
+                // of the value rather than all of it.
+                let limit = crate::guc_derive::int_setting(&self.guc, "log_parameter_max_length_on_error").unwrap_or(0);
+                format!("{subject} parameter ${number} = {}", quoted_parameter(value, limit))
+            }
+            None => format!("{subject} parameter ${number}"),
+        };
+        error.with_context_line(line)
     }
 
     /// Parse message.
@@ -274,6 +295,19 @@ impl Session {
     }
 }
 
+/// `appendStringInfoStringQuoted`: single quotes doubled, "..." after a value cut at `limit` bytes.
+/// `None` or a negative limit keeps the whole value.
+fn quoted_parameter(value: &str, limit: i64) -> String {
+    // A negative limit (-1) means the whole value.
+    let limit = usize::try_from(limit).unwrap_or(value.len());
+    let mut end = limit.min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let ellipsis = if end < value.len() { "..." } else { "" };
+    format!("'{}{ellipsis}'", value[..end].replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +334,23 @@ mod tests {
         assert!(check_result_formats(1, 4).is_ok());
         let r = check_result_formats(2, 4).unwrap_err();
         assert_eq!(r.message, "bind message has 2 result formats but query has 4 columns");
+    }
+
+    #[test]
+    fn bind_error_clips_a_parameter_to_a_limit_shown_with_a_unit() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        let value = "x".repeat(2 * 1024 * 1024);
+        s.parse("s", "SELECT $1::int", &[])?;
+        for (setting, shown) in [("1024", 1024), ("1048576", 1_048_576), ("-1", value.len())] {
+            s.simple_query(&format!("SET log_parameter_max_length_on_error = {setting}"))?;
+            let err = s.bind("", "s", &[], &[Some(value.clone().into_bytes())], &[]).unwrap_err();
+            let ellipsis = if shown < value.len() { "..." } else { "" };
+            let line = format!("unnamed portal parameter $1 = '{}{ellipsis}'", &value[..shown]);
+            assert!(err.context.as_deref().is_some_and(|c| c.contains(&line)), "{setting}");
+            s.sync()?;
+        }
+        Ok(())
     }
 
     #[test]

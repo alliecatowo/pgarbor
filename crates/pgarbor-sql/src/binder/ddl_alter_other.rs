@@ -259,7 +259,7 @@ pub fn bind_alter_sequence(
         }
         AlterSequenceAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel: oid, new_schema, keyword: AlterRelKeyword::Sequence }))
         }
     }
@@ -287,7 +287,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let check_name = cname.as_ref().map(|id| b.ident(id));
             // Like CREATE DOMAIN, ADD CHECK is cooked without source text: no error position.
-            let (bound, stored_check) = bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)
+            let (bound, mut stored_check) = bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)
                 .map_err(|mut err| {
                     err.position = None;
                     err
@@ -296,6 +296,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
                 let actual = b.type_name(bound.ty.clone());
                 return Err(diag::not_boolean("CHECK", &actual, None));
             }
+            stored_check.sql = stored::deparse_domain_check(b, &bound)?;
             Ok(alter(AlterAction::AddDomainConstraint {
                 domain: ty,
                 spec: DomainConstraintSpec { name: check_name, expr: stored_check, not_valid: *not_valid },
@@ -329,7 +330,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         }
         AlterDomainAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetDomainSchema { ty, new_schema }))
         }
     }
@@ -352,7 +353,7 @@ pub fn bind_alter_type_set_schema(b: &mut Binder, name: &ObjectName, schema: &Id
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     classify_alter_type(env, ty, &qn.display())?;
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetTypeSchema { ty, new_schema }))
 }
 
@@ -422,7 +423,7 @@ pub fn bind_alter_table_set_schema(
         None => return Err(env.missing_relation(rel_schema, &qn.name)),
     };
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword: AlterRelKeyword::Table }))
 }
 
@@ -493,7 +494,7 @@ pub fn bind_alter_view_rename(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(_) => Err(unsupported("ALTER VIEW action")),
@@ -614,7 +615,7 @@ pub fn bind_alter_matview(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(id) => {

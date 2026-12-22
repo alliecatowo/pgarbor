@@ -4,6 +4,7 @@
 mod support;
 
 mod agg_distinct_order;
+mod atomic_body;
 mod branch_fork_point;
 mod branch_live_contract;
 mod branch_reset_recovery;
@@ -58,3 +59,4 @@ mod sql_review_162c;
 mod sql_review_163;
 mod sql_review_164;
 mod sql_review_165;
+mod sql_review_166;

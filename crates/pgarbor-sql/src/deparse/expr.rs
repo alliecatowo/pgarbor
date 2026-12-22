@@ -316,12 +316,22 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
 
 // ------------------------------------------------------------------ expressions
 
+/// `e`, with its own cast printed even if implicit (PG `get_rule_expr` with `showimplicit`).
+pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    match &e.kind {
+        ExprKind::Cast(c) => coercion(ctx, &c.arg, e.ty, out),
+        ExprKind::CoerceToDomain(c) => coercion(ctx, &c.arg, e.ty, out),
+        _ => expr(ctx, e, out),
+    }
+}
+
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
         ExprKind::SqlJson(j) => super::json::sql_json(ctx, j, e.ty, out),
         ExprKind::IsJson(j) => super::json::is_json(ctx, j, out),
         ExprKind::JsonCtor(j) => super::json::constructor(ctx, j, e.ty, out),
+        ExprKind::Xml(x) => super::xml::construct(ctx, x, e.ty, out),
         ExprKind::JsonTable(j) => super::json::table(ctx, j, super::query::layout(), out),
         ExprKind::Param(n) => {
             match ctx.namer.param(*n, false) {

@@ -59,6 +59,9 @@ pub enum KeyRule {
     Hash,
     /// One summary (smallest key, largest key, NULLs seen) per range of rows; always rechecked.
     MinMax,
+    /// GiST and SP-GiST: one entry per row and key that only tells NULL from non-NULL. A search
+    /// returns every such row and the operator is rechecked on the heap row.
+    Scan,
     /// One entry per distinct array element.
     GinArray,
     /// One entry per distinct key and scalar of a jsonb document; always rechecked.
@@ -77,6 +80,8 @@ impl KeyRule {
         match self {
             KeyRule::Ordered | KeyRule::MinMax => (1..=5).contains(&strategy),
             KeyRule::Hash => strategy == 1,
+            // The recheck evaluates the operator itself, so every search operator of the family works.
+            KeyRule::Scan => true,
             KeyRule::GinArray => (1..=4).contains(&strategy),
             // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
             KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
@@ -86,7 +91,7 @@ impl KeyRule {
     }
     /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
     pub fn answers_null_tests(self) -> bool {
-        matches!(self, KeyRule::MinMax)
+        matches!(self, KeyRule::MinMax | KeyRule::Scan)
     }
 }
 
@@ -180,6 +185,8 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
     match row.method {
         403 => Some(KeyRule::Ordered),
         405 => Some(KeyRule::Hash),
+        783 if row.name == "tsvector_ops" => Some(KeyRule::TsVector),
+        783 | 4000 => Some(KeyRule::Scan),
         2742 => match row.name {
             "array_ops" => Some(KeyRule::GinArray),
             "jsonb_ops" => Some(KeyRule::GinJsonb),
@@ -187,7 +194,6 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
             "tsvector_ops" => Some(KeyRule::TsVector),
             _ => None,
         },
-        783 => (row.name == "tsvector_ops").then_some(KeyRule::TsVector),
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
         _ => None,
     }
@@ -214,7 +220,7 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
             let base = pgarbor_types::registry::base_type(env, ty.oid);
             env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
         }
-        KeyRule::Ordered | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
+        KeyRule::Ordered | KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
         // The key is the tsvector itself; a text column has no default class here, and an explicit
         // class on any other type is refused.
         KeyRule::TsVector => {
@@ -359,7 +365,7 @@ mod tests {
                 403 => assert_eq!(rule, Some(KeyRule::Ordered)),
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
                 783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),
-                783 | 4000 => assert_eq!(rule, None),
+                783 | 4000 => assert_eq!(rule, Some(KeyRule::Scan)),
                 3580 if row.name.contains("bloom") || row.name.contains("multi") || row.name.contains("inclusion") => {
                     assert_eq!(rule, None, "{}", row.name)
                 }

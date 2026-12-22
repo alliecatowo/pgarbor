@@ -699,6 +699,7 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
         io_config: se.io.clone(),
         statement_timestamp: se.statement_ts,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);

@@ -35,6 +35,61 @@ fn column_rename_rewrites_check_constraint() {
 }
 
 #[test]
+fn column_rename_rewrites_every_stored_expression() {
+    let (_db, mut s) = {
+        let db = Database::in_memory().expect("create");
+        let s = session(&db, "main");
+        (db, s)
+    };
+    execute(&mut s, "CREATE TABLE u(k text)");
+    execute(&mut s, "CREATE TABLE t(a int, g int GENERATED ALWAYS AS (a * 2) STORED, b text DEFAULT 'b', CHECK (a > 0))");
+    execute(&mut s, "CREATE INDEX t_expr ON t((a + 1)) WHERE a > 1");
+    execute(&mut s, "CREATE POLICY p ON t USING (a > 0 AND b IN (SELECT u.k FROM u)) WITH CHECK (a < 100)");
+    execute(&mut s, "ALTER TABLE t RENAME COLUMN a TO aa");
+    execute(&mut s, "INSERT INTO t(aa) VALUES (2)");
+    assert_eq!(rows(&mut s, "SELECT aa, g, b FROM t"), [[Datum::Int4(2), Datum::Int4(4), Datum::Text("b".into())]]);
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_indexdef('t_expr'::regclass)"),
+        [[Datum::Text("CREATE INDEX t_expr ON public.t USING btree (((aa + 1))) WHERE (aa > 1)".into())]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT with_check FROM pg_policies WHERE policyname = 'p'"),
+        [[Datum::Text("(aa < 100)".into())]]
+    );
+    let using = rows(&mut s, "SELECT qual FROM pg_policies WHERE policyname = 'p'");
+    assert!(matches!(&using[0][0], Datum::Text(q) if q.contains("(aa > 0)") && q.contains("u.k")), "{using:?}");
+}
+
+#[test]
+fn policy_sublink_rewrite_survives_from_inside_the_table_name() {
+    let (_db, mut s) = renamed();
+    execute(&mut s, "CREATE TABLE \"a FROM b\"(id int)");
+    execute(&mut s, "CREATE TABLE other(k int)");
+    execute(&mut s, "CREATE POLICY p ON \"a FROM b\" USING (id > 0 AND EXISTS (SELECT 1 FROM other WHERE other.k = \"a FROM b\".id))");
+    execute(&mut s, "ALTER TABLE other RENAME TO other2");
+    let qual = rows(&mut s, "SELECT qual FROM pg_policies WHERE policyname = 'p'");
+    let Datum::Text(qual) = &qual[0][0] else { panic!("expected policy text") };
+    assert!(qual.contains("other2") && qual.contains("id > 0"), "{qual}");
+    assert!(!qual.contains("FROM \"a"), "{qual}");
+    execute(&mut s, "INSERT INTO \"a FROM b\" VALUES (1)");
+}
+
+#[test]
+fn domain_check_survives_a_function_rename() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION pos(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0'");
+    execute(&mut s, "CREATE DOMAIN d AS int CHECK (pos(VALUE))");
+    execute(&mut s, "ALTER FUNCTION pos(int) RENAME TO positive");
+    execute(&mut s, "CREATE TABLE t(a d)");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'd_check'"),
+        [[Datum::Text("CHECK (positive(VALUE))".into())]]
+    );
+}
+
+#[test]
 fn column_rename_keeps_create_table_check_usable() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

@@ -52,6 +52,16 @@ pub struct AggSpec {
     pub result_type: TypeId,
     /// Evaluated direct arguments of ordered-set aggregates (`percentile_cont(0.5)` → `[0.5]`), else empty.
     pub direct_args: Vec<Datum>,
+    /// Direction and NULLS placement of each WITHIN GROUP sort column (hypothetical-set aggregates),
+    /// one entry per sort column; empty for every other aggregate.
+    pub sort_orders: Vec<SortOrder>,
+}
+
+/// Sort direction and NULLS placement of one sort column (`AggSpec::sort_orders`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
 }
 
 /// Instantiate a fresh state for `spec.agg_oid`.
@@ -62,6 +72,9 @@ pub fn make_aggregate(spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>
     let agg = catalog_data::builtin_aggregate(spec.agg_oid).ok_or_else(|| {
         PgError::new(SqlState::UNDEFINED_FUNCTION, format!("aggregate with OID {} does not exist", spec.agg_oid))
     })?;
+    if agg.oid == 2901 {
+        return Ok(Box::new(crate::xml::funcs::XmlAgg::default()));
+    }
     match agg.module {
         ImplModule::AggBasic => basic::make(agg, spec, ctx),
         ImplModule::AggCollect => collect::make(agg, spec, ctx),

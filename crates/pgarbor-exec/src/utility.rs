@@ -18,9 +18,13 @@
 //!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
 //!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
-use pgarbor_catalog::model::{acl_mode, IndexMethod, RelKind};
+use std::collections::HashSet;
+use std::ops::Bound;
+
+use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, Persistence, RelKind};
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
+use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
@@ -34,6 +38,7 @@ use crate::perm;
 use crate::result::ExecResult;
 use crate::rowstore;
 use crate::runtime::{Executor, Runtime};
+use crate::txn::ExecTxn;
 use crate::tabledesc;
 
 pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
@@ -61,8 +66,89 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
+        if l.recursive.contains(&oid) {
+            lock_descendants(cx, oid, core_mode, policy)?;
+        }
+        lock_view_sources(cx, oid, l, core_mode, policy, mask)?;
     }
     Ok(ExecResult::command("LOCK TABLE"))
+}
+
+/// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
+fn lock_view_sources(cx: &mut ExecContext, root: Oid, l: &BoundLock, mode: CoreLockMode, policy: WaitPolicy, mask: u32) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snap = env.snapshot();
+    let mut pending = vec![root];
+    let mut seen = vec![];
+    while let Some(oid) = pending.pop() {
+        let Some(parent) = snap.relation(oid) else { continue };
+        let Some(view) = parent.view.as_ref() else { continue };
+        let check_as = if parent.options.iter().any(|o| o == "security_invoker=true") {
+            env.current_user()
+        } else {
+            parent.owner
+        };
+        for dep in &view.query.depends_on {
+            let Some(rel) = snap.relation(dep.oid).filter(|_| dep.class == ObjClass::Relation) else { continue };
+            if !lockable_kind(&rel.kind) || seen.contains(&(rel.oid, check_as)) {
+                continue;
+            }
+            seen.push((rel.oid, check_as));
+            perm::require_relation_privilege_as(&cx.se, rel.oid, mask, &[], Some(check_as))?;
+            pending.push(rel.oid);
+            cx.check_interrupts()?;
+            if !cx.txn.lock_relation(rel.oid, mode, policy)? {
+                return Err(error::relation_lock_not_available(&rel.name));
+            }
+            if l.recursive.contains(&rel.oid) {
+                lock_descendants(cx, rel.oid, mode, policy)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// PG `LockTableRecurse`: lock the inheritance descendants of `root`, which is locked. They are read
+/// from the latest catalog, not the statement's: a child can have been committed while this statement
+/// waited. Read again until it shows no new one, since the same can happen under a child.
+fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy) -> Result<()> {
+    let mut locked = HashSet::new();
+    loop {
+        let snap = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+        let held = locked.len();
+        let mut pending = snap.inheritance_children(root);
+        let mut seen = HashSet::new();
+        while let Some(child) = pending.pop() {
+            if !seen.insert(child) {
+                continue;
+            }
+            pending.extend(snap.inheritance_children(child));
+            if locked.insert(child) {
+                cx.check_interrupts()?;
+                if !cx.txn.lock_relation(child, mode, policy)? {
+                    let name = snap.relation(child).map_or_else(|| child.to_string(), |r| r.name.clone());
+                    return Err(error::relation_lock_not_available(&name));
+                }
+            }
+        }
+        if locked.len() == held {
+            return Ok(());
+        }
+    }
+}
+
+/// The latest committed data merged with the transaction's writes, whatever its snapshot is.
+struct LatestKv<'a>(&'a dyn ExecTxn);
+
+impl KvRead for LatestKv<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let at = Bound::Included(key);
+        Ok(self.0.latest_scan_vec(at, at, 1)?.pop().map(|(_, value)| value))
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        Ok(Box::new(self.0.latest_scan_vec(lower, upper, usize::MAX)?.into_iter().map(Ok)))
+    }
 }
 
 /// `DO` (PG `ExecuteDoStmt`): run the block with the PL/pgSQL interpreter. Transaction control is
@@ -162,14 +248,24 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
 }
 
-pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
+pub fn exec_maintenance(
+    cx: &mut ExecContext,
+    kind: MaintenanceKind,
+    targets: &[Oid],
+) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Cluster => cluster(cx, targets),
+        MaintenanceKind::Cluster => {
+            for &oid in targets {
+                crate::rel_locks::lock_relation(cx, oid, CoreLockMode::AccessExclusive)?;
+            }
+            cluster(cx, targets)
+        }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => reindex(cx, targets),
+        MaintenanceKind::Reindex => reindex(cx, targets, false),
+        MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
     }
 }
 
@@ -437,7 +533,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap.
-fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     let mut rt = Runtime::default();
@@ -448,8 +544,26 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
             return Err(error::relation_lock_not_available(&item.name));
         }
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
+        // PG rebuilds a temporary relation's indexes the ordinary way even under CONCURRENTLY.
+        let snap = ex.se().env.snapshot();
+        let rel = snap.relation(item.table).ok_or_else(|| error::relation_vanished(item.table))?;
+        let concurrently = concurrently && rel.persistence != Persistence::Temp;
         for &index_oid in &item.indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
+            if concurrently && !idx.exclusion.is_empty() {
+                if targets.contains(&index_oid) {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "concurrent index creation for exclusion constraints is not supported",
+                    ));
+                }
+                let message = format!(
+                    "cannot reindex exclusion constraint index \"{}.{}\" concurrently, skipping",
+                    td.schema, idx.name
+                );
+                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
+                continue;
+            }
             rowstore::delete_relation_data(&mut ex, index_oid)?;
             index_maint::build_index(&mut ex, &td, idx)?;
         }
@@ -552,7 +666,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        let stmt = BoundLock { tables: vec![999_999], mode: LockMode::AccessShare, nowait: false };
+        let stmt = BoundLock { tables: vec![999_999], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: false };
         assert!(exec_lock(&mut cx, &stmt).is_err());
     }
 
@@ -566,7 +680,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // pg_class is OID 1259 and readable by everyone.
-        let stmt = BoundLock { tables: vec![1259], mode: LockMode::AccessShare, nowait: true };
+        let stmt = BoundLock { tables: vec![1259], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: true };
         assert_eq!(exec_lock(&mut cx, &stmt).unwrap().tag(), "LOCK TABLE");
     }
 

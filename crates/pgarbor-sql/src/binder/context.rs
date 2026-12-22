@@ -42,6 +42,9 @@ pub struct BindContext<'a> {
     /// is the type of `$i+1`; OID 0 (or `unknown`) = infer. May be shorter than the number of
     /// parameters the statement uses. `PREPARE name (t1, t2)` fills this too.
     pub declared_params: Vec<TypeId>,
+    /// Session `transform_null_equals`: `expr = NULL` (a bare NULL literal on either side of `=`)
+    /// binds as `expr IS NULL`. Sites without a session pass `false`.
+    pub transform_null_equals: bool,
 }
 
 /// Result of binding one statement.
@@ -54,6 +57,9 @@ pub struct BindOutput {
     pub param_types: Vec<TypeId>,
     /// NOTICE-severity diagnostics raised during binding (identifier truncation, ...), in order.
     pub notices: Vec<PgError>,
+    /// Every view the statement reads, nested ones included. Views are expanded here and have no
+    /// scan of their own, so the session takes their ACCESS SHARE locks from this list.
+    pub views: Vec<Oid>,
 }
 
 /// An already-bound argument together with the source position of the AST node it came from, so
@@ -210,6 +216,10 @@ pub struct Binder<'a> {
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
     pub storing_definition: bool,
+    /// See [`BindOutput::views`].
+    pub views: Vec<Oid>,
+    /// Relations named in FROM without `ONLY`: their inheritance children are read too.
+    pub inherited: Vec<Oid>,
     /// Set when a view statement was retargeted at its base table and the view's `DO ALSO` rules
     /// still have to fire (`rule_rewrite`).
     pub also_view: Option<Oid>,
@@ -261,6 +271,8 @@ impl<'a> Binder<'a> {
             agg_depth: 0,
             expanding_views: Vec::new(),
             storing_definition: false,
+            views: Vec::new(),
+            inherited: Vec::new(),
             also_view: None,
             plain_view: None,
             deps: Vec::new(),

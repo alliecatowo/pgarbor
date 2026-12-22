@@ -85,7 +85,9 @@ impl Interp {
         let mut evaluated = Vec::new();
         for (k, v) in values.into_iter().enumerate() {
             let text = v.unwrap_or_default();
-            let (val, t) = self.eval_expr(cx, &PlSql { text, offset: 0 }, None)?;
+            // Each argument of each OPEN is its own statement.
+            let offset = args.map_or(0, |a| a.offset) + k;
+            let (val, t) = self.eval_expr(cx, &PlSql { text, offset }, None)?;
             evaluated.push((decl.args[k].0.clone(), decl.args[k].1, val, t));
         }
         // PG resolves the query when the cursor is declared: later declarations stay invisible.
@@ -107,7 +109,7 @@ impl Interp {
                 let i = self.declare_var(cx, &n, ty, Datum::Null)?;
                 self.assign_var(cx, i, val, t)?;
             }
-            self.run_sql(cx, &decl.query.text, &|_| Ok(()))
+            self.run_sql(cx, &decl.query.text, decl.query.offset, &|_| Ok(()))
         })();
         self.pop_scope();
         {
@@ -256,15 +258,15 @@ impl Interp {
     }
 }
 
-/// `SCROLL` cursors cannot use FOR UPDATE / FOR SHARE (0A000).
+/// `SCROLL` cursors cannot use FOR UPDATE / FOR SHARE (0A000). PL/pgSQL reports every row-lock
+/// strength under one message, raised by the executing SQL statement (`SQL statement "..."` context).
 fn check_scroll_for_update(scroll: Option<bool>, text: &str) -> Result<()> {
     if scroll == Some(true) {
         let l = text.to_ascii_lowercase();
-        for kw in ["for update", "for no key update", "for share", "for key share"] {
-            if l.contains(kw) {
-                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("DECLARE SCROLL CURSOR ... {} is not supported", kw.to_ascii_uppercase()))
-                    .with_detail("Scrollable cursors must be READ ONLY."));
-            }
+        if ["for update", "for no key update", "for share", "for key share"].iter().any(|kw| l.contains(kw)) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported")
+                .with_detail("Scrollable cursors must be READ ONLY.")
+                .with_context_line(format!("SQL statement \"{}\"", text.trim())));
         }
     }
     Ok(())

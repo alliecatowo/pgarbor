@@ -46,6 +46,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
+    if is_depends_on_extension(tokens) {
+        return true;
+    }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "ACCESS") && at(2, "METHOD") {
         return true;
     }
@@ -95,6 +98,72 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     false
 }
 
+/// `ALTER ... DEPENDS ON EXTENSION`, for every object kind that has it.
+fn is_depends_on_extension(tokens: &[TokenWithSpan]) -> bool {
+    let words: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let at = |i: usize, w: &str| words.get(i).is_some_and(|t| is_word(*t, w));
+    let skip_name = |mut i: usize| {
+        if !matches!(words.get(i).map(|t| &t.token), Some(Token::Word(_))) {
+            return None;
+        }
+        i += 1;
+        while matches!(words.get(i).map(|t| &t.token), Some(Token::Period)) {
+            if !matches!(words.get(i + 1).map(|t| &t.token), Some(Token::Word(_))) {
+                return None;
+            }
+            i += 2;
+        }
+        Some(i)
+    };
+    if !at(0, "ALTER") {
+        return false;
+    }
+    let routine = at(1, "FUNCTION") || at(1, "PROCEDURE") || at(1, "ROUTINE");
+    let trigger = at(1, "TRIGGER");
+    let name = if at(1, "MATERIALIZED") && at(2, "VIEW") { 3 }
+        else if routine || trigger || at(1, "INDEX") { 2 }
+        else { return false };
+    let Some(mut i) = skip_name(name) else { return false };
+    if routine && matches!(words.get(i).map(|t| &t.token), Some(Token::LParen)) {
+        let mut depth = 1usize;
+        i += 1;
+        while let Some(t) = words.get(i) {
+            i += 1;
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => { depth -= 1; if depth == 0 { break; } }
+                _ => {}
+            }
+        }
+        if depth != 0 { return false; }
+    }
+    if trigger {
+        if !at(i, "ON") { return false; }
+        let Some(after) = skip_name(i + 1) else { return false };
+        i = after;
+    }
+    if at(i, "NO") { i += 1; }
+    at(i, "DEPENDS") && at(i + 1, "ON") && at(i + 2, "EXTENSION")
+}
+
+fn parse_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    cx.expect_word("ALTER")?;
+    let object = if cx.word("TRIGGER") {
+        let name = cx.ident()?;
+        cx.expect_word("ON")?;
+        ObjectRef::Trigger { name, table: cx.object_name()? }
+    } else {
+        object_ref(cx)?
+    };
+    let no = cx.word("NO");
+    cx.expect_word("DEPENDS")?;
+    cx.expect_word("ON")?;
+    cx.expect_word("EXTENSION")?;
+    let extension = cx.ident()?;
+    cx.finish()?;
+    Ok(ExtStmt::DependsOnExtension { object, no, extension })
+}
+
 /// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
 fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
     alter_type_verb(tokens).is_some_and(|(_, verb, next)| {
@@ -133,6 +202,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let stmt = parse_statistics(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
+    }
+    if is_depends_on_extension(&cx.tokens) {
+        return parse_depends_on_extension(cx);
     }
     if at(0, "SECURITY") {
         return parse_security_label(cx);
