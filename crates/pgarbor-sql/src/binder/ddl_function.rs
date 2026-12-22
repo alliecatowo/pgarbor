@@ -1259,9 +1259,6 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             ));
         }
     };
-    if resolved.nvariadic > 0 {
-        return Err(unsupported("CALL with a VARIADIC parameter"));
-    }
     let target = env
         .snapshot()
         .function(resolved.oid)
@@ -1278,6 +1275,26 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         .collect();
     let mut in_exprs: Vec<BoundExpr> = Vec::with_capacity(in_decl.len());
     for (p, decl) in in_decl.iter().enumerate() {
+        if resolved.nvariadic > 0 && p + 1 == in_decl.len() {
+            // Expanded VARIADIC call: the trailing arguments become the elements of the variadic array,
+            // packed the way a function call packs them (binder `expr_func`).
+            let nvariadic = resolved.nvariadic;
+            let elem = resolved
+                .coerce_to
+                .get(p)
+                .copied()
+                .ok_or_else(|| PgError::internal("CALL: variadic element type missing"))?;
+            let mut elements: Vec<BoundExpr> = Vec::with_capacity(nvariadic);
+            for j in p..p + nvariadic {
+                let arg = kept.get(j).ok_or_else(|| PgError::internal("CALL: variadic argument missing"))?;
+                elements.push(coerce_strict(b, arg, TypeId::of(elem), CastContext::Implicit, CoercionForm::Implicit)?);
+            }
+            let arr = pgarbor_types::registry::array_type_of(env, elem)
+                .ok_or_else(|| PgError::internal("CALL: no array type for the variadic element type"))?;
+            let arr_expr = crate::ir::ArrayExpr { elements, elem_type: elem, multidims: false };
+            in_exprs.push(BoundExpr::new(crate::ir::ExprKind::Array(Box::new(arr_expr)), TypeId::of(arr)));
+            continue;
+        }
         let idx = resolved.arg_order.get(p).copied().unwrap_or(usize::MAX);
         if idx != usize::MAX && idx < kept.len() {
             let ty = resolved.coerce_to.get(idx).copied().unwrap_or(decl.type_oid);
