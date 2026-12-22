@@ -453,7 +453,7 @@ pub fn cross_database(qualified: &str, pos: Option<u32>) -> PgError {
     at(
         PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("cross-database references are not implemented: \"{qualified}\""),
+            format!("cross-database references are not implemented: {qualified}"),
         ),
         pos,
     )

@@ -146,19 +146,6 @@ fn check_password(p: &str) -> Result<Option<String>> {
     Ok(Some(p.to_string()))
 }
 
-/// PG 18 `CreateRole`/`AlterRole`: a stored MD5 verifier raises the deprecation WARNING (01P01).
-fn md5_password_warning(p: &str) -> Option<PgError> {
-    if !p.starts_with("md5") {
-        return None;
-    }
-    Some(
-        PgError::new(SqlState(*b"01P01"), "setting an MD5-encrypted password")
-            .with_severity(Severity::Warning)
-            .with_detail("MD5 password support is deprecated and will be removed in a future release of PostgreSQL.")
-            .with_hint("Refer to the PostgreSQL documentation for details about migrating to another password type."),
-    )
-}
-
 fn empty_password_notice() -> PgError {
     notice_msg(SqlState::SUCCESSFUL_COMPLETION, "empty string is not a valid password, clearing password".to_string())
 }
@@ -575,9 +562,6 @@ impl<'a> CatalogTxn<'a> {
             if password.is_none() {
                 self.notice(empty_password_notice());
             }
-            if let Some(w) = md5_password_warning(p) {
-                self.notice(w);
-            }
         }
 
         let oid = self.new_oid()?;
@@ -698,9 +682,6 @@ impl<'a> CatalogTxn<'a> {
                 let v = check_password(p)?;
                 if v.is_none() {
                     self.notice(empty_password_notice());
-                }
-                if let Some(w) = md5_password_warning(p) {
-                    self.notice(w);
                 }
                 Some(v)
             }

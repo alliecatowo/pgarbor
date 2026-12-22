@@ -1070,9 +1070,7 @@ fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
 /// at execution time, without a position.
 fn creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
     let ns = b.env.creation_namespace_for(qn.schema.as_deref(), &qn.name).map_err(|e| diag::with_position(e, qn.pos))?;
-    // The create-permission check (42501, including pg_catalog) is raised by PG's namespace.c without
-    // a parser location, so it carries no position.
-    b.env.check_schema_create(ns)?;
+    b.env.check_schema_create(ns).map_err(|e| diag::with_position(e, qn.pos))?;
     Ok(ns)
 }
 

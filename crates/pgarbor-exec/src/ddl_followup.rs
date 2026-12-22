@@ -32,7 +32,7 @@
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
 use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
-use pgarbor_catalog::{FollowUp, StoredExpr};
+use pgarbor_catalog::{FollowUp, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::ir::BoundExpr;
@@ -319,6 +319,7 @@ fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExp
         (None, Some(identity)) => {
             let qn = se.env.qualified_class_name(identity.sequence)?;
             StoredExpr::new(format!("nextval('{}'::regclass)", qn.replace('\'', "''")))
+                .with_deps(vec![ObjectAddress::relation(identity.sequence)])
         }
         (None, None) => return Ok(None),
     };
