@@ -20,7 +20,7 @@
 //! | `pg_lock_status()` (SRF) | `LockRow` records |
 //! | `pg_cursor()` (SRF), `pg_prepared_statement()` (SRF) | `CursorRow` / `PreparedStatementRow` records |
 //! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the `plpgsql` row(s) as in `vrel::pg_builtin` |
-//! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
+//! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
 use crate::acl::RoleGraph;
@@ -206,17 +206,6 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pgarbor_table_at" => table_at(ctx, args),
         "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
-        "pg_timezone_names" => Ok(crate::vrel::runtime::timezone_names(ctx.session)?
-            .into_iter()
-            .map(|(name, abbrev, utc_offset, is_dst)| {
-                Datum::Record(vec![
-                    Datum::Text(name.to_string()),
-                    Datum::Text(abbrev),
-                    Datum::Interval(utc_offset),
-                    Datum::Bool(is_dst),
-                ])
-            })
-            .collect()),
         "pg_available_extensions" => extension_records(ctx, false),
         "pg_available_extension_versions" => extension_records(ctx, true),
         "pg_get_loaded_modules"
@@ -227,6 +216,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         | "pg_get_wait_events"
         | "pg_timezone_abbrevs_abbrevs"
         | "pg_timezone_abbrevs_zone"
+        | "pg_timezone_names"
         | "pg_get_replication_slots"
         | "pg_get_publication_tables"
         | "pg_get_multixact_members"

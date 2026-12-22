@@ -21,6 +21,7 @@ pub static UNSUPPORTED_RELATIONS: &[UnsupportedRelation] = &[
     UnsupportedRelation(relid::PG_STAT_SLRU),
     UnsupportedRelation(relid::PG_STAT_WAL),
     UnsupportedRelation(relid::PG_TIMEZONE_ABBREVS),
+    UnsupportedRelation(relid::PG_TIMEZONE_NAMES),
     UnsupportedRelation(relid::PG_WAIT_EVENTS),
 ];
 
@@ -45,5 +46,6 @@ pub static UNSUPPORTED_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_STAT_SLRU, "pg_catalog.pg_stat_slru", "SLRU statistics are not collected"),
     (relid::PG_STAT_WAL, "pg_catalog.pg_stat_wal", "WAL statistics are not collected"),
     (relid::PG_TIMEZONE_ABBREVS, "pg_catalog.pg_timezone_abbrevs", "timezone abbreviation table not wired (pgarbor-types timezone data)"),
+    (relid::PG_TIMEZONE_NAMES, "pg_catalog.pg_timezone_names", "timezone name table not wired (pgarbor-types timezone data)"),
     (relid::PG_WAIT_EVENTS, "pg_catalog.pg_wait_events", "wait event catalog is not materialized"),
 ];
