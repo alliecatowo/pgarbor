@@ -55,6 +55,7 @@ impl BoundExpr {
             ExprKind::JsonTable(e) => e.visit(f),
             ExprKind::IsJson(e) => f(&e.arg),
             ExprKind::JsonCtor(e) => e.args.iter().for_each(f),
+            ExprKind::Xml(e) => e.args.iter().for_each(f),
             ExprKind::NullIf(e) => {
                 f(&e.left);
                 f(&e.right);
@@ -169,6 +170,7 @@ impl BoundExpr {
             ExprKind::JsonTable(e) => e.visit_mut(f),
             ExprKind::IsJson(e) => f(&mut e.arg),
             ExprKind::JsonCtor(e) => e.args.iter_mut().for_each(f),
+            ExprKind::Xml(e) => e.args.iter_mut().for_each(f),
             ExprKind::NullIf(e) => {
                 f(&mut e.left);
                 f(&mut e.right);
@@ -339,6 +341,10 @@ impl BoundExpr {
             ExprKind::JsonCtor(mut e) => {
                 e.args = map_vec(std::mem::take(&mut e.args), f)?;
                 ExprKind::JsonCtor(e)
+            }
+            ExprKind::Xml(mut e) => {
+                e.args = map_vec(std::mem::take(&mut e.args), f)?;
+                ExprKind::Xml(e)
             }
             ExprKind::NullIf(mut e) => {
                 e.left = map_one(std::mem::replace(&mut e.left, placeholder()), f)?;
