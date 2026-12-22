@@ -212,12 +212,12 @@ pub fn bind_grant_role_extra(
     options: &[(Ident, bool)],
     grantor: Option<&Ident>,
 ) -> Result<BoundStatement> {
-    let (mut admin_option, mut inherit_option, mut set_option) = (false, None, true);
+    let (mut admin_option, mut inherit_option, mut set_option) = (None, None, None);
     for (name, value) in options {
         match name.value.to_ascii_lowercase().as_str() {
-            "admin" => admin_option = *value,
+            "admin" => admin_option = Some(*value),
             "inherit" => inherit_option = Some(*value),
-            "set" => set_option = *value,
+            "set" => set_option = Some(*value),
             _ => return Err(unrecognized_role_option(b, name)),
         }
     }
@@ -271,7 +271,7 @@ pub fn bind_revoke_role_extra(
     for r in roles {
         let role = role_from_ident(b, r)?;
         for &member in &members {
-            specs.push(MembershipSpec { role, member, grantor, admin_option: false, inherit_option: None, set_option: true });
+            specs.push(MembershipSpec { role, member, grantor, admin_option: None, inherit_option: None, set_option: None });
         }
     }
     Ok(BoundStatement::RevokeRole { specs, admin_option_only, cascade })
@@ -279,7 +279,9 @@ pub fn bind_revoke_role_extra(
 
 /// 42601 `unrecognized role option "x"` at the option name.
 fn unrecognized_role_option(b: &Binder, name: &Ident) -> PgError {
-    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("unrecognized role option \"{}\"", name.value));
+    // Unquoted names are folded to lower case by the lexer, as PG's defname is.
+    let shown = if name.quote_style.is_some() { name.value.clone() } else { name.value.to_ascii_lowercase() };
+    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("unrecognized role option \"{shown}\""));
     if let Some(p) = b.pos_span(name.span) {
         e = e.with_position(p);
     }

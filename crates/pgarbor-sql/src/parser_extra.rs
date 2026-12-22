@@ -1624,7 +1624,9 @@ fn role_options(cx: &mut Cx<'_>, create: bool) -> Result<Vec<RoleOptionItem>> {
                     // SYSID is a PostgreSQL keyword that sqlparser does not list.
                     let pg_keyword = word == "sysid";
                     if w.quote_style.is_some() || (w.keyword == Keyword::NoKeyword && !pg_keyword) {
-                        let e = PgError::syntax(format!("unrecognized role option \"{}\"", w.value), None);
+                        // An unquoted name is folded to lower case by the lexer (PG `downcase_identifier`).
+                        let shown = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+                        let e = PgError::syntax(format!("unrecognized role option \"{shown}\""), None);
                         return Err(diag::with_position(e, pos));
                     }
                     return Err(cx.fail_at(&t));
