@@ -376,6 +376,11 @@ pub fn canonical_name(name: &str) -> Option<&'static str> {
     position(name).map(|i| index::ZONES[i].0)
 }
 
+/// Every zone name of the embedded tzdata snapshot.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    index::ZONES.iter().map(|z| z.0)
+}
+
 /// The rules of a named zone.
 pub fn zone(name: &str) -> Option<&'static Zone> {
     static CACHE: [OnceLock<Option<Zone>>; index::ZONES.len()] = [const { OnceLock::new() }; index::ZONES.len()];
