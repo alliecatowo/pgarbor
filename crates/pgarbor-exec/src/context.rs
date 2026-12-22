@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -119,6 +119,12 @@ pub trait EngineServices {
         Ok(Vec::new())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
+        Ok(Vec::new())
+    }
+    fn current_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
