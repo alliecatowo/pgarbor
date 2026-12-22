@@ -84,6 +84,7 @@ struct ModifyTableOp {
 pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
     let oid = n.target.table.oid;
+    let as_user = n.target.table.check_as;
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
         ModifyOp::Insert => {
             let spec = n
@@ -106,13 +107,13 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
                 match &a.kind {
                     MergePlanActionKind::Update(u) => {
                         let cols: Vec<i16> = u.assignments.iter().map(|(attnum, _)| *attnum).collect();
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::UPDATE, &cols)?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &cols, as_user)?;
                     }
                     MergePlanActionKind::Insert { spec, .. } => {
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::INSERT, &spec.columns)?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::INSERT, &spec.columns, as_user)?;
                     }
                     MergePlanActionKind::Delete => {
-                        perm::require_relation_privilege(&b.cx.se, oid, acl_mode::DELETE, &[])?;
+                        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::DELETE, &[], as_user)?;
                     }
                     MergePlanActionKind::DoNothing => {}
                 }
@@ -124,13 +125,13 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         return Err(PgError::internal("UPDATE/DELETE ModifyTable without a rowid slot"));
     }
     if mode != 0 {
-        perm::require_relation_privilege(&b.cx.se, oid, mode, &columns)?;
+        perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
     }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
                 let assigned: Vec<i16> = assignments.iter().map(|(attnum, _)| *attnum).collect();
-                perm::require_relation_privilege(&b.cx.se, oid, acl_mode::UPDATE, &assigned)?;
+                perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &assigned, as_user)?;
             }
         }
     }
@@ -535,6 +536,7 @@ mod tests {
 
     fn seq_scan(filter: Option<BoundExpr>, with_rowid: bool) -> PlanNode {
         let table = TableRef {
+            check_as: None,
             oid: 16400,
             schema: "public".to_string(),
             name: "t".to_string(),

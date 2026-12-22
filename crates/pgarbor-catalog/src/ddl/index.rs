@@ -219,6 +219,14 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// The default operator class of `type_oid` for `method`; btree also searches user classes.
+    pub(crate) fn default_key_opclass(&mut self, env: &CatalogEnv, type_oid: Oid, method: IndexMethod) -> Result<Option<Oid>> {
+        match method {
+            IndexMethod::Btree => self.default_btree_opclass(type_oid),
+            _ => Ok(crate::index_am::default_opclass(env, type_oid, method)),
+        }
+    }
+
     /// The default btree operator class OID for `type_oid` (domain -> base type, enum -> `enum_ops`,
     /// arrays -> `array_ops`, composite -> `record_ops`), or None. Reads `builtin::OPCLASSES`.
     // CONTRACT

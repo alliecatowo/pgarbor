@@ -341,7 +341,7 @@ impl RowSource for SeqScanSource {
 }
 
 pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
@@ -597,7 +597,7 @@ impl RowSource for IndexScanSource {
 }
 
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();
@@ -731,7 +731,7 @@ impl RowSource for VirtualScanSource {
 pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
-        perm::require_sequence_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT)?;
+        perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;
     }
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,

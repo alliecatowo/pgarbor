@@ -187,6 +187,8 @@ pub struct Binder<'a> {
     pub notices: Vec<PgError>,
     /// `$n` types (declared + inferred).
     pub params: ParamTable,
+    /// Set while binding rule text: relation privileges are checked as this role.
+    pub check_as: Option<pgarbor_common::Oid>,
     /// Query scopes being bound, outermost first; `scopes.last()` is the innermost (`levels_up == 0`).
     pub scopes: Vec<QueryScope>,
     /// (Scope index, namespace index) pairs hidden solely by a non-LATERAL derived table.
@@ -226,6 +228,7 @@ impl<'a> Binder<'a> {
     /// New state for one statement.
     pub fn new(ctx: &'a BindContext<'a>, src: &'a SourceMap) -> Binder<'a> {
         Binder {
+            check_as: None,
             ctx,
             env: ctx.env,
             src,

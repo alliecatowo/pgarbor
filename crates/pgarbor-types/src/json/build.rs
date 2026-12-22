@@ -646,6 +646,11 @@ pub fn sql_json_constructor(
         let mut seen = std::collections::HashSet::new();
         for (p, kv) in args.chunks_exact(2).enumerate() {
             let [k, v] = kv else { continue };
+            // `json_build_object_worker` drops an absent value before it looks at the key, unless keys
+            // must be unique; the jsonb builder checks the key first.
+            if absent && !unique && !jsonb && v.is_null() {
+                continue;
+            }
             if k.is_null() {
                 return Err(if jsonb {
                     PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("argument {}: key must not be null", 2 * p + 1))
@@ -1394,6 +1399,18 @@ mod tests {
 
     fn text(s: &str) -> Datum {
         Datum::Text(s.to_string())
+    }
+
+    #[test]
+    fn absent_on_null_drops_a_null_keyed_pair_only_for_plain_json() {
+        let call = |unique, jsonb| {
+            with_ctx(&[TypeId::TEXT, TypeId::TEXT], |ctx| {
+                sql_json_constructor(&[Datum::Null, Datum::Null], ctx, true, true, unique, jsonb)
+            })
+        };
+        assert_eq!(call(false, false).expect("dropped pair"), Datum::Json("{}".to_string()));
+        assert_eq!(call(true, false).expect_err("unique keys").sqlstate.code(), "22004");
+        assert_eq!(call(false, true).expect_err("jsonb").sqlstate.code(), "22023");
     }
 
     #[test]
