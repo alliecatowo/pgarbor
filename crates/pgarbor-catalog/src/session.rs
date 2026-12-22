@@ -122,6 +122,22 @@ pub struct CursorRow {
     pub creation_time: i64,
 }
 
+/// One `pgarbor_branches()` row (active branches only).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct BranchRow {
+    pub name: String,
+    /// Name of the branch this one was forked from; `None` for the first branch.
+    pub parent: Option<String>,
+    /// timestamptz µs.
+    pub created: i64,
+    /// Commit sequence at which the branch was forked; `None` when it has no parent.
+    pub fork_point: Option<i64>,
+    /// Bytes of every page reachable from the branch, shared pages included.
+    pub size_bytes: i64,
+    pub is_default: bool,
+}
+
 /// Mutable state of a sequence (`SELECT * FROM seq`, `pg_sequences.last_value`,
 /// `pg_sequence_last_value`).
 // CONTRACT
@@ -180,6 +196,14 @@ pub trait SessionInfo {
     }
     /// This session's open cursors.
     fn cursors(&self) -> Result<Vec<CursorRow>> {
+        Ok(Vec::new())
+    }
+    /// Name of the branch this session is on, `None` when the session has no database behind it.
+    fn current_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Active branches in name order.
+    fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
     }
     /// Transaction start (timestamptz µs), for `now`/`today` input in `pg_input_*`. `None` when no
