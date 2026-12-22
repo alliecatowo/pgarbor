@@ -845,8 +845,12 @@ mod tests {
 
     #[test]
     fn entry_value_roundtrips_rowid() -> Result<()> {
-        for n in [0u64, 1, 255, 1 << 40, u64::MAX] {
+        // The top bit is the mark of a built entry, so rowids stay below it.
+        for n in [0u64, 1, 255, 1 << 40, u64::MAX >> 1] {
             assert_eq!(rowid_of_entry_value(&entry_value(n))?, n);
+            let mut built = entry_value(n);
+            mark_built(&mut built);
+            assert_eq!(rowid_of_entry_value(&built)?, n);
         }
         assert!(rowid_of_entry_value(&[1, 2, 3]).is_err());
         Ok(())
