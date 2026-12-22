@@ -105,6 +105,8 @@ pub struct Interp {
     pub local_portals: Vec<String>,
     /// Counter for `<unnamed portal N>` names.
     pub portal_seq: u32,
+    /// Variables referenced by the last static statement bound, for `print_strict_params`.
+    pub last_refs: Vec<(String, TypeId, Datum)>,
 }
 
 thread_local! {
@@ -137,6 +139,7 @@ impl Interp {
             vars: Rc::new(RefCell::new(Vec::new())),
             scopes: Rc::new(RefCell::new(Vec::new())),
             param_slots: Vec::new(),
+            last_refs: Vec::new(),
             out_vars: Vec::new(),
             found_var: 0,
             ret_type: TypeId::of(oids::VOID),

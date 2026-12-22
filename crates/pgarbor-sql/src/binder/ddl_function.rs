@@ -897,8 +897,8 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         check_plpgsql_compile(src, text, &names)?;
     // The real parser has the last word (EXIT / CONTINUE label rules and whatever the scans above miss).
     let parsed = crate::plpgsql::parse_body(text);
-    if let Ok(f) = &parsed {
-        check_plpgsql_type_anchors(b, &f.block, &names)?;
+    if let Ok(parsed_fn) = &parsed {
+        check_plpgsql_type_anchors(b, &parsed_fn.block, &names, &f.name)?;
     }
     if let Err(pe) = parsed {
         let mut err = pe.error;
@@ -908,6 +908,10 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
         if let Some(off) = pe.offset {
             let idx = text.get(..off.min(text.len())).map_or(0, |s| s.chars().count());
             err.position = src.position(idx);
+        } else {
+            // A compile error without a cursor (PG `plpgsql_error_callback`): CONTEXT names the line.
+            let line = text.get(..pe.near.min(text.len())).map_or(1, |s| s.matches('\n').count() + 1);
+            err = err.with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line {line}", f.name));
         }
         return Err(err);
     }
@@ -1016,12 +1020,12 @@ fn check_plpgsql_compile(src: &BodySource, text: &str, names: &[&str]) -> Result
 /// `table.column%TYPE` anchors of a block's declarations must name an existing column (the compile of
 /// PG's validator resolves them): 42703 `column "c" of relation "t" does not exist`. Anchors whose
 /// first name is a variable or parameter, or that do not name a relation, are left to run time.
-fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, params: &[&str]) -> Result<()> {
+fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, params: &[&str], fname: &str) -> Result<()> {
     use crate::plpgsql::{PlDecl, PlType};
     let mut declared: Vec<&str> = params.to_vec();
     for d in &block.decls {
         match d {
-            PlDecl::Var { name, ty: PlType::VarType { name: path, .. }, .. } => {
+            PlDecl::Var { name, ty: PlType::VarType { name: path, .. }, line, .. } => {
                 if path.len() >= 2 && !declared.contains(&path[0].as_str()) {
                     let (schema, table, column) = match path.as_slice() {
                         [t, c] => (None, t.as_str(), c.as_str()),
@@ -1034,7 +1038,8 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
                                 return Err(PgError::new(
                                     SqlState::UNDEFINED_COLUMN,
                                     format!("column \"{column}\" of relation \"{}\" does not exist", rel.name),
-                                ));
+                                )
+                                .with_context_line(format!("compilation of PL/pgSQL function \"{fname}\" near line {line}")));
                             }
                         }
                     }
@@ -1046,7 +1051,7 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
     }
     for st in &block.body {
         if let crate::plpgsql::PlStmtKind::Block(inner) = &st.kind {
-            check_plpgsql_type_anchors(b, inner, &declared)?;
+            check_plpgsql_type_anchors(b, inner, &declared, fname)?;
         }
     }
     Ok(())
