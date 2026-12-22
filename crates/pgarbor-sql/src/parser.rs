@@ -1186,6 +1186,112 @@ pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Name of the marker function that carries the `COLLATE` clause of `ALTER COLUMN ... TYPE`.
+pub const ALTER_TYPE_COLLATE_MARKER: &str = "\0pgarbor type collate";
+
+/// `ALTER TABLE ... ALTER [COLUMN] c [SET DATA] TYPE t COLLATE name [USING e]`: sqlparser has no
+/// place for the collation, so it moves into `USING "<marker>"(name [, e])`, which
+/// `binder::ddl_alter` unwraps.
+fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let kind = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
+        return toks;
+    }
+    // The end of the action holding position `k`: a comma or semicolon outside parentheses and
+    // brackets, or `stop`.
+    let action_end = |mut k: usize, stop: Option<&str>| {
+        let mut depth = 0i32;
+        while let Some(t) = kind(k) {
+            match t {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth -= 1,
+                Token::Comma | Token::SemiColon if depth == 0 => break,
+                _ if depth == 0 && stop.is_some() && word(k).as_deref() == stop => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        k
+    };
+    // Raw token ranges to drop and raw positions to insert tokens before.
+    let mut drop: Vec<(usize, usize)> = Vec::new();
+    let mut insert: Vec<(usize, Vec<Token>)> = Vec::new();
+    let mut k = 2;
+    while k < sig.len() {
+        if word(k).as_deref() != Some("ALTER") {
+            k += 1;
+            continue;
+        }
+        let mut t = k + 1;
+        if word(t).as_deref() == Some("COLUMN") {
+            t += 1;
+        }
+        t += 1;
+        if word(t).as_deref() == Some("SET") && word(t + 1).as_deref() == Some("DATA") {
+            t += 2;
+        }
+        if word(t).as_deref() != Some("TYPE") {
+            k += 1;
+            continue;
+        }
+        let head_end = action_end(t + 1, Some("USING"));
+        let mut depth = 0i32;
+        let collate = (t + 1..head_end).find(|&c| {
+            match kind(c) {
+                Some(Token::LParen) => depth += 1,
+                Some(Token::RParen) => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && word(c).as_deref() == Some("COLLATE")
+        });
+        let end = action_end(t + 1, None);
+        if let Some(c) = collate.filter(|&c| c + 1 < head_end) {
+            let name: Vec<Token> = (c + 1..head_end).filter_map(|n| kind(n).cloned()).collect();
+            drop.push((sig[c], sig[head_end - 1]));
+            let space = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            let marker = Token::Word(Word {
+                value: ALTER_TYPE_COLLATE_MARKER.to_string(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            });
+            let mut open = vec![marker, Token::LParen];
+            open.extend(name);
+            let has_using = word(head_end).as_deref() == Some("USING") && head_end + 1 < end;
+            let at = sig.get(end).copied().unwrap_or_else(|| sig[end - 1] + 1);
+            if has_using {
+                open.push(Token::Comma);
+                open.insert(0, space);
+                insert.push((sig[head_end] + 1, open));
+                insert.push((at, vec![Token::RParen]));
+            } else {
+                open.splice(0..0, [space.clone(), Token::make_keyword("USING"), space]);
+                open.push(Token::RParen);
+                insert.push((at, open));
+            }
+        }
+        k = end.max(k + 1);
+    }
+    if insert.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 8);
+    for i in 0..=toks.len() {
+        let span = toks.get(i).or_else(|| toks.last()).map(|t| t.span).unwrap_or_else(Span::empty);
+        for (_, new) in insert.iter().filter(|(at, _)| *at == i) {
+            out.extend(new.iter().map(|t| TokenWithSpan::new(t.clone(), span)));
+        }
+        if let Some(t) = toks.get(i) {
+            if !drop.iter().any(|(a, b)| i >= *a && i <= *b) {
+                out.push(t.clone());
+            }
+        }
+    }
+    out
+}
+
 /// gram.y `CREATE ... RECURSIVE VIEW qualified_name '(' columnList ')' AS`: a recursive view written
 /// without its column list fails with a syntax error at the `AS` that follows the name.
 fn recursive_view_needs_columns(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
@@ -5717,6 +5823,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = set_schema_and_xml_option(&toks);
     let toks = notify_dollar_payload(&toks);
     let toks = table_storage_clauses(&toks)?;
+    let toks = alter_column_type_collation(toks);
     let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);
