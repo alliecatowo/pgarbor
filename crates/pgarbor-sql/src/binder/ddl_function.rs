@@ -39,7 +39,7 @@ use super::select::{bind_query, QueryCtx};
 use super::stored::{bind_ddl_expr, store_expr, table_expr_scope};
 use super::types::resolve_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
-use super::expr_func::{is_variadic_marker, variadic_call};
+use super::expr_func::{add_arg_name, is_variadic_marker, variadic_arg_name, variadic_call};
 use crate::diag;
 use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind, OutputColumn};
 use crate::plpgsql::{compile_body, Compile, Routine};
@@ -55,7 +55,7 @@ pub(super) const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
 
 /// The position of a `VARIADIC` argument. PG places `ARRAY[..]` at its keyword, which the parser's
 /// span of the constructor leaves out.
-fn variadic_pos(b: &Binder, e: &Expr) -> Option<u32> {
+pub(super) fn variadic_pos(b: &Binder, e: &Expr) -> Option<u32> {
     let pos = b.pos(e)?;
     if !matches!(e, Expr::Array(a) if a.named) {
         return Some(pos);
@@ -236,17 +236,21 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
     let mut seen_named = false;
     for a in list {
         if is_variadic_marker(a) {
-            // The VARIADIC marker is a positional argument that also sets the keyword flag.
+            // The VARIADIC marker also sets the keyword flag.
             let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
             | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(e), .. }) = a
             else {
                 return Err(unsupported("this CALL argument form"));
             };
-            if seen_named {
-                return Err(diag::syntax("positional argument cannot follow named argument", variadic_pos(b, e)));
-            }
+            let name = match variadic_arg_name(a) {
+                Some(id) => add_arg_name(b, &names, &id)?,
+                None if seen_named => {
+                    return Err(diag::syntax("positional argument cannot follow named argument", variadic_pos(b, e)));
+                }
+                None => None,
+            };
             args.push(bind_arg(b, e, ctx)?);
-            names.push(None);
+            names.push(name);
             continue;
         }
         match a {
@@ -260,9 +264,9 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. }
             | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
                 seen_named = true;
-                let n = b.ident(name);
+                let name = add_arg_name(b, &names, name)?;
                 args.push(bind_arg(b, e, ctx)?);
-                names.push(Some(n));
+                names.push(name);
             }
             _ => return Err(unsupported("this CALL argument form")),
         }

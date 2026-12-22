@@ -12,6 +12,7 @@ mod object_identity;
 mod routine_hooks;
 mod routine_utility_scope;
 mod plpgsql_compile;
+mod named_variadic_arguments;
 mod empty_select_list;
 mod plpgsql_cursor_listing;
 mod plpgsql_dynamic_call;

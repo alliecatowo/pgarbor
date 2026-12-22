@@ -3454,32 +3454,76 @@ fn bare_view_options(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 }
 
 /// Rewrite each `VARIADIC` keyword that starts a call argument (directly after `(` or `,`) into the
-/// marker argument [`VARIADIC_MARKER`]. Only statements other than `CREATE`/`ALTER`/`DROP` are
+/// marker argument [`VARIADIC_MARKER`]. The name of `VARIADIC name => expr` goes into the marker
+/// ([`variadic_name`]). Nothing may follow the argument (gram.y `func_application`). Only statements other than `CREATE`/`ALTER`/`DROP` are
 /// rewritten: there `VARIADIC` is an argument mode in a function signature, which sqlparser parses.
-fn mark_variadic_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
     let words: Vec<&str> = head.iter().map(String::as_str).collect();
     if is_function_header(&words) || matches!(words.as_slice(), ["ALTER" | "DROP", "FUNCTION" | "PROCEDURE" | "ROUTINE", ..]) {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     let mut out = Vec::with_capacity(toks.len());
     let mut prev: Option<&Token> = None;
-    for t in toks {
+    let mut named = None;
+    for (i, t) in toks.iter().enumerate() {
+        if named == Some(i) {
+            continue;
+        }
         if matches!(t.token, Token::Whitespace(_)) {
             out.push(t.clone());
             continue;
         }
         let starts_arg = matches!(prev, Some(Token::LParen | Token::Comma));
         if starts_arg && bare_word(&t.token).as_deref() == Some("VARIADIC") {
-            let word = Word { value: VARIADIC_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
-            out.push(TokenWithSpan::new(Token::Word(word), t.span));
-            out.push(TokenWithSpan::new(Token::RArrow, t.span));
+            if let Some(comma) = argument_end(toks, i + 1).filter(|&end| toks[end].token == Token::Comma) {
+                return Err(unexpected_token(toks, comma, src));
+            }
+            let name = next_significant(toks, i + 1).and_then(|n| match (&toks[n].token, next_significant(toks, n + 1)) {
+                (Token::Word(w), Some(arrow)) if toks[arrow].token == Token::RArrow => Some((n, w)),
+                _ => None,
+            });
+            match name {
+                // The arrow follows in the text.
+                Some((n, w)) => {
+                    let quote = if w.quote_style.is_some() { '"' } else { ' ' };
+                    out.push(marker_word(&format!("{VARIADIC_MARKER}{quote}{}", w.value), toks[n].span));
+                    named = Some(n);
+                }
+                None => {
+                    out.push(marker_word(VARIADIC_MARKER, t.span));
+                    out.push(TokenWithSpan::new(Token::RArrow, t.span));
+                }
+            }
         } else {
             out.push(t.clone());
         }
         prev = Some(&t.token);
     }
-    out
+    Ok(out)
+}
+
+/// The comma or closing parenthesis that ends the argument at `from`.
+fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(from) {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::Comma if depth == 0 => return Some(i),
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::SemiColon => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parameter name in a marker of [`mark_variadic_args`], as it was written.
+pub(crate) fn variadic_name(marker: &sqlparser::ast::Ident) -> Option<sqlparser::ast::Ident> {
+    let name = marker.value.strip_prefix(VARIADIC_MARKER)?;
+    let quote_style = name.starts_with('"').then_some('"');
+    let value = name.get(1..).filter(|n| !n.is_empty())?;
+    Some(sqlparser::ast::Ident { value: value.to_string(), quote_style, span: marker.span })
 }
 
 /// Rewrite `BETWEEN SYMMETRIC low AND high` into `BETWEEN "<SYMMETRIC_MARKER>"(low) AND high`. The lower bound
@@ -7530,7 +7574,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = substring_similar_args(&toks);
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
-    let toks = mark_variadic_args(&toks);
+    let toks = mark_variadic_args(&toks, src)?;
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
     let toks = param_name_before_mode(&toks);
@@ -7727,8 +7771,8 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let src = SourceMap::new(sql);
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
-    let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
+    let tokens = mark_variadic_args(&tokens, &src)?;
+    let tokens = mark_quantified_operator(&tokens, &src);
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
