@@ -2,7 +2,7 @@ mod support;
 
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::{execute, rows, session};
 
 #[test]
 fn sql_json_call_accepts_materialized_as_an_alias() {
@@ -36,4 +36,24 @@ fn json_array_subquery_with_no_rows_returns_sql_null() {
     let sql = "SELECT JSON_ARRAY(SELECT ARRAY[1] WHERE false)::text, \
         JSON_ARRAY(SELECT ARRAY[1] WHERE false RETURNING bytea) IS NULL";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Null, Datum::Bool(true)]]);
+}
+
+#[test]
+fn nested_json_array_uses_the_builtin_aggregate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION json_agg_strict(int[]) RETURNS json LANGUAGE sql AS 'SELECT ''42''::json'");
+    execute(&mut s, "SET search_path = public, pg_catalog");
+    let sql = "SELECT JSON_ARRAY(SELECT ARRAY[n] FROM (VALUES (1),(2)) t(n))::text";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("[[1], \n [2]]")]]);
+}
+
+#[test]
+fn object_format_json_accepts_value_in_the_key_expression() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for key in ["('prefix' || value) VALUE", "'prefix' || value :", "CASE WHEN value IS NOT NULL THEN 'prefixx' ELSE 'j' END VALUE"] {
+        let sql = format!("SELECT JSON_OBJECT({key} '1' FORMAT JSON)::text FROM (VALUES ('x')) AS t(value)");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(r#"{"prefixx" : 1}"#)]]);
+    }
 }

@@ -85,14 +85,15 @@ pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Da
         return Ok(Datum::Null);
     }
     let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type)?;
-    check_cast_domains(ex, &c.plan.steps, &out)?;
     // An I/O conversion builds its result as the target's input function does, which checks every
-    // domain inside the value.
+    // domain inside the value. The outer domain's check is already in the cast plan.
     if c.plan.steps.iter().any(|s| matches!(s, CastStep::ViaIo { .. }))
         && registry::contains_domain(&ex.se().env, result_type.oid)
     {
-        check_value_domains(ex, result_type.oid, &out)?;
+        let base = registry::base_type(&ex.se().env, result_type.oid);
+        check_container_parts(ex, base, &out)?;
     }
+    check_cast_domains(ex, &c.plan.steps, &out)?;
     Ok(out)
 }
 

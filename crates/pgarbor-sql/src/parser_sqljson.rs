@@ -14,7 +14,9 @@ use std::collections::HashSet;
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::numeric::Numeric;
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
@@ -661,7 +663,8 @@ impl Rewriter<'_> {
         pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
         // Rows that are arrays or composites cannot be collected into one SQL array, so the
         // binder aggregates those directly.
-        let mut agg = vec![synth(Token::LParen, name), keyword("SELECT", name), keyword("json_agg_strict", name)];
+        let mut agg = vec![synth(Token::LParen, name), keyword("SELECT", name), keyword("pg_catalog", name),
+            synth(Token::Period, name), keyword("json_agg_strict", name)];
         agg.extend([synth(Token::LParen, name), keyword("q", name), synth(Token::Period, name), keyword("a", name)]);
         agg.extend([synth(Token::RParen, name), keyword("FROM", name), synth(Token::LParen, name)]);
         agg.extend_from_slice(query);
@@ -705,6 +708,20 @@ impl Rewriter<'_> {
     }
 }
 
+/// Parse the object key as an expression. The first unconsumed token is the separator, if any;
+/// identifiers named VALUE inside the key are consumed by the expression parser.
+fn object_key_separator(toks: &[TokenWithSpan], start: usize) -> Option<usize> {
+    let mut c = Cursor { toks, at: start };
+    let pair = c.until(|c| matches!(c.peek(), Some(Token::Comma)));
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).with_recursion_limit(crate::parser::RECURSION_LIMIT)
+        .with_tokens_with_locations(pair.to_vec());
+    parser.parse_expr().ok()?;
+    let sep = parser.next_token();
+    (matches!(sep.token, Token::Colon) || word(&sep).as_deref() == Some("VALUE"))
+        .then(|| start + parser.get_current_index())
+}
+
 /// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `CAST(value AS json)`, where
 /// `value` is the whole argument. `object` says that `:` and `VALUE` separate a key from its value.
 fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
@@ -713,7 +730,7 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
     let mut depth = 0usize;
     // Where the current argument starts in `out`.
     let mut start = 0;
-    let mut in_key = object;
+    let mut separator = if object { object_key_separator(toks, 0) } else { None };
     while let Some(t) = toks.get(c.at) {
         // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
         let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
@@ -726,11 +743,6 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
             }
             continue;
         }
-        let value_keyword = in_key
-            && out.len() > start
-            && word(t).as_deref() == Some("VALUE")
-            && !matches!(toks[c.at - 1].token, Token::Period)
-            && !c.is(1, "FORMAT");
         out.push(t.clone());
         c.at += 1;
         match t.token {
@@ -738,16 +750,9 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
                 start = out.len();
-                in_key = object;
+                separator = if object { object_key_separator(toks, c.at) } else { None };
             }
-            Token::Colon if depth == 0 && in_key => {
-                start = out.len();
-                in_key = false;
-            }
-            _ if depth == 0 && value_keyword => {
-                start = out.len();
-                in_key = false;
-            }
+            _ if depth == 0 && separator == Some(c.at - 1) => start = out.len(),
             _ => {}
         }
     }

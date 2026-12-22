@@ -81,3 +81,15 @@ fn sql_json_functions_take_a_domain_over_json_or_jsonb() {
     let sql = "SELECT JSON_VALUE('{\"n\":7}'::jd, '$.n') = '7' AND JSON_EXISTS('{\"n\":7}'::j, '$.n')";
     assert_eq!(crate::support::rows(&mut s, sql), vec![vec![pgarbor_types::Datum::Bool(true)]]);
 }
+
+#[test]
+fn io_cast_checks_the_outer_domain_only_once() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE seq");
+    execute(&mut s, "CREATE DOMAIN dr AS int4range CHECK (nextval('seq') = 1)");
+    execute(&mut s, "CREATE TABLE input(v text)");
+    execute(&mut s, "INSERT INTO input VALUES ('[1,3)')");
+    assert_eq!(rows(&mut s, "SELECT v::dr::text FROM input"), vec![vec![pgarbor_types::Datum::text("[1,3)")]]);
+    assert_eq!(rows(&mut s, "SELECT last_value FROM seq"), vec![vec![pgarbor_types::Datum::Int8(1)]]);
+}
