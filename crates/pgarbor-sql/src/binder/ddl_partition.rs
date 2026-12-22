@@ -74,7 +74,9 @@ pub(super) fn bind_hierarchy<'r>(b: &mut Binder<'r>, ct: &CreateTable) -> Result
     if let Some(names) = &ct.inherits {
         for name in names {
             let qn = b.qual(name)?;
-            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, qn.pos))?;
+            // PG opens each parent with `table_openrv` (no parser location), so a missing parent carries no
+            // position.
+            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?;
             inherits.push(rel);
         }
     }

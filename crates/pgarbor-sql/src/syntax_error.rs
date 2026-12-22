@@ -103,7 +103,15 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
             };
         }
     };
-    let found = tokens.iter().find(|t| t.span.start == loc && !matches!(t.token, Token::Whitespace(_)));
+    let mut found = tokens.iter().find(|t| t.span.start == loc && !matches!(t.token, Token::Whitespace(_)));
+    // sqlparser reports `CASCADE RESTRICT` (both behaviors) at the first keyword. PG's grammar takes the
+    // first one and then fails on the second, so the offending token is the one after the first.
+    if msg.starts_with("Cannot specify both CASCADE and RESTRICT") {
+        found = found.and_then(|first| {
+            let at = tokens.iter().position(|t| std::ptr::eq(t, first))?;
+            tokens[at + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)))
+        });
+    }
     match found {
         Some(t) => token_problem(t, src),
         // No token starts here: fall back to the character at the location (EOF when past the text).
