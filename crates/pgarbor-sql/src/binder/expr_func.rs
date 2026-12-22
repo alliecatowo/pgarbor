@@ -1245,6 +1245,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn substring_keyword_position_precedes_the_argument() {
+        use crate::source::SourceMap;
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        for (sql, want) in [("substring( B'1011')", 1), ("substr(x)", 1), ("substring((x))", 1)] {
+            let src = SourceMap::new(sql);
+            let parsed = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("test expression parses");
+            match parsed {
+                Expr::Substring { expr, .. } => assert_eq!(substring_keyword_pos(&src, &expr), Some(want), "{sql}"),
+                _ => unreachable!("test input is a SUBSTRING call"),
+            }
+        }
+    }
+
+    #[test]
     fn record_to_string_io_requires_cast_syntax() -> Result<()> {
         use crate::binder::context::{BindContext, BindSession};
         use pgarbor_catalog::testing;
