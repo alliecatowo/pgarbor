@@ -379,6 +379,8 @@ type Parse = Option<(Parsed, usize, Option<Eol>)>;
 /// needs more input returns `None` and the reader fetches another chunk, so a field or line may
 /// span any number of chunks.
 struct Reader {
+    /// The binary field the last record error is about.
+    bad_field: Option<usize>,
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
@@ -393,7 +395,8 @@ struct Reader {
 
 impl Reader {
     fn new(client: bool) -> Reader {
-        Reader { buf: Vec::new(), pos: 0, eof: false, eol: None, client, line: 0, record: None }
+        Reader {
+            bad_field: None, buf: Vec::new(), pos: 0, eof: false, eol: None, client, line: 0, record: None }
     }
 
     fn fill(&mut self, chan: &mut dyn CopyChannel) -> Result<()> {
@@ -423,7 +426,7 @@ impl Reader {
                         return Err(e);
                     }
                 },
-                CopyFormat::Binary => parse_binary_row(rest, self.eof, ncols)?,
+                CopyFormat::Binary => parse_binary_row(rest, self.eof, ncols, &mut self.bad_field)?,
             };
             if let Some((mut parsed, used, term)) = attempt {
                 if let Some(t) = term {
@@ -587,6 +590,16 @@ fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
         let c = buf[i];
         match c {
             b'\\' => {
+                // `\.` ends the data, so it must be a line of its own (PG `CopyReadLineText`).
+                if buf.get(i + 1) == Some(&b'.') {
+                    let follows = buf.get(i + 2);
+                    if follows.is_none() && !eof {
+                        return Ok(None);
+                    }
+                    if i != 0 || follows.is_some_and(|c| !matches!(c, b'\n' | b'\r')) {
+                        return Err(bad_format("end-of-copy marker is not alone on its line"));
+                    }
+                }
                 if i + 1 >= n {
                     if !eof {
                         return Ok(None);
@@ -720,7 +733,8 @@ fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
 
 /// Binary tuple: field count, then length-prefixed fields. `-1` count is the trailer; input without one
 /// simply ends.
-fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
+/// `bad_field` is set to the field that an error is about, for the error's context.
+fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize, bad_field: &mut Option<usize>) -> Result<Parse> {
     // Too short for a field count: more input is needed, or the input ends here.
     if buf.len() < 2 {
         return Ok(None);
@@ -734,9 +748,9 @@ fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
     }
     let mut pos = 2usize;
     let mut fields = Vec::with_capacity(ncols);
-    for _ in 0..ncols {
+    for field in 0..ncols {
         if buf.len() < pos + 4 {
-            return need_more(eof);
+            return need_more(eof).inspect_err(|_| *bad_field = Some(field));
         }
         let len = i32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
         pos += 4;
@@ -745,11 +759,12 @@ fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
             continue;
         }
         if len < 0 {
+            *bad_field = Some(field);
             return Err(bad_format("invalid field size"));
         }
         let len = len as usize;
         if buf.len() < pos + len {
-            return need_more(eof);
+            return need_more(eof).inspect_err(|_| *bad_field = Some(field));
         }
         fields.push(RawField { bytes: buf[pos..pos + len].to_vec(), quoted: false, null_candidate: false, default_marker: false });
         pos += len;
@@ -1466,6 +1481,9 @@ impl CopyFrom<'_> {
                 column: None,
                 noted: ex.se().notices.borrow().len(),
             };
+            if let Some((_, col)) = reader.bad_field.and_then(|i| self.attnums.get(i).map(|a| (i, col_of(self.td, *a)))) {
+                place.column = Some((col?.name.clone(), None));
+            }
             let done = match next {
                 Ok(None | Some(Parsed::Eod)) if header && self.fmt.opts.header_match => {
                     // An empty input has an empty header line.
@@ -1494,7 +1512,18 @@ impl CopyFrom<'_> {
                 }
                 Err(e) => Err(e),
             };
-            if done.map_err(|e| e.with_context_line(place.describe(&self.td.name, binary)))? {
+            let done = done.map_err(|e| {
+                // PostgreSQL inserts in batches unless a BEFORE row trigger has to see each row, so
+                // an index conflict is found after the line's text is gone.
+                if matches!(e.sqlstate, SqlState::UNIQUE_VIOLATION | SqlState::EXCLUSION_VIOLATION)
+                    && !crate::triggers::has_row_before(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
+                {
+                    place.record = None;
+                    place.column = None;
+                }
+                e.with_context_line(place.describe(&self.td.name, binary))
+            });
+            if done? {
                 break;
             }
         }
@@ -1512,6 +1541,18 @@ impl CopyFrom<'_> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn end_marker_must_be_alone_on_its_line() {
+        let o = opts(CopyFormat::Text);
+        let fmt = Fmt::new(&o, TextCodec::default()).unwrap();
+        for bad in [&b"\\.junk\n"[..], b"1\\.\n"] {
+            let e = parse_text(bad, true, &fmt).map(|_| ()).unwrap_err();
+            assert_eq!(e.message, "end-of-copy marker is not alone on its line");
+        }
+        assert!(matches!(parse_text(b"\\.\n", true, &fmt), Ok(Some((Parsed::Eod, 3, _)))));
+        assert!(matches!(parse_text(b"a\\\\.\n", true, &fmt), Ok(Some((Parsed::Row(_), _, _)))));
+    }
 
     /// Channel that hands out its input in fixed-size pieces (chunk-boundary tests).
     struct Chunks {
