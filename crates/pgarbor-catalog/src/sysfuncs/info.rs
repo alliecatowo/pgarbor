@@ -853,7 +853,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let Some(col) = col else { return Ok(None) };
             Ok(Some(Ident {
                 schema: Some(nsname(env, ns)),
-                name: Some(name.clone()),
+                name: None,
                 identity: format!("{rel}.{}", qi(&col.name)?),
                 names: vec![schema, name, col.name.clone()],
                 args: Vec::new(),
@@ -925,10 +925,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             };
             Ok(Some(Ident {
                 schema: Some(schema),
-                name: Some(c.name.clone()),
+                // Constraint names are not unique in a schema, so PG reports no object name.
+                name: None,
                 identity: format!("{} on {}", qi(&c.name)?, qual(&owner_schema, &owner_name)?),
-                names: vec![owner_schema, owner_name, c.name.clone()],
-                args: Vec::new(),
+                // A domain constraint is addressed by the domain's type name and its own name.
+                names: match c.table {
+                    0 => vec![qual(&owner_schema, &owner_name)?],
+                    _ => vec![owner_schema, owner_name, c.name.clone()],
+                },
+                args: match c.table {
+                    0 => vec![c.name.clone()],
+                    _ => Vec::new(),
+                },
             }))
         }
         ObjClass::AttrDefault => {
@@ -985,7 +993,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let schema = nsname_or_temp(env, r.namespace);
             Ok(Some(Ident {
                 schema: None,
-                name: Some("_RETURN".to_string()),
+                name: None,
                 identity: format!("\"_RETURN\" on {}", qual(&schema, &r.name)?),
                 names: vec![schema, r.name.clone(), "_RETURN".to_string()],
                 args: Vec::new(),

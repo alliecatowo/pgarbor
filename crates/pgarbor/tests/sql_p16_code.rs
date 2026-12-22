@@ -55,3 +55,37 @@ fn a_cte_statement_trigger_follows_the_outer_rows_it_fed() {
     let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
     assert_eq!(notices, ["ROW DELETE 1", "ROW INSERT 1", "ROW DELETE 2", "ROW INSERT 2", "STATEMENT DELETE <NULL>"]);
 }
+
+#[test]
+fn dropped_objects_of_a_view_are_listed_as_postgresql_orders_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY)");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM t");
+    execute(
+        &mut s,
+        "CREATE FUNCTION ed() RETURNS event_trigger LANGUAGE plpgsql AS $$ declare r record; begin \
+         for r in select * from pg_event_trigger_dropped_objects() loop \
+         raise notice '% % %', r.object_type, r.object_name, r.object_identity; end loop; end $$",
+    );
+    execute(&mut s, "CREATE EVENT TRIGGER e ON sql_drop EXECUTE FUNCTION ed()");
+    for (sql, listed) in [
+        (
+            "DROP VIEW v",
+            vec![
+                "view v public.v",
+                "type v public.v",
+                "type _v public.v[]",
+                "rule <NULL> \"_RETURN\" on public.v",
+            ],
+        ),
+        (
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+            vec!["table constraint <NULL> t_pkey on public.t", "index t_pkey public.t_pkey"],
+        ),
+    ] {
+        let out = s.simple_query(sql).unwrap();
+        let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
+        assert_eq!(notices, listed, "{sql}");
+    }
+}
