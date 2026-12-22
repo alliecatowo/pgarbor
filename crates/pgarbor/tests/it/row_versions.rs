@@ -146,6 +146,28 @@ fn partitions_number_their_own_rows() {
     assert_eq!(show(&mut s, sql), "q1 (0,2) q2 (0,2)");
 }
 
+#[test]
+fn foreign_keys_run_commands_of_their_own() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE z (i int); CREATE TABLE a (id int PRIMARY KEY, v int); CREATE TABLE b (p int REFERENCES a); \
+         CREATE TABLE c (p int REFERENCES a ON DELETE CASCADE); INSERT INTO a VALUES (1), (2), (3)",
+    );
+    let next = "INSERT INTO z VALUES (1) RETURNING cmin::text";
+    // One for each action, and two for each NO ACTION check: the key, then the rows that refer to it.
+    execute(&mut s, "BEGIN; DELETE FROM a WHERE id IN (1, 2)");
+    assert_eq!(show(&mut s, next), "7");
+    execute(&mut s, "ROLLBACK; BEGIN; UPDATE a SET v = 9 WHERE id = 1");
+    assert_eq!(show(&mut s, next), "1");
+    execute(&mut s, "ROLLBACK; BEGIN; INSERT INTO c VALUES (1), (2)");
+    // The check locks the referenced rows.
+    assert_eq!(show(&mut s, "SELECT string_agg((xmax <> 0)::text, ' ' ORDER BY id) FROM a"), "true true false");
+    assert_eq!(show(&mut s, next), "3");
+    execute(&mut s, "ROLLBACK");
+}
+
 /// Rows of files written before version headers: written by a frozen transaction, `ctid` from the row id.
 #[test]
 fn rows_without_a_header_are_read_and_updated() {

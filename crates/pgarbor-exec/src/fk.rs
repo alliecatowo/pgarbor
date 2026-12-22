@@ -169,6 +169,8 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
         // statement triggers fire, whether or not a row matches.
         let statement = action_statement(ex, fk, new_key.is_some());
         if let Some((declared, event, updated)) = &statement {
+            ex.rt.versions.next_command();
+            ex.output_command()?;
             as_owner(ex, *declared, |ex| crate::triggers::before_statement_once(ex.cx, *declared, *event, updated))?;
         }
         for fk in &referencing {
@@ -747,9 +749,6 @@ fn change_referencing(
     old_key: &[Datum],
     new_key: Option<&[Datum]>,
 ) -> Result<()> {
-    // PG runs the action as a query of its own.
-    ex.rt.versions.next_command();
-    ex.output_command()?;
     let snapshot = ex.cx.se.env.snapshot();
     // Its BEFORE triggers may write the rows it is about to change.
     let has_triggers = snapshot
