@@ -6,6 +6,7 @@ mod support;
 mod after_trigger_role;
 mod agg_distinct_order;
 mod foreign_objects;
+mod object_identity;
 mod routine_hooks;
 mod user_opclass_index;
 mod view_virtual_columns;

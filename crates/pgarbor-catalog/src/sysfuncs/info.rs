@@ -188,8 +188,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             Ok(match (ty, ident) {
                 (Some(t), Some(i)) => Datum::Record(vec![
                     Datum::text(t),
-                    opt_text(i.schema),
-                    opt_text(i.name),
+                    opt_text(i.schema.map(|s| qi(&s)).transpose()?),
+                    opt_text(i.name.map(|n| qi(&n)).transpose()?),
                     Datum::Text(i.identity),
                 ]),
                 _ => Datum::Record(vec![Datum::text(missing_type_word(addr.class)), Datum::Null, Datum::Null, Datum::Null]),
@@ -786,6 +786,43 @@ fn simple_ident(schema: Option<String>, name: &str) -> Result<Ident> {
     })
 }
 
+/// An object whose name is unique in its schema.
+fn schema_ident(env: &CatalogEnv, namespace: Oid, name: &str) -> Result<Ident> {
+    let schema = nsname_or_temp(env, namespace);
+    Ok(Ident {
+        schema: Some(nsname(env, namespace)),
+        name: Some(name.to_string()),
+        identity: qual(&schema, name)?,
+        names: vec![schema, name.to_string()],
+        args: Vec::new(),
+    })
+}
+
+/// PG `getOpFamilyIdentity`. The access method is printed without quotes here, as PostgreSQL does.
+fn opfamily_ident(env: &CatalogEnv, oid: Oid) -> Result<Option<Ident>> {
+    let Some(family) = env.opfamily_info(oid) else { return Ok(None) };
+    let Some(method) = env.access_method_display_name(family.method) else { return Ok(None) };
+    let mut ident = schema_ident(env, family.namespace, &family.name)?;
+    ident.identity = format!("{} USING {method}", ident.identity);
+    ident.names.insert(0, method);
+    Ok(Some(ident))
+}
+
+/// Member `number` (an operator or a support function, as `word` says) of an operator family.
+fn family_member_ident(env: &CatalogEnv, family: Oid, word: &str, number: i16, types: [Oid; 2]) -> Result<Option<Ident>> {
+    let Some(family) = opfamily_ident(env, family)? else { return Ok(None) };
+    let args = vec![type_identity(env, types[0])?, type_identity(env, types[1])?];
+    let mut names = family.names;
+    names.push(number.to_string());
+    Ok(Some(Ident {
+        schema: None,
+        name: None,
+        identity: format!("{word} {number} ({}) of {}", args.join(", "), family.identity),
+        names,
+        args,
+    }))
+}
+
 fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
     let snap = env.snapshot();
     match addr.class {
@@ -1016,19 +1053,64 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             names: vec![p.name.clone()],
             args: Vec::new(),
         })),
-        // The catalog snapshot keeps no rows for these classes.
-        ObjClass::Collation
-        | ObjClass::Operator
-        | ObjClass::Cast
-        | ObjClass::Language
-        | ObjClass::AccessMethod
-        | ObjClass::Extension
-        | ObjClass::Tablespace
-        | ObjClass::OpClass
-        | ObjClass::OpFamily
-        | ObjClass::AmOp
-        | ObjClass::AmProc
-        | ObjClass::Conversion => Ok(None),
+        ObjClass::Collation => env.collation_info(addr.oid).map(|c| schema_ident(env, c.namespace, &c.name)).transpose(),
+        ObjClass::Conversion => env.conversion_info(addr.oid).map(|c| schema_ident(env, c.namespace, &c.name)).transpose(),
+        ObjClass::Operator => {
+            let Some(op) = env.operator_info(addr.oid) else { return Ok(None) };
+            let mut args = Vec::with_capacity(2);
+            for operand in [op.left, op.right].into_iter().filter(|t| *t != 0) {
+                args.push(type_identity(env, operand)?);
+            }
+            let signature = if op.left == 0 { format!("NONE,{}", args.join(",")) } else { args.join(",") };
+            Ok(Some(Ident {
+                schema: Some(nsname(env, op.namespace)),
+                name: None,
+                identity: format!("{}.{}({signature})", qi(&nsname_or_temp(env, op.namespace))?, op.name),
+                names: vec![nsname_or_temp(env, op.namespace), op.name],
+                args,
+            }))
+        }
+        ObjClass::Cast => {
+            let Some(cast) = env.cast_info(addr.oid) else { return Ok(None) };
+            let (source, target) = (type_identity(env, cast.source)?, type_identity(env, cast.target)?);
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("({source} AS {target})"),
+                names: vec![source],
+                args: vec![target],
+            }))
+        }
+        ObjClass::Language => snap.language(addr.oid).map(|l| simple_ident(None, &l.name)).transpose(),
+        ObjClass::AccessMethod => {
+            env.access_method_display_name(addr.oid).map(|name| simple_ident(None, &name)).transpose()
+        }
+        ObjClass::Extension => {
+            let builtin = || snap.builtin_extensions().find(|e| e.oid == addr.oid).map(|e| e.name.to_string());
+            let name = snap.user_extension(addr.oid).map(|e| e.name.clone()).or_else(builtin);
+            name.map(|name| simple_ident(None, &name)).transpose()
+        }
+        ObjClass::Tablespace => {
+            let space = crate::builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid);
+            space.map(|t| simple_ident(None, t.name)).transpose()
+        }
+        ObjClass::OpFamily => opfamily_ident(env, addr.oid),
+        ObjClass::OpClass => {
+            let Some(class) = env.opclass_info(addr.oid) else { return Ok(None) };
+            let Some(method) = env.access_method_display_name(class.method) else { return Ok(None) };
+            let mut ident = schema_ident(env, class.namespace, &class.name)?;
+            ident.identity = format!("{} USING {}", ident.identity, qi(&method)?);
+            ident.names.insert(0, method);
+            Ok(Some(ident))
+        }
+        ObjClass::AmOp => match env.amop_row(addr.oid) {
+            Some((family, row)) => family_member_ident(env, family, "operator", row.strategy, [row.lefttype, row.righttype]),
+            None => Ok(None),
+        },
+        ObjClass::AmProc => match env.amproc_row(addr.oid) {
+            Some((family, row)) => family_member_ident(env, family, "function", row.procnum, [row.lefttype, row.righttype]),
+            None => Ok(None),
+        },
     }
 }
 
