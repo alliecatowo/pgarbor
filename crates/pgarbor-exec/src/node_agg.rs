@@ -386,7 +386,10 @@ pub(crate) fn user_window_aggregate(
                 continue;
             }
         }
-        let mut reuse = f.excluded.is_empty() && f.start >= lo && f.start <= hi && f.end >= hi;
+        // A head that moved needs the inverse function, even when FILTER rejected every row that
+        // left (nodeWindowAgg.c restarts such a frame).
+        let head_kept = f.start == lo || (catalog.inverse.is_some() && f.start > lo && f.start < hi);
+        let mut reuse = f.excluded.is_empty() && head_kept && f.end >= hi;
         if reuse {
             for args in vals[lo..f.start].iter().flatten() {
                 if !catalog.remove(ex, &mut state, args)? {

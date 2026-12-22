@@ -45,3 +45,20 @@ fn peers_of_one_window_frame_share_the_final_result() {
     assert_eq!(column("ORDER BY x RANGE UNBOUNDED PRECEDING EXCLUDE NO OTHERS"), ints([1, 1, 2, 2]));
     assert_eq!(column("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES"), ints([1, 2, 3, 4]));
 }
+
+#[test]
+fn a_moved_frame_head_restarts_an_aggregate_without_an_inverse() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE calls");
+    execute(&mut s, "CREATE FUNCTION step(int4, int4) RETURNS int4 LANGUAGE sql AS $$SELECT nextval('calls')::int4$$");
+    execute(&mut s, "CREATE AGGREGATE numbered (int4) (sfunc = step, stype = int4, initcond = '0')");
+    // The row leaving the frame at the third row never reached the state.
+    let out = rows(
+        &mut s,
+        "SELECT numbered(x) FILTER (WHERE x > 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+         FROM (VALUES (1),(2),(3)) v(x)",
+    );
+    let got: Vec<&Datum> = out.iter().map(|r| &r[0]).collect();
+    assert_eq!(got, [&Datum::Int4(0), &Datum::Int4(1), &Datum::Int4(3)]);
+}
