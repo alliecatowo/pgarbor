@@ -22,6 +22,7 @@
 //!
 //! ## Physical choice (`plan_aggregate`)
 //! * No `group_exprs` and no sets -> `AggStrategy::Plain`.
+//! * Over a scan of a stored table `Sorted` with a `Sort` when PG's costs favor it (`sorts_to_group`).
 //! * Otherwise `Hashed` if `enable_hashagg`, every group key type is hashable (`compare::hash_datum`
 //!   supports it) and there are no sets requiring sorted input; `Sorted` if the input is already ordered
 //!   by the group keys (`PlanNode::ordering` prefix match), or hashing is disabled/impossible (insert a
@@ -46,6 +47,8 @@ use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
 use crate::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
 use crate::pushdown;
+use crate::relstats::RelEstimate;
+use crate::scan_cost::{self, Cost};
 use crate::simplify::{make_and, simplify_expr, split_conjuncts};
 
 /// Distinct `Aggref` (level 0) expressions found in `exprs`, in first-appearance order.
@@ -331,7 +334,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Input already grouped: consecutive groups, no Sort node.
             let ord: Vec<SortKeySpec> = child.ordering.iter().take(n).cloned().collect();
             (AggStrategy::Sorted, child, ord)
-        } else if st.ctx.options.enable_hashagg {
+        } else if st.ctx.options.enable_hashagg && !sorts_to_group(st, &child, a) {
             (AggStrategy::Hashed, child, Vec::new())
         } else {
             let keys = group_sort_keys(&a.group_exprs);
@@ -372,6 +375,36 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
+/// have costs that follow PG's; any other input is hashed.
+fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> bool {
+    let table = match &child.kind {
+        NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
+        NodeKind::IndexScan(s) => s.table.oid,
+        NodeKind::BitmapHeapScan(s) => s.table.oid,
+        _ => return false,
+    };
+    let Some(rel) = RelEstimate::of(st, table) else { return false };
+    let mut cols: Vec<ColumnRef> = Vec::new();
+    for g in &a.group_exprs {
+        g.collect_columns(0, &mut cols);
+    }
+    let mut attnums: Vec<i16> = cols.iter().map(|c| c.attnum).collect();
+    attnums.sort_unstable();
+    attnums.dedup();
+    let transitions: f64 = a
+        .aggrefs
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ExprKind::Aggref(agg) => Some(1.0 + agg.args.iter().map(scan_cost::operators).sum::<f64>()),
+            _ => None,
+        })
+        .sum();
+    let input = Cost { startup: child.est.startup_cost, total: child.est.total_cost };
+    let rows = child.est.rows;
+    scan_cost::sorts_to_group(input, rows, rel.groups(&attnums, rows), a.group_exprs.len(), transitions)
+}
 
 /// Can this HAVING conjunct be evaluated on the input rows? It must contain no aggregate of this
 /// level, no window function, grouping call, sub-link or volatile call, and every local column must be

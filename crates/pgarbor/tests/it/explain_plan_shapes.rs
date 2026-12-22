@@ -30,6 +30,28 @@ fn verbose_lists_the_keys_of_every_window() {
 }
 
 #[test]
+fn few_rows_are_sorted_to_group_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE never_analyzed (id int PRIMARY KEY, x int, y int)",
+        "CREATE TABLE ga (id int, x int, y int)",
+        "INSERT INTO ga SELECT g, g % 10, g % 50 FROM generate_series(1, 2000) g",
+        "ANALYZE ga",
+    ] {
+        s.simple_query(sql).unwrap();
+    }
+    for (sql, node) in [
+        ("SELECT x, count(*) FROM never_analyzed WHERE y = 1 GROUP BY x", "GroupAggregate"),
+        ("SELECT x, y, count(*) FROM never_analyzed WHERE y > 1 GROUP BY x, y", "HashAggregate"),
+        ("SELECT x, count(*) FROM ga WHERE id < 10 GROUP BY x", "GroupAggregate"),
+        ("SELECT x, count(*) FROM ga WHERE y = 1 GROUP BY x", "HashAggregate"),
+    ] {
+        assert_lines(&mut s, &format!("EXPLAIN (COSTS OFF) {sql}"), &[node, "Seq Scan on"]);
+    }
+}
+
+#[test]
 fn a_sub_select_shows_the_aggregate_it_is_given() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

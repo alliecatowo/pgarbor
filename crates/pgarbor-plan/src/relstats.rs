@@ -68,6 +68,19 @@ impl<'a> RelEstimate<'a> {
         clamp_rows(self.tuples * self.conjunction(quals))
     }
 
+    /// Groups that `rows` of the table's rows form on the columns `attnums` (`estimate_num_groups`).
+    pub fn groups(&self, attnums: &[i16], rows: f64) -> f64 {
+        let tuples = self.tuples.max(1.0);
+        let mut distinct: f64 = attnums.iter().map(|a| self.distinct(*a)).product();
+        if attnums.len() > 1 {
+            let largest = attnums.iter().map(|a| self.distinct(*a)).fold(1.0, f64::max);
+            distinct = distinct.min((tuples * 0.1).max(largest));
+        }
+        let distinct = distinct.min(tuples).max(1.0);
+        let missed = ((tuples - rows).max(0.0) / tuples).powf(tuples / distinct);
+        clamp_rows((distinct * (1.0 - missed)).ceil()).min(rows.max(1.0))
+    }
+
     /// Correlation of a column's order with the row order; 0 when unknown.
     pub fn correlation(&self, attnum: i16) -> f64 {
         self.column(attnum).and_then(|c| c.slot(KIND_CORRELATION)).and_then(|s| s.numbers.first()).map_or(0.0, |c| f64::from(*c))
