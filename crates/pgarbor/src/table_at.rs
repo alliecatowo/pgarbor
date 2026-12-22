@@ -7,7 +7,7 @@ use pgarbor_catalog::branch_read::{relation_shape, resolve_on_branch, BranchCata
 use pgarbor_catalog::session::{BranchRows, BranchTable};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
 use crate::database::Database;
@@ -23,9 +23,10 @@ struct Catalogs {
 }
 
 impl BranchCatalogs for Catalogs {
-    fn env(&self, branch: &str) -> Result<CatalogEnv> {
-        CatalogEnv::new(crate::bootstrap::read_catalog_in(&self.db, branch, self.database)?.1, &self.search_path, self.user)
-            .map(|env| env.with_session(self.user, self.database))
+    fn env(&self, branch: &str) -> Result<(BranchId, CatalogEnv)> {
+        let (id, snapshot) = crate::bootstrap::read_catalog_in(&self.db, branch, self.database)?;
+        let env = CatalogEnv::new(snapshot, &self.search_path, self.user)?;
+        Ok((id, env.with_session(self.user, self.database)))
     }
 }
 
@@ -118,7 +119,7 @@ fn declare(reader: &mut Session, request: BranchTable) -> Result<()> {
     let env = reader.env.clone().ok_or_else(|| PgError::internal("no catalog on the branch reader"))?;
     // Types were compared at planning; the column list below covers any change since.
     let rel = resolve_on_branch(&env, &env, request.branch, request.table)?;
-    if relation_shape(&rel) != request.shape {
+    if relation_shape(reader.handle.shared().branch, &rel) != request.shape {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("columns of \"{}\" on branch \"{}\" changed after the statement was planned", request.table, request.branch),

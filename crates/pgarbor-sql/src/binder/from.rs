@@ -1083,7 +1083,7 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     let Some(catalogs) = b.env.branch_catalogs() else {
         return Err(PgError::unimplemented("feat-sql", "reading other branches without a database"));
     };
-    let other = catalogs.env(&branch)?;
+    let (branch_id, other) = catalogs.env(&branch)?;
     let rel = resolve_on_branch(b.env, &other, &branch, &table)?;
     if fc.func == TABLE_AT_OID {
         let Some(table_arg) = fc.args.get_mut(1) else { return Ok(None) };
@@ -1092,7 +1092,7 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
         let qualified = format!("{}.{}", quote(&schema.name), quote(&rel.name));
         let mut shape = table_arg.clone();
         table_arg.kind = ExprKind::Const(pgarbor_types::Datum::Text(qualified));
-        shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(&rel)));
+        shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(branch_id, &rel)));
         fc.args.push(shape);
         fc.func = TABLE_AT_SHAPED_OID;
     }

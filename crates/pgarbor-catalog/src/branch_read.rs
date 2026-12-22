@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{BranchId, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
 
 use crate::env::CatalogEnv;
@@ -13,7 +13,8 @@ use crate::model::{RelKind, Relation};
 /// see them.
 // CONTRACT
 pub trait BranchCatalogs: std::fmt::Debug + Send + Sync {
-    fn env(&self, branch: &str) -> Result<CatalogEnv>;
+    /// The branch now named `branch`: its id and catalog.
+    fn env(&self, branch: &str) -> Result<(BranchId, CatalogEnv)>;
 }
 
 /// The relation `table` names on `branch`, looked up with `env`'s search path and role.
@@ -62,9 +63,10 @@ fn same_type(env: &CatalogEnv, other: &CatalogEnv, oid: u32) -> bool {
         && (a.basetype == 0 || same_type(env, other, a.basetype))
 }
 
-/// Relation identity and names and types of the live columns, to detect changes after planning.
-pub fn relation_shape(rel: &Relation) -> String {
-    let mut shape = format!("{} {} {:?}: ", rel.oid, rel.namespace, rel.name);
+/// Branch and relation identity and names and types of the live columns, to detect changes after
+/// planning. Sibling branches can reuse both a name and an OID, so the branch id is part of it.
+pub fn relation_shape(branch: BranchId, rel: &Relation) -> String {
+    let mut shape = format!("{branch} {} {} {:?}: ", rel.oid, rel.namespace, rel.name);
     for column in rel.columns.iter().filter(|c| !c.dropped) {
         // Writing to a String cannot fail.
         let _ = write!(shape, "{:?} {} {},", column.name, column.type_id.oid, column.type_id.typmod);

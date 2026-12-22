@@ -103,6 +103,22 @@ fn a_table_changed_after_planning_is_refused() {
 }
 
 #[test]
+fn a_prepared_read_refuses_a_sibling_that_takes_the_name() {
+    let (db, mut main) = setup();
+    execute(&mut main, "SELECT pgarbor_create_branch('sibling')");
+    for branch in ["dev", "sibling"] {
+        let mut s = session(&db, branch);
+        execute(&mut s, "CREATE TABLE u(id int)");
+        execute(&mut s, &format!("INSERT INTO u VALUES (length('{branch}'))"));
+    }
+    execute(&mut main, "PREPARE q AS SELECT * FROM pgarbor_table_at('dev', 'u')");
+    assert_eq!(rows(&mut main, "EXECUTE q"), vec![vec![int(3)]]);
+    execute(&mut main, "SELECT pgarbor_rename_branch('dev', 'old')");
+    execute(&mut main, "SELECT pgarbor_rename_branch('sibling', 'dev')");
+    fails(&mut main, "EXECUTE q", "0A000", "columns of \"\"public\".\"u\"\" on branch \"dev\" changed after the statement was planned");
+}
+
+#[test]
 fn cancel_interrupts_a_blocked_branch_reader() {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
