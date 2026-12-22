@@ -157,3 +157,33 @@ fn moving_a_referenced_row_is_an_update_to_its_foreign_keys() {
     assert!(rows(s, "SELECT r FROM leaf").is_empty());
     assert_eq!(rows(s, "SELECT r FROM c"), [[Datum::Int4(3)]]);
 }
+
+#[test]
+fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE log(m text)");
+    execute(s, "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS
+        $$BEGIN INSERT INTO log VALUES (TG_NAME || ' ' || TG_OP); RETURN NULL; END$$");
+    for action in ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"] {
+        execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
+        execute(s, &format!(
+            "CREATE TABLE p(a int REFERENCES r ON DELETE {action} ON UPDATE {action}) PARTITION BY LIST (a)"
+        ));
+        // A partitioned partition stores nothing either.
+        execute(s, "CREATE TABLE p1 PARTITION OF p DEFAULT PARTITION BY LIST (a)");
+        execute(s, "CREATE TRIGGER bd BEFORE DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION f();
+            CREATE TRIGGER ad AFTER DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION f();
+            CREATE TRIGGER au AFTER UPDATE ON p FOR EACH STATEMENT EXECUTE FUNCTION f();
+            INSERT INTO r VALUES (1), (2); DELETE FROM r WHERE a = 1; UPDATE r SET a = 3");
+        let expected: &[&str] = match action {
+            "CASCADE" => &["bd DELETE", "ad DELETE", "au UPDATE"],
+            "SET NULL" | "SET DEFAULT" => &["au UPDATE", "au UPDATE"],
+            _ => &[],
+        };
+        let expected: Vec<_> = expected.iter().map(|m| vec![Datum::text(*m)]).collect();
+        assert_eq!(rows(s, "SELECT m FROM log"), expected, "{action}");
+        execute(s, "DELETE FROM log; DROP TABLE p, r");
+    }
+}

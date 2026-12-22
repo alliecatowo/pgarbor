@@ -352,14 +352,20 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
                 fk.name = format!("{}_{n}", fk.name);
                 move_referenced_side(snap, &mut fk, oid)?;
             }
-            if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
-                for leaf in leaf_partitions(snap, c.table)? {
-                    let mut per_leaf = fk.clone();
-                    move_referencing_side(snap, &mut per_leaf, c.table, leaf)?;
-                    out.push(per_leaf);
-                }
+            let leaves = if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                leaf_partitions(snap, c.table)?
             } else {
+                Vec::new()
+            };
+            // With no partition to store rows, the declared entry still runs the action's statement.
+            if leaves.is_empty() {
                 out.push(fk);
+                continue;
+            }
+            for leaf in leaves {
+                let mut per_leaf = fk.clone();
+                move_referencing_side(snap, &mut per_leaf, c.table, leaf)?;
+                out.push(per_leaf);
             }
         }
     }
