@@ -228,8 +228,8 @@ pub trait SessionInfo {
     /// The stored expression(s) over `table`, or over the value of `domain`, printed without
     /// redundant parentheses, for the pretty forms of the definition functions. Without a binder, or
     /// for text that does not bind again, the stored text is the definition.
-    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr) -> String {
-        let _ = (env, table, domain);
+    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr, target: Option<pgarbor_types::TypeId>) -> String {
+        let _ = (env, table, domain, target);
         expr.sql.clone()
     }
     /// `pg_stat_activity` rows visible to this session.

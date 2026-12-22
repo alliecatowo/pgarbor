@@ -25,6 +25,7 @@
 //! | `pg_get_object_address(text, text[], text[])` | `Err(unimplemented)` |
 //! | `obj_description(oid, name)`, `obj_description(oid)`, `col_description(oid, int)`, `shobj_description(oid, name)` | `snapshot.description(DescriptionKey{..})` with classoid from the catalog NAME (`pg_class` 1259, `pg_type` 1247, `pg_proc` 1255, `pg_namespace` 2615, `pg_constraint` 2606, `pg_database` 1262, `pg_authid` 1260); one-arg `obj_description` is deprecated and returns NULL; missing -> NULL |
 use crate::StoredExpr;
+use pgarbor_types::TypeId;
 use super::CatalogCallCtx;
 use crate::deparse;
 use crate::describe;
@@ -78,6 +79,23 @@ pub const NAMES: &[&str] = &[
 pub const SET_NAMES: &[&str] = &[
 ];
 
+/// Several columns of different types have the same DEFAULT text.
+struct Ambiguous;
+
+/// The column type the DEFAULT text `sql` of `table` is assigned to, if it is one.
+fn default_target(env: &CatalogEnv, table: Oid, sql: &str) -> std::result::Result<Option<TypeId>, Ambiguous> {
+    let mut target = None;
+    for column in env.snapshot().relation(table).iter().flat_map(|r| &r.columns) {
+        if column.default.as_ref().is_some_and(|d| d.expr.sql == sql) {
+            if target.is_some_and(|t| t != column.type_id) {
+                return Err(Ambiguous);
+            }
+            target = Some(column.type_id);
+        }
+    }
+    Ok(target)
+}
+
 /// Scalar dispatch on `proc.name` (module docs table).
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
@@ -87,7 +105,12 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         let text = args.first().cloned().unwrap_or(Datum::Null);
         return Ok(match (&text, arg_oid(args, 1)) {
             (Datum::Text(sql), Some(table)) if pretty_arg(args, 2) && env.snapshot().relation(table).is_some() => {
-                Datum::Text(ctx.session.pretty_expr(env, table, 0, &StoredExpr { sql: sql.clone(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Default::default(), null_const: false }))
+                let expr = StoredExpr { sql: sql.clone(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Default::default(), null_const: false };
+                match default_target(env, table, sql) {
+                    Ok(target) => Datum::Text(ctx.session.pretty_expr(env, table, 0, &expr, target)),
+                    // Columns of different types share the text: which one it is cannot be told.
+                    Err(Ambiguous) => text.clone(),
+                }
             }
             _ => text,
         });
@@ -104,7 +127,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             if let Some(c) = check {
                 let mut c = c.clone();
                 if let Some(expr) = &mut c.check {
-                    expr.sql = ctx.session.pretty_expr(env, c.table, c.domain, expr);
+                    expr.sql = ctx.session.pretty_expr(env, c.table, c.domain, expr, None);
                 }
                 return Ok(Datum::Text(deparse::constraintdef_of(env, &c, pretty)?));
             }
@@ -118,7 +141,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                     let table = index.table;
                     let exprs = index.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(index.predicate.as_mut());
                     for expr in exprs {
-                        expr.sql = ctx.session.pretty_expr(env, table, 0, expr);
+                        expr.sql = ctx.session.pretty_expr(env, table, 0, expr, None);
                     }
                     let col = arg_int(args, 1).unwrap_or(0).max(0) as usize;
                     return Ok(Datum::Text(deparse::indexdef_of(env, &index, col, true)?));

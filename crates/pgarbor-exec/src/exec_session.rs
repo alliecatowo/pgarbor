@@ -181,8 +181,8 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
         pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)
     }
-    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, domain: Oid, expr: &pgarbor_catalog::StoredExpr) -> String {
-        pgarbor_sql::rewrite::pretty_expr(env, table, domain, expr)
+    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, domain: Oid, expr: &pgarbor_catalog::StoredExpr, target: Option<pgarbor_types::TypeId>) -> String {
+        pgarbor_sql::rewrite::pretty_expr(env, table, domain, expr, target)
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()

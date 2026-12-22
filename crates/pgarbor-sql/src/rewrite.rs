@@ -70,6 +70,8 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
+use crate::binder::coerce::coerce_assignment;
+use crate::binder::context::BoundArg;
 use crate::binder::stored::{
     bind_stored_expr, deparse_domain_check_with, row_type_of, store_expr, table_expr_scope, table_row_scope,
 };
@@ -815,10 +817,12 @@ pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
 /// The stored expression(s) over the columns of `table`, or over `VALUE` of `domain`, with only the
 /// parentheses that pretty printing keeps. Parentheses carry no meaning of their own, so text that
 /// does not bind again (partition bounds, sub-selects) is returned as stored.
-pub fn pretty_expr(env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr) -> String {
+/// `target` is the column type a DEFAULT is assigned to: the stored text leaves that implicit
+/// conversion out, and pretty printing keeps the parentheses under it.
+pub fn pretty_expr(env: &CatalogEnv, table: Oid, domain: Oid, expr: &StoredExpr, target: Option<TypeId>) -> String {
     let parts: Result<Vec<String>> =
         split_list(&expr.sql).and_then(|parts| {
-            parts.iter().map(|sql| pretty_one_expr(env, table, domain, sql, &expr.depends_on)).collect()
+            parts.iter().map(|sql| pretty_one_expr(env, table, domain, sql, &expr.depends_on, target)).collect()
         });
     parts.map_or_else(|_| expr.sql.clone(), |parts| parts.join(", "))
 }
@@ -854,7 +858,14 @@ fn split_list(sql: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-fn pretty_one_expr(env: &CatalogEnv, table: Oid, domain: Oid, sql: &str, deps: &[ObjectAddress]) -> Result<String> {
+fn pretty_one_expr(
+    env: &CatalogEnv,
+    table: Oid,
+    domain: Oid,
+    sql: &str,
+    deps: &[ObjectAddress],
+    target: Option<TypeId>,
+) -> Result<String> {
     let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
     let ast = parse_expr_text(sql)?;
     let names = stored_names(env, sql, deps);
@@ -876,7 +887,11 @@ fn pretty_one_expr(env: &CatalogEnv, table: Oid, domain: Oid, sql: &str, deps: &
     let bound = with_binder(&names, sql, |b| {
         let row = row_type_of(b, table);
         table_row_scope(b, &table_name, &scope, row)?;
-        bind_expr(b, &ast, ExprCtx::check())
+        let bound = bind_expr(b, &ast, ExprCtx::check())?;
+        match target {
+            Some(ty) => coerce_assignment(b, &BoundArg::new(bound, None), "", ty),
+            None => Ok(bound),
+        }
     })?;
     let namer = TableColumns { names: column_names, table: table_name };
     deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts }, &bound)
