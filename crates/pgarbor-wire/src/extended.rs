@@ -30,7 +30,7 @@
 //! 3. everything up to the next `Sync` is discarded by `session_loop`; `Sync` then goes through the
 //!    normal Sync path above (`session.sync()` returns the status; its own error, e.g. a commit
 //!    failure, is sent as ErrorResponse before ReadyForQuery).
-//! The session has already rolled the implicit transaction back (`abort_after_error`).
+//!    The session has already rolled the implicit transaction back (`abort_after_error`).
 //!
 //! ## Format conventions
 //! * Bind parameter format list: empty = all text, one = applies to all, else one per parameter
@@ -143,6 +143,10 @@ fn send(ctx: &mut SessionCtx<'_>, msg: Backend) -> WireResult<()> {
 }
 
 fn report_error(ctx: &mut SessionCtx<'_>, err: PgError) -> WireResult<()> {
+    // A failed COPY leaves no channel state behind for the next one.
+    if let Some(copy) = &ctx.copy {
+        copy.finish_statement(false, &ctx.io)?;
+    }
     if err.severity == Severity::Fatal || err.severity == Severity::Panic {
         let mut io = ctx.io.borrow_mut();
         result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;

@@ -502,7 +502,9 @@ fn with_ctx<R>(
     let io = IoConfig::default();
     let session = TestSession::default();
     let fctx = FuncCtx { env: ctx.env, io: &io, session: &session, arg_types, result_type, collation: 0 };
-    f(&fctx)
+    let out = f(&fctx);
+    ctx.notices.borrow_mut().append(&mut session.notices.borrow_mut());
+    out
 }
 
 fn invoke(
@@ -803,6 +805,7 @@ mod tests {
             param_values: params,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         simplify_expr(&mut st, e)
@@ -1070,6 +1073,7 @@ mod tests {
             param_values: None,
             options: PlanOptions::default(),
             table_rows: HashMap::new(),
+            notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
         let cmp = binop("=", col(1, TypeId::INT4), int(1), TypeId::BOOL);

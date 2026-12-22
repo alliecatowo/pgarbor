@@ -27,7 +27,7 @@
 //!   `Stream`, apply `tcp_nodelay`, take a `shared.threads` permit - none available: drop the socket
 //!   immediately (flood protection) - else `thread::Builder::new().name("pgarbor-conn-N")
 //!   .spawn(move || connection::serve_connection(..))`. A spawn failure drops the stream.
-//! On exit remove the Unix socket file (only the one this listener created).
+//!   On exit remove the Unix socket file (only the one this listener created).
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -155,8 +155,10 @@ pub fn insert_input_row(
             Some(conflict) => match dml_conflict::insert_or_resolve(
                 ex,
                 &leaf,
+                td,
                 &leaf_conflict(ex, &leaf, conflict),
                 leaf_row,
+                &spec.generated,
                 conflict_state,
             )? {
                 ConflictOutcome::Inserted { rowid, row } => {
@@ -181,7 +183,7 @@ pub fn insert_input_row(
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
     }
     match &spec.on_conflict {
-        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, conflict, row, conflict_state)? {
+        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, td, conflict, row, &spec.generated, conflict_state)? {
             ConflictOutcome::Inserted { rowid, row } => Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row })),
             ConflictOutcome::Updated { rowid, old, row } => {
                 Ok(Some(InsertedRow { table: td.oid, rowid, old: Some(old), row }))

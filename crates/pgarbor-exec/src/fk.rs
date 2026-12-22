@@ -540,17 +540,15 @@ fn change_referencing(
         let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, &fk_key)? else {
             continue;
         };
-        match action {
+        let applied = match action {
             FkAction::Cascade => match &new_fk_vals {
-                None => {
-                    apply_delete(ex, fk_td, rowid, &img)?;
-                }
+                None => apply_delete(ex, fk_td, rowid, &img).map(|_| ()),
                 Some(vals) => {
                     let mut row = img.clone();
                     for (a, v) in fk.cols.iter().zip(vals.iter()) {
                         set_col(&mut row, *a, v.clone())?;
                     }
-                    apply_update(ex, fk_td, rowid, &img, row, Some(fk.cols.as_slice()))?;
+                    apply_update(ex, fk_td, rowid, &img, row, Some(fk.cols.as_slice())).map(|_| ())
                 }
             },
             FkAction::SetNull | FkAction::SetDefault => {
@@ -563,14 +561,72 @@ fn change_referencing(
                     };
                     set_col(&mut row, *a, v)?;
                 }
-                apply_update(ex, fk_td, rowid, &img, row, Some(set_cols.as_slice()))?;
+                apply_update(ex, fk_td, rowid, &img, row, Some(set_cols.as_slice())).map(|_| ())
             }
             FkAction::NoAction | FkAction::Restrict => {
                 return Err(PgError::internal("unexpected referential action in cascade"));
             }
+        };
+        if let Err(e) = applied {
+            // PG runs these actions as SPI statements, so a constraint failure on the referencing
+            // row is reported with the statement as its CONTEXT (`ri_triggers.c`).
+            if e.sqlstate.class() == "23" {
+                let sql = referencing_action_sql(fk_td, fk, action, &set_cols, new_fk_vals.is_some())?;
+                return Err(e.with_context_line(sql));
+            }
+            return Err(e);
         }
     }
     Ok(())
+}
+
+/// The statement PG's RI trigger runs on the referencing table: `UPDATE ONLY` for SET NULL /
+/// SET DEFAULT / ON UPDATE CASCADE (`$1..$n` bind the new key for the update form), and the
+/// quoting always double-quotes names as `ri_triggers.c` does.
+fn referencing_action_sql(
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    set_cols: &[i16],
+    cascade_update: bool,
+) -> Result<String> {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let col_name = |attnum: i16| -> Result<String> {
+        fk_td
+            .cols
+            .iter()
+            .find(|c| c.attnum == attnum)
+            .map(|c| q(&c.name))
+            .ok_or_else(|| PgError::internal("referential action column is missing from the table"))
+    };
+    let n = fk.cols.len();
+    let mut sets: Vec<String> = Vec::new();
+    let mut wheres: Vec<String> = Vec::new();
+    let mut where_base = 0;
+    match action {
+        FkAction::Cascade if cascade_update => {
+            for (i, a) in fk.cols.iter().enumerate() {
+                sets.push(format!("{} = ${}", col_name(*a)?, i + 1));
+            }
+            where_base = n;
+        }
+        FkAction::SetNull | FkAction::SetDefault => {
+            let value = if action == FkAction::SetNull { "NULL" } else { "DEFAULT" };
+            for a in set_cols {
+                sets.push(format!("{} = {value}", col_name(*a)?));
+            }
+        }
+        _ => {}
+    }
+    for (i, a) in fk.cols.iter().enumerate() {
+        wheres.push(format!("${} OPERATOR(pg_catalog.=) {}", where_base + i + 1, col_name(*a)?));
+    }
+    let table = format!("{}.{}", q(&fk.fk_schema), q(&fk.fk_table_name));
+    let head = match action {
+        FkAction::Cascade if !cascade_update => format!("DELETE FROM ONLY {table}"),
+        _ => format!("UPDATE ONLY {table} SET {}", sets.join(", ")),
+    };
+    Ok(format!("SQL statement \"{head} WHERE {}\"", wheres.join(" AND ")))
 }
 
 #[cfg(test)]

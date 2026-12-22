@@ -187,6 +187,7 @@ impl Evolving {
             table_name: self.rel_name.clone(),
             table_oid: Some(self.oid),
             columns,
+            schema: None,
         }
     }
 }
@@ -242,7 +243,7 @@ fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
     if let Some(cat) = &qn.catalog {
         if *cat != b.ctx.session.database {
-            return Err(diag::cross_database(&qn.display(), qn.pos));
+            return Err(diag::cross_database_relation(&qn.display(), qn.pos));
         }
     }
     Ok(qn)
@@ -287,13 +288,6 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
         }
         Some(ClassRef::Sequence(oid)) => Some((oid, RelKind::Sequence)),
     })
-}
-
-/// 42P01 `relation "x" does not exist` for the ALTER / RENAME family. PG raises this from
-/// `RangeVarGetRelidExtended` (`AlterTableLookupRelation`), which sets no error position, unlike
-/// the parser's own relation lookup for DML and DDL targets.
-fn missing_relation(qn: &QualName) -> PgError {
-    errors::relation_does_not_exist(qn.schema_str(), &qn.name)
 }
 
 /// Syntax error at a token (generic message when the token is not known).
@@ -790,7 +784,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             &col_names,
                         )
                     })?;
-                    if !matches!(bound.volatility(), Volatility::Immutable) {
+                    if bound.volatility() != Volatility::Immutable {
                         return Err(PgError::new(
                             SqlState::INVALID_OBJECT_DEFINITION,
                             "generation expression is not immutable",
@@ -835,6 +829,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     table_name: table.clone(),
                     table_oid: Some(ev.oid),
                     columns: with_new_column(&base_cols, name.as_str(), type_id),
+                    schema: None,
                 };
                 if let Some(c) =
                     bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx)?
@@ -1355,7 +1350,7 @@ fn cmd_alter_expression(
                     &col_names,
                 )
             })?;
-            if !matches!(bound.volatility(), Volatility::Immutable) {
+            if bound.volatility() != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     "generation expression is not immutable",
@@ -1600,6 +1595,10 @@ fn bind_collation(b: &mut Binder, cname: &ObjectName, type_id: TypeId) -> Result
 /// which PGArbor does not have.
 pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[AttributeAction]) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
+    // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
+    if let Some(schema) = qn.schema_str() {
+        b.env.namespace_oid(schema)?;
+    }
     let (oid, kind) = match lookup_target(b, &qn)? {
         Some(found) => found,
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1687,12 +1686,10 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
             if at.if_exists {
                 return Ok(BoundStatement::Noop {
                     tag: "ALTER TABLE".to_string(),
-                    notices: vec![errors::kind_does_not_exist_skipping(
-                        "relation", None, &qn.name,
-                    )],
+                    notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
                 });
             }
-            return Err(missing_relation(&qn));
+            return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
         }
     };
     if kind == RelKind::CompositeType {
@@ -1821,7 +1818,7 @@ pub fn bind_alter_index(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
                 let oid = match lookup_target(b, &qn)? {
                     Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
                     Some(_) => return Err(errors::not_a(&qn.name, "index")),
-                    None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+                    None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
                 };
                 let new_name = rename_target(b, index_name)?;
                 Ok(BoundStatement::Alter(Box::new(
@@ -1857,7 +1854,7 @@ pub fn bind_alter_index_rename(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let new_name = b.ident(new_name);
     Ok(BoundStatement::Alter(Box::new(AlterAction::RenameRelation {
@@ -1887,6 +1884,34 @@ pub(super) fn check_tablespace_name(name: &str) -> Result<()> {
     }
 }
 
+/// `ExtraStatement::AlterIndexColumnOptions`: `ALTER INDEX [IF EXISTS] i ALTER COLUMN c SET (..)` /
+/// `RESET (..)`. PG checks the relation first, then refuses the subcommand for every index (SQLSTATE
+/// 42809, detail "This operation is not supported for indexes."); the column is not looked up.
+pub fn bind_alter_index_column_options(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    set: bool,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    match lookup_target(b, &qn)? {
+        Some((_, RelKind::Index)) | Some((_, RelKind::PartitionedIndex)) => {
+            let verb = if set { "SET" } else { "RESET" };
+            Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action ALTER COLUMN ... {verb} cannot be performed on relation \"{}\"", qn.name),
+            )
+            .with_detail("This operation is not supported for indexes."))
+        }
+        Some(_) => Err(errors::not_a(&qn.name, "index")),
+        None if if_exists => Ok(BoundStatement::Noop {
+            tag: "ALTER INDEX".to_string(),
+            notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+        }),
+        None => Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+    }
+}
+
 /// `ExtraStatement::AlterIndex`: `ALTER INDEX [IF EXISTS] i SET (..) | RESET (..) | SET TABLESPACE t`,
 /// comma-separated. PG applies the subcommands in order; the catalog takes one reset list and one set
 /// list and applies the resets first, so a RESET after a SET in the same statement is 0A000 here.
@@ -1906,7 +1931,7 @@ pub fn bind_alter_index_options(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -1950,7 +1975,7 @@ pub fn bind_alter_table_options(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -1993,7 +2018,7 @@ pub fn bind_alter_table_cluster(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let target = match index {
         None => None,
@@ -2051,7 +2076,7 @@ pub fn bind_alter_view_options(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let mut set: Vec<String> = Vec::new();
     let mut reset: Vec<String> = Vec::new();
@@ -2095,7 +2120,7 @@ pub fn bind_alter_view_column_default(
                 notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
-        None => return Err(missing_relation(&qn)),
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let op = match default {
         Some(value) => AlterColumnOperation::SetDefault { value: value.clone() },

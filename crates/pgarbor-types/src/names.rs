@@ -482,7 +482,7 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
         ));
     }
     let mut tn = TypeName::default();
-    let (last, last_q) = parts.pop().unwrap();
+    let Some((last, last_q)) = parts.pop() else { return Err(p.err_here()) };
     tn.quoted = last_q;
     tn.name = last;
     if let Some((sch, _)) = parts.pop() {
@@ -724,12 +724,6 @@ fn format_type_impl(env: &dyn TypeEnv, oid: Oid, typmod_v: i32, typmod_given: bo
 // CONTRACT
 pub fn format_type(env: &dyn TypeEnv, oid: Oid, typmod: i32) -> Result<String> {
     format_type_impl(env, oid, typmod, true)
-}
-
-/// `format_type(oid, NULL)`: PG leaves FORMAT_TYPE_TYPEMOD_GIVEN unset, so `bpchar` prints as
-/// `character` (the typmod-given form with -1 prints `bpchar`, see [`format_type`]).
-pub fn format_type_no_typmod(env: &dyn TypeEnv, oid: Oid) -> Result<String> {
-    format_type_impl(env, oid, -1, false)
 }
 
 /// Short display name used inside error messages for builtin types (PG uses `format_type_be`, i.e.

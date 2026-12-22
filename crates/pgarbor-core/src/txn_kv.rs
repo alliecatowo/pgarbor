@@ -13,7 +13,7 @@
 //!    `lock_key` first and decide). Keys in space 2 (sequences) skip locking (non-transactional
 //!    state, see sequence/store.rs).
 //! 3. `overlay.put/delete`; `txn.wrote = true`; session `backend_xid = Some(txn.id)` on first write.
-//! `delete` returns whether the key was visible in the merged view before deleting.
+//!    `delete` returns whether the key was visible in the merged view before deleting.
 //!
 //! `put_fresh`: insert of a key whose uniqueness is guaranteed by construction (a table row key
 //! built from a rowid just returned by `alloc::next_rowid` for this txn) — skips step 2 (no lock
@@ -66,7 +66,7 @@ impl<'t> TxnKv<'t> {
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         match self.txn.overlay.view_get(view, key) {
             Some(entry) => Ok(entry),
-            None => snap.tree.get(key),
+            None => snap.base_get(key),
         }
     }
 
@@ -80,7 +80,7 @@ impl<'t> TxnKv<'t> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, lower, upper)?;
-        let base = snap.tree.scan(lower, upper)?;
+        let base = snap.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(view, base, lower, upper, limit)
     }
 
@@ -158,13 +158,13 @@ impl KvRead for TxnKv<'_> {
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         match self.txn.overlay.get(key) {
             Some(entry) => Ok(entry.map(|v| v.to_vec())),
-            None => snap.tree.get(key),
+            None => snap.base_get(key),
         }
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, lower, upper)?;
-        let base = snap.tree.scan(lower, upper)?;
+        let base = snap.base_scan(lower, upper)?;
         crate::overlay::merge_scan(base, &self.txn.overlay, lower, upper)
     }
 }

@@ -33,6 +33,7 @@ use crate::geometry;
 use crate::oids;
 use crate::io as pg_io;
 use crate::registry::{self, TypeInfo};
+use crate::tsearch::{TsQuery, TsVector};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Lease ID used in every `unimplemented` error of this module.
@@ -122,6 +123,8 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "macaddr_in" => Ok(Datum::MacAddr(network::parse_macaddr(s)?)),
         "macaddr8_in" => Ok(Datum::MacAddr8(network::parse_macaddr8(s)?)),
         "aclitemin" => aclitem_in(s),
+        "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
+        "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
         "txid_snapshot_in" => crate::txid_snapshot::input(s),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ => Err(unsupported_type(ctx, ty)),
@@ -150,6 +153,14 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
             other => Err(type_mismatch("macaddr", other)),
         },
         "aclitemout" => aclitem_out(d),
+        "tsvectorout" => match d {
+            Datum::TsVector(v) => Ok(v.output()),
+            _ => Err(type_mismatch("tsvector", d)),
+        },
+        "tsqueryout" => match d {
+            Datum::TsQuery(q) => Ok(q.output()),
+            _ => Err(type_mismatch("tsquery", d)),
+        },
         "anyarray_out" | "anycompatiblearray_out" => array_out(ctx, d),
         // The statistics views build these as their text form.
         "pg_ndistinct_out" | "pg_dependencies_out" => match d {
@@ -172,6 +183,12 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "cash_recv" => money_recv(buf),
+        "tsvectorrecv" => TsVector::recv(buf)
+            .map(|v| Datum::TsVector(Box::new(v)))
+            .ok_or_else(|| pg_io::invalid_binary("")),
+        "tsqueryrecv" => TsQuery::recv(buf)
+            .map(|q| Datum::TsQuery(Box::new(q)))
+            .ok_or_else(|| pg_io::invalid_binary("")),
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
             geometry::recv(ty, buf)
         }
@@ -198,6 +215,14 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         "jsonpath_send" => crate::jsonpath::funcs::send(d),
         "bit_send" | "varbit_send" => bit_send(d),
         "cash_send" => money_send(d),
+        "tsvectorsend" => match d {
+            Datum::TsVector(v) => Ok(v.send()),
+            _ => Err(type_mismatch("tsvector", d)),
+        },
+        "tsquerysend" => match d {
+            Datum::TsQuery(q) => Ok(q.send()),
+            _ => Err(type_mismatch("tsquery", d)),
+        },
         "point_send" | "line_send" | "lseg_send" | "box_send" | "path_send" | "poly_send" | "circle_send" => {
             geometry::send(d)
         }
@@ -248,11 +273,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             Ok(Datum::Int8(bits(&args[0])?.bytes().iter().map(|b| i64::from(b.count_ones())).sum()))
         },
         "bitsubstr" | "bitsubstr_no_len" => |args, _| bit_substring(args),
-        "bitposition" => |args, _| {
-            let needle = bit_output(&args[0])?;
-            let haystack = bit_output(&args[1])?;
-            Ok(Datum::Int4(haystack.find(&needle).map_or(0, |i| i as i32 + 1)))
-        },
+        "bitposition" => |args, _| bit_position(&args[0], &args[1]),
         "bitgetbit" => |args, _| {
             let input = bits(&args[0])?;
             Ok(Datum::Int4(i32::from(input.get(bit_index(input, &args[1])?))))
@@ -275,7 +296,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "bitfromint4" | "bitfromint8" => |args, _| bit_from_int(args),
         "bittoint4" => |args, _| Ok(Datum::Int4(bit_to_int(&args[0], 32, "integer")? as i32)),
         "bittoint8" => |args, _| Ok(Datum::Int8(bit_to_int(&args[0], 64, "bigint")? as i64)),
-        _ => return crate::money::lookup(proc)
+        _ => return crate::tsearch::funcs::lookup(proc)
+            .or_else(|| crate::money::lookup(proc))
             .or_else(|| crate::pg_lsn::lookup(proc))
             .or_else(|| network::lookup(proc))
             .or_else(|| crate::txid_snapshot::lookup(proc))
@@ -412,6 +434,17 @@ fn bit_shift(args: &[Datum], direction: i64) -> Result<Datum> {
         let source = i64::from(i) + displacement;
         (0..i64::from(input.len())).contains(&source) && input.get(source as u32)
     })
+}
+
+/// PG `bitposition(str, substr)`: 1-based bit offset of the leftmost occurrence of `substr` in
+/// `str`, 0 when absent. An empty `str` yields 0 even for an empty `substr`.
+fn bit_position(haystack: &Datum, needle: &Datum) -> Result<Datum> {
+    let haystack = bit_output(haystack)?;
+    let needle = bit_output(needle)?;
+    if haystack.is_empty() {
+        return Ok(Datum::Int4(0));
+    }
+    Ok(Datum::Int4(haystack.find(&needle).map_or(0, |i| i as i32 + 1)))
 }
 
 fn bit_concat(left: &BitString, right: &BitString) -> Result<Datum> {
@@ -959,6 +992,12 @@ mod tests {
         assert_eq!(error.message, "cannot AND bit strings of different sizes");
         assert_eq!(bit_output(&bit_shift(&[padded.clone(), Datum::Int4(-1)], 1).unwrap()).unwrap(), "001");
         assert_eq!(bit_output(&bit_shift(&[padded, Datum::Int4(i32::MIN)], -1).unwrap()).unwrap(), "000");
+        let bits = |text: &str| bit_input(TypeId::of(oids::VARBIT), text).unwrap();
+        assert_eq!(bit_position(&bits("00001010"), &bits("1010")).unwrap(), Datum::Int4(5));
+        assert_eq!(bit_position(&bits("0000101"), &bits("1010")).unwrap(), Datum::Int4(0));
+        assert_eq!(bit_position(&bits("00001010"), &bits("")).unwrap(), Datum::Int4(1));
+        assert_eq!(bit_position(&bits(""), &bits("")).unwrap(), Datum::Int4(0));
+        assert_eq!(bit_position(&bits(""), &bits("0")).unwrap(), Datum::Int4(0));
     }
 
     #[test]

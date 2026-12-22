@@ -132,21 +132,19 @@ fn insert_rec(
     drop(page_ref);
     match node {
         Node::Leaf(mut leaf) => {
-            if let Some(l) = expect_level {
-                if l != 0 {
+            if let Some(l) = expect_level
+                && l != 0 {
                     return Err(error::invalid_page(page, format!("leaf found where level {l} expected")));
                 }
-            }
             let mut replaced = false;
             let mut append = false;
             match leaf.search(key) {
                 Ok(i) => {
                     replaced = true;
-                    if let (LeafValue::Inline(a), LeafValue::Inline(b)) = (&leaf.entries[i].value, value) {
-                        if a == b {
+                    if let (LeafValue::Inline(a), LeafValue::Inline(b)) = (&leaf.entries[i].value, value)
+                        && a == b {
                             return Ok(Rec { id: page, level: 0, split: None, replaced: true });
                         }
-                    }
                     if let LeafValue::Overflow { first, len } = leaf.entries[i].value {
                         release_overflow(sink, first, len)?;
                     }
@@ -178,14 +176,13 @@ fn insert_rec(
             Ok(Rec { id: left_id, level: 0, split: Some((sep, right_id)), replaced })
         }
         Node::Internal(mut node) => {
-            if let Some(l) = expect_level {
-                if l != node.level {
+            if let Some(l) = expect_level
+                && l != node.level {
                     return Err(error::invalid_page(
                         page,
                         format!("child has level {} where level {l} expected", node.level),
                     ));
                 }
-            }
             let level = node.level;
             let i = node.child_index(key);
             let last = node.entries.len();
@@ -245,7 +242,7 @@ fn choose_split(lens: &[usize], header: usize, cap: usize, middle: bool) -> Opti
             continue;
         }
         let diff = l.abs_diff(r);
-        if best.map_or(true, |(d, _)| diff < d) {
+        if best.is_none_or(|(d, _)| diff < d) {
             best = Some((diff, idx));
         }
     }

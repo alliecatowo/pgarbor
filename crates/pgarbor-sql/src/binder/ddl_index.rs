@@ -162,7 +162,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     let qn: QualName = b.qual(n)?;
     if let Some(cat) = &qn.catalog {
         if *cat != b.ctx.session.database {
-            return Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos));
+            return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
     }
     let env: &'a CatalogEnv = b.env;
@@ -264,7 +264,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
     reject_system_expr(b, &ic.column.expr, ExprCtx::index_expr())?;
     let (bound, stored_expr) =
         stored::bind_ddl_expr(b, &ic.column.expr, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
-    ensure_immutable(b, &ic.column.expr, &bound, "index expression")?;
+    ensure_immutable(b, &bound, "index expression")?;
 
     let func_name = match &bound.kind {
         ExprKind::FuncCall(f) if !f.is_cast_call => Some(f.name.clone()),
@@ -331,6 +331,16 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
 /// known) must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not
 /// accept data type y`).
 fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method: IndexMethod) -> Result<Oid> {
+    resolve_builtin_opclass(b, n, key_type, method).map(|(oid, _)| oid)
+}
+
+/// [`resolve_opclass`], also returning whether it is the default class of its input type.
+pub(super) fn resolve_builtin_opclass(
+    b: &mut Binder,
+    n: &ObjectName,
+    key_type: Option<Oid>,
+    method: IndexMethod,
+) -> Result<(Oid, bool)> {
     let qn: QualName = b.qual(n)?;
     let visible = qn.schema_str().is_none_or(|s| s == "pg_catalog");
     let am = method.am_oid();
@@ -346,7 +356,7 @@ fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
     }
-    Ok(row.oid)
+    Ok((row.oid, row.is_default))
 }
 
 /// INCLUDE columns: plain existing columns (42703 otherwise).
@@ -376,12 +386,11 @@ fn bind_predicate(b: &mut Binder, rel: &Relation, e: &Expr) -> Result<StoredExpr
         let actual = b.type_name(bound.ty);
         return Err(diag::not_boolean("WHERE", &actual, b.pos(e)));
     }
-    ensure_immutable(b, e, &bound, "index predicate")?;
+    ensure_immutable(b, &bound, "index predicate")?;
     Ok(stored_expr)
 }
 
-/// `WITH (name = value, ...)` -> `name=value` strings; a bare name means `true` (PG `defGetString`).
-/// The catalog checks names and values.
+/// `WITH (name = value, ...)` -> `name=value` strings. The access method (`index_am`) checks names and values.
 fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(with.len());
     for e in with {
@@ -391,6 +400,7 @@ fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
                 Expr::Identifier(id) => (id, value_text(b, right, pos)?),
                 _ => return Err(diag::syntax("syntax error", pos)),
             },
+            // `WITH (name)` is the boolean `true` (PG `defGetString` of a bare option).
             Expr::Identifier(id) => (id, "true".to_string()),
             _ => return Err(diag::syntax("syntax error", pos)),
         };
@@ -415,11 +425,10 @@ fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
 /// `index predicate`.
-fn ensure_immutable(b: &Binder, e: &Expr, bound: &BoundExpr, what: &str) -> Result<()> {
-    if matches!(bound.volatility(), Volatility::Immutable) {
+fn ensure_immutable(b: &Binder, bound: &BoundExpr, what: &str) -> Result<()> {
+    if bound.volatility() == Volatility::Immutable {
         return Ok(());
     }
-    let _ = (b, e);
     Err(diag::invalid_object_definition(format!("functions in {what} must be marked IMMUTABLE"), None))
 }
 

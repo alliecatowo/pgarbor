@@ -297,11 +297,10 @@ impl Inner {
     fn check_new_edge(&mut self, a: TxnId, b: TxnId, me: TxnId, phase: Phase) -> Result<()> {
         let mut structs: Vec<(TxnId, TxnId, (u64, u64))> =
             self.committed_outs(b).into_iter().map(|t3| (a, b, t3)).collect();
-        if let (Some(xa), Some(xb)) = (self.xacts.get(&a), self.xacts.get(&b)) {
-            if xb.status != Status::Active {
+        if let (Some(xa), Some(xb)) = (self.xacts.get(&a), self.xacts.get(&b))
+            && xb.status != Status::Active {
                 structs.extend(xa.ins.iter().map(|&t1| (t1, a, (xb.order, xb.commit_lo))));
             }
-        }
         for (t1, t2, t3) in structs {
             if !self.dangerous(t1, t2, t3) {
                 continue;
@@ -318,11 +317,10 @@ impl Inner {
             } else {
                 format!("Canceled on conflict out to pivot {}, during {}", t2.0, phase.verb())
             };
-            if let Some(x) = self.xacts.get_mut(&victim) {
-                if x.doomed.is_none() {
+            if let Some(x) = self.xacts.get_mut(&victim)
+                && x.doomed.is_none() {
                     x.doomed = Some(reason.clone());
                 }
-            }
             if victim == me {
                 return Err(failure(&reason));
             }
@@ -381,11 +379,10 @@ impl Inner {
             })
             .map(|(oid, _)| *oid)
             .collect();
-        if let Some(me) = self.xacts.get_mut(&id) {
-            if !me.writes.contains(key) {
+        if let Some(me) = self.xacts.get_mut(&id)
+            && !me.writes.contains(key) {
                 me.writes.insert(key.to_vec());
             }
-        }
         for r in targets {
             let fresh = self.xacts.get_mut(&r).is_some_and(|x| x.outs.insert(id));
             if let Some(me) = self.xacts.get_mut(&id) {
@@ -456,11 +453,10 @@ impl Inner {
             }
         }
         for p in to_doom {
-            if let Some(x) = self.xacts.get_mut(&p) {
-                if x.doomed.is_none() {
+            if let Some(x) = self.xacts.get_mut(&p)
+                && x.doomed.is_none() {
                     x.doomed = Some(PIVOT.to_string());
                 }
-            }
         }
         Ok(())
     }

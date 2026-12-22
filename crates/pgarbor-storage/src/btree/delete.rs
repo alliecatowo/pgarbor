@@ -452,7 +452,7 @@ mod tests {
 
     fn make_key(n: u64, pad: usize) -> Vec<u8> {
         let mut k = format!("key-{n:08}").into_bytes();
-        k.extend(std::iter::repeat(b'x').take(pad));
+        k.extend(std::iter::repeat_n(b'x', pad));
         k
     }
 
@@ -560,7 +560,7 @@ mod tests {
                 // Phases: insert-heavy, then delete-heavy.
                 let insert = if step < 1800 { rng.next() % 10 < 7 } else { rng.next() % 10 < 3 };
                 if insert {
-                    let vlen = if rng.next() % 40 == 0 { 3000 } else { (rng.next() % 50) as usize };
+                    let vlen = if rng.next().is_multiple_of(40) { 3000 } else { (rng.next() % 50) as usize };
                     let v = vec![(n % 251) as u8; vlen];
                     root = put(&mut s, root, &k, &v).unwrap().root;
                     model.insert(k, v);

@@ -20,6 +20,7 @@
 //!   its key layout; core does not), clamped to >= `FIRST_NORMAL_OID`. Exhaustion (u32::MAX) →
 //!   54000 `OID counter exhausted in branch "<name>"` (PG wraps around and probes for unused OIDs;
 //!   documented gap).
+use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
 use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SqlState, FIRST_NORMAL_OID};
 use std::collections::HashMap;
@@ -85,19 +86,24 @@ fn exhausted_rowids(relid: RelId) -> PgError {
     )
 }
 
-/// Next OID for the txn's branch/database; `seed` is called once per (branch, database) per
-/// process with the latest head tree and must return the smallest OID not used by any catalog row.
+/// Next OID for the txn's branch. As in PostgreSQL there is one counter for all databases, so a
+/// shared object never takes the OID of a local one. `seed` is called once per branch per process,
+/// on the latest head tree of every database, and must return the smallest OID not used by any
+/// catalog row of that tree.
 pub fn next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
     let engine = txn.engine();
     let ids = engine.ids();
-    let key = (txn.branch(), txn.database());
+    let key = (txn.branch(), SHARED_DATABASE_OID);
     let mut map = ids.oids.lock().unwrap_or_else(|e| e.into_inner());
     let cur = match map.get(&key) {
         Some(v) => *v,
         None => {
             let head = engine.branch_head(&key.0, key.1)?;
-            let tree: &dyn KvRead = &head.tree;
-            seed(tree)?.max(FIRST_NORMAL_OID)
+            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID);
+            for database in &head.record.extra_databases {
+                next = next.max(seed(&head.snapshot.tree(database.root)?)?);
+            }
+            next
         }
     };
     if cur == Oid::MAX {

@@ -96,13 +96,29 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
 
 /// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
 fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
-    let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).skip(3).peekable();
-    while words.next_if(|t| t.token == Token::Period).is_some() {
-        words.next();
+    alter_type_verb(tokens).is_some_and(|(_, verb, next)| {
+        (is_word(verb, "SET") && next.token == Token::LParen)
+            || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
+            || (is_word(verb, "DROP") && is_word(next, "VALUE"))
+    })
+}
+
+/// The verb and the word after it in `ALTER TYPE name[.name...] verb next ...`, with the index of the verb among
+/// `tokens`. `None` when the statement ends before them.
+fn alter_type_verb(tokens: &[TokenWithSpan]) -> Option<(usize, &TokenWithSpan, &TokenWithSpan)> {
+    let sig: Vec<usize> = tokens.iter().enumerate().filter(|(_, t)| !matches!(t.token, Token::Whitespace(_))).map(|(i, _)| i).collect();
+    let mut k = 3;
+    while sig.get(k).is_some_and(|&i| tokens[i].token == Token::Period) {
+        k += 2;
     }
-    let (Some(verb), Some(next)) = (words.next(), words.next()) else { return false };
-    (is_word(verb, "SET") && next.token == Token::LParen)
-        || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
+    let (&v, &n) = (sig.get(k)?, sig.get(k + 1)?);
+    Some((v, &tokens[v], &tokens[n]))
+}
+
+/// `ALTER TYPE name DROP VALUE ...` (gram.y rejects it with feature_not_supported at the DROP token); returns the
+/// index of that DROP token.
+fn drop_enum_value_at(tokens: &[TokenWithSpan]) -> Option<usize> {
+    alter_type_verb(tokens).filter(|(_, verb, next)| is_word(verb, "DROP") && is_word(next, "VALUE")).map(|(v, _, _)| v)
 }
 
 /// Parse the chunk.
@@ -144,6 +160,13 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
         return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
+    }
+    if let Some(v) = drop_enum_value_at(&cx.tokens) {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
+        return Err(match cx.src.pos_of_span(cx.tokens[v].span.clone()) {
+            Some(p) => e.with_position(p),
+            None => e,
+        });
     }
     let stmt = if at(0, "CREATE") {
         cx.expect_word("CREATE")?;

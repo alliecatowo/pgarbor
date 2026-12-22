@@ -75,7 +75,8 @@ use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, TrimWhereField, Value,
+    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, Spanned, TrimWhereField,
+    Value,
 };
 
 use pgarbor_catalog::StoredExpr;
@@ -316,6 +317,12 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
     let resolved = match resolve_with(b, &cands, &name, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
+            if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
+                return Ok(field);
+            }
+            return Err(misplaced_order_by(e, f));
+        }
         Err(e) => return Err(misplaced_order_by(e, f)),
     };
 
@@ -627,6 +634,18 @@ fn mark_sql_extract(mut e: BoundExpr) -> BoundExpr {
     e
 }
 
+/// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
+/// the word before the `(` and blanks that precede the operand's first token.
+fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
+    let text = src.text();
+    let start = src.byte_offset(operand.span().start)?;
+    let head = text.get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    ["substring", "substr"].into_iter().find_map(|kw| {
+        let at = head.len().checked_sub(kw.len())?;
+        head.get(at..)?.eq_ignore_ascii_case(kw).then(|| src.pos_of_byte(at))
+    })
+}
+
 /// `Extract`, `Substring`, `Position`, `Overlay`, `Trim`, `Ceil`, `Floor` forms (module docs
 /// "Special syntax"). `e` is the whole `Expr`; only those variants are passed.
 pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
@@ -666,7 +685,14 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            pg_call(b, name, args, pos, ec)
+            // Without FROM or FOR, gram.y reads `SUBSTRING(...)` as an ordinary call to `substring`,
+            // so resolution errors are reported at the keyword rather than at the argument.
+            let call_pos = if substring_from.is_none() && substring_for.is_none() {
+                substring_keyword_pos(b.src, expr).or(pos)
+            } else {
+                pos
+            };
+            pg_call(b, name, args, call_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
@@ -1163,6 +1189,39 @@ fn function_style_cast(b: &mut Binder, schema: Option<&str>, name: &str, arg: &B
     coerce::try_coerce(b, arg, TypeId::of(oid), CastContext::Explicit, CoercionForm::ExplicitCall)
 }
 
+/// PG `ParseComplexProjection` (`ParseFuncOrColumn`): when no function matches `name(x)` and `x` is a composite
+/// value with a field called `name`, the call is the field selection `x.name` (function notation). `None` for any
+/// other shape, or when the composite has no such field, so the caller keeps the undefined-function error.
+fn complex_projection(
+    b: &mut Binder,
+    f: &Function,
+    args: &[BoundArg],
+    names: &[Option<String>],
+    name: &str,
+    pos: Option<u32>,
+) -> Result<Option<BoundExpr>> {
+    let [arg] = args else { return Ok(None) };
+    if names.iter().any(|n| n.is_some()) || is_star_call(f) || f.over.is_some() || f.filter.is_some() {
+        return Ok(None);
+    }
+    if !f.within_group.is_empty() {
+        return Ok(None);
+    }
+    let composite = matches!(arg.expr.kind, crate::ir::ExprKind::Row(_)) || {
+        let base = registry::base_type(b.env, arg.expr.ty.oid);
+        b.env.type_info(base).is_some_and(|t| t.is_composite())
+    };
+    if !composite {
+        return Ok(None);
+    }
+    let field = sqlparser::ast::Ident::with_quote('"', name);
+    match super::expr_misc::select_field(b, arg.expr.clone(), &field, arg.pos.or(pos)) {
+        Ok(e) => Ok(Some(e)),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// PG `ParseFuncOrColumn`: an undefined aggregate call with more than one ORDER BY item is a
 /// misplaced ORDER BY (`string_agg(k ORDER BY k, ',')`), reported with its own HINT.
 fn misplaced_order_by(e: PgError, f: &Function) -> PgError {
@@ -1236,6 +1295,25 @@ fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_keyword_position_precedes_the_argument() {
+        use crate::source::SourceMap;
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        for (sql, want) in [("substring( B'1011')", 1), ("substr(x)", 1), ("substring((x))", 1)] {
+            let src = SourceMap::new(sql);
+            let parsed = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("test expression parses");
+            match parsed {
+                Expr::Substring { expr, .. } => assert_eq!(substring_keyword_pos(&src, &expr), Some(want), "{sql}"),
+                _ => unreachable!("test input is a SUBSTRING call"),
+            }
+        }
+    }
 
     #[test]
     fn record_to_string_io_requires_cast_syntax() -> Result<()> {

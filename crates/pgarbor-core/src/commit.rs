@@ -9,16 +9,16 @@
 //! 4. `w = container.begin_write()` (the container's single writer; held briefly). Then
 //!    `apply_commit(&mut w, ..)`:
 //!    a. `rec = directory::load_record(&w.tree(dir) .. )` — read the CURRENT branch record inside
-//!       the write txn (heads may have moved since our snapshot; keys we wrote are locked by us,
-//!       so applying our overlay to the newer head loses no update).
+//!    the write txn (heads may have moved since our snapshot; keys we wrote are locked by us,
+//!    so applying our overlay to the newer head loses no update).
 //!    b. Deleted, or `rec.generation != self.generation` → abort `w`, `release_all()`, return
-//!       `error::branch_changed_under_transaction(name)` (never apply onto a foreign root).
+//!    `error::branch_changed_under_transaction(name)` (never apply onto a foreign root).
 //!    c. `old_root = rec.database_root(db)`; `new_root = w.apply(old_root, &overlay.to_batch()?)`.
 //!    d. `ops::advance_head(&mut w.tree(dir), &OpCtx{commit_seq: w.commit_seq(), now},
 //!       &branch, generation, db, new_root)`; `w.set_directory_root(new_dir)`.
 //!    e. `seq = w.commit()?` — durable when Ok. Any Err (53100 disk full, 58030 I/O, poisoned) →
-//!       the transaction is rolled back (`release_all()`) and the error returned (PG reports the
-//!       error; nothing became visible).
+//!    the transaction is rolled back (`release_all()`) and the error returned (PG reports the
+//!    error; nothing became visible).
 //! 5. AFTER durability: `engine.sequences().invalidate_keys(branch, db, overlay space-2 keys)`
 //!    (DROP SEQUENCE / ALTER SEQUENCE committed), then `release_all()` — releasing key locks only
 //!    now guarantees a woken waiter's fresh head already contains our commit.
@@ -26,13 +26,15 @@
 //! 7. `Ok(Committed{seq: Some(seq)})`.
 //!
 //! Group commit / fsync batching is out of scope for v1 (2 fsyncs per writing commit).
+use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
+use std::collections::BTreeMap;
 use crate::error;
 use crate::txn::Txn;
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
 use pgarbor_common::{CommitSeq, Oid, RelId, Result, SpaceId};
-use pgarbor_storage::WriteTxn;
+use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
@@ -84,12 +86,11 @@ impl Txn {
         // 2. SSI hook (ssi.rs). Runs before the read-only shortcut: a read-only SERIALIZABLE
         //    transaction can still be the first committer that dooms a pivot.
         let engine = Arc::clone(&self.engine);
-        if engine.ssi().is_active() {
-            if let Err(e) = engine.ssi().pre_commit(&self) {
+        if engine.ssi().is_active()
+            && let Err(e) = engine.ssi().pre_commit(&self) {
                 self.abandon_commit();
                 return Err(e);
             }
-        }
         // 3. Nothing to write: no storage access at all.
         if self.overlay.is_empty() {
             crate::ssi::finish_txn(&self, true);
@@ -149,23 +150,43 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     if rec.state == BranchState::Deleted || rec.generation != txn.generation {
         return Err(error::branch_changed_under_transaction(&txn.branch_name));
     }
-    let old_root = match rec.database_root(db) {
-        Some(r) => r,
-        None => return Err(error::database_not_in_branch(db, &txn.branch_name)),
+    let root_of = |database: Oid| {
+        rec.database_root(database).ok_or_else(|| error::database_not_in_branch(database, &txn.branch_name))
     };
-    let batch = txn.overlay.to_batch()?;
-    let new_root = w.apply(old_root, &batch)?;
+    let old_root = root_of(db)?;
+    // Shared rows go to their own tree; both roots move in this one storage transaction.
+    let (local, shared) = if db == SHARED_DATABASE_OID {
+        (txn.overlay.to_batch()?, None)
+    } else {
+        let (shared, local): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
+        let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+        (WriteBatch::from_map(local), shared)
+    };
+    let new_root = w.apply(old_root, &local)?;
+    let mut changed = Vec::with_capacity(2);
+    if new_root != old_root {
+        changed.push((db, new_root));
+    }
+    if let Some(batch) = shared {
+        let old_shared = root_of(SHARED_DATABASE_OID)?;
+        changed.push((SHARED_DATABASE_OID, w.apply(old_shared, &batch)?));
+    }
+    if changed.is_empty() {
+        changed.push((db, new_root));
+    }
     let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
     let new_dir = {
         let mut t = w.tree(dir);
-        ops::advance_head(&mut t, &ctx, &branch, txn.generation, db, new_root)?;
+        for (database, root) in changed {
+            ops::advance_head(&mut t, &ctx, &branch, txn.generation, database, root)?;
+        }
         t.root()
     };
     w.set_directory_root(new_dir);
     Ok(new_root)
 }
 
-/// Durable sequence number of the last commit a txn produced (diagnostics helper used by tests).
 pub fn describe_commit(seq: Option<CommitSeq>) -> String {
     match seq {
         Some(s) => format!("committed at {}", s.0),

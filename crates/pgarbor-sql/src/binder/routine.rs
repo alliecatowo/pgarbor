@@ -27,7 +27,6 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
-use pgarbor_types::resolve::func::signature_string;
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
@@ -472,7 +471,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if new.kind == FuncKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-    let hint = format!("Use DROP {drop_word} {} first.", signature_string(env, name, &new.in_arg_types())?);
+    let hint = format!("Use DROP {drop_word} {} first.", pgarbor_catalog::ddl::function::format_signature(env, old.namespace, name, &new.in_arg_types(), false)?);
     let fail = |msg: String| Err(invalid_fn_def(msg).with_hint(hint.clone()));
     if old.ret != new.ret || old.retset != new.retset {
         return fail(if new.kind == FuncKind::Procedure {
@@ -862,6 +861,8 @@ impl RoutineStmt {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
             overriding: self.overriding,
             byte_start: self.byte_start,
             byte_end: self.byte_start + self.text.len(),

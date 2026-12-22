@@ -23,3 +23,6 @@ rand = { workspace = true }
 sqlparser = { workspace = true, features = ["visitor"] }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

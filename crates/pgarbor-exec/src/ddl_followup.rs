@@ -15,7 +15,7 @@
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
 //! | `PopulateMatView{relation}` | `ctas::populate_matview(cx, relation)` |
-//! | `RequireEmptyTable{table, attnum, type_oid}` | if the table has any row -> `pgarbor_catalog::errors::cannot_alter_type_column_uses_it(..)` (0A000) |
+//! | `RequireEmptyTable{table, attnum, type_oid, origin_table}` | if the table has any row -> `pgarbor_catalog::errors::cannot_alter_type_column_uses_it(..)` (0A000) |
 //! Validation scans run under the DDL's relation lock; they read the transaction view and take no row
 //! locks. Every loop polls `check_interrupts` per 1024 rows.
 //!
@@ -31,8 +31,8 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
-use pgarbor_catalog::errors::cannot_alter_type_column_uses_it;
 use pgarbor_catalog::model::common::StoredExpr;
+use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
@@ -169,7 +169,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::RestartSequence { sequence, value } => {
             ex.txn().seq_restart(*sequence, *value)?;
         }
-        FollowUp::RequireEmptyTable { table, attnum, type_oid } => {
+        FollowUp::RequireEmptyTable { table, attnum, type_oid, origin_table } => {
             let td = tabledesc::build_table_desc(ex.se(), *table)?;
             let mut cursor = HeapCursor::new(*table);
             if cursor.next(ex, &td, None)?.is_some() {
@@ -181,7 +181,11 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                     None => return Err(PgError::internal(format!("cache lookup failed for type {type_oid}"))),
                 };
                 let qualified = format!("{}.{}", td.name, col.name);
-                return Err(cannot_alter_type_column_uses_it(&type_name, &qualified));
+                return Err(if *origin_table {
+                    cannot_alter_table_column_uses_row_type(&type_name, &qualified)
+                } else {
+                    cannot_alter_type_column_uses_it(&type_name, &qualified)
+                });
             }
         }
         FollowUp::ValidatePartitionRows { table, default_update } => {
