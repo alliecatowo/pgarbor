@@ -283,6 +283,53 @@ fn btree_gist_exclusion_and_distances() {
     );
 }
 
+/// Counts of PostgreSQL 18.6 after each step.
+#[test]
+fn btree_gist_updates_from_its_oldest_version() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    let functions = "SELECT count(*) || ' ' || string_agg(DISTINCT p.proparallel::text, ',') FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid \
+         WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass \
+         AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'btree_gist')";
+    // What the extension consists of, without the OIDs.
+    let objects = "SELECT md5(string_agg(x, ',' ORDER BY x)) FROM (\
+         SELECT p.oid::regprocedure::text || prosrc || proparallel::text AS x FROM pg_proc p WHERE proname LIKE 'gbt%' \
+         UNION ALL SELECT opcname || opcintype::regtype::text || opcdefault::text FROM pg_opclass WHERE opcname LIKE 'gist_%_ops' \
+         UNION ALL SELECT opfname || amopstrategy || amopopr::regoperator::text FROM pg_amop JOIN pg_opfamily f ON f.oid = amopfamily WHERE opfname LIKE 'gist_%_ops' \
+         UNION ALL SELECT opfname || amprocnum || amproc::regprocedure::text FROM pg_amproc JOIN pg_opfamily f ON f.oid = amprocfamily WHERE opfname LIKE 'gist_%_ops' \
+         UNION ALL SELECT typname::text FROM pg_type WHERE typname LIKE '%gbtreekey%') q";
+    execute(&mut s, "CREATE EXTENSION btree_gist");
+    let fresh = text(&mut s, objects);
+    execute(&mut s, "DROP EXTENSION btree_gist");
+
+    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.2'");
+    assert_eq!(text(&mut s, functions), "158 u");
+    execute(&mut s, "CREATE TABLE keys (i int, u uuid)");
+    execute(&mut s, "CREATE INDEX ON keys USING gist (i)");
+    let by_uuid = "CREATE INDEX ON keys USING gist (u)";
+    assert_eq!(failure(&mut s, by_uuid), "42704 data type uuid has no default operator class for access method \"gist\"");
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.3'");
+    execute(&mut s, by_uuid);
+    assert_eq!(text(&mut s, functions), "165 u");
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.6'");
+    assert_eq!(text(&mut s, functions), "179 s");
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE");
+    assert_eq!(text(&mut s, functions), "212 s,u");
+    assert_eq!(text(&mut s, objects), fresh);
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE");
+    assert_eq!(text(&mut s, "SELECT extversion FROM pg_extension WHERE extname = 'btree_gist'"), "1.8");
+    assert_eq!(
+        failure(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.2'"),
+        "22023 extension \"btree_gist\" has no update path from version \"1.8\" to version \"1.2\""
+    );
+    execute(&mut s, "CREATE ROLE visitor");
+    execute(&mut s, "SET ROLE visitor");
+    assert_eq!(failure(&mut s, "ALTER EXTENSION btree_gist UPDATE"), "42501 must be owner of extension btree_gist");
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "DROP EXTENSION btree_gist CASCADE");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM pg_proc WHERE proname LIKE 'gbt%'"), "0");
+}
+
 #[test]
 fn xml2_queries() {
     check(
