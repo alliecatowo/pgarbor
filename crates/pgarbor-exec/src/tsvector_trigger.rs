@@ -65,12 +65,20 @@ fn named_config(env: &dyn TypeEnv, name: &str) -> Result<Oid> {
             format!("text search configuration name \"{name}\" must be schema-qualified"),
         ));
     }
-    env.reg_lookup(RegKind::Config, name)?.ok_or_else(|| {
-        PgError::new(
-            SqlState::UNDEFINED_OBJECT,
-            format!("text search configuration \"{}\" does not exist", parts.join(".")),
-        )
-    })
+    if let Some(found) = env.reg_lookup(RegKind::Config, name)? {
+        return Ok(found);
+    }
+    // The `regconfig` lookup does not tell a missing schema from a missing configuration.
+    if let [.., schema, _] = parts.as_slice() {
+        let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+        if env.reg_lookup(RegKind::Namespace, &quoted)?.is_none() {
+            return Err(PgError::new(SqlState::INVALID_SCHEMA_NAME, format!("schema \"{schema}\" does not exist")));
+        }
+    }
+    Err(PgError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("text search configuration \"{}\" does not exist", parts.join(".")),
+    ))
 }
 
 /// The NEW row (live columns only) with the tsvector column rebuilt from the text columns.
