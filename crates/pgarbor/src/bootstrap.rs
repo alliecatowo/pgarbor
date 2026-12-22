@@ -232,6 +232,7 @@ fn build_session(
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
         cursor_positions: None,
+        cursor_backward: false,
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),

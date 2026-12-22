@@ -96,23 +96,64 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
 /// `rls` names the write being done (`RlsInsert` / `RlsUpdate`): MERGE and `ON CONFLICT DO UPDATE`
 /// carry both sets.
 pub fn enforce(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<()> {
-    let wco = statement_wco(ex, td);
-    check_wco(ex, td, row, &wco, rls)?;
+    let wco = statement_wco(ex, td)?;
+    wco.check(ex, td, row, rls)?;
     check_not_null(ex, td, row)?;
     check_constraints(ex, td, row)?;
-    check_wco(ex, td, row, &wco, WcoKind::ViewCheck)
+    wco.check(ex, td, row, WcoKind::ViewCheck)
 }
 
-fn statement_wco(ex: &Executor, td: &TableDesc) -> Vec<pgarbor_sql::ir::TargetWco> {
-    ex.cx.stmt.wco.iter().rev().find(|(oid, _)| *oid == td.oid).map(|(_, w)| w.clone()).unwrap_or_default()
+/// The running statement's WITH CHECK OPTIONs as they apply to rows of one relation.
+struct StatementWco {
+    wco: Vec<pgarbor_sql::ir::TargetWco>,
+    /// The statement's target, when the row is stored in one of its partitions or inheritance
+    /// children: the expressions number the target's columns.
+    target: Option<std::rc::Rc<TableDesc>>,
 }
 
-/// The statement's row-security checks of one kind: an INSERT's proposed row (PG checks it before the
-/// speculative insertion of `INSERT ... ON CONFLICT`, so a conflicting row is still rejected), or the
-/// existing row a MERGE / `ON CONFLICT DO UPDATE` is about to change.
+impl StatementWco {
+    fn check(&self, ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
+        if !self.wco.iter().any(|w| w.kind == kind) {
+            return Ok(());
+        }
+        match &self.target {
+            Some(target) => {
+                let row = crate::partition::convert_row(td, target, row);
+                check_wco(ex, target, &row, &self.wco, kind)
+            }
+            None => check_wco(ex, td, row, &self.wco, kind),
+        }
+    }
+}
+
+/// Only the innermost entry counts: it is the statement doing this write. An outer statement's checks
+/// never apply to what its functions, triggers or referential actions write.
+fn statement_wco(ex: &Executor, td: &TableDesc) -> Result<StatementWco> {
+    let none = StatementWco { wco: Vec::new(), target: None };
+    let Some((target, wco)) = ex.cx.stmt.wco.last().filter(|(_, w)| !w.is_empty()) else { return Ok(none) };
+    if *target == td.oid {
+        return Ok(StatementWco { wco: wco.clone(), target: None });
+    }
+    let snap = ex.cx.se.env.snapshot();
+    let mut pending = vec![td.oid];
+    while let Some(rel) = pending.pop() {
+        for parent in snap.relation(rel).map(|r| r.inherits.as_slice()).unwrap_or_default() {
+            if parent == target {
+                let wco = wco.clone();
+                return Ok(StatementWco { wco, target: Some(crate::tabledesc::table_desc(&*ex.cx, *target)?) });
+            }
+            pending.push(*parent);
+        }
+    }
+    Ok(none)
+}
+
+/// The statement's checks of one kind, for a write that does not go through [`enforce`] or must be
+/// checked before it: an INSERT's proposed row (PG checks it before the speculative insertion of
+/// `INSERT ... ON CONFLICT`, so a conflicting row is still rejected), the new row of an UPDATE that
+/// moves to another partition, or the existing row a MERGE / `ON CONFLICT DO UPDATE` is about to change.
 pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
-    let wco = statement_wco(ex, td);
-    check_wco(ex, td, row, &wco, kind)
+    statement_wco(ex, td)?.check(ex, td, row, kind)
 }
 
 /// Evaluate the WITH CHECK OPTIONs of one kind.

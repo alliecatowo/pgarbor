@@ -633,6 +633,7 @@ mod tests {
             query: StoredExpr { sql: "SELECT 1 AS a".into(), ..Default::default() },
             or_replace: false,
             materialized: false,
+            access_method: None,
             populated: true,
             check_option: None,
             if_not_exists: false,

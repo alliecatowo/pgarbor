@@ -2,7 +2,7 @@
 //! For a subscripted target the parser hands the target and value over as one marker call (see
 //! [`crate::parser::SUBSCRIPT_ASSIGN_MARKER`]); a field-only target is an ordinary qualified name.
 //! The path is bound as for an INSERT column entry, and several assignments to one column nest, so
-//! each reads the old row and keeps the others' results. jsonb subscripts are 0A000.
+//! each reads the old row and keeps the others' results.
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{registry, TypeId};

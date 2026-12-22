@@ -90,6 +90,8 @@ enum Kind {
     Record,
     /// Anonymous `record` whose field types are known from binding.
     Row(Vec<Kind>),
+    /// An `unknown` field of an anonymous record: PG has no comparison or hash function for it.
+    Unknown,
     Unsupported(String),
 }
 
@@ -122,6 +124,7 @@ impl Kind {
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
             Kind::Composite(_) | Kind::Record | Kind::Row(_) => "Record",
+            Kind::Unknown => "unknown",
             Kind::Range => "Range",
             Kind::Unsupported(_) => "unsupported",
         }
@@ -135,10 +138,29 @@ fn kind_of(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
     if ty.oid == oids::RECORD_ARRAY && ty.typmod >= 0 {
         return Ok(Kind::Array(Box::new(kind_of(env, TypeId::new(oids::RECORD, ty.typmod))?)));
     }
-    Ok(match anon_record::comparable_field_types(env, ty) {
-        Some(fields) => Kind::Row(fields.iter().map(|f| kind_of(env, *f)).collect::<Result<_>>()?),
+    Ok(match anon_record::field_types(env, ty) {
+        Some(fields) => Kind::Row(fields.iter().map(|f| field_kind(env, *f)).collect::<Result<_>>()?),
         None => classify(env, ty.oid)?,
     })
+}
+
+/// Kind of one field of an anonymous record. An `unknown` field stays [`Kind::Unknown`] so that
+/// comparing it fails the way PG's `record_cmp` does, rather than comparing it as text.
+fn field_kind(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
+    if ty.oid == oids::UNKNOWN {
+        return Ok(Kind::Unknown);
+    }
+    kind_of(env, ty)
+}
+
+/// PG `record_cmp` and `record_eq` look up the column's comparison function, which `unknown` lacks.
+fn unknown_err(eq: bool) -> PgError {
+    let what = if eq { "an equality operator" } else { "a comparison function" };
+    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify {what} for type unknown"))
+}
+
+fn unknown_hash_err() -> PgError {
+    PgError::new(SqlState::UNDEFINED_FUNCTION, "could not identify a hash function for type unknown")
 }
 
 fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
@@ -293,6 +315,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
     match kind {
         Kind::Json => return Err(json_err(eq)),
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
+        Kind::Unknown => return Err(unknown_err(eq)),
         _ => {}
     }
     match (a, b) {
@@ -639,6 +662,7 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
     match kind {
         Kind::Json => return Err(json_err(true)),
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
+        Kind::Unknown => return Err(unknown_hash_err()),
         _ => {}
     }
     match d {
@@ -935,6 +959,18 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn unknown_record_column_fails_only_when_reached() {
+        // PG record_cmp: columns before the unknown one decide first; equal columns reach it and fail.
+        let ty = crate::anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).unwrap();
+        let row = |n: i32| Datum::Record(vec![Datum::Int4(n), Datum::text("a")]);
+        assert_eq!(cmp_datums(env(), ty, &row(1), &row(2)).unwrap(), Ordering::Less);
+        let e = cmp_datums(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify a comparison function for type unknown");
+        let e = sql_eq(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify an equality operator for type unknown");
     }
 
     #[test]

@@ -123,9 +123,14 @@ pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_p
 }
 
 /// `AnyOp`/`AllOp` whose right side is `Expr::Subquery`.
-pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q: &Query, is_all: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+/// `marked` is the operator the parser carries beside the sub-query, when sqlparser cannot quantify it.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, marked: Option<&str>, q: &Query, is_all: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, op_pos)?;
-    let op_name = operator_name(op, op_pos)?;
+    let op_name = match marked {
+        Some(name) => name.to_string(),
+        None => operator_name(op, op_pos)?,
+    };
     let mut sub = bind_nested_query(b, q)?;
     let left = bind_test_side(b, left, ec)?;
     let test = compare_to_subquery(b, left, &op_name, &mut sub, op_pos)?;
@@ -340,7 +345,7 @@ fn compare_to_subquery(
         if width > 1 {
             match op_expr.op.name.as_str() {
                 "=" | "<>" => {}
-                "<" | "<=" | ">" | ">=" => eq_ops.push(expr_ops::resolve_named_op(b, "=", left_arg.ty, right.ty, pos)?),
+                "<" | "<=" | ">" | ">=" => eq_ops.push(expr_ops::row_equality_op(b, &op_expr.op, left_arg.ty, right.ty, pos)?),
                 other => return Err(diag::row_operator_uninterpretable(other, pos)),
             }
         }

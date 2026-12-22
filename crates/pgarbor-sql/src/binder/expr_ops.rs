@@ -70,7 +70,9 @@
 //! `IS [NOT] TRUE|FALSE|UNKNOWN` -> `BooleanTest` with the argument coerced to boolean.
 //! ## `AT TIME ZONE` -> function `timezone(zone, value)` (arguments swapped!): resolve via
 //! `expr_func::call_function_by_name("timezone", ..)`.
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+use pgarbor_catalog::index_am::row_equality_operator;
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
 use pgarbor_types::resolve::coerce::{select_common_type, verify_common_type};
@@ -387,6 +389,33 @@ pub fn resolve_named_op(
     resolve_full(b, name, Some(left.oid), right.oid, pos).map(|(_, op)| op)
 }
 
+/// The `=` a row comparison by the ordering operator `op` tests its leading columns with. For a user
+/// operator it comes from the btree family of `op`, not from the name `=`, which can mean another one.
+pub(super) fn row_equality_op(b: &mut Binder, op: &OpRef, left: TypeId, right: TypeId, pos: Option<u32>) -> Result<OpRef> {
+    if op.op < FIRST_NORMAL_OID {
+        return resolve_named_op(b, "=", left, right, pos);
+    }
+    let eq = row_equality_operator(b.env, op.op)
+        .or_else(|| extension_equality(b, op.op, left, right))
+        .ok_or_else(|| diag::row_operator_uninterpretable(&op.name, pos))?;
+    op_ref(b, eq)
+}
+
+/// The contrib extensions here create their operators without the btree operator class PostgreSQL's
+/// scripts also create, so the `=` of that class is the extension's `=` beside the ordering operator.
+fn extension_equality(b: &Binder, op: pgarbor_common::Oid, left: TypeId, right: TypeId) -> Option<pgarbor_common::Oid> {
+    let snap = b.env.snapshot();
+    let extension_of = |oid| snap.extension_member_of(&ObjectAddress { class: ObjClass::Operator, oid, sub_id: 0 });
+    let extension = extension_of(op)?;
+    let namespace = snap.user_operator(op)?.namespace;
+    snap.user_operators()
+        .find(|o| {
+            o.name == "=" && o.namespace == namespace && o.left == left.oid && o.right == right.oid
+                && extension_of(o.oid) == Some(extension)
+        })
+        .map(|o| o.oid)
+}
+
 /// `BinaryOp` (arithmetic, comparison, string, JSON, AND/OR, ...). See "Operator spelling".
 pub fn bind_binary_op(
     b: &mut Binder,
@@ -641,7 +670,7 @@ fn row_comparison(
         let (Some(ll), Some(rr), None) = (it.next(), it.next(), it.next()) else {
             return Err(PgError::internal("binder: row comparison operand missing"));
         };
-        node.eq_ops.push(resolve_named_op(b, "=", ll.ty, rr.ty, pos)?);
+        node.eq_ops.push(row_equality_op(b, &op, ll.ty, rr.ty, pos)?);
         node.ops.push(op);
         node.left.push(ll);
         node.right.push(rr);
@@ -993,6 +1022,16 @@ pub fn bind_like(
     make_pattern_op(b, opname, subject, pattern_arg, pos)
 }
 
+/// The operator name, its token and the right operand of `AnyOp`/`AllOp` when the parser carries an
+/// operator sqlparser cannot quantify in a marked tuple.
+pub(super) fn marked_quantifier<'a>(compare_op: &BinaryOperator, right: &'a Expr) -> Option<(&'a str, &'a Expr, &'a [Expr])> {
+    let (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) = (compare_op, right) else { return None };
+    let marker = items.first()?;
+    let Expr::Identifier(id) = marker else { return None };
+    let name = id.value.strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)?;
+    Some((name, marker, items.get(1..)?))
+}
+
 /// `AnyOp`/`AllOp` against an array expression (`compare_op`, `right`, `is_some`).
 ///
 /// The operator is resolved for (left type, array element type). An `unknown` right side (a string
@@ -1006,19 +1045,8 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    // The parser carries an operator sqlparser cannot quantify in a marked tuple.
-    let marked = match (compare_op, right) {
-        (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) => match items.first() {
-            Some(marker @ Expr::Identifier(id)) => id
-                .value
-                .strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)
-                .map(|name| (name, marker, items.as_slice())),
-            _ => None,
-        },
-        _ => None,
-    };
-    let (name, right, op_pos) = match marked {
-        Some((name, marker, [_, operand])) => (name, operand, b.pos(marker).or(op_pos)),
+    let (name, right, op_pos) = match marked_quantifier(compare_op, right) {
+        Some((name, marker, [operand])) => (name, operand, b.pos(marker).or(op_pos)),
         Some(_) => return Err(diag::syntax_error_near(",", op_pos)),
         None => match binary_op_name(compare_op) {
             Some(name) => (name, right, op_pos),

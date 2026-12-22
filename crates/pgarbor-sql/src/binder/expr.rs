@@ -400,7 +400,6 @@ fn reject_stored_ctid(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<Bou
             | ExprClause::IndexPredicate
             | ExprClause::StatisticsExpression
             | ExprClause::PolicyExpression
-            | ExprClause::TriggerWhen
             | ExprClause::CopyWhere
             | ExprClause::ConflictTarget
             | ExprClause::AlterColumnType
@@ -586,8 +585,21 @@ fn bind_any_all(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let op_pos = binary_op_pos(b.src, left);
-    if let Expr::Subquery(q) = right {
-        return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
+    let marked = expr_ops::marked_quantifier(op, right);
+    let operand = match marked {
+        Some((_, _, [operand])) => {
+            let mut operand = operand;
+            // `ANY ((SELECT ..))` is a sub-query too.
+            while let Expr::Nested(inner) = operand {
+                operand = inner;
+            }
+            operand
+        }
+        _ => right,
+    };
+    if let Expr::Subquery(q) = operand {
+        let name = marked.map(|(name, ..)| name);
+        return expr_sublink::bind_any_all_subquery(b, left, op, name, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
 }

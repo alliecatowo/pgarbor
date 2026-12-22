@@ -73,6 +73,7 @@ pub enum AclObject {
     Schema,
     Type,
     Tablespace,
+    LargeObject,
 }
 
 impl AclObject {
@@ -91,6 +92,7 @@ impl AclObject {
             AclObject::Schema => ALL_SCHEMA,
             AclObject::Type => ALL_TYPE,
             AclObject::Tablespace => CREATE,
+            AclObject::LargeObject => SELECT | UPDATE,
         }
     }
     /// Words for error messages (`permission denied for table t`): `table`, `sequence`, `column`,
@@ -106,6 +108,7 @@ impl AclObject {
             AclObject::Schema => "schema",
             AclObject::Type => "type",
             AclObject::Tablespace => "tablespace",
+            AclObject::LargeObject => "large object",
         }
     }
 }
@@ -169,6 +172,7 @@ fn default_acl(kind: AclObject, owner: Oid) -> Acl {
         AclObject::Schema => (0, ALL_SCHEMA),
         AclObject::Type => (USAGE, ALL_TYPE),
         AclObject::Tablespace => (0, CREATE),
+        AclObject::LargeObject => (0, SELECT | UPDATE),
     };
     let mut acl: Acl = Vec::with_capacity(2);
     if public != 0 {

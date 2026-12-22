@@ -19,7 +19,7 @@
 //! 4. Result: `ExecResult::Rows` with column `QUERY PLAN` (`ColumnDesc` name `QUERY PLAN`, text, no
 //!    table); TEXT: one row per output line; YAML: ONE text row holding the whole document (lines joined
 //!    with `\n`, PG `do_text_output_oneline`); JSON: ONE row whose value is
-//!    `Datum::Json(lines.join("\n"))` with column type `json`; XML: whatever the planner returns (0A000).
+//!    `Datum::Json(lines.join("\n"))` with column type `json`; XML: one row, column type `xml`.
 //!    Tag `EXPLAIN`.
 use pgarbor_common::time::Instant;
 
@@ -93,7 +93,6 @@ fn merge_documents(format: ExplainFormat, documents: Vec<Vec<String>>) -> Vec<St
 /// Plan `stmt`, run it when ANALYZE asks for that, and render its plan.
 fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOptions) -> Result<Vec<String>> {
     ensure_plannable(stmt)?;
-
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
     let planner = crate::spi::plan_options(cx);
     let t_plan = Instant::now();
@@ -101,7 +100,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         let pctx = PlanContext {
             env: &cx.se.env,
             param_types: cx.se.param_types.clone(),
-            param_values: if cx.se.params.is_empty() { None } else { Some(cx.se.params.clone()) },
+            param_values: if cx.se.params.is_empty() || cx.stmt.generic_plan { None } else { Some(cx.se.params.clone()) },
             options: PlanOptions { for_explain: true, verbose: opts.verbose, ..planner.clone() },
             table_rows: Default::default(),
             notices: Default::default()
@@ -213,12 +212,13 @@ fn serialize_rows(
     Ok(())
 }
 
-/// The single `QUERY PLAN` column: `json` for FORMAT JSON, `text` for every other format (PG:
+/// The single `QUERY PLAN` column: `json` or `xml` for those formats, `text` otherwise (PG:
 /// `ExplainResultDesc`).
 fn output_column(format: ExplainFormat) -> ColumnDesc {
     let type_id = match format {
         ExplainFormat::Json => TypeId::JSON,
-        ExplainFormat::Text | ExplainFormat::Xml | ExplainFormat::Yaml => TypeId::TEXT,
+        ExplainFormat::Xml => TypeId::of(pgarbor_types::oids::XML),
+        ExplainFormat::Text | ExplainFormat::Yaml => TypeId::TEXT,
     };
     ColumnDesc { name: QUERY_PLAN_COLUMN.to_string(), type_id, table_oid: 0, column_attnum: 0 }
 }

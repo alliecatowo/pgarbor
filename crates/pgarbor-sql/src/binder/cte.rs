@@ -58,6 +58,7 @@ use sqlparser::ast::{
 };
 
 use super::context::Binder;
+use super::cte_search;
 use super::dispatch;
 use super::select;
 use super::setop;
@@ -385,6 +386,8 @@ fn check_recursive_clauses(q: &Query, pos: Option<u32>) -> Result<()> {
 /// statement is the outermost one (data-modifying CTEs allowed). Uses `select::bind_query` for
 /// query bodies and `dispatch::bind_inner_statement` for DML bodies.
 pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<BoundCte>> {
+    let folded = cte_search::fold(with);
+    let with: &With = &folded;
     let names = bind_names(b, with)?;
     let n = with.cte_tables.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -636,6 +639,12 @@ fn analyze_query(
     materialized: Option<bool>,
 ) -> Result<BoundCte> {
     let aliases = column_aliases(b, cte);
+    let clauses = cte_search::Clauses::of(cte)?;
+    if let Some(c) = &clauses {
+        if !recursive_with || !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
+            return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));
+        }
+    }
     if !recursive_with {
         let mut bq = select::bind_subselect(b, &cte.query, &[])?;
         apply_aliases(&mut bq.output, &aliases, name, def_pos)?;
@@ -653,6 +662,7 @@ fn analyze_query(
             set_quantifier,
             left,
             right,
+            clauses,
         ),
         _ => analyze_form(b, cte, i, name, def_pos, materialized, &aliases),
     }
@@ -692,6 +702,7 @@ fn analyze_recursive_union(
     quantifier: &SetQuantifier,
     left: &SetExpr,
     right: &SetExpr,
+    clauses: Option<cte_search::Clauses>,
 ) -> Result<BoundCte> {
     let all = match quantifier {
         SetQuantifier::All => true,
@@ -705,6 +716,18 @@ fn analyze_recursive_union(
     set_state(b, i, true, false, Vec::new())?;
     let mut nr = select::bind_subselect(b, &lq, &[])?;
     apply_aliases(&mut nr.output, aliases, name, def_pos)?;
+
+    // SEARCH / CYCLE add columns to both terms; the self reference then carries them.
+    let (mut lq, mut right) = (lq, right.clone());
+    if let Some(c) = &clauses {
+        let columns: Vec<String> = nr.output.iter().map(|o| o.name.clone()).collect();
+        let (l, r) = c.rewrite(b, name, &columns, &lq, &right)?;
+        (lq, right) = (l, r);
+        b.notices.truncate(notices_mark);
+        set_state(b, i, true, false, Vec::new())?;
+        nr = select::bind_subselect(b, &lq, &[])?;
+    }
+    let right = &right;
 
     // Recursive term: the self reference takes the columns of the non-recursive term.
     let rec_notices_mark = b.notices.len();
@@ -726,6 +749,9 @@ fn analyze_recursive_union(
     scratch_restore(b, KEY_SELFREF_POS, saved.1);
 
     if selfrefs == 0 {
+        if let Some(c) = &clauses {
+            return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));
+        }
         // Not self-referencing after all: bind the whole body as an ordinary query.
         b.notices.truncate(notices_mark);
         set_state(b, i, true, false, Vec::new())?;

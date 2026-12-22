@@ -48,7 +48,8 @@
 //! Privileges: `access.insert_cols` = target columns written; `select` for ON CONFLICT/RETURNING refs.
 use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{Insert, ObjectName, OnInsert, Query, SetExpr, TableObject, Values};
+use sqlparser::ast::{Expr, Ident, Insert, ObjectName, OnInsert, Query, SetExpr, TableObject, Values};
+use sqlparser::tokenizer::Span;
 
 use super::context::{BoundArg, Binder};
 use super::coerce;
@@ -329,7 +330,9 @@ fn bind_source(
                 ns.cols_visible = false;
             }
         }
-        let r = bind_values_source(b, vals, target, cols, explicit, overriding, written_rows);
+        let r = expand_values_stars(b, vals).and_then(|expanded| {
+            bind_values_source(b, expanded.as_ref().unwrap_or(vals), target, cols, explicit, overriding, written_rows)
+        });
         for (i, rv, cv) in saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
@@ -339,6 +342,41 @@ fn bind_source(
         return r.map(|(source, columns)| (source, columns, false));
     }
     bind_query_source(b, query, target, target_rt, cols, explicit, overriding)
+}
+
+/// PG `transformExpressionList`: `t.*` in a VALUES row stands for the columns of `t` (so `new.*` in a
+/// rule action is a list, not a whole-row value). `None` when no row has such a cell.
+fn expand_values_stars(b: &mut Binder, vals: &Values) -> Result<Option<Values>> {
+    if !vals.rows.iter().any(|row| row.content.iter().any(|e| matches!(e, Expr::QualifiedWildcard(..)))) {
+        return Ok(None);
+    }
+    let mut out = vals.clone();
+    for row in &mut out.rows {
+        let mut cells = Vec::with_capacity(row.content.len());
+        for cell in std::mem::take(&mut row.content) {
+            let Expr::QualifiedWildcard(name, _) = &cell else {
+                cells.push(cell);
+                continue;
+            };
+            let qualifier = b.qual(name)?;
+            // A PL/pgSQL record is no range entry; `values::expand_cell` expands it.
+            if super::scope::find_rel_item(b, qualifier.schema_str(), &qualifier.name, qualifier.pos)?.is_none() {
+                cells.push(cell);
+                continue;
+            }
+            let written: Vec<Ident> = name.0.iter().filter_map(|part| part.as_ident().cloned()).collect();
+            let span = written.first().map_or_else(Span::empty, |id| id.span);
+            for (column, _) in super::scope::expand_star(b, Some(&qualifier), qualifier.pos)? {
+                let mut path = written.clone();
+                let mut field = Ident::with_quote('"', column);
+                field.span = span;
+                path.push(field);
+                cells.push(Expr::CompoundIdentifier(path));
+            }
+        }
+        row.content = cells;
+    }
+    Ok(Some(out))
 }
 
 /// VALUES source: cells are assignment-coerced by `values::bind_values_body` (indirected entries with
@@ -355,7 +393,7 @@ fn bind_values_source(
     written_rows: &mut Vec<Vec<BoundExpr>>,
 ) -> Result<(InsertSource, Vec<i16>)> {
     let row_len = match vals.rows.first() {
-        Some(r) => values::row_width(b, &r.content)?,
+        Some(row) => values::row_width(b, &row.content)?,
         None => cols.len(),
     };
     let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
@@ -512,8 +550,12 @@ fn bind_query_source(
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>, bool)> {
     set_entry_visible(b, target_rt, false)?;
+    // PG adds the target to the namespace only after binding the source, so the source cannot see
+    // its columns even as outer references.
+    let namespace = std::mem::take(&mut b.scope_mut()?.namespace);
     let qctx = QueryCtx { keep_unknown_outputs: true, ..QueryCtx::default() };
     let bound = select::bind_query(b, query, &qctx);
+    b.scope_mut()?.namespace = namespace;
     set_entry_visible(b, target_rt, true)?;
     let mut q: BoundQuery = bound?;
 

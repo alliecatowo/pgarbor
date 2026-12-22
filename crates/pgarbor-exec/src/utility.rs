@@ -15,7 +15,7 @@
 //!     its btree indexes (`rowstore::delete_relation_data(index)`) and rebuild them
 //!     (`index_maint::build_index`); tag `REINDEX`;
 //!   - `Cluster`: `[table]` or `[table, index]`; records the chosen index as `indisclustered`
-//!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
+//!     (clearing its siblings) via [`run_ddl`] and stores the rows in that index's order; tag `CLUSTER`;
 //!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
 use std::collections::{BTreeMap, HashSet};
@@ -26,11 +26,14 @@ use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_types::physical::{tuple_size, HeapLayout};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::index_key;
+use crate::txn::kv_scan_vec;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::error;
@@ -260,6 +263,7 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
+    cx.stmt.snapshot_unused = true;
     let guc = cx.se.guc;
     let services = cx.se.services;
     cx.txn.end_and_restart(commit, &mut |committed| {
@@ -308,11 +312,11 @@ pub fn exec_maintenance(
     targets: &[Oid],
 ) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Cluster => {
+        MaintenanceKind::Cluster { verbose } => {
             for &oid in targets {
                 crate::rel_locks::lock_relation(cx, oid, CoreLockMode::AccessExclusive)?;
             }
-            cluster(cx, targets)
+            cluster(cx, targets, verbose)
         }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
@@ -320,15 +324,16 @@ pub fn exec_maintenance(
         }
         MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false),
         MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
+        MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
     }
 }
 
 /// CLUSTER: `targets` is `[table]` (plain) or `[table, index]` (`USING index`). The chosen index
 /// becomes the table's `indisclustered` index and clears the flag on its siblings (cluster.c
-/// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. Rows have no physical
-/// position to change; the tables are locked and measured like a rewrite. Without targets, every table
-/// with a clustered index is processed.
-fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+/// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The rows of each
+/// table are then stored in that index's order. Without targets, every table with a clustered index is
+/// processed.
+fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
         crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
@@ -375,9 +380,122 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
         None => clustered_tables(cx, &snap)?,
     };
     for table in tables {
+        crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
+        cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
     }
     Ok(ExecResult::command("CLUSTER"))
+}
+
+/// PG `copy_table_data`: store the rows of `table` in the order of its clustered index. The row ids of
+/// the table are kept and handed out again in index order, then the indexes are rebuilt. A GiST index
+/// has no order of its own here, so its table keeps the order it has.
+fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let Some(index) = snap.indexes_of(table).iter().find(|i| i.clustered).map(|i| i.oid) else {
+        return Ok(());
+    };
+    let (Some(rel), Some(index)) = (snap.relation(table), snap.index(index)) else {
+        return Ok(());
+    };
+    let name = format!("{}.{}", snap.namespace(rel.namespace).map_or("", |n| n.name.as_str()), rel.name);
+    if verbose {
+        // PG `plan_cluster_use_sort` compares costs. Approximated here: a btree is scanned while the
+        // table has never been measured and sorted afterwards.
+        let measured = snap.relation_stats(table).is_some_and(|s| s.tuples >= 0.0);
+        let how = if index.method == IndexMethod::Btree && measured {
+            "sequential scan and sort".to_string()
+        } else {
+            format!("index scan on \"{}\"", index.name)
+        };
+        let message = format!("clustering \"{name}\" using {how}");
+        cx.notice(PgError::notice(message).with_severity(Severity::Info));
+    }
+    let started = std::time::Instant::now();
+    let td = tabledesc::build_table_desc(&cx.se, table)?;
+    let (rows, pages) = {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        reorder_rows(&mut ex, &td, index.oid)?
+    };
+    if verbose {
+        // Old row versions are reclaimed by core, so a rewrite never meets a dead one.
+        let message = format!("\"{name}\": found 0 removable, {rows} nonremovable row versions in {pages} pages");
+        let detail = format!(
+            "0 dead row versions cannot be removed yet.\nCPU: user: 0.00 s, system: 0.00 s, elapsed: {:.2} s.",
+            started.elapsed().as_secs_f64()
+        );
+        cx.notice(PgError::notice(message).with_detail(detail).with_severity(Severity::Info));
+    }
+    Ok(())
+}
+
+/// Move the rows of `td` into the key order of its btree index `index`. Returns the number of rows and
+/// the pages they filled before.
+fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
+    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
+    let mut layout = HeapLayout::new(100);
+    let mut rows: BTreeMap<u64, Vec<Datum>> = BTreeMap::new();
+    let mut cursor = rowstore::HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        layout.place(tuple_size(&ex.se().env, &types, &row)?);
+        rows.insert(rowid, row);
+    }
+    let found = (rows.len(), layout.pages());
+    let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Btree) else {
+        return Ok(found);
+    };
+    let Some(interval) = index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?
+    else {
+        return Ok(found);
+    };
+    let slots: Vec<u64> = rows.keys().copied().collect();
+    let mut order = Vec::with_capacity(slots.len());
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        ex.check_interrupts()?;
+        let lower = match &after {
+            Some(key) => Bound::Excluded(key.as_slice()),
+            None => interval.start.as_ref().map(Vec::as_slice),
+        };
+        let kv: &dyn pgarbor_common::KvRead = &*ex.txn();
+        let batch = kv_scan_vec(kv, lower, interval.end.as_ref().map(Vec::as_slice), INDEX_BATCH)?;
+        for (_, value) in &batch {
+            order.push(index_key::rowid_of_entry_value(value)?);
+        }
+        match batch.into_iter().last() {
+            Some((key, _)) => after = Some(key),
+            None => break,
+        }
+    }
+    let mut moved = false;
+    let mut taken = slots.iter();
+    let mut writes = Vec::new();
+    for from in order {
+        // An entry without a row is stale.
+        let Some(row) = rows.get(&from) else { continue };
+        let Some(&to) = taken.next() else { break };
+        if from != to {
+            writes.push((to, row));
+            moved = true;
+        }
+    }
+    if taken.next().is_some() {
+        return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
+    }
+    for (to, row) in writes {
+        ex.tick(&mut ticks)?;
+        rowstore::write_row(ex, td, to, row)?;
+    }
+    if moved {
+        for idx in &td.indexes {
+            rowstore::delete_relation_data(ex, idx.oid)?;
+            index_maint::build_index(ex, td, idx)?;
+        }
+    }
+    Ok(found)
 }
 
 /// The relations `CLUSTER table` rewrites: the table, or the partitions of a partitioned table.
@@ -415,6 +533,9 @@ fn clustered_tables(cx: &mut ExecContext, snap: &CatalogSnapshot) -> Result<Vec<
     }
     Ok(out)
 }
+
+/// Index entries read per batch by CLUSTER.
+const INDEX_BATCH: usize = 1024;
 
 /// `pg_checkpoint` predefined role (builtin oid 4544, catalog `builtin::objects`).
 const PG_CHECKPOINT_ROLE: Oid = 4544;
@@ -771,7 +892,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster, &[]).unwrap().tag(), "CLUSTER");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster { verbose: false }, &[]).unwrap().tag(), "CLUSTER");
         assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
     }
 

@@ -82,12 +82,15 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let prev = if k > 0 { Some(&toks[sig[k - 1]].token) } else { None };
         let prev_word = prev.and_then(bare);
         let cur_clause = clause.last().cloned().flatten();
-        let relation_position = |prev_word: &Option<String>, prev: Option<&Token>| -> bool {
+        // `at` is the index in `sig` of the token where the relation name (or its `ONLY`) starts.
+        let relation_position = |prev_word: &Option<String>, prev: Option<&Token>, at: usize| -> bool {
             matches!(prev_word.as_deref(), Some("FROM" | "JOIN" | "UPDATE" | "USING"))
                 || (matches!(prev, Some(Token::Comma)) && from_like(cur_clause.as_deref()))
+                // `MERGE INTO ONLY t` / `MERGE INTO t *`; INSERT's target takes neither.
+                || (prev_word.as_deref() == Some("INTO") && at >= 2 && bare(&toks[sig[at - 2]].token).as_deref() == Some("MERGE"))
         };
         if w.as_deref() == Some("ONLY")
-            && (relation_position(&prev_word, prev) || (create_index && prev_word.as_deref() == Some("ON")))
+            && (relation_position(&prev_word, prev, k) || (create_index && prev_word.as_deref() == Some("ON")))
         {
             // Name start: a word, or `(` name `)`.
             let next = sig.get(k + 1).copied();
@@ -154,7 +157,7 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     Some(Token::Word(_)) => true,
                     _ => false,
                 };
-                if after_ok && relation_position(&before_word, before) {
+                if after_ok && relation_position(&before_word, before, s) {
                     remove[i] = true;
                 }
             }

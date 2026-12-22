@@ -131,7 +131,9 @@
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
+use pgarbor_catalog::model::{ArgMode, ObjClass, ObjectAddress as ObjAddr, StoredCast};
+use pgarbor_types::catalog_data::{builtin_proc, TABLE_AT_OID, TABLE_AT_SHAPED_OID};
+use pgarbor_types::{names, oids};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
@@ -590,6 +592,19 @@ impl<'e> Printer<'e> {
         self.buf.push(' ');
         let q = quote_identifier(refname)?;
         self.buf.push_str(&q);
+        Ok(())
+    }
+
+    /// `(name type, ..)`.
+    fn push_coldefs(&mut self, columns: &[RangeColumn]) -> Result<()> {
+        let mut parts = Vec::with_capacity(columns.len());
+        for c in columns {
+            let ty = names::format_type(self.env, c.ty.oid, c.ty.typmod)?;
+            parts.push(format!("{} {ty}", quote_identifier(&c.name)?));
+        }
+        self.buf.push('(');
+        self.buf.push_str(&parts.join(", "));
+        self.buf.push(')');
         Ok(())
     }
 
@@ -1078,7 +1093,10 @@ impl<'e> Printer<'e> {
                 if funcs.is_empty() {
                     return Err(PgError::internal("function FROM item without a function"));
                 }
-                if funcs.len() == 1 {
+                let coldefs: Vec<bool> = funcs.iter().map(|f| needs_coldefs(self.env, &f.expr)).collect();
+                // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
+                let wrap_single = *with_ordinality && coldefs.contains(&true);
+                if funcs.len() == 1 && !wrap_single {
                     let t = self.expr(scope, &funcs[0].expr)?;
                     self.buf.push_str(&t);
                 } else {
@@ -1109,6 +1127,10 @@ impl<'e> Printer<'e> {
                             }
                             let t = self.expr(scope, &f.expr)?;
                             self.buf.push_str(&t);
+                            if coldefs.get(n) == Some(&true) {
+                                self.buf.push_str(" AS ");
+                                self.push_coldefs(&f.columns)?;
+                            }
                         }
                         self.buf.push(')');
                     }
@@ -1129,6 +1151,9 @@ impl<'e> Printer<'e> {
                     return Ok(());
                 }
                 self.push_alias(&refname)?;
+                if funcs.len() == 1 && !wrap_single && coldefs.contains(&true) {
+                    return self.push_coldefs(&entry.columns);
+                }
                 let fname = match funcs.first().map(|f| &f.expr.kind) {
                     Some(ExprKind::FuncCall(fc)) => fc.name.clone(),
                     _ => String::new(),
@@ -1193,6 +1218,12 @@ impl<'e> Printer<'e> {
                 let q = quote_identifier(&cte_name)?;
                 self.buf.push_str(&q);
                 if refname != cte_name {
+                    self.push_alias(&refname)?;
+                }
+            }
+            RangeKind::Transition { name, .. } => {
+                self.buf.push_str(&quote_identifier(name)?);
+                if refname != *name {
                     self.push_alias(&refname)?;
                 }
             }
@@ -1685,6 +1716,12 @@ impl DepCollector<'_> {
             self.add(ObjAddr::new(ObjClass::Type, oid));
         }
     }
+
+    fn add_operator(&mut self, op: &OpRef) {
+        if op.op >= FIRST_NORMAL_OBJECT_ID {
+            self.add(ObjAddr::new(ObjClass::Operator, op.op));
+        }
+    }
 }
 
 /// Names of the relations / columns / functions / types a query depends on, as catalog dependency
@@ -1769,7 +1806,10 @@ pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<
 /// The object a `reg*` constant names (PG `find_expr_references_walker`).
 pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oid: Oid, value: Oid) -> Option<ObjAddr> {
     use pgarbor_types::oids;
-    if value < FIRST_NORMAL_OBJECT_ID {
+    // A built-in text search object is recorded too: that is how a re-bind tells it from a user's
+    // object of the same name (`lookup_ts_config`). pg_depend still gets no row for a pinned one.
+    let text_search = matches!(type_oid, oids::REGCONFIG | oids::REGDICTIONARY);
+    if value < FIRST_NORMAL_OBJECT_ID && !text_search {
         return None;
     }
     let class = match type_oid {
@@ -1856,6 +1896,9 @@ fn collect_query_parts<'q>(
     for cte in &q.ctes {
         collect_cte(cte, stack, d)?;
     }
+    for op in q.order_by.iter().filter_map(|k| k.using_op.as_ref()) {
+        d.add_operator(op);
+    }
     if let Some(l) = &q.limit {
         collect_expr(l, stack, d)?;
     }
@@ -1870,6 +1913,27 @@ fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut
         CteBody::Query(bq) => collect_query(bq, stack, d),
         CteBody::Modify(stmt) => dml::collect_statement(stmt, stack, d),
     }
+}
+
+/// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
+/// the column definition list written after it.
+fn needs_coldefs(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr) -> bool {
+    let ExprKind::FuncCall(fc) = &e.kind else { return false };
+    // The branch table functions take their columns from that branch's table and accept no list.
+    if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
+        return false;
+    }
+    let outs = if fc.func < 16384 {
+        builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
+    } else {
+        env.snapshot().function(fc.func).map_or(0, |f| {
+            f.args
+                .iter()
+                .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
+                .count()
+        })
+    };
+    outs == 0
 }
 
 fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
@@ -1891,9 +1955,25 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             None => collect_query(query, stack, d),
         },
-        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
+        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| {
+            // The stored text names the types of a column definition list, whether or not anything
+            // reads those columns.
+            if needs_coldefs(d.env, &f.expr) {
+                f.columns.iter().for_each(|c| d.add_type(c.ty.oid));
+            }
+            collect_expr(&f.expr, stack, d)
+        }),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
+        RangeKind::Transition { table, .. } if !d.stored => {
+            d.add(ObjAddr::relation(table.relation));
+            Ok(())
+        }
+        // PG `find_expr_references_walker`: a stored object cannot depend on rows that go away.
+        RangeKind::Transition { name, .. } => Err(PgError::new(
+            pgarbor_common::SqlState(*b"42P10"),
+            format!("transition table \"{name}\" cannot be referenced in a persistent object"),
+        )),
     }
 }
 
@@ -1923,6 +2003,9 @@ fn collect_select<'q>(
         }
         for o in &w.order_by {
             collect_expr(&o.expr, stack, d)?;
+            if let Some(op) = &o.using_op {
+                d.add_operator(op);
+            }
         }
         for b in [&w.start, &w.end] {
             if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
@@ -1964,6 +2047,21 @@ fn collect_values<'q>(
     Ok(())
 }
 
+/// The operators an expression node itself applies by name, which stored text must find again (PG
+/// `find_expr_references_walker`). The `=` behind a row comparison's `<` is not one of them.
+pub(crate) fn node_operators(kind: &ExprKind) -> Vec<&OpRef> {
+    match kind {
+        ExprKind::Op(o) => vec![&o.op],
+        ExprKind::DistinctFrom(d) => vec![&d.eq],
+        ExprKind::NullIf(n) => vec![&n.eq],
+        ExprKind::ScalarArrayOp(s) => vec![&s.op],
+        ExprKind::RowCompare(r) => r.ops.iter().collect(),
+        ExprKind::SubLink(s) => s.ops.iter().collect(),
+        ExprKind::Aggref(a) => a.order_by.iter().filter_map(|s| s.using_op.as_ref()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Dependencies of one expression tree: columns of relations, user functions, aggregates, window
 /// functions and operators; sub-links are entered through their sub-query.
 fn collect_expr<'q>(
@@ -1982,6 +2080,9 @@ fn collect_expr<'q>(
             if let XmlOp::Table { columns, .. } = &x.op {
                 columns.iter().for_each(|c| d.add_type(c.ty.oid));
             }
+        }
+        for op in node_operators(&node.kind) {
+            d.add_operator(op);
         }
         match &node.kind {
             ExprKind::Column(c) => {
@@ -2014,11 +2115,6 @@ fn collect_expr<'q>(
             ExprKind::Collate(c) => {
                 if c.collation >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Collation, c.collation));
-                }
-            }
-            ExprKind::Op(o) => {
-                if o.op.op >= FIRST_NORMAL_OBJECT_ID {
-                    d.add(ObjAddr::new(ObjClass::Operator, o.op.op));
                 }
             }
             ExprKind::SubLink(sl) => {

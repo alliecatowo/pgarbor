@@ -280,10 +280,11 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     if scan.agg_levels.contains(&level) {
         return Err(diag::nested_aggregate(pos));
     }
+    let window_pos = b.agg_window_pos.take();
     if agg_out.iter().chain(order_by.iter().map(|s| &s.expr)).any(|e| e.contains_window()) {
         return Err(at(
             PgError::new(SqlState::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"),
-            pos,
+            window_pos.or(pos),
         ));
     }
     if agg_out.iter().chain(order_by.iter().map(|s| &s.expr)).any(|e| e.contains_srf()) {
@@ -411,6 +412,11 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         return Err(diag::unsupported_construct(&format!("IGNORE NULLS for window function {call_name}"), pos));
     }
 
+    // Where an enclosing aggregate reports the window call it contains (PG `locate_windowfunc`).
+    if b.agg_depth > 0 {
+        b.agg_window_pos = b.agg_window_pos.or(pos);
+    }
+
     // Placement (PG `transformWindowFuncCall` / `check_agglevels_and_constraints`).
     if !ec.windows_ok {
         return Err(if b.agg_depth > 0 {
@@ -449,7 +455,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         None
     };
 
-    let window = bind_window_spec(b, over, pos)?;
+    let window = bind_window_spec(b, over, sqlparser::ast::Spanned::span(f))?;
     b.scope_mut()?.has_windows = true;
 
     let wf = WindowFunc {
@@ -609,7 +615,7 @@ fn scan_select(s: &BoundSelect, depth: u32, sc: &mut LevelScan) {
                     scan_expr(e, depth, &mut *sc);
                 }
             }
-            RangeKind::Cte { .. } => {}
+            RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
         }
     }
     for item in &s.from {

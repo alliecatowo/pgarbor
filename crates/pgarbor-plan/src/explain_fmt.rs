@@ -50,8 +50,7 @@
 //! (`"Plan"`), plus `"Planning Time"` only with SUMMARY.
 //! ## YAML (`FORMAT YAML`): same structure, block style (`- Plan: ` ... as in the oracle sample below).
 //! ## XML (`FORMAT XML`): `<explain xmlns="http://www.postgresql.org/2009/explain">` with
-//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes. v1 may report
-//! 0A000 for XML (`EXPLAIN FORMAT XML`).
+//! `<Query><Plan><Node-Type>Seq Scan</Node-Type>...`; keys with spaces become dashes.
 //! Oracle YAML sample:
 //! ```text
 //! - Plan: 
@@ -183,6 +182,8 @@ enum Val {
     Bool(bool),
     Arr(Vec<Val>),
     Obj(Vec<(String, Val)>),
+    /// A group that was opened and got no member (PG `ExplainOpenGroup` / `ExplainCloseGroup`).
+    EmptyGroup,
 }
 
 fn vstr(s: &str) -> Val {
@@ -203,9 +204,6 @@ fn build_and_emit(
     session: &ExplainSession,
     actual: Option<&ActualStats>,
 ) -> Result<Vec<String>> {
-    if options.format == ExplainFormat::Xml {
-        return Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML"));
-    }
     let mut builder = Builder {
         plan,
         opts: options,
@@ -253,7 +251,12 @@ fn build_and_emit(
             yaml_obj(&top_entries(&root, options, session, actual), 2, Some("- "), &mut lines);
             Ok(lines)
         }
-        ExplainFormat::Xml => Err(PgError::unimplemented("PLN-16", "EXPLAIN FORMAT XML")),
+        ExplainFormat::Xml => {
+            let mut lines = vec!["<explain xmlns=\"http://www.postgresql.org/2009/explain\">".to_string()];
+            xml_element("Query", &Val::Obj(top_entries(&root, options, session, actual)), 2, &mut lines);
+            lines.push("</explain>".to_string());
+            Ok(lines)
+        }
     }
 }
 
@@ -279,6 +282,11 @@ fn top_entries(
     if let Some(a) = actual {
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
+        }
+        // PG lists the triggers of the result relations here. A plain query has none; those of a
+        // data-modifying statement are not collected yet, so its group stays out.
+        if root.node_type != "ModifyTable" {
+            top.push(("Triggers".to_string(), Val::EmptyGroup));
         }
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
             let mut entries = Vec::new();
@@ -541,6 +549,7 @@ impl<'a> Builder<'a> {
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
             NodeKind::WorkTableScan(s) => ("WorkTable Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
+            NodeKind::TransitionScan(s) => ("Named Tuplestore Scan", vec![("Tuplestore Name", vstr(&s.name))]),
             NodeKind::ProjectSet(_) => ("ProjectSet", Vec::new()),
             NodeKind::NestedLoop(n) => ("Nested Loop", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::HashJoin(n) => ("Hash Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
@@ -701,6 +710,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         }
         NodeKind::CteScan(n) => v.extend(n.filter.iter()),
         NodeKind::WorkTableScan(n) => v.extend(n.filter.iter()),
+        NodeKind::TransitionScan(n) => v.extend(n.filter.iter()),
         NodeKind::Filter(n) => v.push(&n.predicate),
         NodeKind::Project(n) => v.extend(n.exprs.iter()),
         NodeKind::ProjectSet(n) => v.extend(n.exprs.iter()),
@@ -976,11 +986,58 @@ fn json_quote(s: &str) -> String {
 }
 
 /// Pretty-print with 2-space indentation, `"key": value`, one array item per line, no trailing commas.
+/// The XML form of one value (PG `ExplainPropertyXML` / `ExplainOpenGroup`): the tag is the key with
+/// every other character replaced by `-`, list members are `Item` or the singular of the list's name.
+fn xml_element(name: &str, v: &Val, indent: usize, out: &mut Vec<String>) {
+    let tag: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+    let pad = " ".repeat(indent);
+    let scalar = match v {
+        Val::Str(s) => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;"),
+        Val::Num(n) => n.clone(),
+        Val::Bool(b) => b.to_string(),
+        Val::EmptyGroup => {
+            out.push(format!("{pad}<{tag}>"));
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
+        Val::Obj(entries) => {
+            out.push(format!("{pad}<{tag}>"));
+            for (key, value) in entries {
+                xml_element(key, value, indent + 2, out);
+            }
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
+        Val::Arr(items) => {
+            out.push(format!("{pad}<{tag}>"));
+            for item in items {
+                let member = match (item, name) {
+                    (Val::Obj(_), "Plans") => "Plan",
+                    (Val::Obj(_), "Workers") => "Worker",
+                    (Val::Obj(_), "Triggers") => "Trigger",
+                    (Val::Obj(_), "Grouping Sets") => "Grouping Set",
+                    _ => "Item",
+                };
+                xml_element(member, item, indent + 2, out);
+            }
+            out.push(format!("{pad}</{tag}>"));
+            return;
+        }
+    };
+    out.push(format!("{pad}<{tag}>{scalar}</{tag}>"));
+}
+
 fn json_write(v: &Val, indent: usize, out: &mut String) {
     match v {
         Val::Str(s) => out.push_str(&json_quote(s)),
         Val::Num(n) => out.push_str(n),
         Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Val::EmptyGroup => {
+            out.push_str("[\n");
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
         Val::Arr(items) => {
             if items.is_empty() {
                 out.push_str("[]");
@@ -1049,6 +1106,7 @@ fn yaml_obj(entries: &[(String, Val)], indent: usize, first: Option<&str>, out: 
                 out.push(format!("{}{}: ", lead, k));
                 yaml_obj(o, indent + 2, None, out);
             }
+            Val::EmptyGroup => out.push(format!("{}{}: ", lead, k)),
             Val::Arr(items) if items.is_empty() => out.push(format!("{}{}: []", lead, k)),
             Val::Arr(items) => {
                 out.push(format!("{}{}: ", lead, k));
@@ -1076,7 +1134,7 @@ fn yaml_scalar(v: &Val) -> String {
         Val::Str(s) => json_quote(s),
         Val::Num(n) => n.clone(),
         Val::Bool(b) => b.to_string(),
-        Val::Arr(_) | Val::Obj(_) => String::new(),
+        Val::Arr(_) | Val::Obj(_) | Val::EmptyGroup => String::new(),
     }
 }
 
@@ -1337,10 +1395,11 @@ mod tests {
     }
 
     #[test]
-    fn xml_is_reported_as_unimplemented() {
+    fn xml_wraps_the_plan_in_a_query_element() {
         let o = ExplainOptions { format: ExplainFormat::Xml, ..opts(false) };
-        let err = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect_err("xml");
-        assert!(err.message.contains("EXPLAIN FORMAT XML"), "{}", err.message);
+        let lines = render(&seq_scan_plan(), &o, &ExplainSession::default()).expect("xml");
+        assert_eq!(lines.get(1).map(String::as_str), Some("  <Query>"));
+        assert!(lines.iter().any(|l| l == "      <Node-Type>Seq Scan</Node-Type>"), "{lines:?}");
     }
 
     #[test]

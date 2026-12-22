@@ -457,6 +457,11 @@ fn bind_create(
         None => None,
     };
     use_of.check(event)?;
+    if bound_qual.is_some() && bound_actions.iter().any(|a| matches!(a, BoundStatement::Notify { .. })) {
+        return Err(invalid_definition(
+            "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions",
+        ));
+    }
     check_returning(b, &rel, &bound_actions, bound_qual.is_some(), instead)?;
 
     if rows.is_empty() {

@@ -94,6 +94,13 @@ pub fn open_target_table(
 ) -> Result<(TargetTable, u32)> {
     let qn = b.qual(name)?;
     let pos = qn.pos;
+    if qn.schema.is_none() && qn.catalog.is_none() && super::plhook::transition_table(b.src, &qn.name).is_some() {
+        return Err(reject(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("relation \"{}\" cannot be the target of a modifying statement", qn.name),
+            None,
+        ));
+    }
     // Copy the shared reference out of the binder so the relation borrow does not pin `b`.
     let env = b.env;
     let schema = qn.schema.as_deref();
@@ -202,8 +209,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         }
         match (c.generated, c.default.as_ref()) {
             (Some(kind), Some(def)) => {
-                let bound = bind_stored_expr(b, &def.expr, rel.oid, ExprCtx::generated())?;
-                let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+                let coerced = bind_stored_default(b, &def.expr, rel.oid, ExprCtx::generated(), &c.name, c.type_id)?;
                 tc.generated = Some((kind, coerced));
             }
             (Some(_), None) => {
@@ -318,11 +324,11 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
         let coerced = coerce_assignment(b, &BoundArg::new(call, None), &c.name, c.type_id)?;
         return Ok(Some(coerced));
     }
-    // A column without its own default takes its domain's default (PG `build_column_default` ->
+    // A column without its own default takes its type's default (PG `build_column_default` ->
     // `get_typdefault`); the domain CHECKs then apply through the assignment coercion.
     let stored = match c.default.as_ref() {
         Some(def) => def.expr.clone(),
-        None => match domain_default(b, c.type_id.oid) {
+        None => match type_default(b, c.type_id.oid) {
             Some(stored) => stored,
             None => return Ok(None),
         },
@@ -336,13 +342,21 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
     Ok(Some(coerced))
 }
 
-/// Stored default text of the domain `ty` (`None` when `ty` is not a domain or has no default).
-fn domain_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
+/// The default a column of type `ty` takes without one of its own (PG `get_typdefault`): a domain's
+/// stored expression, or a base type's `DEFAULT` text as a literal for its input function.
+pub(super) fn type_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
     let snap = b.env.snapshot();
     let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
     let obj = snap.type_obj(t)?;
     match &obj.def {
         TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
+        TypeDef::Base(base) => base.default.as_deref().map(|text| StoredExpr {
+            sql: format!("'{}'", text.replace('\'', "''")),
+            bound: None,
+            depends_on: Vec::new(),
+            casts: Default::default(),
+            null_const: false,
+        }),
         _ => None,
     }
 }

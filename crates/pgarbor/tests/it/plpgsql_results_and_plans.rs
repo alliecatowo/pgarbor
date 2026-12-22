@@ -182,6 +182,31 @@ fn a_statement_analysed_again_after_a_rollback_keeps_that_setting() {
     assert_eq!(rows(&mut s, "SELECT q()"), unknown);
 }
 
+/// A transition table stands for its trigger's table: a change to that one has the statement
+/// analysed again, a change to another does not.
+#[test]
+fn a_statement_over_a_transition_table_depends_on_the_triggers_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (n int)",
+        "CREATE TABLE seen (id int GENERATED ALWAYS AS IDENTITY, c int)",
+        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c int; BEGIN SELECT count(*) INTO c FROM fresh WHERE n = NULL; INSERT INTO seen (c) VALUES (c); RETURN NULL; END $$",
+        "CREATE TRIGGER a AFTER INSERT ON t REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION tg()",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "SET transform_null_equals = on",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "ALTER TABLE seen ADD COLUMN extra int",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "ALTER TABLE t ADD COLUMN extra int",
+        "INSERT INTO t VALUES (NULL), (1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    let counts: Vec<_> = [0, 0, 0, 1].map(|c| vec![Datum::Int4(c)]).into();
+    assert_eq!(rows(&mut s, "SELECT c FROM seen ORDER BY id"), counts);
+}
+
 /// MERGE and a data change inside WITH depend on every table they read.
 #[test]
 fn a_kept_data_change_is_analysed_again_after_a_change_to_its_source() {

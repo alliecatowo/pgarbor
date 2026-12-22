@@ -12,6 +12,7 @@ use crate::ddl::ext_spec::{AlterExt, QName, TsArg, TsMapping, TsOptionValue};
 use crate::env::CatalogEnv;
 use crate::model::ext::{TsConfig, TsDict};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
+use crate::stored_names::NameUse;
 use crate::txn::CatalogTxn;
 
 const DEFAULT_PARSER: Oid = 3722;
@@ -178,11 +179,35 @@ impl CatalogEnv {
             .cloned()
     }
 
+    /// The text search object an unqualified `name` means in the stored text being re-bound.
+    /// `identity` gives the namespace and name of a recorded dependency. Stored text records every
+    /// such reference, built-in ones too; only older definitions miss and use the session's path.
+    fn stored_ts_object(
+        &self,
+        class: ObjClass,
+        name: &str,
+        kind: NameUse,
+        identity: impl Fn(Oid) -> Option<(Oid, String)>,
+    ) -> Result<Option<Oid>> {
+        let Some(deps) = self.stored_deps(class) else { return Ok(None) };
+        let found = deps
+            .into_iter()
+            .filter_map(|oid| identity(oid).filter(|(_, n)| n == name).map(|(ns, _)| (oid, ns)))
+            .collect();
+        self.unique_stored(name, found, kind)
+    }
+
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_config(&self, name: &QName) -> Result<Option<TsConfig>> {
         if let Some(schema) = &name.schema {
             let ns = self.namespace_for_use(schema)?;
             return Ok(self.ts_config_in_namespace(ns, &name.name));
+        }
+        let recorded = self.stored_ts_object(ObjClass::TsConfig, &name.name, NameUse::TsConfig, |oid| {
+            self.ts_config_by_oid(oid).map(|c| (c.namespace, c.name))
+        })?;
+        if let Some(oid) = recorded {
+            return Ok(self.ts_config_by_oid(oid));
         }
         for ns in &self.session_path().effective {
             if let Some(config) = self.ts_config_in_namespace(*ns, &name.name) {
@@ -219,6 +244,12 @@ impl CatalogEnv {
         if let Some(schema) = &name.schema {
             let ns = self.namespace_for_use(schema)?;
             return Ok(self.ts_dict_in_namespace(ns, &name.name));
+        }
+        let recorded = self.stored_ts_object(ObjClass::TsDictionary, &name.name, NameUse::TsDict, |oid| {
+            self.ts_dict_by_oid(oid).map(|d| (d.namespace, d.name))
+        })?;
+        if let Some(oid) = recorded {
+            return Ok(self.ts_dict_by_oid(oid));
         }
         for ns in &self.session_path().effective {
             if let Some(dict) = self.ts_dict_in_namespace(*ns, &name.name) {

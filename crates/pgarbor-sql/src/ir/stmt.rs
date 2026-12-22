@@ -489,6 +489,8 @@ pub enum AlterTableCmd {
     SetOptions { set: Vec<String>, reset: Vec<String> },
     /// `set_persistence`.
     SetLogged(bool),
+    /// `set_access_method`; `None` is `DEFAULT` (`default_table_access_method`).
+    SetAccessMethod(Option<String>),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
@@ -940,11 +942,15 @@ pub struct ExplainOptions {
     /// `None` is `SERIALIZE NONE`.
     pub serialize: Option<ExplainSerialize>,
     pub format: ExplainFormat,
+    /// The first `$n` the explained statement mentions (number, position), unless GENERIC_PLAN was
+    /// given: the session refuses it when no value was bound for it.
+    pub unbound_param: Option<(u32, Option<u32>)>,
 }
 
 impl Default for ExplainOptions {
     fn default() -> ExplainOptions {
         ExplainOptions {
+            unbound_param: None,
             analyze: false,
             verbose: false,
             costs: true,
@@ -1072,7 +1078,9 @@ pub enum MaintenanceKind {
     /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
     /// block under the given command name.
     ReindexMultiple(&'static str),
-    Cluster,
+    /// `REINDEX SCHEMA` of a schema with nothing to rebuild: the same transaction-block rule, no work.
+    ReindexEmptySchema { concurrently: bool },
+    Cluster { verbose: bool },
     Checkpoint,
 }
 
@@ -1278,8 +1286,9 @@ impl BoundStatement {
             BoundStatement::Maintenance { kind, .. } => match kind {
                 MaintenanceKind::Reindex
                 | MaintenanceKind::ReindexConcurrently
-                | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
-                MaintenanceKind::Cluster => "CLUSTER",
+                | MaintenanceKind::ReindexMultiple(_)
+                | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
+                MaintenanceKind::Cluster { .. } => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
             }
             .into(),
@@ -1343,7 +1352,10 @@ impl BoundStatement {
                 ExplainFormat::Json => {
                     OutputColumn { name: "QUERY PLAN".into(), ty: TypeId::JSON, origin: None }
                 }
-                ExplainFormat::Xml | ExplainFormat::Yaml => text_col("QUERY PLAN"),
+                ExplainFormat::Xml => {
+                    OutputColumn { name: "QUERY PLAN".into(), ty: TypeId::of(pgarbor_types::oids::XML), origin: None }
+                }
+                ExplainFormat::Yaml => text_col("QUERY PLAN"),
             }]),
             BoundStatement::Call(c) => (!c.columns.is_empty()).then(|| c.columns.clone()),
             _ => None,

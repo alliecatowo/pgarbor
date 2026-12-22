@@ -381,10 +381,10 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
-/// `ExtraStatement::LargeObject`. The OID follows PG `oidparse`: an integer constant wraps into the
-/// OID range (`-1` names 4294967295), anything wider is read by the OID input function.
-pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
-    let oid = match oid.parse::<i32>() {
+/// PG `oidparse` of a `NumericOnly` constant: an integer wraps into the OID range (`-1` names
+/// 4294967295), anything wider is read by the OID input function.
+pub(super) fn parse_oid(oid: &str) -> Result<u32> {
+    Ok(match oid.parse::<i32>() {
         Ok(v) => v as u32,
         Err(_) if !oid.bytes().all(|c| c.is_ascii_digit() || c == b'+' || c == b'-') => {
             return Err(PgError::new(
@@ -398,7 +398,12 @@ pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) 
                 format!("value \"{oid}\" is out of range for type oid"),
             )
         })?,
-    };
+    })
+}
+
+/// `ExtraStatement::LargeObject`.
+pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
+    let oid = parse_oid(oid)?;
     let change = match action {
         LargeObjectAction::Comment(text) => {
             LargeObjectChange::Comment(text.clone().filter(|s| !s.is_empty()))
@@ -669,30 +674,8 @@ pub fn bind_alter_matview_cmds(
     }
     for cmd in cmds {
         match cmd {
-            // `heap` is the only method a materialized view can have here, so naming it (or the
-            // default, which is heap) changes nothing.
             MatViewCmd::AccessMethod(method) => {
-                let Some(method) = method else { continue };
-                let am = b.ident(method);
-                match am.as_str() {
-                    "heap" => {}
-                    "btree" | "hash" | "gist" | "gin" | "spgist" | "brin" => {
-                        return Err(PgError::new(
-                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                            format!("access method \"{am}\" is not of type TABLE"),
-                        ));
-                    }
-                    _ => {
-                        return Err(match env.snapshot().user_access_method_by_name(&am) {
-                            Some(user) if !user.index => unsupported("ALTER MATERIALIZED VIEW ... SET ACCESS METHOD"),
-                            Some(_) => PgError::new(
-                                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                                format!("access method \"{am}\" is not of type TABLE"),
-                            ),
-                            None => PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{am}\" does not exist")),
-                        });
-                    }
-                }
+                commands.push(AlterTableCmd::SetAccessMethod(method.as_ref().map(|m| b.ident(m))));
             }
             MatViewCmd::Options(RelOptionAction::SetOptions(opts)) => {
                 commands.push(AlterTableCmd::SetOptions { set: opts.clone(), reset: Vec::new() });

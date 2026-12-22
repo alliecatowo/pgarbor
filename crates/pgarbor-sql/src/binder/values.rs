@@ -198,7 +198,7 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
                 cells.extend(cols.into_iter().map(Cell::Value));
             } else if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
-            } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(i)) {
+            } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(cells.len())) {
                 // A ROW literal for a composite column keeps its unknown fields unknown so each one
                 // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
                 if is_composite_type(b, target.ty) {

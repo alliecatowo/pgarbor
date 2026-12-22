@@ -119,7 +119,9 @@ impl ExprRewriter for SqlExprRewriter {
             NameChange::Column { attnum, old, .. } => Some((*attnum, old.as_str())),
             _ => None,
         };
-        let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
+        let sql = with_binder(&stored_names(env, &text, &expr.depends_on), &text, |b| {
+            reprint_condition(b, env, &text, rel, renamed)
+        })?;
         Ok(StoredExpr { sql, ..expr.clone() })
     }
 
@@ -569,7 +571,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
-    let bound = with_binder(env, &new_sql, |b| {
+    let bound = with_binder(&stored_names(env, &new_sql, depends_on), &new_sql, |b| {
         table_expr_scope(b, &owner_name, &scope)?;
         let bound = bind_expr(b, &ast, ExprCtx::check());
         b.scopes.pop();

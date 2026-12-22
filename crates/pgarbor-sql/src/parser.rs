@@ -414,12 +414,11 @@ fn stage_tokens(
         table_layout = layout;
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
-        let toks = if is_query_statement(&toks) {
+        if is_query_statement(&toks) {
             crate::expr_syntax::check(&toks, src)?;
-            crate::locking::rewrite(toks, src)?
-        } else {
-            toks
-        };
+        }
+        // Locking clauses also occur inside CREATE VIEW / CREATE TABLE AS queries.
+        let toks = crate::locking::rewrite(toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
@@ -2511,6 +2510,12 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     if language_privilege_statement(&toks).is_some() {
         return Some("language");
     }
+    if let Some((_, kind)) = type_privilege_statement(&toks) {
+        return Some(kind);
+    }
+    if large_object_privilege_statement(&toks).is_some() {
+        return Some("large object");
+    }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
@@ -2647,13 +2652,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                                 }
                                 // A user-defined method is resolved by the catalog: its name
                                 // travels as a leading part of the table name.
-                                _ if is_table => user_am = Some(name.clone()),
-                                _ => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::UNDEFINED_OBJECT,
-                                        format!("access method \"{name}\" does not exist"),
-                                    ));
-                                }
+                                _ => user_am = Some(name.clone()),
                             }
                         } else {
                             match name.as_str() {
@@ -2689,7 +2688,9 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> =
         toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
     if let Some(am) = user_am {
-        let after = if words.get(k + 1).map(String::as_str) == Some("IF") { k + 4 } else { k + 1 };
+        // `MATERIALIZED VIEW` is one word longer than `TABLE`.
+        let name_at = if is_matview { k + 2 } else { k + 1 };
+        let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
         if let Some(&at) = sig.get(after) {
             let marker = Word {
                 value: format!("{TABLE_AM_MARKER}{am}"),
@@ -4995,6 +4996,70 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Name of the placeholder CTE that [`mark_parenthesized_set_operand`] adds; the binder ignores it.
+pub(crate) const PARENTHESIZED_QUERY_MARKER: &str = "\0pgarbor parenthesized query";
+
+/// `((SELECT ..) UNION ..)` in expression position is a sub-query (gram.y `select_with_parens`), but
+/// sqlparser 0.63 sees no `SELECT` or `WITH` after the first `(` and reads an expression. A placeholder
+/// WITH list after that `(` sends it to the query parser without changing the query's shape.
+fn mark_parenthesized_set_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut prev_opens_expression = false;
+    for (i, t) in toks.iter().enumerate() {
+        out.push(t.clone());
+        if t.token == Token::LParen && prev_opens_expression && is_compound_query_operand(toks, i) {
+            out.push(TokenWithSpan::new(Token::make_keyword("WITH"), t.span));
+            out.push(marker_word(PARENTHESIZED_QUERY_MARKER, t.span));
+            out.push(TokenWithSpan::new(Token::make_keyword("AS"), t.span));
+            out.push(TokenWithSpan::new(Token::LParen, t.span));
+            out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
+            out.push(TokenWithSpan::new(Token::Number("1".into(), false), t.span));
+            out.push(TokenWithSpan::new(Token::RParen, t.span));
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            prev_opens_expression = opens_expression(&t.token);
+        }
+    }
+    out
+}
+
+/// Whether the parenthesis at `open` holds a query whose first operand is itself parenthesized and is
+/// followed by a set operator or a query tail.
+fn is_compound_query_operand(toks: &[TokenWithSpan], open: usize) -> bool {
+    let mut first = next_significant(toks, open + 1);
+    if !first.is_some_and(|j| toks[j].token == Token::LParen) {
+        return false;
+    }
+    while let Some(j) = first.filter(|&j| toks[j].token == Token::LParen) {
+        first = next_significant(toks, j + 1);
+    }
+    if !first.is_some_and(|j| matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "VALUES"))) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for t in &toks[open + 1..] {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0
+                && matches!(
+                    bare_word(&t.token).as_deref(),
+                    Some("UNION" | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH")
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a `(` after `tok` starts an expression operand: after an operator, or after
 /// one of the keywords that introduce an expression. Identifiers and other words (`FROM`, `JOIN`, `AS`,
 /// table names) do not: sqlparser parses those query slots itself.
@@ -5055,17 +5120,18 @@ fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usi
 
 /// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
-/// the scalar-array binder in a marked tuple.
+/// the binder in a marked tuple, so that stored definitions keep it too.
 fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut marked_paren: Option<(usize, Span, String, bool)> = None;
     let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
         if skip_through.is_some_and(|end| i <= end) {
             continue;
         }
-        let candidate = if bare_word(&t.token).as_deref() == Some("OPERATOR") {
+        let qualified = bare_word(&t.token).as_deref() == Some("OPERATOR");
+        let candidate = if qualified {
             quantified_qualified_operator(toks, src, i)
         } else {
             needs_quantified_marker(&t.token).then(|| (t.token.to_string(), i))
@@ -5076,16 +5142,14 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
                 .and_then(|j| next_significant(toks, j + 1))
                 .filter(|&j| matches!(toks[j].token, Token::LParen))
             {
-                // Leave quantified subqueries on the existing parser path.
                 let mut rhs = next_significant(toks, paren + 1);
                 while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
                     rhs = next_significant(toks, j + 1);
                 }
-                if rhs.is_some_and(|j| {
-                    !matches!(toks[j].token, Token::RParen | Token::EOF)
-                        && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                }) {
-                    marked_paren = Some((paren, t.span, name));
+                if let Some(j) = rhs.filter(|&j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
+                    // A sub-query takes parentheses of its own to be an element of the tuple.
+                    let query = matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                    marked_paren = Some((paren, t.span, name, query));
                     skip_through = Some(end);
                     out.push(TokenWithSpan::new(Token::Tilde, t.span));
                     continue;
@@ -5094,20 +5158,21 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         }
         match t.token {
             Token::LParen => {
-                let marked = marked_paren.as_ref().is_some_and(|(paren, _, _)| *paren == i);
-                open.push(marked);
-                if marked {
-                    if let Some((_, span, name)) = marked_paren.take() {
-                        out.push(t.clone());
+                let marker = marked_paren.take_if(|(paren, ..)| *paren == i);
+                open.push(marker.as_ref().map_or(0, |(.., query)| 1 + usize::from(*query)));
+                if let Some((_, span, name, query)) = marker {
+                    out.push(t.clone());
+                    out.push(TokenWithSpan::new(Token::LParen, t.span));
+                    out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
+                    out.push(TokenWithSpan::new(Token::Comma, t.span));
+                    if query {
                         out.push(TokenWithSpan::new(Token::LParen, t.span));
-                        out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
-                        out.push(TokenWithSpan::new(Token::Comma, t.span));
-                        continue;
                     }
+                    continue;
                 }
             }
             Token::RParen => {
-                if open.pop() == Some(true) {
+                for _ in 0..open.pop().unwrap_or(0) {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
             }
@@ -5728,23 +5793,24 @@ fn parameter_privilege_statement(toks: &[TokenWithSpan]) -> bool {
         && words.windows(3).any(|w| w[0] == "ON" && w[1] == "PARAMETER" && !matches!(w[2].as_str(), "TO" | "FROM"))
 }
 
-/// `GRANT` or `REVOKE` of a privilege on a type or domain (`ON TYPE name`, `ON DOMAIN name`). sqlparser has
-/// no such object kinds, and PGArbor keeps no `pg_type.typacl` privileges yet (lease SQL-39). A table named
-/// `type` or `domain` (`ON type TO role`, `ON domain.t`) does not match: no name follows the keyword there.
-fn type_privilege_statement(toks: &[TokenWithSpan]) -> bool {
-    let words: Vec<String> = toks
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| match &t.token {
-            Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
-            Token::Word(_) => String::from("(quoted)"),
-            _ => String::new(),
-        })
-        .collect();
-    matches!(words.first().map(String::as_str), Some("GRANT" | "REVOKE"))
-        && words
-            .windows(3)
-            .any(|w| w[0] == "ON" && matches!(w[1].as_str(), "TYPE" | "DOMAIN") && !w[2].is_empty() && !matches!(w[2].as_str(), "TO" | "FROM"))
+/// `GRANT` or `REVOKE` of a privilege on types or domains (`ON TYPE name`, `ON DOMAIN name`): the token
+/// index of the keyword and `"type"` / `"domain"`. A table named `type` or `domain` (`ON type TO role`,
+/// `ON domain.t`) does not match: no name follows the keyword there.
+fn type_privilege_statement(toks: &[TokenWithSpan]) -> Option<(usize, &'static str)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    let kind = match word(on + 1).as_deref() {
+        Some("TYPE") => "type",
+        Some("DOMAIN") => "domain",
+        _ => return None,
+    };
+    let named = sig.get(on + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_)))
+        && !matches!(word(on + 2).as_deref(), Some("TO" | "FROM"));
+    named.then(|| (sig[on + 1], kind))
 }
 
 /// A GRANT/REVOKE privilege that carries a column list although it is not a column privilege
@@ -5822,6 +5888,54 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
 
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
+/// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
+/// and each OID (PG `NumericOnly`, so possibly signed) quoted as a name, or `None` for other statements.
+fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    // The signed text of the number that starts at `k`, and where its digits are. A `+` says nothing.
+    let number = |k: usize| {
+        let (sign, at) = match toks[*sig.get(k)?].token {
+            Token::Plus => ("", k + 1),
+            Token::Minus => ("-", k + 1),
+            _ => ("", k),
+        };
+        match &toks[*sig.get(at)?].token {
+            Token::Number(digits, _) => Some((format!("{sign}{digits}"), at)),
+            _ => None,
+        }
+    };
+    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || number(on + 3).is_none() {
+        return None;
+    }
+    let mut out = toks.to_vec();
+    out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
+    out[sig[on + 2]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    let mut k = on + 3;
+    while let Some((text, at)) = number(k) {
+        if at > k {
+            out[sig[k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+        }
+        out[sig[at]].token = Token::make_word(&text, Some('"'));
+        if !sig.get(at + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
+            break;
+        }
+        k = at + 2;
+    }
+    Some(out)
+}
+
+fn keyword_as_schema(mut toks: Vec<TokenWithSpan>, at: usize) -> Vec<TokenWithSpan> {
+    if let Some(t) = toks.get_mut(at) {
+        t.token = Token::make_keyword("SCHEMA");
+    }
+    toks
+}
+
 fn language_grant_as_schema(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let keyword = toks.iter_mut().find(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LANGUAGE")));
     if let Some(t) = keyword {
@@ -6095,33 +6209,117 @@ fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgErr
     }
 }
 
+/// Prefix of the name of the placeholder item that carries the `SEARCH` / `CYCLE` clauses of the CTE
+/// before it (see [`mark_cte_search_cycle`]; folded back by `binder::cte_search`).
+pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
+
+/// Remove the `SEARCH` / `CYCLE` marker separators `\x1e` and `\x1f` from a field, reversibly.
+fn escape_marker_field(field: &str) -> String {
+    field.replace('\x1b', "\x1b0").replace('\x1e', "\x1b1").replace('\x1f', "\x1b2")
+}
+
+/// The inverse of [`escape_marker_field`].
+pub(crate) fn unescape_marker_field(field: &str) -> String {
+    field.replace("\x1b1", "\x1e").replace("\x1b2", "\x1f").replace("\x1b0", "\x1b")
+}
+
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
-/// [TO v DEFAULT d] [USING path]` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, and
-/// the rewrite into the recursive query is not implemented, so they are 0A000 at the keyword instead of a
-/// syntax error. Both only match directly after the `)` that closes the CTE body.
-fn reject_cte_search_cycle(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+/// [TO v DEFAULT d] USING path` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, so
+/// the clauses become an extra item `, "name" AS (SELECT 1)`, the name holding their parts: separated by `\x1f`, a
+/// `search` record is (`S`, position, `B`|`D`, column, columns..) and a `cycle` record is (`C`, position,
+/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Names and texts are escaped
+/// ([`escape_marker_field`]), since quoted names and literals may hold either separator. Anything else is left
+/// for the parser to reject.
+fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is = |k: usize, w: &str| word(k).as_deref() == Some(w);
+    let name = |k: usize| tok(k).and_then(ident_text).map(|n| escape_marker_field(&n));
+    let pos = |k: usize| sig.get(k).and_then(|&i| src.char_pos(toks[i].span.start)).unwrap_or(0);
+    // `a, b, c SET`: the names and the index of `SET`.
+    let names_then_set = |mut k: usize| -> Option<(Vec<String>, usize)> {
+        let mut names = Vec::new();
+        loop {
+            names.push(name(k)?);
+            if matches!(tok(k + 1), Some(Token::Comma)) {
+                k += 2;
+            } else {
+                return is(k + 1, "SET").then_some((names, k + 1));
+            }
+        }
+    };
+    let text = |from: usize, to: usize| -> String {
+        let written: String = sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect();
+        escape_marker_field(&written)
+    };
+    let search = |k: usize| -> Option<(String, usize)> {
+        let order = match word(k + 1).as_deref() {
+            Some("BREADTH") => "B",
+            Some("DEPTH") => "D",
+            _ => return None,
+        };
+        if !is(k, "SEARCH") || !is(k + 2, "FIRST") || !is(k + 3, "BY") {
+            return None;
+        }
+        let (cols, set) = names_then_set(k + 4)?;
+        let record = format!("S\x1f{}\x1f{order}\x1f{}\x1f{}", pos(k), name(set + 1)?, cols.join("\x1f"));
+        Some((record, set + 2))
+    };
+    let cycle = |k: usize| -> Option<(String, usize)> {
+        if !is(k, "CYCLE") {
+            return None;
+        }
+        let (cols, set) = names_then_set(k + 1)?;
+        let mark = name(set + 1)?;
+        let mut at = set + 2;
+        let (mut to, mut default) = ("TRUE".to_string(), "FALSE".to_string());
+        if is(at, "TO") {
+            let split = (at + 1..sig.len()).find(|&j| is(j, "DEFAULT"))?;
+            let using = (split + 1..sig.len()).find(|&j| is(j, "USING"))?;
+            to = text(at + 1, split);
+            default = text(split + 1, using);
+            at = using;
+        }
+        if !is(at, "USING") {
+            return None;
+        }
+        let record = format!("C\x1f{}\x1f{mark}\x1f{}\x1f{to}\x1f{default}\x1f{}", pos(k), name(at + 1)?, cols.join("\x1f"));
+        Some((record, at + 2))
+    };
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0usize;
     for k in 1..sig.len() {
-        if !matches!(toks[sig[k - 1]].token, Token::RParen) {
+        if sig[k] < copied || !matches!(tok(k - 1), Some(Token::RParen)) {
             continue;
         }
-        let what = match word(k).as_deref() {
-            Some("SEARCH") if matches!(word(k + 1).as_deref(), Some("BREADTH" | "DEPTH")) && word(k + 2).as_deref() == Some("FIRST") => {
-                "SEARCH clause of WITH"
-            }
-            Some("CYCLE") if (k + 1..sig.len()).take_while(|&j| matches!(toks[sig[j]].token, Token::Word(_) | Token::Comma)).any(|j| word(j).as_deref() == Some("SET")) => {
-                "CYCLE clause of WITH"
-            }
-            _ => continue,
-        };
-        let err = PgError::unimplemented("SQL-01", what);
-        return Err(match src.char_pos(toks[sig[k]].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
+        let mut records = Vec::new();
+        let mut end = k;
+        if let Some((record, next)) = search(end) {
+            records.push(record);
+            end = next;
+        }
+        if let Some((record, next)) = cycle(end) {
+            records.push(record);
+            end = next;
+        }
+        if records.is_empty() {
+            continue;
+        }
+        let span = toks[sig[k]].span;
+        let marker = format!("{CTE_SEARCH_CYCLE_MARKER}\x1e{}", records.join("\x1e"));
+        out.extend_from_slice(&toks[copied..sig[k]]);
+        out.push(TokenWithSpan::new(Token::Comma, span));
+        out.push(marker_word(&marker, span));
+        out.push(TokenWithSpan::new(Token::make_keyword("AS"), span));
+        out.push(TokenWithSpan::new(Token::LParen, span));
+        out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), span));
+        out.push(TokenWithSpan::new(Token::Number("1".into(), false), span));
+        out.push(TokenWithSpan::new(Token::RParen, span));
+        copied = sig[end - 1] + 1;
     }
-    Ok(())
+    out.extend_from_slice(&toks[copied..]);
+    out
 }
 
 /// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `ALTER CONSTRAINT`
@@ -6206,6 +6404,51 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
     }
     out.extend_from_slice(&toks[copied..]);
     Ok(out)
+}
+
+/// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `SET ACCESS METHOD`
+/// (see [`mark_set_access_method`]). The method name follows; nothing follows for `DEFAULT`.
+pub const SET_ACCESS_METHOD_MARKER: &str = "\0pgarbor set access method:";
+
+/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`). sqlparser lacks it,
+/// so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
+fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
+        return toks;
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0usize;
+    for k in 2..sig.len() {
+        // A method named `set` belongs to the clause before it and starts no clause of its own.
+        if sig[k] < copied
+            || word(k).as_deref() != Some("SET")
+            || word(k + 1).as_deref() != Some("ACCESS")
+            || word(k + 2).as_deref() != Some("METHOD")
+        {
+            continue;
+        }
+        let Some(&name_at) = sig.get(k + 3) else { continue };
+        let name = if word(k + 3).as_deref() == Some("DEFAULT") {
+            String::new()
+        } else {
+            match ident_text(&toks[name_at].token) {
+                Some(n) => n,
+                None => continue,
+            }
+        };
+        let span = toks[sig[k]].span;
+        out.extend_from_slice(&toks[copied..sig[k]]);
+        out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_word(&format!("{SET_ACCESS_METHOD_MARKER}{name}"), Some('"')), toks[name_at].span));
+        copied = name_at + 1;
+    }
+    out.extend_from_slice(&toks[copied..]);
+    out
 }
 
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
@@ -6726,9 +6969,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     if parameter_privilege_statement(&toks) {
         return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a configuration parameter"));
     }
-    if type_privilege_statement(&toks) {
-        return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a type or domain"));
-    }
     if let Some(name) = non_column_privilege_with_columns(&toks) {
         return Err(pgarbor_common::PgError::new(
             pgarbor_common::SqlState(*b"0LP01"),
@@ -6738,6 +6978,13 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = match language_privilege_statement(&toks) {
         Some(Err(e)) => return Err(e),
         Some(Ok(())) => language_grant_as_schema(toks),
+        None => toks,
+    };
+    let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
+    // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
+    // kind back from the statement text ([`grant_routine_text`]).
+    let toks = match type_privilege_statement(&toks) {
+        Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
     let toks = mark_negative_bit_length(&toks);
@@ -6752,10 +6999,12 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_expression_alters(&toks);
     let toks = mark_where_current_of(&toks, src)?;
     let toks = mark_using_alias(toks, src)?;
-    reject_cte_search_cycle(&toks, src)?;
+    let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
+    let toks = mark_set_access_method(toks);
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
+    let toks = mark_parenthesized_set_operand(&toks);
     let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
@@ -6912,6 +7161,14 @@ mod tests {
                 (src.slice(b0, b1).to_string(), pos)
             })
             .collect()
+    }
+
+    #[test]
+    fn set_access_method_named_set_starts_no_second_clause() {
+        let err = parse("ALTER TABLE t SET ACCESS METHOD set ACCESS METHOD heap").expect_err("syntax error");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "syntax error at or near \"ACCESS\"");
+        assert!(parse("ALTER TABLE t SET ACCESS METHOD set").is_ok());
     }
 
     #[test]
@@ -7112,6 +7369,14 @@ mod tests {
     }
 
     #[test]
+    fn row_locking_strengths_parse_inside_and_outside_queries() {
+        assert!(parse("select * from a, b for key share of a, b skip locked").is_ok());
+        assert!(parse("create view v as select * from t for no key update").is_ok());
+        assert!(parse("create table c as select * from t for key share of t").is_ok());
+        assert!(parse("select * from t for update of public.t").is_err());
+    }
+
+    #[test]
     fn parse_two_statements() {
         let v = parse("select 1; select 2").expect("parses");
         assert_eq!(v.len(), 2);
@@ -7281,6 +7546,17 @@ mod tests {
             assert!(parse_expr_text(s).is_ok(), "failed: {s}");
         }
         assert!(parse_expr_text("a > 0 extra junk )").is_err());
+    }
+
+    #[test]
+    fn parenthesized_set_operand_and_quantified_arithmetic_subquery_parse() {
+        for sql in [
+            "SELECT ((SELECT 2) UNION SELECT 2)",
+            "SELECT 1 IN ((SELECT 1) EXCEPT SELECT 2)",
+            "SELECT 1 + ANY (SELECT 1)",
+        ] {
+            assert_eq!(parse(sql).expect(sql).len(), 1);
+        }
     }
 
     #[test]
@@ -7581,12 +7857,14 @@ mod tests {
 
 
     #[test]
-    fn cte_search_and_cycle_clauses_are_leased_unimplemented() {
-        for sql in [
-            "WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id FROM s) SEARCH BREADTH FIRST BY id SET o SELECT * FROM s",
-            "WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id FROM s) CYCLE id SET is_c USING p SELECT * FROM s",
+    fn cte_search_and_cycle_clauses_parse() {
+        for tail in [
+            "SEARCH BREADTH FIRST BY id SET o",
+            "CYCLE id SET c USING p",
+            "SEARCH DEPTH FIRST BY id, x SET o CYCLE id SET c TO 'Y' DEFAULT 'N' USING p",
         ] {
-            assert!(matches!(parse(sql), Err(ref e) if e.is_unimplemented()), "{sql}");
+            let sql = format!("WITH RECURSIVE s(id, x) AS (SELECT 1, 2 UNION ALL SELECT id, x FROM s) {tail} SELECT * FROM s");
+            assert!(parse(&sql).is_ok(), "{sql}");
         }
     }
 
@@ -7672,10 +7950,9 @@ mod tests {
     }
 
     #[test]
-    fn type_and_domain_grants_are_leased_and_notify_accepts_dollar_payload() {
+    fn type_and_domain_grants_parse_and_notify_accepts_dollar_payload() {
         for sql in ["GRANT USAGE ON TYPE public.e TO r", "REVOKE USAGE ON DOMAIN public.d FROM PUBLIC"] {
-            let e = parse_one(sql).err();
-            assert!(e.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED), "{sql}");
+            assert!(parse_one(sql).is_ok(), "{sql}");
         }
         // A table named type is still a table.
         let table = parse_one("GRANT SELECT ON type TO r").err();
@@ -7900,5 +8177,19 @@ mod language_grant_tests {
     fn language_grant_keeps_its_object_keyword() {
         assert_eq!(super::grant_routine_text("GRANT USAGE ON LANGUAGE l TO r"), Some("language"));
         assert_eq!(super::grant_routine_text("GRANT USAGE ON SCHEMA s TO r"), None);
+    }
+}
+
+#[cfg(test)]
+mod grant_object_kind_tests {
+    use super::grant_routine_text;
+
+    #[test]
+    fn type_domain_and_large_object_grants_are_told_apart_from_tables_of_those_names() {
+        assert_eq!(grant_routine_text("GRANT USAGE ON TYPE s.t TO r"), Some("type"));
+        assert_eq!(grant_routine_text("REVOKE USAGE ON DOMAIN d FROM PUBLIC"), Some("domain"));
+        assert_eq!(grant_routine_text("GRANT SELECT ON LARGE OBJECT 1, 2 TO r"), Some("large object"));
+        assert_eq!(grant_routine_text("GRANT SELECT ON type TO r"), None);
+        assert_eq!(grant_routine_text("GRANT SELECT ON large TO r"), None);
     }
 }

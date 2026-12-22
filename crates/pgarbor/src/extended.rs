@@ -129,6 +129,14 @@ impl Session {
         self.prepared.get(name).ok_or_else(|| no_statement(name))
     }
 
+    /// PG `exec_describe_*_message`: a failed block cannot describe a result set.
+    fn check_describe_allowed(&self, returns_rows: bool) -> Result<()> {
+        if self.block == BlockState::Failed && returns_rows {
+            return Err(pgarbor_core::error::in_failed_transaction());
+        }
+        Ok(())
+    }
+
     /// Bind message body (module docs, "Bind").
     fn bind_message(
         &mut self,
@@ -232,7 +240,8 @@ impl Session {
     pub fn describe_statement(&mut self, name: &str) -> Result<StatementDescription> {
         stack::deep(|| {
             self.message(|s: &mut Session| {
-                s.statement_ref(name)?;
+                let returns_rows = s.statement_ref(name)?.columns.is_some();
+                s.check_describe_allowed(returns_rows)?;
                 let ps = s.ensure_current(name)?;
                 let param_oids: Vec<Oid> = ps.param_types.iter().map(|t| t.oid).collect();
                 let columns: Option<Vec<ColumnInfo>> = ps.columns;
@@ -244,9 +253,10 @@ impl Session {
     /// Describe portal: `None` = NoData.
     pub fn describe_portal(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
         stack::deep(|| {
-            self.message(|s: &mut Session| match s.portals.get(name) {
-                Some(portal) => Ok(portal.columns.clone()),
-                None => Err(no_portal(name)),
+            self.message(|s: &mut Session| {
+                let columns = s.portals.get(name).ok_or_else(|| no_portal(name))?.columns.clone();
+                s.check_describe_allowed(columns.is_some())?;
+                Ok(columns)
             })
         })
     }
@@ -258,8 +268,13 @@ impl Session {
 
     fn execute_deep(&mut self, portal: &str, max_rows: u32) -> Result<PortalOutput> {
         self.message(|s: &mut Session| {
-            if !s.portals.contains(portal) {
-                return Err(no_portal(portal));
+            let bound = s.portals.get(portal).ok_or_else(|| no_portal(portal))?;
+            // PG `exec_execute_message`: a failed block runs only the statements that leave it.
+            if let Some(statement) = bound.statement.as_ref() {
+                s.check_statement_allowed(statement)?;
+            } else if bound.cursor.is_some() && s.block == BlockState::Failed {
+                // No cursor command leaves the block, even one whose portal has already run.
+                return Err(pgarbor_core::error::in_failed_transaction());
             }
             let mut output = s.run_portal(portal, max_rows)?;
             s.filter_client_notices(&mut output.notices);
@@ -336,6 +351,65 @@ mod tests {
     use super::*;
     use crate::database::Database;
     use crate::types::{PortalStatus, SessionOptions};
+
+    #[test]
+    fn suspended_portal_keeps_its_snapshot() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.connect(None, SessionOptions::default()).unwrap();
+        let mut other = db.connect(None, SessionOptions::default()).unwrap();
+        s.simple_query("CREATE TABLE t (id int PRIMARY KEY, v int)").unwrap();
+        s.simple_query("INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g").unwrap();
+        s.simple_query("BEGIN").unwrap();
+        s.parse("q", "SELECT id, v FROM t", &[]).unwrap();
+        s.bind("p", "q", &[], &[], &[]).unwrap();
+        let first = s.execute("p", 10).unwrap();
+        other.simple_query("UPDATE t SET v = v + 1000 WHERE id > 500").unwrap();
+        s.simple_query("UPDATE t SET v = v + 1000 WHERE id <= 500").unwrap();
+        s.simple_query("DELETE FROM t WHERE id = 400").unwrap();
+        s.simple_query("INSERT INTO t VALUES (2000, 2000)").unwrap();
+        let rest = s.execute("p", 0).unwrap();
+        assert_eq!(first.rows.len() + rest.rows.len(), 1000);
+        assert_eq!(rest.status, PortalStatus::Complete { tag: "SELECT 990".into() });
+    }
+
+    #[test]
+    fn portals_follow_failed_block_and_savepoint_rules() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.connect(None, SessionOptions::default()).unwrap();
+        s.simple_query("BEGIN").unwrap();
+        s.parse("q", "SELECT generate_series(1, 3)", &[]).unwrap();
+        s.bind("before", "q", &[], &[], &[]).unwrap();
+        s.execute("before", 1).unwrap();
+        s.simple_query("SAVEPOINT s").unwrap();
+        s.bind("after", "q", &[], &[], &[]).unwrap();
+        let _ = s.simple_query("SELECT 1/0");
+        assert_eq!(s.execute("before", 1).unwrap_err().sqlstate.code(), "25P02");
+        s.sync().unwrap();
+        s.simple_query("ROLLBACK TO s").unwrap();
+        assert_eq!(s.execute("after", 1).unwrap_err().sqlstate.code(), "34000");
+    }
+
+    /// A cursor command's portal has no bound statement, and its saved completion is a result too.
+    #[test]
+    fn executed_cursor_command_portal_is_refused_in_a_failed_block() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.connect(None, SessionOptions::default()).unwrap();
+        s.simple_query("BEGIN").unwrap();
+        s.simple_query("DECLARE c CURSOR FOR SELECT generate_series(1, 3)").unwrap();
+        s.parse("f", "FETCH 1 FROM c", &[]).unwrap();
+        s.bind("done", "f", &[], &[], &[]).unwrap();
+        s.execute("done", 0).unwrap();
+        s.bind("ready", "f", &[], &[], &[]).unwrap();
+        s.parse("e", "", &[]).unwrap();
+        s.bind("empty", "e", &[], &[], &[]).unwrap();
+        s.simple_query("SAVEPOINT s").unwrap();
+        let _ = s.simple_query("SELECT 1/0");
+        for portal in ["done", "ready"] {
+            assert_eq!(s.execute(portal, 0).unwrap_err().sqlstate.code(), "25P02", "{portal}");
+            s.sync().unwrap();
+        }
+        assert_eq!(s.execute("empty", 0).unwrap().status, PortalStatus::Empty);
+    }
 
     #[test]
     fn param_count_message_matches_pg() {

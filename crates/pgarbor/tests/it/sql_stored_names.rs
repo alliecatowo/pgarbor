@@ -122,3 +122,126 @@ fn on_conflict_update_follows_a_partitions_own_column_order() {
     ]);
     assert_rows(&mut s, "SELECT k, a, b, g FROM p", "VALUES (1, 30, 100, 31)");
 }
+
+#[test]
+fn trigger_conditions_and_renamed_expressions_keep_their_functions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA decoy",
+        "CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
+        "CREATE FUNCTION decoy.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 100'",
+        "CREATE TABLE public.w (a int CHECK (f(a) < 50), note text)",
+        "CREATE FUNCTION public.mark() RETURNS trigger LANGUAGE plpgsql
+           AS 'BEGIN NEW.note := ''fired''; RETURN NEW; END'",
+        "CREATE TRIGGER tr BEFORE INSERT ON public.w FOR EACH ROW WHEN (f(NEW.a) = 2) EXECUTE FUNCTION public.mark()",
+        "SET search_path = decoy",
+        "INSERT INTO public.w (a) VALUES (1), (2)",
+        "ALTER TABLE public.w RENAME COLUMN a TO b",
+        "INSERT INTO public.w (b) VALUES (1), (3)",
+    ]);
+    assert_rows(
+        &mut s,
+        "SELECT b, note FROM public.w ORDER BY b, note",
+        "VALUES (1, 'fired'), (1, 'fired'), (2, NULL), (3, NULL)",
+    );
+}
+
+#[test]
+fn sql_standard_bodies_keep_their_objects() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA decoy",
+        "CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
+        "CREATE FUNCTION decoy.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 100'",
+        "CREATE TABLE public.src (a int)",
+        "CREATE TABLE decoy.src (a int)",
+        "INSERT INTO public.src VALUES (1)",
+        "INSERT INTO decoy.src VALUES (2)",
+        "CREATE FUNCTION public.total(n int) RETURNS int LANGUAGE sql RETURN (SELECT sum(f(a))::int + n FROM src)",
+        "CREATE FUNCTION public.copy() RETURNS void LANGUAGE sql BEGIN ATOMIC
+           INSERT INTO decoy.src (a) SELECT a + 10 FROM src;
+           UPDATE decoy.src SET a = 0 FROM src s WHERE decoy.src.a = 2;
+         END",
+        "SET search_path = decoy",
+    ]);
+    assert_rows(&mut s, "SELECT public.total(5)", "VALUES (7)");
+    run(&mut s, &["SELECT public.copy()"]);
+    assert_rows(&mut s, "SELECT a FROM public.src", "VALUES (1)");
+    assert_rows(&mut s, "SELECT a FROM decoy.src ORDER BY a", "VALUES (0), (11)");
+}
+
+#[test]
+fn stored_text_keeps_the_operators_of_an_extension_type() {
+    for path in ["public", "decoy", "''"] {
+        let db = Database::in_memory().unwrap();
+        let mut s = session(&db, "main");
+        run(&mut s, &[
+            "CREATE SCHEMA decoy",
+            "CREATE EXTENSION citext",
+            "CREATE TABLE public.c (a citext, b citext, CHECK (a IN ('x', 'y')))",
+            "CREATE VIEW public.cv AS SELECT a IN ('X') AS i, a IS DISTINCT FROM b AS d, nullif(a, b) IS NULL AS n,
+               (a, 1) < (b, 2) AS r, a IN (SELECT b FROM c) AS s FROM c",
+        ]);
+        assert_rows(
+            &mut s,
+            "SELECT DISTINCT o.oprname::text FROM pg_depend d JOIN pg_operator o ON o.oid = d.refobjid
+             WHERE d.refclassid = 'pg_operator'::regclass AND d.classid = 'pg_class'::regclass
+               AND d.objid = 'cv'::regclass ORDER BY 1",
+            "VALUES ('<'), ('=')",
+        );
+        run(&mut s, &[&format!("SET search_path = {path}"), "INSERT INTO public.c VALUES ('X', 'x')"]);
+        assert_rows(&mut s, "SELECT * FROM public.cv", "VALUES (true, false, true, true, true)");
+    }
+}
+
+#[test]
+fn stored_text_keeps_its_text_search_objects() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA decoy",
+        "CREATE TEXT SEARCH CONFIGURATION public.cfg (COPY = simple)",
+        "CREATE TEXT SEARCH CONFIGURATION decoy.cfg (COPY = english)",
+        "CREATE TEXT SEARCH DICTIONARY public.dic (TEMPLATE = simple)",
+        "CREATE TABLE public.d (body text, v tsvector GENERATED ALWAYS AS (to_tsvector('cfg', body)) STORED)",
+        "CREATE VIEW public.dv AS SELECT ts_lexize('dic', 'Running') AS l",
+        "SET search_path = decoy",
+        "INSERT INTO public.d VALUES ('running')",
+    ]);
+    assert_rows(&mut s, "SELECT v::text FROM public.d", "VALUES ('''running'':1')");
+    assert_rows(&mut s, "SELECT l::text FROM public.dv", "VALUES ('{running}')");
+    for sql in ["DROP TEXT SEARCH CONFIGURATION public.cfg", "DROP TEXT SEARCH DICTIONARY public.dic"] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert!(format!("{e:?}").contains("because other objects depend on it"), "{sql}: {e:?}");
+    }
+}
+
+#[test]
+fn text_search_names_in_stored_text_keep_the_object_they_meant() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA mine",
+        "CREATE VIEW v AS SELECT to_tsvector('simple', 'the cats')::text AS doc,
+           ts_lexize('simple', 'The')::text AS lex",
+        "CREATE TEXT SEARCH DICTIONARY mine.simple (TEMPLATE = pg_catalog.simple, STOPWORDS = english)",
+        "CREATE TEXT SEARCH CONFIGURATION mine.simple (COPY = pg_catalog.english)",
+        "SET search_path = mine, pg_catalog",
+    ]);
+    // The view recorded the built-in objects, so the user's objects of the same names do not take them.
+    assert_rows(&mut s, "SELECT * FROM public.v", "VALUES ('''cats'':2 ''the'':1', '{the}')");
+
+    // A definition stored without those dependencies means what the session's path says, in its order.
+    let main = db.engine().branches().get(&pgarbor_branches::BranchRef::Name("main".into())).expect("branch");
+    let head = db.engine().branch_head(&main.id, 5).expect("head");
+    let snap = pgarbor_catalog::CatalogSnapshot::load(&head.tree).expect("read committed catalog");
+    let mine = snap.namespace_by_name("mine").expect("schema").oid;
+    let mut path = pgarbor_catalog::ResolvedSearchPath::builtin_default();
+    path.effective = vec![mine, pgarbor_catalog::builtin::PG_CATALOG_NAMESPACE];
+    let env = pgarbor_catalog::CatalogEnv::with_resolved(snap, path, 10).for_stored_text("'simple'", &[]);
+    let name = pgarbor_catalog::ddl::ext_spec::QName { schema: None, name: "simple".into() };
+    assert_eq!(env.lookup_ts_config(&name).unwrap().expect("configuration").namespace, mine);
+    assert_eq!(env.lookup_ts_dict(&name).unwrap().expect("dictionary").namespace, mine);
+}
