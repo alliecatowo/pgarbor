@@ -254,6 +254,11 @@ pub struct JoinItem {
     pub left: FromItem,
     pub right: FromItem,
     pub quals: Option<BoundExpr>,
+    /// The merged columns of `USING` / `NATURAL`, each with the value a reference to it reads.
+    /// The quals already hold the equalities; only the deparser needs these.
+    pub using: Vec<(String, BoundExpr)>,
+    /// `USING (...) AS alias`.
+    pub using_alias: Option<String>,
 }
 
 /// FROM-clause tree. PG `FromExpr`/`JoinExpr`/`RangeTblRef`.

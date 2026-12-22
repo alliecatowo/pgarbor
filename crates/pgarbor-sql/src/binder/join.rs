@@ -111,6 +111,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     let left_cols = item_columns(b, left_idx)?;
     let right_cols = item_columns(b, right_idx)?;
 
+    let mut merged_count = 0;
     let (quals, output) = match constraint {
         JoinConstraint::On(cond) => {
             let mut inputs = left_set.clone();
@@ -118,13 +119,20 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
             let qual = bind_join_on(b, cond, &inputs)?;
             (Some(qual), plain_output(&left_cols, &right_cols))
         }
-        JoinConstraint::Using(_) => finish_using(b, kind, &using_names, &left_cols, &right_cols)?,
+        JoinConstraint::Using(_) => {
+            merged_count = using_names.len();
+            finish_using(b, kind, &using_names, &left_cols, &right_cols)?
+        }
         JoinConstraint::Natural => {
             let names = natural_names(&left_cols, &right_cols);
+            merged_count = names.len();
             finish_using(b, kind, &names, &left_cols, &right_cols)?
         }
         JoinConstraint::None => (None, plain_output(&left_cols, &right_cols)),
     };
+
+    let using = output.iter().take(merged_count).map(|c| (c.name.clone(), c.expr.clone())).collect();
+    let using_alias_name = using_alias.as_ref().map(|(alias, _)| alias.clone());
 
     // Both inputs keep their names (`t1.id`, `t2.id`) but stop supplying unqualified columns.
     set_cols_visible(b, left_idx, false)?;
@@ -162,7 +170,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         view: None,
         using_alias: false,
     });
-    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals })))
+    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name })))
 }
 
 /// `(a JOIN b ...) AS alias [(cols)]` (PG transformFromClauseItem): the alias names the join's output
@@ -455,7 +463,7 @@ fn bind_using(
         mark_select_access(b, &rexpr)?;
 
         // PG buildMergedJoinVar: the merged column has the common type of the two inputs.
-        let args = vec![BoundArg::new(lexpr, pos), BoundArg::new(rexpr, pos)];
+        let args = vec![BoundArg::new(lexpr.clone(), pos), BoundArg::new(rexpr.clone(), pos)];
         let (coerced, common) = coerce::coerce_to_common(b, args, "JOIN/USING")?;
         let mut coerced = coerced;
         let rc = coerced
@@ -465,6 +473,8 @@ fn bind_using(
             .pop()
             .ok_or_else(|| PgError::internal("binder: JOIN/USING lost a coerced argument"))?;
         let value = match kind {
+            // PG `buildMergedJoinVar`: an inner join reads whichever side needs no coercion.
+            JoinKind::Inner if lc != lexpr && rc == rexpr => rc,
             JoinKind::Inner | JoinKind::Left => lc,
             JoinKind::Right => rc,
             JoinKind::Full => BoundExpr::new(ExprKind::Coalesce(vec![lc, rc]), common),

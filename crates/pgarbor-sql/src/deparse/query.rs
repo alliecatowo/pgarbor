@@ -182,6 +182,8 @@ struct ScopeNamer<'a> {
     has_range_table: bool,
     /// Range-table index of the `merge_action()` pseudo entry of a MERGE, else 0.
     merge_action_rt: u32,
+    /// Merged `USING` columns of this level's joins.
+    merged: Vec<(BoundExpr, String)>,
 }
 
 impl ScopeNamer<'_> {
@@ -213,6 +215,11 @@ impl ScopeNamer<'_> {
 }
 
 impl ColumnNamer for ScopeNamer<'_> {
+    fn merged_column(&self, e: &BoundExpr) -> Option<String> {
+        let (_, name) = self.merged.iter().find(|(value, _)| value == e)?;
+        quote_identifier(name).ok()
+    }
+
     fn column(&self, col: &ColumnRef) -> Option<String> {
         self.reference(col, self.qualify)
     }
@@ -332,6 +339,18 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
 
 /// Plain set operation without ORDER BY / LIMIT / OFFSET / locking / WITH: PG `SetOperationStmt`.
 /// Output column names a query body produces before any alias list (PG `targetList` resnames).
+fn merged_columns(from: &[FromItem]) -> Vec<(BoundExpr, String)> {
+    let mut out = Vec::new();
+    let mut items: Vec<&FromItem> = from.iter().collect();
+    while let Some(item) = items.pop() {
+        if let FromItem::Join(j) = item {
+            out.extend(j.using.iter().map(|(name, value)| (value.clone(), name.clone())));
+            items.extend([&j.left, &j.right]);
+        }
+    }
+    out
+}
+
 fn natural_output_names(q: &BoundQuery) -> Vec<String> {
     match &q.body {
         QueryBody::Select(s) => s.target_list.iter().filter(|t| !t.junk).map(|t| t.name.clone()).collect(),
@@ -734,6 +753,10 @@ impl<'e> Printer<'e> {
             transparent,
             has_range_table: rt_size > 0,
             merge_action_rt: 0,
+            merged: match &q.body {
+                QueryBody::Select(sel) => merged_columns(&sel.from),
+                _ => Vec::new(),
+            },
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -1001,6 +1024,9 @@ impl<'e> Printer<'e> {
             if let Some(text) = scope.column(c) {
                 return Ok((text, scope.column_name(c)));
             }
+        }
+        if let Some(name) = scope.merged.iter().find(|(value, _)| value == e).map(|(_, name)| name.clone()) {
+            return Ok((self.toplevel_expr(scope, e)?, Some(name)));
         }
         let non_var_attname = if col_names_visible {
             None
@@ -1361,7 +1387,13 @@ impl<'e> Printer<'e> {
         if right_parens {
             self.buf.push(')');
         }
-        if let Some(q) = &j.quals {
+        if !j.using.is_empty() {
+            let names: Vec<String> = j.using.iter().map(|(name, _)| quote_identifier(name)).collect::<Result<_>>()?;
+            self.buf.push_str(&format!(" USING ({})", names.join(", ")));
+            if let Some(alias) = &j.using_alias {
+                self.buf.push_str(&format!(" AS {}", quote_identifier(alias)?));
+            }
+        } else if let Some(q) = &j.quals {
             self.buf.push_str(" ON ");
             let t = self.expr(scope, q)?;
             if bare {
