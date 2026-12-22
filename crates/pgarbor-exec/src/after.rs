@@ -16,7 +16,7 @@
 //! A savepoint level records the queue length, the modes and the firing counter. Rolling back to it
 //! drops newer events, restores the modes, and makes events that fired since then pending again, so an
 //! event stays in the queue, marked, until no level can bring it back.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use pgarbor_catalog::model::{Constraint, FkAction, TriggerEvent};
 use pgarbor_catalog::CatalogSnapshot;
@@ -304,13 +304,14 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
 
 /// End of a query (module docs): fire what is due and hand the rest to the transaction.
 pub fn finish_query(cx: &mut ExecContext) -> Result<()> {
-    if cx.stmt.after.is_empty() {
-        return Ok(());
+    let mut done = Ok(());
+    if !cx.stmt.after.is_empty() {
+        // The events read the latest rows, not the snapshot the query ran on.
+        let view = cx.stmt.view.take();
+        done = drain_query(cx);
+        cx.stmt.view = view;
     }
-    // The events read the latest rows, not the snapshot the query ran on.
-    let view = cx.stmt.view.take();
-    let done = drain_query(cx);
-    cx.stmt.view = view;
+    cx.stmt.statement_triggers = Default::default();
     done
 }
 
@@ -319,18 +320,24 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
     let mut ticks = 0;
     while !cx.stmt.after.is_empty() {
         let batch = std::mem::take(&mut cx.stmt.after);
-        let mut due = Vec::with_capacity(batch.len());
+        let mut due = VecDeque::with_capacity(batch.len());
         for event in batch {
             if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event) {
                 cx.stmt.deferred.defer(event);
             } else {
-                due.push(event);
+                due.push_back(event);
             }
         }
-        for event in due {
+        // What the query itself queued is all in `due`.
+        cx.stmt.statement_triggers.requeued_after.clear();
+        while let Some(event) = due.pop_front() {
             let mut ex = Executor::new(&mut rt, &mut *cx);
             ex.tick(&mut ticks)?;
             fire(&mut ex, event)?;
+            // A referential action writing the same table again cancels the calls not yet fired.
+            for (table, kind) in std::mem::take(&mut cx.stmt.statement_triggers.requeued_after) {
+                due.retain(|queued| !crate::triggers::is_after_statement(queued, table, kind));
+            }
         }
     }
     Ok(())

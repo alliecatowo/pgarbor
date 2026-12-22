@@ -172,14 +172,27 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
     Ok(())
 }
 
+/// [`before_statement`], unless this query level has fired it for the table and event already.
+pub(crate) fn before_statement_once(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
+    if cx.stmt.statement_triggers.fired_before.contains(&(relation, event)) {
+        return Ok(());
+    }
+    cx.stmt.statement_triggers.fired_before.push((relation, event));
+    before_statement(cx, relation, event, updated)
+}
+
+/// Whether `queued` is an AFTER STATEMENT call for this table and event.
+pub(crate) fn is_after_statement(queued: &AfterEvent, relation: Oid, event: TriggerEvent) -> bool {
+    matches!(queued, AfterEvent::Trigger { table, event: e, old: None, new: None, .. }
+        if (*table, *e) == (relation, event))
+}
+
 /// Queue the AFTER STATEMENT triggers of one event behind the row events queued so far. A later part
 /// of the statement that writes the same table with the same event replaces the earlier calls, also
 /// with a different set of triggers or none (PG `cancel_prior_stmt_triggers`).
 pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
-    cx.stmt.after.retain(|queued| {
-        !matches!(queued, AfterEvent::Trigger { table, event: e, old: None, new: None, .. }
-            if (*table, *e) == (relation, event))
-    });
+    cx.stmt.after.retain(|queued| !is_after_statement(queued, relation, event));
+    cx.stmt.statement_triggers.requeued_after.push((relation, event));
     let triggers = select(cx, relation, TriggerTiming::After, false, event, updated);
     for trigger in triggers {
         let width = table_desc(cx, relation)?.ncols();

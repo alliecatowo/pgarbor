@@ -37,7 +37,7 @@
 //! is returned (PG reports the same message/detail as an INSERT would).
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, RelKind, StoredExpr};
+use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -132,11 +132,35 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -
 pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, table)?;
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
+    // PG runs an action as one statement on the declared referencing table, whatever it matches.
+    let statement = action_statement(ex, fk, new_key.is_some())?;
+    if let Some((table, event, columns)) = &statement {
+        crate::triggers::before_statement_once(ex.cx, *table, *event, columns)?;
+    }
     for fk in referencing {
         let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
         fire_action_on(ex, &fk_td, &fk, old_key, new_key)?;
     }
+    if let Some((table, event, columns)) = &statement {
+        crate::triggers::queue_after_statement(ex.cx, *table, *event, columns)?;
+    }
     Ok(())
+}
+
+/// The table, kind and assigned columns of the statement a referential action runs; `None` for
+/// `NO ACTION` and `RESTRICT`, which only read.
+fn action_statement(ex: &Executor, fk: Oid, update: bool) -> Result<Option<(Oid, TriggerEvent, Vec<i16>)>> {
+    let snap = ex.cx.se.env.snapshot();
+    let found = snap.constraint(fk).and_then(|c| c.fk.as_ref().map(|f| (c, f)));
+    let (c, f) = found.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    Ok(match if update { f.on_update } else { f.on_delete } {
+        FkAction::NoAction | FkAction::Restrict => None,
+        FkAction::Cascade if !update => Some((c.table, TriggerEvent::Delete, Vec::new())),
+        FkAction::SetNull | FkAction::SetDefault if !update && !f.delete_set_columns.is_empty() => {
+            Some((c.table, TriggerEvent::Update, f.delete_set_columns.clone()))
+        }
+        _ => Some((c.table, TriggerEvent::Update, c.columns.clone())),
+    })
 }
 
 fn fire_action_on(

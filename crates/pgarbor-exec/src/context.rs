@@ -323,8 +323,20 @@ impl<'a> SessionEnv<'a> {
 }
 
 /// Per-statement bookkeeping.
+/// Statement-trigger bookkeeping of one query level: what its row events share with its operators.
+#[derive(Default)]
+pub(crate) struct StatementTriggers {
+    /// Targets whose BEFORE STATEMENT triggers have fired: a CTE, the main plan and referential
+    /// actions writing the same table fire them once (PG `before_stmt_triggers_fired`).
+    pub(crate) fired_before: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
+    /// AFTER STATEMENT calls queued again since the last event fired: earlier ones are cancelled.
+    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
+}
+
 #[derive(Default)]
 pub struct StmtState {
+    /// Swapped together with `after` when another query level runs.
+    pub(crate) statement_triggers: StatementTriggers,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,

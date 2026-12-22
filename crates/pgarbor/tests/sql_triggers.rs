@@ -235,3 +235,41 @@ fn a_later_writer_of_the_table_replaces_the_after_statement_triggers() {
         UPDATE t SET c = 1 FROM (SELECT count(*) FROM w) x WHERE a = 2");
     assert_eq!(log(&mut s), [row, row]);
 }
+
+#[test]
+fn referential_actions_fire_statement_triggers_once_per_query() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE k(id int PRIMARY KEY);
+         CREATE TABLE t(r int REFERENCES k ON UPDATE CASCADE ON DELETE CASCADE);
+         CREATE TRIGGER bs BEFORE UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER a_s AFTER UPDATE OR DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER ar AFTER UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION note();
+         CREATE TRIGGER kas AFTER UPDATE OR DELETE ON k FOR EACH STATEMENT EXECUTE FUNCTION note();
+         INSERT INTO k VALUES (1), (2), (3);
+         INSERT INTO t VALUES (1), (2)",
+    );
+    execute(&mut s, "UPDATE k SET id = id + 10 WHERE id < 3");
+    assert_eq!(
+        log(&mut s),
+        ["t BEFORE STATEMENT UPDATE", "k AFTER STATEMENT UPDATE", "t AFTER ROW UPDATE",
+         "t AFTER ROW UPDATE", "t AFTER STATEMENT UPDATE"]
+    );
+    // No referencing row: the action still is a statement on the referencing table.
+    execute(&mut s, "DELETE FROM k WHERE id = 3");
+    assert_eq!(log(&mut s), ["t BEFORE STATEMENT DELETE", "k AFTER STATEMENT DELETE", "t AFTER STATEMENT DELETE"]);
+    // A self-referencing key: the action shares the statement's own calls.
+    execute(
+        &mut s,
+        "CREATE TABLE n(id int PRIMARY KEY, up int REFERENCES n ON DELETE CASCADE);
+         CREATE TRIGGER bs BEFORE DELETE ON n FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER a_s AFTER DELETE ON n FOR EACH STATEMENT EXECUTE FUNCTION note();
+         INSERT INTO n VALUES (1, NULL), (2, 1), (3, 2)",
+    );
+    execute(&mut s, "DELETE FROM n WHERE id = 1");
+    assert_eq!(log(&mut s), ["n BEFORE STATEMENT DELETE", "n AFTER STATEMENT DELETE"]);
+    // The next statement starts over.
+    execute(&mut s, "DELETE FROM n");
+    assert_eq!(log(&mut s), ["n BEFORE STATEMENT DELETE", "n AFTER STATEMENT DELETE"]);
+}

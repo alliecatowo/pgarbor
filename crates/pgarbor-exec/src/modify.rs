@@ -208,10 +208,7 @@ impl ModifyTableOp {
 
         let events = self.statement_events(ex, oid)?;
         for (event, updated) in &events {
-            if !ex.rt.before_statement_fired.contains(&(oid, *event)) {
-                ex.rt.before_statement_fired.push((oid, *event));
-                crate::triggers::before_statement(ex.cx, oid, *event, updated)?;
-            }
+            crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
 
         // Halloween protection: nothing is written before the whole input has been read.
