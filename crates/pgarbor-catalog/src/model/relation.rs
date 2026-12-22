@@ -400,6 +400,7 @@ impl Relation {
             name: c.name.clone(),
             type_id: c.type_id,
             collation: 0,
+            entry_collation: 0,
             opclass,
             descending: false,
             nulls_first: false,

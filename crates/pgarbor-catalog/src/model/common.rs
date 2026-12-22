@@ -48,6 +48,7 @@ pub mod class_oid {
     pub const PG_FOREIGN_SERVER: Oid = 1417;
     pub const PG_USER_MAPPING: Oid = 1418;
     pub const PG_FOREIGN_TABLE: Oid = 3118;
+    pub const PG_PARAMETER_ACL: Oid = 6243;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -96,6 +97,8 @@ pub enum ObjClass {
     ForeignDataWrapper,
     ForeignServer,
     UserMapping,
+    /// pg_parameter_acl (amendment pgarbor-catalog-parameter-acl).
+    ParameterAcl,
 }
 
 impl ObjClass {
@@ -134,6 +137,7 @@ impl ObjClass {
             ObjClass::ForeignDataWrapper => PG_FOREIGN_DATA_WRAPPER,
             ObjClass::ForeignServer => PG_FOREIGN_SERVER,
             ObjClass::UserMapping => PG_USER_MAPPING,
+            ObjClass::ParameterAcl => PG_PARAMETER_ACL,
         }
     }
 
@@ -172,6 +176,7 @@ impl ObjClass {
             PG_FOREIGN_DATA_WRAPPER => ObjClass::ForeignDataWrapper,
             PG_FOREIGN_SERVER => ObjClass::ForeignServer,
             PG_USER_MAPPING => ObjClass::UserMapping,
+            PG_PARAMETER_ACL => ObjClass::ParameterAcl,
             _ => return None,
         })
     }

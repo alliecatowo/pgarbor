@@ -50,7 +50,7 @@
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
-use crate::planner::CTID_ATTNUM;
+use crate::planner::{system_column, CTID_ATTNUM};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
@@ -110,14 +110,9 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         sel
     };
     let locked = rowid_range_indexes(sel, q);
-    let mut refs = row_identity_refs(sel)?;
-    let mut ctids: Vec<u32> = refs.iter().filter(|r| r.1 == CTID_ATTNUM).map(|r| r.0).collect();
-    refs.retain(|r| r.1 != CTID_ATTNUM);
-    ctids.sort_unstable();
-    ctids.dedup();
-    let with_rowid: Vec<u32> = locked.iter().chain(&ctids).copied().collect();
-    let mut plan = build_from_clause(st, sel, &with_rowid)?;
-    check_ctid_scans(st, &plan, &ctids)?;
+    let (refs, system) = row_identity_refs(sel)?;
+    let extras = ScanExtras { rowid: locked.clone(), system };
+    let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, sel, &refs, &locked, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
@@ -152,64 +147,79 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
 }
 
 /// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
-/// `(rt_index, attnum, from a sub-query)`. Sublinks and LATERAL items see the same rows as the
-/// level itself, so their outer references count too.
-fn row_identity_refs(sel: &BoundSelect) -> Result<Vec<(u32, i16, bool)>> {
+/// `(rt_index, attnum, from a sub-query)`, and those to the system columns of a row version, as
+/// `(rt_index, attnum)`. Sublinks and LATERAL items see the same rows as the level itself, so their
+/// outer references count too.
+#[allow(clippy::type_complexity)]
+fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, Vec<(u32, i16)>)> {
     let mut refs = Vec::new();
+    let mut extras = ScanExtras::default();
     if sel.from.is_empty() {
-        return Ok(refs);
+        return Ok((refs, extras.system));
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && matches!(c.attnum, 0 | -6 | CTID_ATTNUM) {
+            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
                 refs.push((c.rt_index, c.attnum, depth > 0));
             }
         }
+        extras.note(e, depth);
         Ok(false)
     })?;
-    Ok(refs)
+    Ok((refs, extras.system))
 }
 
-/// Range entries whose `ctid` the WHERE clause or the FROM items of an UPDATE, DELETE or MERGE read.
-pub(crate) fn ctid_refs(entries: &[RangeEntry], from: &[FromItem], quals: &[&BoundExpr]) -> Result<Vec<u32>> {
-    let mut out: Vec<u32> = Vec::new();
-    let mut note = |e: &mut BoundExpr, depth: u32| {
-        if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && c.attnum == CTID_ATTNUM && !out.contains(&c.rt_index) {
-                out.push(c.rt_index);
-            }
+/// What the scans of a statement produce besides the columns of their tables, by range entry.
+#[derive(Clone, Debug, Default)]
+pub struct ScanExtras {
+    /// Entries whose scans have the row identity slot.
+    pub rowid: Vec<u32>,
+    /// System columns the statement reads.
+    pub system: Vec<(u32, i16)>,
+}
+
+impl ScanExtras {
+    /// System columns of range entry `rt`, in the order its scan produces them.
+    pub fn system_of(&self, rt: u32) -> Vec<i16> {
+        let mut attrs: Vec<i16> = self.system.iter().filter(|r| r.0 == rt).map(|r| r.1).collect();
+        attrs.sort_unstable();
+        attrs.dedup();
+        attrs
+    }
+
+    /// Note the system columns `e` reads, `depth` levels below the statement. The operand of
+    /// `CURRENT OF` (int8) is the row identity, not a `ctid`.
+    fn note(&mut self, e: &BoundExpr, depth: u32) {
+        if let ExprKind::Column(c) = &e.kind
+            && c.levels_up == depth
+            && is_stored_system_column(c.attnum)
+            && e.ty != TypeId::INT8
+        {
+            self.system.push((c.rt_index, c.attnum));
         }
+    }
+}
+
+/// `ctid`, `xmin`, `cmin`, `xmax` or `cmax`: read from the row's version, unlike `tableoid`.
+pub(crate) fn is_stored_system_column(attnum: i16) -> bool {
+    (-5..=CTID_ATTNUM).contains(&attnum)
+}
+
+/// System columns an UPDATE, DELETE or MERGE reads in `exprs`, its FROM items and its sub-queries.
+pub(crate) fn dml_extras(entries: &[RangeEntry], from: &[FromItem], exprs: &[&BoundExpr]) -> Result<ScanExtras> {
+    let mut extras = ScanExtras::default();
+    let mut note = |e: &mut BoundExpr, depth: u32| {
+        extras.note(e, depth);
         Ok(false)
     };
-    for q in quals {
-        walk_expr(&mut (*q).clone(), 0, &mut note)?;
+    for e in exprs {
+        walk_expr(&mut (*e).clone(), 0, &mut note)?;
     }
     for item in from {
         walk_from(&mut item.clone(), 0, &mut note)?;
     }
     walk_range(&mut entries.to_vec(), 0, &mut note)?;
-    Ok(out)
-}
-
-/// The scans of `ctids` must produce one `ctid` per stored row. Virtual relations have no stored rows,
-/// and the identity slot of an inheritance tree also names the member (`inherit::member_rowid`).
-pub(crate) fn check_ctid_scans(st: &PlannerState, plan: &LogicalPlan, ctids: &[u32]) -> Result<()> {
-    match &plan.node {
-        LogicalNode::Scan(scan) if ctids.contains(&scan.rt_index) => {
-            if matches!(scan.source, ScanSource::Table { is_virtual: true, .. }) {
-                return Err(PgError::unimplemented("PLN-01", "ctid of a system catalog or sequence"));
-            }
-            if st.is_inherit_scan(plan.level, scan.rt_index) {
-                return Err(PgError::unimplemented("PLN-01", "ctid of a partitioned table or inheritance parent"));
-            }
-            Ok(())
-        }
-        LogicalNode::Join(j) => {
-            check_ctid_scans(st, &j.left, ctids)?;
-            check_ctid_scans(st, &j.right, ctids)
-        }
-        _ => Ok(()),
-    }
+    Ok(extras)
 }
 
 /// Carry table identity through joins as a real slot, so outer joins null-extend it too.
@@ -290,7 +300,7 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 }
 
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
-pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, with_rowid: bool) -> Result<LogicalScan> {
+pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
@@ -314,7 +324,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         is_virtual: true,
                     },
                     quals: Vec::new(),
-                    with_rowid: false,
+                    with_rowid: false, system: Vec::new(),
                 });
             }
             let rel = env
@@ -409,24 +419,29 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
+    let system = extras.system_of(rt_index);
+    if !system.is_empty() && matches!(source, ScanSource::Table { is_virtual: true, .. }) {
+        return Err(PgError::unimplemented("PLN-01", "system columns of a system catalog or sequence"));
+    }
     Ok(LogicalScan {
         rt_index,
         source,
         quals: Vec::new(),
-        with_rowid: with_rowid && is_table,
+        with_rowid: is_table && extras.rowid.contains(&rt_index),
+        system,
     })
 }
 
 /// Convert one FROM tree item (leaf or explicit join) to a logical plan.
-pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &FromItem, with_rowid: &[u32]) -> Result<LogicalPlan> {
+pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &FromItem, extras: &ScanExtras) -> Result<LogicalPlan> {
     match item {
         FromItem::Range(rt_index) => {
-            let scan = build_range_scan(st, entries, *rt_index, with_rowid.contains(rt_index))?;
+            let scan = build_range_scan(st, entries, *rt_index, extras)?;
             scan_to_plan(st, entries, scan)
         }
         FromItem::Join(join_item) => {
-            let left = build_from_item(st, entries, &join_item.left, with_rowid)?;
-            let right = build_from_item(st, entries, &join_item.right, with_rowid)?;
+            let left = build_from_item(st, entries, &join_item.left, extras)?;
+            let right = build_from_item(st, entries, &join_item.right, extras)?;
             let lateral = item_is_lateral(entries, &join_item.right);
             let quals = match &join_item.quals {
                 Some(on) => simplify::simplify_quals(st, simplify::split_conjuncts(on.clone()))?,
@@ -472,7 +487,12 @@ pub fn scan_to_plan(st: &mut PlannerState, entries: &[RangeEntry], scan: Logical
         }
     } else {
         let entry = entry_at(entries, scan.rt_index)?;
-        let (vars, out) = column_vars(scan.rt_index, entry);
+        let (mut vars, mut out) = column_vars(scan.rt_index, entry);
+        for attnum in &scan.system {
+            let (name, ty) = system_column(*attnum);
+            vars.push(BoundExpr::column(0, scan.rt_index, *attnum, ty));
+            out.push(OutCol { name: name.to_string(), ty });
+        }
         (vars, out, vec![scan.rt_index])
     };
     let level = st.current_level();
@@ -532,7 +552,7 @@ fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -
             rt_index: 0,
             source: ScanSource::Values { rows },
             quals: Vec::new(),
-            with_rowid: false,
+            with_rowid: false, system: Vec::new(),
         };
         let plan = LogicalPlan {
             node: LogicalNode::Scan(Box::new(scan)),
@@ -589,22 +609,22 @@ fn finish_output(st: &PlannerState, mut plan: LogicalPlan, q: &BoundQuery) -> Re
 }
 
 /// FROM, then the target list (steps 2 and 6 of the module docs, plus WHERE/aggregation/windows).
-fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, with_rowid: &[u32]) -> Result<LogicalPlan> {
+fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtras) -> Result<LogicalPlan> {
     match sel.from.len() {
         0 => {
             let scan = LogicalScan {
                 rt_index: 0,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false,
+                with_rowid: false, system: Vec::new(),
             };
             scan_to_plan(st, &sel.range_table, scan)
         }
-        1 => build_from_item(st, &sel.range_table, &sel.from[0], with_rowid),
+        1 => build_from_item(st, &sel.range_table, &sel.from[0], extras),
         _ => {
             let mut items: Vec<LogicalPlan> = Vec::with_capacity(sel.from.len());
             for item in &sel.from {
-                items.push(build_from_item(st, &sel.range_table, item, with_rowid)?);
+                items.push(build_from_item(st, &sel.range_table, item, extras)?);
             }
             let (plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
             if leftover.is_empty() {
@@ -909,7 +929,7 @@ mod tests {
             rt_index: 0,
             source: ScanSource::OneRow,
             quals: Vec::new(),
-            with_rowid: false,
+            with_rowid: false, system: Vec::new(),
         };
         let plan = scan_to_plan(&mut st, &[], scan)?;
         assert!(plan.vars.is_empty());
@@ -932,7 +952,7 @@ mod tests {
         };
         let mut st = PlannerState::new(&ctx);
         let entries = vec![function_entry("g", "n")];
-        let scan = build_range_scan(&mut st, &entries, 1, false)?;
+        let scan = build_range_scan(&mut st, &entries, 1, &ScanExtras::default())?;
         match &scan.source {
             ScanSource::Function { funcs, with_ordinality } => {
                 assert_eq!(funcs.len(), 1);
@@ -968,7 +988,7 @@ mod tests {
             right: FromItem::Range(2),
             quals: None,
         }));
-        let plan = build_from_item(&mut st, &entries, &item, &[])?;
+        let plan = build_from_item(&mut st, &entries, &item, &ScanExtras::default())?;
         assert_eq!(plan.rels, vec![1, 2]);
         assert_eq!(plan.vars.len(), 2);
         assert_eq!(plan.level, st.current_level());
@@ -1011,7 +1031,7 @@ mod tests {
             visible: true,
             access: AccessNeeded::default(),
         }];
-        let scan = build_range_scan(&mut st, &entries, 1, false)?;
+        let scan = build_range_scan(&mut st, &entries, 1, &ScanExtras::default())?;
         match &scan.source {
             ScanSource::Table { table, is_virtual } => {
                 assert!(*is_virtual);
@@ -1052,7 +1072,7 @@ mod tests {
             visible: true,
             access: AccessNeeded::default(),
         }];
-        assert!(build_range_scan(&mut st, &entries, 1, false).is_err());
+        assert!(build_range_scan(&mut st, &entries, 1, &ScanExtras::default()).is_err());
         Ok(())
     }
 

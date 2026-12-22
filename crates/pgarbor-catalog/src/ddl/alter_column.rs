@@ -1386,6 +1386,11 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => Some(acl::aclnewowner(&a, old_owner, new_owner)?),
             None => None,
         };
+        let rowtype = snap.relation(rel).map_or(0, |r| r.rowtype);
+        let type_acl = match snap.unstored_type_acl(rowtype) {
+            Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
+            None => None,
+        };
         let mut col_acls: Vec<Option<Acl>> = Vec::new();
         if let Some(r) = snap.relation(rel) {
             for c in &r.columns {
@@ -1412,6 +1417,9 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        if type_acl.is_some() {
+            self.store_type_acl(rowtype, type_acl)?;
+        }
         for oid in idx_oids {
             self.update_index(oid, |i| {
                 i.owner = new_owner;

@@ -180,6 +180,8 @@ struct BitmapHeapSource {
     recheck: Vec<BoundExpr>,
     filter: Option<BoundExpr>,
     with_rowid: bool,
+    /// System columns after the identity slot ([`crate::rowver`]).
+    system: Vec<i16>,
     needed: Option<Vec<bool>>,
     /// Rows of the current range.
     cursor: HeapCursor,
@@ -211,7 +213,7 @@ impl BitmapHeapSource {
                 self.current = Some(span.recheck);
                 continue;
             };
-            let Some((rowid, mut row)) = self.cursor.next(ex, &self.td, self.needed.as_deref())? else {
+            let Some((rowid, version, mut row)) = self.cursor.next_version(ex, &self.td, self.needed.as_deref())? else {
                 self.current = None;
                 continue;
             };
@@ -224,6 +226,7 @@ impl BitmapHeapSource {
             if self.with_rowid {
                 row.push(pgarbor_types::tid::from_rowid(rowid)?);
             }
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             if !recheck || passes(ex, &self.recheck, &row)? {
                 return Ok(Some(row));
             }
@@ -299,6 +302,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         recheck: n.recheck.clone(),
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
+        system: n.system.clone(),
         needed: needed_mask(&n.needed),
         cursor: HeapCursor::for_query(n.table.oid),
         td,

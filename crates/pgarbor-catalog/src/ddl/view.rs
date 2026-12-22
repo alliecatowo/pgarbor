@@ -301,6 +301,14 @@ fn set_populated(r: &mut Relation, populated: bool) -> Result<()> {
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// USAGE on the types of a new view's columns.
+    fn require_view_column_types(&mut self, spec: &ViewSpec) -> Result<()> {
+        for c in &spec.columns {
+            self.require_type_usage(c.type_id.oid)?;
+        }
+        Ok(())
+    }
+
     /// CREATE [OR REPLACE] [MATERIALIZED] VIEW (module docs). `Ok(None)` only for matview
     /// `IF NOT EXISTS` skip.
     // CONTRACT
@@ -310,6 +318,9 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
 
         // OR REPLACE applies to plain views only (the grammar has no CREATE OR REPLACE MATERIALIZED).
+        if !spec.materialized {
+            self.require_view_column_types(spec)?;
+        }
         if spec.or_replace && !spec.materialized {
             match env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
                 Some(ClassRef::Relation(existing)) => {
@@ -325,6 +336,9 @@ impl<'a> CatalogTxn<'a> {
         // clash is raised after the column checks (`DefineVirtualRelation`).
         if spec.materialized && !self.check_new_relation_name(spec.namespace, &spec.name, spec.if_not_exists)? {
             return Ok(None);
+        }
+        if spec.materialized {
+            self.require_view_column_types(spec)?;
         }
         let columns = view_columns(&env, &spec.columns)?;
         let (options, check_option) = view_options(spec)?;

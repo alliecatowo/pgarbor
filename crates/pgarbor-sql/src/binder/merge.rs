@@ -33,6 +33,9 @@ use crate::ir::{
     RangeColumn, RangeEntry, RangeKind, TargetTable,
 };
 
+/// How errors name the clause of a WHEN condition.
+pub(super) const WHEN_CONDITIONS: &str = "MERGE WHEN conditions";
+
 /// `Binder::scratch` key holding `"<scope index>:<action rt>"` while a MERGE RETURNING list is bound.
 const MERGE_ACTION_KEY: &str = "merge action";
 
@@ -200,7 +203,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         }
         let condition = match &c.predicate {
             Some(p) => {
-                let ec = ExprCtx { clause: ExprClause::Other("MERGE WHEN conditions"), ..ExprCtx::where_() };
+                let ec = ExprCtx { clause: ExprClause::Other(WHEN_CONDITIONS), ..ExprCtx::where_() };
                 Some(bind_boolean(b, p, ec, "WHEN")?)
             }
             None => None,

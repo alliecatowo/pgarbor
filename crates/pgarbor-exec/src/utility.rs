@@ -316,8 +316,9 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
 }
 
 /// PG `copy_table_data`: store the rows of `table` in the order of its clustered index. The row ids of
-/// the table are kept and handed out again in index order, then the indexes are rebuilt. A GiST index
-/// has no order of its own here, so its table keeps the order it has.
+/// the table are kept and handed out again in index order, their slots (`ctid`) are numbered from 1, then
+/// the indexes are rebuilt. A GiST index has no order of its own here, so its table keeps the order it
+/// has.
 fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     let Some(index) = snap.indexes_of(table).iter().find(|i| i.clustered).map(|i| i.oid) else {
@@ -363,20 +364,22 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
 fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
     let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
     let mut layout = HeapLayout::new(100);
-    let mut rows: BTreeMap<u64, Vec<Datum>> = BTreeMap::new();
+    let mut rows: BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)> = BTreeMap::new();
     let mut cursor = rowstore::HeapCursor::new(td.oid);
     let mut ticks = 0u32;
-    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+    while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
         layout.place(tuple_size(&ex.se().env, &types, &row)?);
-        rows.insert(rowid, row);
+        rows.insert(rowid, (version, row));
     }
     let found = (rows.len(), layout.pages());
-    let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Btree) else {
-        return Ok(found);
+    let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
+    let interval = match btree {
+        Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
+        None => None,
     };
-    let Some(interval) = index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?
-    else {
+    let (Some(idx), Some(interval)) = (btree, interval) else {
+        rowstore::renumber_rows(ex, td.oid)?;
         return Ok(found);
     };
     let slots: Vec<u64> = rows.keys().copied().collect();
@@ -408,17 +411,16 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         // An entry without a row is stale.
         let Some(row) = rows.get(&from) else { continue };
         let Some(&to) = taken.next() else { break };
-        if from != to {
-            writes.push((to, row));
-            moved = true;
-        }
+        moved |= from != to;
+        writes.push((to, row));
     }
     if taken.next().is_some() {
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
-    for (to, row) in writes {
+    ex.txn().new_storage(td.oid);
+    for (to, (version, row)) in writes {
         ex.tick(&mut ticks)?;
-        rowstore::write_row(ex, td, to, row)?;
+        rowstore::move_row(ex, td, to, *version, row)?;
     }
     if moved {
         for idx in &td.indexes {
@@ -754,6 +756,14 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
 fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Vec<sizes::BuiltIndex>> {
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
+    for &index in indexes {
+        let env = &ex.cx.se.env;
+        let icu = |c| env.collation_info(c).is_some_and(|c| c.provider == b'i');
+        let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
+        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && icu(k.collation)) {
+            crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
+        }
+    }
     let td = tabledesc::build_table_desc(ex.se(), table)?;
     let mut built = Vec::with_capacity(indexes.len());
     for &index in indexes {

@@ -309,6 +309,9 @@ impl<'a> CatalogTxn<'a> {
                 v
             }
         };
+        for &t in &arg_types {
+            self.require_type_usage(t)?;
+        }
         let num_args = arg_types.len() as i32;
 
         let trans = resolve_tn(&env, &transtype)?;
@@ -566,6 +569,11 @@ impl<'a> CatalogTxn<'a> {
                     ))
                 }
             };
+        }
+
+        // The argument types were checked above.
+        for t in [trans, mtrans, finaltype] {
+            self.require_type_usage(t)?;
         }
 
         // ProcedureCreate.

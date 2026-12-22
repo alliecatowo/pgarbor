@@ -977,7 +977,7 @@ mod tests {
             .map(|text| bit_input(ty, text).unwrap())
             .collect();
         for desc in [false, true] {
-            let column = KeyColumn { ty, desc, nulls_first: false };
+            let column = KeyColumn { ty, desc, nulls_first: false, collation: 0 };
             let keys: Vec<_> = values.iter().map(|value| {
                 encode_key_vec(env, std::slice::from_ref(&column), std::slice::from_ref(value)).unwrap()
             }).collect();

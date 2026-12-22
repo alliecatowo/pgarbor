@@ -115,8 +115,7 @@ fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Re
     if index_am::search_strategy(env, opclass, operator).is_none() {
         let family = index_am::opclass_family(env, opclass)
             .and_then(|f| env.opfamily_info(f))
-            .ok_or_else(|| errors::cache_lookup_failed("operator class", opclass))?
-            .name;
+            .map_or_else(|| "?".to_string(), |f| f.name);
         return Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
             format!("operator {signature} is not a member of operator family \"{family}\""),
@@ -1817,6 +1816,7 @@ mod tests {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            entry_collation: 0,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index {
             oid,

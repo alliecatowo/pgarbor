@@ -20,7 +20,7 @@
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
-use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
+use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader};
 use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::FrozenView;
@@ -103,6 +103,34 @@ pub trait ExecTxn: KvWrite {
     /// `n` consecutive fresh row ids for table `relid` (core `alloc::next_rowids`; non-transactional,
     /// never reused, ids start at 1). `n == 0` gives an empty range.
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
+    /// Row ids and slots (`ctid`) of `n` new rows (amendment pgarbor-common-row-versions). The defaults
+    /// of the version methods describe a view without other transactions.
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+        let rowids = self.alloc_rowids(relid, n)?;
+        Ok((rowids.clone(), rowids))
+    }
+    /// Slots for the new versions of `n` existing rows.
+    fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
+    /// The table is about to be written again from empty: its slots start at 1.
+    fn new_storage(&mut self, _relid: RelId) {}
+    /// Id of the current (sub)transaction, which stamps the rows it writes.
+    fn write_xid(&mut self) -> u64 {
+        self.txn_id()
+    }
+    /// Command id of a statement that writes or locks rows; every call gives a new one.
+    fn next_command(&mut self) -> Result<u32> {
+        Ok(0)
+    }
+    /// This transaction locked the row version `v`.
+    fn lock_version(&mut self, _relid: RelId, _v: &RowHeader, _mode: LockMode) {}
+    /// Command `cid` deletes or replaces the row version `v`: the `xmax` of a replacement.
+    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32) -> u64 {
+        0
+    }
+    /// `xmax` and `cmin`/`cmax` of the row version `v` as of now.
+    fn version_state(&self, _relid: RelId, v: &RowHeader) -> (u64, u32) {
+        (v.xmax, v.cid)
+    }
     /// Insert a key whose uniqueness is guaranteed by construction (a heap row key built from a row
     /// id just returned by [`ExecTxn::alloc_rowids`], or a brand-new index entry of such a row's
     /// non-unique index): no key lock, no outcome check (core `TxnKv::put_fresh`).
@@ -368,6 +396,30 @@ impl ExecTxn for TxnKv<'_> {
 
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         pgarbor_core::alloc::next_rowids(self.txn(), relid, n)
+    }
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+        self.txn_mut().alloc_rows(relid, n)
+    }
+    fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
+        self.txn_mut().alloc_slots(relid, n)
+    }
+    fn new_storage(&mut self, relid: RelId) {
+        self.txn_mut().new_storage(relid);
+    }
+    fn write_xid(&mut self) -> u64 {
+        self.txn_mut().write_xid()
+    }
+    fn next_command(&mut self) -> Result<u32> {
+        self.txn_mut().next_command()
+    }
+    fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
+        self.txn_mut().lock_version(relid, v, mode);
+    }
+    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
+        self.txn_mut().end_version(relid, v, cid)
+    }
+    fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
+        self.txn().version_state(relid, v)
     }
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         TxnKv::put_fresh(self, key, value)

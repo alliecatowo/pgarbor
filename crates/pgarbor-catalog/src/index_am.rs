@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::cast::lookup::is_binary_coercible;
-use pgarbor_types::keycodec;
+use pgarbor_types::{contrib, keycodec};
 use pgarbor_types::{TypeEnv, TypeId};
 
 use crate::builtin;
@@ -220,7 +220,11 @@ pub fn default_opclass_of(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oi
 pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
     let t = pgarbor_types::registry::base_type(env, type_oid);
     let find = |intype: Oid| {
-        builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype).map(|r| r.oid)
+        let builtin = builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype);
+        builtin.map(|r| r.oid).or_else(|| {
+            let mut user = env.snapshot().user_opclasses();
+            user.find(|c| c.method == am && c.is_default && c.input_type == intype).map(|c| c.oid)
+        })
     };
     if let Some(o) = find(t) {
         return Some(o);
@@ -250,29 +254,8 @@ pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> 
 
 /// The rule of operator class `opclass`, `None` when PGArbor has no implementation of it.
 pub fn key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
-    if let Some(row) = builtin_opclass(opclass) {
-        return builtin_key_rule(row);
-    }
-    let class = env.snapshot().user_opclass(opclass)?;
-    match method_of(env, class.method)? {
-        IndexMethod::Btree if equivalent_btree_opclass(env, opclass).is_some() => Some(KeyRule::Ordered),
-        IndexMethod::Btree => Some(KeyRule::Compared),
-        IndexMethod::Hash => Some(KeyRule::HashBy),
-        // Every row with a key is read and the operator itself is rechecked.
-        IndexMethod::Gist | IndexMethod::SpGist => Some(KeyRule::Scan),
-        // The items come from the extraction function, so the rule is that of the builtin class with
-        // the same one.
-        IndexMethod::Gin => {
-            const EXTRACT_VALUE: i16 = 2;
-            let extract = support_proc(env, opclass, EXTRACT_VALUE)?;
-            let family = builtin::ext_rows::AMPROCS.iter().find(|r| r.4 == EXTRACT_VALUE && r.5 == extract)?.1;
-            builtin_opclass_rows().iter().find(|r| r.method == 2742 && r.family == family).and_then(builtin_key_rule)
-        }
-        IndexMethod::Brin => {
-            let opcinfo = env.internal_symbol(support_proc(env, opclass, 1)?)?;
-            matches!(opcinfo, "brin_minmax_opcinfo" | "brin_inclusion_opcinfo").then_some(KeyRule::Scan)
-        }
-    }
+    let Some(row) = builtin_opclass(opclass) else { return user_key_rule(env, opclass) };
+    builtin_key_rule(row)
 }
 
 fn builtin_key_rule(row: &BuiltinOpclass) -> Option<KeyRule> {
@@ -317,6 +300,59 @@ pub fn check_support_procs(env: &CatalogEnv, opclass: Oid, method: IndexMethod, 
         Some(n) => Err(PgError::internal(format!("missing support function {n} for attribute {attno} of index \"{index}\""))),
         None => Ok(()),
     }
+
+}
+
+/// The rule of a class made by CREATE OPERATOR CLASS or an extension. A class over an extension type
+/// with its own comparison uses the key encoding of that type; any other calls its support functions.
+fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
+    let class = env.snapshot().user_opclass(opclass)?;
+    let order = env.type_order(class.input_type);
+    match method_of(env, class.method)? {
+        IndexMethod::Btree => {
+            let compares_as_type = env.snapshot().user_opfamily(class.family)?.procs.iter().any(|p| {
+                p.procnum == 1
+                    && p.lefttype == class.input_type
+                    && p.righttype == class.input_type
+                    && env.snapshot().function(p.proc).and_then(|f| contrib::Order::from_symbol(&f.body)) == order
+            });
+            let encoded = order.is_some_and(|o| o.has_sort_key() && compares_as_type);
+            if encoded || equivalent_btree_opclass(env, opclass).is_some() {
+                Some(KeyRule::Ordered)
+            } else {
+                Some(KeyRule::Compared)
+            }
+        }
+        // Values are equal exactly when their keys are.
+        IndexMethod::Hash if order.is_some() => Some(KeyRule::Hash),
+        IndexMethod::Hash => Some(KeyRule::HashBy),
+        // Every row with a key is read and the operator itself is rechecked.
+        IndexMethod::Gist | IndexMethod::SpGist => Some(KeyRule::Scan),
+        // The items of a builtin extraction function are those of the builtin class with the same one.
+        // Without one, every row with a key is read and rechecked.
+        IndexMethod::Gin => {
+            const EXTRACT_VALUE: i16 = 2;
+            let extract = support_proc(env, opclass, EXTRACT_VALUE)?;
+            let family = builtin::ext_rows::AMPROCS.iter().find(|r| r.4 == EXTRACT_VALUE && r.5 == extract).map(|r| r.1);
+            family
+                .and_then(|family| builtin_opclass_rows().iter().find(|r| r.method == 2742 && r.family == family))
+                .and_then(builtin_key_rule)
+                .or(Some(KeyRule::Scan))
+        }
+        IndexMethod::Brin => {
+            let opcinfo = env.internal_symbol(support_proc(env, opclass, 1)?)?;
+            matches!(opcinfo, "brin_minmax_opcinfo" | "brin_inclusion_opcinfo").then_some(KeyRule::Scan)
+        }
+    }
+}
+
+/// Whether `opclass` orders its keys by an extension type's own comparison. Such an index is kept up
+/// to date and enforces uniqueness, but the planner, which matches btree conditions by operator name,
+/// must not search it.
+pub fn is_extension_btree(env: &CatalogEnv, opclass: Oid) -> bool {
+    env.snapshot().user_opclass(opclass).is_some_and(|c| c.method == IndexMethod::Btree.am_oid())
+        && equivalent_btree_opclass(env, opclass).is_none()
+        && key_rule(env, opclass) == Some(KeyRule::Ordered)
 }
 
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
@@ -329,10 +365,10 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
                 r.name,
                 builtin::ACCESS_METHODS.iter().find(|a| a.oid == r.method).map(|a| a.name).unwrap_or("?")
             ),
-            None => format!(
-                "operator class \"{}\" with its support functions",
-                env.snapshot().user_opclass(opclass).map_or("?", |c| c.name.as_str())
-            ),
+            None => match env.type_order(opclass_input_type(env, opclass).unwrap_or(0)) {
+                Some(_) => format!("btree index on type {}", pgarbor_types::names::display_name(env, ty.oid)),
+                None => "index on a user-defined operator class".to_string(),
+            },
         };
         PgError::unimplemented("CAT-13", what)
     };
@@ -558,24 +594,24 @@ pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
 mod tests {
     use super::*;
 
-    fn env() -> CatalogEnv {
-        CatalogEnv::with_default_path(crate::snapshot::CatalogSnapshot::builtin_only().unwrap())
+    fn builtin_env() -> crate::env::CatalogEnv {
+        let snapshot = crate::snapshot::CatalogSnapshot::builtin_only().expect("builtin catalog");
+        crate::env::CatalogEnv::with_default_path(snapshot)
     }
 
     #[test]
     fn rules_cover_only_implemented_classes() {
-        let env = env();
-        let key_rule = |oid| key_rule(&env, oid);
-        assert_eq!(key_rule(10064), Some(KeyRule::GinArray));
-        assert_eq!(key_rule(10090), Some(KeyRule::GinJsonb));
-        assert_eq!(key_rule(10091), Some(KeyRule::GinJsonbPath));
-        assert_eq!(key_rule(10073), Some(KeyRule::TsVector));
-        assert_eq!(key_rule(10072), Some(KeyRule::TsVector));
+        let env = builtin_env();
+        assert_eq!(key_rule(&env, 10064), Some(KeyRule::GinArray));
+        assert_eq!(key_rule(&env, 10090), Some(KeyRule::GinJsonb));
+        assert_eq!(key_rule(&env, 10091), Some(KeyRule::GinJsonbPath));
+        assert_eq!(key_rule(&env, 10073), Some(KeyRule::TsVector));
+        assert_eq!(key_rule(&env, 10072), Some(KeyRule::TsVector));
         assert!(KeyRule::TsVector.answers(1));
         assert!(KeyRule::TsVector.answers(2));
         assert_eq!(search_strategy(&env, 10073, 3636), Some(1)); // tsvector @@ tsquery
         for row in builtin_opclass_rows() {
-            let rule = key_rule(row.oid);
+            let rule = key_rule(&env, row.oid);
             match row.method {
                 403 => assert_eq!(rule, Some(KeyRule::Ordered)),
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
@@ -593,7 +629,7 @@ mod tests {
 
     #[test]
     fn strategies_come_from_the_operator_family() {
-        let env = env();
+        let env = builtin_env();
         assert_eq!(search_strategy(&env, 10064, 2751), Some(2)); // anyarray @> anyarray
         assert_eq!(search_strategy(&env, 10090, 3246), Some(7)); // jsonb @> jsonb
         assert_eq!(search_strategy(&env, 10064, 96), None); // int4 = int4

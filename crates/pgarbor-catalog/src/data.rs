@@ -29,6 +29,8 @@ pub struct CatalogData {
     pub ext: BTreeMap<Oid, ExtObject>,
     /// Planner statistics by relation OID (amendment pgarbor-catalog-statistics).
     pub stats: BTreeMap<Oid, std::sync::Arc<RelationStats>>,
+    /// Privileges on configuration parameters (amendment pgarbor-catalog-parameter-acl).
+    pub parameter_acls: BTreeMap<Oid, ParameterAcl>,
 }
 
 impl CatalogData {
@@ -58,6 +60,9 @@ impl CatalogData {
             }
             CatalogObject::Role(o) => {
                 self.roles.insert(o.oid, o);
+            }
+            CatalogObject::ParameterAcl(o) => {
+                self.parameter_acls.insert(o.oid, o);
             }
             CatalogObject::RoleMembership(o) => {
                 self.memberships.insert(o.oid, o);
@@ -94,6 +99,7 @@ impl CatalogData {
             ObjKind::Trigger => self.triggers.remove(&oid).is_some(),
             ObjKind::Ext => self.ext.remove(&oid).is_some(),
             ObjKind::Stats => self.stats.remove(&oid).is_some(),
+            ObjKind::ParameterAcl => self.parameter_acls.remove(&oid).is_some(),
             ObjKind::Description => false,
         }
     }
@@ -114,6 +120,7 @@ impl CatalogData {
             ObjKind::Trigger => CatalogObject::Trigger(self.triggers.get(&oid)?.clone()),
             ObjKind::Ext => CatalogObject::Ext(self.ext.get(&oid)?.clone()),
             ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
+            ObjKind::ParameterAcl => CatalogObject::ParameterAcl(self.parameter_acls.get(&oid)?.clone()),
             ObjKind::Description => return None,
         })
     }
@@ -145,6 +152,8 @@ impl CatalogData {
             Some(ObjKind::Trigger)
         } else if self.ext.contains_key(&oid) {
             Some(ObjKind::Ext)
+        } else if self.parameter_acls.contains_key(&oid) {
+            Some(ObjKind::ParameterAcl)
         } else {
             None
         }
@@ -170,6 +179,7 @@ impl CatalogData {
         self.roles.keys().for_each(|o| see(*o));
         self.memberships.keys().for_each(|o| see(*o));
         self.databases.keys().for_each(|o| see(*o));
+        self.parameter_acls.keys().for_each(|o| see(*o));
         self.ext.values().for_each(|e| e.allocated_oids().into_iter().for_each(&mut see));
         for r in self.relations.values() {
             see(r.oid);
@@ -232,6 +242,7 @@ impl CatalogData {
             + self.memberships.len()
             + self.databases.len()
             + self.ext.len()
+            + self.parameter_acls.len()
     }
 
     pub fn is_empty(&self) -> bool {

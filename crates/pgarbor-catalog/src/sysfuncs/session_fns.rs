@@ -19,10 +19,11 @@
 //! | `pg_stat_get_activity(int4)` (SRF) | `ActivityRow` records (22 columns as `pg_stat_activity` raw function: `datid, pid, usesysid, application_name, state, query, wait_event_type, wait_event, xact_start, query_start, backend_start, state_change, client_addr (NULL), client_hostname, client_port, backend_xid, backend_xmin, backend_type, ssl, sslversion, sslcipher, sslbits, ssl_client_dn, ...` - follow `pgarbor_types::catalog_data::PROCS` `all_arg_types`/`arg_names` of the proc); argument NULL = all backends, else that pid |
 //! | `pg_lock_status()` (SRF) | `LockRow` records |
 //! | `pg_cursor()` (SRF), `pg_prepared_statement()` (SRF) | `CursorRow` / `PreparedStatementRow` records |
-//! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the `plpgsql` row(s) as in `vrel::pg_builtin` |
+//! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the bundled extensions, as in `vrel::pg_builtin` |
 //! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
+use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
 use crate::session::{
     ActivityRow, BranchOp, BranchRow, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo, SettingRow,
@@ -212,8 +213,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pgarbor_table_at" => table_at(ctx, args),
         "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
-        "pg_available_extensions" => extension_records(ctx, false),
-        "pg_available_extension_versions" => extension_records(ctx, true),
+        "pg_available_extensions" => Ok(extension_records(false)),
+        "pg_available_extension_versions" => Ok(extension_records(true)),
         "pg_timezone_names" => {
             let zones = tz::zones_at(timezone_clock(ctx.session)?)?;
             Ok(zones.into_iter().map(|z| zone_record(Some(z.name), &z)).collect())
@@ -462,52 +463,33 @@ fn activity_records(ctx: &CatalogCallCtx, proc: &BuiltinProc, pid_filter: Option
     Ok(out)
 }
 
-/// Compiled-in extension control data (PG `*.control` values) for the entries of
-/// `builtin::EXTENSIONS`. Only `plpgsql` is compiled in.
-struct ExtControl {
-    comment: &'static str,
-    superuser: bool,
-    trusted: bool,
-}
-
-fn extension_control(name: &str) -> Option<ExtControl> {
-    match name {
-        "plpgsql" => Some(ExtControl { comment: "PL/pgSQL procedural language", superuser: true, trusted: true }),
-        _ => None,
-    }
-}
-
 /// `pg_available_extensions()` (3 columns) when `versions` is false, `pg_available_extension_versions()`
-/// (8 columns) when true; one row per compiled-in extension.
-fn extension_records(ctx: &CatalogCallCtx, versions: bool) -> Result<Vec<Datum>> {
+/// (8 columns) when true, over the bundled extensions.
+fn extension_records(versions: bool) -> Vec<Datum> {
     let mut out = Vec::new();
-    for ext in crate::builtin::EXTENSIONS {
-        let ctl = extension_control(ext.name)
-            .ok_or_else(|| PgError::internal(format!("no control data for extension {}", ext.name)))?;
-        if versions {
-            let schema = match ctx.env.snapshot().namespace(ext.namespace) {
-                Some(ns) => ns.name.clone(),
-                None => return Err(PgError::internal(format!("schema with OID {} does not exist", ext.namespace))),
-            };
+    for control in CONTROLS {
+        if !versions {
             out.push(Datum::Record(vec![
-                Datum::Text(ext.name.to_string()),
-                Datum::Text(ext.version.to_string()),
-                Datum::Bool(ctl.superuser),
-                Datum::Bool(ctl.trusted),
-                Datum::Bool(ext.relocatable),
-                Datum::Text(schema),
-                Datum::Null,
-                Datum::Text(ctl.comment.to_string()),
+                Datum::text(control.name),
+                Datum::text(control.default_version()),
+                Datum::text(control.comment),
             ]));
-        } else {
+            continue;
+        }
+        for version in control.versions {
             out.push(Datum::Record(vec![
-                Datum::Text(ext.name.to_string()),
-                Datum::Text(ext.version.to_string()),
-                Datum::Text(ctl.comment.to_string()),
+                Datum::text(control.name),
+                Datum::text(*version),
+                Datum::Bool(true),
+                Datum::Bool(control.trusted),
+                Datum::Bool(control.relocatable),
+                control.schema.map_or(Datum::Null, Datum::text),
+                control.requires_datum(),
+                Datum::text(control.comment),
             ]));
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -639,14 +621,11 @@ mod tests {
         let session = TestSession::default();
         let c = ctx(&env, &session, &io);
         let rows = call_set(&c, proc_named("pg_available_extensions"), &[])?;
-        assert_eq!(rows.len(), 1);
-        match &rows[0] {
-            Datum::Record(f) => {
-                assert!(matches!(&f[0], Datum::Text(s) if s.as_str() == "plpgsql"));
-                assert!(matches!(&f[1], Datum::Text(s) if s.as_str() == "1.0"));
-            }
-            _ => panic!("pg_available_extensions must emit records"),
-        }
+        let installable = |name: &str| {
+            rows.iter().any(|row| matches!(row, Datum::Record(f) if f[0].as_str() == Some(name)))
+        };
+        assert!(installable("plpgsql") && installable("citext"));
+        assert!(!installable("postgis"));
         Ok(())
     }
 

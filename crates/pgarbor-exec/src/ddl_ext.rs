@@ -1,16 +1,19 @@
 //! Extensibility DDL (operators, aggregates, operator classes/families, casts, conversions,
 //! collations, extensions; amendment pgarbor-sql-05): one `run_ddl` with `CatalogTxn::run_ext`,
 //! then the outcome's follow-ups (CASCADE drops may remove relations), tag = `ExtDdl::tag`.
+//! CREATE EXTENSION also runs SQL statements ([`create_extension`]).
+use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::foreign::ForeignDdl;
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_sql::rewrite::SqlExprRewriter;
 
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
+use crate::spi;
 
 pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     let tag = stmt.tag();
@@ -21,6 +24,10 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         if let Some(check) = check {
             crate::plfunc::validate_options(cx, &check)?;
         }
+    }
+    if let ExtDdl::CreateExtension { if_not_exists, name, schema, version, cascade } = stmt {
+        create_extension(cx, *if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)?;
+        return Ok(ExecResult::command(tag));
     }
     let (_, outcome) = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
@@ -44,4 +51,56 @@ pub(crate) fn validate_foreign_table(cx: &mut ExecContext, table: Oid) -> Result
         crate::plfunc::validate_options(cx, &check)?;
     }
     Ok(())
+}
+
+/// CREATE EXTENSION: install the required extensions `CASCADE` asks for, then this one.
+fn create_extension(
+    cx: &mut ExecContext,
+    if_not_exists: bool,
+    name: &str,
+    schema: Option<&str>,
+    version: Option<&str>,
+    cascade: bool,
+) -> Result<()> {
+    let (plan, _) = run_ddl(cx, |ddl| ddl.plan_extension(if_not_exists, name, schema, version, cascade))?;
+    let Some(plan) = plan else { return Ok(()) };
+    for dep in &plan.missing {
+        cx.notice(PgError::notice(format!("installing required extension \"{dep}\"")));
+        // VERSION is the requesting extension's alone; SCHEMA is shared.
+        create_extension(cx, false, dep, schema, None, true)?;
+    }
+    let role = plan.script_role(&cx.se.env)?;
+    let path = plan.script_path(&cx.se.env);
+    let saved = cx.se.env.clone();
+    let quiet_from = cx.se.notices.borrow().len();
+    cx.se.env = saved.with_current_user(role, &path)?;
+    cx.stmt.tables.borrow_mut().clear();
+    let done = run_script(cx, &plan);
+    cx.se.env = saved.with_snapshot(cx.se.env.snapshot().clone());
+    cx.stmt.tables.borrow_mut().clear();
+    // PG runs the script with client_min_messages = warning.
+    let mut position = 0;
+    cx.se.notices.borrow_mut().retain(|n| {
+        position += 1;
+        position <= quiet_from || matches!(n.severity, Severity::Warning)
+    });
+    done
+}
+
+/// Create the extension's objects in the environment [`create_extension`] set up.
+fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
+    let before = cx.se.env.snapshot().clone();
+    let (statements, outcome) = run_ddl(cx, |ddl| ddl.install_extension(plan))?;
+    run_followups(cx, &outcome.follow_ups, None, &[])?;
+    if statements.is_empty() {
+        return Ok(());
+    }
+    for text in statements {
+        for raw in spi::parse(text)? {
+            let bound = spi::bind(cx, &raw, &[], None)?;
+            let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
+            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])?;
+        }
+    }
+    run_ddl(cx, |ddl| ddl.adopt_script_objects(plan, &before)).map(|_| ())
 }

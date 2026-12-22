@@ -2,8 +2,9 @@
 //! which is canonical: keys unique and ordered by length, then bytes. Equal stores are therefore
 //! equal strings.
 
-use super::{arg, text, Output};
+use super::{arg, array, comparison, text, Output};
 use crate::array::Array;
+use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
 use crate::datum::Datum;
 use crate::{json, oids};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -50,6 +51,97 @@ impl Hstore {
                 None => out.push_str("NULL"),
             }
         }
+        out
+    }
+
+    /// Bytes that order hstores as `hstore_cmp` does: the empty one first, then by all keys and values
+    /// run together, the number of pairs, and where each string ends (a NULL after an empty string).
+    pub fn sort_key(&self) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut ends = Vec::new();
+        for (k, v) in self.pairs() {
+            for (s, null) in [(k, false), (v.unwrap_or(""), v.is_none())] {
+                strings.extend_from_slice(s.as_bytes());
+                ends.extend_from_slice(&(strings.len() as u32).to_be_bytes());
+                ends.push(u8::from(null));
+            }
+        }
+        if ends.is_empty() {
+            return Vec::new();
+        }
+        // Text has no NUL bytes, so one ends the strings and sorts a prefix first.
+        strings.push(0);
+        strings.extend_from_slice(&(self.0.len() as u32).to_be_bytes());
+        strings.extend_from_slice(&ends);
+        strings
+    }
+
+    /// A count, then each key and value with its length; a NULL has length -1.
+    pub fn send(&self) -> Vec<u8> {
+        let mut out = (self.0.len() as i32).to_be_bytes().to_vec();
+        for (k, v) in self.pairs() {
+            for s in [Some(k), v] {
+                out.extend_from_slice(&s.map_or(-1, |s| s.len() as i32).to_be_bytes());
+                out.extend_from_slice(s.unwrap_or_default().as_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn receive(buf: &[u8]) -> Result<Hstore> {
+        const MAX_PAIRS: i32 = 44_739_242;
+        let short = || PgError::new(SqlState(*b"08P01"), "insufficient data left in message");
+        let mut rest = buf;
+        let mut number = |rest: &mut &[u8]| {
+            let (n, after) = rest.split_first_chunk::<4>().ok_or_else(short)?;
+            *rest = after;
+            Ok::<i32, PgError>(i32::from_be_bytes(*n))
+        };
+        let string = |rest: &mut &[u8], len: i32| {
+            let (s, after) = usize::try_from(len).ok().and_then(|n| rest.split_at_checked(n)).ok_or_else(short)?;
+            *rest = after;
+            crate::text::io::text_from_wire(s)
+        };
+        let pairs = number(&mut rest)?;
+        if !(0..=MAX_PAIRS).contains(&pairs) {
+            return Err(PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!("number of pairs ({pairs}) exceeds the maximum allowed ({MAX_PAIRS})"),
+            ));
+        }
+        let mut out = Hstore::default();
+        for _ in 0..pairs {
+            let len = number(&mut rest)?;
+            if len < 0 {
+                return Err(PgError::new(SqlState(*b"22004"), "null value not allowed for hstore key"));
+            }
+            let key = string(&mut rest, len)?;
+            let len = number(&mut rest)?;
+            let value = if len < 0 { None } else { Some(string(&mut rest, len)?) };
+            out.add(key, value);
+        }
+        if !rest.is_empty() {
+            return Err(PgError::new(SqlState(*b"22P03"), "incorrect binary data format"));
+        }
+        Ok(out)
+    }
+
+    /// What PostgreSQL stores, which its hash functions read: the count, the end of every string with
+    /// flags for the first one and for NULLs, and the strings.
+    fn stored(&self) -> Vec<u8> {
+        const FIRST: u32 = 0x8000_0000;
+        const NULL: u32 = 0x4000_0000;
+        let mut out = (self.0.len() as u32 | FIRST).to_le_bytes().to_vec();
+        let mut strings = Vec::new();
+        for (k, v) in self.pairs() {
+            for s in [Some(k), v] {
+                strings.extend_from_slice(s.unwrap_or_default().as_bytes());
+                let first = if out.len() == 4 { FIRST } else { 0 };
+                let null = if s.is_none() { NULL } else { 0 };
+                out.extend_from_slice(&(strings.len() as u32 | first | null).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&strings);
         out
     }
 
@@ -163,13 +255,6 @@ fn store(args: &[Datum], i: usize) -> Result<Hstore> {
     Hstore::parse(text(args, i)?)
 }
 
-fn array(args: &[Datum], i: usize) -> Result<&Array> {
-    match arg(args, i)? {
-        Datum::Array(a) => Ok(a),
-        _ => Err(PgError::internal("hstore function argument is not an array")),
-    }
-}
-
 /// The non-null elements of a `text[]` argument.
 fn keys(args: &[Datum], i: usize) -> Result<Vec<&str>> {
     Ok(array(args, i)?.items.iter().filter_map(Datum::as_str).collect())
@@ -267,8 +352,17 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         }
         "hstore_from_arrays" => return scalar(from_arrays(args)?),
         "hstore_from_array" => return scalar(from_array(array(args, 0)?)?.datum()),
-        "hstore_version_diag" | "hstore_from_record" | "hstore_populate_record" | "hstore_hash" | "hstore_hash_extended"
-        | "hstore_recv" | "hstore_send" => return Ok(None),
+        "hstore_hash" => return scalar(Datum::Int4(pg_hash_bytes(&store(args, 0)?.stored())? as i32)),
+        "hstore_hash_extended" => {
+            let Datum::Int8(seed) = arg(args, 1)? else { return Err(PgError::internal("hash seed is not int8")) };
+            let hash = pg_hash_bytes_extended(&store(args, 0)?.stored(), *seed as u64)?;
+            return scalar(Datum::Int8(hash as i64));
+        }
+        "hstore_version_diag" | "hstore_from_record" | "hstore_populate_record" => return Ok(None),
+        "hstore_lt" | "hstore_le" | "hstore_gt" | "hstore_ge" | "hstore_cmp" => {
+            let suffix = symbol.trim_start_matches("hstore_");
+            return Ok(comparison(suffix, store(args, 0)?.sort_key().cmp(&store(args, 1)?.sort_key())));
+        }
         _ => {}
     }
     let mut h = store(args, 0)?;
@@ -276,7 +370,6 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     let defined = |h: &Hstore, k: &str| matches!(h.get(k), Some(Some(_)));
     let contains = |a: &Hstore, b: &Hstore| b.pairs().all(|(k, v)| a.get(k).is_some_and(|x| x.as_deref() == v));
     let out = match symbol {
-        "hstore_in" | "hstore_out" => h.datum(),
         "hstore_fetchval" => optional(h.get(text(args, 1)?).and_then(Option::as_deref)),
         "hstore_slice_to_array" => {
             let wanted = array(args, 1)?;
@@ -346,6 +439,25 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
 #[cfg(test)]
 mod tests {
     use super::Hstore;
+    use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
+
+    #[test]
+    fn hashes_and_binary_format() {
+        let h = Hstore::parse("a=>1,b=>NULL").unwrap();
+        assert_eq!(pg_hash_bytes(&h.stored()).unwrap() as i32, 1954216632);
+        assert_eq!(pg_hash_bytes_extended(&h.stored(), 7).unwrap(), 7585184998059193976);
+        assert_eq!(pg_hash_bytes(&Hstore::default().stored()).unwrap() as i32, -1524351049);
+        assert_eq!(h.send(), b"\0\0\0\x02\0\0\0\x01a\0\0\0\x011\0\0\0\x01b\xff\xff\xff\xff");
+        assert_eq!(Hstore::receive(&h.send()).unwrap().to_text(), h.to_text());
+        assert!(Hstore::receive(b"\0\0\0\x01\0\0\0\x09a").is_err());
+    }
+
+    #[test]
+    fn order() {
+        let sorted = ["", "a=>NULL", "a=>1", "a=>1,b=>2", "ab=>\"\"", "b=>1"];
+        let keys: Vec<Vec<u8>> = sorted.iter().map(|s| Hstore::parse(s).unwrap().sort_key()).collect();
+        assert!(keys.is_sorted());
+    }
 
     #[test]
     fn text_is_canonical() {

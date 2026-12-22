@@ -342,6 +342,15 @@ pub struct BuiltinRoutineAcl {
     pub acl: Option<Acl>,
 }
 
+/// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite
+/// types included). There is no entry while the ACL is the default one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeAcl {
+    /// The type's OID.
+    pub oid: Oid,
+    pub acl: Acl,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -373,6 +382,9 @@ pub enum ExtObject {
     ForeignDataWrapper(ForeignDataWrapper),
     ForeignServer(ForeignServer),
     UserMapping(UserMapping),
+    /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
+    DroppedBuiltin(Oid),
+    TypeAcl(TypeAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -410,6 +422,8 @@ impl ExtObject {
             ExtObject::ForeignDataWrapper(w) => w.oid,
             ExtObject::ForeignServer(s) => s.oid,
             ExtObject::UserMapping(m) => m.oid,
+            ExtObject::DroppedBuiltin(oid) => *oid,
+            ExtObject::TypeAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

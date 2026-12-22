@@ -283,21 +283,29 @@ impl<'a> Attributes<'a> {
 const NOT_FOR_FUNCTIONS: [&str; 3] = ["transaction_isolation", "transaction_read_only", "transaction_deferrable"];
 
 fn config_change(s: &RoutineSetting) -> Result<ConfigChange> {
-    let allowed = |name: &String| -> Result<String> {
+    let allowed = |name: &String| -> Result<()> {
         if NOT_FOR_FUNCTIONS.iter().any(|n| name.eq_ignore_ascii_case(n)) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 format!("parameter \"{}\" cannot be set locally in functions", name.to_ascii_lowercase()),
             ));
         }
-        Ok(name.clone())
+        Ok(())
     };
-    Ok(match s {
-        RoutineSetting::Set { name, values } => ConfigChange::Set { name: allowed(name)?, values: values.clone() },
-        RoutineSetting::FromCurrent { name } => ConfigChange::FromCurrent { name: allowed(name)? },
+    if let RoutineSetting::Set { name, .. } | RoutineSetting::FromCurrent { name } = s {
+        allowed(name)?;
+    }
+    Ok(stored_change(s))
+}
+
+/// A `SET` / `RESET` clause as the executor takes it.
+pub(super) fn stored_change(s: &RoutineSetting) -> ConfigChange {
+    match s {
+        RoutineSetting::Set { name, values } => ConfigChange::Set { name: name.clone(), values: values.clone() },
+        RoutineSetting::FromCurrent { name } => ConfigChange::FromCurrent { name: name.clone() },
         RoutineSetting::Reset { name } => ConfigChange::Reset { name: name.clone() },
         RoutineSetting::ResetAll => ConfigChange::ResetAll,
-    })
+    }
 }
 
 // ---------------------------------------------------------------- parameters and result

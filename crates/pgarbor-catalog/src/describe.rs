@@ -95,6 +95,9 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         },
         ObjClass::Role => Ok(snap.role(addr.oid).map(|r| format!("role {}", r.name))),
         ObjClass::Database => Ok(snap.database(addr.oid).map(|d| format!("database {}", d.name))),
+        ObjClass::ParameterAcl => {
+            Ok(snap.data().parameter_acls.get(&addr.oid).map(|p| format!("parameter {}", p.name)))
+        }
         ObjClass::Collation | ObjClass::Operator | ObjClass::Cast | ObjClass::OpClass | ObjClass::OpFamily
         | ObjClass::AmOp | ObjClass::AmProc | ObjClass::Conversion => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
@@ -202,6 +205,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
             || user_rule(snap, addr.oid).is_some())
         .then_some("rule"),
         ObjClass::Trigger => snap.trigger(addr.oid).map(|_| "trigger"),
+        ObjClass::ParameterAcl => snap.data().parameter_acls.get(&addr.oid).map(|_| "parameter ACL"),
         ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };

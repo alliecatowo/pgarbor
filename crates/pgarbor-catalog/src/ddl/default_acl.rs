@@ -137,7 +137,13 @@ impl<'a> CatalogTxn<'a> {
                 }
                 ObjKind::Relation => {
                     let Some(mut r) = self.data.relations.get(&oid).cloned() else { continue };
-                    if r.acl.is_none() && !matches!(r.kind, RelKind::CompositeType | RelKind::Index) {
+                    if r.kind == RelKind::CompositeType {
+                        // Only a composite type's row type counts as created; a table's gets no defaults.
+                        let acl = self.default_acl_for(AclObject::Type, r.owner, r.namespace)?;
+                        if acl.is_some() {
+                            self.store_type_acl(r.rowtype, acl)?;
+                        }
+                    } else if r.acl.is_none() && r.kind != RelKind::Index {
                         r.acl = self.default_acl_for(AclObject::Table, r.owner, r.namespace)?;
                         if r.acl.is_some() {
                             self.put(CatalogObject::Relation(r))?;

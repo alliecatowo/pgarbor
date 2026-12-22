@@ -4,13 +4,20 @@
 //! (`pgarbor_types::contrib`). Lease CAT-EXT-05.
 use super::ext_spec::{AggArgSpec, AggArgsSpec, DefItem, DefVal, FuncRef, QName};
 use super::contrib_scripts as scripts;
+use super::ext_spec::OpClassItemSpec;
+use crate::acl::RoleGraph;
+use crate::env::CatalogEnv;
+use crate::search_path::{SearchPath, SearchPathItem};
+use crate::snapshot::CatalogSnapshot;
 use super::typedef::non_canonical_array_name;
 use crate::builtin;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_types::array::Array;
 use pgarbor_types::names::TypeName;
+use pgarbor_types::{oids, Datum};
 
 const LEASE: &str = "CAT-EXT-05";
 
@@ -18,6 +25,9 @@ pub(crate) struct TypeSpec {
     pub name: &'static str,
     /// Input, output, receive and send function names.
     pub io: [&'static str; 4],
+    /// `pg_type.typlen`.
+    pub len: i16,
+    pub align: u8,
     pub category: u8,
     pub storage: u8,
     pub collatable: bool,
@@ -99,47 +109,158 @@ pub(crate) const fn cast(source: &'static str, target: &'static str, function: &
     CastSpec { source, target, function, context }
 }
 
+/// An operator class and the members of its operator family, which has the same name.
+pub(crate) struct OpClassSpec {
+    pub name: &'static str,
+    pub method: &'static str,
+    pub ty: &'static str,
+    pub default: bool,
+    /// `STORAGE` type, or empty.
+    pub storage: &'static str,
+    /// (strategy, operator, left type, right type, sort family of an ordering operator).
+    pub operators: &'static [(i32, &'static str, &'static str, &'static str, &'static str)],
+    /// (support number, left type, right type, function, its argument types).
+    pub functions: &'static [(i32, &'static str, &'static str, &'static str, &'static [&'static str])],
+}
+
+/// Objects that the same versions of an extension have.
 pub(crate) struct Script {
+    /// First and last index into [`Control::versions`].
+    pub versions: (usize, usize),
     pub types: &'static [TypeSpec],
     pub functions: &'static [FunctionSpec],
     pub aggregates: &'static [AggSpec],
     pub operators: &'static [OperatorSpec],
     pub casts: &'static [CastSpec],
+    pub opclasses: &'static [OpClassSpec],
 }
 
 /// An extension's control file.
 pub(crate) struct Control {
     pub name: &'static str,
-    pub version: &'static str,
-    /// Versions PostgreSQL can also install or update to; PGArbor has only `version`.
+    /// Every version `CREATE EXTENSION` can install, oldest first. The last is the default.
+    pub versions: &'static [&'static str],
+    /// Versions PostgreSQL can also install but PGArbor cannot.
     pub other_versions: &'static [&'static str],
     pub comment: &'static str,
     pub trusted: bool,
     pub relocatable: bool,
+    /// The schema the extension must live in.
+    pub schema: Option<&'static str>,
     pub requires: &'static [&'static str],
-    pub script: &'static Script,
+    pub scripts: &'static [Script],
+    /// Statements run through the SQL layer after the objects of `scripts` exist: functions with SQL
+    /// bodies and what is built on them.
+    pub sql: &'static [&'static str],
 }
+
+impl Control {
+    pub fn default_version(&self) -> &'static str {
+        self.versions.last().copied().unwrap_or_default()
+    }
+
+    /// `requires` as the `name[]` the catalog views show.
+    pub fn requires_datum(&self) -> Datum {
+        if self.requires.is_empty() {
+            return Datum::Null;
+        }
+        let names = self.requires.iter().map(|n| Datum::text(*n)).collect();
+        Datum::Array(Box::new(Array::from_vec(oids::NAME, names)))
+    }
+}
+
+const NOTHING: Control = Control {
+    name: "",
+    versions: &[],
+    other_versions: &[],
+    comment: "",
+    trusted: true,
+    relocatable: true,
+    schema: None,
+    requires: &[],
+    scripts: &[],
+    sql: &[],
+};
 
 pub(crate) static CONTROLS: &[Control] = &[
     Control {
+        name: "btree_gin",
+        versions: &["1.0", "1.1", "1.2", "1.3"],
+        comment: "support for indexing common datatypes in GIN",
+        scripts: scripts::btree_gin::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "btree_gist",
+        versions: &["1.6", "1.7", "1.8"],
+        other_versions: &["1.2", "1.3", "1.4", "1.5"],
+        comment: "support for indexing common datatypes in GiST",
+        scripts: scripts::btree_gist::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "citext",
-        version: "1.8",
-        other_versions: &["1.4", "1.5", "1.6", "1.7"],
+        versions: &["1.4", "1.5", "1.6", "1.7", "1.8"],
         comment: "data type for case-insensitive character strings",
-        trusted: true,
-        relocatable: true,
-        requires: &[],
-        script: &scripts::CITEXT,
+        scripts: scripts::citext::SCRIPTS,
+        sql: super::contrib_sql::CITEXT,
+        ..NOTHING
+    },
+    Control {
+        name: "cube",
+        versions: &["1.2", "1.3", "1.4", "1.5"],
+        comment: "data type for multidimensional cubes",
+        scripts: scripts::cube::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "earthdistance",
+        versions: &["1.1", "1.2"],
+        comment: "calculate great-circle distances on the surface of the Earth",
+        trusted: false,
+        requires: &["cube"],
+        scripts: scripts::earthdistance::SCRIPTS,
+        sql: super::contrib_sql::EARTHDISTANCE,
+        ..NOTHING
     },
     Control {
         name: "hstore",
-        version: "1.8",
-        other_versions: &["1.4", "1.5", "1.6", "1.7"],
+        versions: &["1.4", "1.5", "1.6", "1.7", "1.8"],
         comment: "data type for storing sets of (key, value) pairs",
-        trusted: true,
-        relocatable: true,
-        requires: &[],
-        script: &scripts::HSTORE,
+        scripts: scripts::hstore::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "ltree",
+        versions: &["1.1", "1.2", "1.3"],
+        comment: "data type for hierarchical tree-like structures",
+        scripts: scripts::ltree::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_trgm",
+        versions: &["1.3", "1.4", "1.5", "1.6"],
+        comment: "text similarity measurement and index searching based on trigrams",
+        scripts: scripts::pg_trgm::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "plpgsql",
+        versions: &["1.0"],
+        comment: "PL/pgSQL procedural language",
+        relocatable: false,
+        schema: Some("pg_catalog"),
+        ..NOTHING
+    },
+    Control {
+        name: "xml2",
+        versions: &["1.1", "1.2"],
+        comment: "XPath querying and XSLT",
+        trusted: false,
+        relocatable: false,
+        scripts: scripts::xml2::SCRIPTS,
+        sql: super::contrib_sql::XML2,
+        ..NOTHING
     },
 ];
 
@@ -147,11 +268,75 @@ pub(crate) fn control(name: &str) -> Option<&'static Control> {
     CONTROLS.iter().find(|c| c.name == name)
 }
 
+/// `pg_proc.probin` of an extension's C function `symbol`: the module PostgreSQL loads it from.
+pub(crate) fn module_of(symbol: &str) -> Option<String> {
+    let has = |c: &&Control| c.scripts.iter().flat_map(|s| s.functions).any(|f| !f.internal && f.symbol == symbol);
+    let module = match CONTROLS.iter().find(has)?.name {
+        "xml2" => "pgxml",
+        name => name,
+    };
+    Some(format!("$libdir/{module}"))
+}
+
+/// A `CREATE EXTENSION` that passed the checks made before anything is created. The caller installs
+/// [`missing`](Self::missing) first, then calls `CatalogTxn::install_extension` and runs the statements
+/// it returns, all as [`script_role`](Self::script_role) with [`script_path`](Self::script_path).
+#[derive(Clone)]
+pub struct ExtensionPlan {
+    control: &'static Control,
+    version: usize,
+    namespace: Oid,
+    owner: Oid,
+    /// Required extensions that `CASCADE` installs, in order.
+    pub missing: Vec<&'static str>,
+}
+
+impl ExtensionPlan {
+    /// PG `execute_extension_script`: a trusted extension's script runs as the bootstrap superuser
+    /// when the installing role is not a superuser itself but may create in the database.
+    pub fn script_role(&self, env: &CatalogEnv) -> Result<Oid> {
+        let graph = RoleGraph::build(env.snapshot(), env.database())?;
+        if graph.is_superuser(self.owner) {
+            return Ok(self.owner);
+        }
+        let denied = |hint: &str| {
+            PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to create extension \"{}\"", self.control.name))
+                .with_hint(hint)
+        };
+        if !self.control.trusted {
+            return Err(denied("Must be superuser to create this extension."));
+        }
+        super::schema::check_database_create(env.snapshot(), &graph, env.database(), self.owner)
+            .map_err(|_| denied("Must have CREATE privilege on current database to create this extension."))?;
+        Ok(builtin::BOOTSTRAP_SUPERUSER)
+    }
+
+    /// The search path of the script: the extension's schema, then those of the extensions it requires.
+    pub fn script_path(&self, env: &CatalogEnv) -> SearchPath {
+        let required = self.control.requires.iter().filter_map(|dep| {
+            let oid = env.extension_oid(dep)?;
+            env.snapshot().user_extension(oid).map(|e| e.namespace)
+        });
+        let mut items: Vec<SearchPathItem> = Vec::new();
+        for namespace in std::iter::once(self.namespace).chain(required) {
+            let Some(schema) = env.snapshot().namespace(namespace) else { continue };
+            let item = SearchPathItem::Name(schema.name.clone());
+            if namespace != builtin::PG_CATALOG_NAMESPACE && !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        items.push(SearchPathItem::Name("pg_temp".to_string()));
+        SearchPath { items }
+    }
+}
+
 /// The type names and schema of the extension being installed.
 struct Installing {
     schema: String,
     namespace: Oid,
     own: Vec<(&'static str, Oid)>,
+    /// Name and schema of each type of the extensions this one requires.
+    required: Vec<(String, String)>,
     members: Vec<ObjectAddress>,
 }
 
@@ -166,9 +351,14 @@ impl Installing {
             Some(e) => (e, 1),
             None => (name, 0),
         };
-        let own = self.own.iter().any(|(n, _)| *n == element);
+        let schema = if self.own.iter().any(|(n, _)| *n == element) {
+            self.schema.clone()
+        } else {
+            let required = self.required.iter().find(|(n, _)| n == element);
+            required.map_or_else(|| "pg_catalog".to_string(), |(_, schema)| schema.clone())
+        };
         TypeName {
-            schema: Some(if own { self.schema.clone() } else { "pg_catalog".to_string() }),
+            schema: Some(schema),
             name: element.to_string(),
             quoted: true,
             typmods: Vec::new(),
@@ -178,65 +368,234 @@ impl Installing {
     }
 }
 
+/// The CREATE OPERATOR clauses of `o`.
+fn operator_definition(x: &Installing, o: &OperatorSpec) -> Vec<DefItem> {
+    let function = |n: &str| DefVal::Type { tn: x.type_name(o.right), setof: false, qname: Some(x.qname(n)) };
+    let estimator = |n: &str| DefVal::Type {
+        tn: x.type_name(o.right),
+        setof: false,
+        qname: Some(QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }),
+    };
+    let typed = |n: &str| DefVal::Type { tn: x.type_name(n), setof: false, qname: None };
+    let mut defs = vec![def("function", function(o.function)), def("rightarg", typed(o.right))];
+    if !o.left.is_empty() {
+        defs.push(def("leftarg", typed(o.left)));
+    }
+    for (key, name) in [("commutator", o.commutator), ("negator", o.negator)] {
+        if !name.is_empty() {
+            defs.push(def(key, DefVal::Oper(x.qname(name))));
+        }
+    }
+    for (key, name) in [("restrict", o.restrict), ("join", o.join)] {
+        if !name.is_empty() {
+            defs.push(def(key, estimator(name)));
+        }
+    }
+    for (key, set) in [("hashes", o.hashes), ("merges", o.merges)] {
+        if set {
+            defs.push(def(key, DefVal::Str("true".to_string())));
+        }
+    }
+    defs
+}
+
 fn def(name: &str, value: DefVal) -> DefItem {
     DefItem { name: name.to_string(), value: Some(value), pos: None }
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// Run `control`'s object list in schema `namespace` and return the members.
-    pub(super) fn install_objects(&mut self, control: &Control, namespace: Oid) -> Result<Vec<ObjectAddress>> {
+    /// The checks of CREATE EXTENSION that come before its script (PG `CreateExtension` and
+    /// `CreateExtensionInternal`). `None` when `IF NOT EXISTS` finds the extension.
+    pub fn plan_extension(
+        &mut self,
+        if_not_exists: bool,
+        name: &str,
+        schema: Option<&str>,
+        version: Option<&str>,
+        cascade: bool,
+    ) -> Result<Option<ExtensionPlan>> {
+        let env = self.env()?;
+        if env.extension_oid(name).is_some() {
+            if if_not_exists {
+                let msg = format!("extension \"{name}\" already exists, skipping");
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, msg).with_severity(Severity::Notice));
+                return Ok(None);
+            }
+            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
+        }
+        let Some(control) = control(name) else {
+            if super::ext_misc::CONTRIB_EXTENSIONS.contains(&name) {
+                return Err(PgError::unimplemented(LEASE, format!("CREATE EXTENSION {name}")));
+            }
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" is not available"))
+                .with_hint("The extension must first be installed on the system where PostgreSQL is running."));
+        };
+        let version_index = match version {
+            None => control.versions.len() - 1,
+            Some(v) => match control.versions.iter().position(|have| *have == v) {
+                Some(i) => i,
+                None if control.other_versions.contains(&v) => {
+                    return Err(PgError::unimplemented(LEASE, format!("version \"{v}\" of extension \"{name}\"")));
+                }
+                None => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("extension \"{name}\" has no installation script nor update path for version \"{v}\""),
+                    ));
+                }
+            },
+        };
+        let namespace = match (schema, control.schema) {
+            (Some(s), fixed) => {
+                let written = env.namespace_oid(s)?;
+                match fixed {
+                    // CASCADE hands the same SCHEMA to every extension, so there it gives way.
+                    Some(fixed) if fixed != s && !cascade => {
+                        return Err(PgError::new(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            format!("extension \"{name}\" must be installed in schema \"{fixed}\""),
+                        ));
+                    }
+                    Some(fixed) => env.namespace_oid(fixed)?,
+                    None => written,
+                }
+            }
+            (None, Some(fixed)) => env.namespace_oid(fixed)?,
+            (None, None) => env.creation_namespace()?,
+        };
+        let mut missing = Vec::new();
+        for dep in control.requires {
+            if env.extension_oid(dep).is_some() {
+                continue;
+            }
+            if !cascade {
+                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("required extension \"{dep}\" is not installed"))
+                    .with_hint("Use CREATE EXTENSION ... CASCADE to install required extensions too."));
+            }
+            missing.push(*dep);
+        }
+        Ok(Some(ExtensionPlan { control, version: version_index, namespace, owner: self.current_user(), missing }))
+    }
+
+    /// Create the extension and the objects of its script; returns the statements left to run.
+    pub fn install_extension(&mut self, plan: &ExtensionPlan) -> Result<&'static [&'static str]> {
+        let control = plan.control;
+        if control.name == "plpgsql" {
+            self.restore_plpgsql(plan)?;
+            return Ok(control.sql);
+        }
+        let env = self.env()?;
+        let mut requires = Vec::new();
+        for dep in control.requires {
+            let oid = env.extension_oid(dep).ok_or_else(|| {
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("required extension \"{dep}\" is not installed"))
+            })?;
+            requires.push(oid);
+        }
+        let members = self.install_objects(control, plan.version, plan.namespace)?;
+        let oid = self.new_oid()?;
+        self.put_ext(ExtObject::Extension(Extension {
+            oid,
+            name: control.name.to_string(),
+            owner: plan.owner,
+            namespace: plan.namespace,
+            relocatable: control.relocatable,
+            version: control.versions[plan.version].to_string(),
+            members,
+            auto_dependents: Vec::new(),
+            requires,
+        }))?;
+        Ok(control.sql)
+    }
+
+    /// Make the functions and types that exist now but not in `before` members of the planned
+    /// extension: its SQL statements created them.
+    pub fn adopt_script_objects(&mut self, plan: &ExtensionPlan, before: &CatalogSnapshot) -> Result<()> {
+        let snap = self.snapshot()?;
+        let functions = snap.data().functions.keys().filter(|o| before.function(**o).is_none()).map(|o| ObjectAddress::proc(*o));
+        let types = snap.data().types.keys().filter(|o| before.type_obj(**o).is_none()).map(|o| ObjectAddress::type_(*o));
+        let created: Vec<ObjectAddress> = functions.chain(types).collect();
+        let mut extension = snap
+            .user_extensions()
+            .find(|e| e.name == plan.control.name)
+            .cloned()
+            .ok_or_else(|| PgError::internal("the extension being installed is gone"))?;
+        for object in created {
+            if !extension.members.contains(&object) {
+                extension.members.push(object);
+            }
+        }
+        self.put_ext(ExtObject::Extension(extension))
+    }
+
+    /// CREATE EXTENSION plpgsql after it was dropped: its language and handlers are compiled in, so
+    /// they come back with the OIDs initdb gave them.
+    fn restore_plpgsql(&mut self, plan: &ExtensionPlan) -> Result<()> {
+        for oid in builtin::PLPGSQL_HANDLERS {
+            self.remove(ObjKind::Ext, oid)?;
+        }
+        self.remove(ObjKind::Ext, builtin::LANG_PLPGSQL)?;
+        let owner = self.current_user();
+        if owner != builtin::BOOTSTRAP_SUPERUSER {
+            let language = self.snapshot()?.language(builtin::LANG_PLPGSQL);
+            let language = language.ok_or_else(|| crate::errors::cache_lookup_failed("language", builtin::LANG_PLPGSQL))?;
+            self.put_ext(ExtObject::Language(Language { owner, ..language }))?;
+        }
+        self.put_ext(ExtObject::Extension(Extension {
+            oid: builtin::EXTENSION_PLPGSQL,
+            name: plan.control.name.to_string(),
+            owner: plan.owner,
+            namespace: plan.namespace,
+            relocatable: plan.control.relocatable,
+            version: plan.control.versions[plan.version].to_string(),
+            members: Vec::new(),
+            auto_dependents: Vec::new(),
+            requires: Vec::new(),
+        }))
+    }
+
+    /// Run the object lists of `control`'s version in schema `namespace` and return the members.
+    fn install_objects(&mut self, control: &Control, version: usize, namespace: Oid) -> Result<Vec<ObjectAddress>> {
         let env = self.env()?;
         let schema = env.snapshot().namespace(namespace).ok_or_else(|| crate::errors::cache_lookup_failed("namespace", namespace))?.name.clone();
-        let mut x = Installing { schema, namespace, own: Vec::new(), members: Vec::new() };
-        let script = control.script;
-        for t in script.types {
+        let mut x = Installing { schema, namespace, own: Vec::new(), required: Vec::new(), members: Vec::new() };
+        let scripts: Vec<&'static Script> =
+            control.scripts.iter().filter(|s| (s.versions.0..=s.versions.1).contains(&version)).collect();
+        let types: Vec<&'static TypeSpec> = scripts.iter().flat_map(|s| s.types).collect();
+        let functions: Vec<&'static FunctionSpec> = scripts.iter().flat_map(|s| s.functions).collect();
+        let operators: Vec<&'static OperatorSpec> = scripts.iter().flat_map(|s| s.operators).collect();
+        // The types of required extensions are named like the script's own.
+        for dep in &control.requires.iter().filter_map(|d| env.extension_oid(d)).collect::<Vec<Oid>>() {
+            let Some(extension) = env.snapshot().user_extension(*dep) else { continue };
+            for member in extension.members.iter().filter(|m| m.class == ObjClass::Type) {
+                if let Some(t) = env.snapshot().type_obj(member.oid) {
+                    let schema = env.snapshot().namespace(t.namespace).map(|n| n.name.clone()).unwrap_or_default();
+                    x.required.push((t.name.clone(), schema));
+                }
+            }
+        }
+        for t in &types {
             self.check_type_name_free(namespace, t.name)?;
             let oid = self.put_shell_type(namespace, t.name)?;
             x.own.push((t.name, oid));
             x.members.push(ObjectAddress::type_(oid));
         }
-        // I/O functions come first in the list, while their types are still shells.
-        let io = |name: &str| script.types.iter().any(|t| t.io.contains(&name));
-        for spec in script.functions.iter().filter(|s| io(s.name)) {
+        // I/O functions come first, while their types are still shells.
+        let io = |name: &str| types.iter().any(|t| t.io.contains(&name));
+        for spec in functions.iter().filter(|s| io(s.name)) {
             self.install_function(&mut x, spec)?;
         }
-        for t in script.types {
+        for t in &types {
             self.install_type(&x, t)?;
         }
-        for spec in script.functions.iter().filter(|s| !io(s.name)) {
+        for spec in functions.iter().filter(|s| !io(s.name)) {
             self.install_function(&mut x, spec)?;
         }
-        for o in script.operators {
-            let function = |n: &str| DefVal::Type { tn: x.type_name(o.right), setof: false, qname: Some(x.qname(n)) };
-            let estimator = |n: &str| DefVal::Type {
-                tn: x.type_name(o.right),
-                setof: false,
-                qname: Some(QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }),
-            };
-            let typed = |n: &str| DefVal::Type { tn: x.type_name(n), setof: false, qname: None };
-            let mut defs = vec![def("function", function(o.function)), def("rightarg", typed(o.right))];
-            if !o.left.is_empty() {
-                defs.push(def("leftarg", typed(o.left)));
-            }
-            for (key, name) in [("commutator", o.commutator), ("negator", o.negator)] {
-                if !name.is_empty() {
-                    defs.push(def(key, DefVal::Oper(x.qname(name))));
-                }
-            }
-            for (key, name) in [("restrict", o.restrict), ("join", o.join)] {
-                if !name.is_empty() {
-                    defs.push(def(key, estimator(name)));
-                }
-            }
-            for (key, set) in [("hashes", o.hashes), ("merges", o.merges)] {
-                if set {
-                    defs.push(def(key, DefVal::Str("true".to_string())));
-                }
-            }
-            let oid = self.create_operator(&x.qname(o.name), &defs)?;
+        for o in &operators {
+            let oid = self.create_operator(&x.qname(o.name), &operator_definition(&x, o))?;
             x.members.push(ObjectAddress::new(ObjClass::Operator, oid));
         }
-        for a in script.aggregates {
+        for a in scripts.iter().flat_map(|s| s.aggregates) {
             let ty = x.type_name(a.ty);
             let arg = AggArgSpec { name: String::new(), ty: ty.clone(), mode: b'i', explicit_mode: false };
             let args = AggArgsSpec { args: vec![arg], order_by_at: -1, star: false };
@@ -251,13 +610,55 @@ impl<'a> CatalogTxn<'a> {
             let oid = self.create_aggregate(false, &x.qname(a.name), Some(&args), &defs)?;
             x.members.push(ObjectAddress::proc(oid));
         }
-        for c in script.casts {
+        for c in scripts.iter().flat_map(|s| s.casts) {
             let (source, target) = (x.type_name(c.source), x.type_name(c.target));
             let function = (!c.function.is_empty()).then(|| FuncRef { name: x.qname(c.function), args: Some(vec![source.clone()]) });
             let oid = self.create_cast(&source, &target, function.as_ref(), false, c.context)?;
             x.members.push(ObjectAddress::new(ObjClass::Cast, oid));
         }
+        for c in scripts.iter().flat_map(|s| s.opclasses) {
+            self.install_opclass(&mut x, c, &functions, &operators)?;
+        }
         Ok(x.members)
+    }
+
+    fn install_opclass(
+        &mut self,
+        x: &mut Installing,
+        spec: &OpClassSpec,
+        functions: &[&'static FunctionSpec],
+        operators: &[&'static OperatorSpec],
+    ) -> Result<()> {
+        let catalog = |name: &str| QName { schema: Some("pg_catalog".to_string()), name: name.to_string() };
+        let mut items = Vec::new();
+        for (number, name, left, right, family) in spec.operators {
+            let own = operators.iter().any(|o| o.name == *name && o.left == *left && o.right == *right);
+            items.push(OpClassItemSpec::Operator {
+                number: *number,
+                op: if own { x.qname(name) } else { catalog(name) },
+                types: Some((Some(x.type_name(left)), Some(x.type_name(right)))),
+                order_family: (!family.is_empty()).then(|| catalog(family)),
+            });
+        }
+        for (number, left, right, name, args) in spec.functions {
+            let own = functions.iter().any(|f| f.name == *name);
+            let args = args.iter().map(|a| x.type_name(a)).collect();
+            items.push(OpClassItemSpec::Function {
+                number: *number,
+                types: Some(vec![Some(x.type_name(left)), Some(x.type_name(right))]),
+                func: FuncRef { name: if own { x.qname(name) } else { catalog(name) }, args: Some(args) },
+            });
+        }
+        if !spec.storage.is_empty() {
+            items.push(OpClassItemSpec::Storage(x.type_name(spec.storage)));
+        }
+        let name = x.qname(spec.name);
+        let oid = self.create_opclass(&name, spec.default, &x.type_name(spec.ty), spec.method, None, &items)?;
+        let family = self.snapshot()?.user_opclass(oid).map(|c| c.family);
+        let family = family.ok_or_else(|| crate::errors::cache_lookup_failed("operator class", oid))?;
+        x.members.push(ObjectAddress::new(ObjClass::OpFamily, family));
+        x.members.push(ObjectAddress::new(ObjClass::OpClass, oid));
+        Ok(())
     }
 
     fn script_type(&mut self, x: &Installing, name: &str) -> Result<Oid> {
@@ -344,13 +745,13 @@ impl<'a> CatalogTxn<'a> {
             output_symbol,
             receive_symbol,
             send_symbol,
-            len: -1,
+            len: spec.len,
             byval: false,
             category: spec.category,
             preferred: false,
             delim: b',',
             elem: 0,
-            align: b'i',
+            align: spec.align,
             storage: spec.storage,
             collation: if spec.collatable { pgarbor_types::oids::DEFAULT_COLLATION } else { 0 },
             default: None,
@@ -364,19 +765,5 @@ impl<'a> CatalogTxn<'a> {
             def: TypeDef::Base(Box::new(base)),
             ..shell
         }))
-    }
-
-    /// Only a superuser may install extensions (PostgreSQL also lets trusted ones run as the
-    /// bootstrap superuser, which PGArbor does not do yet).
-    pub(super) fn require_extension_install(&mut self, control: &Control) -> Result<()> {
-        let cur = self.current_user();
-        if self.is_superuser(cur)? {
-            return Ok(());
-        }
-        if control.trusted {
-            return Err(PgError::unimplemented(LEASE, "installing a trusted extension as a non-superuser"));
-        }
-        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to create extension \"{}\"", control.name))
-            .with_hint("Must be superuser to create this extension."))
     }
 }

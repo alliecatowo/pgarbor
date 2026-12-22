@@ -359,8 +359,7 @@ pub fn bind_set_operation(
         all,
         left: Box::new(l),
         right: Box::new(r),
-        types,
-    });
+        types, collations: Vec::new() });
     Ok(plain_query(body, output))
 }
 
@@ -419,8 +418,7 @@ pub fn bind_recursive_union(
         all,
         left: Box::new(nonrec),
         right: Box::new(rec),
-        types,
-    });
+        types, collations: Vec::new() });
     Ok(plain_query(body, output))
 }
 
@@ -471,8 +469,7 @@ mod tests {
                 all: false,
                 left: Box::new(leaf(2)),
                 right: Box::new(leaf(2)),
-                types: vec![TypeId::BOOL; 2],
-            }),
+                types: vec![TypeId::BOOL; 2], collations: Vec::new() }),
             output,
         );
         let wrapped = wrap_set_operation(inner);

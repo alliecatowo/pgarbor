@@ -89,9 +89,8 @@ impl<'a> CatalogTxn<'a> {
             DropCollations { if_exists, names, cascade } => {
                 self.drop_named_ext(ObjClass::Collation, "collation", *if_exists, names, *cascade)
             }
-            CreateExtension { if_not_exists, name, schema, version, cascade } => {
-                self.create_extension(*if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)
-            }
+            // The SQL statements of an extension's script need the executor (`ddl_ext::create_extension`).
+            CreateExtension { .. } => Err(PgError::internal("CREATE EXTENSION reached the catalog without the executor")),
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
             AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),

@@ -318,6 +318,10 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        for a in &f.args {
+            self.require_type_usage(a.type_oid)?;
+        }
+        self.require_type_usage(f.ret)?;
         self.store_function(f, or_replace)
     }
 

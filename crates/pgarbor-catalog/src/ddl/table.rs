@@ -223,6 +223,9 @@ impl<'a> CatalogTxn<'a> {
             None => spec,
         };
         self.check_partition_key_spec(spec)?;
+        if let Some(composite) = spec.extra.of_type {
+            self.require_type_usage(composite)?;
+        }
         let env = self.env()?;
         super::common::validate_column_specs(&env, &spec.name, &spec.columns)?;
         for c in &spec.columns {

@@ -130,8 +130,8 @@ fn null_error(what: &str) -> PgError {
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
-    if info.input == "hstore_in" {
-        return Ok(Datum::Text(crate::contrib::hstore::Hstore::parse(s)?.to_text()));
+    if crate::contrib::io_name(info.input).is_some() {
+        return crate::contrib::input(info.input, &info.name, s);
     }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::input(ctx, ty, s),
@@ -165,6 +165,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         return Err(null_error("type output"));
     }
     let (info, ty) = info_for(ctx, ty)?;
+    if let (Some(symbol), Datum::Text(value)) = (crate::contrib::io_name(info.input), d) {
+        return crate::contrib::output(symbol, value, ctx.config);
+    }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::output(ctx, ty, d),
         IoFamily::Int => scalar::int::output(ctx, ty, d),
@@ -194,8 +197,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// Binary input (PG `typreceive`), applying `ty.typmod`.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
-    if info.input == "hstore_in" {
-        return Err(PgError::unimplemented("CAT-EXT-05", "binary format of type hstore"));
+    if crate::contrib::io_name(info.input).is_some() {
+        return crate::contrib::recv(info.input, &info.name, buf);
     }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::recv(ctx, ty, buf),
@@ -229,8 +232,8 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         return Err(null_error("type send"));
     }
     let (info, ty) = info_for(ctx, ty)?;
-    if info.input == "hstore_in" {
-        return Err(PgError::unimplemented("CAT-EXT-05", "binary format of type hstore"));
+    if let (Some(symbol), Datum::Text(value)) = (crate::contrib::io_name(info.input), d) {
+        return crate::contrib::send(symbol, &info.name, value);
     }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::send(ctx, ty, d),

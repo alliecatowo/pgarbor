@@ -82,8 +82,8 @@ use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, binary_op_pos, collate_keyword_pos};
+use super::expr_misc;
 use super::expr_func;
-use super::expr_misc::{self, CollateUse};
 use super::expr_sublink;
 use super::literal;
 use crate::diag;
@@ -389,7 +389,7 @@ pub fn op_ref(b: &Binder, op_oid: Oid) -> Result<OpRef> {
                 }
             },
         };
-        return Ok(OpRef { op: op_oid, proc: info.proc, name: info.name, volatility, strict });
+        return Ok(OpRef { op: op_oid, proc: info.proc, name: info.name, volatility, strict, collation: 0 });
     }
     let op = catalog_data::builtin_operator(op_oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for operator {op_oid}")))?;
@@ -402,6 +402,7 @@ pub fn op_ref(b: &Binder, op_oid: Oid) -> Result<OpRef> {
         name: op.name.to_string(),
         volatility: proc.volatility,
         strict: proc.strict,
+        collation: 0,
     })
 }
 
@@ -503,14 +504,6 @@ fn bind_plain_binary(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let usage = collate_use(name);
-    let is_collate = |e: &Expr| matches!(strip_nested(e), Expr::Collate { .. });
-    if usage != CollateUse::Other && (is_collate(left) || is_collate(right)) {
-        let l = bind_pattern_operand(b, left, ec, usage)?;
-        let r = bind_pattern_operand(b, right, ec, usage)?;
-        check_operator_collations(b, &l, &r, right)?;
-        return make_pattern_op(b, name, l, r, op_pos);
-    }
     let l = bind_cmp_operand(b, left, ec)?;
     let r = match (&l, strip_nested(right)) {
         (CmpOperand::Row(fields, _), Expr::Subquery(q)) => {
@@ -574,38 +567,6 @@ fn check_implicit_collation_conflict(
         "could not determine which collation to use for string comparison",
     )
     .with_hint("Use the COLLATE clause to set the collation explicitly."))
-}
-
-/// Which operands a pattern matching operator takes a `COLLATE` clause for.
-fn collate_use(operator: &str) -> CollateUse {
-    match operator {
-        "~~" | "!~~" => CollateUse::Like,
-        "~~*" | "!~~*" | "~" | "~*" | "!~" | "!~*" => CollateUse::Match,
-        _ => CollateUse::Other,
-    }
-}
-
-/// Operand of a pattern matching operator, or of the escape function around its pattern.
-fn bind_pattern_operand(b: &mut Binder, e: &Expr, ec: ExprCtx, usage: CollateUse) -> Result<BoundArg> {
-    let inner = strip_nested(e);
-    if !matches!(inner, Expr::Collate { .. }) {
-        return bind_operand(b, e, ec);
-    }
-    let bound = expr_misc::bind_collate_for(b, inner, ec, usage)?;
-    Ok(BoundArg::new(bound, b.pos(e)))
-}
-
-/// [`make_op`] for operands from [`bind_pattern_operand`]. Only the builtin operators know what to do with a
-/// collation that is not in code point order.
-fn make_pattern_op(b: &mut Binder, name: &str, l: BoundArg, r: BoundArg, pos: Option<u32>) -> Result<BoundExpr> {
-    let bound = make_op(b, name, Some(l), r, pos)?;
-    if let ExprKind::Op(o) = &bound.kind {
-        let special = o.explicit_collation().and_then(|c| b.env.collation_info(c)).is_some_and(|c| !c.builtin && c.provider == b'i');
-        if special && catalog_data::builtin_operator(o.op.op).is_none() {
-            return Err(PgError::unimplemented("SQL-14", "ICU collations with a user-defined operator"));
-        }
-    }
-    Ok(bound)
 }
 
 /// PG `assign_collations` for a binary operator: two different explicit collations on the operands
@@ -991,11 +952,10 @@ pub fn bind_like(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let pos = infix_pos(b, e);
-    let usage = if kind == 0 { CollateUse::Like } else { CollateUse::Match };
-    let subject = bind_pattern_operand(b, e, ec, usage)?;
-    let pat = bind_pattern_operand(b, pattern, ec, usage)?;
+    let subject = bind_operand(b, e, ec)?;
+    let pat = bind_operand(b, pattern, ec)?;
     let esc = if let Some(e) = escape {
-        let arg = bind_pattern_operand(b, e, ec, usage)?;
+        let arg = bind_operand(b, e, ec)?;
         // The escape helper merges its own input collations before the operator
         // merges the helper's result collation with the subject's.
         check_operator_collations(b, &pat, &arg, e)?;
@@ -1033,7 +993,7 @@ pub fn bind_like(
         }
         _ => return Err(PgError::internal("binder: unknown LIKE kind")),
     };
-    make_pattern_op(b, opname, subject, pattern_arg, pos)
+    make_op(b, opname, Some(subject), pattern_arg, pos)
 }
 
 /// `AnyOp`/`AllOp` against an array expression (`compare_op`, `right`, `is_some`).

@@ -842,42 +842,7 @@ impl<'a> CatalogTxn<'a> {
         guc: Option<&str>,
         value: Option<&str>,
     ) -> Result<()> {
-        let cur = self.current_user();
-        if role != 0 {
-            let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
-            if target.superuser {
-                if !is_super(&self.data, cur) {
-                    return Err(errors::permission_denied_to("alter role")
-                        .with_detail("Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."));
-                }
-            } else if (!has_createrole(&self.data, cur) || !is_admin_of_role(&self.data, cur, role)) && role != cur {
-                return Err(errors::permission_denied_to("alter role").with_detail(format!(
-                    "Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may alter this role.",
-                    target.name
-                )));
-            }
-        }
-        let db = match database {
-            Some(name) => {
-                let snap = self.snapshot()?;
-                let db = snap.database_by_name(name).ok_or_else(|| {
-                    PgError::new(SqlState(*b"3D000"), format!("database \"{name}\" does not exist"))
-                })?;
-                if role == 0 && !is_super(&self.data, cur) && !RoleGraph::build(&snap, self.env.database())?
-                    .has_privs_of_role(cur, db.owner)?
-                {
-                    return Err(errors::must_be_owner("database", name));
-                }
-                db.oid
-            }
-            None => {
-                if role == 0 && !is_super(&self.data, cur) {
-                    return Err(errors::permission_denied_to("alter setting")
-                        .with_detail("Only roles with the SUPERUSER attribute may alter settings globally."));
-                }
-                0
-            }
-        };
+        let db = self.role_setting_database(role, database)?;
         let apply = |config: &mut Vec<String>| {
             let Some(guc) = guc else { return config.clear() };
             let matches = |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
@@ -923,6 +888,47 @@ impl<'a> CatalogTxn<'a> {
         } else {
             self.put_ext(ExtObject::RoleSetting(setting))
         }
+    }
+
+    /// Who may store settings for `role` (0 = every role) in `database` (PG `AlterRoleSet`, before it looks at the
+    /// setting itself). Returns the database's OID, 0 for all databases.
+    pub fn role_setting_database(&mut self, role: Oid, database: Option<&str>) -> Result<Oid> {
+        let cur = self.current_user();
+        if role != 0 {
+            let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
+            if target.superuser {
+                if !is_super(&self.data, cur) {
+                    return Err(errors::permission_denied_to("alter role")
+                        .with_detail("Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."));
+                }
+            } else if (!has_createrole(&self.data, cur) || !is_admin_of_role(&self.data, cur, role)) && role != cur {
+                return Err(errors::permission_denied_to("alter role").with_detail(format!(
+                    "Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may alter this role.",
+                    target.name
+                )));
+            }
+        }
+        Ok(match database {
+            Some(name) => {
+                let snap = self.snapshot()?;
+                let db = snap.database_by_name(name).ok_or_else(|| {
+                    PgError::new(SqlState(*b"3D000"), format!("database \"{name}\" does not exist"))
+                })?;
+                if role == 0 && !is_super(&self.data, cur) && !RoleGraph::build(&snap, self.env.database())?
+                    .has_privs_of_role(cur, db.owner)?
+                {
+                    return Err(errors::must_be_owner("database", name));
+                }
+                db.oid
+            }
+            None => {
+                if role == 0 && !is_super(&self.data, cur) {
+                    return Err(errors::permission_denied_to("alter setting")
+                        .with_detail("Only roles with the SUPERUSER attribute may alter settings globally."));
+                }
+                0
+            }
+        })
     }
 
     /// DROP ROLE `role` (already resolved): checks in PG order - not the current/session user

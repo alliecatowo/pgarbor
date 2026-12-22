@@ -113,7 +113,12 @@ pub(crate) fn run_followups_by_table(
             FollowUp::BuildIndex { index, table } => {
                 let built = with_executor(&mut *cx, |ex| build_one(ex, *table, *index))?;
                 // A rewrite gives the indexes this statement adds new storage as well.
-                let rewrite = |f: &FollowUp| matches!(f, FollowUp::RewriteTable { table: t } if t == table);
+                // So does ALTER COLUMN TYPE to an index whose order it changes.
+                let rewrite = |f: &FollowUp| match f {
+                    FollowUp::RewriteTable { table: t } => t == table,
+                    FollowUp::DropRelationData { relation } => relation == index,
+                    _ => false,
+                };
                 let origin = if follow_ups.iter().any(rewrite) { Origin::Rebuilt } else { Origin::Created };
                 sizes::record_builds(&mut *cx, *table, &[built], origin)?;
             }
@@ -278,6 +283,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
+    ex.txn().new_storage(table);
     while let Some((rowid, old)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut counter)?;
         let mut new_row: Vec<Datum> = old.clone();
@@ -311,7 +317,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 return Err(error::check_violated_by_existing(&td.schema, &td.name, &check.name));
             }
         }
-        rowstore::write_row(ex, &td, rowid, &new_row)?;
+        rowstore::rewrite_row(ex, &td, rowid, &new_row)?;
     }
 
     for idx in &td.indexes {
@@ -407,13 +413,13 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
     let mut changed = false;
-    while let Some((rowid, mut row)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, version, mut row)) = cursor.next_version(ex, &td, None)? {
         ex.tick(&mut counter)?;
         let Some(value) = row.get_mut(slot) else {
             return Err(PgError::internal("row is shorter than its table"));
         };
         shape.walk(&ex.se().env, value, column_type)?;
-        rowstore::write_row(ex, &td, rowid, &row)?;
+        rowstore::store_version(ex, &td, rowid, &version, &row)?;
         changed = true;
     }
     if changed {

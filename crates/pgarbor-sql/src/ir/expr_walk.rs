@@ -276,7 +276,7 @@ impl BoundExpr {
     /// Rebuild the node with every direct child replaced by `f(child)` (children are NOT recursed
     /// into; see [`BoundExpr::transform`]). Sub-queries are untouched.
     pub fn map_children(self, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<BoundExpr> {
-        let BoundExpr { kind, ty } = self;
+        let BoundExpr { kind, ty, collation } = self;
         let kind = match kind {
             k @ (ExprKind::Const(_)
             | ExprKind::Param(_)
@@ -470,13 +470,19 @@ impl BoundExpr {
                 ExprKind::WindowFunc(e)
             }
         };
-        Ok(BoundExpr { kind, ty })
+        Ok(BoundExpr { kind, ty, collation })
     }
 
     /// Bottom-up rewrite: children are transformed first, then `f` is applied to the rebuilt node.
     pub fn transform(self, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<BoundExpr> {
+        let collation = self.collation;
         let rebuilt = self.map_children(&mut |c| c.transform(&mut *f))?;
-        f(rebuilt)
+        Ok(f(rebuilt)?.keep_collation(collation))
+    }
+
+    /// The replacement of an expression whose result had `collation`: it stands for the same value.
+    pub fn keep_collation(self, collation: Oid) -> BoundExpr {
+        if self.collation == 0 { self.collated(collation) } else { self }
     }
 
     /// Top-down rewrite: `f` is applied first; when it returns `Ok((expr, true))` the children of
@@ -485,7 +491,9 @@ impl BoundExpr {
         self,
         f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>,
     ) -> Result<BoundExpr> {
+        let collation = self.collation;
         let (e, descend) = f(self)?;
+        let e = e.keep_collation(collation);
         if descend {
             e.map_children(&mut |c| c.transform_down(&mut *f))
         } else {

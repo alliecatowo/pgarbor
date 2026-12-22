@@ -36,7 +36,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{CteBodyPlan, CteDef, CteScan, OutCol, Plan, PlanNode, WorkTableScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
@@ -183,10 +183,10 @@ pub fn build_worktable_scan(node: &PlanNode, n: &WorkTableScan, b: &mut BuildCtx
 pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
     let body = match &def.body {
         CteBodyPlan::Query(node) => CteBodyRt::Query(b.child(node)?),
-        CteBodyPlan::Recursive { non_recursive, recursive, union_all } => {
+        CteBodyPlan::Recursive { non_recursive, recursive, union_all, collations } => {
             let nr = b.child(non_recursive)?;
             let rec = b.child(recursive)?;
-            CteBodyRt::Recursive { non_recursive: nr, recursive: rec, union_all: *union_all }
+            CteBodyRt::Recursive { non_recursive: nr, recursive: rec, union_all: *union_all, collations: collations.clone() }
         }
         CteBodyPlan::Modify(node) => {
             let mut op = b.child(node)?;
@@ -219,13 +219,13 @@ fn drain_rows(ex: &mut Executor, op: &mut dyn RowSource) -> Result<Vec<Row>> {
 }
 
 /// `true` when `row` is new for the CTE (and remembers it). Always `true` for `UNION ALL`.
-fn admit(ex: &Executor, stream: &mut RecStream, columns: &[OutCol], union_all: bool, row: &[Datum]) -> Result<bool> {
+fn admit(ex: &Executor, stream: &mut RecStream, columns: &[OutCol], collations: &[Oid], union_all: bool, row: &[Datum]) -> Result<bool> {
     if union_all {
         return Ok(true);
     }
     let types: Vec<TypeId> = columns.iter().map(|c| c.ty).collect();
     let slots: Vec<usize> = (0..columns.len()).collect();
-    let key = row_key_bytes(ex, &types, &slots, row)?;
+    let key = row_key_bytes(ex, &types, collations, &slots, row)?;
     Ok(stream.seen.insert(key))
 }
 
@@ -255,8 +255,8 @@ fn advance_recursive(ex: &mut Executor, idx: usize) -> Result<()> {
     let prev = ex.rt.ctes[idx].state;
     ex.rt.ctes[idx].state = CteState::Running;
     let result = match &mut body {
-        CteBodyRt::Recursive { non_recursive, recursive, union_all } => {
-            step_recursive(ex, idx, &mut **non_recursive, &mut **recursive, *union_all)
+        CteBodyRt::Recursive { non_recursive, recursive, union_all, collations } => {
+            step_recursive(ex, idx, &mut **non_recursive, &mut **recursive, *union_all, collations)
         }
         _ => Err(PgError::internal("advance of a CTE that is not recursive")),
     };
@@ -286,6 +286,7 @@ fn step_recursive(
     non_recursive: &mut dyn RowSource,
     recursive: &mut dyn RowSource,
     union_all: bool,
+    collations: &[Oid],
 ) -> Result<bool> {
     let columns = ex.rt.ctes[idx].columns.clone();
     let mut stream = std::mem::take(&mut ex.rt.ctes[idx].stream);
@@ -299,7 +300,7 @@ fn step_recursive(
                 recursive.next(ex)?
             };
             if let Some(row) = row {
-                if admit(ex, &mut stream, &columns, union_all, &row)? {
+                if admit(ex, &mut stream, &columns, collations, union_all, &row)? {
                     stream.working.push(row.clone());
                     Rc::make_mut(&mut ex.rt.ctes[idx].rows).push(row);
                     return Ok(false);
@@ -496,7 +497,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0));
         let nonrec = Fixed { rows: vec![vec![Datum::Int4(1)]], pos: 0, calls };
         let rec = Succ { wt: Rc::clone(&wt), limit: 5, out: Vec::new(), pos: 0 };
-        let body = CteBodyRt::Recursive { non_recursive: Box::new(nonrec), recursive: Box::new(rec), union_all: true };
+        let body = CteBodyRt::Recursive { non_recursive: Box::new(nonrec), recursive: Box::new(rec), union_all: true, collations: Vec::new() };
         let ctes = exec_ctes(vec![int_cte(0, body, wt)], |ex| ensure_cte(ex, 0))?;
         assert_eq!(ctes[0].state, CteState::Done);
         assert_eq!(int_rows(&ctes[0].rows), vec![1, 2, 3, 4, 5]);
@@ -556,7 +557,7 @@ mod tests {
         };
         let rec = Fixed { rows: Vec::new(), pos: 0, calls: Rc::new(Cell::new(0)) };
         let wt = Rc::new(RefCell::new(Vec::new()));
-        let body = CteBodyRt::Recursive { non_recursive: Box::new(nonrec), recursive: Box::new(rec), union_all: false };
+        let body = CteBodyRt::Recursive { non_recursive: Box::new(nonrec), recursive: Box::new(rec), union_all: false, collations: Vec::new() };
         let ctes = exec_ctes(vec![int_cte(0, body, wt)], |ex| ensure_cte(ex, 0))?;
         assert_eq!(int_rows(&ctes[0].rows), vec![1, 2]);
         Ok(())

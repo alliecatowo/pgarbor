@@ -375,7 +375,7 @@ fn var_value(cx: &mut Cx<'_>) -> Result<String> {
 }
 
 /// gram.y `set_rest_more`, after `SET`.
-fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
+pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
     let one = |name: &str, value: String| RoutineSetting::Set { name: name.to_string(), values: vec![value] };
     let first = cx.peek();
     let next = cx.p.peek_nth_token(1);
@@ -439,7 +439,7 @@ fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
 }
 
 /// gram.y `VariableResetStmt`, after `RESET`.
-fn reset_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
+pub(super) fn reset_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
     if cx.word("ALL") {
         return Ok(RoutineSetting::ResetAll);
     }
@@ -464,7 +464,7 @@ fn reset_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
     Ok(RoutineSetting::Reset { name })
 }
 
-fn is_string(t: &TokenWithSpan) -> bool {
+pub(super) fn is_string(t: &TokenWithSpan) -> bool {
     matches!(
         t.token,
         Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::UnicodeStringLiteral(_) | Token::DollarQuotedString(_)
@@ -472,7 +472,7 @@ fn is_string(t: &TokenWithSpan) -> bool {
 }
 
 /// `TO`, `=`, `.` or `FROM` after a word: the word is an ordinary parameter name.
-fn starts_assignment(t: &TokenWithSpan) -> bool {
+pub(super) fn starts_assignment(t: &TokenWithSpan) -> bool {
     matches!(t.token, Token::Eq | Token::Period) || is_word(t, "TO") || is_word(t, "FROM")
 }
 

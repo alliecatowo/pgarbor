@@ -35,7 +35,7 @@ use crate::eval_call::call_operator;
 use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
-use crate::sortutil::try_sort_by;
+use pgarbor_types::compare::try_sort_by;
 use crate::tabledesc::{IndexDesc, TableDesc};
 
 /// One index entry.
@@ -185,7 +185,7 @@ fn equal(ex: &mut Executor, idx: &IndexDesc, a: &[Datum], b: &[Datum]) -> Result
 
 /// Index order; equal keys keep the order of their rows.
 fn sort(ex: &mut Executor, idx: &IndexDesc, entries: &mut Vec<Entry>) -> Result<()> {
-    try_sort_by(entries, &mut |a, b| compare_keys(ex, idx, &a.keys, &b.keys))
+    try_sort_by(entries, |a, b| compare_keys(ex, idx, &a.keys, &b.keys))
 }
 
 // ---------------------------------------------------------------------------------------- search

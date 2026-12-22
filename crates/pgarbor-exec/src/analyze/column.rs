@@ -7,7 +7,7 @@ use pgarbor_catalog::ddl::statistics::{default_operators, SortOperators};
 use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_types::compare::{cmp_datums, sql_eq};
+use pgarbor_types::compare::{cmp_datums, sql_eq, try_sort_by};
 use pgarbor_types::physical::{stored_size, value_size};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
@@ -25,19 +25,6 @@ pub struct ColumnSpec {
     pub target: usize,
     /// The values are table columns, not computed: short varlenas have a 1-byte header.
     pub stored: bool,
-}
-
-/// Sort `items`, reporting the first comparison error.
-pub fn try_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
-    let mut failed = None;
-    items.sort_by(|a, b| match cmp(a, b) {
-        Ok(o) => o,
-        Err(e) => {
-            failed.get_or_insert(e);
-            Ordering::Equal
-        }
-    });
-    failed.map_or(Ok(()), Err)
 }
 
 /// A distinct value and how often the sample has it.

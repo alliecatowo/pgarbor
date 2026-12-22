@@ -608,7 +608,7 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
         )?);
     }
 
-    // domains: builtin (typacl NULL) first, then user domains
+    // domains: builtin first, then user domains
     for t in TYPES.iter().filter(|t| t.typtype == b'd') {
         let Some(schema) = env.namespace_name(t.namespace) else {
             continue;
@@ -617,7 +617,7 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
             schema,
             name: t.name,
             owner: builtin::BOOTSTRAP_SUPERUSER,
-            acl: None,
+            acl: env.snap.unstored_type_acl(t.oid),
             kind: AclObject::Type,
         };
         usage_rows(env, enabled, &obj, "DOMAIN", &mut rows)?;
@@ -764,7 +764,7 @@ fn routine_row(env: &PrivEnv<'_>, r: &Resolved, schema: &str, name: &str, oid: O
 fn udt_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
 
-    // builtin composite types (catalog rowtypes, typacl NULL)
+    // builtin composite types (catalog rowtypes)
     for t in TYPES.iter().filter(|t| t.typtype == b'c') {
         let Some(schema) = env.namespace_name(t.namespace) else {
             continue;
@@ -773,13 +773,13 @@ fn udt_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> Res
             schema,
             name: t.name,
             owner: builtin::BOOTSTRAP_SUPERUSER,
-            acl: None,
+            acl: env.snap.unstored_type_acl(t.oid),
             kind: AclObject::Type,
         };
         udt_rows(env, enabled, &obj, &mut rows)?;
     }
 
-    // rowtypes of user relations: typtype 'c', no ACL of their own (acldefault('T'))
+    // rowtypes of user relations: typtype 'c'
     for rel in env.snap.user_relations() {
         if !rel.kind.has_rowtype() || rel.rowtype == 0 {
             continue;
@@ -791,7 +791,7 @@ fn udt_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> Res
             schema,
             name: rel.name.as_str(),
             owner: rel.owner,
-            acl: None,
+            acl: env.snap.unstored_type_acl(rel.rowtype),
             kind: AclObject::Type,
         };
         udt_rows(env, enabled, &obj, &mut rows)?;

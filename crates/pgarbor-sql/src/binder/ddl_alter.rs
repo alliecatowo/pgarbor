@@ -1116,7 +1116,9 @@ fn cmd_alter_column_type(
             let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
                 // The rewrite reads old rows under the new row type (PG refuses that at run time, 42804).
                 b.scope_mut()?.row_type = None;
-                bind_expr(b, e, transform_ctx())
+                let mut bound = bind_expr(b, e, transform_ctx())?;
+                super::collation::assign_over_relation(b, ev.oid, &mut bound)?;
+                Ok(bound)
             });
             b.scratch.remove(super::scope::INHERITED_USING);
             let bound = bound?;

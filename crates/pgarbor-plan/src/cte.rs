@@ -196,7 +196,7 @@ fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery) -> Result<CteBodyP
     };
     let non_recursive = planner::plan_query_node(st, &so.left)?;
     let recursive = planner::plan_query_node(st, &so.right)?;
-    Ok(CteBodyPlan::Recursive { non_recursive, recursive, union_all: so.all })
+    Ok(CteBodyPlan::Recursive { non_recursive, recursive, union_all: so.all, collations: so.collations.clone() })
 }
 
 /// Placeholder for a reserved slot until its body is planned.

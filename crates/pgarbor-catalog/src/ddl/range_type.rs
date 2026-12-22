@@ -263,6 +263,7 @@ impl<'a> CatalogTxn<'a> {
                 format!("range subtype cannot be {}", display_name(&env, subtype)),
             ));
         }
+        self.require_type_usage(subtype)?;
         let opclass = range_opclass(&env, opts.subtype_opclass, subtype)?;
         let collation = match (opts.collation, sub_info.collation) {
             (Some(_), 0) => {

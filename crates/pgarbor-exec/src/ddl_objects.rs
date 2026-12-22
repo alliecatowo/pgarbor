@@ -28,12 +28,13 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
-    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, IndexSpec,
+    CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
     MembershipSpec,
 };
+use pgarbor_catalog::acl::{parameter_acl_name, RoleGraph};
 use pgarbor_catalog::model::{FuncKind, Persistence};
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
 use pgarbor_catalog::persist;
 use pgarbor_common::shared_keys::is_shared_key;
@@ -41,10 +42,10 @@ use pgarbor_common::{KvRead, MemKv};
 use pgarbor_core::txn::WriteBatch;
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Bound;
-use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
+use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView, BoundParameterGrant};
 use pgarbor_sql::RawStatement;
 
-use crate::context::ExecContext;
+use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
 use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
@@ -246,6 +247,36 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     Ok(result)
 }
 
+/// PG `check_role` and `check_session_authorization` for a setting that is only stored: the role may be made or
+/// granted later, so a missing or forbidden one is a notice.
+fn notice_unusable_role(cx: &ExecContext, entry: &str) -> Result<()> {
+    let Some((name, value)) = entry.split_once('=') else { return Ok(()) };
+    let session = name == "session_authorization";
+    if !session && (name != "role" || value == "none") {
+        return Ok(());
+    }
+    let snapshot = cx.se.env.snapshot();
+    let (code, message) = match snapshot.role_by_name(value) {
+        None => (SqlState::UNDEFINED_OBJECT, format!("role \"{value}\" does not exist")),
+        Some(target) => {
+            let graph = RoleGraph::build(snapshot, cx.se.env.database())?;
+            let (allowed, action) = if session {
+                let connected = cx.se.guc.connection_value("session_authorization");
+                let user = connected.and_then(|n| snapshot.role_by_name(&n)).map_or(0, |r| r.oid);
+                (target.oid == user || graph.is_superuser(user), "set session authorization")
+            } else {
+                (graph.can_set_role(cx.se.env.session_user(), target.oid)?, "set role")
+            };
+            if allowed {
+                return Ok(());
+            }
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("permission will be denied to {action} \"{value}\""))
+        }
+    };
+    cx.notice(PgError::new(code, message).with_severity(Severity::Notice));
+    Ok(())
+}
+
 /// The `proconfig` list after applying the `SET` / `RESET` clauses, in order, to `config` (PG
 /// `update_proconfig_value`).
 pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes: &[ConfigChange]) -> Result<Vec<String>> {
@@ -259,9 +290,14 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
             None => config.push(entry),
         }
     }
+    cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
     for change in changes {
         match change {
-            ConfigChange::Set { name, values } => put(&mut config, cx.se.guc.routine_setting(name, values)?),
+            ConfigChange::Set { name, values } => {
+                let entry = cx.se.guc.routine_setting(name, values)?;
+                notice_unusable_role(cx, &entry)?;
+                put(&mut config, entry);
+            }
             ConfigChange::FromCurrent { name } => {
                 // The current value is already in stored form, so it must not be quoted again.
                 let Some(value) = cx.se.guc.get(name) else {
@@ -272,7 +308,9 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
                 };
                 let checked = cx.se.guc.routine_setting(name, std::slice::from_ref(&value))?;
                 let canonical = checked.split_once('=').map_or(name.as_str(), |(n, _)| n);
-                put(&mut config, format!("{canonical}={value}"));
+                let entry = format!("{canonical}={value}");
+                notice_unusable_role(cx, &entry)?;
+                put(&mut config, entry);
             }
             ConfigChange::Reset { name } => config.retain(|c| !named(c, name)),
             ConfigChange::ResetAll => config.clear(),
@@ -343,6 +381,27 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
     ddl_command(cx, tag, |ddl| {
         for spec in specs {
             ddl.grant_object_privileges(spec, revoke)?;
+        }
+        Ok(())
+    })
+}
+
+/// `GRANT` / `REVOKE .. ON PARAMETER ..`. Every name of a GRANT is checked before the roles and privileges;
+/// a REVOKE ignores parameters without privileges, known or not.
+pub fn exec_parameter_grant(cx: &mut ExecContext, grant: &BoundParameterGrant) -> Result<ExecResult> {
+    let mut names = Vec::with_capacity(grant.parameters.len());
+    for parameter in &grant.parameters {
+        let name = parameter_acl_name(parameter);
+        if !grant.revoke && cx.se.env.snapshot().parameter_acl(&name).is_none() {
+            cx.se.guc.check_parameter_name(parameter)?;
+        }
+        names.push(name);
+    }
+    let spec = grant.spec.clone()?;
+    ddl_command(cx, if grant.revoke { "REVOKE" } else { "GRANT" }, |ddl| {
+        for name in names {
+            let target = GrantTarget::Parameter(name);
+            ddl.grant_object_privileges(&GrantSpec { target, ..spec.clone() }, grant.revoke)?;
         }
         Ok(())
     })

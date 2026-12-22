@@ -301,6 +301,28 @@ impl VirtualRelation for PgConversion {
     }
 }
 
+/// Producer for `pg_parameter_acl`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgParameterAcl;
+
+impl VirtualRelation for PgParameterAcl {
+    fn oid(&self) -> Oid {
+        relid::PG_PARAMETER_ACL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let oid = req.oid_eq_on(0);
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for p in snap.data().parameter_acls.values().filter(|p| oid.is_none_or(|x| x == p.oid)) {
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(p.oid)).set("parname", d::text(&p.name)).set("paracl", d::acl_array(Some(&p.acl), snap));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_default_acl`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgDefaultAcl;
@@ -363,4 +385,4 @@ impl VirtualRelation for PgEventTrigger {
     }
 }
 
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgDefaultAcl, &PgEventTrigger];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgParameterAcl, &PgDefaultAcl, &PgEventTrigger];

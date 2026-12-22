@@ -70,7 +70,7 @@ pub fn open_srf_desc(
 
     // A non-set function in a FROM item (or ProjectSet position): exactly one row.
     if !proc.retset {
-        let v = eval_call::call_function(ex, &handle, &args, &arg_types, result_type)?;
+        let v = eval_call::call_collated(ex, &handle, &args, &arg_types, result_type, call.input_collation)?;
         return Ok(Box::new(std::iter::once(Ok::<Datum, PgError>(v))));
     }
 
@@ -86,7 +86,7 @@ pub fn open_srf_desc(
     match handle.imp {
         FuncImpl::Set(_) => {
             // The iterator is 'static: the FuncCtx only lives for the duration of `call_set`.
-            let it = eval_call::with_func_ctx(&*ex.cx, &arg_types, result_type, |fctx| handle.call_set(&args, fctx))?;
+            let it = eval_call::with_collated_ctx(&*ex.cx, call.input_collation, &arg_types, result_type, |fctx| handle.call_set(&args, fctx))?;
             Ok(it)
         }
         FuncImpl::External => {
