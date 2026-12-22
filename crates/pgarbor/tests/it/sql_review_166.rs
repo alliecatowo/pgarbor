@@ -355,3 +355,18 @@ fn xmlserialize_target_type_may_be_named_indent_or_no() {
         assert_eq!(got,vec![vec![Datum::Text("<a/>".into())]],"{target}");
     }
 }
+
+#[test]
+fn xmlexists_operands_may_be_named_passing() {
+    let (_db,mut s)=setup();
+    let from="FROM (VALUES ('/a', '<a/>'::xml)) d(passing, doc)";
+    for call in [
+        "XMLEXISTS(d.passing PASSING d.doc)",
+        "XMLEXISTS(passing PASSING doc)",
+        "XMLEXISTS((d.passing) PASSING BY REF d.doc BY VALUE)",
+    ] {
+        assert_eq!(rows(&mut s,&format!("SELECT {call} {from}")),vec![vec![Datum::Bool(true)]],"{call}");
+    }
+    let sql="SELECT XMLEXISTS('/a' PASSING passing) FROM (VALUES ('<a/>'::xml)) d(passing)";
+    assert_eq!(rows(&mut s,sql),vec![vec![Datum::Bool(true)]]);
+}
