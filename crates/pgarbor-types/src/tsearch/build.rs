@@ -1,101 +1,15 @@
-//! Dictionaries, and construction of `tsvector` and `tsquery` values from document text.
-use super::config::{ConfigDef, DictDef, SIMPLE_TEMPLATE, SNOWBALL_TEMPLATE};
+//! Construction of `tsvector` and `tsquery` values from document text, through the dictionary
+//! chains of `tslex`.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::config::ConfigDef;
 use super::query::{Node, Op, Operand, TsQuery, MAX_NODES};
 use super::vector::{clamp_position, Lexeme, TsVector, MAX_LEXEME};
-use super::{notice, too_long, TsResult, LEASE};
+use super::{notice, too_long, TsResult};
 use crate::context::FuncCtx;
+use crate::tslex::{self, Analyzer, Dictionary};
 use pgarbor_common::PgError;
-use rust_stemmers::{Algorithm, Stemmer};
-
-/// The words of a builtin stop word file.
-pub fn stopword_list(name: &str) -> Option<&'static str> {
-    macro_rules! lists {
-        ($($n:literal),*) => {
-            match name {
-                $($n => Some(include_str!(concat!("stopwords/", $n, ".stop"))),)*
-                _ => None,
-            }
-        };
-    }
-    lists!(
-        "danish", "dutch", "english", "finnish", "french", "german", "hungarian", "italian", "nepali",
-        "norwegian", "portuguese", "russian", "spanish", "swedish", "turkish"
-    )
-}
-
-/// PostgreSQL's lower casing maps one code point to one code point.
-pub fn lower(word: &str) -> String {
-    word.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
-}
-
-fn algorithm(language: &str) -> Option<Algorithm> {
-    Some(match language {
-        "arabic" => Algorithm::Arabic,
-        "danish" => Algorithm::Danish,
-        "dutch" => Algorithm::Dutch,
-        "english" => Algorithm::English,
-        "french" => Algorithm::French,
-        "german" => Algorithm::German,
-        "greek" => Algorithm::Greek,
-        "hungarian" => Algorithm::Hungarian,
-        "italian" => Algorithm::Italian,
-        "norwegian" => Algorithm::Norwegian,
-        "portuguese" => Algorithm::Portuguese,
-        "romanian" => Algorithm::Romanian,
-        "russian" => Algorithm::Russian,
-        "spanish" => Algorithm::Spanish,
-        "swedish" => Algorithm::Swedish,
-        "tamil" => Algorithm::Tamil,
-        "turkish" => Algorithm::Turkish,
-        _ => return None,
-    })
-}
-
-fn stem(language: &str, word: &str) -> TsResult<String> {
-    let algorithm = algorithm(language)
-        .ok_or_else(|| PgError::unimplemented(LEASE, format!("the {language} stemmer")))?;
-    let mut stem = Stemmer::create(algorithm).stem(word).into_owned();
-    // Snowball 2.2, which PostgreSQL ships, keeps the double consonant of short stems such as
-    // "added" and "egging"; the Rust port predates that rule.
-    if algorithm == Algorithm::English {
-        if let [first @ (b'a' | b'e' | b'o'), second] = stem.as_bytes() {
-            let (first, second) = (*first, *second);
-            let doubled = [first, second, second];
-            if b"bdfgmnprt".contains(&second)
-                && word.as_bytes().starts_with(&doubled)
-                && ["ed", "ing", "edly", "ingly"].iter().any(|s| word.get(3..) == Some(*s))
-            {
-                stem.push(char::from(second));
-            }
-        }
-    }
-    Ok(stem)
-}
-
-/// Offer `word` to a dictionary: `None` if it does not know it, an empty list for a stop word.
-pub fn lexize(dictionary: &DictDef, word: &str) -> TsResult<Option<Vec<String>>> {
-    let option = |name: &str| dictionary.options.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
-    if dictionary.template != SIMPLE_TEMPLATE && dictionary.template != SNOWBALL_TEMPLATE {
-        return Err(PgError::unimplemented(LEASE, "this text search dictionary template"));
-    }
-    let lowered = lower(word);
-    if dictionary.template == SNOWBALL_TEMPLATE && lowered.len() > 1000 {
-        return Ok(Some(vec![lowered]));
-    }
-    if let Some(list) = option("stopwords") {
-        let list = stopword_list(list)
-            .ok_or_else(|| PgError::unimplemented(LEASE, format!("stop word file \"{list}\"")))?;
-        if lowered.is_empty() || list.lines().any(|l| l.trim_end() == lowered) {
-            return Ok(Some(Vec::new()));
-        }
-    }
-    if dictionary.template == SIMPLE_TEMPLATE {
-        let accept = option("accept").is_none_or(|v| !matches!(v, "false" | "off" | "0" | "no"));
-        return Ok(accept.then(|| vec![lowered]));
-    }
-    let language = option("language").ok_or_else(|| PgError::unimplemented(LEASE, "a snowball dictionary without a language"))?;
-    Ok(Some(vec![stem(language, &lowered)?]))
-}
 
 pub fn config_of(ctx: &FuncCtx, oid: u32) -> TsResult<ConfigDef> {
     ctx.env.ts_config(oid).ok_or_else(|| {
@@ -103,7 +17,36 @@ pub fn config_of(ctx: &FuncCtx, oid: u32) -> TsResult<ConfigDef> {
     })
 }
 
-/// Run the dictionaries mapped to a token type.
+pub fn dictionary_of(ctx: &FuncCtx, oid: u32) -> TsResult<Arc<Dictionary>> {
+    ctx.env.ts_dictionary(oid)?.ok_or_else(|| {
+        PgError::internal(format!("cache lookup failed for text search dictionary {oid}"))
+    })
+}
+
+/// The initialized dictionary chains of a configuration. A dictionary used for several token
+/// types is shared, which lets a thesaurus phrase run across those types.
+pub fn analyzer(ctx: &FuncCtx, config: &ConfigDef) -> TsResult<Analyzer> {
+    let mut built: BTreeMap<u32, Arc<Dictionary>> = BTreeMap::new();
+    let mut analyzer = Analyzer::default();
+    for (&kind, chain) in &config.mappings {
+        let mut dictionaries = Vec::with_capacity(chain.len());
+        for &oid in chain {
+            let dictionary = match built.get(&oid) {
+                Some(found) => found.clone(),
+                None => {
+                    let dictionary = dictionary_of(ctx, oid)?;
+                    built.insert(oid, dictionary.clone());
+                    dictionary
+                }
+            };
+            dictionaries.push(dictionary);
+        }
+        analyzer.chains.insert(kind, dictionaries);
+    }
+    Ok(analyzer)
+}
+
+/// What the first dictionary that knows one token makes of it (`ts_debug`).
 pub fn lexize_token(
     ctx: &FuncCtx,
     config: &ConfigDef,
@@ -111,14 +54,16 @@ pub fn lexize_token(
     word: &str,
 ) -> TsResult<Option<(u32, Vec<String>)>> {
     for &oid in config.mappings.get(&i32::from(kind)).into_iter().flatten() {
-        let dictionary = ctx.env.ts_dictionary(oid).ok_or_else(|| {
-            PgError::internal(format!("cache lookup failed for text search dictionary {oid}"))
-        })?;
-        if let Some(lexemes) = lexize(&dictionary, word)? {
+        if let Some(lexemes) = lexize(&*dictionary_of(ctx, oid)?, word) {
             return Ok(Some((oid, lexemes)));
         }
     }
     Ok(None)
+}
+
+/// Offer `word` to a dictionary: `None` if it does not know it, an empty list for a stop word.
+pub fn lexize(dictionary: &Dictionary, word: &str) -> Option<Vec<String>> {
+    dictionary.lexize(word).map(|found| found.into_iter().map(|l| l.text).collect())
 }
 
 /// Whether a token is too long to index, with PostgreSQL's notice when it is.
@@ -136,18 +81,29 @@ pub(crate) fn oversized(ctx: &FuncCtx, word: &str) -> bool {
 /// The lexemes of `text` with their positions, advancing `position` past them.
 pub fn words(
     ctx: &FuncCtx,
-    config: &ConfigDef,
+    analyzer: &Analyzer,
     text: &str,
     position: &mut u64,
-    out: &mut Vec<(String, u64)>,
+    out: &mut Vec<(tslex::Lexeme, u64)>,
 ) -> TsResult<()> {
-    for token in super::parser::parse(text) {
-        if oversized(ctx, token.text) {
-            continue;
-        }
-        if let Some((_, lexemes)) = lexize_token(ctx, config, token.kind, token.text)? {
-            *position += 1;
-            out.extend(lexemes.into_iter().map(|l| (l, *position)));
+    // Only tokens with a dictionary chain take part, so that a phrase spans the blanks.
+    let tokens: Vec<tslex::Token> = super::parser::parse(text)
+        .into_iter()
+        .filter(|t| !oversized(ctx, t.text))
+        .filter(|t| analyzer.maps(t.kind))
+        .map(|t| tslex::Token { kind: t.kind, text: t.text })
+        .collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let (used, found) = analyzer.lexize_at(&tokens[index..]);
+        index += used;
+        let Some(found) = found else { continue };
+        *position += 1;
+        for lexeme in found {
+            if lexeme.add_position {
+                *position += 1;
+            }
+            out.push((lexeme, *position));
         }
     }
     Ok(())
@@ -181,9 +137,10 @@ fn vector_of<'a>(
 ) -> TsResult<TsVector> {
     let mut found = Vec::new();
     let mut position = 0;
+    let analyzer = analyzer(ctx, config)?;
     for document in documents {
         let before = found.len();
-        words(ctx, config, document, &mut position, &mut found)?;
+        words(ctx, &analyzer, document, &mut position, &mut found)?;
         if found.len() > before {
             position += gap;
         }
@@ -191,7 +148,7 @@ fn vector_of<'a>(
     TsVector::from_lexemes(
         found
             .into_iter()
-            .map(|(word, p)| Lexeme { word, positions: vec![clamp_position(p)] })
+            .map(|(word, p)| Lexeme { word: word.text, positions: vec![clamp_position(p)] })
             .collect(),
     )
 }
@@ -262,49 +219,56 @@ impl Draft {
 /// Turns the operand strings of a query into operands of normalized lexemes.
 pub struct Morph<'c, 'a> {
     pub ctx: &'c FuncCtx<'a>,
-    pub config: &'c ConfigDef,
+    pub analyzer: &'c Analyzer,
     /// The words of the whole query, bounded so that its tree stays shallow.
     pub total: usize,
 }
 
 impl Morph<'_, '_> {
-    /// One operand string: its lexemes joined by `join`, with placeholders for stop words between.
+    /// One operand string: the positions its words produce, joined by `join`, with placeholders
+    /// for stop words between. The lexemes of one reading of a position are all required; the
+    /// readings are alternatives.
     pub fn operand(&mut self, operand: &Operand, join: Op) -> TsResult<Draft> {
         let mut found = Vec::new();
-        words(self.ctx, self.config, &operand.word, &mut 0, &mut found)?;
+        words(self.ctx, self.analyzer, &operand.word, &mut 0, &mut found)?;
         self.total += found.len();
         if self.total > MAX_NODES / 2 {
             return Err(too_long("tsquery is too large".into()));
         }
         let mut tree: Option<Draft> = None;
-        let mut last = 0;
-        let mut group: Option<Draft> = None;
-        let push = |tree: &mut Option<Draft>, next: Draft| {
+        let append = |tree: &mut Option<Draft>, op: Op, next: Draft| {
             *tree = Some(match tree.take() {
-                Some(t) => Draft::join(join, t, next),
+                Some(t) => Draft::join(op, t, next),
                 None => next,
             });
         };
-        for (word, position) in found {
-            let value = Draft::Val(Operand { word, weight: operand.weight, prefix: operand.prefix });
-            if position == last {
-                group = Some(match group.take() {
-                    Some(g) => Draft::join(Op::And, g, value),
-                    None => value,
-                });
-                continue;
-            }
-            if let Some(done) = group.take() {
-                push(&mut tree, done);
+        let mut last = 0;
+        for group in found.chunk_by(|a, b| a.1 == b.1) {
+            let position = group[0].1;
+            if tree.is_some() {
                 for _ in last + 1..position {
-                    push(&mut tree, Draft::Stop);
+                    append(&mut tree, join, Draft::Stop);
                 }
             }
             last = position;
-            group = Some(value);
-        }
-        if let Some(done) = group {
-            push(&mut tree, done);
+            let mut readings = None;
+            for reading in group.chunk_by(|a, b| a.0.variant == b.0.variant) {
+                let mut all = None;
+                for (lexeme, _) in reading {
+                    let value = Draft::Val(Operand {
+                        word: lexeme.text.clone(),
+                        weight: operand.weight,
+                        prefix: operand.prefix || lexeme.prefix,
+                    });
+                    append(&mut all, Op::And, value);
+                }
+                if let Some(all) = all {
+                    append(&mut readings, Op::Or, all);
+                }
+            }
+            if let Some(readings) = readings {
+                append(&mut tree, join, readings);
+            }
         }
         Ok(tree.unwrap_or(Draft::Stop))
     }

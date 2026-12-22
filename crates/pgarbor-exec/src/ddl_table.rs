@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn alter_table_recurses_into_inheritance_children() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn create_table_then_if_not_exists_skips_with_notice() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn alter_add_column_rename_and_duplicate_error() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn alter_add_column_constant_default_is_stored_as_missing_value() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn alter_add_not_valid_check_constraint() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn alter_column_type_using_rewrites_rows() {
         let (mut txn, env) = setup();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);

@@ -31,3 +31,13 @@ fn unhashable_array_fields_are_reported_as_pg_does() {
         assert_eq!(err.message, format!("could not identify a hash function for type {ty}"));
     }
 }
+
+#[test]
+fn negative_bit_length_is_a_typmod_error() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE b (a bit(-1))", "SELECT '1'::bit varying(-2)"] {
+        let err = s.simple_query(sql).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22023", "{sql}");
+    }
+}

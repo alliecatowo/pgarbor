@@ -559,6 +559,19 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
             }
         }
     }
+    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
+    if f.sql_normalize && f.args.len() == 2 {
+        if let ExprKind::Const(form) = &f.args[1].kind {
+            if let Some(form) = form.as_str() {
+                out.push_str("NORMALIZE(");
+                expr(ctx, &f.args[0], out)?;
+                out.push_str(", ");
+                out.push_str(form);
+                out.push(')');
+                return Ok(());
+            }
+        }
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -930,6 +943,7 @@ mod tests {
                         strict: true,
                         is_cast_call: false,
                         sql_extract,
+                        sql_normalize: false,
                         input_collation: 0,
                     })),
                     TypeId::FLOAT8,
@@ -937,6 +951,37 @@ mod tests {
             };
             assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
             assert_eq!(deparse_expr(ctx, &extract(false))?, "\"extract\"('year'::text, logdate)");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn normalize_uses_sql_syntax() -> Result<()> {
+        with_ctx(&["raw"], |ctx| {
+            let normalize = |sql_normalize: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 4350,
+                        name: "normalize".into(),
+                        args: vec![
+                            BoundExpr::column(0, 1, 1, TypeId::TEXT),
+                            BoundExpr::constant(Datum::text("NFC"), TypeId::TEXT),
+                        ],
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Immutable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract: false,
+                        sql_normalize,
+                        input_collation: 0,
+                    })),
+                    TypeId::TEXT,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &normalize(true))?, "NORMALIZE(raw, NFC)");
+            // `normalize` is a column-name keyword, so a plain call of it is quoted.
+            assert_eq!(deparse_expr(ctx, &normalize(false))?, "\"normalize\"(raw, 'NFC'::text)");
             Ok(())
         })
     }
@@ -955,6 +1000,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::TEXT,
@@ -971,6 +1017,7 @@ mod tests {
                     strict: true,
                     is_cast_call: false,
                     sql_extract: false,
+                    sql_normalize: false,
                     input_collation: 0,
                 })),
                 TypeId::new(1184, -1),

@@ -382,6 +382,9 @@ pub struct BoundCreateTableAs {
     pub query: Box<BoundQuery>,
     /// `WITH NO DATA` = false.
     pub with_data: bool,
+    /// `AS EXECUTE`: the session replaces `query` and the table's columns with those of the prepared
+    /// statement before planning.
+    pub execute: Option<Box<(BoundExecute, Vec<String>)>>,
 }
 
 /// CREATE [MATERIALIZED] VIEW.

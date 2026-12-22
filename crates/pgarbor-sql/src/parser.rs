@@ -60,7 +60,7 @@ use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, Gener
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Whitespace, Word};
 
 use crate::extra_stmt::RoutineBody;
 use crate::classify;
@@ -325,6 +325,7 @@ fn stage_tokens(
         let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
+        let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
@@ -1049,6 +1050,53 @@ fn marker_set(marker: &str, value: Token) -> Vec<Token> {
     ]
 }
 
+/// `INTERVAL (p) 'str'` (gram.y `ConstInterval '(' Iconst ')' Sconst`, a cast of the constant):
+/// sqlparser drops the precision, so the tokens become `CAST('str' AS INTERVAL (p))`.
+fn interval_precision_literals(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let starts: Vec<usize> = sig
+        .windows(5)
+        .filter(|w| {
+            bare_word(&toks[w[0]].token).as_deref() == Some("INTERVAL")
+                && matches!(toks[w[1]].token, Token::LParen)
+                && matches!(toks[w[2]].token, Token::Number(..))
+                && matches!(toks[w[3]].token, Token::RParen)
+                && matches!(
+                    toks[w[4]].token,
+                    Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_)
+                )
+        })
+        .map(|w| w[0])
+        .collect();
+    if starts.is_empty() {
+        return toks;
+    }
+    let kw = |s: &str, keyword: Keyword| Token::Word(Word { value: s.to_string(), quote_style: None, keyword });
+    let mut out = Vec::with_capacity(toks.len() + 8 * starts.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if !starts.contains(&i) {
+            out.push(toks[i].clone());
+            i += 1;
+            continue;
+        }
+        let Some(at) = sig.iter().position(|&s| s == i) else { return toks };
+        let value = sig[at + 4];
+        let (head, literal) = (toks[i].span, toks[value].span);
+        let space = TokenWithSpan::new(Token::Whitespace(Whitespace::Space), literal);
+        out.push(TokenWithSpan::new(kw("CAST", Keyword::CAST), head));
+        out.push(TokenWithSpan::new(Token::LParen, head));
+        out.push(toks[value].clone());
+        out.push(space.clone());
+        out.push(TokenWithSpan::new(kw("AS", Keyword::AS), literal));
+        out.push(space);
+        out.extend_from_slice(&toks[i..value]);
+        out.push(TokenWithSpan::new(Token::RParen, literal));
+        i = value + 1;
+    }
+    out
+}
+
 /// `CREATE OPERATOR op (.., SORT1 = x, SORT2 = x, LTCMP = x, GTCMP = x, ..)`: the obsolete sort options
 /// (gram.y accepts any `def_elem` name; `DefineOperator` ignores these four except that they imply
 /// `MERGES`) are not in sqlparser 0.63's option list. They are removed from the tokens so the statement
@@ -1357,6 +1405,45 @@ fn bare_word(t: &Token) -> Option<String> {
         Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
         _ => None,
     }
+}
+
+/// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
+/// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
+/// negative length becomes 0, which the type rejects with the same error.
+fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = toks.to_vec();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
+            continue;
+        }
+        let mut previous = i;
+        let is_bit = loop {
+            if bare_word(&toks[i].token).as_deref() != Some("VARYING") {
+                break true;
+            }
+            let Some(j) = previous.checked_sub(1) else { break false };
+            previous = j;
+            if !matches!(toks[j].token, Token::Whitespace(_)) {
+                break bare_word(&toks[j].token).as_deref() == Some("BIT");
+            }
+        };
+        let Some(open) = next_significant(toks, i + 1).filter(|&j| is_bit && toks[j].token == Token::LParen) else {
+            continue;
+        };
+        let Some(minus) = next_significant(toks, open + 1).filter(|&j| toks[j].token == Token::Minus) else {
+            continue;
+        };
+        let Some(number) = next_significant(toks, minus + 1)
+            .filter(|&j| matches!(&toks[j].token, Token::Number(n, _) if n.parse::<i32>().is_ok()))
+        else {
+            continue;
+        };
+        if next_significant(toks, number + 1).is_some_and(|j| toks[j].token == Token::RParen) {
+            out[minus].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            out[number].token = Token::Number("0".to_string(), false);
+        }
+    }
+    out
 }
 
 /// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
@@ -5700,7 +5787,7 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
 }
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
-fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let (toks, ctas_names) = match ctas_column_name_list(toks) {
         Some((from, to, names)) => {
             let kept: Vec<TokenWithSpan> = toks[..from].iter().chain(&toks[to + 1..]).cloned().collect();
@@ -5769,6 +5856,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
+    let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);

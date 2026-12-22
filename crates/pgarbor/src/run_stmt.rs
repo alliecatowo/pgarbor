@@ -109,8 +109,20 @@ impl Session {
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
     pub(crate) fn run_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+        self.run_statement_started(raw, params, now_unix_ms())
+    }
+
+    /// `run_statement` for a statement whose start time is `started` (unix ms). A simple Query
+    /// string shares one start time across its statements: PostgreSQL sets the statement start
+    /// once per message, so `statement_timestamp()` agrees with the transaction start that the
+    /// same message began.
+    pub(crate) fn run_statement_started(
+        &mut self,
+        raw: &RawStatement,
+        params: &ParamValues,
+        started: u64,
+    ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
-        let started = now_unix_ms();
         let text = raw.source.text().to_string();
         shared.update_activity(|a| {
             a.state = BackendState::Active;
@@ -310,6 +322,20 @@ impl Session {
             },
             _ => None,
         };
+        // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
+        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
+            if let Some(execute) = ctas.execute.take() {
+                let (exe, aliases) = *execute;
+                let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
+                let BoundStatement::Query(query) = inner else {
+                    return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
+                };
+                ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+                ctas.query = query;
+                values = vals;
+                types = ptypes;
+            }
+        }
         let mut generic_explain = false;
         if let Some((explain_stmt, vals, ptypes, generic)) = substituted {
             statement = explain_stmt;
@@ -608,11 +634,8 @@ mod tests {
             &[],
         )?;
         assert_eq!(empty.rows(), &[vec![Datum::Int8(-1), Datum::Null]]);
-        assert_eq!(
-            session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])
-                .unwrap_err().sqlstate,
-            SqlState::FEATURE_NOT_SUPPORTED,
-        );
+        let window = session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])?;
+        assert_eq!(window.rows(), &[vec![Datum::Int8(7)]]);
         Ok(())
     }
 

@@ -770,7 +770,8 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
             }
             // The key encoder checks this shape's width against the value it is given.
             _ if ty == TypeId::RECORD => {
-                let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
+                let columns = item.columns.iter().map(|c| (c.name.clone(), c.expr.ty));
+                let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
                 (BoundExpr::column(0, rt, 0, ty), None)
             }
             RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {
