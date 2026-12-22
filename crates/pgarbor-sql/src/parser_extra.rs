@@ -2440,6 +2440,18 @@ mod tests {
     }
 
     #[test]
+    fn create_transform_element_list_follows_gram_y() {
+        let _ = ok("CREATE TRANSFORM FOR t LANGUAGE sql (FROM SQL WITH FUNCTION f(internal), TO SQL WITH FUNCTION g(internal))");
+        let _ = ok("CREATE OR REPLACE TRANSFORM FOR t LANGUAGE sql (TO SQL WITH FUNCTION g(internal))");
+        let _ = ok("DROP TRANSFORM IF EXISTS FOR t LANGUAGE sql CASCADE");
+        // A side may be given only once, and the list cannot be empty.
+        let dup = err("CREATE TRANSFORM FOR t LANGUAGE sql (FROM SQL WITH FUNCTION f(internal), FROM SQL WITH FUNCTION f(internal))");
+        assert_eq!(dup.sqlstate, SqlState::SYNTAX_ERROR);
+        let empty = err("CREATE TRANSFORM FOR t LANGUAGE sql ()");
+        assert_eq!(empty.sqlstate, SqlState::SYNTAX_ERROR);
+    }
+
+    #[test]
     fn alter_table_cluster_forms() {
         assert_eq!(
             ok("ALTER TABLE IF EXISTS ONLY s.t CLUSTER ON t_idx"),
