@@ -52,7 +52,6 @@ use crate::uuid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 mod helpers;
-mod helpers;
 mod io_procs;
 mod support;
 pub mod series;
