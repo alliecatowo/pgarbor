@@ -157,8 +157,12 @@ pub(crate) fn call_checked_function(
         }
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
+        let record_columns = cx.stmt.record_columns.take();
         let out = match engine {
-            Some(LanguageEngine::Sql) => call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args),
+            Some(LanguageEngine::Sql) => {
+                cx.stmt.record_columns = record_columns;
+                call_sql_function(cx, &f, &args, &arg_types, result_type, want_set, const_args)
+            }
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
@@ -453,6 +457,7 @@ pub fn call_sql_function(
     want_set: bool,
     const_args: bool,
 ) -> Result<CallOutput> {
+    let record_columns = cx.stmt.record_columns.take();
     let stmts = match &f.sql_body {
         Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
         None => spi::parse(&f.body),
@@ -508,12 +513,18 @@ pub fn call_sql_function(
     if !last.returns_rows {
         return Err(final_stmt_mismatch());
     }
-    let fields = result_fields(cx, f, result_type, arg_types);
+    // With a column definition list PG reports shape errors against the final statement.
+    let shape_context = record_columns.as_ref().map(|_| format!("SQL function \"{}\" statement {n}", f.name));
+    let fields = record_columns.or_else(|| result_fields(cx, f, result_type, arg_types));
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
     let mut out = Vec::new();
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
-        out.push(shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline)?);
+        let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline);
+        out.push(shaped.map_err(|e| match &shape_context {
+            Some(line) if e.sqlstate == SqlState(*b"42P13") => e.with_context_line(line.clone()),
+            _ => e,
+        })?);
     }
     if f.retset || want_set {
         Ok(CallOutput::Set(out))
@@ -554,11 +565,16 @@ fn shape_result_row(
         None => {
             let (v, t) = match (row.len(), col_types.first()) {
                 (1, Some(t)) => (row.pop().unwrap_or(Datum::Null), *t),
+                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::Record(row)),
                 (_, Some(t)) => return Err(mismatch(cx, *t)),
                 (_, None) => return Ok(Datum::Null),
             };
             if result_type.oid == oids::RECORD {
-                return Ok(v);
+                return Ok(match v {
+                    v @ (Datum::Record(_) | Datum::Null) => v,
+                    v if t.oid == oids::RECORD => v,
+                    v => Datum::Record(vec![v]),
+                });
             }
             if t.oid == result_type.oid {
                 return Ok(v);
