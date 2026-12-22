@@ -4,7 +4,8 @@
 //!
 //! ## Message order for one simple-query statement result (`StatementOutput`)
 //! 1. every `notices[i]` as NoticeResponse (`error_fields::notice_message`), in order;
-//! 2. the result:
+//! 2. the rows of `earlier` (SELECTs that rules added), each as `RowDescription` and `DataRow`s without a
+//!    `CommandComplete`, then the result:
 //!    * `Empty` -> `EmptyQueryResponse`;
 //!    * `Command{tag}` -> `CommandComplete{tag}`;
 //!    * `Rows{columns, rows, tag}` -> `RowDescription` (formats from `out.result_formats`: text unless
@@ -70,18 +71,23 @@ pub fn send_statement_output(
     send_prepared_result(io, reporter, out, encoded_rows)
 }
 
-pub type EncodedRows = Vec<Vec<Option<Vec<u8>>>>;
+/// The rows of each result set of a statement (`StatementOutput::earlier`, then `result`).
+pub type EncodedRows = Vec<Vec<Vec<Option<Vec<u8>>>>>;
 
 /// Convert the rows of a result before the statement commits. No protocol messages are sent at this point:
 /// a failed conversion leaves no RowDescription or partial set of DataRows on the wire (printtup.c sends
 /// each tuple only after its output functions have completed).
 pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarbor::Result<EncodedRows> {
-    match &out.result {
-        StatementResult::Rows { columns, rows, .. } => {
-            rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
-        }
-        _ => Ok(Vec::new()),
-    }
+    out.earlier
+        .iter()
+        .chain([&out.result])
+        .map(|result| match result {
+            StatementResult::Rows { columns, rows, .. } => {
+                rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
+            }
+            _ => Ok(Vec::new()),
+        })
+        .collect()
 }
 
 /// Publish a result checked earlier, after the statement has committed.
@@ -91,17 +97,18 @@ pub fn send_prepared_statement_output(io: &mut ConnIo, reporter: &mut ParamRepor
 }
 
 fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
+    for (result, rows) in out.earlier.iter().chain([&out.result]).zip(encoded_rows) {
+        if let StatementResult::Rows { columns, .. } = result {
+            io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
+        }
+        for row in rows {
+            io.send(&Backend::DataRow(row))?;
+        }
+    }
     match &out.result {
         StatementResult::Empty => io.send(&Backend::EmptyQueryResponse)?,
-        StatementResult::Command { tag } => {
+        StatementResult::Command { tag } | StatementResult::Rows { tag, .. } => {
             io.send(&Backend::CommandComplete { tag: tag.clone() })?
-        }
-        StatementResult::Rows { columns, tag, .. } => {
-            io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
-            for row in encoded_rows {
-                io.send(&Backend::DataRow(row))?;
-            }
-            io.send(&Backend::CommandComplete { tag: tag.clone() })?;
         }
     }
     reporter.note_all(&out.param_status);

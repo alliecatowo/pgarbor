@@ -53,6 +53,13 @@ impl Interp {
         let r = self.exec_block(cx, block);
         self.flush_notices(cx);
         match r {
+            // EXIT with the label of the routine leaves it without a RETURN.
+            Ok(Flow::Exit(_) | Flow::Continue(_)) => {
+                let what = if self.ret_type.oid == oids::TRIGGER { "trigger procedure" } else { "function" };
+                self.set_site(ErrSite::None);
+                Err(PgError::new(sqlstate("2F005"), format!("control reached end of {what} without RETURN"))
+                    .with_context_line(self.site_line()))
+            }
             Ok(_) => Ok(()),
             // A re-thrown error keeps the context it was caught with.
             Err(e) if e.context.is_some() && e.context == self.rethrown_context => Err(e),
@@ -95,11 +102,13 @@ impl Interp {
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
         cx.se.services.subtransaction_started();
+        crate::cursors::begin_level(pid, None);
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
         cx.se.services.subtransaction_ended(body.is_err());
+        crate::cursors::end_block(pid, body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
@@ -316,9 +325,14 @@ impl Interp {
                 // The loop's portal cannot be carried across a commit unless it is a SELECT that
                 // changes nothing (PG `PORTAL_ONE_SELECT`).
                 let writes = Cell::new(false);
-                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
-                self.flush_notices(cx);
-                self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
+                let (text, args) = self.query_text(cx, query)?;
+                let portal = self.open_loop_portal(cx, text.clone())?;
+                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt))).and_then(|rows| {
+                    self.flush_notices(cx);
+                    self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
+                });
+                super::cursor::close_portal(cx, &portal);
+                flow
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -338,7 +352,7 @@ impl Interp {
                 if !self.retset {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use RETURN QUERY in a non-SETOF function"));
                 }
-                let rows = self.open_query(cx, query)?;
+                let (rows, _) = self.open_query(cx, query)?;
                 self.append_query_rows(cx, rows)?;
                 Ok(Flow::Normal)
             }
@@ -581,6 +595,9 @@ impl Interp {
         }
         self.pop_scope();
         let r = out?;
+        if !found {
+            self.assign_nulls(cx, targets, types, names)?;
+        }
         self.set_found(found);
         Ok(r)
     }
@@ -677,15 +694,30 @@ impl Interp {
     }
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
-    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
-        self.open_query_observed(cx, q, &|_| {})
+    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(SpiResult, String)> {
+        // The query string and the arguments are not the cursor's query.
+        let opening = std::mem::take(&mut self.opening_cursor);
+        let (text, args) = self.query_text(cx, q)?;
+        self.opening_cursor = opening;
+        Ok((self.run_query(cx, q, &text, &args, &|_| {})?, text))
     }
 
-    /// [`Self::open_query`], showing the bound statement to `observe` before it runs.
-    fn open_query_observed(
+    /// The text of the query, and the arguments of EXECUTE.
+    #[allow(clippy::type_complexity)]
+    fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
+        Ok(match q {
+            PlQuery::Static(sql) => (sql.text.clone(), Vec::new()),
+            PlQuery::Execute { query, using } => (self.eval_query_string(cx, query)?, self.eval_using(cx, using)?),
+        })
+    }
+
+    /// Run a query with what [`Self::query_text`] gave, showing the bound statement to `observe` before it runs.
+    fn run_query(
         &mut self,
         cx: &mut ExecContext,
         q: &PlQuery,
+        text: &str,
+        args: &[(Datum, TypeId)],
         observe: &dyn Fn(&BoundStatement),
     ) -> Result<SpiResult> {
         match q {
@@ -696,17 +728,10 @@ impl Interp {
                 }
                 Ok(())
             }),
-            PlQuery::Execute { query, using } => {
-                // The query string and the arguments are not the cursor's query.
-                let opening = std::mem::take(&mut self.opening_cursor);
-                let text = self.eval_query_string(cx, query)?;
-                let args = self.eval_using(cx, using)?;
-                self.opening_cursor = opening;
-                self.run_dynamic(cx, &text, &args, &|stmt| {
-                    observe(stmt);
-                    Ok(())
-                })
-            }
+            PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
+                observe(stmt);
+                Ok(())
+            }),
         }
     }
 
@@ -793,7 +818,7 @@ impl Interp {
     }
 
     /// Set INTO targets to NULLs (no row).
-    fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
+    pub(super) fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
         if targets.len() == 1 {
             if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
                 let is_rec = self.vars.borrow()[i].is_record();
@@ -808,9 +833,10 @@ impl Interp {
                     vars[i].rec_fields = Some(rec_fields);
                     return Ok(());
                 }
-                let is_comp = self.vars.borrow()[i].rec_fields.is_some();
-                if is_comp {
-                    self.vars.borrow_mut()[i].value = Datum::Null;
+                // A variable of a composite type becomes a row of NULLs as well.
+                let width = self.vars.borrow()[i].rec_fields.as_ref().map(Vec::len);
+                if let Some(width) = width {
+                    self.vars.borrow_mut()[i].value = Datum::Record(vec![Datum::Null; width]);
                     return Ok(());
                 }
             }
@@ -914,9 +940,8 @@ impl Interp {
     fn exec_dynexecute(&mut self, cx: &mut ExecContext, query: &PlSql, into: Option<&(bool, Vec<PlTarget>)>, using: &[PlSql]) -> Result<Flow> {
         let text = self.eval_query_string(cx, query)?;
         let args = self.eval_using(cx, using)?;
-        // A dynamic CALL / DO keeps this frame's right to control transactions.
-        let first = text.split_whitespace().next().unwrap_or("");
-        cx.stmt.nonatomic = !self.atomic && (first.eq_ignore_ascii_case("call") || first.eq_ignore_ascii_case("do"));
+        // Unlike a CALL or DO written in the routine, a dynamic one runs atomically (PG `exec_stmt_dynexecute`).
+        cx.stmt.nonatomic = false;
         let r = self.run_dynamic(cx, &text, &args, &|stmt| {
             if let BoundStatement::Transaction(_) = stmt {
                 return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "EXECUTE of transaction commands is not implemented"));
@@ -943,10 +968,6 @@ impl Interp {
             self.returned = true;
             return Ok(Flow::Return);
         };
-        let is_void = self.ret_type.oid == oids::VOID;
-        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
-            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-        }
         let (v, t) = self.eval_expr(cx, e, None)?;
         let returns_row = matches!(self.ret_type.oid, oids::TRIGGER | oids::RECORD)
             || plfunc::composite_fields(cx, self.ret_type.oid).is_some();
@@ -965,7 +986,7 @@ impl Interp {
     /// The variable a RETURN or RETURN NEXT names, when its whole operand is one (PG compiles that
     /// form to a variable reference, not to an expression). A record's field is an expression.
     fn returned_variable(&self, e: &PlSql) -> Result<Option<usize>> {
-        let toks = tokenize(&e.text)?;
+        let (toks, _) = tokenize(&e.text);
         let mut parts = Vec::new();
         for (k, tok) in toks.iter().enumerate() {
             match k % 2 {
@@ -984,20 +1005,17 @@ impl Interp {
     }
 
     fn exec_return_next(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
-        if !self.retset {
-            return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot use RETURN NEXT in a non-SETOF function"));
-        }
         match expr {
             None => {
-                if self.out_vars.is_empty() {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN NEXT must have a parameter"));
-                }
                 let row = self.out_row();
                 self.ret_rows.push(row);
             }
             Some(e) => {
                 let (v, t) = self.eval_expr(cx, e, None)?;
                 let var = self.returned_variable(e)?;
+                if let Some(v) = var.and_then(|i| self.var(i)).filter(|v| v.is_record() && v.rec_fields.is_none()) {
+                    return Err(super::state::not_assigned(&v.name));
+                }
                 let mismatch = if var.is_some() { "wrong record type supplied in RETURN NEXT" } else { RETURNED_RECORD_MISMATCH };
                 let fields = var.and_then(|i| self.var(i)).and_then(|v| v.rec_fields);
                 let v = self.coerce_result(cx, v, t, fields, mismatch)?;

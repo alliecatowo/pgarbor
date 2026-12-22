@@ -1,11 +1,17 @@
 //! Recursive-descent PL/pgSQL parser (PG `pl_gram.y`). Produces [`PlFunction`]; SQL fragments are kept
 //! as text. Errors carry the BYTE offset of the offending token in the body ([`PlParseError::offset`]);
 //! the caller turns it into a statement position.
-use std::collections::HashSet;
+//!
+//! Names are resolved against the routine and its declarations while the body is read ([`super::compile`]),
+//! and each check is made where PostgreSQL makes it, so the first error of a body is PostgreSQL's.
+use std::cell::Cell;
 
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, SqlState};
+use pgarbor_types::oids;
 
 use super::ast::*;
+use super::compile::{self, LabelKind, Namespace, ResultShape, Routine, VarType, Variable};
 use super::errcodes;
 use super::lex::{tokenize, Tok, TokKind};
 
@@ -15,14 +21,14 @@ pub struct PlParseError {
     pub error: PgError,
     /// Byte offset of the error position (the error is reported with a cursor position).
     pub offset: Option<usize>,
-    /// Byte offset of the last token read (for the `near line N` CONTEXT of position-less errors).
-    pub near: usize,
+    /// The line that `near line N` names (see [`Parser::line_read`]).
+    pub line: u32,
 }
 
 type PResult<T> = std::result::Result<T, PlParseError>;
 
 fn perr(e: PgError, offset: Option<usize>) -> PlParseError {
-    PlParseError { error: e, offset, near: offset.unwrap_or(0) }
+    PlParseError { error: e, offset, line: 1 }
 }
 
 /// Words that end a statement list.
@@ -34,41 +40,114 @@ pub const RESERVED: &[&str] = &[
     "loop", "not", "null", "or", "strict", "then", "to", "using", "when", "while",
 ];
 
+/// Unreserved PL/pgSQL keywords (pl_unreserved_kwlist.h): names, except where a statement or a variable must
+/// stand.
+const UNRESERVED: &[&str] = &[
+    "absolute", "alias", "and", "array", "assert", "backward", "call", "chain", "close", "collate", "column",
+    "column_name", "commit", "constant", "constraint", "constraint_name", "continue", "current", "cursor", "datatype",
+    "debug", "default", "detail", "diagnostics", "do", "dump", "elseif", "elsif", "errcode", "error", "exception",
+    "exit", "fetch", "first", "forward", "get", "hint", "import", "info", "insert", "is", "last", "log", "merge",
+    "message", "message_text", "move", "next", "no", "notice", "open", "option", "perform", "pg_context",
+    "pg_datatype_name", "pg_exception_context", "pg_exception_detail", "pg_exception_hint", "pg_routine_oid",
+    "print_strict_params", "prior", "query", "raise", "relative", "return", "returned_sqlstate", "reverse",
+    "rollback", "row_count", "rowtype", "schema", "schema_name", "scroll", "slice", "sqlstate", "stacked", "table",
+    "table_name", "type", "use_column", "use_variable", "variable_conflict", "warning",
+];
+
+const ERROR_IN_ASSIGNMENT: SqlState = SqlState(*b"22005");
+
+/// What a body is compiled for.
+pub struct Compile<'a> {
+    pub env: &'a CatalogEnv,
+    pub routine: &'a Routine,
+    /// Check the syntax of the SQL in the body too, as `CREATE FUNCTION` and `DO` do (PG
+    /// `plpgsql_check_syntax`).
+    pub check_syntax: bool,
+}
+
+/// A variable, or a field of a record variable.
+#[derive(Clone, Copy)]
+struct Datum {
+    var: usize,
+    field: bool,
+}
+
+/// The variable of a FOR or FOREACH loop. A name that is no variable yet has no targets.
+struct LoopVariable {
+    name: String,
+    targets: Vec<PlTarget>,
+    datum: Option<Datum>,
+    offset: usize,
+}
+
 struct Parser<'a> {
     src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
-    /// Cursor names declared in the enclosing blocks (for FOR-over-cursor detection).
-    cursors: Vec<HashSet<String>>,
-    /// Enclosing blocks and loops, innermost last: (label, is_loop). For EXIT / CONTINUE validation.
-    scopes: Vec<(Option<String>, bool)>,
+    env: &'a CatalogEnv,
+    shape: ResultShape,
+    check_syntax: bool,
+    ns: Namespace,
+    /// The end of the tokens was read.
+    at_end: Cell<bool>,
+    /// The line of the declaration or statement PG recorded last, which an error names as `near line N` (PG
+    /// `plpgsql_latest_lineno`). It records most statements when they are complete.
+    line_read: u32,
 }
 
-/// Parse a routine body.
-pub fn parse_body(src: &str) -> std::result::Result<PlFunction, PlParseError> {
-    let toks = tokenize(src).map_err(|e| {
-        let off = e.internal_position.map(|p| p as usize);
-        let mut e = e;
-        e.internal_position = None;
-        perr(e, off)
-    })?;
-    let mut p = Parser { src, toks, pos: 0, cursors: Vec::new(), scopes: Vec::new() };
-    let options = p.parse_directives()?;
-    let label = p.opt_label()?;
-    let block = p.parse_block(label, true)?;
-    // Optional trailing semicolon, then end of input.
-    if p.peek().is_some_and(|t| t.is_op(";")) {
-        p.pos += 1;
+/// Compile the body of a routine.
+pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFunction, PlParseError> {
+    let (toks, lexical) = tokenize(src);
+    let mut ns = Namespace::default();
+    ns.push(Some(cx.routine.name.clone()), LabelKind::Block);
+    for (names, ty) in &cx.routine.vars {
+        let Some((first, others)) = names.split_first() else { continue };
+        let idx = ns.add(first, VarType::of(cx.env, *ty));
+        for name in others {
+            ns.var_mut(idx).name = name.clone();
+            ns.alias(name, idx);
+        }
     }
-    if let Some(t) = p.peek() {
-        return Err(p.syntax_at(t.start, Some(t)));
+    let mut p = Parser {
+        src,
+        toks,
+        pos: 0,
+        env: cx.env,
+        shape: cx.routine.shape,
+        check_syntax: cx.check_syntax,
+        ns,
+        at_end: Cell::new(false),
+        line_read: 1,
+    };
+    let parsed = p.parse_function().map_err(|e| PlParseError { line: p.line_read, ..e });
+    match lexical {
+        // PG scans as it parses, so it meets the bad token only when nothing before it is wrong.
+        Some((error, offset)) if parsed.is_ok() || p.at_end.get() => Err(perr(error, Some(offset))),
+        _ => parsed,
     }
-    Ok(PlFunction { options, block })
 }
 
 impl<'a> Parser<'a> {
+    fn parse_function(&mut self) -> PResult<PlFunction> {
+        let options = self.parse_directives()?;
+        let label = self.opt_label()?;
+        let block = self.parse_block(label)?;
+        // Optional trailing semicolon, then end of input.
+        if self.at_op(";") {
+            self.pos += 1;
+        }
+        if self.peek().is_some() {
+            return Err(self.syntax_here());
+        }
+        Ok(PlFunction { options, block })
+    }
+
     fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
+        let t = self.toks.get(self.pos);
+        if t.is_none() {
+            self.at_end.set(true);
+        }
+        t
     }
     fn peek_at(&self, k: usize) -> Option<&Tok> {
         self.toks.get(self.pos + k)
@@ -145,10 +224,9 @@ impl<'a> Parser<'a> {
         self.expect_op(";").map(|_| ())
     }
 
-    /// An error without a cursor position, attributed to the last token read.
+    /// An error without a cursor position.
     fn nopos(&self, e: PgError) -> PlParseError {
-        let near = self.pos.checked_sub(1).and_then(|i| self.toks.get(i)).map(|t| t.start).unwrap_or(0);
-        PlParseError { error: e, offset: None, near }
+        perr(e, None)
     }
 
     fn line(&self) -> u32 {
@@ -172,11 +250,13 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some("print_strict_params") => {
-                    let v = self.next();
-                    o.print_strict_params = match v.as_ref().map(|t| t.text.as_str()) {
-                        Some("on") | Some("true") => Some(true),
-                        Some("off") | Some("false") => Some(false),
-                        _ => return Err(self.syntax_here()),
+                    let v = self.next().filter(|t| t.is_ident()).ok_or_else(|| self.syntax_here())?;
+                    o.print_strict_params = match v.text.as_str() {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        other => {
+                            return Err(self.nopos(PgError::internal(format!("unrecognized print_strict_params option {other}"))))
+                        }
                     };
                 }
                 _ => {
@@ -204,10 +284,10 @@ impl<'a> Parser<'a> {
 
     /// `[DECLARE decls] BEGIN stmts [EXCEPTION handlers] END [label]` (the `;` is read by the caller for
     /// nested blocks).
-    fn parse_block(&mut self, label: Option<String>, top: bool) -> PResult<PlBlock> {
+    fn parse_block(&mut self, label: Option<String>) -> PResult<PlBlock> {
         let line = self.line();
         let mut decls = Vec::new();
-        self.cursors.push(HashSet::new());
+        self.ns.push(label.clone(), LabelKind::Block);
         if self.at_word("declare") {
             self.pos += 1;
             self.parse_decls(&mut decls)?;
@@ -217,29 +297,37 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         // `BEGIN;` is a syntax error at the semicolon (PG: proc_sect cannot start with ';').
-        self.scopes.push((label.clone(), false));
-        let body = self.parse_stmts();
-        self.scopes.pop();
-        let body = body?;
+        let body = self.parse_stmts()?;
         let mut handlers = None;
         if self.at_word("exception") {
+            self.line_read = self.line();
             self.pos += 1;
+            for name in ["sqlstate", "sqlerrm"] {
+                let idx = self.ns.add(name, VarType { oid: oids::TEXT, record: false });
+                self.ns.var_mut(idx).constant = true;
+            }
             handlers = Some(self.parse_handlers()?);
         }
         self.expect_word("end")?;
         self.check_end_label(&label)?;
-        self.cursors.pop();
-        let _ = top;
+        self.ns.pop();
         Ok(PlBlock { label, decls, body, handlers, line })
     }
 
     /// Optional end label after END / END LOOP; must match the block label.
     fn check_end_label(&mut self, label: &Option<String>) -> PResult<()> {
-        let Some(t) = self.peek().cloned() else { return Ok(()) };
-        if !t.is_ident() || (t.kind == TokKind::Word && RESERVED.contains(&t.text.as_str())) {
-            return Ok(());
-        }
+        let end = self.read_end_label();
+        Self::match_end_label(label, end)
+    }
+
+    fn read_end_label(&mut self) -> Option<Tok> {
+        let t = self.peek().filter(|t| Self::is_name(t)).cloned()?;
         self.pos += 1;
+        Some(t)
+    }
+
+    fn match_end_label(label: &Option<String>, end: Option<Tok>) -> PResult<()> {
+        let Some(t) = end else { return Ok(()) };
         match label {
             None => Err(perr(
                 PgError::new(SqlState::SYNTAX_ERROR, format!("end label \"{}\" specified for unlabeled block", t.text)),
@@ -254,7 +342,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_decls(&mut self, decls: &mut Vec<PlDecl>) -> PResult<()> {
-        let mut names: HashSet<String> = HashSet::new();
         loop {
             let Some(t) = self.peek().cloned() else {
                 return Err(self.syntax_here());
@@ -267,40 +354,38 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if t.is_op("<<") {
-                return Err(perr(
-                    PgError::new(SqlState::SYNTAX_ERROR, "block label must be placed before DECLARE, not after"),
-                    Some(t.start),
+                return Err(self.error_at(
+                    SqlState::SYNTAX_ERROR,
+                    "block label must be placed before DECLARE, not after",
+                    t.start,
                 ));
             }
-            if !t.is_ident() {
+            if !Self::is_name(&t) {
                 return Err(self.syntax_here());
             }
             self.pos += 1;
             let name = t.text.clone();
             let line = t.line;
-            if !names.insert(name.clone()) {
+            self.line_read = line;
+            if self.ns.declared_here(&name) {
                 return Err(self.msg_at_tok("duplicate declaration", &t));
             }
             // ALIAS FOR
             if self.at_word("alias") {
                 self.pos += 1;
                 self.expect_word("for")?;
-                let target = match self.next() {
-                    Some(a) if a.kind == TokKind::Param => vec![a.text.clone()],
-                    Some(a) if a.is_ident() => {
-                        let mut parts = vec![a.text.clone()];
-                        while self.at_op(".") {
-                            self.pos += 1;
-                            match self.next() {
-                                Some(b) if b.is_ident() => parts.push(b.text),
-                                _ => return Err(self.syntax_here()),
-                            }
-                        }
-                        parts
+                let at = self.pos;
+                let Some(target) = self.name_at(at) else { return Err(self.syntax_here()) };
+                let var = match self.ns.lookup(&target) {
+                    Some((var, used)) if used == target.len() => var,
+                    _ => {
+                        let message = format!("variable \"{}\" does not exist", target.join("."));
+                        return Err(self.error_at(SqlState::UNDEFINED_OBJECT, message, self.toks[at].start));
                     }
-                    _ => return Err(self.syntax_here()),
                 };
+                self.pos += 2 * target.len() - 1;
                 self.expect_semi()?;
+                self.ns.alias(&name, var);
                 decls.push(PlDecl::Alias { name, target, line });
                 continue;
             }
@@ -316,15 +401,27 @@ impl<'a> Parser<'a> {
             if self.at_word("cursor") {
                 self.pos += 1;
                 let mut args = Vec::new();
+                let mut params = Vec::new();
+                self.ns.push(Some(name.clone()), LabelKind::Other);
                 if self.at_op("(") {
                     self.pos += 1;
                     loop {
-                        let an = match self.next() {
-                            Some(a) if a.is_ident() => a.text,
-                            _ => return Err(self.syntax_here()),
+                        let arg = match self.next() {
+                            Some(a) if Self::is_name(&a) => a,
+                            _ => {
+                                self.pos -= 1;
+                                return Err(self.syntax_here());
+                            }
                         };
-                        let ty = self.read_type(&[",", ")"])?;
-                        args.push((an, ty));
+                        if self.ns.declared_here(&arg.text) {
+                            return Err(self.msg_at_tok("duplicate declaration", &arg));
+                        }
+                        self.line_read = arg.line;
+                        let (ty, var_type) = self.read_type()?;
+                        self.check_type(&arg.text, var_type)?;
+                        self.ns.add(&arg.text, var_type);
+                        params.push(arg.text.clone());
+                        args.push((arg.text, ty));
                         if self.at_op(",") {
                             self.pos += 1;
                             continue;
@@ -337,10 +434,10 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_here());
                 }
                 self.pos += 1;
-                let query = self.read_until_semi("missing SQL statement")?;
-                if let Some(s) = self.cursors.last_mut() {
-                    s.insert(name.clone());
-                }
+                let query = self.read_statement()?;
+                self.ns.pop();
+                let idx = self.ns.add(&name, VarType { oid: oids::REFCURSOR, record: false });
+                self.ns.var_mut(idx).cursor = Some(params);
                 decls.push(PlDecl::Cursor { name, scroll, args, query, line });
                 continue;
             }
@@ -352,17 +449,23 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 constant = true;
             }
-            let ty_off = self.peek().map(|t| t.start).unwrap_or(self.eof_offset());
-            let ty = self.read_type(&[";", ":=", "=", "default", "not", "collate"])?;
+            let (ty, var_type) = self.read_type()?;
             let mut collate = None;
+            let collate_at = self.peek().map_or(self.eof_offset(), |t| t.start);
             if self.at_word("collate") {
                 self.pos += 1;
-                match self.next() {
-                    Some(c) if c.is_ident() => collate = Some(c.text),
-                    _ => return Err(self.syntax_here()),
-                }
+                let Some(names) = self.name_at(self.pos) else { return Err(self.syntax_here()) };
+                self.pos += 2 * names.len() - 1;
+                let (schema, collation) = match names.as_slice() {
+                    [name] => (None, name),
+                    [.., schema, name] => (Some(schema.as_str()), name),
+                    [] => return Err(self.syntax_here()),
+                };
+                self.env.collation_oid(schema, collation).map_err(|e| self.nopos(e))?;
+                collate = Some(names.join("."));
             }
             let mut not_null = false;
+            let not_null_at = self.peek().map_or(self.eof_offset(), |t| t.start);
             if self.at_word("not") {
                 self.pos += 1;
                 self.expect_word("null")?;
@@ -375,55 +478,124 @@ impl<'a> Parser<'a> {
             } else {
                 self.expect_semi()?;
             }
+            if collate.is_some() {
+                compile::check_collatable(self.env, var_type).map_err(|e| perr(e, Some(collate_at)))?;
+            }
+            self.check_type(&name, var_type)?;
+            let idx = self.ns.add(&name, var_type);
+            self.ns.var_mut(idx).constant = constant;
             if not_null && default.is_none() {
-                return Err(perr(
-                    PgError::new(
-                        SqlState::SYNTAX_ERROR,
-                        format!("variable \"{name}\" must have a default value, since it's declared NOT NULL"),
-                    ),
-                    Some(ty_off),
-                ));
+                let message = format!("variable \"{name}\" must have a default value, since it's declared NOT NULL");
+                return Err(self.error_at(SqlState::NULL_VALUE_NOT_ALLOWED, message, not_null_at));
             }
             decls.push(PlDecl::Var { name, constant, ty, collate, not_null, default, line, offset: t.start });
         }
     }
 
-    /// Read a data type up to (not including) one of the `until` tokens at depth 0.
-    fn read_type(&mut self, until: &[&str]) -> PResult<PlType> {
+    fn check_type(&self, name: &str, ty: VarType) -> PResult<()> {
+        compile::check_variable_type(self.env, name, ty).map_err(|e| self.nopos(e))
+    }
+
+    /// Read a data type (PG `read_datatype`).
+    fn read_type(&mut self) -> PResult<(PlType, VarType)> {
         let start_pos = self.pos;
+        // name%TYPE / name%ROWTYPE, with an optional array decoration.
+        if let Some(name) = self.name_at(self.pos) {
+            let after = self.pos + 2 * name.len() - 1;
+            let word = |w: &str| self.toks.get(after + 1).is_some_and(|t| t.is_word(w));
+            if self.toks.get(after).is_some_and(|t| t.is_op("%")) && (word("type") || word("rowtype")) {
+                let is_row = word("rowtype");
+                self.pos = after + 2;
+                let offset = self.toks[start_pos].start;
+                let found = if is_row { compile::row_type(self.env, &name) } else { self.type_of_name(&name) };
+                let mut found = found.map_err(|e| self.nopos(e))?;
+                let array = self.read_array_decoration()?;
+                if array {
+                    found = compile::array_of(self.env, found).map_err(|e| self.nopos(e))?;
+                }
+                let ty = match (is_row, array) {
+                    (false, _) => PlType::VarType { name, array, offset },
+                    (true, false) => PlType::RowType { name, offset },
+                    (true, true) => {
+                        let quoted: Vec<String> = name.iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect();
+                        PlType::Named(PlSql { text: format!("{}[]", quoted.join(".")), offset })
+                    }
+                };
+                return Ok((ty, found));
+            }
+        }
         let mut depth = 0i32;
-        while let Some(t) = self.peek() {
-            if depth == 0 && until.iter().any(|u| t.is_op(u) || t.is_word(u)) {
+        loop {
+            let Some(t) = self.peek() else {
+                let message = if depth != 0 { "mismatched parentheses" } else { "incomplete data type declaration" };
+                return Err(self.msg_here(message));
+            };
+            let ends = t.is_op(";") || t.is_op("=") || t.is_op(":=") || t.is_word("collate") || t.is_word("not") || t.is_word("default");
+            if ends || (depth == 0 && (t.is_op(",") || t.is_op(")"))) {
                 break;
             }
-            if t.is_op("(") || t.is_op("[") {
+            if t.is_op("(") {
                 depth += 1;
-            } else if t.is_op(")") || t.is_op("]") {
+            } else if t.is_op(")") {
                 depth -= 1;
-            } else if t.is_op(";") {
-                break;
             }
             self.pos += 1;
         }
         if self.pos == start_pos {
             return Err(self.msg_here("missing data type declaration"));
         }
-        let toks = &self.toks[start_pos..self.pos];
-        // name%TYPE / name%ROWTYPE
-        if let Some(pct) = toks.iter().position(|t| t.is_op("%")) {
-            let name: Vec<String> = toks[..pct].iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
-            let kind = toks.get(pct + 1).map(|t| t.text.clone()).unwrap_or_default();
-            let offset = toks[0].start;
-            let array = toks[pct + 2..].iter().any(|t| t.is_op("["));
-            return match kind.as_str() {
-                "type" => Ok(PlType::VarType { name, array, offset }),
-                "rowtype" => Ok(PlType::RowType { name, offset }),
-                _ => Err(self.msg_at_tok("syntax error", &toks[pct])),
+        let start = self.toks[start_pos].start;
+        let text = self.src[start..self.toks[self.pos - 1].end].to_string();
+        let found = compile::named_type(self.env, &text).map_err(|mut e| {
+            let chars = match e.position.take() {
+                Some(p) => (p as usize).saturating_sub(1),
+                None if e.message.ends_with("at end of input") => text.chars().count(),
+                None => 0,
             };
+            let at = start + text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i);
+            if let Some(t) = self.toks.iter().find(|t| t.start == at && e.message.starts_with("syntax error at or near")) {
+                e.message = format!("syntax error at or near \"{}\"", &self.src[t.start..t.end]);
+            }
+            perr(e, Some(at))
+        })?;
+        Ok((PlType::Named(PlSql { text, offset: start }), found))
+    }
+
+    /// `ARRAY`, `[n]`, `[]` after `%TYPE`.
+    fn read_array_decoration(&mut self) -> PResult<bool> {
+        let mut array = false;
+        if self.at_word("array") {
+            self.pos += 1;
+            array = true;
         }
-        let start = toks[0].start;
-        let end = toks[toks.len() - 1].end;
-        Ok(PlType::Named(PlSql { text: self.src[start..end].to_string(), offset: start }))
+        while self.at_op("[") {
+            array = true;
+            self.pos += 1;
+            if self.peek().is_some_and(|t| t.kind == TokKind::Number) {
+                self.pos += 1;
+            }
+            if !self.at_op("]") {
+                return Err(self.msg_here("syntax error, expected \"]\""));
+            }
+            self.pos += 1;
+        }
+        Ok(array)
+    }
+
+    /// `variable%TYPE`, else `table.column%TYPE`.
+    fn type_of_name(&self, name: &[String]) -> pgarbor_common::Result<VarType> {
+        if let Some((var, used)) = self.ns.lookup(name).filter(|_| name.len() < 3) {
+            if used == name.len() {
+                return Ok(self.ns.var(var).ty);
+            }
+        }
+        match name.split_last() {
+            Some((column, relation)) if !relation.is_empty() => compile::column_type(self.env, relation, column),
+            _ => Err(PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("variable \"{}\" does not exist", name.join(".")),
+            )),
+        }
     }
 
     /// Read SQL text up to one of `until` (operators or words) at paren depth 0. Returns the fragment and
@@ -475,12 +647,231 @@ impl<'a> Parser<'a> {
         }
         let start = self.toks[start_pos].start;
         let end = self.toks[self.pos - 2].end;
-        Ok((PlSql { text: self.src[start..end].to_string(), offset: start }, term))
+        let sql = PlSql { text: self.src[start..end].to_string(), offset: start };
+        if is_expr {
+            self.check_expression(&sql, start_pos, self.pos - 1)?;
+        }
+        Ok((sql, term))
     }
 
     /// SQL statement text up to `;` (consumed).
-    fn read_until_semi(&mut self, _what: &str) -> PResult<PlSql> {
-        Ok(self.read_construct(&[";"], ";", false)?.0)
+    fn read_statement(&mut self) -> PResult<PlSql> {
+        let sql = self.read_construct(&[";"], ";", false)?.0;
+        self.check_sql("", &sql)?;
+        Ok(sql)
+    }
+
+    /// The syntax of an expression, made of the tokens `from..to` (PG's grammar for `PLpgSQL_Expr`: a SELECT
+    /// without the word, a set operation or INTO).
+    fn check_expression(&self, sql: &PlSql, from: usize, to: usize) -> PResult<()> {
+        if !self.check_syntax {
+            return Ok(());
+        }
+        let mut depth = 0i32;
+        let refused = (from..to).find(|&i| {
+            let t = &self.toks[i];
+            match t.text.as_str() {
+                "(" | "[" if t.kind == TokKind::Op => depth += 1,
+                ")" | "]" if t.kind == TokKind::Op => depth -= 1,
+                "union" | "intersect" | "except" | "into" if depth == 0 && t.kind == TokKind::Word => {
+                    return i == from || !(self.toks[i - 1].is_op(".") || self.toks[i - 1].is_word("as"));
+                }
+                _ => {}
+            }
+            false
+        });
+        let checked = self.check_sql("SELECT ", sql);
+        match refused.map(|i| &self.toks[i]) {
+            Some(t) if !matches!(&checked, Err(e) if e.offset.is_some_and(|o| o < t.start)) => {
+                Err(self.syntax_at(t.start, Some(t)))
+            }
+            _ => checked,
+        }
+    }
+
+    /// The syntax of `sql` after `prefix` (PG `check_sql_expr`).
+    fn check_sql(&self, prefix: &str, sql: &PlSql) -> PResult<()> {
+        self.check_sql_in(prefix, sql, "")
+    }
+
+    fn check_sql_in(&self, prefix: &str, sql: &PlSql, suffix: &str) -> PResult<()> {
+        if !self.check_syntax {
+            return Ok(());
+        }
+        let Err(mut e) = crate::parser::parse(&format!("{prefix}{}{suffix}", sql.text)) else { return Ok(()) };
+        // PostgreSQL has every statement; one PGArbor lacks is refused when it runs.
+        if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED {
+            return Ok(());
+        }
+        let skip = prefix.chars().count() + 1;
+        let at = match e.position.take() {
+            Some(p) => (p as usize).saturating_sub(skip),
+            None if e.message.ends_with("at end of input") => sql.text.chars().count(),
+            None => 0,
+        };
+        let rest = &self.src[sql.offset..];
+        let offset = rest.char_indices().nth(at).map_or(rest.len(), |(i, _)| i);
+        Err(perr(e, Some(sql.offset + offset)))
+    }
+
+    // ------------------------------------------------------------ names
+
+    fn is_name(t: &Tok) -> bool {
+        t.kind == TokKind::QuotedIdent || (t.kind == TokKind::Word && !RESERVED.contains(&t.text.as_str()))
+    }
+
+    /// The name at token `at`, of up to three parts (PG `plpgsql_yylex`).
+    fn name_at(&self, at: usize) -> Option<Vec<String>> {
+        let first = self.toks.get(at).filter(|t| Self::is_name(t) || t.kind == TokKind::Param)?;
+        let mut names = vec![first.text.clone()];
+        while names.len() < 3 && self.toks.get(at + 2 * names.len() - 1).is_some_and(|t| t.is_op(".")) {
+            match self.toks.get(at + 2 * names.len()) {
+                Some(t) if Self::is_name(t) => names.push(t.text.clone()),
+                _ => break,
+            }
+        }
+        Some(names)
+    }
+
+    fn datum(&self, names: &[String]) -> Option<Datum> {
+        self.ns.lookup(names).map(|(var, used)| Datum { var, field: used < names.len() })
+    }
+
+    fn datum_at(&self, at: usize) -> Option<Datum> {
+        self.datum(&self.name_at(at)?)
+    }
+
+    fn variable(&self, d: Datum) -> &Variable {
+        self.ns.var(d.var)
+    }
+
+    /// Not a field of a record, but the record.
+    fn is_row(&self, d: Datum) -> bool {
+        !d.field && self.variable(d).ty.record
+    }
+
+    /// PG `current_token_is_not_variable`.
+    fn not_a_variable(&self) -> PlParseError {
+        let (Some(t), Some(names)) = (self.peek(), self.name_at(self.pos)) else { return self.syntax_here() };
+        if names.len() == 1 && t.kind == TokKind::Word && UNRESERVED.contains(&t.text.as_str()) {
+            return self.syntax_here();
+        }
+        self.error_at(SqlState::SYNTAX_ERROR, format!("\"{}\" is not a known variable", names.join(".")), t.start)
+    }
+
+    fn error_at(&self, state: SqlState, message: impl Into<String>, offset: usize) -> PlParseError {
+        perr(PgError::new(state, message.into()), Some(offset))
+    }
+
+    /// The variable or record field at the current token, which `INTO`, `FOR`, ... assign to.
+    fn read_variable(&mut self) -> PResult<(PlTarget, Datum)> {
+        let names = self.name_at(self.pos);
+        let Some((name, d)) = names.and_then(|n| self.datum(&n).map(|d| (n, d))) else {
+            return Err(self.not_a_variable());
+        };
+        let start = self.toks[self.pos].start;
+        self.pos += 2 * name.len() - 1;
+        let text = self.src[start..self.toks[self.pos - 1].end].to_string();
+        Ok((PlTarget { name, subscripts: Vec::new(), text, offset: start }, d))
+    }
+
+    fn check_assignable(&self, d: Datum, offset: usize) -> PResult<()> {
+        let v = self.variable(d);
+        if v.constant {
+            let message = format!("variable \"{}\" is declared CONSTANT", v.name);
+            return Err(self.error_at(ERROR_IN_ASSIGNMENT, message, offset));
+        }
+        Ok(())
+    }
+
+    /// The variables after a first scalar one that are assigned with it.
+    fn read_scalar_list(&mut self, first: PlTarget, d: Datum) -> PResult<Vec<PlTarget>> {
+        self.check_assignable(d, first.offset)?;
+        let mut targets = vec![first];
+        while self.at_op(",") {
+            self.pos += 1;
+            let (target, d) = self.read_variable()?;
+            self.check_assignable(d, target.offset)?;
+            if self.is_row(d) {
+                let message = format!("\"{}\" is not a scalar variable", target.name.join("."));
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, target.offset));
+            }
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+
+    /// The simple cursor variable of OPEN, FETCH, MOVE and CLOSE.
+    fn read_cursor(&mut self) -> PResult<(String, usize)> {
+        let (target, d) = self.read_variable()?;
+        if d.field || self.is_row(d) || self.at_op("[") {
+            let message = "cursor variable must be a simple variable";
+            return Err(self.error_at(SqlState::DATATYPE_MISMATCH, message, target.offset));
+        }
+        let v = self.variable(d);
+        if v.ty.oid != oids::REFCURSOR {
+            let message = format!("variable \"{}\" must be of type cursor or refcursor", v.name);
+            return Err(self.error_at(SqlState::DATATYPE_MISMATCH, message, target.offset));
+        }
+        Ok((target.name.join("."), d.var))
+    }
+
+    /// The arguments of a bound cursor up to `until` (consumed), without the parentheses (PG
+    /// `read_cursor_args`).
+    fn read_cursor_args(&mut self, cursor: usize, until: &str) -> PResult<Option<PlSql>> {
+        let v = self.ns.var(cursor);
+        let (name, params) = (v.name.clone(), v.cursor.clone().unwrap_or_default());
+        let at_until = |p: &Self| p.at_op(until) || p.at_word(until);
+        let here = self.peek().map_or(self.eof_offset(), |t| t.start);
+        if params.is_empty() {
+            if self.at_op("(") {
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, format!("cursor \"{name}\" has no arguments"), here));
+            }
+            if !at_until(self) {
+                return Err(self.syntax_here());
+            }
+            self.pos += 1;
+            return Ok(None);
+        }
+        if !self.at_op("(") {
+            return Err(self.error_at(SqlState::SYNTAX_ERROR, format!("cursor \"{name}\" has arguments"), here));
+        }
+        self.pos += 1;
+        let first = self.pos;
+        let mut given = vec![false; params.len()];
+        for n in 0..params.len() {
+            let mut param = n;
+            let at = self.peek().map_or(self.eof_offset(), |t| t.start);
+            let named = self.peek_at(1).is_some_and(|t| t.is_op(":=") || t.is_op("=>"));
+            if let Some(t) = self.peek().filter(|t| named && Self::is_name(t)).cloned() {
+                param = match params.iter().position(|p| *p == t.text) {
+                    Some(i) => i,
+                    None => {
+                        let message = format!("cursor \"{name}\" has no argument named \"{}\"", t.text);
+                        return Err(self.error_at(SqlState::SYNTAX_ERROR, message, t.start));
+                    }
+                };
+                self.pos += 2;
+            }
+            if std::mem::replace(&mut given[param], true) {
+                let message =
+                    format!("value for parameter \"{}\" of cursor \"{name}\" specified more than once", params[param]);
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, at));
+            }
+            let (_, end) = self.read_expr(&[",", ")"], ",\" or \")")?;
+            let last = n + 1 == params.len();
+            if end.is_op(")") != last {
+                let count = if last { "too many" } else { "not enough" };
+                let message = format!("{count} arguments for cursor \"{name}\"");
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, end.start));
+            }
+        }
+        if !at_until(self) {
+            return Err(self.syntax_here());
+        }
+        let (start, end) = (self.toks[first].start, self.toks[self.pos - 2].end);
+        self.pos += 1;
+        Ok(Some(PlSql { text: self.src[start..end].to_string(), offset: start }))
     }
 
     fn parse_stmts(&mut self) -> PResult<Vec<PlStmt>> {
@@ -553,6 +944,7 @@ impl<'a> Parser<'a> {
         let start = self.peek().map(|t| t.start).unwrap_or(0);
         let mut s = self.parse_stmt_inner()?;
         s.offset = start;
+        self.line_read = s.line;
         Ok(s)
     }
 
@@ -569,7 +961,7 @@ impl<'a> Parser<'a> {
             let nline = nt.as_ref().map(|t| t.line).unwrap_or(line);
             return match nt {
                 Some(n) if n.is_word("begin") || n.is_word("declare") => {
-                    let b = self.parse_block(label, false)?;
+                    let b = self.parse_block(label)?;
                     self.expect_semi()?;
                     Ok(PlStmt { kind: PlStmtKind::Block(b), line: nline, offset: 0 })
                 }
@@ -584,21 +976,26 @@ impl<'a> Parser<'a> {
         if t.is_op(";") {
             return Err(self.syntax_here());
         }
-        if !t.is_ident() {
+        if !t.is_ident() && t.kind != TokKind::Param {
             return Err(self.syntax_here());
         }
-        // Assignment: target := expr / target = expr.
-        if t.kind == TokKind::QuotedIdent || !matches!(t.text.as_str(), "begin" | "declare") {
-            if let Some(stmt) = self.try_assignment()? {
-                return mk(stmt);
-            }
+        if let Some(stmt) = self.try_assignment()? {
+            return mk(stmt);
+        }
+        self.check_statement_word()?;
+        let recorded_first = match t.text.as_str() {
+            "return" => !self.peek_at(1).is_some_and(|n| n.is_word("next") || n.is_word("query")),
+            word => matches!(word, "raise" | "perform" | "call" | "do" | "assert" | "execute" | "exit" | "continue"),
+        };
+        if recorded_first && t.kind == TokKind::Word {
+            self.line_read = line;
         }
         if t.kind == TokKind::QuotedIdent {
             return self.parse_sql_stmt();
         }
         match t.text.as_str() {
             "begin" | "declare" => {
-                let b = self.parse_block(None, false)?;
+                let b = self.parse_block(None)?;
                 self.expect_semi()?;
                 mk(PlStmtKind::Block(b))
             }
@@ -609,39 +1006,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let is_continue = t.text == "continue";
                 let mut label = None;
-                if let Some(l) = self.peek().cloned() {
-                    if l.is_ident() && !l.is_word("when") {
-                        self.pos += 1;
-                        label = Some(l.text);
-                    }
-                }
-                let word = if is_continue { "CONTINUE" } else { "EXIT" };
-                match &label {
-                    Some(l) => match self.scopes.iter().rev().find(|(sl, _)| sl.as_deref() == Some(l.as_str())) {
-                        None => {
-                            return Err(perr(
-                                PgError::new(
-                                    SqlState::SYNTAX_ERROR,
-                                    format!("there is no label \"{l}\" attached to any block or loop enclosing this statement"),
-                                ),
-                                Some(t.start),
-                            ))
-                        }
-                        Some((_, false)) if is_continue => {
-                            return Err(perr(
-                                PgError::new(SqlState::SYNTAX_ERROR, format!("block label \"{l}\" cannot be used in CONTINUE")),
-                                Some(t.start),
-                            ))
-                        }
-                        Some(_) => {}
-                    },
-                    None if !self.scopes.iter().any(|(_, is_loop)| *is_loop) => {
-                        return Err(perr(
-                            PgError::new(SqlState::SYNTAX_ERROR, format!("{word} cannot be used outside a loop, unless it has a label")),
-                            Some(t.start),
-                        ))
-                    }
-                    None => {}
+                let mut label_at = t.start;
+                if let Some(l) = self.peek().filter(|l| Self::is_name(l)).cloned() {
+                    self.pos += 1;
+                    label_at = l.start;
+                    label = Some(l.text);
                 }
                 let mut cond = None;
                 if self.at_word("when") {
@@ -649,6 +1018,29 @@ impl<'a> Parser<'a> {
                     cond = Some(self.read_expr(&[";"], ";")?.0);
                 } else {
                     self.expect_semi()?;
+                }
+                match &label {
+                    Some(l) => match self.ns.label(l) {
+                        None => {
+                            let message =
+                                format!("there is no label \"{l}\" attached to any block or loop enclosing this statement");
+                            return Err(self.error_at(SqlState::SYNTAX_ERROR, message, label_at));
+                        }
+                        Some(kind) if is_continue && kind != LabelKind::Loop => {
+                            let message = format!("block label \"{l}\" cannot be used in CONTINUE");
+                            return Err(self.error_at(SqlState::SYNTAX_ERROR, message, label_at));
+                        }
+                        Some(_) => {}
+                    },
+                    None if !self.ns.in_loop() => {
+                        let message = if is_continue {
+                            "CONTINUE cannot be used outside a loop"
+                        } else {
+                            "EXIT cannot be used outside a loop, unless it has a label"
+                        };
+                        return Err(self.error_at(SqlState::SYNTAX_ERROR, message, t.start));
+                    }
+                    None => {}
                 }
                 mk(PlStmtKind::Exit { is_continue, label, cond })
             }
@@ -662,8 +1054,16 @@ impl<'a> Parser<'a> {
             }
             "perform" => {
                 self.pos += 1;
-                let q = self.read_until_semi("missing SQL statement")?;
-                mk(PlStmtKind::Perform { query: q })
+                // PG reads the statement with PERFORM, which stands for SELECT: it may have nothing after it.
+                let at = self.peek().map_or(self.eof_offset(), |t| t.start);
+                let query = if self.at_op(";") {
+                    self.pos += 1;
+                    PlSql { text: String::new(), offset: at }
+                } else {
+                    self.read_construct(&[";"], ";", false)?.0
+                };
+                self.check_sql("SELECT ", &query)?;
+                mk(PlStmtKind::Perform { query })
             }
             "execute" => {
                 self.pos += 1;
@@ -707,9 +1107,9 @@ impl<'a> Parser<'a> {
             "fetch" | "move" => self.parse_fetch(t.text == "move"),
             "close" => {
                 self.pos += 1;
-                let c = self.next().filter(|c| c.is_ident()).ok_or_else(|| self.syntax_here())?;
+                let (cursor, _) = self.read_cursor()?;
                 self.expect_semi()?;
-                mk(PlStmtKind::Close { cursor: c.text })
+                mk(PlStmtKind::Close { cursor })
             }
             "null" => {
                 self.pos += 1;
@@ -732,15 +1132,46 @@ impl<'a> Parser<'a> {
                 self.expect_semi()?;
                 if t.text == "commit" { mk(PlStmtKind::Commit { chain }) } else { mk(PlStmtKind::Rollback { chain }) }
             }
+            "call" | "do" => {
+                let sql = self.read_statement()?;
+                mk(PlStmtKind::ExecSql { sql, into: None, first_word: t.text.clone() })
+            }
             _ => self.parse_sql_stmt(),
         }
+    }
+
+    /// The statement at the current token is neither an assignment nor one of PL/pgSQL's own: whether it
+    /// starts like a SQL statement (PG `stmt_execsql`).
+    fn check_statement_word(&self) -> PResult<()> {
+        const STATEMENTS: &[&str] = &[
+            "assert", "call", "close", "commit", "continue", "do", "exit", "fetch", "get", "import", "insert", "merge",
+            "move", "open", "perform", "raise", "return", "rollback",
+        ];
+        const RESERVED_STATEMENTS: &[&str] = &["begin", "case", "declare", "execute", "for", "foreach", "if", "loop", "null", "while"];
+        let Some(t) = self.peek() else { return Err(self.syntax_here()) };
+        let word = t.text.as_str();
+        if t.kind == TokKind::Word && RESERVED.contains(&word) {
+            return if RESERVED_STATEMENTS.contains(&word) { Ok(()) } else { Err(self.syntax_here()) };
+        }
+        let names = self.name_at(self.pos).unwrap_or_default();
+        if names.len() == 1 && t.kind == TokKind::Word && UNRESERVED.contains(&word) {
+            return if STATEMENTS.contains(&word) { Ok(()) } else { Err(self.syntax_here()) };
+        }
+        let after = self.peek_at((2 * names.len()).saturating_sub(1));
+        let assigned = after.is_some_and(|a| {
+            a.is_op("=") || a.is_op(":=") || a.is_op("[") || (names.len() == 1 && a.is_op("."))
+        });
+        if assigned && self.datum(&names).is_none() {
+            return Err(self.not_a_variable());
+        }
+        Ok(())
     }
 
     /// `target [.field|[sub]]* {:= | =} expr ;` when the statement has that shape.
     fn try_assignment(&mut self) -> PResult<Option<PlStmtKind>> {
         let save = self.pos;
         let Some(first) = self.peek().cloned() else { return Ok(None) };
-        if first.kind == TokKind::Word && RESERVED.contains(&first.text.as_str()) {
+        if !(Self::is_name(&first) || first.kind == TokKind::Param) {
             return Ok(None);
         }
         // Look ahead for the shape without consuming.
@@ -776,6 +1207,8 @@ impl<'a> Parser<'a> {
                 _ => return Ok(None),
             }
         }
+        let Some(d) = self.datum_at(save) else { return Ok(None) };
+        self.check_assignable(d, first.start)?;
         let target = self.read_target()?;
         if !(self.at_op(":=") || self.at_op("=")) {
             self.pos = save;
@@ -790,7 +1223,7 @@ impl<'a> Parser<'a> {
 
     /// `name[.name]*[subscripts]*`.
     fn read_target(&mut self) -> PResult<PlTarget> {
-        let first = self.next().filter(|t| t.is_ident()).ok_or_else(|| self.syntax_here())?;
+        let first = self.next().ok_or_else(|| self.syntax_here())?;
         let mut name = vec![first.text.clone()];
         let mut end = first.end;
         let mut subscripts = Vec::new();
@@ -804,7 +1237,9 @@ impl<'a> Parser<'a> {
             }
             if self.at_op("[") {
                 self.pos += 1;
-                let (e, term) = self.read_expr(&["]"], "]")?;
+                // An index, or the bounds of a slice.
+                let (e, term) = self.read_construct(&["]"], "]", false)?;
+                self.check_sql_in("SELECT v[", &e, "]")?;
                 end = term.end;
                 subscripts.push(e);
                 continue;
@@ -821,12 +1256,17 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             strict = true;
         }
-        let mut targets = vec![self.read_target()?];
-        while self.at_op(",") {
-            self.pos += 1;
-            targets.push(self.read_target()?);
+        // A row or record is the only target, or none of them.
+        let (first, d) = self.read_variable()?;
+        if !self.is_row(d) {
+            return Ok((strict, self.read_scalar_list(first, d)?));
         }
-        Ok((strict, targets))
+        self.check_assignable(d, first.offset)?;
+        if let Some(comma) = self.peek().filter(|t| t.is_op(",")) {
+            let message = "record variable cannot be part of multiple-item INTO list";
+            return Err(self.error_at(SqlState::SYNTAX_ERROR, message, comma.start));
+        }
+        Ok((strict, vec![first]))
     }
 
     /// A SQL statement up to `;`, with a PL/pgSQL INTO clause cut out (replaced by spaces).
@@ -899,8 +1339,9 @@ impl<'a> Parser<'a> {
             }
             None => text.push_str(&self.src[start..semi.start]),
         }
-        let text = text.trim_end().to_string();
-        Ok(PlStmt { kind: PlStmtKind::ExecSql { sql: PlSql { text, offset: start }, into, first_word }, line, offset: 0 })
+        let sql = PlSql { text: text.trim_end().to_string(), offset: start };
+        self.check_sql("", &sql)?;
+        Ok(PlStmt { kind: PlStmtKind::ExecSql { sql, into, first_word }, line, offset: 0 })
     }
 
     fn parse_if(&mut self) -> PResult<PlStmt> {
@@ -961,14 +1402,15 @@ impl<'a> Parser<'a> {
     fn end_loop(&mut self, label: &Option<String>) -> PResult<()> {
         self.expect_word("end")?;
         self.expect_word("loop")?;
-        self.check_end_label(label)?;
-        self.expect_semi()
+        let end = self.read_end_label();
+        self.expect_semi()?;
+        Self::match_end_label(label, end)
     }
 
     fn parse_stmt_with_label(&mut self, label: Option<String>) -> PResult<PlStmt> {
-        self.scopes.push((label.clone(), true));
+        self.ns.push(label.clone(), LabelKind::Loop);
         let r = self.parse_stmt_with_label_inner(label);
-        self.scopes.pop();
+        self.ns.pop();
         r
     }
 
@@ -990,11 +1432,7 @@ impl<'a> Parser<'a> {
             }
             "for" => self.parse_for(label, line),
             "foreach" => {
-                let mut targets = vec![self.read_target()?];
-                while self.at_op(",") {
-                    self.pos += 1;
-                    targets.push(self.read_target()?);
-                }
+                let loop_var = self.read_loop_variable()?;
                 let mut slice = 0u32;
                 if self.at_word("slice") {
                     self.pos += 1;
@@ -1009,18 +1447,51 @@ impl<'a> Parser<'a> {
                 let array = self.read_expr(&["loop"], "LOOP")?.0;
                 let body = self.parse_stmts()?;
                 self.end_loop(&label)?;
+                let Some(d) = loop_var.datum else {
+                    let message = "loop variable of FOREACH must be a known variable or list of variables";
+                    return Err(self.error_at(SqlState::SYNTAX_ERROR, message, loop_var.offset));
+                };
+                self.check_assignable(d, loop_var.offset)?;
+                let targets = loop_var.targets;
                 Ok(PlStmt { kind: PlStmtKind::Foreach { label, targets, slice, array, body }, line, offset: 0 })
             }
             _ => Err(self.syntax_at(t.start, Some(&t))),
         }
     }
 
-    fn parse_for(&mut self, label: Option<String>, line: u32) -> PResult<PlStmt> {
-        let mut targets = vec![self.read_target()?];
-        while self.at_op(",") {
-            self.pos += 1;
-            targets.push(self.read_target()?);
+    /// PG `for_variable`: a variable, a list of scalar ones, or a new name.
+    fn read_loop_variable(&mut self) -> PResult<LoopVariable> {
+        let at = self.peek().map_or(self.eof_offset(), |t| t.start);
+        self.line_read = self.line();
+        let names = self.name_at(self.pos);
+        if let Some(d) = names.as_ref().and_then(|n| self.datum(n)) {
+            let (first, _) = self.read_variable()?;
+            let name = first.name.join(".");
+            let targets = if self.at_op(",") && !self.is_row(d) { self.read_scalar_list(first, d)? } else { vec![first] };
+            return Ok(LoopVariable { name, targets, datum: Some(d), offset: at });
         }
+        let keyword = self.peek().is_some_and(|t| t.kind == TokKind::Word && UNRESERVED.contains(&t.text.as_str()));
+        match names.as_deref() {
+            Some([name]) if !keyword && !self.peek_at(1).is_some_and(|t| t.is_op(",")) => {
+                self.pos += 1;
+                Ok(LoopVariable { name: name.clone(), targets: Vec::new(), datum: None, offset: at })
+            }
+            _ => Err(self.not_a_variable()),
+        }
+    }
+
+    /// The variables a loop over rows assigns to.
+    fn row_loop_targets(&self, v: LoopVariable, unknown: SqlState) -> PResult<Vec<PlTarget>> {
+        let Some(d) = v.datum else {
+            let message = "loop variable of loop over rows must be a record variable or list of scalar variables";
+            return Err(self.error_at(unknown, message, v.offset));
+        };
+        self.check_assignable(d, v.offset)?;
+        Ok(v.targets)
+    }
+
+    fn parse_for(&mut self, label: Option<String>, line: u32) -> PResult<PlStmt> {
+        let loop_var = self.read_loop_variable()?;
         self.expect_word("in")?;
         // FOR ... IN EXECUTE
         if self.at_word("execute") {
@@ -1037,36 +1508,32 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            let targets = self.row_loop_targets(loop_var, SqlState::DATATYPE_MISMATCH)?;
             let body = self.parse_stmts()?;
             self.end_loop(&label)?;
             return Ok(PlStmt { kind: PlStmtKind::ForQuery { label, targets, query: PlQuery::Execute { query, using }, body }, line, offset: 0 });
         }
         // FOR r IN cursor_name [(args)] LOOP
-        if let Some(c) = self.peek().cloned() {
-            let is_cursor = c.is_ident() && self.cursors.iter().any(|s| s.contains(&c.text));
-            let follows = self.peek_at(1).is_some_and(|n| n.is_word("loop") || n.is_op("("));
-            if is_cursor && follows {
-                self.pos += 1;
-                let mut args = None;
-                if self.at_op("(") {
-                    let open = self.next().ok_or_else(|| self.syntax_here())?;
-                    let (a, _) = self.read_expr(&[")"], ")")?;
-                    let _ = open;
-                    args = Some(a);
-                }
-                self.expect_word("loop")?;
-                if targets.len() != 1 {
-                    return Err(perr(
-                        PgError::new(SqlState::SYNTAX_ERROR, "cursor FOR loop must have only one target variable"),
-                        Some(targets[1].offset),
-                    ));
-                }
-                let target = targets[0].name.join(".");
-                let body = self.parse_stmts()?;
-                self.end_loop(&label)?;
-                return Ok(PlStmt { kind: PlStmtKind::ForCursor { label, target, cursor: c.text, args, body }, line, offset: 0 });
+        if let Some(d) = self.datum_at(self.pos).filter(|d| !d.field && self.variable(*d).ty.oid == oids::REFCURSOR) {
+            let at = self.toks[self.pos].start;
+            let (cursor, _) = self.read_variable()?;
+            if loop_var.targets.len() > 1 {
+                let message = "cursor FOR loop must have only one target variable";
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, loop_var.offset));
             }
+            if self.variable(d).cursor.is_none() {
+                let message = "cursor FOR loop must use a bound cursor variable";
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, at));
+            }
+            let args = self.read_cursor_args(d.var, "loop")?;
+            let target = loop_var.name;
+            self.ns.add(&target, VarType { oid: oids::RECORD, record: true });
+            let body = self.parse_stmts()?;
+            self.end_loop(&label)?;
+            let cursor = cursor.name.join(".");
+            return Ok(PlStmt { kind: PlStmtKind::ForCursor { label, target, cursor, args, body }, line, offset: 0 });
         }
+        let first_at = self.peek().map_or(self.eof_offset(), |t| t.start);
         let mut reverse = false;
         if self.at_word("reverse") {
             self.pos += 1;
@@ -1090,24 +1557,35 @@ impl<'a> Parser<'a> {
             k += 1;
         }
         if dotdot.is_some() {
-            if targets.len() != 1 {
-                return Err(perr(
-                    PgError::new(SqlState::SYNTAX_ERROR, "integer FOR loop must have only one target variable"),
-                    Some(targets[0].offset),
-                ));
-            }
             let (lower, _) = self.read_expr(&[".."], "..")?;
             let (upper, term) = self.read_expr(&["loop", "by"], "LOOP")?;
             let step = if term.is_word("by") { Some(self.read_expr(&["loop"], "LOOP")?.0) } else { None };
+            if loop_var.targets.len() > 1 {
+                let message = "integer FOR loop must have only one target variable";
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, loop_var.offset));
+            }
+            let var = loop_var.name;
+            self.ns.add(&var, VarType { oid: oids::INT4, record: false });
             let body = self.parse_stmts()?;
             self.end_loop(&label)?;
-            let var = targets[0].name.join(".");
             return Ok(PlStmt { kind: PlStmtKind::ForInt { label, var, reverse, lower, upper, step, body }, line, offset: 0 });
         }
+        // PG reads the text before it knows that it is no expression.
+        let start_pos = self.pos;
+        let (query, _) = self.read_construct(&["loop"], "LOOP", false).map_err(|mut e| {
+            if e.error.message.ends_with("at end of SQL statement") {
+                e.error.message = "missing \"LOOP\" at end of SQL expression".to_string();
+            } else if self.pos == start_pos + 1 && e.error.message.starts_with("missing SQL statement") {
+                e.error.message = e.error.message.replacen("SQL statement", "expression", 1);
+            }
+            e
+        })?;
         if reverse {
-            return Err(self.nopos(PgError::new(SqlState::SYNTAX_ERROR, "cannot specify REVERSE in query FOR loop")));
+            let message = "cannot specify REVERSE in query FOR loop";
+            return Err(self.error_at(SqlState::SYNTAX_ERROR, message, first_at));
         }
-        let (query, _) = self.read_construct(&["loop"], "LOOP", false)?;
+        self.check_sql("", &query)?;
+        let targets = self.row_loop_targets(loop_var, SqlState::SYNTAX_ERROR)?;
         let body = self.parse_stmts()?;
         self.end_loop(&label)?;
         Ok(PlStmt { kind: PlStmtKind::ForQuery { label, targets, query: PlQuery::Static(query), body }, line, offset: 0 })
@@ -1115,22 +1593,27 @@ impl<'a> Parser<'a> {
 
     fn parse_return(&mut self) -> PResult<PlStmt> {
         let line = self.line();
+        let at = self.peek().map_or(self.eof_offset(), |t| t.start);
         self.pos += 1;
-        if self.at_op(";") {
-            self.pos += 1;
-            return Ok(PlStmt { kind: PlStmtKind::Return { expr: None }, line, offset: 0 });
-        }
+        let mk = |kind| Ok(PlStmt { kind, line, offset: 0 });
+        let shape = self.shape;
+        let set_only = |p: &Self, what: &str| {
+            let message = format!("cannot use {what} in a non-SETOF function");
+            if shape.set { Ok(()) } else { Err(p.error_at(SqlState::DATATYPE_MISMATCH, message, at)) }
+        };
         if self.at_word("next") {
             self.pos += 1;
-            if self.at_op(";") {
-                self.pos += 1;
-                return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: None }, line, offset: 0 });
+            set_only(self, "RETURN NEXT")?;
+            if shape.out {
+                self.no_parameter(SqlState::DATATYPE_MISMATCH, "RETURN NEXT cannot have a parameter in function with OUT parameters")?;
+                return mk(PlStmtKind::ReturnNext { expr: None });
             }
             let e = self.read_expr(&[";"], ";")?.0;
-            return Ok(PlStmt { kind: PlStmtKind::ReturnNext { expr: Some(e) }, line, offset: 0 });
+            return mk(PlStmtKind::ReturnNext { expr: Some(e) });
         }
         if self.at_word("query") {
             self.pos += 1;
+            set_only(self, "RETURN QUERY")?;
             if self.at_word("execute") {
                 self.pos += 1;
                 let (query, term) = self.read_expr(&["using", ";"], "USING or ;")?;
@@ -1145,13 +1628,43 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Execute { query, using } }, line, offset: 0 });
+                return mk(PlStmtKind::ReturnQuery { query: PlQuery::Execute { query, using } });
             }
-            let q = self.read_until_semi("missing SQL statement")?;
-            return Ok(PlStmt { kind: PlStmtKind::ReturnQuery { query: PlQuery::Static(q) }, line, offset: 0 });
+            let q = self.read_statement()?;
+            return mk(PlStmtKind::ReturnQuery { query: PlQuery::Static(q) });
+        }
+        let refused = if shape.set {
+            Some((SqlState::DATATYPE_MISMATCH, "RETURN cannot have a parameter in function returning set"))
+        } else if shape.void && shape.procedure {
+            Some((SqlState::SYNTAX_ERROR, "RETURN cannot have a parameter in a procedure"))
+        } else if shape.void {
+            Some((SqlState::DATATYPE_MISMATCH, "RETURN cannot have a parameter in function returning void"))
+        } else if shape.out {
+            Some((SqlState::DATATYPE_MISMATCH, "RETURN cannot have a parameter in function with OUT parameters"))
+        } else {
+            None
+        };
+        if let Some((state, message)) = refused {
+            self.no_parameter(state, message).map_err(|mut e| {
+                if shape.set {
+                    e.error.hint = Some("Use RETURN NEXT or RETURN QUERY.".to_string());
+                }
+                e
+            })?;
+            return mk(PlStmtKind::Return { expr: None });
         }
         let e = self.read_expr(&[";"], ";")?.0;
-        Ok(PlStmt { kind: PlStmtKind::Return { expr: Some(e) }, line, offset: 0 })
+        mk(PlStmtKind::Return { expr: Some(e) })
+    }
+
+    /// The `;` that must follow a RETURN without a value.
+    fn no_parameter(&mut self, state: SqlState, message: &str) -> PResult<()> {
+        if !self.at_op(";") {
+            let at = self.peek().map_or(self.eof_offset(), |t| t.start);
+            return Err(self.error_at(state, message, at));
+        }
+        self.pos += 1;
+        Ok(())
     }
 
     fn parse_raise(&mut self) -> PResult<PlStmt> {
@@ -1281,6 +1794,7 @@ impl<'a> Parser<'a> {
 
     fn parse_getdiag(&mut self) -> PResult<PlStmt> {
         let line = self.line();
+        let at = self.peek().map_or(self.eof_offset(), |t| t.start);
         self.pos += 1;
         let mut stacked = false;
         if self.at_word("current") {
@@ -1291,8 +1805,14 @@ impl<'a> Parser<'a> {
         }
         self.expect_word("diagnostics")?;
         let mut items = Vec::new();
+        let mut misplaced = None;
         loop {
-            let target = self.read_target()?;
+            let (target, d) = self.read_variable()?;
+            if self.is_row(d) || self.at_op("[") {
+                let message = format!("\"{}\" is not a scalar variable", target.name.join("."));
+                return Err(self.error_at(SqlState::SYNTAX_ERROR, message, target.offset));
+            }
+            self.check_assignable(d, target.offset)?;
             if !(self.at_op("=") || self.at_op(":=")) {
                 return Err(self.syntax_here());
             }
@@ -1315,23 +1835,8 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.msg_at_tok("unrecognized GET DIAGNOSTICS item", &it)),
             };
             let stacked_only = !matches!(item, DiagItem::RowCount | DiagItem::PgContext | DiagItem::PgRoutineOid);
-            if stacked && !stacked_only {
-                return Err(perr(
-                    PgError::new(
-                        SqlState::SYNTAX_ERROR,
-                        format!("diagnostics item {} is not allowed in GET STACKED DIAGNOSTICS", it.text.to_uppercase()),
-                    ),
-                    Some(it.start),
-                ));
-            }
-            if !stacked && stacked_only {
-                return Err(perr(
-                    PgError::new(
-                        SqlState::SYNTAX_ERROR,
-                        format!("diagnostics item {} is not allowed in GET CURRENT DIAGNOSTICS", it.text.to_uppercase()),
-                    ),
-                    Some(it.start),
-                ));
+            if stacked != stacked_only && misplaced.is_none() {
+                misplaced = Some(it.text.to_uppercase());
             }
             items.push((target, item));
             if self.at_op(",") {
@@ -1341,17 +1846,30 @@ impl<'a> Parser<'a> {
             self.expect_semi()?;
             break;
         }
+        if let Some(item) = misplaced {
+            let area = if stacked { "STACKED" } else { "CURRENT" };
+            let message = format!("diagnostics item {item} is not allowed in GET {area} DIAGNOSTICS");
+            return Err(self.error_at(SqlState::SYNTAX_ERROR, message, at));
+        }
         Ok(PlStmt { kind: PlStmtKind::GetDiag { stacked, items }, line, offset: 0 })
     }
 
     fn parse_open(&mut self) -> PResult<PlStmt> {
         let line = self.line();
         self.pos += 1;
-        let c = self.next().filter(is_cursor_name_tok).ok_or_else(|| self.syntax_here())?;
+        let (cursor, var) = self.read_cursor()?;
+        if self.ns.var(var).cursor.is_some() {
+            let args = self.read_cursor_args(var, ";")?;
+            return Ok(PlStmt { kind: PlStmtKind::Open { cursor, scroll: None, query: None, args }, line, offset: 0 });
+        }
         let mut scroll = None;
-        if self.at_word("no") && self.peek_at(1).is_some_and(|t| t.is_word("scroll")) {
-            self.pos += 2;
-            scroll = Some(false);
+        if self.at_word("no") {
+            self.pos += 1;
+            // PG also takes NO alone, which then means nothing.
+            if self.at_word("scroll") {
+                self.pos += 1;
+                scroll = Some(false);
+            }
         } else if self.at_word("scroll") {
             self.pos += 1;
             scroll = Some(true);
@@ -1373,34 +1891,26 @@ impl<'a> Parser<'a> {
                     }
                 }
                 return Ok(PlStmt {
-                    kind: PlStmtKind::Open { cursor: c.text, scroll, query: Some(PlQuery::Execute { query, using }), args: None },
+                    kind: PlStmtKind::Open { cursor, scroll, query: Some(PlQuery::Execute { query, using }), args: None },
                     line,
                     offset: 0,
                 });
             }
-            let q = self.read_until_semi("missing SQL statement")?;
-            return Ok(PlStmt { kind: PlStmtKind::Open { cursor: c.text, scroll, query: Some(PlQuery::Static(q)), args: None }, line, offset: 0 });
+            let q = self.read_statement()?;
+            return Ok(PlStmt { kind: PlStmtKind::Open { cursor, scroll, query: Some(PlQuery::Static(q)), args: None }, line, offset: 0 });
         }
-        if scroll.is_some() {
-            return Err(self.msg_here("syntax error, expected \"FOR\""));
-        }
-        let mut args = None;
-        if self.at_op("(") {
-            self.pos += 1;
-            let (a, _) = self.read_expr(&[")"], ")")?;
-            args = Some(a);
-        }
-        self.expect_semi()?;
-        Ok(PlStmt { kind: PlStmtKind::Open { cursor: c.text, scroll: None, query: None, args }, line, offset: 0 })
+        Err(self.msg_here("syntax error, expected \"FOR\""))
     }
 
     fn parse_fetch(&mut self, is_move: bool) -> PResult<PlStmt> {
         let line = self.line();
+        let at = self.peek().map_or(self.eof_offset(), |t| t.start);
         self.pos += 1;
         // Direction (everything through FROM/IN), PG read_fetch_direction.
         let mut direction = FetchDirection::Next;
         let t = self.peek().cloned().ok_or_else(|| self.msg_here("unexpected end of function definition"))?;
         let mut check_from = true;
+        let mut many = false;
         let word = if t.kind == TokKind::Word { t.text.as_str() } else { "" };
         let read_count = |p: &mut Parser| -> PResult<PlSql> { Ok(p.read_expr(&["from", "in"], "FROM or IN")?.0) };
         match word {
@@ -1432,63 +1942,72 @@ impl<'a> Parser<'a> {
             "all" => {
                 self.pos += 1;
                 direction = FetchDirection::ForwardAll;
+                many = true;
             }
             "forward" | "backward" => {
                 self.pos += 1;
                 let fwd = word == "forward";
-                let nt = self.peek().cloned();
-                if nt.as_ref().is_some_and(|n| n.is_word("all")) {
+                if self.at_word("all") {
                     self.pos += 1;
                     direction = if fwd { FetchDirection::ForwardAll } else { FetchDirection::BackwardAll };
-                } else if nt.as_ref().is_some_and(|n| n.is_word("from") || n.is_word("in")) {
-                    direction = if fwd { FetchDirection::Forward(None) } else { FetchDirection::Backward(None) };
-                } else if nt.as_ref().is_some_and(|n| n.is_ident() && self.peek_at(1).is_some_and(|x| x.is_word("into") || x.is_op(";"))) {
-                    // `FORWARD cursor INTO ...`: no count.
+                    many = true;
+                } else if self.at_word("from") || self.at_word("in") {
+                    self.pos += 1;
                     direction = if fwd { FetchDirection::Forward(None) } else { FetchDirection::Backward(None) };
                     check_from = false;
                 } else {
                     let n = read_count(self)?;
                     direction = if fwd { FetchDirection::Forward(Some(n)) } else { FetchDirection::Backward(Some(n)) };
+                    many = true;
                     check_from = false;
                 }
             }
             "from" | "in" => {
-                check_from = false;
                 self.pos += 1;
+                check_from = false;
             }
+            // A variable is the cursor; anything else counts rows.
+            _ if self.datum_at(self.pos).is_some() => check_from = false,
             _ => {
-                // No direction: the token is the cursor name.
+                direction = FetchDirection::Forward(Some(read_count(self)?));
+                many = true;
                 check_from = false;
             }
         }
         if check_from {
-            if self.at_word("from") || self.at_word("in") {
-                self.pos += 1;
-            } else if !(word == "next" || word == "prior" || word == "first" || word == "last" || word == "all") {
+            if !(self.at_word("from") || self.at_word("in")) {
                 return Err(self.msg_here("expected FROM or IN"));
             }
+            self.pos += 1;
         }
-        let c = self.next().filter(is_cursor_name_tok).ok_or_else(|| self.syntax_here())?;
+        let (cursor, _) = self.read_cursor()?;
         let mut targets = Vec::new();
         if !is_move {
-            if matches!(direction, FetchDirection::ForwardAll | FetchDirection::BackwardAll)
-                || matches!(&direction, FetchDirection::Forward(Some(_)) | FetchDirection::Backward(Some(_)))
-                    && !matches!(&direction, FetchDirection::Forward(Some(s)) | FetchDirection::Backward(Some(s)) if s.text.trim() == "1")
-            {
-                return Err(perr(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "FETCH statement cannot return multiple rows"), Some(t.start)));
-            }
             self.expect_word("into")?;
-            let (_, ts) = self.read_into_targets()?;
-            targets = ts;
+            if self.at_word("strict") {
+                return Err(self.syntax_here());
+            }
+            targets = self.read_into_targets()?.1;
         }
         self.expect_semi()?;
-        Ok(PlStmt { kind: PlStmtKind::Fetch { cursor: c.text, direction, targets, is_move }, line, offset: 0 })
+        if many && !is_move {
+            return Err(self.error_at(SqlState::FEATURE_NOT_SUPPORTED, "FETCH statement cannot return multiple rows", at));
+        }
+        Ok(PlStmt { kind: PlStmtKind::Fetch { cursor, direction, targets, is_move }, line, offset: 0 })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compiles `src` as the body of a function with the variables `v integer` and `r record`.
+    fn parse_body(src: &str) -> PResult<PlFunction> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("catalog");
+        let vars = vec![(vec!["v".to_string()], oids::INT4), (vec!["r".to_string()], oids::RECORD)];
+        let routine = Routine { name: "f".to_string(), shape: ResultShape::default(), vars };
+        compile_body(src, &Compile { env: &env, routine: &routine, check_syntax: true })
+    }
 
     #[test]
     fn parses_basic_block() {
@@ -1536,10 +2055,4 @@ mod tests {
         assert!(parse_body("BEGIN RAISE NOTICE '%%', 1; END").is_err());
         assert!(parse_body("BEGIN RAISE NOTICE '%', 1; END").is_ok());
     }
-}
-
-/// A cursor variable in OPEN / FETCH / MOVE: an identifier, or a `$n` parameter reference
-/// (unnamed function arguments are variables named `$n`).
-fn is_cursor_name_tok(t: &Tok) -> bool {
-    t.is_ident() || t.kind == TokKind::Param
 }

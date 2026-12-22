@@ -107,6 +107,9 @@ impl StatementResult {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatementOutput {
+    /// Result sets that come before `result`, for a statement to which rules added several SELECTs.
+    /// Their tag is empty: only the last result set of a statement has one.
+    pub earlier: Vec<StatementResult>,
     pub result: StatementResult,
     pub notices: Vec<PgError>,
     /// `(name, value)` of GUC_REPORT parameters that changed during the statement.

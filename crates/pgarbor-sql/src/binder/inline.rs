@@ -9,6 +9,7 @@ use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
 use super::context::{BindContext, Binder, BoundArg};
+use super::plhook::is_analyzed;
 use super::routine::bind_called_statement;
 use super::rule_walk::walk_query;
 use super::scope::shift_levels;
@@ -125,6 +126,9 @@ fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Resul
         None => parse(&f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
+    if !is_analyzed(&statement.parsed) {
+        return Ok(None);
+    }
     // A polymorphic body is analyzed with the types of this call.
     let mut actual = f.clone();
     for (param, arg) in actual.args.iter_mut().filter(|a| is_input(a.mode)).zip(&call.args) {

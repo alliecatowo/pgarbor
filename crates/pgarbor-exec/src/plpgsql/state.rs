@@ -303,7 +303,8 @@ impl Interp {
         if var.is_record() {
             // A record takes the value and its row type.
             let fields = match &value {
-                Datum::Null if from.oid == oids::RECORD || from.oid == oids::UNKNOWN => None,
+                // NULL leaves no row type behind (PG `exec_move_row` without a tuple).
+                Datum::Null => None,
                 // A described record keeps its declared column types; only an undescribed one is
                 // typed from its values.
                 _ => plfunc::composite_fields(cx, from.oid)
@@ -319,7 +320,7 @@ impl Interp {
             }
             // The shape is that of the value held now, not of the first one.
             let ty = match &fields {
-                _ if from.oid == oids::RECORD => from,
+                _ if from.oid == oids::RECORD && !value.is_null() => from,
                 Some(fields) => anon_record::record_type(&cx.se.env, fields.iter().map(|(_, t)| *t))?,
                 None => TypeId::RECORD,
             };
@@ -327,9 +328,7 @@ impl Interp {
             let v = &mut vars[idx];
             v.value = value;
             v.ty = ty;
-            if fields.is_some() || v.rec_fields.is_none() {
-                v.rec_fields = fields;
-            }
+            v.rec_fields = fields;
             return Ok(());
         }
         if let Some(fields) = var.rec_fields.clone() {

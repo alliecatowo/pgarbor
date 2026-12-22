@@ -198,6 +198,7 @@ impl EngineServices for SessionServices<'_> {
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
+        pgarbor_exec::cursors::end_transaction(pid);
         let mut listen = self.listen.borrow_mut();
         if committed {
             listen.at_commit(self.db.notify_hub(), pid);
@@ -399,7 +400,11 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
-        Ok(self.cursors.clone())
+        // Those of PL/pgSQL come and go while the statement runs.
+        let mut rows = self.cursors.clone();
+        rows.extend(pgarbor_exec::cursors::listed(self.shared.id.0));
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
     }
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         let engine: &Engine = self.db.engine();

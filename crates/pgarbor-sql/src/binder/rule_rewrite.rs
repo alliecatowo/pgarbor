@@ -407,6 +407,7 @@ fn rewrite_one(
 
     let needs = privileges_of(&stmt);
     let mut source = Source::of(b, &stmt, rel)?;
+    let unread = source.without_target(&stmt)?;
     let unconditional = rules.iter().any(|r| r.instead && r.qual.is_none());
     let mut conditions: Vec<BoundExpr> = Vec::new();
     let mut products: Vec<Levels> = Vec::new();
@@ -441,7 +442,12 @@ fn rewrite_one(
                 source.carry_system(&system)?;
                 // A utility action such as NOTIFY reads no rows (and cannot have a condition).
                 if !matches!(level, BoundStatement::Notify { .. }) {
-                    attach(level, &source, qual.as_ref())?;
+                    match &unread {
+                        Some(unread) if !reads_rows(qual.as_ref(), level)? => {
+                            attach(level, unread.source.as_ref(), [unread.where_.as_ref(), qual.as_ref()])?;
+                        }
+                        _ => attach(level, Some(&source), [qual.as_ref(), None])?,
+                    }
                 }
                 provides.push(match returning_mut(level) {
                     Some(list) => std::mem::take(list),
@@ -577,7 +583,32 @@ fn mark(e: &mut BoundExpr, depth: u32) {
     }
 }
 
+/// Whether an action or the condition of its rule reads OLD or NEW.
+fn reads_rows(qual: Option<&BoundExpr>, action: &mut BoundStatement) -> Result<bool> {
+    let mut found = false;
+    let mut look = |e: &mut BoundExpr, _: u32| {
+        found |= matches!(&e.kind, ExprKind::Column(c) if c.rt_index == OLD_MARK || c.rt_index == NEW_MARK);
+        Ok(found)
+    };
+    if let Some(q) = qual {
+        walk_expr(&mut q.clone(), 0, &mut look)?;
+    }
+    walk_stmt(action, 0, &mut look)?;
+    Ok(found)
+}
+
+/// What an UPDATE or DELETE gives to an action that reads neither OLD nor NEW, when its own condition does not
+/// read the target either: PG `rewriteRuleAction` then leaves the target out, so the action runs once, or once
+/// per row of the other relations, however many rows the target has.
+struct Unread {
+    /// The rows of the other relations, along with the WITH list; `None` without either.
+    source: Option<Source>,
+    /// The condition of the statement, when there is no source to apply it.
+    where_: Option<BoundExpr>,
+}
+
 /// The affected rows of the statement being rewritten.
+#[derive(Clone)]
 struct Source {
     entry: RangeEntry,
     /// Attribute slots of the target; NEW column `a` is source column `width + a`.
@@ -704,6 +735,41 @@ impl Source {
             row.names.push(column.name.split_once('.').map_or(column.name.as_str(), |(_, n)| n).to_string());
         }
         Ok(row)
+    }
+
+    /// See [`Unread`].
+    fn without_target(&self, stmt: &BoundStatement) -> Result<Option<Unread>> {
+        let (target_rt, where_, others) = match stmt {
+            BoundStatement::Update(u) => (u.target_rt, &u.where_, u.from.len()),
+            BoundStatement::Delete(d) => (d.target_rt, &d.where_, d.using.len()),
+            _ => return Ok(None),
+        };
+        let mut reads_target = false;
+        if let Some(w) = where_ {
+            walk_expr(&mut w.clone(), 0, &mut |e, depth| {
+                reads_target |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == target_rt);
+                Ok(reads_target)
+            })?;
+        }
+        if reads_target {
+            return Ok(None);
+        }
+        if others == 0 && ctes_of(stmt).is_empty() {
+            return Ok(Some(Unread { source: None, where_: where_.clone() }));
+        }
+        let mut source = self.clone();
+        let RangeKind::Subquery { query } = &mut source.entry.kind else {
+            return Err(PgError::internal("rule rows are not a query"));
+        };
+        let QueryBody::Select(sel) = &mut query.body else {
+            return Err(PgError::internal("rule rows are not a SELECT"));
+        };
+        sel.from.remove(0);
+        sel.where_ = where_.clone();
+        for target in &mut sel.target_list {
+            target.expr = BoundExpr::null(target.expr.ty);
+        }
+        Ok(Some(Unread { source: Some(source), where_: None }))
     }
 
     fn of(b: &mut Binder, stmt: &BoundStatement, rel: &Relation) -> Result<Source> {
@@ -920,16 +986,17 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
     }
 }
 
-/// Join an action with the affected rows and apply the rule's condition to it.
-fn attach(action: &mut BoundStatement, source: &Source, qual: Option<&BoundExpr>) -> Result<()> {
+/// Join an action with the affected rows, if there are any to join, and apply conditions to it.
+fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&BoundExpr>; 2]) -> Result<()> {
     let join = |range_table: &mut Vec<RangeEntry>, from: &mut Vec<FromItem>| -> Result<u32> {
+        let Some(source) = source else { return Ok(0) };
         range_table.push(source.entry.clone());
         let rt = u32::try_from(range_table.len()).map_err(|_| unsupported("this many range entries"))?;
         from.push(FromItem::Range(rt));
         Ok(rt)
     };
     let filter = |where_: &mut Option<BoundExpr>| {
-        if let Some(q) = qual {
+        for q in quals.into_iter().flatten() {
             *where_ = Some(conjoin(where_.take(), q.clone()));
         }
     };
@@ -965,7 +1032,7 @@ fn attach(action: &mut BoundStatement, source: &Source, qual: Option<&BoundExpr>
             };
             let rt = join(&mut s.range_table, &mut s.from)?;
             // The rows of a multi-row VALUES read OLD and NEW laterally, so those come first.
-            if s.range_table.first().is_some_and(|r| r.alias == ACTION_VALUES) {
+            if source.is_some() && s.range_table.first().is_some_and(|r| r.alias == ACTION_VALUES) {
                 s.from.rotate_right(1);
             }
             filter(&mut s.where_);
@@ -974,7 +1041,7 @@ fn attach(action: &mut BoundStatement, source: &Source, qual: Option<&BoundExpr>
         }
         _ => return Err(unsupported("this rule action")),
     };
-    source.resolve(action, rt, home)
+    source.map_or(Ok(()), |source| source.resolve(action, rt, home))
 }
 
 /// Turn a single-row `VALUES` / `DEFAULT VALUES` insert into `INSERT ... SELECT`, which can join.

@@ -768,15 +768,21 @@ impl Session {
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
+        let takes_rows = self.rule_results.is_some() && matches!(stmt, BoundStatement::Rewritten(_));
+        let mut rule_rows = takes_rows.then(Vec::new);
         let run = self.with_exec(command, &env, values, types, |cx| {
-            match chan.as_deref_mut() {
+            cx.stmt.rule_rows = rule_rows.take();
+            let result = match chan.as_deref_mut() {
                 Some(c) => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, c),
                 None => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, &mut NoCopyChannel),
-            }
+            };
+            rule_rows = cx.stmt.rule_rows.take();
+            result
         });
         self.copy_channel = chan;
         let (exec_result, effects) = run?;
         self.pending_notices.extend(effects.notices);
+        self.set_rule_results(&env, rule_rows)?;
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
             ExecResult::Command { tag } => Ok(StatementResult::Command { tag }),
