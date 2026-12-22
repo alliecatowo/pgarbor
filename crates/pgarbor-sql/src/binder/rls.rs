@@ -43,6 +43,10 @@ impl RlsCmd {
 /// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     let env = b.env;
+    // Set whoever the role is: another one may be subject to the policies.
+    if secured(rel) {
+        b.depends_on_role.set(true);
+    }
     let user = b.check_as.unwrap_or_else(|| env.current_user());
     if !enabled(env, rel, user)? {
         return Ok(false);
@@ -61,9 +65,14 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     Ok(true)
 }
 
+/// `rel` has row-level security, for the roles it applies to.
+fn secured(rel: &Relation) -> bool {
+    rel.oid >= FIRST_NORMAL_OID && rel.row_security && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable)
+}
+
 /// Whether policies apply to `rel` for role `user`, whatever `row_security` says.
 pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
-    if rel.oid < FIRST_NORMAL_OID || !rel.row_security || !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
+    if !secured(rel) {
         return Ok(false);
     }
     let snap = env.snapshot();
@@ -214,6 +223,40 @@ pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) ->
     Ok(out)
 }
 
+/// The `AND` of `quals`, `None` if there are none.
+fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
+    match quals.len() {
+        0 => None,
+        1 => quals.pop(),
+        _ => Some(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })), TypeId::BOOL)),
+    }
+}
+
+/// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that requires
+/// ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects and views, where
+/// each table with row security sits in the wrapper built by [`wrap_select`].
+pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
+    let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
+    if !entry.access.rls_wrapper {
+        return sel.range_table.iter_mut().try_for_each(|inner| add_locking_quals(b, inner));
+    }
+    let Some(inner) = sel.range_table.first() else { return Ok(()) };
+    let RangeKind::Relation { oid, .. } = &inner.kind else { return Ok(()) };
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
+    // Below a view the policies are those of the view's owner.
+    let mut quals = b.with_check_as(inner.access.check_as, |b| {
+        let mut quals = Vec::new();
+        security_quals(b, rel, RlsCmd::Update, &mut quals)?;
+        Ok(quals)
+    })?;
+    quals.extend(sel.where_.take());
+    sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
+    sel.where_ = conjunction(quals);
+    Ok(())
+}
+
 /// WITH CHECK options for an INSERT/UPDATE target (module docs). Over rt 1.
 pub fn target_wcos(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> Result<Vec<TargetWco>> {
     let mut out = Vec::new();
@@ -268,11 +311,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         target_list.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
         output.push(OutputColumn { name, ty, origin });
     }
-    let where_ = match quals.len() {
-        0 => None,
-        1 => quals.pop(),
-        _ => Some(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })), TypeId::BOOL)),
-    };
+    let where_ = conjunction(quals);
     let has_sublinks = where_.as_ref().is_some_and(|w| w.contains_sublink());
     let sel = BoundSelect {
         range_table: vec![inner],

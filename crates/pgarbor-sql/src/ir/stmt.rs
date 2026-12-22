@@ -937,6 +937,8 @@ pub struct BoundPrepare {
     pub statement: Box<BoundStatement>,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
+    /// As `BindOutput::depends_on_role`, for the inner statement.
+    pub depends_on_role: bool,
 }
 
 /// EXECUTE name (args). Arguments are bound in an empty scope; the SESSION coerces them to the

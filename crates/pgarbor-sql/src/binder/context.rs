@@ -60,6 +60,9 @@ pub struct BindOutput {
     /// Every view the statement reads, nested ones included. Views are expanded here and have no
     /// scan of their own, so the session takes their ACCESS SHARE locks from this list.
     pub views: Vec<Oid>,
+    /// The statement reads or writes a table with row-level security, so it was bound for this role and this
+    /// `row_security` setting (PG `Query::hasRowSecurity`).
+    pub depends_on_role: bool,
 }
 
 /// An already-bound argument together with the source position of the AST node it came from, so
@@ -224,6 +227,8 @@ pub struct Binder<'a> {
     pub bare_outer: Option<bool>,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
+    /// See [`BindOutput::depends_on_role`].
+    pub(super) depends_on_role: std::cell::Cell<bool>,
     /// Relations named in FROM without `ONLY`: their inheritance children are read too.
     pub inherited: Vec<Oid>,
     /// Set when a view statement was retargeted at its base table and the view's `DO ALSO` rules
@@ -282,6 +287,7 @@ impl<'a> Binder<'a> {
             storing_definition: false,
             bare_outer: None,
             views: Vec::new(),
+            depends_on_role: std::cell::Cell::new(false),
             inherited: Vec::new(),
             also_view: None,
             plain_view: None,

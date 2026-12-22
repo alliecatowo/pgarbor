@@ -268,7 +268,7 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices, views } = bound;
+        let BindOutput { statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
         self.lock_views(&views)?;
 

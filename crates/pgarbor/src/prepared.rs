@@ -20,7 +20,9 @@
 //! the statement was bound against AND `catalog::invalidation::plan_is_stale(deps, &inv, old, new)` (deps =
 //! the cached plan's `Plan::deps`, or all-true if no plan) re-bind from `raw` (same declared types) and drop
 //! the cached plan. The same happens when the resolved search path changed (`SET search_path`, `SET ROLE`,
-//! a schema or a grant came or went), as names may now mean something else. If the new result columns differ in count or type from the old ones:
+//! a schema or a grant came or went), as names may now mean something else, and when the role or `row_security`
+//! changed and the statement uses a table with row-level security; such a statement is also re-bound after any
+//! catalog change. If the new result columns differ in count or type from the old ones:
 //! 0A000 `cached plan must not change result type` (only if the client already received a
 //! RowDescription, i.e. always for protocol statements; SQL PREPARE statements re-describe silently).
 //! Plan choice: the first 5 executions use CUSTOM plans (`param_values = Some(values)`), then the GENERIC
@@ -57,6 +59,13 @@ use crate::types::{ColumnInfo, StatementDescription, StatementResult};
 /// PG `plancache.c` `choose_custom_plan`: auto mode builds custom plans for the first 5 executions.
 const CUSTOM_PLAN_LIMIT: i64 = 5;
 
+/// A role and its `row_security` setting: what row-level security adds to a statement depends on both.
+pub(crate) type PlanRole = (Oid, bool);
+
+fn plan_role(env: &CatalogEnv, depends_on_role: bool) -> Option<PlanRole> {
+    depends_on_role.then(|| (env.current_user(), env.row_security()))
+}
+
 /// One prepared statement (module docs).
 // CONTRACT
 #[derive(Clone, Debug)]
@@ -82,6 +91,9 @@ pub struct PreparedStatement {
     pub custom_plans: i64,
     /// Search path the statement was last bound with (PG `CachedPlanSource.search_path`).
     pub(crate) bound_path: ResolvedSearchPath,
+    /// The role the statement was last bound for, if row-level security made a difference (PG
+    /// `CachedPlanSource.rewriteRoleId`, `rewriteRowSecurity`).
+    pub(crate) bound_role: Option<PlanRole>,
     /// Catalog snapshot the statement was last bound against: the old side of
     /// `invalidation::diff` in `ensure_current`. Maintained only by this module.
     pub(crate) bound_snapshot: Option<CatalogSnapshot>,
@@ -233,6 +245,7 @@ struct Rebound {
     bound: BoundStatement,
     param_types: Vec<TypeId>,
     columns: Option<Vec<ColumnInfo>>,
+    role: Option<PlanRole>,
 }
 
 impl Session {
@@ -254,16 +267,17 @@ impl Session {
             }
         }
         let env = self.refresh_env()?;
-        let (bound, param_types, columns, notices) = match raw.as_ref() {
+        let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
             Some(r) => {
                 let out = {
                     let ctx = self.bind_context(&env, declared.to_vec())?;
                     pgarbor_sql::bind(r, &ctx)?
                 };
                 let columns = self.describe_columns(&env, &out.statement)?;
-                (Some(out.statement), out.param_types, columns, out.notices)
+                let role = plan_role(&env, out.depends_on_role);
+                (Some(out.statement), out.param_types, columns, out.notices, role)
             }
-            None => (None, Vec::new(), None, Vec::new()),
+            None => (None, Vec::new(), None, Vec::new(), None),
         };
         self.pending_notices.extend(notices);
         let catalog_version = env.snapshot().version();
@@ -285,6 +299,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path,
+            bound_role,
             bound_snapshot,
         });
         Ok(())
@@ -312,8 +327,11 @@ impl Session {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
             let version_changed = ps.catalog_version != new_version;
             let path_changed = ps.bound_path != *env.path();
+            let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
             match ps.raw.as_ref() {
-                Some(raw) if path_changed || version_changed && needs_rebind(ps, snap) => {
+                // With row-level security any catalog change counts: a role's attributes and memberships
+                // decide which policies apply, and no plan dependency records them.
+                Some(raw) if path_changed || role_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
                     let mut out = {
                         let ctx = self.bind_context(&env, ps.declared.clone())?;
                         pgarbor_sql::bind(raw, &ctx)?
@@ -336,7 +354,8 @@ impl Session {
                             "cached plan must not change result type",
                         ));
                     }
-                    Some(Rebound { bound: out.statement, param_types: out.param_types, columns })
+                    let role = plan_role(&env, out.depends_on_role);
+                    Some(Rebound { bound: out.statement, param_types: out.param_types, columns, role })
                 }
                 _ => None,
             }
@@ -349,6 +368,7 @@ impl Session {
             ps.bound = Some(r.bound);
             ps.param_types = r.param_types;
             ps.columns = r.columns;
+            ps.bound_role = r.role;
             ps.generic_plan = None;
         }
         let current = ps.clone();
@@ -471,6 +491,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path,
+            bound_role: plan_role(&env, p.depends_on_role),
             bound_snapshot,
         });
         Ok(StatementResult::Command { tag: "PREPARE".to_string() })
@@ -620,6 +641,7 @@ mod tests {
             generic_plans: 0,
             custom_plans: 0,
             bound_path: ResolvedSearchPath::default(),
+            bound_role: None,
             bound_snapshot: None,
         }
     }

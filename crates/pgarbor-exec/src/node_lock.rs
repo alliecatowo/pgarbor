@@ -56,11 +56,6 @@ struct LockRowsOp {
 pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
     let input = b.child(&n.input)?;
-    // PG `markQueryForLocking` sets ACL_SELECT_FOR_UPDATE (= ACL_UPDATE) on every locked relation,
-    // whatever the strength, so each locked table needs UPDATE (table-level, 42501 otherwise).
-    for t in &n.targets {
-        perm::require_relation_privilege(&b.cx.se, t.table_oid, acl_mode::UPDATE, &[])?;
-    }
     let mut targets = Vec::with_capacity(n.targets.len());
     for t in &n.targets {
         let td = b.table_desc(t.table_oid)?;
