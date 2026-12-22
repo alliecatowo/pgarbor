@@ -195,6 +195,9 @@ impl Database {
         }
 
         let mut target = open(self, &parent_ref)?;
+        // The rows it replays hold `aclitem` values written with role OIDs (`read`).
+        target.reads_role_oids = true;
+        target.env = None;
         // LOCK comes before anything that takes the transaction's snapshot.
         let locked = self::tables(&mut target, "'r'")?;
         target.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;

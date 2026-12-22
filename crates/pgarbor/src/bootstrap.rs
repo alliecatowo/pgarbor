@@ -226,6 +226,7 @@ fn build_session(
         guc,
         env: None,
         record_shapes: Default::default(),
+        reads_role_oids: false,
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
         rng: Cell::new(seed),

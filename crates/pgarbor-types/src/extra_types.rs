@@ -811,12 +811,13 @@ const ACL_ROLE_OID_WRITTEN: char = '\u{1}';
 
 /// The value's form of a role: its OID, or the name itself where no role of that name is known.
 fn acl_role_value(ctx: &IoCtx, b: &[u8], i: usize) -> Result<(String, usize)> {
-    // An OID form being read back (`TypeEnv::reg_as_oid`).
+    // An OID form being read back.
     let start = skip_space(b, i);
-    if b.get(start) == Some(&(ACL_ROLE_OID_WRITTEN as u8)) {
+    if ctx.env.reads_role_oids() && b.get(start) == Some(&(ACL_ROLE_OID_WRITTEN as u8)) {
         let digits = b[start + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
         let end = start + 1 + digits;
-        let oid = bytes_to_name(b[start + 1..end].to_vec())?;
+        let oid = bytes_to_name(b[start + 1..end].to_vec())?.parse::<u32>()
+            .map_err(|_| PgError::internal("malformed aclitem role OID"))?;
         return Ok((format!("{ACL_ROLE_OID}{oid}"), skip_space(b, end)));
     }
     let (name, j) = acl_getid(b, i)?;

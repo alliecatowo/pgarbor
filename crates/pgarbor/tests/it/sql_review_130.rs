@@ -341,3 +341,17 @@ fn sql_text_cannot_hold_a_nul_byte() {
         s.simple_query(sql).expect_err(sql);
     }
 }
+
+/// SQL names the roles of an `aclitem`; the OID form that branch apply reads is not SQL input.
+#[test]
+fn sql_cannot_write_an_aclitem_role_oid() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for (input, message) in [
+        ("=r/\\x0110", "a name must follow the \"/\" sign"),
+        ("postgres=r/\\x0110", "a name must follow the \"/\" sign"),
+        ("\\x0110=r/postgres", "unrecognized key word: \"\""),
+    ] {
+        fails(&mut s, &format!("SELECT E'{input}'::aclitem"), "22P02", message);
+    }
+}
