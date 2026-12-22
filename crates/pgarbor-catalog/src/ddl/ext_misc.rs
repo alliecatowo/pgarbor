@@ -12,6 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
+use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -703,6 +704,49 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::unimplemented("CAT-EXT-06", "DROP EXTENSION of the built-in plpgsql extension"));
         }
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
+    }
+
+    /// ALTER EXTENSION name ADD|DROP object (PG `ExecAlterExtensionContentsStmt`): the caller must own
+    /// the extension; membership is the extension's `members` list (the `pg_depend` deptype `e` rows).
+    /// Only user extensions keep a member list, so a built-in extension has no member changes here.
+    pub fn alter_extension_member(&mut self, name: &str, add: bool, object: &ExtObjRef) -> Result<()> {
+        let env = self.env()?;
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        let ext_addr = ObjectAddress::new(ObjClass::Extension, oid);
+        if self.require_owner(&ext_addr).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
+            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
+        };
+        let addr = match resolve_ext_object(&env, object, false)? {
+            Some(a) => a,
+            None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
+        };
+        let desc = crate::describe::describe_existing(&env, &addr)?;
+        let member = addr.whole();
+        let current = env.snapshot().extension_member_of(&addr);
+        if add {
+            if let Some(other) = current {
+                let other_name = env.extension_name(other).unwrap_or_default();
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{desc} is already a member of extension \"{other_name}\""),
+                ));
+            }
+            ext.members.push(member);
+        } else {
+            if current != Some(oid) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{desc} is not a member of extension \"{name}\""),
+                ));
+            }
+            ext.members.retain(|m| *m != member);
+        }
+        self.put_ext(ExtObject::Extension(ext))
     }
 
     /// ALTER EXTENSION name UPDATE [TO version] / SET SCHEMA.
