@@ -31,3 +31,8 @@ drizzle-orm 0.45.4, drizzle-kit 0.31.11, pg 8.23.1, tsx 4.23.15, typescript 5.9.
 Node 26 used for validation. `pnpm-workspace.yaml` allows the esbuild postinstall (pnpm blocks build scripts by default).
 
 Validated against PostgreSQL 18.6: 26 steps pass.
+
+## Against PGArbor
+
+`bash scripts/app-fixtures.sh drizzle` (from the repository root) starts `pgarbor serve` on a fresh file, runs this
+fixture against its `postgres` database, and prints the `FIXTURE_RESULT` line.
