@@ -68,6 +68,7 @@ EXPECTED_OUTCOME: dict[str, Outcome] = {
     "change_type_oid": Outcome.MISMATCH,
     "change_typmod": Outcome.MISMATCH,
     "change_sqlstate": Outcome.MISMATCH,
+    "change_error_message": Outcome.MISMATCH,
     "swallow_error": Outcome.UNEXPECTED_ACCEPTANCE,
     "unsupported": Outcome.UNSUPPORTED,
     "drop_duplicate_row": Outcome.MISMATCH,
@@ -309,6 +310,19 @@ def _change_txn_status(t: Transcript, case: Optional[Case] = None) -> Optional[T
     return None
 
 
+def _change_error_message(t: Transcript, case: Optional[Case] = None) -> Optional[Transcript]:
+    """Alter error text around any identifier: text normalizers must not hide it."""
+    m = copy.deepcopy(t)
+    for i, s in enumerate(m.steps):
+        if case is not None and not case.steps[i].compare_message:
+            continue
+        for r in s.results:
+            if r.error is not None:
+                r.error.message += " (changed)"
+                return m
+    return None
+
+
 def _drop_notice(t: Transcript, case: Optional[Case] = None) -> Optional[Transcript]:
     m = copy.deepcopy(t)
     for s in _all_steps(m):
@@ -358,6 +372,7 @@ _OBSERVATION: dict[str, ObservationMutant] = {
     "change_type_oid": _change_type_oid,
     "change_typmod": _change_typmod,
     "change_sqlstate": _change_sqlstate,
+    "change_error_message": _change_error_message,
     "swallow_error": _swallow_error,
     "unsupported": _unsupported,
     "drop_duplicate_row": _drop_duplicate_row,

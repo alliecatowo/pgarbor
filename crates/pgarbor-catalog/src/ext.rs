@@ -506,6 +506,21 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// `ALTER DEFAULT PRIVILEGES` entries.
+    pub fn default_acls(&self) -> impl Iterator<Item = &crate::model::ext::DefaultAcl> {
+        self.ext_objects().filter_map(|e| match e {
+            ExtObject::DefaultAcl(d) => Some(d),
+            _ => None,
+        })
+    }
+
+    pub fn role_settings(&self) -> impl Iterator<Item = &crate::model::ext::RoleSetting> {
+        self.ext_objects().filter_map(|e| match e {
+            ExtObject::RoleSetting(s) => Some(s),
+            _ => None,
+        })
+    }
+
     /// Event triggers, in the order they fire (by name).
     pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
         let mut triggers: Vec<_> = self

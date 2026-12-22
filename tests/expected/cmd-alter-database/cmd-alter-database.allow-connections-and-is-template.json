@@ -1,0 +1,225 @@
+{
+  "case_id": "cmd-alter-database.allow-connections-and-is-template",
+  "case_sha256": "3fd8fd7cddc4d95460e3bd8b9969e92e8bb56f458c22c1aab3ab28e1231789cc",
+  "format": "pgarbor-expected/1",
+  "reference": {
+    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
+    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
+    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+  },
+  "transcript": {
+    "case_id": "cmd-alter-database.allow-connections-and-is-template",
+    "endpoint": "reference",
+    "setup": [],
+    "steps": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DO",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 1,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 6,
+                "format": 0,
+                "name": "datistemplate",
+                "table_oid": 1262,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "t"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 2,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DO",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 3,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 6,
+                "format": 0,
+                "name": "datistemplate",
+                "table_oid": 1262,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "f"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 4,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": "SQL statement \"ALTER DATABASE <database> ALLOW_CONNECTIONS false\"\nPL/pgSQL function inline_code_block line 1 at EXECUTE",
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "cannot disallow connections for current database",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "22023",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 5,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 7,
+                "format": 0,
+                "name": "datallowconn",
+                "table_oid": 1262,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "t"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 6,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DO",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ]
+  }
+}

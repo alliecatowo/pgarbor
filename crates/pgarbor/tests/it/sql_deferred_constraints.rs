@@ -190,3 +190,29 @@ fn naming_a_constraint_takes_no_transaction_snapshot() {
         crate::support::execute(&mut s, sql);
     }
 }
+
+#[test]
+fn a_caught_error_keeps_the_calling_statements_foreign_key_checks() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE p(id int PRIMARY KEY);
+         CREATE TABLE c(id int, pid int CONSTRAINT c_fk REFERENCES p);
+         INSERT INTO p VALUES (1);
+         CREATE FUNCTION guard() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             BEGIN
+               IF NEW.id = 2 THEN PERFORM 1 / 0; END IF;
+             EXCEPTION WHEN division_by_zero THEN NULL;
+             END;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER guard BEFORE INSERT OR UPDATE ON c FOR EACH ROW EXECUTE FUNCTION guard()",
+    );
+    assert_eq!(code(&mut s, "INSERT INTO c VALUES (1, 99), (2, 1)").0, "23503");
+    assert_eq!(count(&mut s, "SELECT count(*) FROM c"), 0);
+    execute(&mut s, "INSERT INTO c VALUES (1, 1), (2, 1)");
+    assert_eq!(code(&mut s, "UPDATE c SET pid = CASE id WHEN 1 THEN 99 ELSE 1 END").0, "23503");
+    assert_eq!(count(&mut s, "SELECT count(*) FROM c WHERE pid = 1"), 2);
+}

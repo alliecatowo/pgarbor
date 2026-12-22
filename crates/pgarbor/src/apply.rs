@@ -519,8 +519,18 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     let (a, b) = (base.data(), side.data());
     let mut changed: Vec<ObjectAddress> =
         differing(&a.triggers, &b.triggers).into_iter().map(|oid| ObjectAddress::new(ObjClass::Trigger, oid)).collect();
+    let mut unaddressed = BTreeSet::new();
     for oid in differing(&a.ext, &b.ext) {
-        changed.extend(b.ext.get(&oid).or_else(|| a.ext.get(&oid)).map(ext_address));
+        let Some(object) = b.ext.get(&oid).or_else(|| a.ext.get(&oid)) else { continue };
+        // These two have no object address of their own, so they are named here.
+        match object {
+            ExtObject::DefaultAcl(_) => unaddressed.insert(format!("default privileges with OID {oid}")),
+            ExtObject::RoleSetting(_) => unaddressed.insert(format!("role setting with OID {oid}")),
+            _ => {
+                changed.extend(ext_address(object));
+                false
+            }
+        };
     }
     for (oid, old) in &a.relations {
         let Some(new) = b.relations.get(oid).filter(|new| *new != old) else { continue };
@@ -535,7 +545,7 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     let path = SearchPath::parse("\"\"")?;
     let old_env = CatalogEnv::new(base.clone(), &path, BOOTSTRAP_SUPERUSER)?;
     let new_env = CatalogEnv::new(side.clone(), &path, BOOTSTRAP_SUPERUSER)?;
-    let mut names = BTreeSet::new();
+    let mut names = unaddressed;
     for address in changed {
         let name = match describe(&new_env, &address)? {
             Some(name) => Some(name),
@@ -552,7 +562,7 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     Ok(names)
 }
 
-fn ext_address(object: &ExtObject) -> ObjectAddress {
+fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
     let class = match object {
         ExtObject::Operator(_) => ObjClass::Operator,
         // Keyed by the OID of its function.
@@ -570,8 +580,9 @@ fn ext_address(object: &ExtObject) -> ObjectAddress {
         ExtObject::Transform(_) => ObjClass::Transform,
         ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
         ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) => return None,
     };
-    ObjectAddress::new(class, object.oid())
+    Some(ObjectAddress::new(class, object.oid()))
 }
 
 /// Whether two catalogs define the same objects. What ANALYZE collected is not part of a definition.

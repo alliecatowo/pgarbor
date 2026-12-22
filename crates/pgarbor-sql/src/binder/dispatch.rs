@@ -97,6 +97,8 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     if let Parsed::Ast(ast) = &stmt.parsed {
         if matches!(&**ast, Statement::Prepare { .. }) {
             b.scratch.insert(STMT_TEXT_KEY, stmt.text.clone());
+            b.scratch.insert(utility::PREPARE_POS_KEY, stmt.pos.to_string());
+            b.scratch.insert(utility::PREPARE_SOURCE_KEY, stmt.source.text().to_string());
         }
         if matches!(&**ast, Statement::Explain { .. }) {
             if let Some(pos) = utility::explain_body_pos(&stmt.text, stmt.pos) {

@@ -36,8 +36,8 @@
 //! ## REASSIGN OWNED BY old TO new
 //! Every object whose owner is in `old_roles` gets `new_owner`, in this order: schemas, relations
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
-//! ACL entries (as grantee or grantor) of `old_roles` are rewritten with `acl::aclnewowner`
-//! semantics. Permission: superuser, or member of both `old_roles` and `new_owner`
+//! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
+//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or member of both `old_roles` and `new_owner`
 //! (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role "r"
 //! may reassign objects owned by it.`). Roles that own nothing are skipped. Pinned/builtin objects
 //! are never reassigned (owner `postgres` rows of system catalogs are not persisted).
@@ -166,7 +166,8 @@ impl<'a> CatalogTxn<'a> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
-            | ObjClass::Conversion | ObjClass::Rewrite => addr.class.classid(),
+            | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
+            | ObjClass::TsConfig | ObjClass::TsDictionary => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -293,7 +294,10 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
-                    | ExtObject::AccessMethod(_) => return false,
+                    | ExtObject::AccessMethod(_)
+                    // REASSIGN OWNED leaves default privileges to DROP OWNED.
+                    | ExtObject::DefaultAcl(_)
+                    | ExtObject::RoleSetting(_) => return false,
                 };
                 old_roles.contains(&owner)
             })
@@ -308,7 +312,7 @@ impl<'a> CatalogTxn<'a> {
                     continue;
                 }
                 ExtObject::Language(mut language) => {
-                    language.owner = new_owner;
+                    self.set_language_owner(&mut language, new_owner)?;
                     self.put_ext(ExtObject::Language(language))?;
                     continue;
                 }
@@ -335,8 +339,7 @@ impl<'a> CatalogTxn<'a> {
             self.set_large_object_owner(oid, new_owner)?;
         }
 
-        // 5. ACL entries that name an old role (as grantee or grantor) are rewritten.
-        self.rewrite_acls_for_reassign(old_roles, new_owner)
+        Ok(())
     }
 
     /// DROP OWNED BY roles [CASCADE|RESTRICT].
@@ -348,6 +351,8 @@ impl<'a> CatalogTxn<'a> {
         for oid in self.large_objects_owned_by(roles)? {
             self.unlink_large_object(oid)?;
         }
+
+        self.drop_owned_default_acls(roles)?;
 
         // 1. Owned objects. Databases are never dropped (PG only removes local objects and role grants).
         let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();
@@ -594,30 +599,6 @@ impl<'a> CatalogTxn<'a> {
             }),
             _ => Ok(()),
         }
-    }
-
-    /// ACL rewrite of REASSIGN OWNED: every ACL that names an old role gets `aclnewowner` applied.
-    fn rewrite_acls_for_reassign(&mut self, old_roles: &[Oid], new_owner: Oid) -> Result<()> {
-        for addr in self.acl_bearing_objects() {
-            let slot = match self.acl_slot(&addr) {
-                Some(s) => s,
-                None => continue,
-            };
-            let original = match slot.acl.clone() {
-                Some(a) => a,
-                None => continue,
-            };
-            let mut rewritten = original.clone();
-            for &old in old_roles {
-                if rewritten.iter().any(|i| i.grantee == old || i.grantor == old) {
-                    rewritten = aclnewowner(&rewritten, old, new_owner)?;
-                }
-            }
-            if rewritten != original {
-                self.store_acl(&slot.addr, Some(rewritten))?;
-            }
-        }
-        Ok(())
     }
 }
 

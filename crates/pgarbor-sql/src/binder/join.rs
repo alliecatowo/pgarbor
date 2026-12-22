@@ -42,7 +42,7 @@
 //! Chains `a JOIN b ON .. JOIN c ON ..` are left-deep: the left item of the second join is the first
 //! join (the ON of the second sees a, b, c).
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{Expr, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, TableFactor};
+use sqlparser::ast::{Expr, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, TableAlias, TableFactor};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -50,6 +50,7 @@ use super::expr;
 use super::expr_ops;
 use super::from;
 use super::scope::{self, AccessKind, NsColumn, NsItem};
+use crate::parser::USING_ALIAS_MARKER;
 use crate::diag;
 use crate::ir::{BoundExpr, ExprKind, FromItem, JoinItem, JoinKind};
 
@@ -60,8 +61,20 @@ type UsingName = (String, Option<u32>);
 pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem> {
     let (kind, constraint) = join_kind(&join.join_operator)?;
     // USING names are simple identifiers; a qualified name is a syntax error before any binding.
+    let mut using_alias: Option<(String, Option<u32>)> = None;
     let using_names: Vec<UsingName> = match constraint {
-        JoinConstraint::Using(names) => using_name_list(b, names)?,
+        JoinConstraint::Using(names) => {
+            let mut names: &[ObjectName] = names;
+            if let Some((last, rest)) = names.split_last() {
+                if let [ObjectNamePart::Identifier(marker), ObjectNamePart::Identifier(alias)] = last.0.as_slice() {
+                    if marker.value == USING_ALIAS_MARKER {
+                        using_alias = Some((b.ident(alias), b.pos_span(alias.span)));
+                        names = rest;
+                    }
+                }
+            }
+            using_name_list(b, names)?
+        }
         _ => Vec::new(),
     };
 
@@ -109,6 +122,26 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     // Both inputs keep their names (`t1.id`, `t2.id`) but stop supplying unqualified columns.
     set_cols_visible(b, left_idx, false)?;
     set_cols_visible(b, right_idx, false)?;
+    // A USING alias names just the merged columns, which lead the output. Its item goes before the
+    // join's own, which callers expect to be last.
+    if let Some((alias, pos)) = using_alias {
+        let mut inputs = left_set.iter().chain(right_set.iter()).filter_map(|i| b.scope().ok()?.namespace.get(*i));
+        if inputs.any(|item| item.rel_visible && item.alias.as_deref() == Some(alias.as_str())) {
+            return Err(diag::duplicate_alias(&alias, pos));
+        }
+        let columns = output.iter().take(using_names.len()).cloned().collect();
+        b.scope_mut()?.namespace.push(NsItem {
+            alias: Some(alias),
+            schema: None,
+            rt_index: None,
+            columns,
+            rel_visible: true,
+            cols_visible: false,
+            lateral_only: false,
+            lateral_ok: true,
+            view: None,
+        });
+    }
     b.scope_mut()?.namespace.push(NsItem {
         alias: None,
         schema: None,
@@ -121,6 +154,47 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         view: None,
     });
     Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals })))
+}
+
+/// `(a JOIN b ...) AS alias [(cols)]` (PG transformFromClauseItem): the alias names the join's output
+/// columns and hides every name inside the parentheses, which are the namespace items from `base` on.
+pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) -> Result<()> {
+    let name = b.ident(&alias.name);
+    let columns: Vec<String> = alias.columns.iter().map(|c| b.ident(&c.name)).collect();
+    if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
+        return Err(syntax_error_at(&dt.to_string()));
+    }
+    let namespace = &mut b.scope_mut()?.namespace;
+    if namespace[..base.min(namespace.len())]
+        .iter()
+        .any(|ns| ns.rel_visible && ns.cols_visible && ns.alias.as_deref() == Some(name.as_str()))
+    {
+        return Err(diag::duplicate_alias(&name, None));
+    }
+    let Some((top, inner)) = namespace.get_mut(base..).and_then(<[NsItem]>::split_last_mut) else {
+        return Err(PgError::internal("binder: aliased join added no namespace item"));
+    };
+    for item in inner {
+        item.rel_visible = false;
+        item.cols_visible = false;
+    }
+    top.columns.retain(|c| !c.hidden_from_star && !c.dropped);
+    if columns.len() > top.columns.len() {
+        return Err(PgError::new(
+            SqlState::INVALID_COLUMN_REFERENCE,
+            format!(
+                "join expression \"{name}\" has {} columns available but {} columns specified",
+                top.columns.len(),
+                columns.len()
+            ),
+        ));
+    }
+    for (column, new_name) in top.columns.iter_mut().zip(columns) {
+        column.name = new_name;
+    }
+    top.alias = Some(name);
+    top.rel_visible = true;
+    Ok(())
 }
 
 /// Map the sqlparser operator to a join kind and its constraint (module docs, step 2). Syntax
@@ -200,7 +274,11 @@ fn collect_leaves(item: &FromItem, out: &mut Vec<u32>) {
 fn side_indices(ns: &[NsItem], own: usize, leaves: &[u32]) -> Vec<usize> {
     ns.iter()
         .enumerate()
-        .filter(|(i, item)| *i == own || item.rt_index.is_some_and(|rt| leaves.contains(&rt)))
+        .filter(|(i, item)| {
+            // The `USING .. AS x` item of the join at `own` sits just before it.
+            let using_alias = *i + 1 == own && item.rt_index.is_none() && item.alias.is_some() && !item.cols_visible;
+            *i == own || using_alias || item.rt_index.is_some_and(|rt| leaves.contains(&rt))
+        })
         .map(|(i, _)| i)
         .collect()
 }

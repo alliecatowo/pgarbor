@@ -180,6 +180,43 @@ fn is_preparable(s: &Statement) -> bool {
     )
 }
 
+/// `Binder::scratch` keys for PREPARE: the statement's 1-based character position and the whole
+/// submitted query string.
+pub(super) const PREPARE_POS_KEY: &str = "prepare position";
+pub(super) const PREPARE_SOURCE_KEY: &str = "prepare query string";
+
+/// 1-based character positions of the items of a PREPARE parameter type list, in the statement
+/// that starts at character `start`.
+fn prepare_type_positions(text: &str, start: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut item_next = false;
+    for (chars, c) in (start..).zip(text.chars()) {
+        if item_next && !c.is_whitespace() {
+            out.push(chars);
+            item_next = false;
+        }
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' => {
+                depth += 1;
+                item_next = depth == 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            ',' if depth == 1 => item_next = true,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// PREPARE.
 pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result<BoundStatement> {
     let Statement::Prepare { name, data_types, statement } = stmt else {
@@ -191,8 +228,10 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
     }
     let prepared_name = b.ident(name);
     let mut declared: Vec<TypeId> = Vec::with_capacity(data_types.len());
-    for dt in data_types {
-        declared.push(types::resolve_data_type(b, dt, None)?.id);
+    let positions = b.scratch.get(PREPARE_POS_KEY).and_then(|p| p.parse::<u32>().ok()).map(|start| prepare_type_positions(stmt_text, start));
+    for (i, dt) in data_types.iter().enumerate() {
+        let pos = positions.as_ref().and_then(|p| p.get(i).copied());
+        declared.push(types::resolve_data_type(b, dt, pos)?.id);
     }
 
     // The inner statement sees its own parameter table, seeded with the declared types.
@@ -206,6 +245,7 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
         param_types,
         statement: Box::new(bound_inner),
         text: stmt_text.to_string(),
+        query_string: b.scratch.get(PREPARE_SOURCE_KEY).cloned().unwrap_or_else(|| stmt_text.to_string()),
     })))
 }
 

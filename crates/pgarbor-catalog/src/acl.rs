@@ -375,45 +375,70 @@ fn warning(state: SqlState, msg: String) -> PgError {
 
 /// Shared ExecGrant core (`select_best_grantor` + `restrict_and_check_grant` +
 /// `merge_acl_with_grant`) for one object.
-fn exec_grant(req: &AclRequest, is_grant: bool) -> Result<AclChange> {
+/// GRANT or REVOKE on one column of `relation`, whose table-level ACL is `table_acl`: table-level
+/// grant options count for the column too (PG `ExecGrant_Attribute` merges the two ACLs), and the
+/// messages name the column of the relation.
+pub(crate) fn column_privileges(
+    req: &AclRequest,
+    is_grant: bool,
+    relation: &str,
+    table_acl: &Acl,
+) -> Result<AclChange> {
+    exec_grant(req, is_grant, Some((relation, table_acl)))
+}
+
+fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>) -> Result<AclChange> {
     if req.grantor != req.caller {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "grantor must be current user"));
     }
     let graph = RoleGraph::build(req.snapshot, DEFAULT_DATABASE_OID)?;
     let old_acl = effective_acl(req.kind, req.owner, req.current)?;
 
-    let (grantor, avail_goptions) = select_best_grantor(&graph, req.caller, req.privileges, &old_acl, req.owner);
+    let mut held = old_acl.clone();
+    if let Some((_, table_acl)) = column_of {
+        held.extend(table_acl.iter().cloned());
+    }
+    let (grantor, avail_goptions) = select_best_grantor(&graph, req.caller, req.privileges, &held, req.owner);
 
     // With no grant options, having any privilege at all on the object gets you by.
     if avail_goptions == 0 {
         let whole = req.kind.all_privileges();
-        let any = privilege_mask(&graph, grantor, req.owner, &old_acl, whole, false)?
-            | privilege_mask(&graph, grantor, req.owner, &old_acl, whole, true)?;
+        let any = privilege_mask(&graph, grantor, req.owner, &held, whole, false)?
+            | privilege_mask(&graph, grantor, req.owner, &held, whole, true)?;
         if any == 0 {
-            return Err(crate::errors::permission_denied_for(req.kind.word(), req.object_name));
+            return Err(match column_of {
+                Some((relation, _)) => PgError::new(
+                    SqlState::INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for column \"{}\" of relation \"{relation}\"", req.object_name),
+                ),
+                None => crate::errors::permission_denied_for(req.kind.word(), req.object_name),
+            });
         }
     }
 
     let this_privileges = req.privileges & avail_goptions;
     let all_privs = req.privileges == req.kind.all_privileges();
     let mut warnings = Vec::new();
-    let name = req.object_name;
+    let name = match column_of {
+        Some((relation, _)) => format!("column \"{}\" of relation \"{relation}\"", req.object_name),
+        None => format!("\"{}\"", req.object_name),
+    };
     if is_grant {
         if this_privileges == 0 {
-            warnings.push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("no privileges were granted for \"{name}\"")));
+            warnings.push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("no privileges were granted for {name}")));
         } else if !all_privs && this_privileges != req.privileges {
             warnings
-                .push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("not all privileges were granted for \"{name}\"")));
+                .push(warning(WARNING_PRIVILEGE_NOT_GRANTED, format!("not all privileges were granted for {name}")));
         }
     } else if this_privileges == 0 {
         warnings.push(warning(
             WARNING_PRIVILEGE_NOT_REVOKED,
-            format!("no privileges could be revoked for \"{name}\""),
+            format!("no privileges could be revoked for {name}"),
         ));
     } else if !all_privs && this_privileges != req.privileges {
         warnings.push(warning(
             WARNING_PRIVILEGE_NOT_REVOKED,
-            format!("not all privileges could be revoked for \"{name}\""),
+            format!("not all privileges could be revoked for {name}"),
         ));
     }
 
@@ -439,16 +464,68 @@ fn exec_grant(req: &AclRequest, is_grant: bool) -> Result<AclChange> {
     Ok(AclChange { acl: stored, warnings })
 }
 
+/// The ACL that `ALTER DEFAULT PRIVILEGES` leaves in the entry of `role` after one GRANT or REVOKE
+/// on `old` (PG `merge_acl_with_grant` with `role` as grantor and owner).
+#[allow(clippy::too_many_arguments)]
+pub fn merge_default_acl(
+    graph: &RoleGraph,
+    old: Acl,
+    role: Oid,
+    privileges: u32,
+    grantees: &[Oid],
+    is_grant: bool,
+    grant_option: bool,
+    cascade: bool,
+) -> Result<Acl> {
+    let chg = if is_grant { ModeChg::Add } else { ModeChg::Del };
+    let mut acl = old;
+    for &grantee in grantees {
+        let m = AclItem {
+            grantee,
+            grantor: role,
+            privileges: if is_grant || !grant_option { privileges } else { 0 },
+            grant_options: if !is_grant || grant_option { privileges } else { 0 },
+        };
+        acl = aclupdate(graph, &acl, &m, chg, role, cascade)?;
+    }
+    Ok(acl)
+}
+
+/// The explicit ACL a new object starts with (PG `get_user_default_acl`): the global entry (or the
+/// hardwired default) plus the per-schema entry. `None` when that equals the hardwired default.
+pub fn user_default_acl(
+    graph: &RoleGraph,
+    kind: AclObject,
+    owner: Oid,
+    global: Option<&Acl>,
+    schema: Option<&Acl>,
+) -> Result<Option<Acl>> {
+    if global.is_none() && schema.is_none() {
+        return Ok(None);
+    }
+    let default = acldefault(kind, owner)?;
+    let mut acl = global.cloned().unwrap_or_else(|| default.clone());
+    for item in schema.into_iter().flatten() {
+        acl = aclupdate(graph, &acl, item, ModeChg::Add, owner, false)?;
+    }
+    Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
+}
+
+/// Whether two ACLs hold the same items, in any order.
+pub(crate) fn same_items(a: &Acl, b: &Acl) -> bool {
+    acl_equal(a, b)
+}
+
 /// GRANT on one object (module docs).
 // CONTRACT
 pub fn grant_privileges(req: &AclRequest) -> Result<AclChange> {
-    exec_grant(req, true)
+    exec_grant(req, true, None)
 }
 
 /// REVOKE on one object (module docs).
 // CONTRACT
 pub fn revoke_privileges(req: &AclRequest) -> Result<AclChange> {
-    exec_grant(req, false)
+    exec_grant(req, false, None)
 }
 
 /// PG `aclnewowner`: rewrite grantee/grantor references from `old_owner` to `new_owner`, merging
@@ -586,6 +663,23 @@ impl RoleGraph {
     /// True if `role` is a superuser.
     pub fn is_superuser(&self, role: Oid) -> bool {
         self.superusers.contains(&role)
+    }
+
+    /// Table and sequence privileges `role` holds through the predefined roles `pg_read_all_data`
+    /// (SELECT) and `pg_write_all_data` (INSERT, UPDATE, DELETE). Holding either also gives USAGE
+    /// on every schema.
+    pub fn predefined_data_privileges(&self, role: Oid) -> u32 {
+        const PG_READ_ALL_DATA: Oid = 6181;
+        const PG_WRITE_ALL_DATA: Oid = 6182;
+        let roles = self.closure(role, Recurse::Privs);
+        let mut privs = 0;
+        if roles.contains(&PG_READ_ALL_DATA) {
+            privs |= crate::model::acl_mode::SELECT;
+        }
+        if roles.contains(&PG_WRITE_ALL_DATA) {
+            privs |= crate::model::acl_mode::INSERT | crate::model::acl_mode::UPDATE | crate::model::acl_mode::DELETE;
+        }
+        privs
     }
 }
 

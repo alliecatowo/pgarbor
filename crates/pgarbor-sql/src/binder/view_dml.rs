@@ -14,8 +14,8 @@
 //!   "cannot insert into view", 0A000 "cannot insert into column"), map view attnums to base attnums,
 //!   add the view quals to UPDATE/DELETE, build the WITH CHECK OPTIONs and replace the target by the base
 //!   table (view column defaults override the base defaults).
-use pgarbor_catalog::model::{RelKind, TriggerEvent, TriggerTiming};
-use pgarbor_catalog::Relation;
+use pgarbor_catalog::model::{GeneratedKind, RelKind, TriggerEvent, TriggerTiming};
+use pgarbor_catalog::{CatalogEnv, Relation};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{Ident, Statement};
 
@@ -324,7 +324,17 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
         let mut live = cur.columns.iter().enumerate().filter(|(_, c)| !c.dropped).map(|(i, _)| i);
         for te in sel.target_list.iter().filter(|t| !t.junk) {
             let Some(i) = live.next() else { break };
+            // A VIRTUAL generated column reads as its expansion but is still a column of the base
+            // relation (PG expands it only after the view's target list has been analyzed).
+            let virtual_column = te.origin.filter(|o| match &inner {
+                Inner::Base(oid) => o.table == *oid && is_virtual_column(env, *oid, o.attnum),
+                Inner::View(_) => false,
+            });
             let detail = match &te.expr.kind {
+                _ if virtual_column.is_some() => {
+                    level.col_map[i] = virtual_column.map(|o| o.attnum);
+                    None
+                }
                 ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == from_rt => {
                     if c.attnum > 0 {
                         level.col_map[i] = Some(c.attnum);
@@ -917,4 +927,10 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     // remapped yet.
     m.target = tt;
     Ok(())
+}
+
+fn is_virtual_column(env: &CatalogEnv, table: Oid, attnum: i16) -> bool {
+    env.snapshot()
+        .relation(table)
+        .is_some_and(|r| r.columns.iter().any(|c| c.attnum == attnum && c.generated == Some(GeneratedKind::Virtual)))
 }

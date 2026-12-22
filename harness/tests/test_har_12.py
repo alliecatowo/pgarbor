@@ -127,9 +127,9 @@ def test_all_normalizers_compose_idempotently() -> None:
 
 def test_registry_names_and_defaults() -> None:
     assert set(REGISTRY) == {"user_oids", "timestamps", "uuids", "pids", "xids", "lsns",
-                             "explain_numbers"}
+                             "explain_numbers", "volatile_identifiers"}
     defaults = {n for n, v in REGISTRY.items() if v.default}
-    assert defaults == {"user_oids"}
+    assert defaults == {"user_oids", "volatile_identifiers"}
 
 
 # ---------------------------------------------------------------------------------------------

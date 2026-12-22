@@ -731,6 +731,24 @@ impl ExprRewriter for NoRewrite {
     }
 }
 
+/// `ALTER DEFAULT PRIVILEGES`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultPrivilegesSpec {
+    /// `FOR ROLE` roles; empty means the current user.
+    pub roles: Vec<Oid>,
+    /// `IN SCHEMA` schemas; empty means the global entry.
+    pub schemas: Vec<Oid>,
+    pub kind: crate::acl::AclObject,
+    pub is_grant: bool,
+    /// `WITH GRANT OPTION` for GRANT, `GRANT OPTION FOR` for REVOKE.
+    pub grant_option: bool,
+    /// `None` is `ALL [PRIVILEGES]`.
+    pub privileges: Option<u32>,
+    /// 0 is PUBLIC.
+    pub grantees: Vec<Oid>,
+    pub cascade: bool,
+}
+
 /// An index column named by `ALTER INDEX ... ALTER COLUMN`: its 1-based number or its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexColumnSpec {
