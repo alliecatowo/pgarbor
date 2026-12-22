@@ -58,9 +58,14 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
     // `transform` is bottom-up: the `test` expression of a sub-link is already processed when the
     // sub-link itself is turned into a sub-plan (`map_children` visits `SubLink::test`).
     e.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+        let written = matches!(node.kind, ExprKind::SubLink(_)).then(|| node.clone());
         let BoundExpr { kind, ty, collation } = node;
         match kind {
-            ExprKind::SubLink(sl) => make_subplan(&mut *st, *sl, ty),
+            ExprKind::SubLink(sl) => {
+                let planned = make_subplan(&mut *st, *sl, ty)?;
+                st.planned_sublinks.extend(written.map(|e| (e, planned.clone())));
+                Ok(planned)
+            }
             other => Ok(BoundExpr { kind: other, ty, collation }),
         }
     })

@@ -146,3 +146,4 @@ mod lock_partitioned_rows;
 mod secured_system_columns;
 mod lock_sub_selects;
 mod joined_whole_rows;
+mod grouped_sub_selects;

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::BoundCte;
+use pgarbor_sql::ir::{BoundCte, BoundExpr};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::plan::{CteDef, SubPlanDef};
@@ -132,6 +132,9 @@ pub struct PlannerState<'a> {
     pub level_cte_scopes: Vec<Vec<std::sync::Arc<CteScope>>>,
     /// What relations the plan names but does not scan require (`Plan::unscanned`).
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Sub-links and the sub-plans they became. A node's `vars` keep the sub-link of a value computed below it, which
+    /// EXPLAIN shows as the sub-plan.
+    pub planned_sublinks: Vec<(BoundExpr, BoundExpr)>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
     pub dep_relations: Vec<Oid>,
@@ -182,6 +185,7 @@ impl<'a> PlannerState<'a> {
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
+            planned_sublinks: Vec::new(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),

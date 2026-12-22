@@ -383,6 +383,17 @@ fn window_texts(
     Ok(())
 }
 
+/// `e` with the expressions behind the slots it takes from a row with `vars`: a value that a sub-select went into
+/// (`subplan::process_sublinks_above`). Every other reference is a bind-time one here.
+fn spell_slots(e: BoundExpr, vars: &[BoundExpr]) -> Result<BoundExpr> {
+    e.transform(&mut |x: BoundExpr| {
+        Ok(match &x.kind {
+            ExprKind::InputRef(slot) => vars.get(*slot as usize).cloned().unwrap_or(x),
+            _ => x,
+        })
+    })
+}
+
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     render_with_windows(st, e, sc, Vec::new())
@@ -402,7 +413,14 @@ fn render_with_windows(
         namer: &namer,
         opts: DeparseOptions { explain: true, ..DeparseOptions::default() },
     };
-    deparse_expr(&ctx, e)
+    if !e.contains_sublink() {
+        return deparse_expr(&ctx, e);
+    }
+    let planned = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        let sub_plan = st.planned_sublinks.iter().find(|(sub_link, _)| *sub_link == x);
+        Ok(sub_plan.map(|(_, planned)| planned.clone()).unwrap_or(x))
+    })?;
+    deparse_expr(&ctx, &planned)
 }
 
 fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Result<Vec<String>> {
@@ -885,7 +903,7 @@ fn ann(
     if let NodeKind::Filter(f) = &mut node.kind {
         node.props.clear();
         let mut inner = pend;
-        inner.filters.push((f.predicate.clone(), level));
+        inner.filters.push((spell_slots(f.predicate.clone(), &f.input.vars)?, level));
         return ann(st, &mut f.input, inner, outer, visited);
     }
     let drops_junk = drops_junk(node);
@@ -1081,7 +1099,8 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         }
         NodeKind::Aggregate(a) => {
             agg_key_props(st, &mut props, a, sc_up)?;
-            push_filter(st, &mut props, "Filter", a.having.as_ref(), &pend_all, sc_up)?;
+            let having = a.having.clone().map(|e| spell_slots(e, &node.vars)).transpose()?;
+            push_filter(st, &mut props, "Filter", having.as_ref(), &pend_all, sc_up)?;
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
