@@ -142,8 +142,28 @@ fn suppress_redundant_updates(
     Ok(Some(new.to_vec()))
 }
 
-/// Apply BEFORE ROW triggers, carrying the current NEW image from one to the next. `None`: a trigger
-/// returned NULL, so the row is skipped.
+/// NEW has no generated values while BEFORE triggers run.
+fn clear_generated(td: &TableDesc, row: &mut [Datum]) {
+    for (slot, col) in row.iter_mut().zip(&td.cols) {
+        if col.generated.is_some() {
+            *slot = Datum::Null;
+        }
+    }
+}
+
+/// Recompute the stored generated columns of a row image that the planner did not compute, or that a
+/// BEFORE trigger may have changed (PG `ExecComputeStoredGenerated`).
+pub(crate) fn recompute_stored(cx: &mut ExecContext, td: &TableDesc, row: &mut Vec<Datum>) -> Result<()> {
+    if td.stored_generated.is_empty() {
+        return Ok(());
+    }
+    let mut rt = crate::runtime::Runtime::default();
+    let mut ex = crate::runtime::Executor::new(&mut rt, cx);
+    crate::dml_update::recompute_generated(&mut ex, &td.stored_generated, row)
+}
+
+/// Apply BEFORE ROW triggers, carrying the current NEW image from one to the next, then compute the
+/// stored generated columns from the result. `None`: a trigger returned NULL, so the row is skipped.
 pub(crate) fn before_row(
     cx: &mut ExecContext,
     td: &TableDesc,
@@ -156,8 +176,8 @@ pub(crate) fn before_row(
     if triggers.is_empty() {
         return Ok(Some(row));
     }
-    if td.cols.iter().any(|c| c.generated.is_some()) {
-        return Err(crate::ddl_objects::unsupported_trigger("BEFORE ROW triggers with generated columns"));
+    if event != TriggerEvent::Delete {
+        clear_generated(td, &mut row);
     }
     for trigger in &triggers {
         let new = (event != TriggerEvent::Delete).then_some(row.as_slice());
@@ -175,6 +195,11 @@ pub(crate) fn before_row(
             }
             Some(_) => {}
         }
+    }
+    if event != TriggerEvent::Delete {
+        // A value a trigger assigned to a generated column does not survive.
+        clear_generated(td, &mut row);
+        recompute_stored(cx, td, &mut row)?;
     }
     Ok(Some(row))
 }

@@ -195,7 +195,7 @@ pub fn insert_input_row(
         };
     }
     let Some(row) =
-        crate::dml_update::before_row_stored(ex, td, TriggerEvent::Insert, None, row, &[], &spec.generated)?
+        crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])?
     else {
         return Ok(None);
     };
@@ -254,6 +254,7 @@ mod tests {
             indexes: Vec::new(),
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
+            stored_generated: Vec::new(),
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }
