@@ -103,7 +103,10 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // whatever the input holds, so FROM and WHERE are never evaluated.
     let one_group;
     let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
-        crate::unscanned::require_from_and_where(st, sel)?;
+        // A HAVING or WHERE that can never be true leaves PostgreSQL a dummy input, not a discarded one.
+        let quals = sel.where_.iter().chain(&sel.having).cloned().collect();
+        let never_true = crate::planner::is_const_false(&simplify::simplify_quals(st, quals)?);
+        crate::unscanned::require_from_and_where(st, sel, never_true)?;
         one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
         &one_group
     } else {
@@ -622,7 +625,7 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // ---------------------------------------------------------------------------------------------
 
 /// Record `UPDATE` on the relation or view of `entry` if its rows are locked (PG `ACL_SELECT_FOR_UPDATE`).
-fn require_lock(st: &mut PlannerState, entry: &RangeEntry) {
+pub(crate) fn require_lock(st: &mut PlannerState, entry: &RangeEntry) {
     let table = match &entry.kind {
         RangeKind::Relation { oid, .. } => Some(*oid),
         _ => entry.access.view,

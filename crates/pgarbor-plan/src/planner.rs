@@ -468,7 +468,7 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 }
 
 /// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
-fn is_const_false(quals: &[BoundExpr]) -> bool {
+pub(crate) fn is_const_false(quals: &[BoundExpr]) -> bool {
     matches!(quals, [q] if q.is_false_const() || q.is_null_const())
 }
 
