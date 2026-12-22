@@ -616,6 +616,45 @@ mod tests {
     use pgarbor_common::SqlState;
 
     #[test]
+    fn views_read_inside_functions_stay_locked() -> Result<()> {
+        use pgarbor_types::Datum;
+
+        let db = crate::database::Database::in_memory()?;
+        let mut session = db.session("main", crate::types::SessionOptions::default())?;
+        session.simple_query(
+            "CREATE TABLE t(a int);
+             CREATE VIEW v_static AS SELECT a FROM t;
+             CREATE VIEW v_expr AS SELECT a FROM t;
+             CREATE VIEW v_loop AS SELECT a FROM t;
+             CREATE VIEW v_inner AS SELECT a FROM t;
+             CREATE VIEW v_dynamic AS SELECT a FROM v_inner;
+             CREATE VIEW v_sql AS SELECT a FROM t;
+             CREATE VIEW v_text AS SELECT a::text::tsvector FROM t;
+             CREATE FUNCTION read_plpgsql() RETURNS void LANGUAGE plpgsql AS $$
+             DECLARE n bigint; r record;
+             BEGIN
+                 PERFORM * FROM v_static;
+                 n := (SELECT count(*) FROM v_expr);
+                 FOR r IN SELECT * FROM v_loop LOOP END LOOP;
+                 EXECUTE 'SELECT * FROM v_dynamic';
+             END $$;
+             CREATE FUNCTION read_sql() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM v_sql';",
+        )?;
+        session.simple_query("BEGIN")?;
+        session.simple_query("SELECT read_plpgsql(), read_sql()")?;
+        session.simple_query("SELECT * FROM ts_stat('SELECT * FROM v_text')")?;
+        let locked = session.query(
+            "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+             WHERE c.relkind = 'v' AND c.relname LIKE 'v\\_%' AND l.mode = 'AccessShareLock' ORDER BY 1",
+            &[],
+        )?;
+        let expected = ["v_dynamic", "v_expr", "v_inner", "v_loop", "v_sql", "v_static", "v_text"];
+        assert_eq!(locked.rows(), expected.map(|v| vec![Datum::Text(v.into())]));
+        session.simple_query("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
     fn view_locks_reject_stale_binding_even_without_waiting() -> Result<()> {
         let db = crate::database::Database::in_memory()?;
         let mut reader = db.session("main", crate::types::SessionOptions::default())?;

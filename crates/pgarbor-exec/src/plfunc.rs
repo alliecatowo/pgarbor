@@ -474,8 +474,10 @@ pub fn call_sql_function(
         let step = (|| -> Result<spi::SpiResult> {
             let bound = {
                 let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(&body.casts));
-                spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?
+                let transform = spi::transform_null_equals(cx);
+                spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };
+            spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(analysis)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
