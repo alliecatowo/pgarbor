@@ -21,7 +21,7 @@
 //! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
 use std::cell::RefCell;
 
-use pgarbor_catalog::session::{ActivityRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
 use pgarbor_exec::EngineServices;
@@ -166,6 +166,26 @@ impl EngineServices for SessionServices<'_> {
             }
         }
         Ok(rows)
+    }
+    fn current_branch(&self) -> Result<Option<String>> {
+        // Looked up by id, so a rename by another session is reflected.
+        let all = self.db.inner.engine.branches().list(true)?;
+        Ok(all.into_iter().find(|b| b.id == self.shared.branch).map(|b| b.name))
+    }
+    fn branches(&self) -> Result<Vec<BranchRow>> {
+        let manager = self.db.inner.engine.branches();
+        let all = manager.list(true)?;
+        let default_id = manager.default_branch()?.map(|b| b.id);
+        let (space, _) = pgarbor_branches::space::branch_space(self.db.inner.engine.container())?;
+        let rows = all.iter().filter(|b| b.is_active()).map(|b| BranchRow {
+            name: b.name.clone(),
+            parent: b.parent.and_then(|id| all.iter().find(|p| p.id == id)).map(|p| p.name.clone()),
+            created: unix_ms_to_timestamptz(b.created_unix_ms),
+            fork_point: b.parent.map(|_| i64::try_from(b.created_at_seq.0).unwrap_or(i64::MAX)),
+            size_bytes: space.iter().find(|s| s.id == b.id).map_or(0, |s| i64::try_from(s.bytes).unwrap_or(i64::MAX)),
+            is_default: default_id == Some(b.id),
+        });
+        Ok(rows.collect())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         Ok(Vec::new())

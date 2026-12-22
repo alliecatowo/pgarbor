@@ -48,7 +48,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Where the database / branch comes from (flags shared by many commands).
+// Where the database / branch comes from (flags shared by many commands).
 // CONTRACT
 #[derive(Args, Debug, Clone, Default)]
 pub struct TargetFlags {
@@ -63,7 +63,8 @@ pub struct TargetFlags {
     pub handle: Option<PathBuf>,
 }
 
-/// Just `--db` (branch administration commands name the branch positionally).
+// Just `--db` (branch administration commands name the branch positionally).
+// Plain comment on purpose: clap turns `///` on a flattened struct into the help text of every subcommand that flattens it.
 // CONTRACT
 #[derive(Args, Debug, Clone, Default)]
 pub struct DbFlag {
@@ -71,7 +72,7 @@ pub struct DbFlag {
     pub db: Option<PathBuf>,
 }
 
-/// Listener options shared by `serve` and `branch serve`.
+// Listener options shared by `serve` and `branch serve`.
 // CONTRACT
 #[derive(Args, Debug, Clone)]
 pub struct ServeOpts {
@@ -328,7 +329,9 @@ pub struct ImportArgs {
 // CONTRACT
 #[derive(Subcommand, Debug)]
 pub enum BranchCommand {
+    /// Create a branch from the default branch, another branch, or a snapshot.
     Create(BranchCreateArgs),
+    /// List branches (`--all` includes deleted ones that are still retained).
     List(BranchListArgs),
     /// Write a `.pgabranch` handle file.
     Link(BranchLinkArgs),
@@ -338,9 +341,13 @@ pub enum BranchCommand {
     Exec(BranchExecArgs),
     /// Serve a named branch (same as `serve --branch NAME`).
     Serve(BranchServeArgs),
+    /// Rename a branch.
     Rename(BranchRenameArgs),
+    /// Delete a branch; its data is retained for `restore` unless `--purge`.
     Delete(BranchDeleteArgs),
+    /// Reset a branch to a snapshot, to another branch, or to its parent.
     Reset(BranchResetArgs),
+    /// Compare two branches and report what differs.
     Compare(BranchCompareArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     ReleaseFork(BranchReleaseForkArgs),
@@ -348,6 +355,7 @@ pub enum BranchCommand {
     Detach(BranchDetachArgs),
     /// Streaming compact export of a branch into a new standalone `.pga`.
     Export(BranchExportArgs),
+    /// Named snapshots of a branch (create, list, drop).
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
     /// Restore a deleted (retained) branch.
@@ -439,7 +447,7 @@ pub struct BranchExecArgs {
     pub command: Vec<OsString>,
 }
 
-/// `--db` + `--handle` for commands whose branch is positional.
+// `--db` + `--handle` for commands whose branch is positional.
 // CONTRACT
 #[derive(Args, Debug, Clone, Default)]
 pub struct BranchTarget {
@@ -575,12 +583,15 @@ pub struct BranchExportArgs {
     pub db: DbFlag,
 }
 
-/// `pgarbor branch snapshot ...`
+// `pgarbor branch snapshot ...`
 // CONTRACT
 #[derive(Subcommand, Debug)]
 pub enum SnapshotCommand {
+    /// Record a named snapshot of a branch's current state.
     Create { branch: String, label: String, #[command(flatten)] db: DbFlag },
+    /// List the named snapshots of a branch.
     List { branch: String, #[command(flatten)] db: DbFlag },
+    /// Remove a named snapshot of a branch.
     Drop { branch: String, label: String, #[command(flatten)] db: DbFlag },
 }
 

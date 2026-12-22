@@ -112,6 +112,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Collation(c)) => Ok((c.namespace, c.owner)),
             Some(ExtObject::Extension(e)) => Ok((e.namespace, e.owner)),
             Some(ExtObject::TsConfig(c)) => Ok((c.namespace, c.owner)),
+            Some(ExtObject::TsDict(d)) => Ok((d.namespace, d.owner)),
             _ => Err(errors::cache_lookup_failed("object", addr.oid)),
         }
     }
@@ -176,6 +177,13 @@ impl<'a> CatalogTxn<'a> {
                     )));
                 }
             }
+            Some(ExtObject::TsDict(d)) => {
+                if env.ts_dict_in_namespace(ns, name).is_some_and(|other| other.oid != d.oid) {
+                    return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
+                        "text search dictionary \"{name}\" already exists in schema \"{ns_name}\"",
+                    )));
+                }
+            }
             Some(ExtObject::Operator(o)) => {
                 if env.lookup_operator_opt(Some(&ns_name), name, o.left, o.right).is_some_and(|f| f != o.oid) {
                     return Err(PgError::new(
@@ -221,6 +229,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.owner = new_owner,
             ExtObject::Extension(e) => e.owner = new_owner,
             ExtObject::TsConfig(c) => c.owner = new_owner,
+            ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),
         }
         self.put_ext(obj)
@@ -245,6 +254,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.name = new_name.to_string(),
             ExtObject::Extension(e) => e.name = new_name.to_string(),
             ExtObject::TsConfig(c) => c.name = new_name.to_string(),
+            ExtObject::TsDict(d) => d.name = new_name.to_string(),
             ExtObject::Operator(o) => o.name = new_name.to_string(),
             _ => return Err(PgError::internal("RENAME on an object without a name")),
         }
@@ -271,6 +281,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Conversion(c)) => c.name.clone(),
             Some(ExtObject::Collation(c)) => c.name.clone(),
             Some(ExtObject::TsConfig(c)) => c.name.clone(),
+            Some(ExtObject::TsDict(d)) => d.name.clone(),
             _ => return Err(errors::cache_lookup_failed("object", addr.oid)),
         };
         self.check_ext_name_free(addr, &name, new_ns)?;
@@ -284,6 +295,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Conversion(c) => c.namespace = new_ns,
             ExtObject::Collation(c) => c.namespace = new_ns,
             ExtObject::TsConfig(c) => c.namespace = new_ns,
+            ExtObject::TsDict(d) => d.namespace = new_ns,
             _ => return Err(PgError::internal("SET SCHEMA on an object without schema")),
         }
         self.put_ext(obj)

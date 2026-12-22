@@ -44,6 +44,8 @@
 use std::path::{Path, PathBuf};
 
 use pgarbor::Database;
+
+use crate::cmd::branch::hints;
 use pgarbor_branches::{CreateOptions, CreateSource, PurgeFilter};
 use pgarbor_common::BranchId;
 
@@ -67,7 +69,7 @@ fn open_for(db: &DbFlag) -> CliResult<(Database, PathBuf)> {
 
 fn with_db<T>(db_flag: &DbFlag, f: impl FnOnce(&Database, &Path) -> CliResult<T>) -> CliResult<T> {
     let (db, path) = open_for(db_flag)?;
-    let result = f(&db, &path);
+    let result = f(&db, &path).map_err(|e| hints::explain_branch_error(e, &db));
     let close_result = db.close().map_err(CliError::from);
     match result {
         Err(e) => Err(e),
