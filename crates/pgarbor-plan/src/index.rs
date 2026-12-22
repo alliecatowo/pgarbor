@@ -1497,7 +1497,6 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
         (Some(Way::Index(i)), _) if i < all.len() => i,
         (Some(Way::Tid(search)), _) => return tid_scan_node(st, scan, table, out, vars, base, search).map(Some),
         (Some(Way::Bitmap(path)), Some(rel)) => return Ok(Some(path.heap_scan(st, scan, table, out, vars, rel))),
-        (None, _) => return Ok(None),
         _ if only_index => return Ok(None),
         _ => return seq_scan_node(st, scan, table, out, vars, base).map(Some),
     };
