@@ -253,6 +253,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::CreateRole { kind, name, options } => ddl_objects::bind_create_role(b, *kind, name, options),
         ExtraStatement::AlterRole { name, options } => ddl_alter_other::bind_alter_role_options(b, name, options),
+        ExtraStatement::AlterRoleSetting { name, database, change } => {
+            ddl_alter_other::bind_alter_role_setting(b, name, database.as_ref(), change)
+        }
         ExtraStatement::AlterDomain { name, action } => ddl_alter_other::bind_alter_domain(b, name, action),
         ExtraStatement::CreateDatabase { name, options } => ddl_objects::bind_create_database_options(b, name, options),
         ExtraStatement::AlterDatabase { name, action } => ddl_alter_other::bind_alter_database(b, name, action),
@@ -300,6 +303,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_grant::bind_revoke_role_extra(b, option_for.as_ref(), roles, grantees, grantor.as_ref(), *cascade)
         }
         ExtraStatement::AlterDefaultPrivileges(stmt) => ddl_grant::bind_alter_default_privileges(b, stmt),
+        ExtraStatement::ParameterGrant(stmt) => ddl_grant::bind_parameter_grant(b, stmt),
         ExtraStatement::AlterTableOptions { if_exists, name, actions } => {
             ddl_alter::bind_alter_table_options(b, *if_exists, name, actions)
         }

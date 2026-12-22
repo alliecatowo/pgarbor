@@ -598,6 +598,9 @@ pub enum GrantTarget {
     AllFunctionsInSchema(Oid),
     /// A large object; it has no `ObjectAddress` class.
     LargeObject(Oid),
+    /// A configuration parameter, by its [`crate::acl::parameter_acl_name`]. The caller has checked that a
+    /// GRANT names a parameter that exists or a valid custom name.
+    Parameter(String),
 }
 
 /// GRANT / REVOKE privileges.

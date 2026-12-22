@@ -54,6 +54,23 @@ pub struct AlterDefaultPrivileges {
     pub cascade: bool,
 }
 
+/// `GRANT` or `REVOKE` of privileges `ON PARAMETER` (gram.y `GrantStmt` / `RevokeStmt` with
+/// `PARAMETER parameter_name_list`). `privileges` and `has_column_list` are as in
+/// [`AlterDefaultPrivileges`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterGrant {
+    pub is_grant: bool,
+    /// `WITH GRANT OPTION`, or `GRANT OPTION FOR` of a REVOKE.
+    pub grant_option: bool,
+    pub privileges: Option<Vec<Ident>>,
+    pub has_column_list: bool,
+    /// Parameter names, unquoted parts in lower case.
+    pub parameters: Vec<String>,
+    pub grantees: Vec<Ident>,
+    pub granted_by: Option<Ident>,
+    pub cascade: bool,
+}
+
 /// Which command an [`ExtraStatement::TransactionModes`] was written as.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,12 +248,10 @@ pub enum AlterDatabaseAction {
     OwnerTo(Ident),
     /// `WITH [ALLOW_CONNECTIONS b] [CONNECTION LIMIT n] [IS_TEMPLATE b]` (any subset, any order).
     Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
-    /// `SET guc { TO | = } value | FROM CURRENT` (`value` None) or `RESET guc` (`reset = true`).
-    Set { name: String, value: Option<Vec<String>>, reset: bool },
+    /// `SET ...` or `RESET ...`: a setting stored with the database.
+    Setting(RoutineSetting),
     /// `REFRESH COLLATION VERSION`.
     RefreshCollationVersion,
-    /// `RESET ALL`: drops every database-level setting of the database.
-    ResetAll,
     /// `SET TABLESPACE name`: moves the database; parsed so its syntax and transaction checks run first.
     SetTablespace(Ident),
 }
@@ -350,9 +365,10 @@ pub enum ExtraStatement {
     CreateSequence { temporary: bool, unlogged: bool, if_not_exists: bool, name: ObjectName, options: Vec<SequenceOptionAst> },
     /// `CREATE {ROLE|USER|GROUP} name [WITH] [options in any order]`.
     CreateRole { kind: RoleStmtKind, name: Ident, options: Vec<RoleOptionItem> },
-    /// `ALTER {ROLE|USER} name [WITH] [options in any order]` (the option-list form only; RENAME,
-    /// SET, RESET and IN DATABASE stay with sqlparser).
+    /// `ALTER {ROLE|USER} name [WITH] [options in any order]` (RENAME stays with sqlparser).
     AlterRole { name: Ident, options: Vec<RoleOptionItem> },
+    /// `ALTER {ROLE|USER} {name | ALL} [IN DATABASE d] {SET ... | RESET ...}`.
+    AlterRoleSetting { name: Ident, database: Option<Ident>, change: RoutineSetting },
     /// `ALTER SEQUENCE [IF EXISTS] name action`.
     AlterSequence { if_exists: bool, name: ObjectName, action: AlterSequenceAction },
     /// `ALTER DOMAIN name action`.
@@ -410,6 +426,8 @@ pub enum ExtraStatement {
     /// OPTION FOR] ...}` (gram.y `AlterDefaultPrivilegesStmt`). Bound by `binder::ddl_grant`, which
     /// validates it like PG and then reports 0A000 (default ACL storage is not implemented).
     AlterDefaultPrivileges(AlterDefaultPrivileges),
+    /// `GRANT .. ON PARAMETER ..` and `REVOKE .. ON PARAMETER ..`.
+    ParameterGrant(ParameterGrant),
     /// `ALTER TABLE [IF EXISTS] [ONLY] name RESET (..) [, SET (..) | RESET (..) ...]` (sqlparser has no
     /// `RESET` ALTER TABLE action).
     AlterTableOptions { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },

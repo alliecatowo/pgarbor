@@ -24,7 +24,7 @@ use pgarbor_sql::ir::{TransactionStmt, BoundStatement, CopyTarget, SetValue};
 use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::context::ExecContext;
+use crate::context::{ExecContext, ParameterRights};
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -251,6 +251,8 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
         return Ok(value);
     }
     if !name.eq_ignore_ascii_case("role") {
+        let rights = ParameterRights::of(&cx.se.env)?;
+        cx.se.guc.set_parameter_rights(rights);
         let new_value = cx.se.guc.set(name, value, local)?;
         refresh_search_path(cx, name)?;
         return Ok(new_value);
@@ -271,6 +273,20 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     };
     switch_role(cx, value, user, local)?;
     Ok(value.to_string())
+}
+
+/// Put back the value a function's `SET` clause replaced. The value was in force before, so the current user
+/// needs no right to set it.
+pub(crate) fn restore_setting(cx: &mut ExecContext, name: &str, value: &str) -> Result<()> {
+    cx.se.guc.set_parameter_rights(ParameterRights { superuser: true, granted: Vec::new() });
+    let restored = if name.eq_ignore_ascii_case("default_text_search_config") {
+        cx.se.guc.set_resolved(name, value, true)
+    } else {
+        cx.se.guc.set(name, value, true).map(|_| ())
+    };
+    cx.se.guc.set_parameter_rights(ParameterRights::default());
+    restored?;
+    refresh_search_path(cx, name)
 }
 
 /// PG `set_config_option` for `role` and `session_authorization`: neither may change while the

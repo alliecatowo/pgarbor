@@ -67,7 +67,7 @@ impl VirtualRelation for PgType {
             if !keep_oid(want_oid, t.oid) || !keep_name(req, 1, t.name) || !keep_oid_col(req, 2, t.namespace) {
                 continue;
             }
-            rows.push(builtin_row(schema, t)?);
+            rows.push(builtin_row(schema, snapshot, t)?);
         }
         let mut users: Vec<(Oid, UserTypeRef)> =
             snapshot.indexes().user_types.iter().map(|(oid, uref)| (*oid, *uref)).collect();
@@ -263,7 +263,7 @@ impl TypeRow<'_> {
 }
 
 /// One builtin `pg_type` row (module docs: builtin row rules).
-fn builtin_row(schema: &'static SystemRel, t: &BuiltinType) -> Result<Row> {
+fn builtin_row(schema: &'static SystemRel, snapshot: &CatalogSnapshot, t: &BuiltinType) -> Result<Row> {
     TypeRow {
         oid: t.oid,
         name: t.name,
@@ -294,7 +294,7 @@ fn builtin_row(schema: &'static SystemRel, t: &BuiltinType) -> Result<Row> {
         default_expr: None,
         default: None,
         defined: true,
-        acl: Datum::Null,
+        acl: d::acl_array(snapshot.unstored_type_acl(t.oid), snapshot),
     }
     .into_row(schema)
 }
@@ -324,7 +324,7 @@ fn user_row(
             (r.owner, None)
         }
     };
-    let mut acl = Datum::Null;
+    let mut acl = d::acl_array(snapshot.unstored_type_acl(oid), snapshot);
     let mut notnull = false;
     let mut default: Option<&str> = None;
     let mut subscript = 0;

@@ -34,14 +34,15 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::binder::{BindContext, BindSession, Binder, ExprCtx};
-use pgarbor_sql::ir::{AlterAction, AlterRelKeyword, BoundExpr};
+use pgarbor_sql::ir::{AlterAction, AlterRelKeyword, BoundExpr, ConfigChange};
 use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
-use crate::context::{ExecContext};
+use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
+use crate::ddl_objects::routine_config;
 use crate::eval;
 use crate::index_maint;
 use crate::result::ExecResult;
@@ -224,27 +225,23 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             run_plain(cx, |d| d.rename_role(role, new_name))?;
         }
-        AlterAction::RoleConfig { role, database, guc, value, from_current } => {
-            let role = *role;
-            let mut value = value.clone();
-            if let Some(guc) = guc {
-                if *from_current {
-                    value = Some(cx.se.guc.get(guc).ok_or_else(|| {
-                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
-                    })?);
-                } else if let Some(v) = &value {
-                    cx.se.guc.check_setting(guc, v)?;
-                    cx.se.guc.define_placeholder(guc)?;
-                } else {
-                    // PG validates a RESET only when the role has stored settings (`AlterSetting`).
-                    let snapshot = cx.se.env.snapshot();
-                    let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
-                    if stored.is_some_and(|r| !r.config.is_empty()) {
-                        cx.se.guc.check_reset(guc)?;
+        AlterAction::RoleConfig { role, database, change } => {
+            let (role, database) = (*role, database.as_deref());
+            run_plain(cx, |d| d.role_setting_database(role, database).map(drop))?;
+            let has_settings = {
+                let snapshot = cx.se.env.snapshot();
+                let db = database.and_then(|n| snapshot.database_by_name(n));
+                match (role, db) {
+                    (0, Some(db)) => !db.config.is_empty(),
+                    (_, None) if role != 0 => snapshot.role(role).is_some_and(|r| !r.config.is_empty()),
+                    _ => {
+                        let db = db.map_or(0, |d| d.oid);
+                        snapshot.role_settings().any(|s| s.role == role && s.database == db && !s.config.is_empty())
                     }
                 }
-            }
-            run_plain(cx, |d| d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref()))?;
+            };
+            let (guc, value) = stored_setting(cx, change, has_settings)?;
+            run_plain(cx, |d| d.alter_role_setting(role, database, guc.as_deref(), value.as_deref()))?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
             run_plain(cx, |d| d.rename_database(name, new_name))?;
@@ -253,25 +250,13 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let new_owner = *new_owner;
             run_plain(cx, |d| d.alter_database_owner(name, new_owner))?;
         }
-        AlterAction::DatabaseConfig { name, guc, value } => {
-            if let Some(v) = value {
-                cx.se.guc.check_setting(guc, v)?;
-                cx.se.guc.define_placeholder(guc)?;
-            } else if cx.se.env.snapshot().database_by_name(name).is_some_and(|d| !d.config.is_empty()) {
-                cx.se.guc.check_reset(guc)?;
+        AlterAction::DatabaseConfig { name, change } => {
+            run_plain(cx, |d| d.database_config_target(name, "ALTER DATABASE SET").map(drop))?;
+            let has_settings = cx.se.env.snapshot().database_by_name(name).is_some_and(|d| !d.config.is_empty());
+            match stored_setting(cx, change, has_settings)? {
+                (Some(guc), value) => run_plain(cx, |d| d.set_database_config(name, &guc, value.as_deref()))?,
+                (None, _) => run_plain(cx, |d| d.reset_database_config_all(name))?,
             }
-            run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
-        }
-        AlterAction::DatabaseConfigFromCurrent { name, guc } => {
-            // PG stores the session's current value (GetConfigOptionByName) as the database default.
-            let value = cx.se.guc.get(guc).ok_or_else(|| {
-                PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
-            })?;
-            cx.se.guc.check_setting(guc, &value)?;
-            run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
-        }
-        AlterAction::DatabaseResetAll { name } => {
-            run_plain(cx, |d| d.reset_database_config_all(name))?;
         }
         AlterAction::DatabaseRefreshCollation { name } => {
             run_plain(cx, |d| d.refresh_database_collation(name))?;
@@ -289,6 +274,26 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         }
     }
     Ok(ExecResult::command(action.tag()))
+}
+
+/// The parameter a stored `SET` / `RESET` names (None = all of them) and its new value (None = removed). PG
+/// `AlterSetting` checks the name of a `RESET` only when there are settings to remove it from.
+fn stored_setting(cx: &ExecContext, change: &ConfigChange, has_settings: bool) -> Result<(Option<String>, Option<String>)> {
+    let name = match change {
+        ConfigChange::ResetAll => return Ok((None, None)),
+        ConfigChange::Reset { name } => {
+            if has_settings {
+                cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
+                cx.se.guc.check_reset(name)?;
+            }
+            return Ok((Some(name.clone()), None));
+        }
+        ConfigChange::Set { name, .. } | ConfigChange::FromCurrent { name } => name,
+    };
+    let entry = routine_config(cx, Vec::new(), std::slice::from_ref(change))?.pop().unwrap_or_default();
+    let (name, value) = entry.split_once('=').unwrap_or((name, ""));
+    cx.se.guc.define_placeholder(name)?;
+    Ok((Some(name.to_string()), Some(value.to_string())))
 }
 
 /// One catalog statement that returns nothing, followed by its data-level follow-ups.

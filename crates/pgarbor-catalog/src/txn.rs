@@ -187,6 +187,15 @@ impl<'a> CatalogTxn<'a> {
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> Result<()> {
+        // The ACL of a relation's row type goes with the relation.
+        let rowtype = match kind {
+            ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),
+            _ => None,
+        };
+        if let Some(ExtObject::TypeAcl(a)) = rowtype.and_then(|t| self.data.ext.get(&t)) {
+            let acl = a.oid;
+            self.remove(ObjKind::Ext, acl)?;
+        }
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }

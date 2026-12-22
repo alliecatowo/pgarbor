@@ -815,7 +815,7 @@ impl VirtualScanSource {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
-        } else if let Some(rows) = crate::large_object::catalog_rows(&*ex.cx.txn, ex.cx.se.env.snapshot(), self.oid)? {
+        } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), ex.cx.se.env.snapshot(), self.oid)? {
             rows
         } else {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);

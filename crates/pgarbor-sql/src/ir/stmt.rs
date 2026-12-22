@@ -28,7 +28,7 @@ use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{
     Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
 };
-use pgarbor_common::{Oid, PgError};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::TypeId;
 
 // ---------------------------------------------------------------------------------------------
@@ -604,21 +604,16 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
-    /// `from_current` stores the session's current value.
-    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
+    /// `alter_role_setting`: `role` 0 = ALL. The executor resolves the change against the session settings.
+    RoleConfig { role: Oid, database: Option<String>, change: ConfigChange },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.
     DatabaseOwner { name: String, new_owner: Oid },
-    /// `set_database_config(name, guc, value)`.
-    DatabaseConfig { name: String, guc: String, value: Option<String> },
+    /// `set_database_config`, resolved like `RoleConfig`.
+    DatabaseConfig { name: String, change: ConfigChange },
     /// `alter_database_options(name, allow_conn, conn_limit, is_template)`.
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
-    /// `ALTER DATABASE name SET guc FROM CURRENT`: stores the session's current value of `guc`.
-    DatabaseConfigFromCurrent { name: String, guc: String },
-    /// `ALTER DATABASE name RESET ALL`: removes every database-level setting.
-    DatabaseResetAll { name: String },
     /// `ALTER DATABASE name REFRESH COLLATION VERSION`.
     DatabaseRefreshCollation { name: String },
     /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
@@ -674,8 +669,6 @@ impl AlterAction {
             | AlterAction::DatabaseOwner { .. }
             | AlterAction::DatabaseConfig { .. }
             | AlterAction::DatabaseOptions { .. }
-            | AlterAction::DatabaseConfigFromCurrent { .. }
-            | AlterAction::DatabaseResetAll { .. }
             | AlterAction::DatabaseRefreshCollation { .. }
             | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
             AlterAction::Owner { .. } => "ALTER OWNER",
@@ -695,7 +688,7 @@ pub struct BoundCreateFunction {
     pub config: Vec<ConfigChange>,
 }
 
-/// One `SET` / `RESET` clause of a routine. Applying it needs the session settings (current values,
+/// One `SET` / `RESET` clause of a routine, or one stored for a role or a database. Applying it needs the session settings (current values,
 /// canonical names, validation), so the executor turns the list into `proconfig` entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigChange {
@@ -1105,6 +1098,17 @@ pub enum LargeObjectChange {
     Owner(Oid),
 }
 
+/// `GRANT` / `REVOKE` of privileges on configuration parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundParameterGrant {
+    /// Parameter names as written, unquoted parts in lower case.
+    pub parameters: Vec<String>,
+    pub revoke: bool,
+    /// The grant to make on each parameter (its target is replaced), or what is wrong with the roles or
+    /// privileges. PostgreSQL reports an unknown parameter first.
+    pub spec: Result<GrantSpec>,
+}
+
 /// The statement variants.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -1163,6 +1167,8 @@ pub enum BoundStatement {
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
+    /// `GRANT` / `REVOKE .. ON PARAMETER ..` (amendment pgarbor-catalog-parameter-acl).
+    ParameterGrant(Box<BoundParameterGrant>),
     /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
     RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
@@ -1266,6 +1272,7 @@ impl BoundStatement {
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
             BoundStatement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
+            BoundStatement::ParameterGrant(g) => if g.revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::RevokeRole { .. } => "REVOKE ROLE".into(),
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),

@@ -13,7 +13,7 @@
 //!
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
-use crate::extra_stmt::LargeObjectAction;
+use crate::extra_stmt::{LargeObjectAction, RoutineSetting};
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -33,6 +33,7 @@ use pgarbor_catalog::ddl::spec::IndexColumnSpec;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
     ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
+    ParameterGrant,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -64,6 +65,7 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
         || txn_deferrable_form(tokens).is_some()
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
+        || is_parameter_grant(tokens)
         || maintenance_kind(tokens).is_some()
         || ctas_execute(tokens).is_some())
 }
@@ -116,6 +118,9 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     }
     if let Some(grant) = role_grant_form(&cx.tokens) {
         return parse_grant_role(&mut cx, grant);
+    }
+    if is_parameter_grant(&cx.tokens) {
+        return parse_parameter_grant(&mut cx);
     }
     match route {
         None => Err(cx.fail_here()),
@@ -346,7 +351,7 @@ fn starts_with(head: &[String], pat: &[&str]) -> bool {
 }
 
 /// Heads that need more than a fixed prefix: CREATE SEQUENCE with its optional persistence words,
-/// CREATE ROLE|USER|GROUP, and the option-list form of ALTER ROLE|USER.
+/// CREATE ROLE|USER|GROUP, and every form of ALTER ROLE|USER but RENAME.
 fn route_special(head: &[String]) -> Option<Known> {
     if at(head, 0, "CREATE") {
         let mut i = 1;
@@ -361,8 +366,7 @@ fn route_special(head: &[String]) -> Option<Known> {
         }
     }
     if at(head, 0, "ALTER") && (at(head, 1, "ROLE") || at(head, 1, "USER")) && !user_mapping(head) {
-        let other_form = ["RENAME", "SET", "RESET", "IN"].iter().any(|w| at(head, 3, w));
-        if head.len() >= 3 && !other_form {
+        if head.len() >= 3 && !at(head, 3, "RENAME") {
             return Some(Known::AlterRole);
         }
     }
@@ -1526,25 +1530,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     } else {
         return Err(cx.fail_here());
     };
-    let mut has_column_list = false;
-    let privileges = if cx.word("ALL") {
-        cx.word("PRIVILEGES");
-        None
-    } else {
-        let mut names = Vec::new();
-        loop {
-            names.push(cx.ident()?);
-            if cx.token(&Token::LParen) {
-                has_column_list = true;
-                cx.comma_list(|c| c.ident())?;
-                cx.expect_token(&Token::RParen)?;
-            }
-            if !cx.token(&Token::Comma) {
-                break;
-            }
-        }
-        Some(names)
-    };
+    let (privileges, has_column_list) = privilege_list(cx)?;
     cx.expect_word("ON")?;
     let object = if cx.word("TABLES") {
         DefaultAclObject::Tables
@@ -1589,6 +1575,91 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         object,
         grantees,
         with_grant_option,
+        cascade,
+    }))
+}
+
+/// gram.y `privileges`: `ALL [PRIVILEGES]` (`None`) or privilege names, and whether one has a column list.
+/// `ALTER SYSTEM` is one name of two words.
+fn privilege_list(cx: &mut Cx<'_>) -> Result<(Option<Vec<Ident>>, bool)> {
+    let mut has_column_list = false;
+    if cx.word("ALL") {
+        cx.word("PRIVILEGES");
+        if cx.token(&Token::LParen) {
+            has_column_list = true;
+            cx.comma_list(|c| c.ident())?;
+            cx.expect_token(&Token::RParen)?;
+        }
+        return Ok((None, has_column_list));
+    }
+    let names = cx.comma_list(|c| {
+        let start = c.peek().span;
+        if c.word("ALTER") {
+            c.expect_word("SYSTEM")?;
+            return Ok(Ident::with_span(start, "ALTER SYSTEM"));
+        }
+        let name = c.ident()?;
+        if c.token(&Token::LParen) {
+            has_column_list = true;
+            c.comma_list(|c| c.ident())?;
+            c.expect_token(&Token::RParen)?;
+        }
+        Ok(name)
+    })?;
+    Ok((Some(names), has_column_list))
+}
+
+/// Is the chunk a `GRANT` or `REVOKE` of privileges `ON PARAMETER name`? A table named `parameter`
+/// (`ON parameter TO role`) is not: no name follows the word there.
+fn is_parameter_grant(tokens: &[TokenWithSpan]) -> bool {
+    let sig: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let Some(first) = sig.first() else { return false };
+    if !is_word(first, "GRANT") && !is_word(first, "REVOKE") {
+        return false;
+    }
+    let Some(on) = sig.iter().position(|t| is_word(t, "ON")) else { return false };
+    sig.get(on + 1).is_some_and(|t| is_word(t, "PARAMETER"))
+        && sig.get(on + 2).is_some_and(|t| {
+            matches!(t.token, Token::Word(_)) && !is_word(t, "TO") && !is_word(t, "FROM")
+        })
+}
+
+/// `GRANT privileges ON PARAMETER name, ... TO role, ... [WITH GRANT OPTION] [GRANTED BY role]` and
+/// `REVOKE [GRANT OPTION FOR] privileges ON PARAMETER name, ... FROM role, ... [GRANTED BY role]
+/// [CASCADE | RESTRICT]`.
+fn parse_parameter_grant(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let is_grant = cx.word("GRANT");
+    let mut grant_option = false;
+    if !is_grant {
+        cx.expect_word("REVOKE")?;
+        if cx.word("GRANT") {
+            cx.expect_word("OPTION")?;
+            cx.expect_word("FOR")?;
+            grant_option = true;
+        }
+    }
+    let (privileges, has_column_list) = privilege_list(cx)?;
+    cx.expect_word("ON")?;
+    cx.expect_word("PARAMETER")?;
+    let parameters = cx.comma_list(dotted_name)?;
+    cx.expect_word(if is_grant { "TO" } else { "FROM" })?;
+    let grantees = role_list(cx)?;
+    if is_grant && cx.word("WITH") {
+        cx.expect_word("GRANT")?;
+        cx.expect_word("OPTION")?;
+        grant_option = true;
+    }
+    let granted_by = parse_granted_by(cx)?;
+    let cascade = !is_grant && parse_drop_behavior(cx);
+    cx.finish()?;
+    Ok(ExtraStatement::ParameterGrant(ParameterGrant {
+        is_grant,
+        grant_option,
+        privileges,
+        has_column_list,
+        parameters,
+        grantees,
+        granted_by,
         cascade,
     }))
 }
@@ -1705,13 +1776,28 @@ fn parse_create_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::CreateRole { kind, name, options })
 }
 
-/// PG `AlterRoleStmt`: `ALTER {ROLE|USER} RoleSpec opt_with AlterOptRoleList`.
+/// PG `AlterRoleStmt`: `ALTER {ROLE|USER} RoleSpec opt_with AlterOptRoleList`, and `AlterRoleSetStmt`:
+/// `ALTER {ROLE|USER} {RoleSpec | ALL} [IN DATABASE name] SetResetClause`.
 fn parse_alter_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     if !cx.word("ROLE") {
         cx.expect_word("USER")?;
     }
     let name = role_spec(cx)?;
+    if ["IN", "SET", "RESET"].iter().any(|w| is_word(&cx.peek(), w)) {
+        let database = if cx.word("IN") {
+            cx.expect_word("DATABASE")?;
+            Some(cx.ident()?)
+        } else {
+            None
+        };
+        let change = match stored_setting(cx)? {
+            Parsed::Value(change) => change,
+            Parsed::Unsupported(feature) => return Ok(unsupported(feature)),
+        };
+        cx.finish()?;
+        return Ok(ExtraStatement::AlterRoleSetting { name, database, change });
+    }
     cx.word("WITH");
     let options = role_options(cx, false)?;
     cx.finish()?;
@@ -2026,26 +2112,24 @@ fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AlterDomain { name, action })
 }
 
-/// Session settings PG accepts after ALTER DATABASE SET/RESET that PGArbor does not implement.
-const DATABASE_SESSION_WORDS: &[(&str, &str)] = &[
-    ("SCHEMA", "ALTER DATABASE SET SCHEMA"),
-    ("NAMES", "ALTER DATABASE SET NAMES"),
-    ("ROLE", "ALTER DATABASE SET ROLE"),
-    ("SESSION", "ALTER DATABASE SET SESSION"),
-    ("TRANSACTION", "ALTER DATABASE SET TRANSACTION"),
-    ("XML", "ALTER DATABASE SET XML OPTION"),
-    ("CATALOG", "ALTER DATABASE SET CATALOG"),
-];
-
-/// Unsupported session-setting word after SET or RESET in ALTER DATABASE, if the next token is one.
-fn database_session_word(cx: &Cx<'_>) -> Option<&'static str> {
-    let t = cx.peek();
-    for (word, feature) in DATABASE_SESSION_WORDS.iter() {
-        if is_word(&t, word) {
-            return Some(*feature);
-        }
+/// gram.y `SetResetClause`: a setting stored for a role or a database.
+fn stored_setting(cx: &mut Cx<'_>) -> Result<Parsed<RoutineSetting>> {
+    if cx.word("RESET") {
+        return Ok(Parsed::Value(routine::reset_clause(cx)?));
     }
-    None
+    cx.expect_word("SET")?;
+    let (first, next) = (cx.peek(), cx.p.peek_nth_token(1));
+    if is_word(&first, "TRANSACTION") && !routine::starts_assignment(&next) {
+        return Ok(Parsed::Unsupported("SET TRANSACTION as a stored setting"));
+    }
+    if is_word(&first, "SESSION") && is_word(&next, "CHARACTERISTICS") {
+        return Ok(Parsed::Unsupported("SET SESSION CHARACTERISTICS as a stored setting"));
+    }
+    if is_word(&first, "CATALOG") && routine::is_string(&next) {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "current database cannot be changed");
+        return Err(diag::with_position(e, cx.src.pos_of_span(next.span)));
+    }
+    Ok(Parsed::Value(routine::set_clause(cx)?))
 }
 
 /// PG `CreatedbStmt`: any identifier is an option name (the binder rejects unknown ones).
@@ -2102,26 +2186,15 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     } else if cx.word("OWNER") {
         cx.expect_word("TO")?;
         AlterDatabaseAction::OwnerTo(role_spec(cx)?)
-    } else if cx.word("SET") {
-        match alterdb_set(cx)? {
-            Parsed::Value(a) => a,
+    } else if is_word(&cx.peek(), "SET") && is_word(&cx.p.peek_nth_token(1), "TABLESPACE") {
+        cx.expect_word("SET")?;
+        cx.expect_word("TABLESPACE")?;
+        AlterDatabaseAction::SetTablespace(cx.ident()?)
+    } else if is_word(&cx.peek(), "SET") || is_word(&cx.peek(), "RESET") {
+        match stored_setting(cx)? {
+            Parsed::Value(change) => AlterDatabaseAction::Setting(change),
             Parsed::Unsupported(feature) => return Ok(unsupported(feature)),
         }
-    } else if cx.word("RESET") {
-        if let Some(feature) = database_session_word(cx) {
-            return Ok(unsupported(feature));
-        }
-        if cx.word("ALL") {
-            cx.finish()?;
-            return Ok(ExtraStatement::AlterDatabase { name, action: AlterDatabaseAction::ResetAll });
-        }
-        let guc = if cx.word("TIME") {
-            cx.expect_word("ZONE")?;
-            "timezone".to_string()
-        } else {
-            dotted_name(cx)?
-        };
-        AlterDatabaseAction::Set { name: guc, value: None, reset: true }
     } else if cx.word("REFRESH") {
         cx.expect_word("COLLATION")?;
         cx.expect_word("VERSION")?;
@@ -2134,38 +2207,6 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     };
     cx.finish()?;
     Ok(ExtraStatement::AlterDatabase { name, action })
-}
-
-/// `SET` part of ALTER DATABASE: `TIME ZONE value`, `name {TO|=} DEFAULT`, `name {TO|=} values`,
-/// `name FROM CURRENT`.
-fn alterdb_set(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
-    if cx.word("TABLESPACE") {
-        return Ok(Parsed::Value(AlterDatabaseAction::SetTablespace(cx.ident()?)));
-    }
-    if let Some(feature) = database_session_word(cx) {
-        return Ok(Parsed::Unsupported(feature));
-    }
-    let time_zone = cx.word("TIME");
-    let guc = if time_zone {
-        cx.expect_word("ZONE")?;
-        "timezone".to_string()
-    } else {
-        dotted_name(cx)?
-    };
-    if !time_zone {
-        if cx.word("FROM") {
-            cx.expect_word("CURRENT")?;
-            return Ok(Parsed::Value(AlterDatabaseAction::Set { name: guc, value: None, reset: false }));
-        }
-        if !(cx.word("TO") || cx.token(&Token::Eq)) {
-            return Err(cx.fail_here());
-        }
-    }
-    if cx.word("DEFAULT") {
-        return Ok(Parsed::Value(AlterDatabaseAction::Set { name: guc, value: None, reset: true }));
-    }
-    let values = if time_zone { vec![var_value(cx)?] } else { cx.comma_list(var_value)? };
-    Ok(Parsed::Value(AlterDatabaseAction::Set { name: guc, value: Some(values), reset: false }))
 }
 
 /// `[WITH] alterdb_opt_item*`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
@@ -2868,7 +2909,7 @@ mod tests {
             ok("ALTER DATABASE d"),
             db(AlterDatabaseAction::Options { allow_connections: None, connection_limit: None, is_template: None })
         );
-        assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::ResetAll));
+        assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::Setting(RoutineSetting::ResetAll)));
         assert_eq!(
             ok("ALTER DATABASE d SET TABLESPACE pg_default"),
             db(AlterDatabaseAction::SetTablespace("pg_default".into()))
@@ -3556,25 +3597,24 @@ mod tests {
             ok("ALTER DATABASE d SET search_path TO a, B"),
             ExtraStatement::AlterDatabase {
                 name: ident("d"),
-                action: AlterDatabaseAction::Set {
+                action: AlterDatabaseAction::Setting(RoutineSetting::Set {
                     name: "search_path".into(),
-                    value: Some(vec!["a".into(), "b".into()]),
-                    reset: false,
-                },
+                    values: vec!["a".into(), "b".into()],
+                }),
             }
         );
         assert_eq!(
             ok("ALTER DATABASE d RESET work_mem"),
             ExtraStatement::AlterDatabase {
                 name: ident("d"),
-                action: AlterDatabaseAction::Set { name: "work_mem".into(), value: None, reset: true },
+                action: AlterDatabaseAction::Setting(RoutineSetting::Reset { name: "work_mem".into() }),
             }
         );
         assert_eq!(
             ok("ALTER DATABASE d SET timezone FROM CURRENT"),
             ExtraStatement::AlterDatabase {
                 name: ident("d"),
-                action: AlterDatabaseAction::Set { name: "timezone".into(), value: None, reset: false },
+                action: AlterDatabaseAction::Setting(RoutineSetting::FromCurrent { name: "timezone".into() }),
             }
         );
         assert_eq!(
@@ -3583,6 +3623,20 @@ mod tests {
         );
         // PG's option list may be empty.
         assert_eq!(ok("ALTER DATABASE d WITH"), ok("ALTER DATABASE d"));
+        let role = |database: Option<&str>, change: RoutineSetting| ExtraStatement::AlterRoleSetting {
+            name: ident("r"),
+            database: database.map(ident),
+            change,
+        };
+        let one = |name: &str, value: &str| RoutineSetting::Set { name: name.into(), values: vec![value.into()] };
+        assert_eq!(ok("ALTER ROLE r SET ROLE Other"), role(None, one("role", "other")));
+        assert_eq!(ok("ALTER USER r IN DATABASE d SET role = 'x'"), role(Some("d"), one("role", "x")));
+        assert_eq!(ok("ALTER ROLE r SET SCHEMA 'q'"), role(None, one("search_path", "q")));
+        assert_eq!(
+            ok("ALTER ROLE r SET SESSION AUTHORIZATION DEFAULT"),
+            role(None, RoutineSetting::Reset { name: "session_authorization".into() })
+        );
+        assert_eq!(ok("ALTER ROLE r IN DATABASE d RESET ALL"), role(Some("d"), RoutineSetting::ResetAll));
     }
 
     #[test]

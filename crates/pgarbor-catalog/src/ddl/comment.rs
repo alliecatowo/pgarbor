@@ -298,6 +298,7 @@ impl<'a> CatalogTxn<'a> {
                     // REASSIGN OWNED leaves default privileges to DROP OWNED.
                     | ExtObject::BuiltinRoutineAcl(_)
                     | ExtObject::DroppedBuiltin(_)
+                    | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
                     | ExtObject::RoleSetting(_) => return false,
                 };
@@ -403,7 +404,7 @@ impl<'a> CatalogTxn<'a> {
                     None => continue,
                 }
             } else {
-                match self.acl_slot(&addr) {
+                match self.acl_slot(env.snapshot(), &addr) {
                     Some(s) => s,
                     None => continue,
                 }
@@ -536,7 +537,7 @@ impl<'a> CatalogTxn<'a> {
         Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: c.name.clone(), acl: c.acl.clone() })
     }
 
-    fn acl_slot(&self, addr: &ObjectAddress) -> Option<AclSlot> {
+    fn acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
         let d = self.data();
         let whole = addr.whole();
         let (owner, kind, name, acl) = match addr.class {
@@ -552,8 +553,8 @@ impl<'a> CatalogTxn<'a> {
                 }
             },
             ObjClass::Type => {
-                let t = d.types.get(&addr.oid)?;
-                (t.owner, AclObject::Type, t.name.clone(), t.acl.clone())
+                let (owner, acl) = snap.type_owner_acl(addr.oid)?;
+                (owner, AclObject::Type, snap.type_name(addr.oid)?, acl.cloned())
             }
             ObjClass::Proc => match d.functions.get(&addr.oid) {
                 Some(f) => (f.owner, AclObject::Function, f.name.clone(), f.acl.clone()),
@@ -566,6 +567,10 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::Database => {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
+            }
+            ObjClass::ParameterAcl => {
+                let p = d.parameter_acls.get(&addr.oid)?;
+                (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
             }
             _ => return None,
         };
@@ -592,10 +597,7 @@ impl<'a> CatalogTxn<'a> {
                     })
                 }
             }
-            ObjClass::Type => self.update_type(addr.oid, |t| {
-                t.acl = acl;
-                Ok(())
-            }),
+            ObjClass::Type => self.store_type_acl(addr.oid, acl),
             ObjClass::Proc if pgarbor_types::catalog_data::builtin_proc(addr.oid).is_some() => {
                 self.put_ext(ExtObject::BuiltinRoutineAcl(BuiltinRoutineAcl { oid: addr.oid, acl }))
             }
@@ -607,6 +609,11 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::ParameterAcl => {
+                let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
+                let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;
+                self.store_parameter_acl(Some(addr.oid), name, acl)
+            }
             _ => Ok(()),
         }
     }
