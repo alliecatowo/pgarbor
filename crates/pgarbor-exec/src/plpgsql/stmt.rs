@@ -819,28 +819,18 @@ impl Interp {
     }
 
     fn exec_return(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
-        if self.retset {
-            if expr.is_some() {
-                return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN cannot have a parameter in function returning set"));
-            }
+        let Some(e) = expr else {
             self.returned = true;
             return Ok(Flow::Return);
+        };
+        let is_void = self.ret_type.oid == oids::VOID;
+        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
-        match expr {
-            None => {
-                self.returned = true;
-                Ok(Flow::Return)
-            }
-            Some(e) => {
-                if self.is_procedure {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "RETURN cannot have a parameter in a procedure"));
-                }
-                let (v, t) = self.eval_expr(cx, e, None)?;
-                self.retval = Some((v, t));
-                self.returned = true;
-                Ok(Flow::Return)
-            }
-        }
+        let (v, t) = self.eval_expr(cx, e, None)?;
+        self.retval = Some((v, t));
+        self.returned = true;
+        Ok(Flow::Return)
     }
 
     fn exec_return_next(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
