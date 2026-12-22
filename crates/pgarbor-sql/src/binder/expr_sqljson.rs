@@ -485,9 +485,9 @@ fn level(
     Ok(JsonTableLevel { path, path_name, columns })
 }
 
-/// `left IS [NOT] DISTINCT FROM right` where `right` is the marker of an `IS JSON` predicate.
-pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, right: &Expr, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    let Expr::Identifier(id) = right else { return Ok(None) };
+/// `value IS NULL IN (marker)`, the rewritten form of an `IS JSON` predicate.
+pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, list: &[Expr], ec: ExprCtx) -> Result<Option<BoundExpr>> {
+    let (Expr::IsNull(left), [Expr::Identifier(id)]) = (left, list) else { return Ok(None) };
     if id.quote_style != Some('"') {
         return Ok(None);
     }

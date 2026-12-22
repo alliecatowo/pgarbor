@@ -6,7 +6,7 @@
 //!   description of the clauses; the expressions and type names follow as ordinary arguments
 //!   (`CAST(NULL AS type)` for a type), which the description refers to by number.
 //!   `binder::expr_sqljson` reads it back.
-//! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS DISTINCT FROM "\0isjson.."`.
+//! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS NULL IN ("\0isjson..")`.
 //! * `FORMAT JSON` on a constructor argument becomes a `::json` cast; `JSON(x ..)` with clauses
 //!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
 use pgarbor_common::{PgError, Result};
@@ -242,10 +242,14 @@ impl Rewriter<'_> {
             let w = word(t);
             if w.as_deref() == Some("IS") {
                 if let Some((marker, used)) = is_json(&toks[i..]) {
+                    // Both halves are postfix, so what follows applies to the whole predicate.
+                    let last = &toks[i + used - 1];
                     out.push(t.clone());
-                    out.push(keyword("DISTINCT", t));
-                    out.push(keyword("FROM", t));
-                    out.push(quoted(&marker, &toks[i + used - 1]));
+                    out.push(keyword("NULL", t));
+                    out.push(keyword("IN", t));
+                    out.push(synth(Token::LParen, last));
+                    out.push(quoted(&marker, last));
+                    out.push(synth(Token::RParen, last));
                     i += used;
                     continue;
                 }
