@@ -1110,3 +1110,17 @@ fn xml_constructors_may_be_aliased_materialized() {
     }
     execute(&mut s,"PREPARE xmlforest(int) AS (SELECT $1)");
 }
+
+#[test]
+fn a_qualified_field_named_is_takes_a_bare_alias() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "SELECT t.is document FROM (SELECT 42 AS \"is\") AS t",
+        "SELECT (t).is document FROM (SELECT 42 AS \"is\") AS t",
+    ] {
+        assert_eq!(rows(&mut s,sql),vec![vec![Datum::Int4(42)]],"{sql}");
+    }
+    let error=s.simple_query("SELECT t.is not document FROM (SELECT 42 AS \"is\") AS t").expect_err("not an alias");
+    assert_eq!(error.sqlstate.code(),"42601");
+    assert_eq!(rows(&mut s,"SELECT t.x IS DOCUMENT FROM (SELECT XMLELEMENT(NAME r) AS x) AS t"),vec![vec![Datum::Bool(true)]]);
+}

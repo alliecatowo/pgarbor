@@ -343,7 +343,9 @@ impl Rewriter<'_> {
         let mut i = 0;
         while let Some(t) = toks.get(i) {
             let w = word(t);
-            if w.as_deref() == Some("IS") {
+            // After a qualification dot, `is` is a field name.
+            let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
+            if w.as_deref() == Some("IS") && !after_dot {
                 let negated = toks.get(i + 1).and_then(word).as_deref() == Some("NOT");
                 let at = i + 1 + usize::from(negated);
                 if let Some(document) = toks.get(at).filter(|d| word(d).as_deref() == Some("DOCUMENT")) {
@@ -360,7 +362,6 @@ impl Rewriter<'_> {
                 }
             }
             let name = w.filter(|w| NAMES.contains(&w.as_str()) && (w != "XMLTABLE" || xmltable_from_position(toks, i)));
-            let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
             if let (Some(name), false, true) = (name, after_dot, open && !name_position(toks, i)) {
                 if let Some(close) = closing(toks, i + 1) {
