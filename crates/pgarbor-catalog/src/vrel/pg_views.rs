@@ -4,7 +4,7 @@
 //! `*owner` columns are ROLE NAMES (`snapshot.role_name`, unknown -> `unknown (OID=n)`).
 //!
 //! - **pg_tables**: relkind r and p (builtin system tables too): `schemaname, tablename, tableowner,
-//!   tablespace` NULL, `hasindexes` (`indexes_of` non-empty), `hasrules` false, `hastriggers` false,
+//!   tablespace` NULL, `hasindexes` (`indexes_of` non-empty), `hasrules` false, `hastriggers` (any trigger on the relation),
 //!   `rowsecurity`.
 //! - **pg_views**: relkind v (user and system views): `schemaname, viewname, viewowner, definition`
 //!   = `deparse::viewdef` text (for system views the stored `SYSTEM_VIEW_DEFS`).
@@ -22,7 +22,6 @@ use crate::deparse;
 use crate::model::{RelKind, Relation};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_types::Datum;
 
 /// `*owner` column text: the role name, or PG's `unknown (OID=n)` (`pg_get_userbyid`).
 fn owner_name(snap: &CatalogSnapshot, oid: Oid) -> String {
@@ -89,7 +88,7 @@ impl VirtualRelation for PgTables {
                 .set("tableowner", d::name(&owner_name(snap, rel.owner)))
                 .set("hasindexes", d::bool_(has_indexes))
                 .set("hasrules", d::bool_(false))
-                .set("hastriggers", d::bool_(false))
+                .set("hastriggers", d::bool_(snap.data().triggers.values().any(|t| t.relation == rel.oid)))
                 .set("rowsecurity", d::bool_(rel.row_security));
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }
@@ -237,6 +236,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTables, &PgViews, &PgMatvie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_types::Datum;
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::IoConfig;

@@ -90,13 +90,13 @@ pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datu
     };
     let path = path_of(&path)?;
     let vars = passing(ex, &e.passing, row)?;
-    check_exists_type(ex, e, ty)?;
-    apply(ex, e, ty, &context, &path, &vars, row)
+    check_exists_type(ex, e)?;
+    apply(ex, e, &context, &path, &vars, row)
 }
 
 /// An `EXISTS` column of a type other than boolean or integer must be able to hold the `ON ERROR`
 /// value, which PG converts before it runs anything.
-fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId) -> Result<()> {
+fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr) -> Result<()> {
     if e.op != SqlJsonOp::Exists || matches!(e.coerce_from.oid, oids::BOOL | oids::INT4) {
         return Ok(());
     }
@@ -120,7 +120,6 @@ fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId) -> Result<(
 fn apply(
     ex: &mut Executor,
     e: &SqlJsonExpr,
-    ty: TypeId,
     context: &Jsonb,
     path: &JsonPath,
     vars: &Passing,
@@ -133,14 +132,14 @@ fn apply(
         execute(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
     };
     let result = match selected {
-        Ok(Selected::Value(item)) => coerce_item(ex, e, ty, item, row),
-        Ok(Selected::Exists(found)) => coerce_bool(ex, e, ty, found, row),
-        Ok(Selected::Empty) => return on_empty(ex, e, ty, row),
-        Ok(Selected::Suppressed) => return on_behavior(ex, e, ty, &e.on_error, None, row),
+        Ok(Selected::Value(item)) => coerce_item(ex, e, item, row),
+        Ok(Selected::Exists(found)) => coerce_bool(ex, e, found, row),
+        Ok(Selected::Empty) => return on_empty(ex, e, row),
+        Ok(Selected::Suppressed) => return on_behavior(ex, e, &e.on_error, None, row),
         Err(err) => Err(err),
     };
     match result {
-        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, ty, &e.on_error, Some(err), row),
+        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, &e.on_error, Some(err), row),
         other => other,
     }
 }
@@ -225,7 +224,7 @@ fn coerce_text(ex: &mut Executor, e: &SqlJsonExpr, text: &str, row: &[Datum]) ->
     finish(ex, e, value, row)
 }
 
-fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, item: Option<Item>, row: &[Datum]) -> Result<Datum> {
+fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Datum]) -> Result<Datum> {
     let Some(item) = item else {
         return finish(ex, e, Datum::Null, row);
     };
@@ -265,7 +264,7 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, item: Option<Item
     coerce_text(ex, e, &text, row)
 }
 
-fn coerce_bool(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, value: bool, row: &[Datum]) -> Result<Datum> {
+fn coerce_bool(ex: &mut Executor, e: &SqlJsonExpr, value: bool, row: &[Datum]) -> Result<Datum> {
     match e.coerce_from.oid {
         oids::BOOL => finish(ex, e, Datum::Bool(value), row),
         oids::INT4 => finish(ex, e, Datum::Int4(i32::from(value)), row),
@@ -278,11 +277,11 @@ fn no_item(e: &SqlJsonExpr) -> PgError {
     PgError::new(SqlState(*b"22035"), format!("no SQL/JSON item found for specified path{of_column}"))
 }
 
-fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, row: &[Datum]) -> Result<Datum> {
     match &e.on_empty {
         Some(JsonBehavior::Error) => Err(no_item(e)),
-        Some(behavior) => on_behavior(ex, e, ty, &Some(behavior.clone()), None, row),
-        None => on_behavior(ex, e, ty, &Some(JsonBehavior::Null), None, row),
+        Some(behavior) => on_behavior(ex, e, &Some(behavior.clone()), None, row),
+        None => on_behavior(ex, e, &Some(JsonBehavior::Null), None, row),
     }
 }
 
@@ -290,7 +289,6 @@ fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Re
 fn on_behavior(
     ex: &mut Executor,
     e: &SqlJsonExpr,
-    ty: TypeId,
     behavior: &Option<JsonBehavior>,
     cause: Option<PgError>,
     row: &[Datum],
@@ -304,11 +302,11 @@ fn on_behavior(
         }
     };
     match behavior {
-        None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, ty, false, row),
+        None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, false, row),
         None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),
         Some(JsonBehavior::Error) => Err(cause.unwrap_or_else(|| no_item(e))),
-        Some(JsonBehavior::True) => coerce_bool(ex, e, ty, true, row),
-        Some(JsonBehavior::False) => coerce_bool(ex, e, ty, false, row),
+        Some(JsonBehavior::True) => coerce_bool(ex, e, true, row),
+        Some(JsonBehavior::False) => coerce_bool(ex, e, false, row),
         Some(JsonBehavior::Unknown) => finish(ex, e, Datum::Null, row),
         Some(JsonBehavior::EmptyArray) => container(ex, Jsonb::Array(Vec::new())),
         Some(JsonBehavior::EmptyObject) => container(ex, Jsonb::Object(Vec::new())),
@@ -376,8 +374,8 @@ fn level_rows(
             JsonTableColumn::Value { expr, ty, .. } => {
                 let path = eval(ex, &expr.path, row)?;
                 let path = path_of(&path)?;
-                check_exists_type(ex, expr, *ty)?;
-                own[at] = apply(ex, expr, *ty, item, &path, vars, row)?;
+                check_exists_type(ex, expr)?;
+                own[at] = apply(ex, expr, item, &path, vars, row)?;
                 at += 1;
             }
             JsonTableColumn::Nested(n) => {

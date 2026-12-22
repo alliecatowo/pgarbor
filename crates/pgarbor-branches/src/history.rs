@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(rep.new_root, PageId(30));
         let after = load(&kv, &feat.id);
         assert_eq!(after.data_root, PageId(30));
-        assert_eq!(after.parent, Some(id.clone()));
+        assert_eq!(after.parent, Some(id));
     }
 
     #[test]
@@ -446,7 +446,7 @@ mod tests {
             &mut kv,
             &ctx(6),
             &main_ref(),
-            &ResetTarget::Branch(BranchRef::Id(id.clone())),
+            &ResetTarget::Branch(BranchRef::Id(id)),
             &ResetOptions::default(),
         )
         .unwrap();
