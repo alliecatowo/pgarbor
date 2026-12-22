@@ -6,7 +6,8 @@ use pgarbor_types::oids;
 use pgarbor_types::xml::{map_name, Standalone};
 use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Value};
 
-use super::{coerce, diag};
+use super::coerce;
+use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
 use crate::ir::{BoundExpr, ExprKind, XmlExpr, XmlOp};
