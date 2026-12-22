@@ -59,3 +59,13 @@ fn settings_naming_missing_objects_are_checked() {
     execute(&mut s, "CREATE ROLE r");
     execute(&mut s, "ALTER ROLE r SET default_table_access_method = 'nope'");
 }
+
+#[test]
+fn exclusion_elements_take_expressions_and_collations() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE x (a text, EXCLUDE USING btree ((lower(a)) WITH =, a COLLATE \"C\" WITH =))");
+    execute(&mut s, "INSERT INTO x VALUES ('A')");
+    let err = s.simple_query("INSERT INTO x VALUES ('A')").unwrap_err();
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::EXCLUSION_VIOLATION);
+}

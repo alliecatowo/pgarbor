@@ -416,7 +416,7 @@ fn check_sort_options(b: &Binder, oe: &OrderByExpr, am: IndexAm) -> Result<()> {
 }
 
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).
-fn resolve_collation(b: &mut Binder, n: &ObjectName, method: IndexMethod) -> Result<Oid> {
+pub(super) fn resolve_collation(b: &mut Binder, n: &ObjectName, method: IndexMethod) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
     // A key column's COLLATE is looked up by ComputeIndexAttrs without a parse state, so an unknown
     // collation carries no position (only the expression form `(x COLLATE c)` is parsed in context).
@@ -426,7 +426,7 @@ fn resolve_collation(b: &mut Binder, n: &ObjectName, method: IndexMethod) -> Res
 }
 
 /// Only btree entries are written under the collation of their key.
-fn check_key_collation(b: &Binder, collation: Oid, method: IndexMethod, pos: Option<u32>) -> Result<()> {
+pub(super) fn check_key_collation(b: &Binder, collation: Oid, method: IndexMethod, pos: Option<u32>) -> Result<()> {
     if method != IndexMethod::Btree && b.env.collation_info(collation).is_some_and(|c| !c.deterministic) {
         let what = "indexes other than btree with a nondeterministic collation";
         return Err(at(PgError::unimplemented("SQL-32", what), pos));
@@ -526,7 +526,7 @@ fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
 /// `index predicate`.
-fn ensure_immutable(b: &mut Binder, bound: &BoundExpr, what: &str) -> Result<()> {
+pub(super) fn ensure_immutable(b: &mut Binder, bound: &BoundExpr, what: &str) -> Result<()> {
     if inlined_volatility(b, bound)? == Volatility::Immutable {
         return Ok(());
     }
@@ -558,7 +558,7 @@ fn subquery_key_keyword(b: &Binder, e: &Expr) -> (String, Option<u32>) {
     (word, Some(i as u32 + 1))
 }
 
-fn reject_system_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<()> {
+pub(super) fn reject_system_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<()> {
     // Reject before storing/deparsing; the stored-expression namer only accepts user attributes. A system
     // column the expression binder does not read yet (0A000 "not supported by PGArbor yet") is the same
     // DefineIndex error PG gives for it, so it is replaced rather than passed through.
