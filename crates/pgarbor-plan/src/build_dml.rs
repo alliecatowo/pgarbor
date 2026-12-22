@@ -56,6 +56,7 @@
 //! * `Plan::deps` includes the target table, referenced sequences (from defaults) and functions.
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::stored::spell_out_row;
 use pgarbor_sql::ir::{
     CaseArm, CaseExpr, NullTest, RowExpr,
     Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
@@ -514,12 +515,18 @@ pub(crate) fn generated_exprs(st: &mut PlannerState, target: &TargetTable) -> Re
     Ok(out)
 }
 
+/// Whole-row and `tableoid` references of an expression over the new row, spelled out.
+fn target_row(e: BoundExpr, target: &TargetTable) -> Result<BoundExpr> {
+    spell_out_row(e, target.oid, target.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped)))
+}
+
 /// CHECK constraints over the NEW row (`InputRef(attnum-1)`).
 pub(crate) fn target_checks(target: &TargetTable) -> Result<Vec<(Oid, String, BoundExpr)>> {
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.checks.len());
     for c in target.checks.iter() {
-        let e = remap_columns(c.expr.clone(), &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
+        let e = target_row(c.expr.clone(), target)?;
+        let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push((c.constraint, c.name.clone(), e));
     }
     Ok(out)
@@ -531,7 +538,7 @@ pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
         let e = simplify::simplify_expr(st, w.expr.clone())?;
-        let e = subplan::process_sublinks(st, e)?;
+        let e = target_row(subplan::process_sublinks(st, e)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
     }

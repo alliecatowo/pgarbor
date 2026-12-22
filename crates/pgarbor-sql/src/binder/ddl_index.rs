@@ -107,7 +107,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
             (n, c.type_id)
         })
         .collect();
-    stored::table_expr_scope(b, &rel.name, &columns)?;
+    stored::table_row_scope(b, &rel.name, &columns, Some(TypeId::of(rel.rowtype)))?;
 
     let mut keys = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {

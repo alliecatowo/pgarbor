@@ -78,6 +78,7 @@ use crate::perm;
 use crate::result::ExecResult;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
+use pgarbor_sql::binder::stored::spell_out_row;
 use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 
 /// Byte channel between COPY and the client (module docs).
@@ -1108,7 +1109,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
 
     let spec = build_spec(table, &attnums)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {
-        Some(w) => Some(columns_to_input_refs(w.clone())?),
+        Some(w) => {
+            let columns = table.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped));
+            Some(columns_to_input_refs(spell_out_row(w.clone(), table.oid, columns)?)?)
+        }
         None => None,
     };
     let mut file_in = match &c.endpoint {

@@ -256,7 +256,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         }
     }
     // Defaults and generation expressions, in the scope of all columns (a generated column may use later ones).
-    stored::table_expr_scope(b, &table, &scope)?;
+    stored::table_row_scope(b, &table, &scope, None)?;
     let outcome = bind_column_exprs(b, ct, &likes, &mut columns, &list.written, &list.like_of, &scope);
     b.scopes.pop();
     outcome?;
@@ -269,7 +269,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         _ => None,
     };
     if let Some(by) = &ct.partition_by {
-        stored::table_expr_scope(b, &table, &scope)?;
+        stored::table_row_scope(b, &table, &scope, None)?;
         let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &hierarchy, &layout);
         b.scopes.pop();
         spec.extra.partition_key = Some(key?);

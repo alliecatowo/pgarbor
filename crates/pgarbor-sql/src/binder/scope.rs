@@ -156,6 +156,9 @@ pub struct QueryScope {
     /// expression and `Binder::agg_depth` there. An aggregate of this level written in the sub-select
     /// is placed by them (PG reads the owning `ParseState`'s `p_expr_kind`).
     pub sublink_ctx: Option<(ExprCtx, u32)>,
+    /// `ScopeKind::TableExpr` over a table being created or altered (`stored::table_row_scope`): the type
+    /// of the table's whole row, `record` while the table does not exist yet.
+    pub row_type: Option<TypeId>,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -182,6 +185,7 @@ impl QueryScope {
             from_depth: 0,
             in_from_subquery: false,
             sublink_ctx: None,
+            row_type: None,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }
@@ -731,7 +735,7 @@ fn qualified_column(
 pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
-fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     match &entry.kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.
@@ -739,6 +743,7 @@ fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<Ty
             PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot convert whole-row table reference")
                 .with_detail("USING expression contains a whole-row table reference."),
         ),
+        RangeKind::Relation { oid: 0, .. } if scope.row_type.is_some() => Ok(scope.row_type.unwrap_or(TypeId::RECORD)),
         RangeKind::Relation { oid: 0, .. } => {
             Err(crate::diag::unsupported_construct("a whole-row reference in a table constraint expression", pos))
         }
@@ -801,7 +806,7 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = match item.view {
             Some(view) => TypeId::of(view.rowtype),
-            None => whole_row_type(b, entry, pos)?,
+            None => whole_row_type(b, scope, entry, pos)?,
         };
         let (expr, origin) = match &entry.kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),

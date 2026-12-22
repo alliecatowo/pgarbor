@@ -33,7 +33,7 @@ use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, BoundArg, ExprCtx};
-use pgarbor_sql::binder::stored::bind_stored_expr;
+use pgarbor_sql::binder::stored::{bind_stored_expr, spell_out_row};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::catalog_data::{builtin_operator, Volatility};
 use pgarbor_sql::source::SourceMap;
@@ -691,6 +691,10 @@ fn bind_stored_text_as(
         // Unimplemented features of a stored expression keep their 0A000 so they are not masked.
         Err(e) if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED => return Err(e),
         Err(_) => return Err(PgError::internal("could not bind stored expression")),
+    };
+    let bound = match env.snapshot().relation(rel_oid) {
+        Some(rel) => spell_out_row(bound, rel_oid, rel.columns.iter().map(|c| (c.name.as_str(), c.type_id, c.dropped)))?,
+        None => bound,
     };
     match target {
         None => Ok(bound),

@@ -985,7 +985,7 @@ mod tests {
     /// Runs `f` against a bootstrapped catalog whose single table has the given column names.
     fn with_ctx<F: FnOnce(&DeparseCtx) -> Result<()>>(names: &[&str], f: F) -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let namer = TableColumns { names: names.iter().map(|s| s.to_string()).collect() };
+        let namer = TableColumns { names: names.iter().map(|s| s.to_string()).collect(), ..TableColumns::default() };
         let ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default() };
         f(&ctx)
     }
