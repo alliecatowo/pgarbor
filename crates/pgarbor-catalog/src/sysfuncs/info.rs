@@ -430,28 +430,9 @@ fn split_qualified_name(s: &str) -> Result<Vec<String>> {
 
 /// Resolve a relation name given as text (`RangeVarGetRelid(.., missing_ok = false)`); also returns
 /// the bare relation name for messages.
-fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> {
+pub(super) fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> {
     let parts = split_qualified_name(text)?;
-    let (schema, name): (Option<&str>, &str) = match parts.len() {
-        1 => (None, parts[0].as_str()),
-        2 => (Some(parts[0].as_str()), parts[1].as_str()),
-        3 => {
-            let db = env.snapshot().database(env.database()).map(|d| d.name.as_str()).unwrap_or("");
-            if parts[0] != db {
-                return Err(PgError::new(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    format!("cross-database references are not implemented: {}", parts.join(".")),
-                ));
-            }
-            (Some(parts[1].as_str()), parts[2].as_str())
-        }
-        _ => {
-            return Err(PgError::syntax(
-                format!("improper qualified name (too many dotted names): {}", parts.join(".")),
-                None,
-            ))
-        }
-    };
+    let (schema, name) = env.relation_name(&parts)?;
     match env.reg_lookup_impl(RegKind::Class, text)? {
         Some(oid) => Ok((oid, name.to_string())),
         None => {

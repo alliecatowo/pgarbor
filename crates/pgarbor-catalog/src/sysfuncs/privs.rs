@@ -292,73 +292,11 @@ fn ordered<A, B>(
     }
 }
 
-/// PG `textToQualifiedNameList`: dots outside double quotes separate parts, unquoted parts are
-/// down-cased, `""` inside quotes is one quote. More than two parts is 42602.
-fn split_qualified(text: &str) -> Result<Vec<String>> {
-    fn finish_part(cur: &mut String, quoted: bool) -> Result<String> {
-        let raw = std::mem::take(cur);
-        let part = if quoted { raw } else { raw.trim_matches(is_c_space).to_string() };
-        if part.is_empty() {
-            return Err(PgError::new(SqlState::INVALID_NAME, "invalid name syntax"));
-        }
-        Ok(part)
-    }
-
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut in_quote = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quote {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quote = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c == '"' {
-            in_quote = true;
-            quoted = true;
-        } else if c == '.' {
-            parts.push(finish_part(&mut cur, quoted)?);
-            quoted = false;
-        } else {
-            cur.push(c.to_ascii_lowercase());
-        }
-    }
-    parts.push(finish_part(&mut cur, quoted)?);
-    if parts.len() > 2 {
-        return Err(PgError::new(
-            SqlState::INVALID_NAME,
-            format!("improper qualified name (too many dotted names): {text}"),
-        ));
-    }
-    Ok(parts)
-}
-
-/// Relation name (possibly qualified) to pg_class OID; 42P01 when not found.
-fn class_by_text(env: &CatalogEnv, text: &str) -> Result<Oid> {
-    if let Some(oid) = env.reg_lookup_impl(RegKind::Class, text)? {
-        return Ok(oid);
-    }
-    let parts = split_qualified(text)?;
-    match parts.as_slice() {
-        [name] => Err(errors::relation_does_not_exist(None, name)),
-        [schema, name] => Err(errors::relation_does_not_exist(Some(schema.as_str()), name)),
-        _ => Err(PgError::new(SqlState::INVALID_NAME, "invalid name syntax")),
-    }
-}
-
-/// Object argument as a pg_class OID. Names must exist (42P01); OIDs that are not a pg_class
+/// Object argument as a pg_class OID. Names must exist (3F000 for the schema, 42P01); OIDs that are not a pg_class
 /// object give `None` (NULL result).
 fn class_target(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Oid>> {
     match r {
-        Ref::Name(s) => class_by_text(env, s).map(Some),
+        Ref::Name(s) => super::info::resolve_relation_text(env, s).map(|(oid, _)| Some(oid)),
         Ref::Id(o) => Ok(env.snapshot().class(o).map(|_| o)),
     }
 }
@@ -453,8 +391,8 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         if let Some(col) = rel.columns.iter().find(|c| c.name == name) {
             return Ok(if col.dropped { None } else { Some(col.attnum) });
         }
-        if SYSTEM_COLUMNS.contains(&name) {
-            return Ok(Some(-1));
+        if let Some(i) = SYSTEM_COLUMNS.iter().position(|c| *c == name).filter(|_| has_system_columns(rel.kind)) {
+            return Ok(Some(-1 - i as i16));
         }
         return Err(errors::column_of_relation_does_not_exist(name, &rel.name));
     }
@@ -462,6 +400,12 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         None => Ok(None),
         Some(_) => Err(errors::column_of_relation_does_not_exist(name, &class_name(snap, oid))),
     }
+}
+
+/// Whether relations of this kind have the system columns (PG `AddNewAttributeTuples`).
+fn has_system_columns(kind: crate::model::RelKind) -> bool {
+    use crate::model::RelKind;
+    !matches!(kind, RelKind::View | RelKind::CompositeType | RelKind::Index | RelKind::PartitionedIndex)
 }
 
 /// Column argument (`name` or `int2` attnum) to attnum; `None` when the table is unknown.
@@ -490,6 +434,12 @@ fn column_check(
     let snap = env.snapshot();
     if attnum == 0 {
         return Ok(None);
+    }
+    if attnum < 0 {
+        let exists = usize::from(attnum.unsigned_abs()) <= SYSTEM_COLUMNS.len();
+        if !exists || snap.relation(oid).is_some_and(|r| !has_system_columns(r.kind)) {
+            return Ok(None);
+        }
     }
     if attnum > 0 {
         let Some(rel) = snap.relation(oid) else {
@@ -590,8 +540,9 @@ fn has_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let p = split_args(args, 2)?;
     let user = user_of(env, p.user, true)?;
     let r = obj_ref(&p.objs[0])?;
-    let obj_first = matches!(r, Ref::Name(_));
     let col = &p.objs[1];
+    // Names, also that of the column, are looked up before the privilege string is read.
+    let obj_first = matches!(r, Ref::Name(_)) || matches!(col, Datum::Text(_));
     let (resolved, mask) = ordered(
         obj_first,
         || -> Result<(Option<Oid>, Option<i16>)> {
@@ -613,7 +564,7 @@ fn has_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 }
 
 /// Resolves an object of a non-relation kind (schema, database, function, language, type,
-/// tablespace). `Ok(None)` for an OID that does not exist (NULL result).
+/// tablespace). `Ok(None)` for an OID that does not exist.
 type ResolveFn = for<'a, 'b> fn(&'a CatalogEnv, Ref<'b>) -> Result<Option<Owned>>;
 
 fn simple_privilege(
@@ -632,10 +583,11 @@ fn simple_privilege(
         || resolve(env, r),
         || -> Result<PrivMask> { parse_privs(text_arg(p.priv_arg)?, words, false) },
     )?;
-    let Some(owned) = owned else {
-        return Ok(Datum::Null);
-    };
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let Some(owned) = owned else {
+        // A superuser passes before the object is looked for (PG `object_aclmask_ext`).
+        return Ok(if graph.is_superuser(user) { Datum::Bool(true) } else { Datum::Null });
+    };
     Ok(Datum::Bool(owned.check(&graph, user, mask)?))
 }
 
@@ -847,26 +799,20 @@ fn pg_has_role(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 // row_security_active
 // ------------------------------------------------------------------------------------------------
 
-/// row_security_active(table): false for an existing relation (no policies in v1), NULL for an
-/// unknown OID, 42P01 for an unknown name.
+/// row_security_active(table): whether policies apply to the current user; false for an unknown OID.
 fn row_security(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
-    let first = args
-        .first()
-        .ok_or_else(|| PgError::internal("row_security_active requires one argument"))?;
-    match obj_ref(first)? {
-        Ref::Name(s) => {
-            class_by_text(env, s)?;
-            Ok(Datum::Bool(false))
+    let table = args.first().ok_or_else(|| PgError::internal("row_security_active requires one argument"))?;
+    let oid = class_target(env, obj_ref(table)?)?;
+    let snap = env.snapshot();
+    let active = match oid.and_then(|oid| snap.relation(oid)) {
+        Some(rel) => {
+            let graph = RoleGraph::build(snap, env.database())?;
+            acl::row_security_applies(snap, &graph, rel, env.current_user())?
         }
-        Ref::Id(o) => {
-            if env.snapshot().class(o).is_some() {
-                Ok(Datum::Bool(false))
-            } else {
-                Ok(Datum::Null)
-            }
-        }
-    }
+        None => false,
+    };
+    Ok(Datum::Bool(active))
 }
 
 #[cfg(test)]
@@ -914,15 +860,6 @@ mod tests {
     fn parse_privs_alter_system_has_space() {
         let m = parse_privs("alter system, SET", PARAMETER_WORDS, false).unwrap();
         assert_eq!(m.plain, acl_mode::ALTER_SYSTEM | acl_mode::SET);
-    }
-
-    #[test]
-    fn split_qualified_names() {
-        assert_eq!(split_qualified("T").unwrap(), vec!["t".to_string()]);
-        assert_eq!(split_qualified("\"Mixed\".T").unwrap(), vec!["Mixed".to_string(), "t".to_string()]);
-        assert_eq!(split_qualified("\"a\"\"b\"").unwrap(), vec!["a\"b".to_string()]);
-        assert_eq!(split_qualified("a.b.c").unwrap_err().sqlstate, SqlState::INVALID_NAME);
-        assert!(split_qualified("").is_err());
     }
 
     #[test]

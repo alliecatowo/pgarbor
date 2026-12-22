@@ -139,15 +139,6 @@ fn owner_name(snap: &CatalogSnapshot, oid: Oid) -> String {
     snap.indexes().roles.get(&oid).map(|r| r.name.clone()).unwrap_or_else(|| format!("unknown (OID={oid})"))
 }
 
-/// Match the effective row-security check of table reads, including FORCE and BYPASSRLS.
-fn hidden_by_row_security(ctx: &ScanContext, graph: &RoleGraph, table: &Relation) -> Result<bool> {
-    let user = ctx.env.current_user();
-    if !table.row_security || ctx.env.snapshot().role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
-        return Ok(false);
-    }
-    Ok(table.force_row_security || !graph.has_privs_of_role(user, table.owner)?)
-}
-
 fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
     let snap = ctx.env.snapshot();
     let graph = RoleGraph::build(snap, ctx.env.database())?;
@@ -172,7 +163,7 @@ fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
             continue;
         }
         if let Some(table) = named.table {
-            if hidden_by_row_security(ctx, &graph, table)? {
+            if crate::acl::row_security_applies(snap, &graph, table, ctx.env.current_user())? {
                 continue;
             }
         }
@@ -303,7 +294,8 @@ fn readable_table<'a>(
     if !graph.has_privs_of_role(env.current_user(), table.owner)? {
         return Ok(None);
     }
-    Ok((!hidden_by_row_security(ctx, graph, table)?).then_some(table))
+    let hidden = crate::acl::row_security_applies(ctx.env.snapshot(), graph, table, ctx.env.current_user())?;
+    Ok((!hidden).then_some(table))
 }
 
 fn identify(b: &mut RowBuilder, snap: &CatalogSnapshot, s: &StatisticExt, table: &Relation) {

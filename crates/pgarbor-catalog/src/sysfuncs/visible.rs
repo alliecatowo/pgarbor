@@ -10,7 +10,7 @@
 //! | `pg_type_is_visible(oid)` | `type_is_visible`; unknown -> NULL |
 //! | `pg_function_is_visible(oid)` | `function_is_visible`; unknown -> NULL |
 //! | `pg_operator_is_visible(oid)`, `pg_opclass_is_visible`, `pg_opfamily_is_visible`, `pg_collation_is_visible`, `pg_conversion_is_visible`, `pg_statistics_obj_is_visible`, `pg_ts_config_is_visible`, `pg_ts_dict_is_visible`, `pg_ts_parser_is_visible`, `pg_ts_template_is_visible` | operator/opclass/opfamily/collation: visible iff the object's namespace is in `path().effective` and no earlier same-name object (builtins live in pg_catalog, which is searched first/implicitly); unknown OID -> NULL; conversions, statistics objects and text-search objects do not exist -> NULL |
-//! | `to_regclass(text)` | `reg_lookup_impl(RegKind::Class, name)` -> `Datum::Oid` or NULL when missing; NEVER raises 42P01; syntax errors in the name (unterminated quotes, too many dots) are also swallowed to NULL like PG (`to_reg*` catch errors) |
+//! | `to_regclass(text)` | `reg_lookup_impl(RegKind::Class, name)` -> `Datum::Oid` or NULL when missing; NEVER raises 42P01; a malformed name (unterminated quotes) is NULL too; see `keeps_error` for the errors that stay |
 //! | `to_regproc(text)`, `to_regprocedure(text)`, `to_regoper`, `to_regoperator`, `to_regnamespace`, `to_regrole`, `to_regcollation` | same with the matching `RegKind`; `to_regproc` of an ambiguous name -> raises 42725 `more than one function named "f"` (PG raises here) |
 //! | `regclass(text)` | the text->regclass conversion (`'t'::regclass` semantics): `reg_lookup_impl(Class, name)` -> OID, missing -> 42P01 `relation "t" does not exist` (`errors::relation_does_not_exist`) |
 //! | `current_schema()` | the first existing schema of `path().explicit` that is the creation target: name of `creation_namespace`, NULL if none |
@@ -252,15 +252,16 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     }
 }
 
-/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. Only name-resolution/syntax classes
-/// (42xxx, 3F000) are swallowed; 42725 (ambiguous name), 42501 (no USAGE on the schema) and every
-/// other class propagate.
+/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. PG's input functions raise softly what
+/// they find wrong themselves: malformed names (42602), missing or ambiguous objects, and malformed
+/// argument lists. The errors of the helpers they call stay: too many name parts and type syntax
+/// (42601), another database (0A000), no USAGE on the schema (42501).
 fn keeps_error(e: &PgError) -> bool {
-    if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION || e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+    if e.sqlstate == SqlState::SYNTAX_ERROR || e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
         return true;
     }
     let code = e.sqlstate.code();
-    !(code.starts_with("42") || code.starts_with("3F"))
+    !(code.starts_with("42") || code.starts_with("3F") || matches!(code, "22P02" | "54023"))
 }
 
 /// `regclass(text)`: relation name input, 42P01 when the relation does not exist.
@@ -423,7 +424,9 @@ mod tests {
         assert_eq!(call_named(&env, "to_regclass", &[text("public.nosuch")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("nos.x")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("\"unterminated")])?, Datum::Null);
-        assert_eq!(call_named(&env, "to_regclass", &[text("a.b.c.d")])?, Datum::Null);
+        let e = call_named(&env, "to_regclass", &[text("a.b.c.d")]).unwrap_err();
+        assert_eq!(e.message, "improper relation name (too many dotted names): a.b.c.d");
+        assert_eq!(call_named(&env, "to_regproc", &[text("abs")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[Datum::Null])?, Datum::Null);
         Ok(())
     }

@@ -104,3 +104,73 @@ fn the_default_acl_is_written_out_after_a_revoke() {
     execute(&mut s, "GRANT SET ON PARAMETER work_mem TO r; REVOKE SET ON PARAMETER work_mem FROM r");
     assert_eq!(one(&mut s, "SELECT count(*) FROM pg_parameter_acl"), Datum::Int8(0));
 }
+
+#[test]
+fn privilege_functions_at_the_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(&mut s, "CREATE ROLE r; CREATE TABLE t(a int, b int, c int); ALTER TABLE t DROP COLUMN b; CREATE VIEW v AS SELECT 1 x");
+    // A superuser passes before the object is looked for, except for relations.
+    for f in ["schema", "function", "language", "tablespace", "database", "type", "foreign_data_wrapper", "server"] {
+        let privilege = match f {
+            "function" => "execute",
+            "tablespace" => "create",
+            "database" => "connect",
+            _ => "usage",
+        };
+        let call = |role: &str| format!("SELECT has_{f}_privilege('{role}', 99999::oid, '{privilege}')");
+        assert_eq!(one(&mut s, &call("postgres")), Datum::Bool(true), "{f}");
+        assert_eq!(one(&mut s, &call("r")), Datum::Null, "{f}");
+    }
+    assert_eq!(one(&mut s, "SELECT has_table_privilege('postgres', 99999::oid, 'select')"), Datum::Null);
+    // Views have no system columns; a dropped column is NULL.
+    assert_eq!(
+        error(&mut s, "SELECT has_column_privilege('postgres', 'v'::regclass, 'ctid', 'references')"),
+        ("42703".into(), "column \"ctid\" of relation \"v\" does not exist".into())
+    );
+    for (table, column, want) in [
+        ("v", "(-1)::int2", Datum::Null),
+        ("t", "(-1)::int2", Datum::Bool(true)),
+        ("t", "(-9)::int2", Datum::Null),
+        ("t", "2::int2", Datum::Null),
+        ("t", "'ctid'", Datum::Bool(true)),
+    ] {
+        let sql = format!("SELECT has_column_privilege('postgres', '{table}'::regclass, {column}, 'select')");
+        assert_eq!(one(&mut s, &sql), want, "{table} {column}");
+    }
+    for (call, state, message) in [
+        ("has_column_privilege('t'::regclass, 'nope', 'bogus')", "42703", "column \"nope\" of relation \"t\" does not exist"),
+        ("has_table_privilege('nope.t', 'usage')", "3F000", "schema \"nope\" does not exist"),
+        ("has_table_privilege('a.b.c.d', 'select')", "42601", "improper relation name (too many dotted names): a.b.c.d"),
+        ("has_table_privilege('x.y.t', 'select')", "0A000", "cross-database references are not implemented: \"x.y.t\""),
+        ("to_regclass('x.y.t')", "0A000", "cross-database references are not implemented: \"x.y.t\""),
+        ("to_regproc('x.y.t')", "0A000", "cross-database references are not implemented: x.y.t"),
+        ("to_regtype('a.b.c.d')", "42601", "improper qualified name (too many dotted names): a.b.c.d"),
+    ] {
+        assert_eq!(error(&mut s, &format!("SELECT {call}")), (state.into(), message.into()), "{call}");
+    }
+    assert_eq!(one(&mut s, "SELECT to_regproc('abs')"), Datum::Null);
+}
+
+#[test]
+fn row_security_active_follows_the_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(
+        &mut s,
+        "CREATE ROLE r; CREATE ROLE o; CREATE ROLE b BYPASSRLS; CREATE TABLE t(a int); CREATE TABLE u(a int); \
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t OWNER TO o",
+    );
+    let active = "SELECT row_security_active('t')";
+    assert_eq!(one(&mut s, active), Datum::Bool(false));
+    execute(&mut s, "SET ROLE r");
+    assert_eq!(one(&mut s, active), Datum::Bool(true));
+    assert_eq!(one(&mut s, "SELECT row_security_active('u')"), Datum::Bool(false));
+    assert_eq!(one(&mut s, "SELECT row_security_active(99999::oid)"), Datum::Bool(false));
+    execute(&mut s, "RESET ROLE; SET ROLE b");
+    assert_eq!(one(&mut s, active), Datum::Bool(false));
+    execute(&mut s, "RESET ROLE; SET ROLE o");
+    assert_eq!(one(&mut s, active), Datum::Bool(false));
+    execute(&mut s, "ALTER TABLE t FORCE ROW LEVEL SECURITY");
+    assert_eq!(one(&mut s, active), Datum::Bool(true));
+}

@@ -75,11 +75,7 @@ pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
         return Ok(false);
     }
     let snap = env.snapshot();
-    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
-        return Ok(false);
-    }
-    let owner = RoleGraph::build(snap, env.database())?.has_privs_of_role(user, rel.owner)?;
-    Ok(!owner || rel.force_row_security)
+    pgarbor_catalog::acl::row_security_applies(snap, &RoleGraph::build(snap, env.database())?, rel, user)
 }
 
 /// Policies of `rel` for `cmd` that apply to the current user, split (permissive, restrictive), each

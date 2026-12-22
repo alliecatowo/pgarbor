@@ -563,6 +563,24 @@ pub fn user_default_acl(
     Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
 }
 
+/// Whether the row-level security of `rel` applies to `user` (PG `check_enable_rls`), whatever the
+/// `row_security` setting says: not to superusers and BYPASSRLS roles, and to the owner only when forced.
+pub fn row_security_applies(
+    snapshot: &CatalogSnapshot,
+    graph: &RoleGraph,
+    rel: &crate::model::Relation,
+    user: Oid,
+) -> Result<bool> {
+    use crate::model::RelKind;
+    let secured = rel.oid >= pgarbor_common::FIRST_NORMAL_OID
+        && rel.row_security
+        && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable);
+    if !secured || snapshot.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    Ok(rel.force_row_security || !graph.has_privs_of_role(user, rel.owner)?)
+}
+
 /// Whether two ACLs hold the same items, in any order.
 pub(crate) fn same_items(a: &Acl, b: &Acl) -> bool {
     acl_equal(a, b)
