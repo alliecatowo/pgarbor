@@ -6020,8 +6020,8 @@ pub const CURRENT_OF_MARKER: &str = "\0pgarbor current of";
 fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let mut out = Vec::with_capacity(toks.len() + 2);
-    // Per open parenthesis: the statement there takes the clause.
-    let mut positioned = vec![false];
+    // Per open parenthesis, once its statement has started: that statement takes the clause.
+    let mut positioned = vec![None];
     let mut previous: Option<usize> = None;
     let mut i = 0;
     while i < toks.len() {
@@ -6031,26 +6031,31 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
                 i += 1;
                 continue;
             }
-            Token::LParen => positioned.push(false),
+            Token::LParen => positioned.push(None),
             Token::RParen if positioned.len() > 1 => {
                 positioned.pop();
             }
-            Token::SemiColon => positioned = vec![false],
+            Token::SemiColon => positioned = vec![None],
             _ => {}
         }
-        // `FOR UPDATE`, `ON DELETE` and `DO UPDATE` do not start a statement.
-        let starts = !previous.is_some_and(|p| ["FOR", "ON", "DO", "KEY", "THEN"].iter().any(|w| word(p, w)));
-        if let Some(top) = positioned.last_mut() {
-            if word(i, "SELECT") || word(i, "INSERT") || word(i, "MERGE") || (word(i, "DO") && previous.is_some()) {
-                *top = false;
-            } else if starts && (word(i, "UPDATE") || word(i, "DELETE")) {
-                *top = true;
+        // Most of these keywords are unreserved and name columns, tables and CTEs too. One starts a
+        // statement only here: first, around a parenthesis (a CTE's body or what follows the WITH
+        // list), or after the words of EXPLAIN, PREPARE, CREATE RULE and BEGIN ATOMIC.
+        let starts = previous.is_none_or(|p| {
+            matches!(toks[p].token, Token::SemiColon | Token::LParen | Token::RParen)
+                || ["EXPLAIN", "ANALYZE", "ANALYSE", "VERBOSE", "AS", "ATOMIC", "ALSO", "INSTEAD"].iter().any(|w| word(p, w))
+        });
+        if let Some(top @ None) = positioned.last_mut().filter(|_| starts) {
+            if word(i, "UPDATE") || word(i, "DELETE") {
+                *top = Some(true);
+            } else if ["SELECT", "INSERT", "MERGE", "DO"].iter().any(|w| word(i, w)) {
+                *top = Some(false);
             }
         }
         previous = Some(i);
         out.push(toks[i].clone());
         i += 1;
-        if !word(i - 1, "WHERE") || positioned.last() != Some(&true) {
+        if !word(i - 1, "WHERE") || positioned.last() != Some(&Some(true)) {
             continue;
         }
         let Some(current) = next_significant(toks, i) else { continue };
@@ -7202,11 +7207,22 @@ mod tests {
             "DELETE FROM t WHERE CURRENT OF c",
             "UPDATE t SET a = 1 WHERE CURRENT OF \"C c\" RETURNING a",
             "WITH q AS (DELETE FROM t WHERE CURRENT OF c RETURNING a) SELECT * FROM q",
+            // Unreserved keywords as names do not start another statement.
+            "UPDATE t SET insert = 1 WHERE CURRENT OF c",
+            "UPDATE t SET a = 1, merge = 2 WHERE CURRENT OF c",
+            "UPDATE t SET (merge, insert) = (1, 2) WHERE CURRENT OF c",
+            "UPDATE insert merge SET a = merge.insert WHERE CURRENT OF c",
+            "DELETE FROM insert WHERE CURRENT OF c",
+            "WITH insert AS (SELECT 1), merge AS (SELECT 2) DELETE FROM t WHERE CURRENT OF c",
+            "EXPLAIN ANALYZE VERBOSE UPDATE t SET a = 1 WHERE CURRENT OF c",
+            "EXPLAIN (COSTS OFF) DELETE FROM t WHERE CURRENT OF c",
+            "PREPARE p AS UPDATE t SET a = 1 WHERE CURRENT OF c",
         ] {
             assert!(parse_one(sql).is_ok(), "{sql}");
         }
         for (sql, near) in [
             ("SELECT * FROM t WHERE CURRENT OF c", "OF"),
+            ("SELECT delete FROM t WHERE CURRENT OF c", "OF"),
             ("DELETE FROM t WHERE CURRENT OF c AND a = 1", "AND"),
             ("DELETE FROM t WHERE a = 1 AND CURRENT OF c", "OF"),
             ("DELETE FROM t WHERE CURRENT OF 'x'", "'x'"),

@@ -96,3 +96,21 @@ fn plpgsql_cursor_variables_and_loops_name_their_row() {
         FETCH c INTO r; DELETE FROM e1 WHERE CURRENT OF c; CLOSE c; END $$");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM e1"), vec![vec![Datum::Int8(2)]]);
 }
+
+#[test]
+fn columns_named_by_unreserved_statement_keywords_can_be_assigned() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE insert (insert int, merge int)");
+    execute(&mut s, "INSERT INTO insert VALUES (1, 1), (2, 2)");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "DECLARE c CURSOR FOR SELECT * FROM insert FOR UPDATE");
+    execute(&mut s, "FETCH c");
+    execute(&mut s, "UPDATE insert SET insert = 5 WHERE CURRENT OF c");
+    execute(&mut s, "UPDATE insert SET (merge, insert) = (6, 7) WHERE CURRENT OF c");
+    execute(&mut s, "UPDATE insert merge SET insert = merge.insert + 1 WHERE CURRENT OF c");
+    assert_eq!(ints(&mut s, "SELECT insert FROM insert ORDER BY 1"), vec![2, 8]);
+    execute(&mut s, "DELETE FROM insert WHERE CURRENT OF c");
+    assert_eq!(ints(&mut s, "SELECT insert FROM insert"), vec![2]);
+    execute(&mut s, "COMMIT");
+}
