@@ -739,7 +739,7 @@ impl Interp {
     }
 
     /// INTO handling shared by SQL statements and EXECUTE.
-    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool) -> Result<()> {
+    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool) -> Result<()> {
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
         let n = r.rows.len();
@@ -750,8 +750,13 @@ impl Interp {
             return self.assign_nulls(cx, targets);
         }
         if n > 1 && (strict || is_dml) {
-            return Err(PgError::new(sqlstate("P0003"), "query returned more than one row")
-                .with_hint("Make sure the query returns a single row, or use LIMIT 1."));
+            let e = PgError::new(sqlstate("P0003"), "query returned more than one row");
+            // EXECUTE reports the bare error; static statements add the hint.
+            return Err(if dynamic {
+                e
+            } else {
+                e.with_hint("Make sure the query returns a single row, or use LIMIT 1.")
+            });
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
@@ -778,7 +783,7 @@ impl Interp {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
                 }
                 let any = !r.rows.is_empty();
-                self.store_into(cx, r, *strict, targets, is_dml)?;
+                self.store_into(cx, r, *strict, targets, is_dml, false)?;
                 self.set_found(any);
             }
             None => {
@@ -812,8 +817,7 @@ impl Interp {
             if !r.returns_rows {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
             }
-            let dml = !r.tag.starts_with("SELECT");
-            self.store_into(cx, r, *strict, targets, dml && false)?;
+            self.store_into(cx, r, *strict, targets, false, true)?;
         }
         Ok(Flow::Normal)
     }
