@@ -48,7 +48,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{reg_constant_dependency, sublink_dependencies};
+use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
 use crate::parser::parse_expr_text;
@@ -63,7 +63,7 @@ pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: E
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
 
-/// [`bind_stored_expr`] for a column or domain DEFAULT, then the assignment coercion to the column type
+/// [`bind_stored_expr`] for a DEFAULT or generation expression, then the assignment coercion to the column type
 /// (PG `build_column_default`). The stored text leaves that implicit cast out, so it too is looked up
 /// among the casts recorded with the expression.
 pub fn bind_stored_default(
@@ -161,8 +161,7 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
     };
     let mut out = Vec::with_capacity(virtual_cols.len());
     for (slot, name, ty, stored) in virtual_cols {
-        let bound = bind_stored_expr(b, &stored, rel_oid, ExprCtx::generated())?;
-        let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &name, ty)?;
+        let coerced = bind_stored_default(b, &stored, rel_oid, ExprCtx::generated(), &name, ty)?;
         let relocated = coerced.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
             if let ExprKind::Column(c) = &mut e.kind {
                 if c.levels_up == 0 && c.rt_index == 1 {
@@ -506,6 +505,9 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 /// resulting order is first occurrence.
 fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
+    for op in node_operators(&e.kind).into_iter().filter(|op| user(op.op)) {
+        push_dep(out, ObjectAddress::new(ObjClass::Operator, op.op));
+    }
     match &e.kind {
         ExprKind::Column(c) => {
             if let Some(t) = table {
@@ -546,9 +548,6 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
             }
         }
         ExprKind::Op(o) => {
-            if user(o.op.op) {
-                push_dep(out, ObjectAddress::new(ObjClass::Operator, o.op.op));
-            }
             if user(o.op.proc) {
                 push_dep(out, ObjectAddress::proc(o.op.proc));
             }

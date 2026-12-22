@@ -313,7 +313,7 @@ fn wrap_plan(input: LogicalPlan, node: impl FnOnce(LogicalPlan) -> LogicalNode) 
     LogicalPlan { node: node(input), vars, out, rels, level }
 }
 
-fn wrap_sort(input: LogicalPlan, keys: Vec<SortKeySpec>) -> LogicalPlan {
+pub(crate) fn wrap_sort(input: LogicalPlan, keys: Vec<SortKeySpec>) -> LogicalPlan {
     wrap_plan(input, |input| LogicalNode::Sort(Box::new(LogicalSort { input, keys })))
 }
 

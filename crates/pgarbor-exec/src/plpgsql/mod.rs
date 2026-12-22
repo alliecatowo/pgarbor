@@ -32,6 +32,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
 use crate::tabledesc::TableDesc;
+use crate::triggers::TransitionTables;
 
 pub use state::Interp;
 
@@ -354,6 +355,7 @@ pub(crate) fn call_trigger(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
     let snapshot = cx.se.env.snapshot();
     let f = &snapshot.function(trigger.function).cloned()
@@ -362,7 +364,7 @@ pub(crate) fn call_trigger(
     crate::ddl_objects::validate_trigger_function(f)?;
     let _depth = plfunc::DepthGuard::enter()?;
     cx.check_interrupts()?;
-    plfunc::with_function_context(cx, f, |cx| run_trigger_function(cx, f, trigger, td, rowtype, event, old, new))
+    plfunc::with_function_context(cx, f, |cx| run_trigger_function(cx, f, trigger, td, rowtype, event, old, new, tables))
 }
 
 /// The body of [`call_trigger`], inside the function's `SECURITY DEFINER` / `SET` context.
@@ -375,9 +377,11 @@ fn run_trigger_function(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    interp.transition_tables = Rc::new(tables);
     interp.read_only = f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile;
     interp.ret_type = TypeId::of(oids::TRIGGER);
     interp.push_scope(Some(f.name.clone()));

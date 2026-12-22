@@ -741,7 +741,19 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             for id in names {
                 let name = b.ident(id);
                 match s.range_table.iter().position(|entry| entry.alias == name) {
-                    Some(idx) => of.push(idx as u32 + 1),
+                    Some(idx) => {
+                        let what = match s.range_table[idx].kind {
+                            RangeKind::Values { .. } => Some("VALUES"),
+                            RangeKind::Cte { .. } => Some("a WITH query"),
+                            RangeKind::Transition { .. } => Some("a named tuplestore"),
+                            _ => None,
+                        };
+                        if let Some(what) = what {
+                            let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to {what}"));
+                            return Err(diag::with_position(e, b.pos_span(id.span)));
+                        }
+                        of.push(idx as u32 + 1)
+                    }
                     None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),
                 }
             }

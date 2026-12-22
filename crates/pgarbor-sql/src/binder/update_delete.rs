@@ -241,6 +241,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)) {
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
+        super::rule_rewrite::read_triggered_view(b, upd.target.oid, DmlKind::Update, &mut upd.range_table, upd.target_rt)?;
     } else {
         apply_rls(b, upd.target.oid, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update, &mut upd.where_, Some(&mut upd.target))?;
     }
@@ -269,6 +270,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)) {
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
+        super::rule_rewrite::read_triggered_view(b, del.target.oid, DmlKind::Delete, &mut del.range_table, del.target_rt)?;
     } else {
         apply_rls(b, del.target.oid, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete, &mut del.where_, None)?;
     }

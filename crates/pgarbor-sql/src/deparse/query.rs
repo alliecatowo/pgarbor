@@ -1146,6 +1146,12 @@ impl<'e> Printer<'e> {
                     self.push_alias(&refname)?;
                 }
             }
+            RangeKind::Transition { name, .. } => {
+                self.buf.push_str(&quote_identifier(name)?);
+                if refname != *name {
+                    self.push_alias(&refname)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1628,6 +1634,12 @@ impl DepCollector {
             self.out.push(addr);
         }
     }
+
+    fn add_operator(&mut self, op: &OpRef) {
+        if op.op >= FIRST_NORMAL_OBJECT_ID {
+            self.add(ObjAddr::new(ObjClass::Operator, op.op));
+        }
+    }
 }
 
 /// Names of the relations / columns / functions / types a query depends on, as catalog dependency
@@ -1682,6 +1694,8 @@ pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAd
         oids::REGPROC | oids::REGPROCEDURE => ObjClass::Proc,
         oids::REGOPER | oids::REGOPERATOR => ObjClass::Operator,
         oids::REGCOLLATION => ObjClass::Collation,
+        oids::REGCONFIG => ObjClass::TsConfig,
+        oids::REGDICTIONARY => ObjClass::TsDictionary,
         _ => return None,
     };
     (value >= FIRST_NORMAL_OBJECT_ID).then(|| ObjAddr::new(class, value))
@@ -1752,6 +1766,9 @@ fn collect_query_parts<'q>(
     for cte in &q.ctes {
         collect_cte(cte, stack, d)?;
     }
+    for op in q.order_by.iter().filter_map(|k| k.using_op.as_ref()) {
+        d.add_operator(op);
+    }
     if let Some(l) = &q.limit {
         collect_expr(l, stack, d)?;
     }
@@ -1790,6 +1807,11 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
+        // PG `find_expr_references_walker`: a stored object cannot depend on rows that go away.
+        RangeKind::Transition { name, .. } => Err(PgError::new(
+            pgarbor_common::SqlState(*b"42P10"),
+            format!("transition table \"{name}\" cannot be referenced in a persistent object"),
+        )),
     }
 }
 
@@ -1819,6 +1841,9 @@ fn collect_select<'q>(
         }
         for o in &w.order_by {
             collect_expr(&o.expr, stack, d)?;
+            if let Some(op) = &o.using_op {
+                d.add_operator(op);
+            }
         }
         for b in [&w.start, &w.end] {
             if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
@@ -1860,6 +1885,21 @@ fn collect_values<'q>(
     Ok(())
 }
 
+/// The operators an expression node itself applies by name, which stored text must find again (PG
+/// `find_expr_references_walker`). The `=` behind a row comparison's `<` is not one of them.
+pub(crate) fn node_operators(kind: &ExprKind) -> Vec<&OpRef> {
+    match kind {
+        ExprKind::Op(o) => vec![&o.op],
+        ExprKind::DistinctFrom(d) => vec![&d.eq],
+        ExprKind::NullIf(n) => vec![&n.eq],
+        ExprKind::ScalarArrayOp(s) => vec![&s.op],
+        ExprKind::RowCompare(r) => r.ops.iter().collect(),
+        ExprKind::SubLink(s) => s.ops.iter().collect(),
+        ExprKind::Aggref(a) => a.order_by.iter().filter_map(|s| s.using_op.as_ref()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Dependencies of one expression tree: columns of relations, user functions, aggregates, window
 /// functions and operators; sub-links are entered through their sub-query.
 fn collect_expr<'q>(
@@ -1874,6 +1914,9 @@ fn collect_expr<'q>(
         }
         if node.ty.oid >= FIRST_NORMAL_OBJECT_ID {
             d.add(ObjAddr::new(ObjClass::Type, node.ty.oid));
+        }
+        for op in node_operators(&node.kind) {
+            d.add_operator(op);
         }
         match &node.kind {
             ExprKind::Column(c) => {
@@ -1906,11 +1949,6 @@ fn collect_expr<'q>(
             ExprKind::Collate(c) => {
                 if c.collation >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Collation, c.collation));
-                }
-            }
-            ExprKind::Op(o) => {
-                if o.op.op >= FIRST_NORMAL_OBJECT_ID {
-                    d.add(ObjAddr::new(ObjClass::Operator, o.op.op));
                 }
             }
             ExprKind::SubLink(sl) => {

@@ -227,6 +227,8 @@ pub struct Binder<'a> {
     /// A view that DML statements take as written, without automatic updating: the further bindings
     /// that give the rules of each view their OLD and NEW rows.
     pub plain_view: Option<Oid>,
+    /// The target being opened is that of a MERGE, which INSTEAD OF triggers do not handle yet.
+    pub merge_target: bool,
     /// Dependencies observed while binding DDL expressions (`ObjectAddress` list is built by
     /// `stored`); keyed by object kind + oid, insertion ordered.
     pub deps: Vec<pgarbor_catalog::ObjectAddress>,
@@ -276,6 +278,7 @@ impl<'a> Binder<'a> {
             views: Vec::new(),
             ruled_views: Vec::new(),
             plain_view: None,
+            merge_target: false,
             deps: Vec::new(),
             scratch: HashMap::new(),
             first_param_ref: None,

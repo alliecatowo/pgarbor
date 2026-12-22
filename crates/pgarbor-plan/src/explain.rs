@@ -222,6 +222,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             Some(ExprKind::FuncCall(call)) => format!("Function Scan on {}", quote_identifier(&call.name)?),
             _ => return Err(PgError::new(SqlState::INTERNAL_ERROR, "function scan without a function call")),
         },
+        NodeKind::TransitionScan(_) => "Named Tuplestore Scan".to_string(),
         NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
             return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
@@ -644,6 +645,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         }
         NodeKind::CteScan(c) => exprs.extend(c.filter.iter()),
         NodeKind::WorkTableScan(w) => exprs.extend(w.filter.iter()),
+        NodeKind::TransitionScan(t) => exprs.extend(t.filter.iter()),
         NodeKind::Filter(f) => exprs.push(&f.predicate),
         NodeKind::Project(p) => exprs.extend(p.exprs.iter()),
         NodeKind::ProjectSet(p) => exprs.extend(p.exprs.iter()),
@@ -990,6 +992,7 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         NodeKind::FunctionScan(f) => push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::CteScan(c) => push_filter(st, &mut props, "Filter", c.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::WorkTableScan(w) => push_filter(st, &mut props, "Filter", w.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::TransitionScan(t) => push_filter(st, &mut props, "Filter", t.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::NestedLoop(n) => {
             if let Some(q) = &n.qual {
                 props.push(prop_text("Join Filter", render_one(st, q, sc_up)?));

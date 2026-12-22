@@ -1,8 +1,8 @@
 //! Foreign keys declared on, or referencing, partitioned tables are enforced through the
 //! partitions, with PostgreSQL 18.6's constraint and relation names.
 mod support;
-use pgarbor::{Database, Session};
-use support::{execute, session};
+use pgarbor::{Database, Datum, Session};
+use support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
     let err = s.simple_query(sql).expect_err(sql);
@@ -104,4 +104,29 @@ fn detaching_a_referenced_partition_checks_references() {
     execute(s, "INSERT INTO f VALUES (1)");
     fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"f_a_fkey_1\"");
     execute(s, "ALTER TABLE p DETACH PARTITION c2");
+}
+
+#[test]
+fn actions_cascade_between_partitioned_tables() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE q(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20)");
+    execute(
+        s,
+        "CREATE TABLE c(b int, x int REFERENCES q ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY RANGE (b)",
+    );
+    execute(s, "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10)");
+    execute(s, "INSERT INTO q VALUES (1), (2)");
+    execute(s, "INSERT INTO c VALUES (1, 1), (2, 2)");
+    let pair = |b, x| vec![Datum::Int4(b), Datum::Int4(x)];
+    // The referenced row moves from q1 to q2 and its referencing row follows the new key.
+    execute(s, "UPDATE q SET a = 15 WHERE a = 1");
+    assert_eq!(rows(s, "SELECT b, x FROM c ORDER BY b"), vec![pair(1, 15), pair(2, 2)]);
+    execute(s, "DELETE FROM q1");
+    assert_eq!(rows(s, "SELECT b, x FROM c ORDER BY b"), vec![pair(1, 15)]);
+    execute(s, "DELETE FROM q");
+    assert!(rows(s, "SELECT b, x FROM c").is_empty());
 }

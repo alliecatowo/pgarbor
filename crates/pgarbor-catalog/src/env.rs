@@ -211,8 +211,8 @@ impl CatalogEnv {
         }
     }
 
-    /// The session's path even inside stored text, for objects whose dependencies are not recorded
-    /// (text search configurations and dictionaries).
+    /// The session's path even inside stored text, for definitions stored before the dependencies on
+    /// their text search configurations and dictionaries were recorded.
     pub(crate) fn session_path(&self) -> &ResolvedSearchPath {
         &self.path
     }

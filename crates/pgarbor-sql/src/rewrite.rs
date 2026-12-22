@@ -100,7 +100,9 @@ impl ExprRewriter for SqlExprRewriter {
             NameChange::Column { attnum, old, .. } => Some((*attnum, old.as_str())),
             _ => None,
         };
-        let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
+        let sql = with_binder(&stored_names_env(&text, env, &expr.depends_on), &text, |b| {
+            reprint_condition(b, env, &text, rel, renamed)
+        })?;
         Ok(StoredExpr { sql, ..expr.clone() })
     }
 
@@ -553,7 +555,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
-    let bound = with_binder(env, &new_sql, |b| {
+    let bound = with_binder(&stored_names_env(&new_sql, env, depends_on), &new_sql, |b| {
         table_expr_scope(b, &owner_name, &scope)?;
         let bound = bind_expr(b, &ast, ExprCtx::check());
         b.scopes.pop();
@@ -984,19 +986,24 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
     let scan = scan_from(&sig);
     let regclass = |s: &str| regclass_value(s, change, env);
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
-    apply_view_rules(&sig, &scan, change, env, &mut repl)?;
+    apply_view_rules(&sig, &scan, change, &stored_names_env(sql, env, deps), &mut repl)?;
     let new_sql = lx.render(&repl)?;
     bind_view(&new_sql, &old_names, env, deps)
 }
 
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
-    // The text means what its dependencies say, whatever the renaming session's search_path. A
-    // definition stored without any recorded dependencies has only that path to go by.
+    bind_view_with(sql, old_names, env, &stored_names_env(sql, env, deps), DeparseOptions::default())
+}
+
+/// The env that binds stored text: it means what its dependencies say, whatever the renaming session's
+/// search_path. A definition stored without any recorded dependencies has only that path to go by.
+fn stored_names_env(sql: &str, env: &CatalogEnv, deps: &[ObjectAddress]) -> CatalogEnv {
     if deps.is_empty() {
-        return bind_view_with(sql, old_names, env, env, DeparseOptions::default());
+        env.clone()
+    } else {
+        env.for_stored_text(sql, deps)
     }
-    bind_view_with(sql, old_names, env, &env.for_stored_text(sql, deps), DeparseOptions::default())
 }
 
 /// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored
