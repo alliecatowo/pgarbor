@@ -16,7 +16,10 @@ after the others, and that is where the next scan finds it. Rows stay keyed by r
   a rewriting ALTER TABLE give new slots in physical order and mark only the rows outside the longest ascending run
   of row ids; CLUSTER stores its rows in ascending order. New storage removes the records.
 - Files of older versions stay readable. A row they updated has a slot but no mark: it is scanned where its row id
-  is until it is written again. An older PGArbor cannot read rows with the new flags.
+  is until it is written again.
+- CONTRACT (`pgarbor-storage`): superblock feature bit 32, `FEATURE_ROW_PLACEMENT`, is required. New files carry it
+  and every commit sets it, so a PGArbor from before this change refuses such a file when it opens it ("unsupported
+  features") instead of misreading rows with the new flags. A file it only read stays as it was.
 
 - VACUUM (not FULL) looks for the slots below the table's slot counter that are neither the `slot` nor the `root` of
   a row, while no other transaction is open. It stores them as runs under `00 00 00 03 "pos:" [relation u32 BE]`

@@ -284,3 +284,36 @@ fn vacuumed_space_is_filled_first() {
     let want = "(0,2) 7; (0,4) 6; (0,5) 10; (0,7) 1; (0,8) 3; (0,9) 8; (0,10) 2; (0,11) 9; (0,12) 11";
     assert_eq!(show(&mut s, at), want);
 }
+
+/// The file was written by the build before rows were scanned in the order of their versions: it
+/// updated rows (one to a long value), deleted one, and ran VACUUM FULL on `u`.
+#[test]
+fn file_written_before_row_placement_returns_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/row-placement-v1.pga"), &path).unwrap();
+    let t = "SELECT ctid::text, id::text, left(v, 3) FROM t";
+    let u = "SELECT ctid::text, id::text, v::text FROM u";
+    // What that build returned.
+    let old_t = "(0,9) 1 one; (0,7) 2 two; (0,3) 3 v3; (0,8) 4 xxx; (0,6) 6 v6";
+    let old_u = "(0,3) 1 10; (0,1) 2 2; (0,2) 3 3";
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(show(&mut s, t), old_t);
+    assert_eq!(show(&mut s, u), old_u);
+    assert_eq!(show(&mut s, "SELECT length(v)::text FROM t WHERE id = 4"), "9000");
+    execute(&mut s, "UPDATE t SET v = 'new' WHERE id = 3");
+    execute(&mut s, "INSERT INTO t VALUES (7, 'v7')");
+    execute(&mut s, "VACUUM t");
+    execute(&mut s, "INSERT INTO t VALUES (8, 'v8')");
+    let ids = "SELECT string_agg(id::text, ',' ORDER BY id) FROM t";
+    assert_eq!(show(&mut s, ids), "1,2,3,4,6,7,8");
+    assert_eq!(show(&mut s, "SELECT count(*)::text || ' ' || count(DISTINCT ctid)::text FROM t"), "7 7");
+    assert_eq!(show(&mut s, "SELECT v FROM t WHERE id = 3"), "new");
+    let written = show(&mut s, t);
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    assert_eq!(show(&mut session(&db, "main"), t), written);
+}
