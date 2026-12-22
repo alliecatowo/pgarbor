@@ -403,7 +403,6 @@ fn stage_tokens(
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escapes(toks, src)?;
     lexical_problem(&toks, src)?;
-    reject_adjacent_strings(&toks, src)?;
     if let Some(copy) = copy_stmt::parse(src, &toks, 0, toks.len() - 1)? {
         return Ok(Staged {
             parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
@@ -6304,33 +6303,6 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
         i = name + 1;
     }
     Ok(out)
-}
-
-/// PG's grammar allows no string constant directly after another; [`pg_lexical_tokens`] has already
-/// joined the ones a newline continues. sqlparser would read the second as an alias.
-fn reject_adjacent_strings(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let is_string = |t: &Token| {
-        matches!(
-            t,
-            Token::SingleQuotedString(_)
-                | Token::NationalStringLiteral(_)
-                | Token::EscapedStringLiteral(_)
-                | Token::UnicodeStringLiteral(_)
-                | Token::HexStringLiteral(_)
-                | Token::SingleQuotedByteStringLiteral(_)
-        )
-    };
-    let mut after_string = false;
-    for (at, tok) in toks.iter().enumerate() {
-        if matches!(tok.token, Token::Whitespace(_)) {
-            continue;
-        }
-        if after_string && is_string(&tok.token) {
-            return Err(unexpected_token(toks, at, src));
-        }
-        after_string = is_string(&tok.token);
-    }
-    Ok(())
 }
 
 /// 42601 at a token, or at the end of the text.
