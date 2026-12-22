@@ -5,7 +5,7 @@
 //! transaction on the parent, which holds EXCLUSIVE locks on its tables, and are committed only if
 //! the tables of the parent then hold exactly their previous rows plus the changes of the branch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_branches::{BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind};
@@ -63,6 +63,8 @@ struct Shape {
     /// Positions of the primary key columns in `columns`; empty without a primary key.
     key: Vec<usize>,
     identity: bool,
+    /// Foreign keys from this table to itself: referencing and referenced positions in `columns`.
+    self_references: Vec<(Vec<usize>, Vec<usize>)>,
 }
 
 #[derive(Debug)]
@@ -436,7 +438,21 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         }
         _ => Vec::new(),
     };
-    let mut shape = Shape { columns: Vec::new(), writable: Vec::new(), key: Vec::new(), identity: false };
+    let foreign = query(
+        session,
+        &format!(
+            "SELECT conkey::text, confkey::text FROM pg_catalog.pg_constraint \
+             WHERE contype = 'f' AND conrelid = {oid} AND confrelid = {oid}"
+        ),
+    )?;
+    let mut shape = Shape {
+        columns: Vec::new(),
+        writable: Vec::new(),
+        key: Vec::new(),
+        identity: false,
+        self_references: Vec::new(),
+    };
+    let mut numbers = Vec::new();
     for row in attributes {
         let [Some(name), Some(number), identity, generated] = row.as_slice() else {
             return Err(PgError::internal("incomplete pg_attribute row"));
@@ -444,9 +460,22 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         if key_numbers.contains(number) {
             shape.key.push(shape.columns.len());
         }
+        numbers.push(number.clone());
         shape.identity |= identity.as_deref() == Some("a");
         shape.columns.push(quote(name));
         shape.writable.push(generated.as_deref() == Some(""));
+    }
+    let positions = |array: &str| -> Result<Vec<usize>> {
+        array.trim_matches(['{', '}']).split(',')
+            .map(|number| numbers.iter().position(|n| n == number))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| PgError::internal("foreign key names an unknown column"))
+    };
+    for row in foreign {
+        let [Some(from), Some(to)] = row.as_slice() else {
+            return Err(PgError::internal("incomplete pg_constraint row"));
+        };
+        shape.self_references.push((positions(from)?, positions(to)?));
     }
     Ok(shape)
 }
@@ -581,6 +610,70 @@ fn any_of(conditions: &[String]) -> String {
     }
 }
 
+/// `rows` split into the smallest groups that have to be inserted together: the cycles of the
+/// table's references to itself (Tarjan's strongly connected components). A group comes after the
+/// groups it refers to.
+fn insert_groups<'a>(shape: &Shape, rows: &[&'a Row]) -> Vec<Vec<&'a Row>> {
+    let values = |row: &'a Row, columns: &[usize]| -> Option<Vec<&'a str>> {
+        columns.iter().map(|&i| row.get(i)?.as_deref()).collect()
+    };
+    let mut references = vec![Vec::new(); rows.len()];
+    for (from, to) in &shape.self_references {
+        let targets: HashMap<_, _> =
+            rows.iter().enumerate().filter_map(|(i, row)| Some((values(row, to)?, i))).collect();
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(&target) = values(row, from).and_then(|v| targets.get(&v)) {
+                references[i].push(target);
+            }
+        }
+    }
+    // Iterative, since a chain of rows can be arbitrarily long.
+    let mut index = vec![None; rows.len()];
+    let mut low = vec![0; rows.len()];
+    let mut open = vec![false; rows.len()];
+    let (mut stack, mut groups, mut next) = (Vec::new(), Vec::new(), 0);
+    for root in 0..rows.len() {
+        let mut visit = vec![(root, 0)];
+        while let Some((node, edge)) = visit.pop() {
+            if edge == 0 {
+                if index[node].is_some() {
+                    continue;
+                }
+                index[node] = Some(next);
+                low[node] = next;
+                next += 1;
+                stack.push(node);
+                open[node] = true;
+            }
+            if let Some(&target) = references[node].get(edge) {
+                visit.push((node, edge + 1));
+                match index[target] {
+                    None => visit.push((target, 0)),
+                    Some(at) if open[target] => low[node] = low[node].min(at),
+                    Some(_) => {}
+                }
+                continue;
+            }
+            if index[node] == Some(low[node]) {
+                let mut group = Vec::new();
+                while let Some(member) = stack.pop() {
+                    open[member] = false;
+                    group.push(rows[member]);
+                    if member == node {
+                        break;
+                    }
+                }
+                group.reverse();
+                groups.push(group);
+            }
+            if let Some(&(parent, _)) = visit.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+        }
+    }
+    groups
+}
+
 /// One UPDATE or DELETE carrying a change to the parent.
 fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
     let columns = &t.shape.columns;
@@ -606,6 +699,8 @@ struct Pending<'a> {
     table: &'a TableChanges,
     /// The change of a row the parent already has; `None` for inserted rows.
     old: Option<&'a RowChange>,
+    /// The rows of an INSERT that can still be split into `insert_groups`.
+    rows: Vec<&'a Row>,
 }
 
 /// Run one statement under a savepoint. The inner error is an integrity constraint violation
@@ -660,7 +755,9 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
 
 /// Run all row changes, deletes first. A statement that violates a constraint is retried after the
 /// others, so that rows referring to each other can go in any order. When a whole pass makes no
-/// progress, the remaining changes run as one statement; if that fails too, the error is reported.
+/// progress, each table's INSERT is split into `insert_groups`, so that a row waiting for another
+/// table does not hold back the rest; when nothing is left to split, the remaining changes run as
+/// one statement; if that fails too, the error is reported.
 fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
     let mut pending = Vec::new();
     let order: [fn(&RowChange) -> bool; 2] =
@@ -668,7 +765,7 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(Pending { sql: statement(t, change)?, table: t, old: Some(change) });
+                pending.push(Pending { sql: statement(t, change)?, table: t, old: Some(change), rows: Vec::new() });
                 if pass == 0 { report.deleted += 1; } else { report.updated += 1; }
             }
         }
@@ -676,10 +773,10 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for t in changed {
         let inserted: Vec<_> = t.changes.iter().filter(|c| c.before.is_none()).filter_map(|c| c.after.as_ref()).collect();
         report.inserted += inserted.len() as u64;
-        let insert = |sql| Pending { sql, table: t, old: None };
+        let insert = |sql| Pending { sql, table: t, old: None, rows: Vec::new() };
         if t.shape.writable.iter().any(|w| *w) {
             if !inserted.is_empty() {
-                pending.push(insert(insert_statement(t, &inserted)));
+                pending.push(Pending { sql: insert_statement(t, &inserted), table: t, old: None, rows: inserted });
             }
         } else {
             pending.extend(inserted.iter().map(|row| insert(insert_statement(t, &[*row]))));
@@ -695,8 +792,29 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
                 failed.push(p);
             }
         }
-        if failed.len() == before {
-            let together = match replace_together(&failed) {
+        if failed.len() < before {
+            pending = failed;
+            continue;
+        }
+        let mut split = false;
+        pending = Vec::new();
+        for p in failed {
+            let groups = if p.rows.is_empty() { Vec::new() } else { insert_groups(&p.table.shape, &p.rows) };
+            if groups.len() > 1 {
+                split = true;
+                let table = p.table;
+                pending.extend(groups.into_iter().map(|rows| Pending {
+                    sql: insert_statement(table, &rows),
+                    table,
+                    old: None,
+                    rows: Vec::new(),
+                }));
+            } else {
+                pending.push(p);
+            }
+        }
+        if !split {
+            let together = match replace_together(&pending) {
                 Some(sql) => attempt(target, &sql)?.is_ok(),
                 None => false,
             };
@@ -705,7 +823,6 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             }
             break;
         }
-        pending = failed;
     }
     Ok(())
 }
@@ -732,5 +849,23 @@ mod tests {
         let again = db.apply_branch("feat", false).expect("apply again");
         assert!(!again.applied);
         assert!(!again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn inserts_that_depend_on_another_table_do_not_hold_back_the_rest_of_their_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("order.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE a (id int PRIMARY KEY, b int, peer int REFERENCES a); \
+            CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a); ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO a VALUES (1, NULL, NULL); INSERT INTO b VALUES (1, 1); INSERT INTO a VALUES (2, 1, NULL); \
+            INSERT INTO a VALUES (3, NULL, NULL), (4, NULL, 3); UPDATE a SET peer = 4 WHERE id = 3; \
+            INSERT INTO a VALUES (5, 1, 3)");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!(report.inserted, 6);
     }
 }
