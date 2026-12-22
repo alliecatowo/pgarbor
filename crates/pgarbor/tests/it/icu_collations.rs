@@ -560,3 +560,24 @@ fn an_expression_key_derives_its_collation_from_the_rebound_expression() {
     let undecided = s.simple_query("ALTER TABLE e ALTER a TYPE text COLLATE ci");
     assert!(undecided.is_err_and(|e| e.sqlstate.code() == "42P22"));
 }
+
+#[test]
+fn pattern_ops_refuse_nondeterministic_collations() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE t(a text COLLATE ci, b varchar COLLATE ci, c char(3) COLLATE ci, d text)");
+    execute(&mut s, "CREATE INDEX t_d ON t(d text_pattern_ops); CREATE INDEX t_c ON t(a COLLATE \"C\" text_pattern_ops)");
+    for (sql, opclass) in [
+        ("CREATE UNIQUE INDEX ON t(a text_pattern_ops)", "text_pattern_ops"),
+        ("CREATE INDEX ON t(b varchar_pattern_ops)", "varchar_pattern_ops"),
+        ("CREATE INDEX ON t(c bpchar_pattern_ops)", "bpchar_pattern_ops"),
+        ("CREATE INDEX ON t((a || 'x') text_pattern_ops)", "text_pattern_ops"),
+        ("CREATE INDEX ON t(d COLLATE ci text_pattern_ops)", "text_pattern_ops"),
+        ("ALTER TABLE t ALTER d TYPE text COLLATE ci", "text_pattern_ops"),
+    ] {
+        let e = s.simple_query(sql).unwrap_err();
+        let message = format!("nondeterministic collations are not supported for operator class \"{opclass}\"");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("0A000", message.as_str()), "{sql}");
+    }
+}

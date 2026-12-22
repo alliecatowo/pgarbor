@@ -729,6 +729,7 @@ impl<'a> CatalogTxn<'a> {
         let entry = super::index::entry_collation(&env, collation, key.opclass);
         if ix.method == IndexMethod::Btree && pos < ix.n_key_columns as usize {
             index_am::require_key_order(&env, entry, key.type_id)?;
+            super::index::require_deterministic_pattern(&env, collation, key.opclass)?;
         }
         self.update_index(index, move |ix| {
             if let Some(k) = ix.keys.get_mut(pos) {
@@ -952,20 +953,24 @@ impl<'a> CatalogTxn<'a> {
                 None => return Err(errors::cache_lookup_failed("index", ix_oid)),
             };
             let env = self.env()?;
-            let entry_collations: Vec<Oid> = orders
+            let declared: Vec<(Oid, Oid)> = orders
                 .iter()
                 .enumerate()
                 .map(|(p, (own, opclass))| {
                     let follows = positions.contains(&p) && (*own == old_collation || collation == 0);
                     let own = if follows { collation } else { *own };
-                    let opclass = classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o);
-                    super::index::entry_collation(&env, own, opclass)
+                    (own, classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o))
                 })
                 .collect();
+            let entry_collations: Vec<Oid> =
+                declared.iter().map(|&(own, opclass)| super::index::entry_collation(&env, own, opclass)).collect();
             if let Some(ix) = self.data.indexes.get(&ix_oid).filter(|ix| ix.method == IndexMethod::Btree) {
                 for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                     if let Some(entry) = entry_collations.get(p) {
                         index_am::require_key_order(&env, *entry, tid)?;
+                    }
+                    if let Some(&(own, opclass)) = declared.get(p) {
+                        super::index::require_deterministic_pattern(&env, own, opclass)?;
                     }
                 }
             }
