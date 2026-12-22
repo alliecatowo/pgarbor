@@ -127,3 +127,42 @@ fn input_collation_passes_through_ctes_and_computed_columns() {
         assert_eq!(rows(&mut s, sql), vec![vec![Datum::Text("É".into())]], "{sql}");
     }
 }
+
+#[test]
+fn copy_evaluates_defaults_of_rows_it_skips() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE c (id serial, a int, b int)");
+    for input in ["x\t1\n", "1\t1\n2\tx\n3\t3\n"] {
+        s.set_copy_channel(Some(Box::new(pgarbor::MemChannel { input: Some(input.into()), output: Vec::new() })));
+        execute(&mut s, "COPY c (a, b) FROM STDIN (ON_ERROR ignore)");
+    }
+    assert_eq!(rows(&mut s, "SELECT id FROM c ORDER BY id"), [[Datum::Int4(2)], [Datum::Int4(4)]]);
+}
+
+#[test]
+fn legacy_strings_decode_backslashes_in_plain_literals() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    execute(&mut s, "SET escape_string_warning = off");
+    let got = rows(&mut s, r"SELECT 'a\nb' = E'a\nb', 'it\'s', $$a\n$$, '\\'");
+    assert_eq!(got, [[Datum::Bool(true), Datum::text("it's"), Datum::text(r"a\n"), Datum::text(r"\")]]);
+}
+
+#[test]
+fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE stamps (x timestamptz, y timestamptz)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO stamps VALUES ('now'::timestamptz, 'now'::text::timestamptz); END $$",
+    );
+    execute(&mut s, "SELECT f()");
+    execute(&mut s, "SELECT pg_sleep(0.05)");
+    execute(&mut s, "SELECT f()");
+    let got = rows(&mut s, "SELECT count(DISTINCT x), count(DISTINCT y) FROM stamps");
+    assert_eq!(got, [[Datum::Int8(1), Datum::Int8(2)]]);
+}
