@@ -312,12 +312,11 @@ fn stage_tokens(
         table_layout = layout;
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
-        let toks = if is_query_statement(&toks) {
+        if is_query_statement(&toks) {
             crate::expr_syntax::check(&toks, src)?;
-            crate::locking::rewrite(toks, src)?
-        } else {
-            toks
-        };
+        }
+        // Locking clauses also occur inside CREATE VIEW / CREATE TABLE AS queries.
+        let toks = crate::locking::rewrite(toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
@@ -6212,6 +6211,14 @@ mod tests {
         assert!(parse("select sum(v) over (order by id groups current row exclude no others) from f").is_ok());
         assert!(parse("select sum(v) over (order by id range unbounded preceding exclude ties) from f").is_ok());
         assert!(parse("select sum(v) over (order by id exclude ties) from f").is_err());
+    }
+
+    #[test]
+    fn row_locking_strengths_parse_inside_and_outside_queries() {
+        assert!(parse("select * from a, b for key share of a, b skip locked").is_ok());
+        assert!(parse("create view v as select * from t for no key update").is_ok());
+        assert!(parse("create table c as select * from t for key share of t").is_ok());
+        assert!(parse("select * from t for update of public.t").is_err());
     }
 
     #[test]
