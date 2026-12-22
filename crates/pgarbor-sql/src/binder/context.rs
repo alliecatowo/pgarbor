@@ -218,6 +218,8 @@ pub struct Binder<'a> {
     pub storing_definition: bool,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
+    /// Relations named in FROM without `ONLY`: their inheritance children are read too.
+    pub inherited: Vec<Oid>,
     /// Set when a view statement was retargeted at its base table and the view's `DO ALSO` rules
     /// still have to fire (`rule_rewrite`).
     pub also_view: Option<Oid>,
@@ -270,6 +272,7 @@ impl<'a> Binder<'a> {
             expanding_views: Vec::new(),
             storing_definition: false,
             views: Vec::new(),
+            inherited: Vec::new(),
             also_view: None,
             plain_view: None,
             deps: Vec::new(),
