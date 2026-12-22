@@ -35,3 +35,15 @@ fn nested_create_table_as_execute_never_creates_a_placeholder_and_explain_parses
     execute(&mut s, "EXPLAIN ANALYZE CREATE TABLE t AS EXECUTE q");
     assert_eq!(rows(&mut s, "SELECT a FROM t"), vec![vec![Datum::Int4(7)]]);
 }
+
+#[test]
+fn failing_domain_check_still_consumes_the_serial_value() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN d AS int CHECK (value > 0); CREATE TABLE t(id serial, x d)");
+    for sql in ["INSERT INTO t(x) VALUES (-1)", "INSERT INTO t(x) VALUES (1), (-1)", "INSERT INTO t(x) SELECT -1"] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(), "23514", "{sql}");
+    }
+    execute(&mut s, "INSERT INTO t(x) VALUES (5)");
+    assert_eq!(rows(&mut s, "SELECT id FROM t"), vec![vec![Datum::Int4(5)]]);
+}

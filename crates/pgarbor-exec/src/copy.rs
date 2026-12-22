@@ -1166,7 +1166,7 @@ fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
             defaults.push((tc.attnum, columns_to_input_refs(expr.clone())?));
         }
     }
-    Ok(InsertSpec { columns: attnums.to_vec(), defaults, generated, on_conflict: None })
+    Ok(InsertSpec { columns: attnums.to_vec(), defaults, supplied_checks: Vec::new(), generated, on_conflict: None })
 }
 
 /// Is this field NULL (the null string, unless the FORCE options say otherwise)?
