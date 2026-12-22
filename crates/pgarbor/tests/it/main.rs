@@ -67,6 +67,7 @@ mod sql_outer_aggregates;
 mod sql_stored_names;
 mod sql_whole_row_expressions;
 mod sql_partition_catalog;
+mod sql_postfix_predicates;
 mod sql_planner_targetlist;
 mod sql_create_table_as_execute;
 mod sql_read_only_temp;

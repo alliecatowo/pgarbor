@@ -116,6 +116,13 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     // statements (amendment triggers-01): `parser_trigger`.
     let is_trigger = trigger::is_trigger_statement(&tokens);
     if is_trigger || ext::is_ext_statement(&tokens) {
+        // Statistics expressions are SQL expressions, so they take the SQL/XML and SQL/JSON rewrites.
+        let tokens = if head_words(&tokens).iter().any(|w| w == "STATISTICS") {
+            let tokens = crate::parser_xml::rewrite(&tokens, src)?.unwrap_or(tokens);
+            crate::parser_sqljson::rewrite(&tokens, src)?.unwrap_or(tokens)
+        } else {
+            tokens
+        };
         let dialect = PostgreSqlDialect {};
         let mut cx = Cx {
             p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
@@ -478,6 +485,16 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         i += 1;
     }
     let lparen = matches!(sig.get(i + 1), Some(Token::LParen));
+    let mut depth = 0usize;
+    let listed = sig.iter().any(|t| {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma => return depth == 0,
+            _ => {}
+        }
+        false
+    });
     match (kind, word(i).as_deref()) {
         ("INDEX", Some("SET")) if lparen || is(i + 1, "TABLESPACE") => Some(Known::AlterIndex),
         ("INDEX", Some("RESET")) if lparen => Some(Known::AlterIndex),
@@ -493,8 +510,11 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("TABLE", Some("RESET")) if lparen => Some(Known::AlterTableOptions),
         ("TABLE", Some("INHERIT")) => Some(Known::AlterTableInherit),
         ("TABLE", Some("NO")) if is(i + 1, "INHERIT") => Some(Known::AlterTableInherit),
-        ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") => Some(Known::AlterTableCluster),
-        ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") => Some(Known::AlterTableCluster),
+        // In a list of subcommands they are rewritten for the general ALTER TABLE parser instead.
+        ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") && !listed => Some(Known::AlterTableCluster),
+        ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") && !listed => {
+            Some(Known::AlterTableCluster)
+        }
         ("TYPE", Some("OWNER")) if is(i + 1, "TO") => Some(Known::AlterTypeOwner),
         ("VIEW", Some("OWNER")) if is(i + 1, "TO") => Some(Known::AlterViewOwner),
         ("VIEW", Some("RENAME")) => Some(Known::AlterViewRename),
@@ -780,6 +800,21 @@ fn dotted_name(cx: &mut Cx<'_>) -> Result<String> {
         parts.push(guc_part(&cx.ident()?));
     }
     Ok(parts.join("."))
+}
+
+/// The items of a parenthesized per-column option list (`(n = v, ..)`, or `(n, ..)` for `RESET`).
+pub(crate) fn column_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap, reset: bool) -> Result<Vec<String>> {
+    let dialect = PostgreSqlDialect {};
+    let mut cx = Cx {
+        p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
+        tokens,
+        src,
+    };
+    cx.expect_token(&Token::LParen)?;
+    let items = cx.comma_list(|c| if reset { dotted_name(c) } else { reloption_def(c) })?;
+    cx.expect_token(&Token::RParen)?;
+    cx.finish()?;
+    Ok(items)
 }
 
 /// PG `var_value`: string constant, word (case-folded when unquoted) or number.
