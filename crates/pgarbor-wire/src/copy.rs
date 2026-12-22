@@ -102,7 +102,7 @@ impl WireCopyChannel {
     /// COPY IN: next chunk (`None` = CopyDone). Module docs.
     pub fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         {
-            let mut state = self.shared.borrow_mut();
+            let state = self.shared.borrow_mut();
             if state.finished {
                 return Ok(None);
             }
@@ -137,7 +137,7 @@ impl WireCopyChannel {
 
     /// COPY OUT: send one chunk. Module docs.
     pub fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
-        let mut state = self.shared.borrow_mut();
+        let state = self.shared.borrow_mut();
         if state.finished {
             return Ok(());
         }
@@ -164,6 +164,7 @@ impl WireCopyChannel {
             let mut state = self.shared.borrow_mut();
             state.started = true;
             state.direction_out = outbound;
+            state.finished = false;
         }
         let mut conn = self.io.borrow_mut();
         conn.send(&message).map_err(wire_to_pg)?;

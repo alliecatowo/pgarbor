@@ -143,6 +143,10 @@ fn send(ctx: &mut SessionCtx<'_>, msg: Backend) -> WireResult<()> {
 }
 
 fn report_error(ctx: &mut SessionCtx<'_>, err: PgError) -> WireResult<()> {
+    // A failed COPY leaves no channel state behind for the next one.
+    if let Some(copy) = &ctx.copy {
+        copy.finish_statement(false, &ctx.io)?;
+    }
     if err.severity == Severity::Fatal || err.severity == Severity::Panic {
         let mut io = ctx.io.borrow_mut();
         result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;
