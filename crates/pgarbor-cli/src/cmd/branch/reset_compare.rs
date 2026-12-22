@@ -34,6 +34,7 @@
 //! `-v`.) `truncated` -> note `difference limit reached; counts are lower bounds`. Exit 0 whether or
 //! not they differ (use `--json` + `identical` for scripts). Unknown branch -> exit 5.
 use pgarbor_branches::{BranchRef, CompareOptions, ResetTarget, SinceForkReport};
+use crate::cmd::branch::hints::{explain, explain_branch_error};
 use crate::cli::{BranchCompareArgs, BranchReleaseForkArgs, BranchResetArgs};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -87,7 +88,7 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
             if cli.sqlstate.as_deref() == Some("55006") {
                 cli.hint = Some("pass --force to end those sessions or stop the server".to_string());
             }
-            cli
+            explain_branch_error(cli, &db, false)
         })?;
     db.close().map_err(CliError::from)?;
 
@@ -130,7 +131,7 @@ pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
                     include_pages: false,
                 },
             )
-            .map_err(CliError::from)?;
+            .map_err(explain(&db))?;
         db.close().map_err(CliError::from)?;
         return print_since_fork(ctx, &report);
     }
@@ -146,7 +147,7 @@ pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
                 include_pages: !args.no_pages,
             },
         )
-        .map_err(CliError::from)?;
+        .map_err(explain(&db))?;
     db.close().map_err(CliError::from)?;
 
     if ctx.json {
@@ -268,7 +269,7 @@ pub fn release_fork(ctx: &mut Ctx, args: &BranchReleaseForkArgs) -> CliResult<Ex
     )?;
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::existing())?;
-    let released = db.release_branch_fork(&args.name).map_err(CliError::from)?;
+    let released = db.release_branch_fork(&args.name).map_err(explain(&db))?;
     db.close().map_err(CliError::from)?;
     if ctx.json {
         ctx.emit_json(&serde_json::json!({ "branch": &args.name, "released": released }))?;

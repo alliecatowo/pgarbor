@@ -26,7 +26,7 @@ use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
 use crate::eval::{eval_exprs, eval_qual};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource};
 
 /// Filter operator: passes the input rows for which the predicate is TRUE.
 struct FilterOp {
@@ -37,6 +37,10 @@ struct FilterOp {
 }
 
 impl RowSource for FilterOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.input.positions(out);
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
             let row = match self.input.next(ex)? {
@@ -62,6 +66,10 @@ struct ProjectOp {
 }
 
 impl RowSource for ProjectOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.input.positions(out);
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         match self.input.next(ex)? {
             Some(row) => {
@@ -86,6 +94,10 @@ struct AppendOp {
 }
 
 impl RowSource for AppendOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.children.iter().for_each(|c| c.positions(out));
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         while self.idx < self.children.len() {
             match self.children[self.idx].next(ex)? {

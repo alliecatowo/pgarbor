@@ -1,13 +1,13 @@
-//! Cost model and cardinality estimates (PLN-12). PGArbor keeps NO table statistics in v1
-//! (`relpages`/`reltuples` are static), so estimates are rule based; they only steer join order,
-//! hash build side and strategy choices and fill the `(cost=.. rows=.. width=..)` EXPLAIN annotations.
-//! EXPLAIN costs are NOT expected to equal PostgreSQL's (differential tests run with `COSTS OFF`).
+//! Cost model and cardinality estimates (PLN-12). Scans of base tables are estimated from the recorded
+//! statistics ([`crate::relstats`]) and costed as PostgreSQL does ([`crate::scan_cost`]). Everything above
+//! them is rule based and only steers join order, hash build side and strategy choices; those EXPLAIN
+//! costs are NOT expected to equal PostgreSQL's (differential tests run with `COSTS OFF`).
 //! PG references for the formulas: `optimizer/path/costsize.c` (`cost_seqscan`, `cost_index`,
 //! `cost_sort`, `cost_agg`, `final_cost_hashjoin`, ...), `utils/adt/selfuncs.c` default selectivities
 //! (`DEFAULT_EQ_SEL` 0.005, `DEFAULT_INEQ_SEL` 0.3333333333333333, `DEFAULT_RANGE_INEQ_SEL` 0.005,
 //! `DEFAULT_MATCH_SEL` 0.005, `DEFAULT_NUM_DISTINCT` 200, `DEFAULT_UNK_SEL` 0.005).
 //!
-//! * [`table_rows`]: `PlanContext::table_rows[oid]` when present, else `options.default_table_rows` (1000); virtual catalog relations 100;
+//! * [`table_rows`]: `PlanContext::table_rows[oid]` when present, else the recorded or assumed size; virtual catalog relations 100;
 //!   `VALUES` the row count; function scans `1000` for SRFs (`BuiltinProc`/`prorows` if known), 1 for
 //!   scalar functions; sub-queries their plan's estimate; CTE scans the CTE estimate.
 //! * [`selectivity`]: `=` against a constant 0.005 (full-key match of a unique index: `1/rows`), `<>`
@@ -25,6 +25,7 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
 use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
+use crate::relstats::RelEstimate;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, LogicalSetKind, ScanSource};
 use crate::plan::{CteBodyPlan, Estimate, JoinType, SetOpCmd};
 
@@ -70,7 +71,7 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
             if *is_virtual {
                 Ok(VIRTUAL_REL_ROWS)
             } else {
-                Ok(opts.default_table_rows)
+                Ok(RelEstimate::of(st, table.oid).map_or(opts.default_table_rows, |r| r.tuples))
             }
         }
         ScanSource::Subquery(plan) => logical_rows(st, plan),
@@ -102,19 +103,21 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
     }
 }
 
-/// Fixed-width output uses the catalog length. Keep the existing eight-byte
-/// estimate for variable-length and unknown types until statistics are available.
+/// Bytes of one output row, by the typical width of each type.
 pub(crate) fn output_width(columns: &[crate::plan::OutCol]) -> u32 {
     columns.iter().fold(0u32, |bytes, column| {
-        let size = pgarbor_types::catalog_data::builtin_type(column.ty.oid)
-            .filter(|ty| ty.len > 0)
-            .map_or(8, |ty| ty.len as u32);
-        bytes.saturating_add(size)
+        let size = pgarbor_types::physical::typical_width(pgarbor_types::registry::builtin_env(), column.ty);
+        bytes.saturating_add(u32::try_from(size).unwrap_or(u32::MAX))
     })
 }
 
 /// Estimated rows of a scan after its own quals (`table_rows * selectivity(quals)`, at least 1).
 pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+        if let Some(rel) = RelEstimate::of(st, table.oid) {
+            return Ok(rel.rows(&scan.quals));
+        }
+    }
     let base = table_rows(st, scan)?;
     let sel = conjunction_selectivity(&scan.quals);
     Ok((base * sel).max(1.0))
@@ -126,7 +129,7 @@ pub fn selectivity(e: &BoundExpr) -> Result<f64> {
 }
 
 /// Infallible selectivity used by the recursive walk (module docs).
-fn sel_of(e: &BoundExpr) -> f64 {
+pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Const(Datum::Bool(true)) => 1.0,
         ExprKind::Const(Datum::Bool(false)) | ExprKind::Const(Datum::Null) => 0.0,
@@ -380,6 +383,11 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
     }
 }
 
+/// Cost of evaluating a target list over `rows` input rows (`cost_qual_eval` of the targets).
+pub(crate) fn projection_cost(exprs: &[BoundExpr], rows: f64) -> f64 {
+    rows * exprs.iter().map(crate::scan_cost::operators).sum::<f64>() * CPU_OPERATOR_COST
+}
+
 /// Cost estimate of common node shapes: returns `Estimate` with startup/total cost filled from the
 /// child estimates. `shape` names the node: "seqscan", "indexscan", "filter", "project", "sort",
 /// "hashagg", "groupagg", "hashjoin", "mergejoin", "nestloop", "limit", "append", "unique", "setop",
@@ -403,7 +411,8 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
             (s, s + rows * (CPU_INDEX_TUPLE_COST + CPU_TUPLE_COST + RANDOM_PAGE_COST))
         }
         "filter" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
-        "project" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
+        // Passing columns through is free; [`projection_cost`] adds what the target list evaluates.
+        "project" => (c0.startup_cost, c0.total_cost),
         "sort" => {
             // Blocking: all input is consumed before the first row; cost 2 * cpu_operator * n * log2(n).
             let n = rows.max(1.0);

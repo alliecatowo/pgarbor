@@ -137,7 +137,7 @@ use pgarbor_types::text::format::quote_identifier;
 
 use pgarbor_types::{TypeEnv, TypeId};
 
-use super::expr::deparse_expr;
+use super::expr::{deparse_expr, sort_key};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{
@@ -469,6 +469,11 @@ impl<'e> Printer<'e> {
 
     /// Expression text through the expression deparser (SQL-43) with this level's namer.
     fn expr(&self, scope: &dyn ColumnNamer, e: &BoundExpr) -> Result<String> {
+        self.with_ctx(scope, |ctx| deparse_expr(ctx, e))
+    }
+
+    /// Run `f` with an expression-deparse context at this printer's level.
+    fn with_ctx(&self, scope: &dyn ColumnNamer, f: impl FnOnce(&DeparseCtx) -> Result<String>) -> Result<String> {
         let frame = InlineFrame {
             pretty: self.pretty,
             level: self.level,
@@ -484,7 +489,7 @@ impl<'e> Printer<'e> {
             namer: scope,
             opts: self.opts,
         };
-        deparse_expr(&ctx, e)
+        f(&ctx)
     }
 
     /// `CASE` in a target list (PG `get_rule_expr`, `T_CaseExpr`, pretty mode): one keyword per line.
@@ -561,12 +566,11 @@ impl<'e> Printer<'e> {
                 return Ok(text);
             }
         }
-        let text = self.expr(scope, e)?;
-        let paren = matches!(
-            e.kind,
-            ExprKind::FuncCall(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_)
-        );
-        Ok(if paren { format!("({})", text) } else { text })
+        self.with_ctx(scope, |ctx| {
+            let mut out = String::new();
+            sort_key(ctx, e, &mut out)?;
+            Ok(out)
+        })
     }
 
     /// Key expression of the target-list entry `idx` (sort / group / distinct-on reference).
@@ -835,6 +839,7 @@ impl<'e> Printer<'e> {
     ) -> Result<()> {
         let mut sep = " ";
         let mut colno = 0usize;
+        let mut last_multiline = false;
         for tle in sel.target_list.iter().filter(|t| !t.junk) {
             colno += 1;
             let (text, attname) = self.target_text(scope, &tle.expr, col_names_visible)?;
@@ -853,14 +858,21 @@ impl<'e> Printer<'e> {
             if self.pretty && target.starts_with('\n') {
                 self.strip_trailing_spaces();
                 self.buf.push_str(&target);
-            } else if self.pretty && colno > 1 {
-                self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
-                self.buf.push_str(&target);
             } else {
+                if self.pretty && colno > 1 && (last_multiline || self.overflows(&target)) {
+                    self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                }
                 self.buf.push_str(&target);
             }
+            last_multiline = target.contains('\n');
         }
         Ok(())
+    }
+
+    /// Appending `item` to the current line would pass the wrap column.
+    fn overflows(&self, item: &str) -> bool {
+        let line_start = self.buf.rfind('\n').map_or(0, |at| at + 1);
+        self.buf.len() - line_start + item.len() > self.opts.wrap_column
     }
 
     /// `get_from_clause`.
@@ -876,11 +888,19 @@ impl<'e> Printer<'e> {
         }
         self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         for (i, item) in sel.from.iter().enumerate() {
-            if i > 0 {
-                self.buf.push_str(", ");
+            if i == 0 {
+                self.from_item(item, sel, scope, enc)?;
+                continue;
+            }
+            self.buf.push_str(", ");
+            let line = std::mem::take(&mut self.buf);
+            let printed = self.from_item(item, sel, scope, enc);
+            let text = std::mem::replace(&mut self.buf, line);
+            printed?;
+            if self.pretty && self.overflows(&text) {
                 self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
             }
-            self.from_item(item, sel, scope, enc)?;
+            self.buf.push_str(&text);
         }
         Ok(())
     }
@@ -1116,7 +1136,10 @@ impl<'e> Printer<'e> {
         scope: &ScopeNamer<'_>,
         enc: &[String],
     ) -> Result<()> {
-        self.buf.push('(');
+        let bare = self.opts.pretty_paren;
+        if !bare {
+            self.buf.push('(');
+        }
         self.from_item(&j.left, sel, scope, enc)?;
         let keyword = match (j.kind, j.quals.is_some()) {
             (JoinKind::Inner, true) => " JOIN ",
@@ -1131,17 +1154,30 @@ impl<'e> Printer<'e> {
             PRETTYINDENT_STD,
             PRETTYINDENT_JOIN,
         );
+        let right_parens = bare && matches!(j.right, FromItem::Join(_));
+        if right_parens {
+            self.buf.push('(');
+        }
         self.from_item(&j.right, sel, scope, enc)?;
+        if right_parens {
+            self.buf.push(')');
+        }
         if let Some(q) = &j.quals {
             self.buf.push_str(" ON ");
-            self.buf.push('(');
             let t = self.expr(scope, q)?;
-            self.buf.push_str(&t);
-            self.buf.push(')');
+            if bare {
+                self.buf.push_str(&t);
+            } else {
+                self.buf.push('(');
+                self.buf.push_str(&t);
+                self.buf.push(')');
+            }
         } else if j.kind != JoinKind::Inner {
             self.buf.push_str(" ON TRUE");
         }
-        self.buf.push(')');
+        if !bare {
+            self.buf.push(')');
+        }
         Ok(())
     }
 

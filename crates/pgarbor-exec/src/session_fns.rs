@@ -20,6 +20,7 @@
 //! | `pg_notification_queue_usage()` | 0: there is no bounded queue to fill. |
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
 //! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | `services.cancel_backend(pid, terminate)`. |
+//! | `pg_reload_conf()` | `services.reload_config()`, then true. |
 //! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | 0A000. |
 //! Privileges (`perm::require_sequence_privilege`): nextval USAGE|UPDATE, currval SELECT|USAGE, setval UPDATE;
 //! failure 42501 `permission denied for sequence s`.
@@ -27,6 +28,8 @@
 use std::time::{Duration};
 use pgarbor_common::time::{Instant};
 
+use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::errors::permission_denied_for;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_catalog::model::relation::Persistence;
 use pgarbor_catalog::CatalogEnv;
@@ -75,6 +78,7 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_listening_channels",
     "pg_notification_queue_usage",
     "pg_cancel_backend",
+    "pg_reload_conf",
     "pg_terminate_backend",
     "pg_trigger_depth",
     "pg_export_snapshot",
@@ -95,6 +99,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
     EXEC_OWNED.contains(&proc.name)
         || pgarbor_types::func::TRIGGER_PROCS.contains(&proc.name)
         || crate::large_object::handles(proc.name)
+        || crate::relsize::NAMES.contains(&proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
 }
@@ -113,6 +118,9 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
     }
     if crate::large_object::handles(proc.name) {
         return crate::large_object::call(ex, proc.name, args);
+    }
+    if crate::relsize::NAMES.contains(&proc.name) {
+        return crate::relsize::call(ex, proc.name, args);
     }
     call_named(ex, proc.name, args)
 }
@@ -488,6 +496,15 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         "pg_event_trigger_dropped_objects" | "pg_event_trigger_ddl_commands" => Err(PgError::internal(format!(
             "set-returning function {name} called in a scalar position"
         ))),
+        "pg_reload_conf" => {
+            // PostgreSQL revokes EXECUTE on it from PUBLIC.
+            let env = &ex.cx.se.env;
+            if !RoleGraph::build(env.snapshot(), env.database())?.is_superuser(env.current_user()) {
+                return Err(permission_denied_for("function", name));
+            }
+            ex.cx.se.services.reload_config()?;
+            Ok(Datum::Bool(true))
+        }
         "pg_cancel_backend" => {
             let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;
             let signalled = ex.se().services.cancel_backend(pid, false)?;

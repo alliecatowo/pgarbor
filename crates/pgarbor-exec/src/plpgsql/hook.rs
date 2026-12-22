@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_catalog::env::BindingContext;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
-use pgarbor_sql::RawStatement;
+use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
@@ -36,6 +37,28 @@ pub fn parse_cached(text: &str) -> Result<Rc<Vec<RawStatement>>> {
     Ok(parsed)
 }
 
+/// A statement bound by an earlier execution and what that binding relied on.
+pub struct KeptStatement {
+    context: BindingContext,
+    params: Vec<TypeId>,
+    lookups: Vec<Lookup>,
+    bound: Rc<BindOutput>,
+}
+
+/// The bound statements of one function by line and text.
+pub type KeptStatements = RefCell<HashMap<u32, HashMap<String, Rc<KeptStatement>>>>;
+
+thread_local! {
+    /// By session (backend pid) and function.
+    static KEPT: RefCell<HashMap<(i32, Oid), Rc<KeptStatements>>> = RefCell::new(HashMap::new());
+}
+
+/// Drop every statement kept for session `pid` (its end, or DISCARD PLANS).
+pub fn forget_statements(pid: i32) {
+    // A session can end while the thread's locals are being torn down.
+    let _ = KEPT.try_with(|k| k.borrow_mut().retain(|(p, _), _| *p != pid));
+}
+
 /// Binder hook over the interpreter's variables (module docs).
 pub struct VarHook {
     vars: Rc<RefCell<Vec<Var>>>,
@@ -46,7 +69,15 @@ pub struct VarHook {
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
     /// The variable each entry of `extra` refers to (same order).
     refs: RefCell<Vec<VarRef>>,
+    /// Every name the binder asked about and the type it got (`None` = not a variable).
+    lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
+}
+
+struct Lookup {
+    qualifier: Vec<String>,
+    name: String,
+    ty: Option<TypeId>,
 }
 
 impl VarHook {
@@ -66,8 +97,17 @@ impl VarHook {
     }
 }
 
-impl PlVarHook for VarHook {
-    fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+impl VarHook {
+    /// Look the names of an earlier bind up again, in the same order. True when each means what it
+    /// meant then, which leaves this hook as a new bind would have.
+    fn replay(&self, lookups: &[Lookup]) -> bool {
+        lookups.iter().all(|l| match self.reference(&l.qualifier, &l.name) {
+            Ok(found) => found.map(|e| e.ty) == l.ty,
+            Err(_) => false,
+        })
+    }
+
+    fn reference(&self, qualifier: &[String], name: &str) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
         let r = {
@@ -93,6 +133,15 @@ impl PlVarHook for VarHook {
         extra.push((ty, value));
         self.refs.borrow_mut().push(r.clone());
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
+    }
+}
+
+impl PlVarHook for VarHook {
+    fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        let found = self.reference(qualifier, name)?;
+        let ty = found.as_ref().map(|e| e.ty);
+        self.lookups.borrow_mut().push(Lookup { qualifier: qualifier.to_vec(), name: name.to_string(), ty });
+        Ok(found)
     }
     fn conflict(&self) -> PlConflict {
         self.conflict
@@ -140,6 +189,7 @@ impl Interp {
             base: self.param_slots.len() as u32,
             extra: RefCell::new(Vec::new()),
             refs: RefCell::new(Vec::new()),
+            lookups: RefCell::new(Vec::new()),
             conflict,
         })
     }
@@ -173,6 +223,59 @@ impl Interp {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
+    /// Ask the execution that follows for its row positions when it is a cursor's query.
+    fn note_positions(&mut self, cx: &mut ExecContext) {
+        if std::mem::take(&mut self.opening_cursor) {
+            cx.stmt.positions.clear();
+            cx.stmt.for_cursor = true;
+        }
+    }
+
+    /// Bind one statement of the body, or reuse its earlier binding while that still holds: PG keeps
+    /// the analyzed statement for the session (`plancache.c`), so a constant such as `'now'` keeps
+    /// the value of the first execution. Only queries and data changes are kept.
+    fn bind_kept(&self, cx: &ExecContext, raw: &RawStatement, text: &str, ptypes: &[TypeId]) -> Result<(Rc<BindOutput>, Rc<VarHook>)> {
+        let line = match &self.err_site {
+            ErrSite::Stmt { line, .. } => *line,
+            _ => 0,
+        };
+        let kept = self.statements(cx);
+        let earlier = kept.borrow().get(&line).and_then(|m| m.get(text)).cloned();
+        if let Some(k) = earlier {
+            if cx.se.env.binds_like(&k.context) && k.params == ptypes {
+                let hook = self.make_hook();
+                if hook.replay(&k.lookups) {
+                    return Ok((Rc::clone(&k.bound), hook));
+                }
+            }
+        }
+        let hook = self.make_hook();
+        let dynhook: Rc<dyn PlVarHook> = hook.clone();
+        let (bound, other_branch) = spi::bind_tracking_branches(cx, raw, ptypes, dynhook)?;
+        let bound = Rc::new(bound);
+        if bound.statement.is_plannable() && !other_branch {
+            let statement = Rc::new(KeptStatement {
+                context: cx.se.env.binding_context(),
+                params: ptypes.to_vec(),
+                lookups: hook.lookups.take(),
+                bound: Rc::clone(&bound),
+            });
+            kept.borrow_mut().entry(line).or_default().insert(text.to_string(), statement);
+        }
+        Ok((bound, hook))
+    }
+
+    /// The kept statements of this function; those of a DO block last as long as its run.
+    fn statements(&self, cx: &ExecContext) -> Rc<KeptStatements> {
+        Rc::clone(self.statements.get_or_init(|| {
+            if self.fn_oid == 0 {
+                return Rc::default();
+            }
+            let key = (cx.se.services.backend_pid(), self.fn_oid);
+            KEPT.with(|k| Rc::clone(k.borrow_mut().entry(key).or_default()))
+        }))
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
     fn run_bound_text(
@@ -187,10 +290,8 @@ impl Interp {
             let e = PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement");
             return Err(decorate(e, true));
         }
-        let hook = self.make_hook();
         let (ptypes, pvalues) = self.param_values();
-        let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
+        let (bound, hook) = self.bind_kept(cx, &raws[0], text, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(bound.statement, BoundStatement::Transaction(_)) {
             return Err(spi::unsupported_transaction_command());
@@ -211,7 +312,10 @@ impl Interp {
             values.push(v.clone());
         }
         let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
-        let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values).map_err(|e| decorate(e, false || !simple))?;
+        self.note_positions(cx);
+        let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
+        cx.stmt.for_cursor = false;
+        let r = r.map_err(|e| decorate(e, false || !simple))?;
         Ok((r, simple))
     }
 
@@ -410,6 +514,7 @@ impl Interp {
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+            self.note_positions(cx);
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
         })();
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
