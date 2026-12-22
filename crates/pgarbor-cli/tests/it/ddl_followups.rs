@@ -86,3 +86,11 @@ fn a_view_of_a_table_without_columns_has_none() {
     json_ok(c.sql("main", "CREATE TABLE t0(a int); ALTER TABLE t0 DROP COLUMN a; CREATE VIEW v AS SELECT * FROM t0"));
     assert_eq!(c.rows("main", "SELECT relnatts FROM pg_class WHERE relname = 'v'"), json!([[0]]));
 }
+
+#[test]
+fn a_domain_over_an_array_type_accepts_null() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE DOMAIN d AS int[] NULL"));
+    assert_eq!(c.rows("main", "SELECT typnotnull FROM pg_type WHERE typname = 'd'"), json!([[false]]));
+}
