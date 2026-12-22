@@ -686,6 +686,10 @@ fn validate(
     if !b.env.check_function_bodies() {
         return Ok(());
     }
+    if lang.name == "plpgsql" && f.ret == oids::EVENT_TRIGGER && !f.in_arg_types().is_empty() {
+        return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
+            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
+    }
     check_plpgsql_body(b, f, source, lang)
 }
 
@@ -701,6 +705,9 @@ fn validate_sql(
 ) -> Result<()> {
     if !matches!(f.ret, oids::RECORD | oids::VOID) && !is_polymorphic(f.ret) && is_pseudo(b, f.ret)? {
         return Err(invalid_fn_def(format!("SQL functions cannot return type {}", b.type_name(TypeId::of(f.ret)))));
+    }
+    if f.ret == oids::EVENT_TRIGGER {
+        return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
     }
     let in_types = f.in_arg_types();
     for ty in &in_types {

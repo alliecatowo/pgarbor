@@ -3099,7 +3099,10 @@ fn synth(token: Token, span: Span) -> TokenWithSpan {
 /// sqlparser expects parameter types here; PostgreSQL supplies trigger arguments.
 fn trigger_has_args(toks: &[TokenWithSpan]) -> bool {
     let head: Vec<_> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
-    if head.first().map(String::as_str) != Some("CREATE") || !head.iter().skip(1).any(|w| w == "TRIGGER") {
+    if head.first().map(String::as_str) != Some("CREATE") || !head.iter().skip(1).any(|w| w == "TRIGGER")
+        // `CREATE EVENT TRIGGER` takes no arguments: its own parser reports them as a syntax error.
+        || head.get(1).is_some_and(|w| w == "EVENT")
+    {
         return false;
     }
     for (i, token) in toks.iter().enumerate() {
