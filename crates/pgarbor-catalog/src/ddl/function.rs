@@ -305,7 +305,15 @@ impl<'a> CatalogTxn<'a> {
                     "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
                 ));
             }
-            other => return Err(PgError::internal(format!("cache lookup failed for language {other}"))),
+            // A language made with CREATE LANGUAGE: untrusted ones need superuser.
+            other => {
+                let Some(lang) = self.snapshot()?.language(other) else {
+                    return Err(PgError::internal(format!("cache lookup failed for language {other}")));
+                };
+                if !lang.trusted && !self.is_superuser(cur_user)? {
+                    return Err(errors::permission_denied_for("language", &lang.name));
+                }
+            }
         }
         self.store_function(f, or_replace)
     }
@@ -645,10 +653,11 @@ impl<'a> CatalogTxn<'a> {
         if !self.is_superuser(cur)? {
             let env = self.env()?;
             let graph = RoleGraph::build(&snap, env.database())?;
-            if !graph.is_member_of_role(cur, new_owner)? {
+            // PG 16+ `AlterFunctionOwner_internal` uses `check_can_set_role`, not membership.
+            if !graph.can_set_role(cur, new_owner)? {
                 return Err(PgError::new(
                     SqlState::INSUFFICIENT_PRIVILEGE,
-                    format!("must be member of role \"{new_owner_name}\""),
+                    format!("must be able to SET ROLE \"{new_owner_name}\""),
                 ));
             }
         }
@@ -759,7 +768,7 @@ impl<'a> CatalogTxn<'a> {
         for obj in updates {
             self.put(obj)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&target), change, rewriter, &env)
     }
 }
 

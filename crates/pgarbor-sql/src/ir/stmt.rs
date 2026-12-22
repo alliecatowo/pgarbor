@@ -23,9 +23,10 @@ use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::*;
+use pgarbor_catalog::ddl::trigger::{TriggerSelector, TriggerSpec};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{
-    Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr,
+    Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
 };
 use pgarbor_common::{Oid, PgError};
 use pgarbor_types::TypeId;
@@ -80,6 +81,8 @@ pub struct TargetTable {
     /// version must satisfy (amendment pgarbor-sql-rewrite-rls-merge). Expressions over the target's own columns
     /// (`Column{rt_index: 1, ..}`).
     pub wco: Vec<TargetWco>,
+    /// As [`crate::ir::AccessNeeded::check_as`], for the write itself.
+    pub check_as: Option<Oid>,
 }
 
 /// Kind of a [`TargetWco`] (PG `WCOKind`).
@@ -258,6 +261,19 @@ pub struct BoundRewritten {
     /// The query whose rows and count the client sees; `None` reports `default_tag`.
     pub tag_query: Option<usize>,
     pub default_tag: &'static str,
+    /// Privileges the replaced statements need on their own targets, which the queries that replace
+    /// them may not touch.
+    pub requires: Vec<RulePrivilege>,
+}
+
+/// A relation privilege (`acl_mode` bits, over `columns`) that a rewritten statement requires.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RulePrivilege {
+    pub table: Oid,
+    pub mode: u32,
+    pub columns: Vec<i16>,
+    pub check_as: Option<Oid>,
 }
 
 /// Bound UPDATE. `range_table[target_rt - 1]` is the target; FROM items follow.
@@ -454,6 +470,8 @@ pub enum AlterTableCmd {
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.
     ClusterOn { index: Option<Oid> },
+    /// `ENABLE [REPLICA|ALWAYS] TRIGGER` / `DISABLE TRIGGER`: `set_trigger_enabled`.
+    EnableTrigger { which: TriggerSelector, mode: TriggerEnabled },
 }
 
 /// `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW`/`TYPE (composite)` with a command list.
@@ -466,6 +484,25 @@ pub struct BoundAlterTable {
     pub commands: Vec<AlterTableCmd>,
     /// `ALTER TABLE ONLY` (no recursion to inheritance children; amendment pgarbor-sql-06).
     pub only: bool,
+}
+
+/// One trigger statement over a resolved relation.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TriggerCommand {
+    Create(Box<TriggerSpec>),
+    Rename { relation: Oid, name: String, new_name: String },
+    Drop { relation: Oid, name: String, if_exists: bool, cascade: bool },
+}
+
+impl TriggerCommand {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            TriggerCommand::Create(_) => "CREATE TRIGGER",
+            TriggerCommand::Rename { .. } => "ALTER TRIGGER",
+            TriggerCommand::Drop { .. } => "DROP TRIGGER",
+        }
+    }
 }
 
 /// The object-kind word of an ALTER statement over a relation.
@@ -555,6 +592,13 @@ pub enum AlterAction {
     DatabaseConfig { name: String, guc: String, value: Option<String> },
     /// `alter_database_options(name, allow_conn, conn_limit, is_template)`.
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
+    /// `ALTER DATABASE name SET guc FROM CURRENT`: stores the session's current value of `guc`.
+    DatabaseConfigFromCurrent { name: String, guc: String },
+    /// `ALTER DATABASE name RESET ALL`: removes every database-level setting.
+    DatabaseResetAll { name: String },
+    /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
+    /// by the executor after the transaction-block check.
+    DatabaseTablespace { name: String, tablespace: String },
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
     /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
@@ -604,7 +648,10 @@ impl AlterAction {
             AlterAction::RenameDatabase { .. }
             | AlterAction::DatabaseOwner { .. }
             | AlterAction::DatabaseConfig { .. }
-            | AlterAction::DatabaseOptions { .. } => "ALTER DATABASE",
+            | AlterAction::DatabaseOptions { .. }
+            | AlterAction::DatabaseConfigFromCurrent { .. }
+            | AlterAction::DatabaseResetAll { .. }
+            | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
             AlterAction::Owner { .. } => "ALTER OWNER",
             AlterAction::Routine { tag, .. } => tag,
         }
@@ -1013,8 +1060,8 @@ pub enum BoundStatement {
     CreateDomain(Box<CreateDomainSpec>),
     CreateComposite(CreateCompositeSpec),
     CreateFunction(Box<BoundCreateFunction>),
-    CreateTrigger(pgarbor_catalog::model::object::Trigger),
-    DropTrigger { relation: Option<Oid>, table: String, name: String, if_exists: bool },
+    /// CREATE / ALTER / DROP TRIGGER and EVENT TRIGGER (amendment triggers-01).
+    Trigger(TriggerCommand),
     CreateRole(Box<CreateRoleSpec>),
     CreateDatabase(Box<BoundCreateDatabase>),
     AlterTable(Box<BoundAlterTable>),
@@ -1106,8 +1153,7 @@ impl BoundStatement {
             BoundStatement::CreateSequence(_) => "CREATE SEQUENCE".into(),
             BoundStatement::CreateEnum(_) | BoundStatement::CreateComposite(_) => "CREATE TYPE".into(),
             BoundStatement::CreateDomain(_) => "CREATE DOMAIN".into(),
-            BoundStatement::CreateTrigger(_) => "CREATE TRIGGER".into(),
-            BoundStatement::DropTrigger { .. } => "DROP TRIGGER".into(),
+            BoundStatement::Trigger(t) => t.tag().into(),
             BoundStatement::CreateFunction(f) => {
                 if matches!(f.function.kind, pgarbor_catalog::model::FuncKind::Procedure) {
                     "CREATE PROCEDURE".into()

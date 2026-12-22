@@ -61,6 +61,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::binder::context::{BindContext, BindSession, Binder, ExprCtx};
+use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
 use crate::binder::select::bind_subselect;
 use crate::binder::stored::table_expr_scope;
@@ -78,6 +79,25 @@ pub struct SqlExprRewriter;
 impl ExprRewriter for SqlExprRewriter {
     fn rewrite(&self, expr: &StoredExpr, change: &NameChange, env: &CatalogEnv) -> Result<StoredExpr> {
         rewrite_stored_expr(expr, change, env)
+    }
+
+    fn rewrite_trigger_condition(&self, expr: &StoredExpr, change: &NameChange, env: &CatalogEnv) -> Result<StoredExpr> {
+        if !mentions(&expr.sql, &needle_of(change, env)?) {
+            return Ok(expr.clone());
+        }
+        let Some(table) = owner_table(change, &expr.depends_on) else {
+            return rewrite_stored_expr(expr, change, env);
+        };
+        let rel = env.snapshot().relation(table).ok_or_else(|| {
+            PgError::internal(format!("relation {table} not found while rewriting a trigger condition"))
+        })?;
+        let text = rename_objects(&expr.sql, change, env)?;
+        let renamed = match change {
+            NameChange::Column { attnum, old, .. } => Some((*attnum, old.as_str())),
+            _ => None,
+        };
+        let sql = with_binder(env, &text, |b| reprint_condition(b, &text, rel, renamed))?;
+        Ok(StoredExpr { sql, ..expr.clone() })
     }
 }
 
@@ -469,16 +489,33 @@ fn split_qualified(s: &str) -> Option<Vec<String>> {
 // ---------------------------------------------------------------------------------------------
 
 fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_on: &[ObjectAddress]) -> Result<String> {
+    let new_sql = rename_objects(sql, change, env)?;
+    let owner = owner_table(change, depends_on);
+    let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
+    let ast = parse_expr_text(&new_sql)?;
+    let bound = with_binder(env, &new_sql, |b| {
+        table_expr_scope(b, &owner_name, &scope)?;
+        let bound = bind_expr(b, &ast, ExprCtx::check());
+        b.scopes.pop();
+        bound
+    })?;
+    let namer = TableColumns { names: post_names };
+    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
+    deparse_expr(&dctx, &bound)
+}
+
+/// `sql` with the names of a changed relation, schema, type or function replaced.
+fn rename_objects(sql: &str, change: &NameChange, env: &CatalogEnv) -> Result<String> {
     let lx = lex(sql)?;
     let sig = lx.significant();
     let mut repl = lx.blank();
     let regclass = |s: &str| regclass_value(s, change, env);
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
-    let new_sql = lx.render(&repl)?;
+    lx.render(&repl)
+}
 
-    let owner = owner_table(change, depends_on);
-    let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
-    let ast = parse_expr_text(&new_sql)?;
+/// Run `f` with a throwaway binder over the text `sql`.
+fn with_binder<T>(env: &CatalogEnv, sql: &str, f: impl FnOnce(&mut Binder) -> Result<T>) -> Result<T> {
     let ctx = BindContext {
         env,
         session: BindSession { database: String::new() },
@@ -487,15 +524,8 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         declared_params: Vec::new(),
         transform_null_equals: false,
     };
-    let src = SourceMap::new(&new_sql);
-    let mut b = Binder::new(&ctx, &src);
-    table_expr_scope(&mut b, &owner_name, &scope)?;
-    let bound = bind_expr(&mut b, &ast, ExprCtx::check());
-    b.scopes.pop();
-    let bound = bound?;
-    let namer = TableColumns { names: post_names };
-    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
-    deparse_expr(&dctx, &bound)
+    let src = SourceMap::new(sql);
+    f(&mut Binder::new(&ctx, &src))
 }
 
 /// Column scope for the owner table: (table name, (name, type) in attnum order, names for the

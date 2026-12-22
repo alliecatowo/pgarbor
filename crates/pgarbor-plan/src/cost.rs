@@ -454,7 +454,8 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
         "materialize" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
         "values" => (0.0, rows * CPU_OPERATOR_COST),
         "function" => (0.0, rows * CPU_TUPLE_COST),
-        "result" => (0.0, rows * CPU_OPERATOR_COST),
+        // PG create_result_path: a one-row Result costs one cpu_tuple_cost (EXPLAIN SELECT 1 shows 0.01).
+        "result" => (0.0, CPU_TUPLE_COST),
         _ => return Err(PgError::internal(format!("cost_node: unknown node shape '{}'", shape))),
     };
     Ok(Estimate { startup_cost: startup, total_cost: total, rows, width })
@@ -498,6 +499,7 @@ mod tests {
 
     fn scan_of(oid: u32, is_virtual: bool, quals: Vec<BoundExpr>) -> LogicalScan {
         let table = TableRef {
+            check_as: None,
             oid,
             schema: "public".to_string(),
             name: "t".to_string(),

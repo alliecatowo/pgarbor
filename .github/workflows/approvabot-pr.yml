@@ -1,0 +1,74 @@
+name: ApprovaBot PR review
+on:
+  workflow_run:
+    workflows: ['PR source check']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number
+        required: true
+        type: string
+  issue_comment:
+    types: [created]
+
+permissions: {}
+jobs:
+  review:
+    if: >-
+      github.repository == 'alliecatowo/pgarbor' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.APPROVABOT_ACTIONS_PUBLISH == 'true' && (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.body == '@approvabot review')) ||
+       (vars.APPROVABOT_ACTIONS_PUBLISH == 'true' && github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/pr-source.yml' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.actor.login == 'alliecatowo' && github.event.workflow_run.triggering_actor.login == 'alliecatowo' &&
+        github.event.workflow_run.head_repository.id == github.repository_id &&
+        github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
+        github.event.workflow_run.pull_requests[0].base.sha == github.sha &&
+        github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
+        !github.event.workflow_run.pull_requests[1]))
+    concurrency:
+      group: approvabot-${{ github.event_name }}-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.pull_requests[0].base.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Require the live PR to match the checked head and base
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          CHECKED_HEAD: ${{ github.event.workflow_run.head_sha }}
+          CHECKED_BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+        run: |
+          set -euo pipefail
+          live="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.head.sha,.base.sha] | join(" ")')"
+          test "$live" = "$CHECKED_HEAD $CHECKED_BASE"
+      # The Action also checks workflow_run revisions before inference and before publishing.
+      - uses: alliecatowo/approvabot@678cc1b6e04516b8f3605a9db1b551b5d4ab7907
+        with:
+          # The installed App owns counted reviews. Dispatch tests the same order without publishing.
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          providers: ${{ vars.APPROVABOT_ORDER || (vars.OPENAI_IDENTITY_PROVIDER_ID && 'claude:wif,codex:wif' || 'claude:wif,codex:api') }}
+          expected-head: ${{ github.event.workflow_run.head_sha || '' }}
+          expected-base: ${{ github.event.workflow_run.pull_requests[0].base.sha || '' }}
+          pr: ${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
+        env:
+          ANTHROPIC_AUDIENCE: https://api.anthropic.com
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_AUDIENCE: ${{ vars.OPENAI_AUDIENCE }}
+          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}

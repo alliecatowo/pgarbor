@@ -98,11 +98,13 @@ use super::common::{is_system_column_name, validate_column_specs, MAX_COLUMNS};
 use super::spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
+use crate::index_am;
 use crate::model::*;
 use crate::naming;
 use crate::snapshot::ClassRef;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::cast::lookup::is_binary_coercible;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::TypeId;
@@ -617,7 +619,7 @@ impl<'a> CatalogTxn<'a> {
         for o in puts {
             self.put(o)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&addr), &change, rewriter, &env)
     }
 
     /// RENAME COLUMN on an index: renames the index attribute.
@@ -680,6 +682,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        self.check_column_free_of_triggers(table, attnum, column)?;
         // Generated columns of the same table reading the column.
         for c in rel.columns.iter() {
             if c.dropped || c.attnum == attnum || c.generated.is_none() {
@@ -779,19 +782,40 @@ impl<'a> CatalogTxn<'a> {
                 index_updates.push((ix.oid, positions));
             }
         }
-        let mut new_opclass: Option<Oid> = None;
-        if !index_updates.is_empty() {
-            let any_key = index_updates.iter().any(|(oid, pos)| {
-                snap.index(*oid).is_some_and(|ix| pos.iter().any(|p| *p < ix.n_key_columns as usize))
-            });
-            if any_key {
-                match self.default_btree_opclass(new_type.oid)? {
-                    Some(o) => new_opclass = Some(o),
-                    None => {
-                        let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
-                        return Err(errors::no_default_opclass(&tn, "btree"));
+        // Each index is rebuilt for the new type, under its own access method (PG `ResolveOpClass`
+        // over the definition `pg_get_indexdef` prints, which omits a default operator class).
+        let tid = TypeId::new(new_type.oid, new_type.typmod);
+        let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
+        for (ix_oid, positions) in &index_updates {
+            let Some(ix) = snap.index(*ix_oid) else { continue };
+            for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
+                let Some(key) = ix.keys.get(p) else { continue };
+                let was_default = Some(key.opclass) == self.default_key_opclass(&env, old_col.type_id.oid, ix.method)?;
+                let opclass = if was_default {
+                    match self.default_key_opclass(&env, new_type.oid, ix.method)? {
+                        Some(o) => o,
+                        None => {
+                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            return Err(errors::no_default_opclass(&tn, ix.method.name()));
+                        }
                     }
+                } else {
+                    // A class that was named stays, if it takes the new type.
+                    if let Some(class) = index_am::builtin_opclass(key.opclass) {
+                        if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
+                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            return Err(PgError::new(
+                                SqlState::DATATYPE_MISMATCH,
+                                format!("operator class \"{}\" does not accept data type {tn}", class.name),
+                            ));
+                        }
+                    }
+                    key.opclass
+                };
+                if ix.method != IndexMethod::Btree {
+                    index_am::require_key_rule(&env, opclass, tid)?;
                 }
+                new_opclasses.push((*ix_oid, p, opclass));
             }
         }
 
@@ -815,17 +839,15 @@ impl<'a> CatalogTxn<'a> {
 
         // ---- writes ----
         for (ix_oid, positions) in index_updates {
-            let n_key = snap.index(ix_oid).map(|i| i.n_key_columns as usize).unwrap_or(0);
-            let tid = TypeId::new(new_type.oid, new_type.typmod);
+            let classes: Vec<(usize, Oid)> =
+                new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             self.update_index(ix_oid, move |ix| {
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {
                         k.type_id = tid;
                         k.collation = collation;
-                        if p < n_key {
-                            if let Some(o) = new_opclass {
-                                k.opclass = o;
-                            }
+                        if let Some((_, o)) = classes.iter().find(|(at, _)| *at == p) {
+                            k.opclass = *o;
                         }
                     }
                 }

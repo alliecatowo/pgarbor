@@ -292,6 +292,8 @@ struct SeqScanSource {
     locked: bool,
     done: bool,
     counter: u32,
+    /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
+    removed: u64,
 }
 
 impl RowSource for SeqScanSource {
@@ -326,7 +328,14 @@ impl RowSource for SeqScanSource {
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            if self.filter.is_some() {
+                self.removed += 1;
+            }
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -341,7 +350,7 @@ impl RowSource for SeqScanSource {
 }
 
 pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
@@ -366,6 +375,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         locked: false,
         done: false,
         counter: 0,
+        removed: 0,
     }))
 }
 
@@ -395,6 +405,8 @@ struct IndexScanSource {
     locked: bool,
     done: bool,
     counter: u32,
+    /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
+    removed: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
     order: Vec<Vec<Datum>>,
     /// Typed, non-NULL range bounds on key column `eq.len()`.
@@ -577,7 +589,15 @@ impl RowSource for IndexScanSource {
             if keep && eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            // Index-condition rechecks are not qual removals; only the scan's own filter counts.
+            if keep && self.filter.is_some() {
+                self.removed += 1;
+            }
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -597,7 +617,7 @@ impl RowSource for IndexScanSource {
 }
 
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();
@@ -634,6 +654,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         locked: false,
         done: false,
         counter: 0,
+        removed: 0,
         order: Vec::new(),
         range_lo: None,
         range_hi: None,
@@ -725,7 +746,7 @@ impl RowSource for VirtualScanSource {
 pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
-        perm::require_sequence_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT)?;
+        perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;
     }
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,

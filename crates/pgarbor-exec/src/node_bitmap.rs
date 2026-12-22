@@ -218,7 +218,7 @@ impl RowSource for BitmapHeapSource {
 }
 
 pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
+    perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed), n.table.check_as)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;

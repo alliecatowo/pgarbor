@@ -300,6 +300,14 @@ pub fn bind_set_operation(
     // Set operations always resolve their unknown columns (to the other side's type, or text), so
     // the caller's `keep_unknown_outputs` does not change them.
     let _ = qctx;
+    // PG gram.y rejects INTO on any operand after the first SELECT at parse time, before the
+    // operands are analyzed, so this check runs before the left side is bound.
+    if let SetExpr::Select(sel) = right {
+        if let Some(into) = &sel.into {
+            let pos = into.targets.first().and_then(|t| b.pos(t));
+            return Err(diag::syntax("INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT", pos));
+        }
+    }
     let (kind, word) = operator_kind(op)?;
     let all = quantifier_all(quantifier)?;
 

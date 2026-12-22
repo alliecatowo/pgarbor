@@ -276,8 +276,8 @@ fn parse_v4(s: &str, cidr: bool) -> Option<Inet> {
             if bits == 8 && addr[0] == 224 { 4 } else { bits }
         }
     };
-    // The host form needs all four octets unless a mask shorter than the text is given.
-    if !cidr && octets < 4 && usize::from(bits) > 32 {
+    // The host form may omit octets only where the mask does not reach them (`inet_net_pton_ipv4`).
+    if !cidr && usize::from(bits) / 8 > octets {
         return None;
     }
     Some(Inet::new(false, bits, addr))
@@ -285,7 +285,9 @@ fn parse_v4(s: &str, cidr: bool) -> Option<Inet> {
 
 fn parse_v6(s: &str) -> Option<Inet> {
     let (text, bits) = match s.split_once('/') {
-        Some((t, m)) => (t, parse_bits(m, 128)?),
+        // PostgreSQL's `getbits` refuses a leading zero in an IPv6 mask; IPv4 masks allow it.
+        Some((t, m)) if m.len() == 1 || !m.starts_with('0') => (t, parse_bits(m, 128)?),
+        Some(_) => return None,
         None => (s, 128),
     };
     // A dotted IPv4 tail may stop after two or three octets; the rest are zero.
@@ -748,6 +750,16 @@ mod tests {
 
     fn inet_text(s: &str) -> String {
         parse_inet(s, false).unwrap().text(false)
+    }
+
+    #[test]
+    fn masks_beyond_the_written_octets_and_padded_v6_masks_are_refused() {
+        for bad in ["1.2/24", "1.2.3/32", "::1/064", "::/00"] {
+            assert!(parse_inet(bad, false).is_err(), "{bad}");
+        }
+        for good in ["1.2/23", "1.2.3/24", "1.2.3/31", "1.2.3.4/08", "::1/0"] {
+            assert!(parse_inet(good, false).is_ok(), "{good}");
+        }
     }
 
     #[test]

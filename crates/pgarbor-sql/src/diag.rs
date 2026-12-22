@@ -120,6 +120,7 @@ pub enum ExprClause {
     IndexPredicate,
     StatisticsExpression,
     PolicyExpression,
+    TriggerWhen,
     CallArgument,
     CopyWhere,
     ConflictTarget,
@@ -156,6 +157,7 @@ impl ExprClause {
             ExprClause::IndexPredicate => "index predicates",
             ExprClause::StatisticsExpression => "statistics expressions",
             ExprClause::PolicyExpression => "policy expressions",
+            ExprClause::TriggerWhen => "trigger WHEN conditions",
             ExprClause::CallArgument => "CALL arguments",
             ExprClause::CopyWhere => "COPY FROM WHERE conditions",
             ExprClause::ConflictTarget => "ON CONFLICT",
@@ -205,6 +207,19 @@ pub fn nested_aggregate(pos: Option<u32>) -> PgError {
 pub fn not_boolean(what: &str, actual_type: &str, pos: Option<u32>) -> PgError {
     at(
         PgError::new(SqlState::DATATYPE_MISMATCH, format!("argument of {what} must be type boolean, not type {actual_type}")),
+        pos,
+    )
+}
+
+/// 42804 `column "a" is of type integer but default expression is of type text` + the same HINT
+/// (PG `build_column_default`, for CREATE TABLE and ALTER COLUMN ... SET DEFAULT).
+pub fn default_type_mismatch(col: &str, col_type: &str, expr_type: &str, pos: Option<u32>) -> PgError {
+    at(
+        PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{col}\" is of type {col_type} but default expression is of type {expr_type}"),
+        )
+        .with_hint("You will need to rewrite or cast the expression."),
         pos,
     )
 }

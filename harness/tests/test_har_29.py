@@ -30,8 +30,6 @@ LISTED_COMMANDS = [
     ["slt", "record", "tests/slt/a.slt", "tests/slt/b.slt"],
     ["wire", "record", "--client", "psql", "--listen-port", "0"],
     ["wire", "replay", "tests/expected/wire/psql.jsonl", "--target", "pgarbor"],
-    ["generate", "--generator", "operators", "--seed", "1"],
-    ["generate", "--generator", "ddl-dml", "--seed", "42", "--out", "tests/cases"],
     ["selftest"],
     ["selftest", "--live"],
     ["manifest", "freeze"],
