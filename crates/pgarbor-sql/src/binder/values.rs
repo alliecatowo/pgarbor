@@ -22,6 +22,7 @@ use sqlparser::ast::{Expr, Values};
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr;
+use super::expr_misc;
 use crate::diag;
 use crate::ir::{BoundExpr, BoundValues, ExprKind, OutputColumn};
 
@@ -78,6 +79,12 @@ pub fn values_output_columns(values: &BoundValues, aliases: &[String]) -> Vec<Ou
             origin: None,
         })
         .collect()
+}
+
+/// True when `ty` is a composite (row) type, the only target a ROW literal is field-coerced into.
+fn is_composite_type(b: &Binder, ty: TypeId) -> bool {
+    let env: &dyn pgarbor_types::TypeEnv = b.env;
+    env.type_info(ty.oid).is_some_and(|t| t.typtype == b'c')
 }
 
 /// `DEFAULT` as sqlparser produces it in expression position: an unquoted identifier spelled
@@ -161,9 +168,18 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
-        for e in &row.content {
+        for (i, e) in row.content.iter().enumerate() {
             if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
+            } else if let (Expr::Tuple(elems), Some(target)) = (e, targets.get(i)) {
+                // A ROW literal for a composite column keeps its unknown fields unknown so each one
+                // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
+                if is_composite_type(b, target.ty) {
+                    let row_expr = expr_misc::bind_composite_row_literal(b, elems, ExprCtx::values())?;
+                    cells.push(Cell::Value(BoundArg::new(row_expr, b.pos(e))));
+                } else {
+                    cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
+                }
             } else {
                 cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
             }

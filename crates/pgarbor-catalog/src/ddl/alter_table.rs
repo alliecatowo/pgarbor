@@ -260,7 +260,8 @@ impl<'a> CatalogTxn<'a> {
             for c in r.visible_columns() {
                 let t = c.type_id.oid;
                 if t == composite.rowtype || (composite.array_type != 0 && t == composite.array_type) {
-                    ups.push(FollowUp::RequireEmptyTable { table: r.oid, attnum: c.attnum, type_oid: composite.rowtype });
+                    let origin_table = composite.kind != RelKind::CompositeType;
+                    ups.push(FollowUp::RequireEmptyTable { table: r.oid, attnum: c.attnum, type_oid: composite.rowtype, origin_table });
                 }
             }
         }
