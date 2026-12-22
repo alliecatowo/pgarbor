@@ -319,7 +319,9 @@ fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid
         if e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"") {
             e.message = format!("type {} does not exist", type_name_text(dt));
         }
-        e.position = pos;
+        // The relation and column of a `%TYPE` reference are looked up without a source position.
+        let percent_type = matches!(e.sqlstate, SqlState::UNDEFINED_TABLE | SqlState::UNDEFINED_COLUMN);
+        e.position = if percent_type { None } else { pos };
         e
     })
 }
