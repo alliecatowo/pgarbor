@@ -311,3 +311,20 @@ fn foreign_tables_take_part_in_hierarchies_and_refuse_keys() {
     expect(&mut s, "ALTER TABLE plain OPTIONS (a 'b')", "42809", "ALTER action OPTIONS cannot be performed on relation \"plain\"");
     expect(&mut s, "DROP FOREIGN TABLE plain", "42809", "\"plain\" is not a foreign table");
 }
+
+#[test]
+fn table_names_that_read_like_clauses() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FOREIGN DATA WRAPPER w; CREATE SERVER server FOREIGN DATA WRAPPER w");
+    run(&mut s, "CREATE FOREIGN TABLE public.server (id int) SERVER server");
+    run(&mut s, "DROP FOREIGN TABLE server");
+    run(&mut s, "CREATE FOREIGN TABLE IF NOT EXISTS inherits (id int OPTIONS (a 'b')) SERVER server");
+    run(&mut s, "CREATE TABLE server (id int) PARTITION BY LIST (id)");
+    run(&mut s, "CREATE FOREIGN TABLE p1 PARTITION OF public.server DEFAULT SERVER server");
+    assert_eq!(
+        rows(&mut s, "SELECT attfdwoptions::text FROM pg_attribute WHERE attrelid = 'inherits'::regclass AND attname = 'id'"),
+        ["{a=b}"]
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_table"), ["2"]);
+}
