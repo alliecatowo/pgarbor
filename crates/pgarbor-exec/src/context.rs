@@ -503,11 +503,16 @@ pub struct StmtState {
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// The next plan to run is the query of a PL/pgSQL loop: what keeps its tables goes to `opened_loop`.
+    pub(crate) for_loop: bool,
+    pub(crate) opened_loop: Option<crate::in_use::InUse>,
+    /// The running loops over a query, with what keeps the tables of each.
+    pub(crate) loops: Vec<Option<crate::in_use::InUse>>,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
-    /// The cursor's query, if it locks rows: it runs as they are fetched.
+    /// The cursor's query, which runs as its rows are fetched.
     pub unfetched: Option<crate::cursors::Unfetched>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,

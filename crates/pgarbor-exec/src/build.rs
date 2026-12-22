@@ -44,6 +44,8 @@ pub struct BuildCtx<'p, 'c, 'a> {
     /// The row stores nodes keep, by the index of the node (see [`crate::store_space`]).
     pub(crate) stores: NodeStores,
     cte_stores: Vec<(u32, SharedStore)>,
+    /// The relations of the nodes built so far.
+    relations: Vec<pgarbor_common::Oid>,
     /// A `LockRows` node was built.
     pub locks_rows: bool,
     /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
@@ -55,7 +57,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -138,6 +140,14 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
 pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource>> {
     pgarbor_common::stack::check()?;
     match &node.kind {
+        NodeKind::SeqScan(n) => b.relations.push(n.table.oid),
+        NodeKind::IndexScan(n) => b.relations.extend([n.table.oid, n.index.oid]),
+        NodeKind::BitmapHeapScan(n) => b.relations.push(n.table.oid),
+        NodeKind::BitmapIndexScan(n) => b.relations.push(n.index.oid),
+        NodeKind::ModifyTable(n) => b.relations.push(n.target.table.oid),
+        _ => {}
+    }
+    match &node.kind {
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
@@ -202,7 +212,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
-    let (root, mut rt, locks_rows) = {
+    let (root, mut rt, relations, locks_rows) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;
         let mut rt = Runtime::default();
@@ -224,7 +234,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         }
         rt.stats = b.stats.clone();
         rt.stores = std::mem::take(&mut b.stores);
-        (root, rt, b.locks_rows)
+        (root, rt, b.relations, b.locks_rows)
     };
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
     // A statement that writes reads the data as it was when it started. Plain DML without
@@ -250,6 +260,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     stream.trigger_stats = stream.rt.stats.is_some().then(|| TriggerStats::new(cx.se.env.snapshot(), plan));
     stream.view = view;
     stream.locks_rows = locks_rows;
+    stream.in_use = Some(crate::in_use::InUse::new(cx.se.services.backend_pid(), relations));
     stream.writes = modify_ctes
         || matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     Ok(stream)
