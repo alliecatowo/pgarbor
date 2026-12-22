@@ -2332,14 +2332,14 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
         }
     }
     if let Some(entry) = stack[level].get(idx) {
-        if let RangeKind::Relation { oid, .. } = &entry.kind {
-            if *oid >= FIRST_NORMAL_OBJECT_ID {
-                d.add(ObjAddr {
-                    class: ObjClass::Relation,
-                    oid: *oid,
-                    sub_id: c.attnum as i32,
-                });
-            }
+        // A view is bound as the sub-select it expands to; the columns read are still its own.
+        let oid = match &entry.kind {
+            RangeKind::Relation { oid, .. } => Some(*oid),
+            RangeKind::Subquery { .. } => entry.access.view,
+            _ => None,
+        };
+        if let Some(oid) = oid.filter(|oid| *oid >= FIRST_NORMAL_OBJECT_ID) {
+            d.add(ObjAddr { class: ObjClass::Relation, oid, sub_id: i32::from(c.attnum) });
         }
     }
     Ok(())

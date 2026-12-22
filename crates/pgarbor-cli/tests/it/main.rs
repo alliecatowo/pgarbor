@@ -9,6 +9,7 @@ mod assignment_targets;
 mod branch_error_hints;
 mod branch_process_e2e;
 mod cli_22;
+mod ddl_followups;
 mod exec_flags;
 mod help_descriptions;
 mod import_failures;

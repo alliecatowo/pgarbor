@@ -1,0 +1,35 @@
+//! DDL behavior found by comparing generated statements with PostgreSQL 18.6.
+
+use crate::support;
+use serde_json::json;
+use support::*;
+
+#[test]
+fn a_view_that_reads_itself_is_not_updatable_and_does_not_break_the_catalog() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE t(a int); CREATE VIEW v AS SELECT a FROM t; CREATE OR REPLACE VIEW v AS SELECT a FROM v",
+    ));
+    assert_eq!(
+        c.rows("main", "SELECT is_updatable, is_insertable_into FROM information_schema.views WHERE table_name = 'v'"),
+        json!([["NO", "NO"]])
+    );
+    assert_eq!(c.rows("main", "SELECT pg_relation_is_updatable('v', true)"), json!([[0]]));
+}
+
+#[test]
+fn view_column_usage_lists_columns_read_from_another_view() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(a int); CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a FROM v"));
+    assert_eq!(
+        c.rows(
+            "main",
+            "SELECT view_name, table_name, column_name FROM information_schema.view_column_usage \
+             WHERE view_schema = 'public' ORDER BY 1",
+        ),
+        json!([["v", "t", "a"], ["w", "v", "a"]])
+    );
+}
