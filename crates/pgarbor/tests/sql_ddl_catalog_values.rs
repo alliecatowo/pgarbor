@@ -92,3 +92,14 @@ fn relation_flags_stay_set_until_analyze() {
     execute(&mut s, "ANALYZE t");
     assert_eq!(rows(&mut s, flags), vec![vec![Datum::Bool(false), Datum::Bool(false)]]);
 }
+
+#[test]
+fn dropped_columns_keep_their_physical_layout() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (x int, a text COMPRESSION lz4)");
+    execute(&mut s, "ALTER TABLE t DROP COLUMN a");
+    let sql = "SELECT attstorage::text, attcollation::int, attlen::int, attcompression::text FROM pg_attribute \
+               WHERE attrelid = 't'::regclass AND attnum = 2";
+    assert_eq!(rows(&mut s, sql), vec![vec![text("x"), Datum::Int4(100), Datum::Int4(-1), text("l")]]);
+}
