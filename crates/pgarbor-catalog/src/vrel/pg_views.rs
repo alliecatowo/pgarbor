@@ -88,7 +88,7 @@ impl VirtualRelation for PgTables {
                 .set("tableowner", d::name(&owner_name(snap, rel.owner)))
                 .set("hasindexes", d::bool_(has_indexes))
                 .set("hasrules", d::bool_(false))
-                .set("hastriggers", d::bool_(snap.data().triggers.values().any(|t| t.relation == rel.oid)))
+                .set("hastriggers", d::bool_(snap.has_triggers(rel.oid)))
                 .set("rowsecurity", d::bool_(rel.row_security));
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }

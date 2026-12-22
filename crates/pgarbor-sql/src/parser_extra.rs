@@ -23,6 +23,8 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 #[path = "parser_ext.rs"]
 mod ext;
+#[path = "parser_trigger.rs"]
+mod trigger;
 #[path = "parser_routine.rs"]
 pub mod routine;
 
@@ -44,17 +46,17 @@ use crate::syntax_error::location_from_message;
 ///   `DO`, `DROP OWNED`, `REASSIGN OWNED`, `ALTER SEQUENCE`, `ALTER DOMAIN`, `ALTER DATABASE`,
 ///   `ALTER MATERIALIZED VIEW`, `ALTER OPERATOR` (not FAMILY/CLASS) -> true;
 /// * recognized-unsupported PostgreSQL commands (the list in `extra_stmt` docs; also
-///   `CREATE {RULE|CAST|TABLESPACE|EVENT TRIGGER|FOREIGN TABLE|FOREIGN DATA WRAPPER|PUBLICATION|
+///   `CREATE {RULE|CAST|TABLESPACE|FOREIGN TABLE|FOREIGN DATA WRAPPER|PUBLICATION|
 ///   SUBSCRIPTION|STATISTICS|LANGUAGE|ACCESS METHOD|TRANSFORM|AGGREGATE|CONVERSION|USER MAPPING|
 ///   [TRUSTED] [PROCEDURAL] LANGUAGE|TEMP...}`, `ALTER {SYSTEM|DEFAULT PRIVILEGES|RULE|PUBLICATION|
 ///   SUBSCRIPTION|EXTENSION|TABLESPACE|FOREIGN TABLE|...}`, `SECURITY LABEL`, `IMPORT FOREIGN
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
-///   TABLESPACE|EVENT TRIGGER|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
+///   TABLESPACE|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
-/// `CREATE EXTENSION`, `CREATE TRIGGER`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
+/// `CREATE EXTENSION`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
 pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
-    if ext::is_ext_statement(tokens) {
+    if ext::is_ext_statement(tokens) || trigger::is_trigger_statement(tokens) {
         return Ok(true);
     }
     Ok(route(&head_words(tokens)).is_some()
@@ -77,15 +79,21 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
 /// `Parser::parse_literal_string` accepts, incl. `$$..$$`), optional `LANGUAGE ident` before or after.
 /// Numbers in `SequenceOptionAst` keep sign and digits as text (`- 5` with the unary minus folded in).
 pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
-    if ext::is_ext_statement(&tokens) {
-        // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`.
+    // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`; trigger
+    // statements (amendment triggers-01): `parser_trigger`.
+    let is_trigger = trigger::is_trigger_statement(&tokens);
+    if is_trigger || ext::is_ext_statement(&tokens) {
         let dialect = PostgreSqlDialect {};
         let mut cx = Cx {
             p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
             tokens,
             src,
         };
-        return ext::parse(&mut cx).map(ExtraStatement::Ext);
+        return if is_trigger {
+            trigger::parse(&mut cx).map(ExtraStatement::Trigger)
+        } else {
+            ext::parse(&mut cx).map(ExtraStatement::Ext)
+        };
     }
     if ctas_execute(&tokens) {
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
@@ -255,10 +263,8 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "CONSTRAINT", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
-    (&["CREATE", "EVENT", "TRIGGER"], "CREATE EVENT TRIGGER"),
     (&["CREATE", "FOREIGN", "TABLE"], "CREATE FOREIGN TABLE"),
     (&["CREATE", "FOREIGN", "DATA", "WRAPPER"], "CREATE FOREIGN DATA WRAPPER"),
     (&["CREATE", "SERVER"], "CREATE SERVER"),
@@ -278,13 +284,11 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "FOREIGN", "TABLE"], "ALTER FOREIGN TABLE"),
     (&["ALTER", "FOREIGN", "DATA", "WRAPPER"], "ALTER FOREIGN DATA WRAPPER"),
     (&["ALTER", "SERVER"], "ALTER SERVER"),
-    (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
-    (&["DROP", "EVENT", "TRIGGER"], "DROP EVENT TRIGGER"),
     (&["DROP", "FOREIGN", "TABLE"], "DROP FOREIGN TABLE"),
     (&["DROP", "FOREIGN", "DATA", "WRAPPER"], "DROP FOREIGN DATA WRAPPER"),
     (&["DROP", "SERVER"], "DROP SERVER"),

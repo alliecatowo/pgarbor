@@ -316,11 +316,11 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::EventTrigger(t) => t.oid,
             ExtObject::Statistic(s) => s.oid,
             ExtObject::TsDict(d) => d.oid,
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
-            ExtObject::EventTrigger(t) => t.oid,
             ExtObject::AccessMethod(a) => a.oid,
         }
     }

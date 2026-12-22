@@ -255,7 +255,6 @@ pub(crate) fn stage_statement(
     let toks = prefix_qualified_operators(toks, src);
     let toks = mark_tablesample(toks, src)?;
     let toks = at_local(toks);
-    let unsupported_trigger_args = trigger_has_args(&toks);
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
 
@@ -264,9 +263,7 @@ pub(crate) fn stage_statement(
     let mut view_trailer = None;
     let mut overriding = None;
     let mut table_layout = None;
-    let parsed = if unsupported_trigger_args {
-        Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
-    } else if parser_extra::routine::is_create_routine(&toks) {
+    let parsed = if parser_extra::routine::is_create_routine(&toks) {
         Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
     } else if parser_extra::routine::is_alter_routine(&toks) {
         Parsed::Extra(parser_extra::routine::parse_alter_routine(toks, src)?)
@@ -3174,36 +3171,6 @@ fn rows_from_coldef(toks: &[TokenWithSpan], start: usize, as_at: usize, end: usi
 /// A synthetic token carrying `span`.
 fn synth(token: Token, span: Span) -> TokenWithSpan {
     TokenWithSpan::new(token, span)
-}
-
-/// sqlparser expects parameter types here; PostgreSQL supplies trigger arguments.
-fn trigger_has_args(toks: &[TokenWithSpan]) -> bool {
-    let head: Vec<_> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
-    if head.first().map(String::as_str) != Some("CREATE") || !head.iter().skip(1).any(|w| w == "TRIGGER")
-        // `CREATE EVENT TRIGGER` takes no arguments: its own parser reports them as a syntax error.
-        || head.get(1).is_some_and(|w| w == "EVENT")
-    {
-        return false;
-    }
-    for (i, token) in toks.iter().enumerate() {
-        if bare_word(&token.token).as_deref() != Some("EXECUTE") {
-            continue;
-        }
-        let Some(kind) = next_significant(toks, i + 1) else { continue };
-        if !matches!(bare_word(&toks[kind].token).as_deref(), Some("FUNCTION" | "PROCEDURE")) {
-            continue;
-        }
-        let mut next = next_significant(toks, kind + 1);
-        while let Some(pos) = next {
-            match &toks[pos].token {
-                Token::Word(_) | Token::Period => next = next_significant(toks, pos + 1),
-                Token::LParen => return next_significant(toks, pos + 1)
-                    .is_some_and(|arg| !matches!(toks[arg].token, Token::RParen)),
-                _ => break,
-            }
-        }
-    }
-    false
 }
 
 /// `a_expr AT LOCAL` (gram.y, PG 18): the session time zone. sqlparser has no such form, so it is rewritten to
@@ -6268,12 +6235,6 @@ mod tests {
         let err = parse_one("SELECT ARRAY[10,20,30][4]").err();
         assert!(err.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::SYNTAX_ERROR && e.position == Some(23)));
         assert!(parse_one("SELECT (ARRAY[10,20,30])[2]").is_ok());
-    }
-
-    #[test]
-    fn parse_create_trigger_uses_ast() {
-        let raw = parse_one("create trigger t before insert on x for each row execute function f()").expect("trigger AST");
-        assert!(matches!(raw.as_ast(), Some(Statement::CreateTrigger(_))));
     }
 
     #[test]
