@@ -102,6 +102,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         ctes: std::mem::take(&mut st.ctes),
         output,
         param_types: ctx.param_types.clone(),
+        view_access: std::mem::take(&mut st.view_access),
         deps,
         unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),

@@ -560,7 +560,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
-        access: select_access(),
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
