@@ -348,11 +348,16 @@ mod tests {
         assert_eq!(key_rule(10064), Some(KeyRule::GinArray));
         assert_eq!(key_rule(10090), Some(KeyRule::GinJsonb));
         assert_eq!(key_rule(10091), Some(KeyRule::GinJsonbPath));
+        assert_eq!(key_rule(3659), Some(KeyRule::TsVector));
+        assert_eq!(key_rule(3655), Some(KeyRule::TsVector));
+        assert!(KeyRule::TsVector.answers(1));
+        assert!(!KeyRule::TsVector.answers(2));
         for row in builtin_opclass_rows() {
             let rule = key_rule(row.oid);
             match row.method {
                 403 => assert_eq!(rule, Some(KeyRule::Ordered)),
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
+                783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),
                 783 | 4000 => assert_eq!(rule, None),
                 3580 if row.name.contains("bloom") || row.name.contains("multi") || row.name.contains("inclusion") => {
                     assert_eq!(rule, None, "{}", row.name)
