@@ -33,7 +33,7 @@
 //!   `hhmmss-zz` run-together form PG supports).
 use super::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp};
 use super::lexer::{parse_datetime, Field, FieldKind};
-use super::tz::{lookup_zone_in, offset_at_utc, region_fixed_offset, region_offset_at_local, ZoneSpec};
+use super::tz::{lookup_zone_in, offset_at_utc, region_fixed_offset, region_is_zone, region_offset_at_local, ZoneSpec};
 use crate::context::TimeZoneSetting;
 use super::{dt_parse_error, DateTimeKind, DtErr, Tm, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};
 use crate::context::{DateOrder, IoCtx};
@@ -1226,6 +1226,12 @@ fn decode_time_only_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
             Some(east) => -east,
             // A zone with a history needs the date to say which offset applies.
             None if fmask & DATE_M == DATE_M => -region_offset_at_local(word, local_micros(&tm)?)?,
+            // An abbreviation, unlike a zone name, means today's date when none is given.
+            None if fmask & DATE_M == 0 && !region_is_zone(word) => {
+                let (mut today, _) = local_now(ctx)?;
+                (today.hour, today.min, today.sec) = (tm.hour, tm.min, tm.sec);
+                -region_offset_at_local(word, local_micros(&today)?)?
+            }
             None => return bad_format(),
         };
     }
@@ -1290,6 +1296,16 @@ mod tests {
         let ctx = IoCtx::new(builtin_env(), &cfg);
         let fields = parse_datetime(s).unwrap().unwrap();
         decode_time_only(&fields, &ctx).unwrap()
+    }
+
+    #[test]
+    fn dateless_abbreviation_of_the_session_zone() {
+        let timezone = crate::datetime::tz::parse_timezone_setting("America/New_York").unwrap();
+        let cfg = IoConfig { time_zone: timezone, ..IoConfig::default() };
+        let mut ctx = IoCtx::new(builtin_env(), &cfg);
+        ctx.now = Some(0);
+        let fields = parse_datetime("12:00 EST").unwrap().unwrap();
+        assert_eq!(decode_time_only(&fields, &ctx).unwrap().unwrap().tz, Some(5 * 3600));
     }
 
     #[test]

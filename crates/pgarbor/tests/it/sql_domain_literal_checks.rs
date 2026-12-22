@@ -70,3 +70,13 @@ fn range_bounds_of_a_domain_subtype_are_checked() {
     assert_eq!(error_of(&mut s, "SELECT t::drng FROM src"), ("23514".to_string(), None));
     execute(&mut s, "SELECT '[1,5)'::drng");
 }
+
+#[test]
+fn sql_json_functions_take_a_domain_over_json_or_jsonb() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(&mut s, "CREATE DOMAIN jd AS jsonb");
+    crate::support::execute(&mut s, "CREATE DOMAIN j AS json");
+    let sql = "SELECT JSON_VALUE('{\"n\":7}'::jd, '$.n') = '7' AND JSON_EXISTS('{\"n\":7}'::j, '$.n')";
+    assert_eq!(crate::support::rows(&mut s, sql), vec![vec![pgarbor_types::Datum::Bool(true)]]);
+}

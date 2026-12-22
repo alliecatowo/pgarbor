@@ -303,7 +303,7 @@ fn command(c: &Cursor<'_>, from: usize, to: usize) -> Result<String> {
     let first = c.tokens[from];
     let allowed = match &first.token {
         Token::LParen => true,
-        Token::Word(w) => ["SELECT", "INSERT", "UPDATE", "DELETE", "NOTIFY", "WITH", "VALUES"]
+        Token::Word(w) => ["SELECT", "INSERT", "UPDATE", "DELETE", "NOTIFY", "WITH", "VALUES", "TABLE"]
             .iter()
             .any(|k| w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k)),
         _ => false,

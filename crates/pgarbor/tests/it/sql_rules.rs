@@ -292,3 +292,24 @@ fn pretty_rule_text_qualifies_a_shadowed_table() {
     let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
     assert!(def.contains("ON INSERT TO s2.t"), "{def}");
 }
+
+#[test]
+fn an_update_rule_alone_blocks_on_conflict() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1)");
+    execute(&mut s, "CREATE RULE r AS ON UPDATE TO t DO INSTEAD NOTHING");
+    let sql = "INSERT INTO t VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET v = 9";
+    let error = s.simple_query(sql).expect_err(sql);
+    assert_eq!(error.sqlstate.code(), "0A000");
+    assert_eq!(rows(&mut s, "SELECT v FROM t"), vec![vec![Datum::Int4(1)]]);
+}
+
+#[test]
+fn a_rule_action_may_be_a_table_command() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (a int)");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO src DO ALSO TABLE src");
+}
