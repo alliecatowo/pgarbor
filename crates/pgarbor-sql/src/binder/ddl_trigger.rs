@@ -480,7 +480,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
     let ast = parse_expr_text(&stored.sql)?;
     let bound = {
         let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-        let _casts = env.enter_stored_casts(&stored.casts);
+        let _casts = env.enter_stored_casts(&stored);
         with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?
     };
     let width = rel.columns.len();
@@ -505,7 +505,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
         match c.attnum {
             0 => {
                 let args = (0..width).map(|i| read(c.rt_index, i)).collect::<Result<Vec<_>>>()?;
-                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel) })), e.ty))
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false })), e.ty))
             }
             n if n > 0 => read(c.rt_index, n as usize - 1),
             _ => Ok(BoundExpr::constant(Datum::Oid(rel_oid), e.ty)),

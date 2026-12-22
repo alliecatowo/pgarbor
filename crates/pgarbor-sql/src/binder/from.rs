@@ -540,7 +540,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
     }
     // Inside another stored query (matview refresh), this view's names are its own dependencies.
     let _stored = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
-    let _casts = b.env.enter_stored_casts(&view.query.casts);
+    let _casts = b.env.enter_stored_casts(&view.query);
     let raw = parser::parse_one(&view.query.sql).map_err(stored_text_error)?;
     let query: &Query = match raw.as_ast() {
         Some(Statement::Query(q)) => &**q,
