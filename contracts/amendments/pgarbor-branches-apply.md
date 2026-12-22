@@ -10,7 +10,11 @@ and nothing is written:
 
 - The branch changed a schema object (schema changes are not applied), or anything stored that is not
   table rows, indexes, sequences or branch metadata (large objects, materialized view contents).
-- The parent changed a table, or an object of a table, whose rows the branch changed.
+  Triggers, policies, rules, role memberships and extensibility objects count too, although the
+  schema diff does not list them. Statistics collected by ANALYZE do not count and are not applied.
+  Rows of a table the branch redefined are not compared; those of all other tables still are.
+- The parent changed a table, a column or a constraint of a table whose rows the branch changed. An
+  index the parent added or dropped is not a conflict: the writes maintain and enforce it.
 - A row changed on both sides since the fork, by primary key. Two identical changes also count.
 - The branch changed rows of a table without a primary key.
 - A table with row changes has, on the parent, an enabled user trigger or a rule. The rows of the
@@ -22,12 +26,15 @@ and nothing is written:
 - The fork point and the branch head are read through temporary `pgarbor_apply_*` branches, deleted
   afterwards. A crash can leave them behind; they can be deleted by hand.
 - One REPEATABLE READ transaction on the parent locks its tables in EXCLUSIVE mode before it reads.
-  Deletes run first, then updates, then inserts; a statement failing a constraint is retried after
-  the rest. Any other constraint violation, or one left over, is the command's error.
+  Inserts run first, then updates, then deletes, so that a cascading delete does not reach rows the
+  branch moved away; a statement failing a constraint is retried after the rest. Any other
+  constraint violation, or one left over, is the command's error. Deferred constraints are checked
+  before any sequence is set, in a dry run too.
 - Column values are written as stored: defaults are not evaluated again, identity values are kept,
   generated columns are computed by the parent.
 - A sequence the branch advanced is set on the parent. If both sides advanced it, the value further
-  along its direction is kept (a cycling sequence is a conflict). `setval` runs just before COMMIT.
+  along its direction is kept (a cycling sequence is a conflict). `setval` runs just before COMMIT,
+  and is skipped if `nextval` calls on the parent went past the value in the meantime.
 - The fork point does not move, so applying the same branch again reports the applied rows as
   changed on both sides.
 - Table contents are read whole and held in memory.
