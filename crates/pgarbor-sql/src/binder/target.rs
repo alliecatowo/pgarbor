@@ -144,6 +144,13 @@ pub fn figure_colname(b: &mut Binder, e: &Expr) -> Result<String> {
 
 /// Origin of a bound expression (module docs).
 pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
+    // A VIRTUAL generated column that expands to a bare column is a relabel around it.
+    if matches!(e.kind, ExprKind::Cast(_)) {
+        let own = b.scopes.iter().rev().flat_map(|s| s.virtual_origins.iter()).find(|(x, _)| x == e);
+        if let Some((_, origin)) = own {
+            return Ok(Some(*origin));
+        }
+    }
     // Strip implicit relabel casts (no runtime effect, PG RelabelType).
     let mut cur = e;
     while let ExprKind::Cast(c) = &cur.kind {
