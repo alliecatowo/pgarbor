@@ -4,6 +4,7 @@
 mod support;
 
 mod after_trigger_role;
+mod function_scan_rescan;
 mod agg_distinct_order;
 mod view_virtual_columns;
 mod partition_key_collation;
