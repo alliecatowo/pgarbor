@@ -70,12 +70,28 @@ pub fn bind_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     result
 }
 
+/// Unquoted reserved keywords (PG `c_expr` cannot start with them): a bare one is a syntax error at
+/// the keyword, not a column reference (`SELECT DEFAULT` -> 42601 `syntax error at or near "DEFAULT"`).
+const RESERVED_BARE_WORDS: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast", "check",
+    "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role", "current_time",
+    "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end", "except",
+    "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in", "initially", "intersect", "into",
+    "lateral", "leading", "limit", "localtime", "localtimestamp", "not", "null", "offset", "on", "only", "or",
+    "order", "placing", "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+    "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
+    "where", "window", "with",
+];
+
 /// The dispatch table itself; `bind_expr` wraps it in `enter`/`leave`.
 fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(e);
     match e {
         Expr::Identifier(id) => {
             let p = b.pos_span(id.span);
+            if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
+                return Err(diag::syntax_error_near(&id.value, p));
+            }
             bind_column_ref(b, std::slice::from_ref(id), p, ec)
         }
         Expr::CompoundIdentifier(parts) => {
