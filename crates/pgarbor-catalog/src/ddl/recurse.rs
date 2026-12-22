@@ -496,6 +496,37 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// RENAME COLUMN, under the same new name in every inheritor (PG `renameatt_internal`). An
+    /// inheritor that also gets the column from a parent outside the renamed tree blocks the whole
+    /// rename.
+    pub fn alter_rename_column(
+        &mut self,
+        table: Oid,
+        old: &str,
+        new: &str,
+        only: bool,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let snap = self.snapshot()?;
+        let tree = snap.inheritance_tree(table);
+        let below = tree.get(1..).unwrap_or_default();
+        if only && !below.is_empty() {
+            return Err(table_definition(format!("inherited column \"{old}\" must be renamed in child tables too")));
+        }
+        for child in below {
+            let Some(rel) = snap.relation(*child) else { continue };
+            let in_tree = rel.inherits.iter().filter(|p| tree.contains(p)).count();
+            let inherited = rel.column_by_name(old).map_or(0, |c| c.inh_count);
+            if usize::try_from(inherited).is_ok_and(|n| n > in_tree) {
+                return Err(table_definition(format!("cannot rename inherited column \"{old}\"")));
+            }
+        }
+        for relation in tree {
+            self.rename_column(relation, old, new, rewriter)?;
+        }
+        Ok(())
+    }
+
     /// RENAME CONSTRAINT, under the same new name in every inheritor.
     pub fn alter_rename_constraint(&mut self, table: Oid, old: &str, new: &str, only: bool) -> Result<()> {
         let con = self.rec_constraint(table, old)?;

@@ -456,13 +456,7 @@ fn apply_command(
             ddl.alter_drop_column(table, name, behavior(*cascade), *missing_ok, only)?;
         }
         AlterTableCmd::RenameColumn { old, new } => {
-            ddl.rename_column(table, old, new, &pgarbor_sql::rewrite::SqlExprRewriter)?;
-            // PG `renameatt` recurses to every inheritor, each under the same column name.
-            if !only {
-                for child in ddl.snapshot()?.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>() {
-                    ddl.rename_column(child, old, new, &pgarbor_sql::rewrite::SqlExprRewriter)?;
-                }
-            }
+            ddl.alter_rename_column(table, old, new, only, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::AlterColumnType { .. } => alter_column_type_tree(ddl, table, cmd, only, rewrites, bind)?,
         AlterTableCmd::SetDefault { column, expr } => {

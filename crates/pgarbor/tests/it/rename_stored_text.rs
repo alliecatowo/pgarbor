@@ -48,3 +48,27 @@ fn column_rename_keeps_create_table_check_usable() {
         [[Datum::Text("CHECK ((x > 0))".into())], [Datum::Text("CHECK ((x < b))".into())]]
     );
 }
+
+#[test]
+fn column_rename_respects_parents_outside_the_renamed_tree() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int)");
+    execute(&mut s, "CREATE TABLE q(a int)");
+    execute(&mut s, "CREATE TABLE c() INHERITS (p, q)");
+    for (sql, message) in [
+        ("ALTER TABLE p RENAME a TO b", "cannot rename inherited column \"a\""),
+        ("ALTER TABLE ONLY p RENAME a TO b", "inherited column \"a\" must be renamed in child tables too"),
+    ] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42P16", message));
+    }
+    execute(&mut s, "SELECT a FROM p UNION ALL SELECT a FROM c");
+    // A diamond whose parents are all in the tree renames as a whole.
+    execute(&mut s, "CREATE TABLE g(a int)");
+    execute(&mut s, "CREATE TABLE h() INHERITS (g)");
+    execute(&mut s, "CREATE TABLE i() INHERITS (g)");
+    execute(&mut s, "CREATE TABLE j() INHERITS (h, i)");
+    execute(&mut s, "ALTER TABLE g RENAME a TO b");
+    execute(&mut s, "SELECT b FROM h UNION ALL SELECT b FROM i UNION ALL SELECT b FROM j");
+}
