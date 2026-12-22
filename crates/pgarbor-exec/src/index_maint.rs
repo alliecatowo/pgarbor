@@ -214,6 +214,9 @@ fn check_exclusion(
 /// Remove the entries of the old image of row `rowid` from every index.
 pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
     for idx in &td.indexes {
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
+        }
         if idx.method != IndexMethod::Btree {
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
@@ -254,6 +257,9 @@ pub fn update_entries(
             if !index_touched(idx, cols) {
                 continue;
             }
+        }
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
         if idx.method != IndexMethod::Btree {
             index_method::update(ex, idx, rowid, old_row, new_row)?;

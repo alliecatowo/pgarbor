@@ -399,10 +399,7 @@ impl Txn {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));
         if !already_held {
             let subxact = self.current_subxact();
-            // A shared row is one object for every database: lock it under one tag.
-            let database =
-                if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
-            let tag = LockTag::Key { branch: self.branch, database, key: key.to_vec() };
+            let tag = self.key_tag(key);
             let scope = LockScope::Transaction { txn: self.id, subxact };
             let res = self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)?;
             if res == AcquireResult::NotAvailable {
@@ -428,6 +425,42 @@ impl Txn {
         } else {
             Ok(LockOutcome::Changed(latest))
         }
+    }
+
+    /// Whether this transaction already holds a lock on `key`.
+    pub fn holds_key(&self, key: &[u8]) -> bool {
+        self.held_keys.contains_key(key)
+    }
+
+    /// Give up the lock on `key` before the end of the transaction. Only for locks that protect
+    /// nothing this transaction has read or written yet.
+    pub fn release_key(&mut self, key: &[u8]) -> Result<()> {
+        let Some(held) = self.held_keys.remove(key) else { return Ok(()) };
+        let scope = LockScope::Transaction { txn: self.id, subxact: held.subxact };
+        self.engine.locks().release_one(self.session.id, scope, &self.key_tag(key), held.mode)?;
+        Ok(())
+    }
+
+    /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False when
+    /// `policy` does not block and a writer holds it.
+    pub fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
+        if self.holds_key(key) {
+            return Ok(true);
+        }
+        let tag = self.key_tag(key);
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        let locks = self.engine.locks();
+        if locks.acquire(&self.session, scope, &tag, LockMode::ForShare, policy, &self.limits)? == AcquireResult::NotAvailable {
+            return Ok(false);
+        }
+        locks.release_one(self.session.id, scope, &tag, LockMode::ForShare)?;
+        Ok(true)
+    }
+
+    fn key_tag(&self, key: &[u8]) -> LockTag {
+        // A shared row is one object for every database: lock it under one tag.
+        let database = if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
+        LockTag::Key { branch: self.branch, database, key: key.to_vec() }
     }
 
     /// Lock for UPDATE/DELETE with isolation-dependent conflict handling (module docs).

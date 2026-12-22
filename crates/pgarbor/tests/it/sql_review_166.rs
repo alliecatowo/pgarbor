@@ -212,3 +212,32 @@ fn xmltable_refuses_undeclared_namespace_prefixes() {
         assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(),"2200M","{sql}");
     }
 }
+
+#[test]
+fn exclusion_check_waits_for_an_uncommitted_delete_or_update_of_the_conflicting_row() {
+    for (write, end, conflict) in [
+        ("DELETE FROM t", "COMMIT", false),
+        ("DELETE FROM t", "ROLLBACK", true),
+        ("UPDATE t SET r = '[20,30)'", "COMMIT", false),
+        // The writer must be able to use the constraint while the other session waits for it.
+        ("DELETE FROM t; INSERT INTO t VALUES ('[5,8)')", "COMMIT", true),
+    ] {
+        let (db, mut a) = setup();
+        execute(&mut a, "CREATE TABLE t(r int4range, EXCLUDE USING gist (r WITH &&))");
+        execute(&mut a, "INSERT INTO t VALUES ('[1,10)')");
+        execute(&mut a, "BEGIN");
+        let (first, rest) = write.split_once(';').unwrap_or((write, ""));
+        execute(&mut a, first);
+        let result = std::thread::scope(|scope| {
+            let insert = scope.spawn(|| session(&db, "main").simple_query("INSERT INTO t VALUES ('[5,8)')").map(|_| ()));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!insert.is_finished(), "{write}: did not wait");
+            if !rest.is_empty() {
+                execute(&mut a, rest);
+            }
+            execute(&mut a, end);
+            insert.join().expect("insert thread")
+        });
+        assert_eq!(result.err().map(|e| e.sqlstate.code().to_string()), conflict.then(|| "23P01".to_string()), "{write} {end}");
+    }
+}
