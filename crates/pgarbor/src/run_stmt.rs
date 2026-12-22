@@ -109,8 +109,14 @@ impl Session {
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
     pub(crate) fn run_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+        self.run_statement_started(raw, params, now_unix_ms())
+    }
+
+    /// `run_statement` with the statement start time supplied by the caller. A statement that begins
+    /// its own transaction passes the time that transaction started, so `statement_timestamp()` and
+    /// `transaction_timestamp()` agree in autocommit (xact.c: both come from the same message start).
+    pub(crate) fn run_statement_started(&mut self, raw: &RawStatement, params: &ParamValues, started: u64) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
-        let started = now_unix_ms();
         let text = raw.source.text().to_string();
         shared.update_activity(|a| {
             a.state = BackendState::Active;

@@ -207,6 +207,7 @@ impl Session {
         }
         // 4d.
         let result = match raw {
+            SimpleStatement::Ordinary(stmt) if begins => self.run_statement_started(stmt, &ParamValues::default(), started),
             SimpleStatement::Ordinary(stmt) => self.run_statement(stmt, &ParamValues::default()),
             _ => self.run_cursor(raw),
         };
