@@ -223,6 +223,21 @@ pub fn target_wcos(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> 
     Ok(out)
 }
 
+/// Checks of the EXISTING row for the DML actions that cannot filter it away in the scan (MERGE
+/// UPDATE/DELETE, ON CONFLICT DO UPDATE): the command's USING quals, plus the SELECT ones when
+/// `reads`, raised as errors (PG `add_with_check_options(..., force_using)`). Over rt 1.
+pub fn existing_row_checks(b: &mut Binder, rel: &Relation, cmd: RlsCmd, kind: WcoKind, reads: bool) -> Result<Vec<TargetWco>> {
+    let mut out = Vec::new();
+    if !rls_active(b, rel)? {
+        return Ok(out);
+    }
+    with_check_options(b, rel, cmd, kind, true, &mut out)?;
+    if reads {
+        with_check_options(b, rel, RlsCmd::Select, kind, true, &mut out)?;
+    }
+    Ok(out)
+}
+
 /// A table read in FROM under RLS (module docs): the relation entry becomes a sub-query with the same
 /// columns (attnum `k` <-> output `k`, dropped slots included) filtered by the SELECT policies.
 pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<RangeEntry> {
