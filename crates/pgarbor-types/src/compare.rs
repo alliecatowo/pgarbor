@@ -154,8 +154,9 @@ fn field_kind(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
 }
 
 /// PG `record_cmp` and `record_eq` look up the column's comparison function, which `unknown` lacks.
-fn unknown_err(_eq: bool) -> PgError {
-    PgError::new(SqlState::UNDEFINED_FUNCTION, "could not identify a comparison function for type unknown")
+fn unknown_err(eq: bool) -> PgError {
+    let what = if eq { "an equality operator" } else { "a comparison function" };
+    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify {what} for type unknown"))
 }
 
 fn unknown_hash_err() -> PgError {
@@ -966,8 +967,10 @@ mod tests {
         let ty = crate::anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).unwrap();
         let row = |n: i32| Datum::Record(vec![Datum::Int4(n), Datum::text("a")]);
         assert_eq!(cmp_datums(env(), ty, &row(1), &row(2)).unwrap(), Ordering::Less);
-        assert!(cmp_datums(env(), ty, &row(1), &row(1)).is_err());
-        assert!(sql_eq(env(), ty, &row(1), &row(1)).is_err());
+        let e = cmp_datums(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify a comparison function for type unknown");
+        let e = sql_eq(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify an equality operator for type unknown");
     }
 
     #[test]
