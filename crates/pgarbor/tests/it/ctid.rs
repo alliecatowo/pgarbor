@@ -61,3 +61,23 @@ fn dml_locates_rows_by_ctid() {
     );
     assert_eq!(ids(&mut s), "2,10");
 }
+
+#[test]
+fn merge_reads_the_ctid_of_a_source_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (a int)");
+    execute(&mut s, "INSERT INTO tt VALUES (1)");
+    execute(&mut s, "CREATE TABLE src (a int)");
+    execute(&mut s, "INSERT INTO src VALUES (1), (2)");
+    let merged = "MERGE INTO tt USING src s ON s.ctid = '(0,1)' AND tt.a = s.a \
+                  WHEN MATCHED THEN UPDATE SET a = 10 RETURNING tt.a";
+    assert_eq!(rows(&mut s, merged), vec![vec![Datum::Int4(10)]]);
+    let updated = "MERGE INTO tt USING src s ON tt.a = s.a + 9 \
+                   WHEN MATCHED THEN UPDATE SET a = length(s.ctid::text) RETURNING tt.a";
+    assert_eq!(rows(&mut s, updated), vec![vec![Datum::Int4(5)]]);
+    let inserted = "MERGE INTO tt USING src s ON s.ctid = '(0,2)' AND tt.a = s.a + 40 \
+                    WHEN NOT MATCHED AND s.a = 2 THEN INSERT VALUES (length(s.ctid::text)) \
+                    RETURNING s.ctid::text || ' ' || tt.a::text";
+    assert_eq!(text(&mut s, inserted), "(0,2) 5");
+}
