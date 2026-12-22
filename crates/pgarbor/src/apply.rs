@@ -58,13 +58,15 @@ struct Table {
     sql: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Shape {
     columns: Vec<String>,
     /// Whether a column can be written directly (generated columns are read but not assigned).
     writable: Vec<bool>,
     /// Positions of the primary key columns in `columns`; empty without a primary key.
     key: Vec<usize>,
+    /// Positions of the columns of each other unique index over plain columns and all rows.
+    unique: Vec<Vec<usize>>,
     /// Whether a column is `GENERATED ALWAYS AS IDENTITY`: an INSERT can supply its value with
     /// OVERRIDING SYSTEM VALUE, but no UPDATE can assign it.
     identity_always: Vec<bool>,
@@ -72,7 +74,7 @@ struct Shape {
     self_references: Vec<(Vec<usize>, Vec<usize>)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RowChange {
     key: RowIdentity,
     key_values: Row,
@@ -80,6 +82,7 @@ struct RowChange {
     after: Option<Row>,
 }
 
+#[derive(Clone)]
 struct TableChanges {
     table: Table,
     shape: Shape,
@@ -453,6 +456,13 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         }
         _ => Vec::new(),
     };
+    let unique = query(
+        session,
+        &format!(
+            "SELECT indnkeyatts::text, indkey::text FROM pg_catalog.pg_index WHERE indrelid = {oid} \
+             AND indisunique AND NOT indisprimary AND indpred IS NULL AND indexprs IS NULL"
+        ),
+    )?;
     let foreign = query(
         session,
         &format!(
@@ -464,6 +474,7 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         columns: Vec::new(),
         writable: Vec::new(),
         key: Vec::new(),
+        unique: Vec::new(),
         identity_always: Vec::new(),
         self_references: Vec::new(),
     };
@@ -486,6 +497,14 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| PgError::internal("foreign key names an unknown column"))
     };
+    for row in unique {
+        let [Some(count), Some(columns)] = row.as_slice() else {
+            return Err(PgError::internal("incomplete pg_index row"));
+        };
+        let count = count.parse().map_err(|_| PgError::internal("indnkeyatts is not a number"))?;
+        let columns: Vec<&str> = columns.split_whitespace().take(count).collect();
+        shape.unique.push(positions(&columns.join(","))?);
+    }
     for row in foreign {
         let [Some(from), Some(to)] = row.as_slice() else {
             return Err(PgError::internal("incomplete pg_constraint row"));
@@ -543,6 +562,55 @@ fn changes(before: &Rows, after: &Rows, shape: &Shape) -> Vec<RowChange> {
         });
         RowChange { key: key.clone(), key_values, before, after }
     }).collect()
+}
+
+/// `changes` with rows paired by an unchanged, non-null unique key instead of the primary key, so
+/// that a changed primary key is replayed as an UPDATE and not as a delete, with its referential
+/// actions, and an insert. A row is only paired if every such key pairs it with the same one row.
+/// `None` if that pairs the rows as the primary key does.
+fn paired_by_unique(shape: &Shape, changes: &[RowChange]) -> Option<Vec<RowChange>> {
+    fn values<'a>(row: &'a Row, columns: &[usize]) -> Option<Vec<&'a str>> {
+        columns.iter().map(|&i| row.get(i)?.as_deref()).collect()
+    }
+    // For the old row of each change, the new rows matching it, and the reverse.
+    let mut new_rows = vec![BTreeSet::new(); changes.len()];
+    let mut old_rows = vec![BTreeSet::new(); changes.len()];
+    for columns in &shape.unique {
+        let new: HashMap<_, _> = changes.iter().enumerate()
+            .filter_map(|(j, c)| Some((values(c.after.as_ref()?, columns)?, j)))
+            .collect();
+        for (i, change) in changes.iter().enumerate() {
+            let found = change.before.as_ref().and_then(|row| values(row, columns));
+            if let Some(&j) = found.and_then(|v| new.get(&v)) {
+                new_rows[i].insert(j);
+                old_rows[j].insert(i);
+            }
+        }
+    }
+    let mut to: Vec<Option<usize>> = new_rows.iter()
+        .map(|found| found.first().copied().filter(|&j| found.len() == 1 && old_rows[j].len() == 1))
+        .collect();
+    if to.iter().enumerate().all(|(i, j)| j.is_none_or(|j| i == j)) {
+        return None;
+    }
+    let mut taken: BTreeSet<usize> = to.iter().flatten().copied().collect();
+    // The other rows keep the pairs of their primary keys, where both are still free.
+    for (i, change) in changes.iter().enumerate() {
+        if to[i].is_none() && change.before.is_some() && change.after.is_some() && taken.insert(i) {
+            to[i] = Some(i);
+        }
+    }
+    let mut paired = Vec::new();
+    for (i, change) in changes.iter().enumerate() {
+        if change.before.is_some() {
+            let after = to[i].and_then(|j| changes[j].after.clone());
+            paired.push(RowChange { after, ..change.clone() });
+        }
+        if change.after.is_some() && !taken.contains(&i) {
+            paired.push(RowChange { before: None, ..change.clone() });
+        }
+    }
+    Some(paired)
 }
 
 fn describe_key(shape: &Shape, key: &Row) -> String {
@@ -838,14 +906,15 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
 /// for each table that differs. Deletes run first, freeing the values that other changes take. A
 /// delete's referential action can then remove or rewrite a row the branch had already moved away,
 /// so if that order fails, the changes are replayed with the deletes held back until the other
-/// changes are stuck, and then `release`d.
+/// changes are stuck, and then `release`d. If neither works, both orders are tried again with the
+/// rows `paired_by_unique`, which turns changes of primary keys into updates.
 fn replay(
     target: &mut Session,
     changed: &[TableChanges],
     expected: &BTreeMap<u32, (Table, Shape, Rows)>,
     report: &mut ApplyReport,
 ) -> Result<()> {
-    let mut run = |target: &mut Session, deletes_last| -> Result<ApplyReport> {
+    let run = |target: &mut Session, changed: &[TableChanges], deletes_last| -> Result<ApplyReport> {
         let mut outcome = report.clone();
         write(target, changed, &mut outcome, deletes_last)?;
         target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
@@ -860,19 +929,34 @@ fn replay(
         Ok(outcome)
     };
     target.simple_query("SAVEPOINT pgarbor_replay")?;
-    let mut outcome = run(target, false);
+    let mut outcome = run(target, changed, false);
     let retry = match &outcome {
         Ok(first) => !first.conflicts.is_empty(),
         Err(e) => e.sqlstate.0.starts_with(b"23"),
     };
     if retry {
-        target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_replay")?;
-        match run(target, true) {
-            Ok(second) if second.conflicts.is_empty() => outcome = Ok(second),
-            // Neither order works: report what the first one found.
-            Ok(_) => {}
-            Err(e) if e.sqlstate.0.starts_with(b"23") => {}
-            Err(e) => return Err(e),
+        let mut any_paired = false;
+        let paired: Vec<TableChanges> = changed.iter().map(|t| {
+            let changes = paired_by_unique(&t.shape, &t.changes);
+            any_paired |= changes.is_some();
+            TableChanges { changes: changes.unwrap_or_else(|| t.changes.clone()), ..t.clone() }
+        }).collect();
+        let mut attempts = vec![(changed, true)];
+        if any_paired {
+            attempts.extend([(&paired[..], false), (&paired[..], true)]);
+        }
+        for (changes, deletes_last) in attempts {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_replay")?;
+            match run(target, changes, deletes_last) {
+                Ok(next) if next.conflicts.is_empty() => {
+                    outcome = Ok(next);
+                    break;
+                }
+                // Nothing works: report what the first order found.
+                Ok(_) => {}
+                Err(e) if e.sqlstate.0.starts_with(b"23") => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     *report = outcome?;

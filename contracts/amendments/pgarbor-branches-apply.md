@@ -24,6 +24,9 @@ and nothing is written:
 - One REPEATABLE READ transaction on the parent locks its tables in EXCLUSIVE mode before it reads.
   Deletes run first, then updates, then inserts; a statement failing a constraint is retried after
   the rest. Any other constraint violation, or one left over, is the command's error.
+- If that replay fails, rows are paired by an unchanged, non-null unique key where this is
+  unambiguous, and a changed primary key is replayed as an UPDATE, so that no delete action fires.
+  The final check is the same.
 - Column values are written as stored: defaults are not evaluated again, identity values are kept,
   generated columns are computed by the parent.
 - `reg*` values (also inside arrays and composites) are read, replayed and compared as OIDs, so a

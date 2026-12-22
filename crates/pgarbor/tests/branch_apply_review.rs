@@ -354,3 +354,30 @@ fn apply_runs_as_the_bootstrap_superuser_under_any_name() {
     assert!(report.applied, "{:?}", report.conflicts);
     assert_eq!(rows(&mut admin, "SELECT id FROM t"), vec![vec![Datum::Int4(1)]]);
 }
+
+#[test]
+fn a_changed_primary_key_is_an_update_when_replacing_the_row_would_fire_its_cascade() {
+    // The second case also moves a row onto the primary key that another row gave up.
+    for (on_branch, expected) in [
+        ("UPDATE p SET id = 10 WHERE id = 1", vec![(2, 200), (10, 100)]),
+        ("DELETE FROM p WHERE id = 2; UPDATE p SET id = 2 WHERE id = 1", vec![(2, 100)]),
+    ] {
+        for action in ["CASCADE", "SET NULL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+            let mut main = session(&db, "main");
+            execute(&mut main, &format!("CREATE TABLE p(id int PRIMARY KEY, code int UNIQUE); \
+                CREATE TABLE c(id int PRIMARY KEY, code int REFERENCES p(code) ON DELETE {action}); \
+                INSERT INTO p VALUES (1, 100), (2, 200); INSERT INTO c VALUES (1, 100)"));
+            db.create_branch("feat", "main").unwrap();
+            execute(&mut session(&db, "feat"), on_branch);
+            for dry_run in [true, false] {
+                let report = db.apply_branch("feat", dry_run).unwrap();
+                assert!(report.conflicts.is_empty(), "{action} {on_branch}: {:?}", report.conflicts);
+            }
+            let expected: Vec<_> = expected.iter().map(|&(id, code)| vec![Datum::Int4(id), Datum::Int4(code)]).collect();
+            assert_eq!(rows(&mut main, "SELECT id, code FROM p ORDER BY id"), expected, "{action}");
+            assert_eq!(rows(&mut main, "SELECT code FROM c"), vec![vec![Datum::Int4(100)]], "{action}");
+        }
+    }
+}
