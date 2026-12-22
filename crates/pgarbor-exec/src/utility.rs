@@ -109,6 +109,7 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
         return Err(PgError::unimplemented("EXE-39", format!("DO blocks in language {}", d.language)));
     }
     let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
+    remember_boundary(cx, nonatomic);
     crate::plpgsql::run_inline(cx, &d.code, nonatomic)?;
     Ok(ExecResult::command("DO"))
 }
@@ -122,6 +123,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     crate::perm::require_function_privilege(&cx.se, &f)?;
     // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
     let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
+    remember_boundary(cx, nonatomic);
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {
@@ -129,20 +131,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
         arg_types.push(a.ty);
     }
     let _guard = crate::plfunc::DepthGuard::enter()?;
-    let outs: Vec<(String, TypeId)> = f
-        .args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
-        .map(|(i, a)| {
-            let ty = if pgarbor_types::registry::is_polymorphic(a.type_oid) {
-                arg_types.get(i).copied().unwrap_or(TypeId::of(a.type_oid))
-            } else {
-                TypeId::of(a.type_oid)
-            };
-            (if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() }, ty)
-        })
-        .collect();
+    let outs = &c.columns;
     let values: Vec<Datum> = crate::plfunc::with_function_context(cx, &f, |cx| Ok(match f.language {
         crate::plfunc::LANG_PLPGSQL => crate::plpgsql::call_procedure(cx, &f, args, arg_types.clone(), nonatomic)?,
         crate::plfunc::LANG_SQL => {
@@ -183,15 +172,56 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     }
     let desc: Vec<pgarbor_plan::plan::ColumnDesc> = outs
         .iter()
-        .map(|(n, t)| pgarbor_plan::plan::ColumnDesc { name: n.clone(), type_id: *t, table_oid: 0, column_attnum: 0 })
+        .map(|c| pgarbor_plan::plan::ColumnDesc { name: c.name.clone(), type_id: c.ty, table_oid: 0, column_attnum: 0 })
         .collect();
     Ok(ExecResult::Rows { desc, rows: vec![values], tag: "CALL".to_string() })
 }
 
-/// COMMIT / ROLLBACK inside a non-atomic procedure or DO block.
+/// Keep the catalog of the running transaction's start for a later `ROLLBACK`.
+fn remember_boundary(cx: &mut ExecContext, nonatomic: bool) {
+    if nonatomic && cx.stmt.boundary_env.is_none() {
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
+    }
+}
+
+/// COMMIT / ROLLBACK inside a non-atomic procedure or DO block (PG `_SPI_commit` /
+/// `_SPI_rollback`). `chain` keeps the characteristics of the ended transaction.
 pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) -> Result<()> {
-    let _ = (cx, commit, chain);
-    Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    if cx.stmt.subxact_depth > 0 {
+        let verb = if commit { "commit" } else { "roll back" };
+        return Err(PgError::new(
+            SqlState(*b"2D000"),
+            format!("cannot {verb} while a subtransaction is active"),
+        ));
+    }
+    if cx.stmt.writable_loops > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot perform transaction commands inside a cursor loop that is not read-only",
+        ));
+    }
+    if commit {
+        crate::after::fire_deferred(cx, true)?;
+        crate::temp::on_commit(cx)?;
+    }
+    cx.stmt.ended_transaction = true;
+    let guc = cx.se.guc;
+    let services = cx.se.services;
+    cx.txn.end_and_restart(commit, &mut |committed| {
+        services.transaction_ended(committed);
+        let defaults = guc.transaction_boundary(committed)?;
+        Ok((!chain).then_some(defaults))
+    })?;
+    if commit {
+        cx.se.env = cx.se.env.clone().with_committed(None);
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
+    } else if let Some(env) = &cx.stmt.boundary_env {
+        cx.se.env = env.clone();
+    }
+    cx.stmt.deferred.end_transaction();
+    cx.stmt.tables.borrow_mut().clear();
+    cx.stmt.view = None;
+    Ok(())
 }
 
 pub fn exec_maintenance(
@@ -550,7 +580,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         cx.stmt.nonatomic = true;
-        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new(), outputs: Vec::new() };
+        let call = BoundCall { procedure: 0, name: "missing".into(), args: Vec::new(), outputs: Vec::new(), columns: Vec::new() };
         assert!(exec_call(&mut cx, &call).is_err());
         assert!(!cx.stmt.nonatomic);
     }

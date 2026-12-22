@@ -178,6 +178,16 @@ fn signal_denied_role(terminate: bool) -> PgError {
 }
 
 impl EngineServices for SessionServices<'_> {
+    fn transaction_ended(&self, committed: bool) {
+        let pid = self.shared.id.0;
+        pgarbor_exec::large_object::end_transaction(pid);
+        let mut listen = self.listen.borrow_mut();
+        if committed {
+            listen.at_commit(self.db.notify_hub(), pid);
+        } else {
+            listen.at_abort();
+        }
+    }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
     }

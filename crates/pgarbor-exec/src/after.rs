@@ -122,6 +122,18 @@ impl DeferredState {
         self.events.iter().any(|q| q.fired.is_none() && q.event.table() == table)
     }
 
+    /// The transaction ended while a statement goes on (procedure `COMMIT` / `ROLLBACK`): events
+    /// and modes are gone; open levels stay, now empty.
+    pub fn end_transaction(&mut self) {
+        self.modes = Modes::default();
+        self.events.clear();
+        self.fired = 0;
+        for level in &mut self.levels {
+            level.modes = Modes::default();
+            level.len = 0;
+        }
+    }
+
     /// `SAVEPOINT name`.
     pub fn savepoint(&mut self, name: &str) {
         self.push_level(Some(name.to_string()));
