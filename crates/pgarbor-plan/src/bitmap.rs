@@ -168,7 +168,7 @@ fn unused(quals: &[BoundExpr], used: &[usize]) -> Vec<BoundExpr> {
 }
 
 /// Slots of a bitmap node (`plan::BitmapIndexScan`).
-fn bitmap_out() -> Vec<OutCol> {
+pub(crate) fn bitmap_out() -> Vec<OutCol> {
     [("first", TypeId::INT8), ("last", TypeId::INT8), ("recheck", TypeId::BOOL)]
         .into_iter()
         .map(|(name, ty)| OutCol { name: name.to_string(), ty })
@@ -190,6 +190,7 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
         table: table.clone(),
         index: index_ref(all[m.candidate].index),
         probes: m.probes,
+        bounds: None,
         index_cond: m.conds,
     };
     let mut n = st.new_node(NodeKind::BitmapIndexScan(node), bitmap_out());

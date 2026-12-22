@@ -530,12 +530,9 @@ fn expand_view(
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
-    // The view's own relations are checked against its owner, unless it is `security_invoker`.
-    let invoker = rel.options.iter().any(|o| {
-        o.strip_prefix("security_invoker=")
-            .is_some_and(|v| !["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"].contains(&v.to_ascii_lowercase().as_str()))
-    });
-    let check_as = (!invoker).then_some(rel.owner);
+    // PG `setRuleCheckAsUser`: the view's relations are checked as its owner, unless it is
+    // `security_invoker`, which checks them as the current user even below another view.
+    let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
     let outer = std::mem::replace(&mut b.check_as, check_as);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
     b.check_as = outer;
@@ -555,7 +552,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
-        access: select_access(),
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;

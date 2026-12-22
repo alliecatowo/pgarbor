@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse;
+use pgarbor_sql::parse_client;
 use pgarbor_types::io;
 use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
@@ -501,7 +501,7 @@ impl Session {
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let mut parsed = parse(&portal.text)?;
+        let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
         if parsed.is_empty() {
             return Ok((
                 PortalState::Done { tag: String::new() },
@@ -672,6 +672,8 @@ struct SqlCursor {
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
     statement: String,
     creation_ms: u64,
+    /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
+    place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
 }
 
 impl PortalStore {
@@ -697,7 +699,10 @@ impl PortalStore {
         self.map.clear();
         self.cursor_savepoints.clear();
         self.cursors.retain(|_, c| {
-            if committed && c.hold { c.depth = None; }
+            if committed && c.hold {
+                c.depth = None;
+                c.place.held.set(true);
+            }
             c.depth.is_none()
         });
     }
@@ -800,12 +805,22 @@ impl Session {
                 {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
-                let mut output = self.run_statement(query, &ParamValues::default())?;
+                self.cursor_positions = Some(Vec::new());
+                let run = self.run_statement(query, &ParamValues::default());
+                let positions = self.cursor_positions.take().unwrap_or_default();
+                let mut output = run?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
                 let shared = self.handle.shared().activity();
+                let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
+                    positions: pgarbor_exec::cursors::CursorPositions(positions),
+                    cur: std::cell::Cell::new(0),
+                    held: std::cell::Cell::new(false),
+                });
+                pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
+                    place,
                     columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
@@ -818,7 +833,9 @@ impl Session {
                 match self.portals.cursors.get_mut(name) {
                     Some(cursor) => {
                         if cursor.binary { result_formats = vec![FormatCode::Binary]; }
-                        cursor.read(*direction, *moving)?
+                        let read = cursor.read(*direction, *moving);
+                        cursor.place.cur.set(usize::try_from(cursor.position).unwrap_or(0));
+                        read?
                     }
                     None => self.read_procedural_cursor(name, *direction, *moving)?,
                 }
@@ -856,6 +873,7 @@ mod sql_cursor_rows_tests {
         let mut store = PortalStore::default();
         for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
             store.cursors.insert(name.to_string(), SqlCursor {
+                place: Default::default(),
                 columns: Vec::new(),
                 rows: Vec::new(),
                 position: 0,

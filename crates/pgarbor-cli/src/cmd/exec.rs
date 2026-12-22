@@ -1,6 +1,7 @@
 //! `pgarbor exec` (lease CLI-10): run SQL non-interactively over the embedded engine.
 //!
 //! SQL input, execution, rendering and exit behavior are specified by this module's contract.
+use std::io::Write as _;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
@@ -76,16 +77,18 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
     let mut report = ExecReport { branch: branch.to_string(), statements: Vec::new(), ok: true };
     let mut failed = false;
     for item in items {
-        let copying = if let ItemKind::CopyFromStdin { data } = &item.kind {
-            session.set_copy_channel(Some(Box::new(pgarbor::MemChannel { input: Some(data.clone()), output: Vec::new() })));
-            true
-        } else { false };
         match &item.kind {
             ItemKind::Meta if item.text.trim() == "\\." => continue,
             ItemKind::Meta => ctx.info(&format!("ignoring psql meta-command {}", item.text.trim())),
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+                let copy = crate::copy_io::install(session, item);
                 let output = session.simple_query_raw(&item.text);
-                if copying { session.set_copy_channel(None); }
+                session.set_copy_channel(None);
+                let copied = copy.take();
+                if !ctx.json {
+                    ctx.out.write_all(&copied).map_err(|e| CliError::io("could not write COPY data", &e))?;
+                }
+                let first = report.statements.len();
                 for statement in &output.statements {
                     let index = report.statements.len() + 1;
                     if ctx.json {
@@ -94,13 +97,19 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                         crate::render::print_result(ctx, session, statement, args.format)?;
                     }
                 }
+                // The JSON report carries COPY data on the item's first COPY statement.
+                if ctx.json && !copied.is_empty() {
+                    if let Some(entry) = report.statements[first..].iter_mut().find(|s| s.tag.as_deref().is_some_and(|t| t.starts_with("COPY"))) {
+                        entry.copy_data = Some(String::from_utf8_lossy(&copied).into_owned());
+                    }
+                }
                 if let Some(error) = output.error {
                     failed = true;
                     if ctx.json {
                         report.statements.push(ExecStatementJson {
                             index: report.statements.len() + 1,
-                            sql: item.text.clone(), tag: None, columns: None, rows: None, notices: Vec::new(),
-                            error: Some(ErrorJson { sqlstate: error.sqlstate.code().to_string(), message: error.message.clone(), detail: error.detail.clone(), hint: error.hint.clone(), position: error.position }),
+                            sql: item.text.clone(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            error: Some(ErrorJson::from(&error)),
                         });
                     } else {
                         crate::render::print_error(ctx, &item.text, &error)?;
@@ -118,7 +127,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
             if let Some(error) = output.error {
                 failed = true;
                 if ctx.json {
-                    report.statements.push(ExecStatementJson { index: report.statements.len() + 1, sql: "COMMIT".into(), tag: None, columns: None, rows: None, notices: Vec::new(), error: Some(ErrorJson { sqlstate: error.sqlstate.code().to_string(), message: error.message.clone(), detail: error.detail.clone(), hint: error.hint.clone(), position: error.position }) });
+                    report.statements.push(ExecStatementJson { index: report.statements.len() + 1, sql: "COMMIT".into(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(&error)) });
                 } else { crate::render::print_error(ctx, "COMMIT", &error)?; }
             } else if !ctx.json {
                 for output in &output.statements { crate::render::print_result(ctx, session, output, args.format)?; }

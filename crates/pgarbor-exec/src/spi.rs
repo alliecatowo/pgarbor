@@ -10,8 +10,12 @@
 //! * Session-level statements: `SET`/`RESET` go through the GUC table, `SHOW` returns one row;
 //!   transaction control is rejected (callers decide the error text first); others are 0A000.
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::branch_read::{BranchCatalogs, BranchCatalogsRef};
+use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
 use pgarbor_plan::{PlanContext, PlanOptions};
@@ -43,17 +47,51 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
 
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
-    let ctx = BindContext {
-        env: &cx.se.env,
+    let ctx = bind_context(cx, &cx.se.env, declared);
+    match hook {
+        Some(h) => bind_with_hook(raw, &ctx, h),
+        None => pgarbor_sql::bind(raw, &ctx),
+    }
+}
+
+/// [`bind`], also telling whether the statement read another branch's catalog, whose changes this
+/// session's snapshot does not show.
+pub fn bind_tracking_branches(
+    cx: &ExecContext,
+    raw: &RawStatement,
+    declared: &[TypeId],
+    hook: Rc<dyn PlVarHook>,
+) -> Result<(BindOutput, bool)> {
+    let Some(catalogs) = cx.se.env.branch_catalogs() else {
+        return Ok((bind(cx, raw, declared, Some(hook))?, false));
+    };
+    let used = Arc::new(TrackedCatalogs { inner: Arc::clone(catalogs), used: AtomicBool::new(false) });
+    let env = cx.se.env.clone().with_branch_catalogs(used.clone());
+    let out = bind_with_hook(raw, &bind_context(cx, &env, declared), hook)?;
+    Ok((out, used.used.load(Ordering::Relaxed)))
+}
+
+#[derive(Debug)]
+struct TrackedCatalogs {
+    inner: BranchCatalogsRef,
+    used: AtomicBool,
+}
+
+impl BranchCatalogs for TrackedCatalogs {
+    fn env(&self, branch: &str) -> Result<CatalogEnv> {
+        self.used.store(true, Ordering::Relaxed);
+        self.inner.env(branch)
+    }
+}
+
+fn bind_context<'a>(cx: &ExecContext, env: &'a CatalogEnv, declared: &[TypeId]) -> BindContext<'a> {
+    BindContext {
+        env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
         transform_null_equals: false,
-    };
-    match hook {
-        Some(h) => bind_with_hook(raw, &ctx, h),
-        None => pgarbor_sql::bind(raw, &ctx),
     }
 }
 

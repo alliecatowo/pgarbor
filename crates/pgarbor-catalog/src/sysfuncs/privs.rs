@@ -383,6 +383,10 @@ struct Owned {
 impl Owned {
     fn check(&self, graph: &RoleGraph, user: Oid, mask: PrivMask) -> Result<bool> {
         let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
+        // Schema `USAGE` is the only bit the data roles add outside relations.
+        if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && acl::data_role_uses_schemas(graph, user)? {
+            return Ok(true);
+        }
         mask_any(graph, user, self.owner, &eff, mask)
     }
 }

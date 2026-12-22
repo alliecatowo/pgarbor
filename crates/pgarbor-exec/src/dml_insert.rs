@@ -75,12 +75,21 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
         let slot = slot_index(td, *attnum)?;
         row[slot] = value.clone();
     }
-    // Defaults are evaluated over no input row, in attnum order; they overwrite supplied values
-    // for OVERRIDING USER VALUE columns.
+    // Defaults are evaluated over no input row; they overwrite supplied values for OVERRIDING USER
+    // VALUE columns. Deferred domain checks of supplied values run between them, in attnum order.
+    let mut checks = spec.supplied_checks.iter().peekable();
     for (attnum, expr) in spec.defaults.iter() {
+        while let Some((checked, check)) = checks.next_if(|(c, _)| c < attnum) {
+            let slot = slot_index(td, *checked)?;
+            row[slot] = eval::eval(ex, check, &row)?;
+        }
         let slot = slot_index(td, *attnum)?;
         let value = eval::eval(ex, expr, &[])?;
         row[slot] = value;
+    }
+    for (checked, check) in checks {
+        let slot = slot_index(td, *checked)?;
+        row[slot] = eval::eval(ex, check, &row)?;
     }
     // Dropped slots are always NULL.
     for (slot, col) in td.cols.iter().enumerate() {
@@ -282,7 +291,7 @@ mod tests {
     #[test]
     fn assemble_places_supplied_values_and_nulls_dropped_slots() {
         let td = table(vec![col(1, "a", false), col(2, "gone", true), col(3, "c", false)]);
-        let spec = InsertSpec { columns: vec![1, 3], defaults: Vec::new(), generated: Vec::new(), on_conflict: None };
+        let spec = InsertSpec { columns: vec![1, 3], defaults: Vec::new(), supplied_checks: Vec::new(), generated: Vec::new(), on_conflict: None };
         let out = with_executor(|ex| assemble_row(ex, &td, &spec, &[Datum::Int4(1), Datum::Int4(3)]));
         assert_eq!(out.unwrap(), vec![Datum::Int4(1), Datum::Null, Datum::Int4(3)]);
     }
@@ -290,7 +299,7 @@ mod tests {
     #[test]
     fn assemble_rejects_value_count_mismatch() {
         let td = table(vec![col(1, "a", false), col(2, "b", false)]);
-        let spec = InsertSpec { columns: vec![1, 2], defaults: Vec::new(), generated: Vec::new(), on_conflict: None };
+        let spec = InsertSpec { columns: vec![1, 2], defaults: Vec::new(), supplied_checks: Vec::new(), generated: Vec::new(), on_conflict: None };
         let out = with_executor(|ex| assemble_row(ex, &td, &spec, &[Datum::Int4(1)]));
         assert!(out.is_err());
     }
@@ -298,7 +307,7 @@ mod tests {
     #[test]
     fn assemble_rejects_attnum_outside_relation() {
         let td = table(vec![col(1, "a", false)]);
-        let spec = InsertSpec { columns: vec![9], defaults: Vec::new(), generated: Vec::new(), on_conflict: None };
+        let spec = InsertSpec { columns: vec![9], defaults: Vec::new(), supplied_checks: Vec::new(), generated: Vec::new(), on_conflict: None };
         let out = with_executor(|ex| assemble_row(ex, &td, &spec, &[Datum::Int4(1)]));
         assert!(out.is_err());
     }
@@ -309,6 +318,7 @@ mod tests {
         let spec = InsertSpec {
             columns: vec![1],
             defaults: vec![(2, BoundExpr::constant(Datum::Int4(7), TypeId::INT4))],
+            supplied_checks: Vec::new(),
             generated: vec![(3, BoundExpr::input_ref(1, TypeId::INT4))],
             on_conflict: None,
         };

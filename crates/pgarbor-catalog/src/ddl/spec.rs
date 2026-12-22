@@ -645,6 +645,9 @@ pub enum FollowUp {
     ValidateCheck { table: Oid, constraint: Oid },
     /// ADD FOREIGN KEY (not NOT VALID) -> 23503 `insert or update on table "t" violates foreign key constraint "c"`.
     ValidateForeignKey { table: Oid, constraint: Oid },
+    /// DETACH PARTITION from a referenced table: no row of `table` may still point into the
+    /// departed `partition`. `name` is the constraint PostgreSQL reports for it.
+    CheckPartitionRemoval { table: Oid, constraint: Oid, partition: String, name: String },
     /// Rewrite every row of the table (ALTER COLUMN TYPE with a real conversion, ADD COLUMN with a
     /// volatile default, STORED generated column added/changed) then rebuild all indexes.
     RewriteTable { table: Oid },

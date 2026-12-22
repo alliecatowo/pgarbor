@@ -278,7 +278,8 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::BitmapIndexScan(n) => {
-            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+            let bounds = n.bounds.iter_mut().flat_map(|b| b.values_mut());
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()).chain(bounds) {
                 f(value)?;
             }
             visit_vec(&mut n.index_cond, f)?;

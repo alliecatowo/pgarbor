@@ -42,6 +42,18 @@ pub(crate) fn check_can_set_role(snap: &CatalogSnapshot, graph: &RoleGraph, memb
 /// The CREATE privilege on the session database for `role` (PG
 /// `object_aclcheck(DatabaseRelationId, MyDatabaseId, role, ACL_CREATE)`), using the database's
 /// effective ACL. Failure: 42501 `permission denied for database <name>`.
+/// The checks `CREATE SCHEMA` makes before it looks at the name: CREATE on the database, the right to
+/// act as `owner`, and the reserved `pg_` prefix.
+pub fn check_new_schema(snap: &CatalogSnapshot, database: Oid, current: Oid, owner: Oid, name: &str) -> Result<()> {
+    let graph = RoleGraph::build(snap, database)?;
+    check_database_create(snap, &graph, database, current)?;
+    check_can_set_role(snap, &graph, current, owner)?;
+    if is_reserved_name(name) {
+        return Err(crate::errors::reserved_schema_name(name));
+    }
+    Ok(())
+}
+
 fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
@@ -168,13 +180,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let database = self.session_database()?;
-        let graph = RoleGraph::build(&snap, database)?;
-
-        check_database_create(&snap, &graph, database, current)?;
-        check_can_set_role(&snap, &graph, current, owner)?;
-        if is_reserved_name(name) {
-            return Err(crate::errors::reserved_schema_name(name));
-        }
+        check_new_schema(&snap, database, current, owner, name)?;
         if snap.namespace_by_name(name).is_some() {
             if if_not_exists {
                 self.notice(crate::errors::schema_already_exists_skipping(name));

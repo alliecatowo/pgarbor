@@ -1,6 +1,6 @@
 //! `pgarbor branch ...` dispatch and shared helpers. Frozen index, not leased (fully implemented).
 //!
-//! While `pgarbor serve` holds the file, create, list, rename, set-default, delete, restore, purge and
+//! While `pgarbor serve` holds the file, create, list, rename, set-default, delete, restore, purge, apply and
 //! the snapshot commands run inside the serving process ([`crate::branch_ops`]), and `branch exec`
 //! gets a listener from it. The other subcommands still need the file and fail with exit 4.
 //! `--json` output types are in `reports.rs`.
@@ -9,7 +9,7 @@ use pgarbor_branches::BranchSpace;
 
 use crate::cli::{BranchCommand, SnapshotCommand};
 use crate::cmd::serve::{run_serve, ServeParams};
-use crate::ctx::{CliResult, Ctx};
+use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::paths;
 use crate::reports::{BranchRow, BranchSpaceRow};
@@ -26,6 +26,31 @@ pub mod snapshot;
 
 /// Route a `branch` subcommand.
 pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
+    dispatch(ctx, cmd).map_err(|error| served_next_step(error, cmd))
+}
+
+/// A command that the serving process does not run for us needs the file to itself. The shared open
+/// error suggests `branch exec`, which is no way to run these, so say what is.
+fn served_next_step(mut error: CliError, cmd: &BranchCommand) -> CliError {
+    let owns_file = matches!(
+        cmd,
+        BranchCommand::Link(_)
+            | BranchCommand::Resolve(_)
+            | BranchCommand::Reset(_)
+            | BranchCommand::Compare(_)
+            | BranchCommand::Diff(_)
+            | BranchCommand::Apply(_)
+            | BranchCommand::ReleaseFork(_)
+            | BranchCommand::Detach(_)
+            | BranchCommand::Export(_)
+    );
+    if owns_file && error.exit == Exit::LOCKED && error.message.starts_with("database file ") {
+        error.hint = Some("stop the process that has the file open, then run this command again".to_string());
+    }
+    error
+}
+
+fn dispatch(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
     match cmd {
         BranchCommand::Create(a) => basic::create(ctx, a),
         BranchCommand::List(a) => basic::list(ctx, a),

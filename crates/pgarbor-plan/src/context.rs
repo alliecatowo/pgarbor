@@ -87,6 +87,7 @@ pub struct PlannerState<'a> {
     /// `planner::plan_logical` re-installs this snapshot while converting a level.
     pub level_cte_scopes: Vec<Vec<std::sync::Arc<CteScope>>>,
     /// Relations the plan reads (for `PlanDeps`).
+    pub view_access: Vec<crate::plan::ViewAccess>,
     pub dep_relations: Vec<Oid>,
     pub dep_types: Vec<Oid>,
     pub dep_functions: Vec<Oid>,
@@ -115,6 +116,7 @@ impl<'a> PlannerState<'a> {
             ctes: Vec::new(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
+            view_access: Vec::new(),
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
             dep_functions: Vec::new(),

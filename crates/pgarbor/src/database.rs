@@ -25,6 +25,7 @@
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
@@ -47,6 +48,8 @@ pub(crate) struct DbInner {
     pub(crate) path: PathBuf,
     /// Open time as timestamptz us since 2000-01-01 (`pg_postmaster_start_time()`).
     pub(crate) start_time_us: i64,
+    /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
+    pub(crate) conf_load_time_us: AtomicI64,
 }
 
 /// An open database (module docs).
@@ -77,6 +80,7 @@ impl Database {
                 opts,
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
+                conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
             }),
         }
     }

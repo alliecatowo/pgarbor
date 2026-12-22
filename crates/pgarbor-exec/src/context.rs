@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -42,6 +42,11 @@ pub trait GucAccess {
     /// Current value in `SHOW` text form (`"ISO, MDY"`, `on`, `4MB`), `None` for an unknown name.
     /// Name matching is case-insensitive.
     fn get(&self, name: &str) -> Option<String>;
+    /// Parameters `EXPLAIN (SETTINGS)` lists: those that influence planning and differ from their
+    /// built-in defaults, in the order they were first set, with their `SHOW` values.
+    fn explain_settings(&self) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
     fn take_seed(&self) -> Option<f64> {
         None
@@ -150,6 +155,12 @@ pub trait EngineServices {
     /// A transaction ended mid-statement: apply or discard what the session held for it
     /// (notifications, large object descriptors).
     fn transaction_ended(&self, _committed: bool) {}
+    /// The name a session prints for a compiled function in CONTEXT lines: `current` when the
+    /// definition `version` is first compiled, and that same text afterwards whatever the
+    /// search_path has become (PG `fn_signature`).
+    fn compiled_signature(&self, _version: u64, current: String) -> String {
+        current
+    }
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
@@ -190,16 +201,14 @@ pub trait EngineServices {
     fn config_load_time(&self) -> i64 {
         0
     }
+    /// `pg_reload_conf()`: load the server configuration again, moving [`Self::config_load_time`].
+    /// The default 0A000 is for hosts without a server configuration.
+    fn reload_config(&self) -> Result<()> {
+        Err(PgError::unimplemented("EXE-10", "pg_reload_conf in this session"))
+    }
     /// Text of the top-level statement being executed (`current_query()`).
     fn current_query(&self) -> Option<String> {
         None
-    }
-    /// `pg_relation_size` & friends; default 0A000 (catalog `SessionInfo` default wording).
-    fn relation_size(&self, _oid: Oid, _kind: SizeKind) -> Result<i64> {
-        Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "relation sizes are not available in this session",
-        ))
     }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).
     /// Returns false when no such backend.
@@ -362,10 +371,13 @@ impl<'a> SessionEnv<'a> {
 pub struct StmtState {
     /// The column definition list of the `record` function in FROM that is being called, for the
     /// function to shape its result by. Taken by the function when it starts.
-    pub record_desc: Option<Vec<pgarbor_types::TypeId>>,
+    pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
+    /// The next plan to run is a cursor's query: its row positions go to `positions`.
+    pub for_cursor: bool,
+    pub positions: Vec<Vec<crate::runtime::RowPosition>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
     /// Nesting depth of running `SECURITY DEFINER` functions.

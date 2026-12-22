@@ -34,6 +34,7 @@ pub mod engine_info;
 pub mod extended;
 pub mod ffi;
 pub mod guc;
+pub use pgarbor_sql::lex;
 pub mod guc_def;
 pub mod guc_derive;
 pub mod guc_table;
@@ -50,6 +51,7 @@ pub mod txn_block;
 pub mod types;
 
 pub use database::Database;
+pub use pgarbor_types::text::format::quote_identifier;
 pub use pgarbor_exec::copy::{CopyChannel, MemChannel};
 pub use pgarbor_sql::ir::CopyDirection;
 pub use guc::{GucScope, GucSource, GucTable};

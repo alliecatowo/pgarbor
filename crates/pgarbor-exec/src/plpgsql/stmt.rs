@@ -8,6 +8,7 @@ use pgarbor_sql::plpgsql::{
     DiagItem, PlBlock, PlCondition, PlDecl, PlQuery, PlSql, PlStmt, PlStmtKind, PlTarget, PlType, RaiseLevel,
     RaiseOption, RaiseWhat,
 };
+use pgarbor_sql::plpgsql::lex::tokenize;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
@@ -177,8 +178,6 @@ impl Interp {
                 }
                 let idx = self.declare_var(cx, name, TypeId::of(oids::REFCURSOR), Datum::Null)?;
                 self.vars.borrow_mut()[idx].cursor = Some(Rc::new(CursorDecl { scroll: *scroll, args: cargs, query: query.clone(), visible_vars: idx }));
-                // A bound cursor's portal is named after the variable unless assigned otherwise.
-                self.vars.borrow_mut()[idx].value = Datum::Text(name.clone());
                 Ok(())
             }
         }
@@ -517,12 +516,36 @@ impl Interp {
     pub fn loop_over_rows(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, body: &[PlStmt]) -> Result<Flow> {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
+        let mut rows = rows.rows.into_iter();
+        self.loop_over(cx, label, targets, &types, &names, &mut |_| Ok(rows.next()), body)
+    }
+
+    /// Run `body` for each row `next` gives, assigned to `targets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_over(
+        &mut self,
+        cx: &mut ExecContext,
+        label: &Option<String>,
+        targets: &[PlTarget],
+        types: &[TypeId],
+        names: &[String],
+        next: &mut dyn FnMut(&mut ExecContext) -> Result<Option<Vec<Datum>>>,
+        body: &[PlStmt],
+    ) -> Result<Flow> {
         let mut found = false;
         self.push_scope(label.clone());
         let mut out = Ok(Flow::Normal);
-        for row in rows.rows {
+        loop {
+            let row = match next(cx) {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    out = Err(e);
+                    break;
+                }
+            };
             found = true;
-            if let Err(e) = self.assign_row(cx, targets, row, &types, &names) {
+            if let Err(e) = self.assign_row(cx, targets, row, types, names) {
                 out = Err(e);
                 break;
             }
@@ -648,8 +671,11 @@ impl Interp {
                 Ok(())
             }),
             PlQuery::Execute { query, using } => {
+                // The query string and the arguments are not the cursor's query.
+                let opening = std::mem::take(&mut self.opening_cursor);
                 let text = self.eval_query_string(cx, query)?;
                 let args = self.eval_using(cx, using)?;
+                self.opening_cursor = opening;
                 self.run_dynamic(cx, &text, &args, &|_| Ok(()))
             }
         }
@@ -746,7 +772,9 @@ impl Interp {
                     // A record takes the result's column structure even when no row came back,
                     // and every field reads as NULL.
                     let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
+                    let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                     let mut vars = self.vars.borrow_mut();
+                    vars[i].ty = ty;
                     vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
                     vars[i].rec_fields = Some(rec_fields);
                     return Ok(());
@@ -900,9 +928,31 @@ impl Interp {
                 "cannot return non-composite value from function returning composite type",
             ));
         }
+        self.retval_fields = if returns_row && t.oid == oids::RECORD { self.returned_variable(e)?.and_then(|i| self.var(i)).and_then(|v| v.rec_fields) } else { None };
         self.retval = Some((v, t));
         self.returned = true;
         Ok(Flow::Return)
+    }
+
+    /// The variable a RETURN or RETURN NEXT names, when its whole operand is one (PG compiles that
+    /// form to a variable reference, not to an expression). A record's field is an expression.
+    fn returned_variable(&self, e: &PlSql) -> Result<Option<usize>> {
+        let toks = tokenize(&e.text)?;
+        let mut parts = Vec::new();
+        for (k, tok) in toks.iter().enumerate() {
+            match k % 2 {
+                0 if tok.is_ident() => parts.push(tok.text.clone()),
+                1 if tok.is_op(".") => {}
+                _ => return Ok(None),
+            }
+        }
+        if toks.len() % 2 == 0 {
+            return Ok(None);
+        }
+        Ok(match self.resolve(&parts) {
+            Some(VarRef::Var(i)) => Some(i),
+            _ => None,
+        })
     }
 
     fn exec_return_next(&mut self, cx: &mut ExecContext, expr: Option<&PlSql>) -> Result<Flow> {
@@ -919,7 +969,10 @@ impl Interp {
             }
             Some(e) => {
                 let (v, t) = self.eval_expr(cx, e, None)?;
-                let v = self.coerce_result(cx, v, t)?;
+                let var = self.returned_variable(e)?;
+                let mismatch = if var.is_some() { "wrong record type supplied in RETURN NEXT" } else { RETURNED_RECORD_MISMATCH };
+                let fields = var.and_then(|i| self.var(i)).and_then(|v| v.rec_fields);
+                let v = self.coerce_result(cx, v, t, fields, mismatch)?;
                 self.ret_rows.push(v);
             }
         }
@@ -934,8 +987,17 @@ impl Interp {
         Datum::Record(self.out_vars.iter().map(|&i| self.var_value(i)).collect())
     }
 
-    /// Coerce a RETURN / RETURN NEXT value to the function's result type.
-    fn coerce_result(&mut self, cx: &mut ExecContext, v: Datum, t: TypeId) -> Result<Datum> {
+    /// Coerce a RETURN / RETURN NEXT value to the function's result type. A row must already have
+    /// the result's column types (PG `convert_tuples_by_position`, 42804 `mismatch`); a scalar is
+    /// assignment-cast. `var_fields` are the columns of the variable the value came from.
+    fn coerce_result(
+        &mut self,
+        cx: &mut ExecContext,
+        v: Datum,
+        t: TypeId,
+        var_fields: Option<Vec<(String, TypeId)>>,
+        mismatch: &str,
+    ) -> Result<Datum> {
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
@@ -943,23 +1005,18 @@ impl Interp {
         if let Some(fields) = plfunc::composite_fields(cx, rt.oid) {
             return match v {
                 Datum::Null => Ok(Datum::Null),
+                Datum::Record(vals) if t.oid == rt.oid && vals.len() == fields.len() => Ok(Datum::Record(vals)),
                 Datum::Record(vals) => {
-                    let src = plfunc::composite_fields(cx, t.oid).or_else(|| super::state::record_fields_of(&Datum::Record(vals.clone()), t));
-                    if vals.len() != fields.len() {
-                        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
-                            .with_detail(format!("Number of returned columns ({}) does not match expected column count ({}).", vals.len(), fields.len())));
-                    }
-                    let mut out = Vec::with_capacity(fields.len());
-                    for (k, (val, (_, ft))) in vals.into_iter().zip(fields.iter()).enumerate() {
-                        let st = src.as_ref().and_then(|s| s.get(k)).map(|s| s.1).unwrap_or(*ft);
-                        out.push(plfunc::coerce_value(cx, val, st, *ft)?);
-                    }
-                    Ok(Datum::Record(out))
+                    let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
+                    super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch).map(Datum::Record)
                 }
                 _ => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
             };
         }
         if rt.oid == oids::RECORD {
+            if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
+                check_record_value(cx, vals, t, desc)?;
+            }
             return Ok(v);
         }
         plfunc::coerce_value(cx, v, t, rt)
@@ -975,7 +1032,7 @@ impl Interp {
                 v.map(|v| (v.name, v.ty)).unwrap_or_else(|| (String::new(), TypeId::UNKNOWN))
             }).collect())
         } else {
-            plfunc::composite_fields(cx, self.ret_type.oid)
+            plfunc::composite_fields(cx, self.ret_type.oid).or_else(|| self.record_desc.clone())
         };
         for row in r.rows {
             match &expect {
@@ -1260,12 +1317,16 @@ impl Interp {
         }
         let (v, t) = self.retval.take().unwrap_or((Datum::Null, TypeId::UNKNOWN));
         let _ = (f, arg_types);
-        match self.coerce_result(cx, v, t) {
+        let fields = self.retval_fields.take();
+        match self.coerce_result(cx, v, t, fields, RETURNED_RECORD_MISMATCH) {
             Ok(v) => Ok(CallOutput::Scalar(v)),
             Err(e) => Err(e.with_context_line(format!("PL/pgSQL function {} while casting return value to function's return type", self.sig))),
         }
     }
 }
+
+/// 42804 for a returned row whose columns are not the result type's.
+const RETURNED_RECORD_MISMATCH: &str = "returned record type does not match expected record type";
 
 enum LoopCtl {
     Break(Flow),
@@ -1315,4 +1376,46 @@ fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
         Some(d) => e.with_detail(d),
         None => e,
     }
+}
+
+/// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
+/// type for type. An anonymous record does not carry its field types, so they are read from the
+/// values; a value that only reads as text may be of any string-like type and is compared only with
+/// types that are never text.
+fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
+    let mismatch = |detail: String| {
+        Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
+            .with_detail(detail))
+    };
+    if vals.len() != desc.len() {
+        return mismatch(format!(
+            "Number of returned columns ({}) does not match expected column count ({}).",
+            vals.len(),
+            desc.len()
+        ));
+    }
+    let named = plfunc::composite_fields(cx, from.oid);
+    let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
+    for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
+        let got = match named.as_ref().and_then(|f| f.get(k)) {
+            Some((_, ty)) => *ty,
+            None if matches!(value, Datum::Null) => continue,
+            None => {
+                let guess = super::state::datum_type(value);
+                if guess == oids::TEXT && !fixed.contains(&to.oid) {
+                    continue;
+                }
+                TypeId::of(guess)
+            }
+        };
+        if got.oid != to.oid {
+            return mismatch(format!(
+                "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
+                plfunc::type_name(cx, got),
+                plfunc::type_name(cx, *to),
+                k + 1
+            ));
+        }
+    }
+    Ok(())
 }

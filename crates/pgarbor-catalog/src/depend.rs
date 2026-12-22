@@ -462,6 +462,12 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
         push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
         push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
     }
+    // A derived foreign key lives and dies with the one it comes from.
+    let derived_fk = c.parent != 0 && c.fk.is_some();
+    if derived_fk {
+        push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
+        push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
+    }
     if c.is_domain_constraint() {
         push(out, me, ObjectAddress::type_(c.domain), DepType::Auto);
         if let Some(e) = &c.check {
@@ -486,7 +492,7 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
             }
         }
         ConstraintKind::ForeignKey => {
-            if let Some(fk) = &c.fk {
+            if let Some(fk) = c.fk.as_ref().filter(|_| !derived_fk) {
                 for k in &fk.ref_columns {
                     push(out, me, ObjectAddress::column(fk.ref_table, *k), DepType::Normal);
                 }

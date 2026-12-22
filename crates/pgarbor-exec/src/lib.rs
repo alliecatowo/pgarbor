@@ -91,6 +91,7 @@ pub mod node_window;
 pub mod perm;
 pub mod plfunc;
 mod rel_locks;
+mod relsize;
 pub mod plpgsql;
 pub mod result;
 pub mod role_password;

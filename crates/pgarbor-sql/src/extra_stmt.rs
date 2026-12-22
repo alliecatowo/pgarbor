@@ -309,7 +309,7 @@ pub enum ExtraStatement {
     Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `CREATE TABLE name [(cols)] AS EXECUTE prepared [(args)] [WITH [NO] DATA]`. `create` is the
     /// CREATE TABLE AS with a placeholder query in place of `execute`.
-    CreateTableAsExecute { create: Box<sqlparser::ast::Statement>, execute: Box<sqlparser::ast::Statement> },
+    CreateTableAsExecute { create: Box<sqlparser::ast::Statement>, execute: Box<sqlparser::ast::Statement>, explain: Option<Box<sqlparser::ast::Statement>> },
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
     /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`. `options` is the

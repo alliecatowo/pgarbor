@@ -102,6 +102,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         ctes: std::mem::take(&mut st.ctes),
         output,
         param_types: ctx.param_types.clone(),
+        view_access: std::mem::take(&mut st.view_access),
         deps,
         catalog_version: ctx.env.snapshot().version(),
     };
@@ -169,7 +170,8 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n.est = est;
         n
     } else {
-        let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
+        let mut est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
+        est.total_cost += cost::projection_cost(&exprs, child_est.rows);
         let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), outs);
         n.est = est;
         n
@@ -364,7 +366,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let mut items = Vec::with_capacity(funcs.len());
             for f in funcs {
                 let expr = subplan::process_sublinks(st, f.expr.clone())?;
-                items.push(FunctionItem { expr, columns: f.columns.clone() });
+                items.push(FunctionItem { expr, columns: f.columns.clone(), names: f.names.clone() });
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
@@ -421,7 +423,8 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         .map(|(i, c)| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, c.ty))
         .collect();
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
-    let est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
+    let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
+    est.total_cost += cost::projection_cost(&child_exprs, child_est.rows);
     let kind = NodeKind::Project(Box::new(ProjectNode { input: child, exprs: child_exprs }));
     let mut node = st.new_node(kind, lp.out.clone());
     // The projection's expressions are the child's (its own level's) terms.

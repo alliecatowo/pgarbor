@@ -12,7 +12,7 @@ use crate::cli::{
     BranchCreateArgs, BranchDeleteArgs, BranchListArgs, BranchPurgeArgs, BranchRenameArgs, BranchRestoreArgs,
     BranchSetDefaultArgs, DbFlag,
 };
-use crate::cmd::branch::{basic, hints, snapshot};
+use crate::cmd::branch::{apply, basic, hints, snapshot};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{self, OpenSpec};
@@ -29,6 +29,7 @@ pub enum BranchOp {
     Restore { name_or_id: String, as_name: Option<String> },
     Purge,
     SetDefault { name: String },
+    Apply { name: String, dry_run: bool },
     SnapshotCreate { branch: String, label: String },
     SnapshotList { branch: String },
     SnapshotDrop { branch: String, label: String },
@@ -55,7 +56,8 @@ pub struct Forwarded {
 }
 
 fn execute(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {
-    dispatch(ctx, db, path, op).map_err(|e| hints::explain_branch_error(e, db))
+    let restoring = matches!(op, BranchOp::Restore { .. });
+    dispatch(ctx, db, path, op).map_err(|e| hints::explain_branch_error(e, db, restoring))
 }
 
 fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResult<Exit> {
@@ -80,6 +82,7 @@ fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResul
         BranchOp::SetDefault { name } => {
             basic::set_default_on(ctx, db, &BranchSetDefaultArgs { name: name.clone(), db: flag() })
         }
+        BranchOp::Apply { name, dry_run } => apply::apply_on(ctx, db, name, *dry_run),
         BranchOp::SnapshotCreate { branch, label } => snapshot::create_on(ctx, db, branch, label),
         BranchOp::SnapshotList { branch } => snapshot::list_on(ctx, db, branch),
         BranchOp::SnapshotDrop { branch, label } => snapshot::drop_snapshot_on(ctx, db, branch, label),

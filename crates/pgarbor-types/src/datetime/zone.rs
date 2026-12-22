@@ -346,6 +346,17 @@ impl Zone {
         self.all_types().any(|t| t.abbrev.eq_ignore_ascii_case(abbrev))
     }
 
+    /// The distinct abbreviations of the zone, in the order its data lists them.
+    pub fn abbrevs(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for t in self.all_types() {
+            if !out.contains(&t.abbrev.as_str()) {
+                out.push(&t.abbrev);
+            }
+        }
+        out
+    }
+
     /// What `abbrev` meant at instant `t`: its latest meaning at or before `t`, else its first one.
     pub fn abbrev_at(&self, abbrev: &str, t: i64) -> Option<&LocalType> {
         let matches = |kind: &&LocalType| kind.abbrev.eq_ignore_ascii_case(abbrev);
@@ -374,6 +385,11 @@ fn position(name: &str) -> Option<usize> {
 /// The canonical spelling of a zone name, matched ASCII case-insensitively.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
     position(name).map(|i| index::ZONES[i].0)
+}
+
+/// The names of all embedded zones.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    index::ZONES.iter().map(|(name, _, _)| *name)
 }
 
 /// The rules of a named zone.

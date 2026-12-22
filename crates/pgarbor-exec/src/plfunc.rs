@@ -12,6 +12,7 @@
 //!   assignment casts (PG `check_sql_fn_retval`); a composite result is built from the row's columns.
 //!   Errors carry the CONTEXT line `SQL function "f" statement N` unless the function is a simple
 //!   single-expression `SELECT` that PG would inline.
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -430,10 +431,18 @@ pub fn type_name(cx: &ExecContext, ty: TypeId) -> String {
 
 /// `name(argtypes)` as PG `format_procedure` prints it (schema-qualified when not visible).
 pub fn signature(cx: &ExecContext, f: &Function) -> String {
-    cx.se
+    let current = cx
+        .se
         .env
         .reg_name(pgarbor_types::context::RegKind::Procedure, f.oid)
-        .unwrap_or_else(|| format!("{}()", f.name))
+        .unwrap_or_else(|| format!("{}()", f.name));
+    // What makes PG compile the function again: a changed definition.
+    let mut version = DefaultHasher::new();
+    (f.oid, &f.name, f.namespace, &f.body).hash(&mut version);
+    for a in &f.args {
+        a.type_oid.hash(&mut version);
+    }
+    cx.se.services.compiled_signature(version.finish(), current)
 }
 
 /// True when the body is a single expression-only SELECT that PG inlines (no CONTEXT line).
@@ -531,8 +540,9 @@ pub fn call_sql_function(
         None if result_type.oid == oids::RECORD => match record_desc {
             // A single composite column is the result row itself.
             Some(desc) if !(col_types.len() == 1 && is_row_type(cx, col_types[0].oid)) => {
-                check_record_columns(cx, f, n, &col_types, &desc)?;
-                Some(desc.into_iter().map(|ty| (String::new(), ty)).collect())
+                let types: Vec<TypeId> = desc.iter().map(|(_, ty)| *ty).collect();
+                check_record_columns(cx, f, n, &col_types, &types)?;
+                Some(desc)
             }
             _ => None,
         },

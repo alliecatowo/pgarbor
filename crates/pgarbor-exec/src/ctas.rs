@@ -61,9 +61,10 @@ const INTERRUPT_EVERY: u64 = 1024;
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
-    // The session swaps in the prepared statement's query; routines have no prepared statements yet.
+    // The session replaces the placeholder query with the prepared statement's before execution.
+    // Statements run from DO blocks and functions cannot reach prepared statements yet.
     if bound.execute.is_some() {
-        return Err(PgError::unimplemented("EXE-06", "CREATE TABLE AS EXECUTE inside a function"));
+        return Err(PgError::unimplemented("SQL-30", "CREATE TABLE AS EXECUTE inside a function or DO block"));
     }
     crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
@@ -105,6 +106,9 @@ pub fn analyze_create_table_as(
     bound: &BoundCreateTableAs,
     plan: &Plan,
 ) -> Result<Option<Vec<NodeActual>>> {
+    if bound.execute.is_some() {
+        return Err(PgError::unimplemented("SQL-30", "CREATE TABLE AS EXECUTE inside a function or DO block"));
+    }
     let spec = &bound.table;
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
     ddl_table::exec_create_table(&mut *cx, spec)?;

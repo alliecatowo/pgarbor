@@ -348,7 +348,13 @@ fn bind_partition_expr(
     let mut refs: Vec<i16> = Vec::new();
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
     let (bound, stored_expr) = stored::bind_ddl_expr(b, e, partition_expr_ctx(), None, table, &mut refs, &names)?;
-    if let ExprKind::Column(c) = &bound.kind {
+    // A collated column is a column key carrying that collation (PG strips top-level CollateExprs).
+    let (mut inner, mut collation) = (&bound, None);
+    while let ExprKind::Collate(c) = &inner.kind {
+        collation = collation.or(Some(c.collation));
+        inner = &c.arg;
+    }
+    if let ExprKind::Column(c) = &inner.kind {
         if let Some(name) = names(c.attnum) {
             return Ok(PartitionKeyItemSpec::column(name));
         }

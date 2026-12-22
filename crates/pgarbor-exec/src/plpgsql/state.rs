@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::plpgsql::{PlOptions, PlTarget, VarConflict};
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::plfunc;
@@ -89,12 +89,20 @@ pub struct Interp {
     pub out_vars: Vec<usize>,
     pub found_var: usize,
     pub ret_type: TypeId,
+    /// The caller's column definition list, for a function returning `record` in FROM.
+    pub record_desc: Option<Vec<(String, TypeId)>>,
     pub retset: bool,
     pub is_procedure: bool,
     pub is_inline: bool,
     /// Transaction control is not allowed (any call that is not a top-level CALL / DO).
     pub atomic: bool,
+    /// Bound statements of the function, looked up on first use.
+    pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
+    /// The query that runs next is a cursor's: note its row positions for `WHERE CURRENT OF`.
+    pub opening_cursor: bool,
     pub retval: Option<(Datum, TypeId)>,
+    /// The columns of the row variable `retval` was read from, when RETURN named one.
+    pub retval_fields: Option<Vec<(String, TypeId)>>,
     pub returned: bool,
     pub ret_rows: Vec<Datum>,
     pub row_count: u64,
@@ -148,11 +156,15 @@ impl Interp {
             out_vars: Vec::new(),
             found_var: 0,
             ret_type: TypeId::of(oids::VOID),
+            record_desc: None,
             retset: false,
             is_procedure: false,
             is_inline: false,
             atomic: true,
+            statements: std::cell::OnceCell::new(),
+            opening_cursor: false,
             retval: None,
+            retval_fields: None,
             returned: false,
             ret_rows: Vec::new(),
             row_count: 0,
@@ -290,11 +302,16 @@ impl Interp {
             if !matches!(value, Datum::Record(_) | Datum::Null) {
                 return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
             }
+            // The shape is that of the value held now, not of the first one.
+            let ty = match &fields {
+                _ if from.oid == oids::RECORD => from,
+                Some(fields) => anon_record::record_type(&cx.se.env, fields.iter().map(|(_, t)| *t))?,
+                None => TypeId::RECORD,
+            };
             let mut vars = self.vars.borrow_mut();
             let v = &mut vars[idx];
             v.value = value;
-            // The shape is that of the value held now, not of the first one.
-            v.ty = if from.oid == oids::RECORD { from } else { TypeId::RECORD };
+            v.ty = ty;
             if fields.is_some() || v.rec_fields.is_none() {
                 v.rec_fields = fields;
             }
