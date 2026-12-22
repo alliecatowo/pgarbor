@@ -129,7 +129,8 @@ fn attach(db: &Database, branch: &str, opts: SessionOptions, expected_role: Opti
 
     // Connection limits (PG counts existing backends; superusers are exempt).
     // PGArbor: a branch is its own server here, so only its sessions count.
-    let open_sessions = engine.sessions().on_branch(&branch_id, None);
+    let mut open_sessions = engine.sessions().on_branch(&branch_id, None);
+    open_sessions.retain(|s| !s.internal);
     if !internal && !role.superuser && role.conn_limit >= 0 {
         let open = open_sessions.iter().filter(|s| s.user == role.name).count();
         if open as i64 >= i64::from(role.conn_limit) {
@@ -160,6 +161,7 @@ fn attach(db: &Database, branch: &str, opts: SessionOptions, expected_role: Opti
         client_addr: opts.client_addr.clone(),
         client_port: opts.client_port,
         cancel_key_len: opts.cancel_key_len,
+        internal,
     };
     let handle = engine.attach_session(&request).map_err(fatal)?;
 

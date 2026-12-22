@@ -2,7 +2,7 @@
 
 mod support;
 
-use pgarbor::{Database, Session};
+use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -116,6 +116,47 @@ fn a_prepared_read_refuses_a_sibling_that_takes_the_name() {
     execute(&mut main, "SELECT pgarbor_rename_branch('dev', 'old')");
     execute(&mut main, "SELECT pgarbor_rename_branch('sibling', 'dev')");
     fails(&mut main, "EXECUTE q", "0A000", "columns of \"\"public\".\"u\"\" on branch \"dev\" changed after the statement was planned");
+}
+
+#[test]
+fn a_branch_reader_takes_no_connection_slot() {
+    use std::time::{Duration, Instant};
+
+    let (db, mut main) = setup();
+    execute(&mut main, "CREATE ROLE limited LOGIN");
+    execute(&mut main, "GRANT SELECT ON t TO limited");
+    execute(&mut main, "SELECT pgarbor_delete_branch('dev')");
+    execute(&mut main, "SELECT pgarbor_create_branch('dev')");
+    let mut dev = session(&db, "dev");
+    let limited = |branch: &str| {
+        db.session(branch, SessionOptions { user: "limited".into(), ..SessionOptions::default() })
+    };
+    // With the reader: one session of the role on 'dev', and two in the database.
+    for (limit, unlimit) in [
+        ("ALTER ROLE limited CONNECTION LIMIT 1", "ALTER ROLE limited CONNECTION LIMIT -1"),
+        ("ALTER DATABASE postgres CONNECTION LIMIT 2", "ALTER DATABASE postgres CONNECTION LIMIT -1"),
+    ] {
+        execute(&mut dev, limit);
+        execute(&mut dev, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+        let thread_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let opts = SessionOptions { user: "limited".into(), ..SessionOptions::default() };
+            let mut caller = thread_db.session("main", opts).expect("caller");
+            rows(&mut caller, "SELECT count(*) FROM pgarbor_table_at('dev', 't')")
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !db.engine().sessions().all().iter().any(|s| {
+            s.internal && s.activity().wait.is_some_and(|w| w.event_type == "Lock")
+        }) {
+            assert!(Instant::now() < deadline, "internal reader must block on the table lock");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let login = limited("dev").map(drop);
+        execute(&mut dev, "COMMIT");
+        assert_eq!(worker.join().expect("reader finished"), vec![vec![Datum::Int8(2)]]);
+        login.expect(limit);
+        execute(&mut dev, unlimit);
+    }
 }
 
 #[test]
