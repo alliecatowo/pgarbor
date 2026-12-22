@@ -44,6 +44,8 @@ pub enum DefVal {
 pub struct DefItem {
     pub name: String,
     pub value: Option<DefVal>,
+    /// Position of the option in the statement.
+    pub pos: Option<u32>,
 }
 
 /// A routine reference with an optional argument type list.
@@ -126,6 +128,7 @@ pub enum ExtObjRef {
     OpFamily { name: QName, method: String },
     Cast { source: TypeName, target: TypeName },
     Conversion(QName),
+    EventTrigger(String),
     Collation(QName),
     Extension(String),
     Language(String),
@@ -141,6 +144,10 @@ pub enum ExtDdl {
     AlterTsConfig { name: QName, action: AlterExt },
     MapTsConfig { name: QName, tokens: Vec<String>, action: TsMapping },
     DropTsConfig { names: Vec<QName>, if_exists: bool, cascade: bool },
+    CreateTsDictionary { name: QName, defs: Vec<(String, Option<TsArg>)> },
+    AlterTsDictionaryOptions { name: QName, defs: Vec<(String, Option<TsArg>)> },
+    AlterTsDictionary { name: QName, action: AlterExt },
+    DropTsDictionaries { names: Vec<QName>, if_exists: bool, cascade: bool },
     CreateOperator { name: QName, defs: Vec<DefItem> },
     AlterOperatorSet { op: OperRef, defs: Vec<DefItem> },
     AlterOperatorOwner { op: OperRef, owner: Oid },
@@ -165,6 +172,9 @@ pub enum ExtDdl {
     AlterOpClass { name: QName, method: String, action: AlterExt },
     DropOpClasses { if_exists: bool, names: Vec<QName>, method: String, cascade: bool },
 
+    CreateEventTrigger { name: String, event: String, filters: Vec<(String, Vec<String>)>, function: QName },
+    AlterEventTrigger { name: String, enabled: Option<u8>, action: Option<AlterExt> },
+    DropEventTriggers { if_exists: bool, names: Vec<String>, cascade: bool },
     CreateCast { source: TypeName, target: TypeName, func: Option<FuncRef>, inout: bool, context: u8 },
     DropCast { if_exists: bool, source: TypeName, target: TypeName, cascade: bool },
 
@@ -205,6 +215,20 @@ pub enum ExtDdl {
     Comment { object: ExtObjRef, text: Option<String> },
     /// SECURITY LABEL up to the provider lookup, which fails before the object is resolved.
     SecurityLabel { provider: Option<String> },
+
+    CreateType { name: QName, definition: TypeDefinition },
+    AlterTypeSet { ty: Oid, defs: Vec<DefItem> },
+}
+
+/// The forms of CREATE TYPE that define a type by options.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeDefinition {
+    /// `CREATE TYPE name`.
+    Shell,
+    /// `CREATE TYPE name (option = value, ...)`.
+    Base(Vec<DefItem>),
+    /// `CREATE TYPE name AS RANGE (option = value, ...)`.
+    Range(Vec<DefItem>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +236,14 @@ pub enum TsOptionValue {
     Name(QName),
     Missing,
     Invalid,
+}
+
+/// The value of a dictionary definition element.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsArg {
+    Name(QName),
+    Text(String),
+    Number(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,8 +259,13 @@ impl ExtDdl {
         use ExtDdl::*;
         match self {
             CreateTsConfig { .. } => "CREATE TEXT SEARCH CONFIGURATION",
+            CreateType { .. } => "CREATE TYPE",
+            AlterTypeSet { .. } => "ALTER TYPE",
             AlterTsConfig { .. } | MapTsConfig { .. } => "ALTER TEXT SEARCH CONFIGURATION",
             DropTsConfig { .. } => "DROP TEXT SEARCH CONFIGURATION",
+            CreateTsDictionary { .. } => "CREATE TEXT SEARCH DICTIONARY",
+            AlterTsDictionaryOptions { .. } | AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
+            DropTsDictionaries { .. } => "DROP TEXT SEARCH DICTIONARY",
             CreateOperator { .. } => "CREATE OPERATOR",
             AlterOperatorSet { .. } | AlterOperatorOwner { .. } | AlterOperatorSchema { .. } => "ALTER OPERATOR",
             DropOperators { .. } => "DROP OPERATOR",
@@ -239,6 +276,9 @@ impl ExtDdl {
             CreateOpClass { .. } => "CREATE OPERATOR CLASS",
             AlterOpClass { .. } => "ALTER OPERATOR CLASS",
             DropOpClasses { .. } => "DROP OPERATOR CLASS",
+            CreateEventTrigger { .. } => "CREATE EVENT TRIGGER",
+            AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
+            DropEventTriggers { .. } => "DROP EVENT TRIGGER",
             CreateCast { .. } => "CREATE CAST",
             DropCast { .. } => "DROP CAST",
             CreateConversion { .. } => "CREATE CONVERSION",

@@ -91,7 +91,7 @@ pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datu
     let path = path_of(&path)?;
     let vars = passing(ex, &e.passing, row)?;
     check_exists_type(ex, e)?;
-    apply(ex, e, ty, &context, &path, &vars, row)
+    apply(ex, e, &context, &path, &vars, row)
 }
 
 /// An `EXISTS` column of a type other than boolean or integer must be able to hold the `ON ERROR`
@@ -120,7 +120,6 @@ fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr) -> Result<()> {
 fn apply(
     ex: &mut Executor,
     e: &SqlJsonExpr,
-    ty: TypeId,
     context: &Jsonb,
     path: &JsonPath,
     vars: &Passing,
@@ -376,7 +375,7 @@ fn level_rows(
                 let path = eval(ex, &expr.path, row)?;
                 let path = path_of(&path)?;
                 check_exists_type(ex, expr)?;
-                own[at] = apply(ex, expr, *ty, item, &path, vars, row)?;
+                own[at] = apply(ex, expr, item, &path, vars, row)?;
                 at += 1;
             }
             JsonTableColumn::Nested(n) => {

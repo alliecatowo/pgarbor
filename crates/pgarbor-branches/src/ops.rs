@@ -12,7 +12,9 @@ use crate::error;
 use crate::keys;
 use crate::name;
 use crate::options::{BranchRef, CreateOptions, CreateSource, DeleteOptions, PurgeFilter};
-use crate::record::{BranchRecord, BranchState, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH};
+use crate::record::{
+    BranchRecord, BranchState, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
+};
 use pgarbor_common::{BranchId, CommitSeq, KvWrite, Oid, PageId, PgError, Result, SqlState};
 
 // CONTRACT
@@ -87,6 +89,8 @@ pub fn initialize(
 /// Record = `BranchRecord::new_active(id, name, Some(parent), root, ctx.commit_seq, ctx.now_unix_ms)`
 /// (`created_at_seq == head_seq == ctx.commit_seq`); `id = opts.id.unwrap_or_else(new_branch_id)`
 /// (an existing `B`+id → 42710 `branch with id <id> already exists`). Writes `B` and `N`.
+/// `fork` = the same roots, so the starting state outlives the branch's first commit. Inherited
+/// snapshots carry no fork point: resetting to one forks from it (`history::reset`).
 /// The default branch is unchanged.
 #[allow(unused_variables)]
 pub fn create(
@@ -121,6 +125,12 @@ pub fn create(
     }
     let mut rec = BranchRecord::new_active(id, name, Some(src.id), data_root, ctx.commit_seq, ctx.now_unix_ms);
     rec.extra_databases = src.extra_databases.clone();
+    rec.fork = Some(ForkPoint {
+        source: src.id,
+        seq: ctx.commit_seq,
+        unix_ms: ctx.now_unix_ms,
+        base: ForkBase::Retained { root: data_root, databases: src.extra_databases.clone() },
+    });
     if opts.copy_snapshots {
         if src.snapshots.len() > MAX_SNAPSHOTS_PER_BRANCH {
             return Err(error::too_many_snapshots(name, MAX_SNAPSHOTS_PER_BRANCH));
@@ -128,7 +138,7 @@ pub fn create(
         rec.snapshots = src
             .snapshots
             .iter()
-            .map(|s| NamedSnapshot { kind: SnapshotKind::Inherited, ..s.clone() })
+            .map(|s| NamedSnapshot { kind: SnapshotKind::Inherited, fork: None, ..s.clone() })
             .collect();
     }
     precheck(&rec)?;
@@ -165,7 +175,7 @@ pub fn rename(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, new_name: 
 /// `Mdefault_branch` key is removed. Then: remove `N`+name; record.state = Deleted,
 /// `deleted_at_seq = ctx.commit_seq`, `deleted_unix_ms = ctx.now_unix_ms`, `generation += 1`,
 /// `updated_unix_ms = now`; if `opts.retain` → `roots_retained = true` (roots kept, restorable);
-/// else `roots_retained = false`, `data_root = NONE`, `snapshots` and `extra_databases` cleared.
+/// else `roots_retained = false`, `data_root = NONE`, `snapshots`, `extra_databases` and `fork` cleared.
 /// Returns the tombstone. Active-session checks are pgarbor-core's job (Engine::delete_branch).
 ///
 /// Reclaim is deferred: pages become unreachable only once no record references them, and are
@@ -191,6 +201,7 @@ pub fn delete(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, opts: &Del
         rec.data_root = PageId::NONE;
         rec.snapshots.clear();
         rec.extra_databases.clear();
+        rec.fork = None;
     }
     precheck(&rec)?;
     directory::remove_name(dir, &name)?;
@@ -282,7 +293,8 @@ pub fn set_default(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef) -> Re
 /// `error::branch_generation_mismatch(name)`; `set_database_root(db_oid, new_root)` false →
 /// 3D000 `database with OID <oid> does not exist in branch "<name>"`. Then `head_seq =
 /// ctx.commit_seq`, `updated_unix_ms = now`, store. Generation is NOT bumped (ordinary commits
-/// never invalidate other transactions' snapshots).
+/// never invalidate other transactions' snapshots). The first commit to a branch of an older file
+/// stores the fork point its old root still represents (`BranchRecord::known_fork`).
 #[allow(unused_variables)]
 pub fn advance_head(
     dir: &mut dyn KvWrite,
@@ -299,6 +311,7 @@ pub fn advance_head(
     if rec.generation != expected_generation {
         return Err(error::branch_generation_mismatch(&rec.name));
     }
+    rec.fork = rec.known_fork();
     if !rec.set_database_root(db_oid, new_root) {
         return Err(PgError::new(
             SqlState::INVALID_CATALOG_NAME,
@@ -310,6 +323,45 @@ pub fn advance_head(
     precheck(&rec)?;
     directory::store_record(dir, &rec)?;
     Ok(rec)
+}
+
+/// Outcome of [`release_fork`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ForkRelease {
+    pub branch: BranchRecord,
+    /// False when the fork point (and those of the snapshots) had been released before.
+    pub released: bool,
+}
+
+/// Give up the retained fork point of an active branch and of its snapshots, so that the pages only
+/// they hold are reclaimed by the next compaction. Afterwards changes since the fork can no longer be
+/// listed, until the branch is reset to its parent or another branch. Data and generation are
+/// unchanged, so open sessions are not affected. Releasing twice changes nothing.
+/// Errors: `error::no_fork_point`, `error::fork_not_recorded`.
+pub fn release_fork(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef) -> Result<ForkRelease> {
+    let mut rec = directory::resolve(&*dir, branch)?;
+    match rec.fork_status() {
+        ForkStatus::NoParent => return Err(error::no_fork_point(&rec.name)),
+        // A snapshot can still know a fork point that the branch itself does not.
+        ForkStatus::NotRecorded if rec.snapshots.iter().all(|s| s.fork.is_none()) => {
+            return Err(error::fork_not_recorded(&rec.name))
+        }
+        ForkStatus::NotRecorded => {}
+        ForkStatus::Recorded(f) => rec.fork = Some(f),
+    }
+    let mut released = false;
+    for f in rec.fork.iter_mut().chain(rec.snapshots.iter_mut().filter_map(|s| s.fork.as_mut())) {
+        if f.is_retained() {
+            f.base = ForkBase::Released { released_unix_ms: ctx.now_unix_ms };
+            released = true;
+        }
+    }
+    if released {
+        rec.updated_unix_ms = ctx.now_unix_ms;
+        precheck(&rec)?;
+        directory::store_record(dir, &rec)?;
+    }
+    Ok(ForkRelease { branch: rec, released })
 }
 
 /// Re-exported for callers building error messages.

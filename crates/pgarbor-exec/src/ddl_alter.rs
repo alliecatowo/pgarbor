@@ -71,6 +71,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         }
         AlterAction::RelationOwner { rel, new_owner, keyword: _ } => {
             let (rel, new_owner) = (*rel, *new_owner);
+            crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), rel, "ALTER TABLE")?;
             run_plain(cx, |d| d.alter_relation_owner(rel, new_owner))?;
         }
         AlterAction::IndexOptions { index, set, reset } => {

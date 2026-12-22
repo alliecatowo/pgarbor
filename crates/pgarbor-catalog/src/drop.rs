@@ -559,13 +559,15 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::TsDictionary
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp
                 | ObjClass::AmProc
                 | ObjClass::Language
                 | ObjClass::Transform
-                | ObjClass::Conversion => self.drop_ext_object(a)?,
+                | ObjClass::Conversion
+                | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     true

@@ -249,6 +249,9 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_opt(&mut n.one_time_filter, f)?;
         }
         NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                f(e)?;
+            }
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {

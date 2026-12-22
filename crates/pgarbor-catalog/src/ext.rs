@@ -490,6 +490,18 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// Event triggers, in the order they fire (by name).
+    pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
+        let mut triggers: Vec<_> = self
+            .ext_objects()
+            .filter_map(|e| match e {
+                ExtObject::EventTrigger(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        triggers.into_iter()
+    }
     pub fn user_casts(&self) -> impl Iterator<Item = &CastDef> {
         self.ext_objects().filter_map(|e| match e {
             ExtObject::Cast(c) => Some(c),
@@ -798,6 +810,15 @@ impl CatalogEnv {
             return builtin_opfamilies().into_iter().find(|f| f.oid == oid);
         }
         None
+    }
+
+    /// C symbol of a function compiled into the server: a builtin, or a user function in
+    /// `LANGUAGE internal`.
+    pub fn internal_symbol(&self, func: Oid) -> Option<&str> {
+        if let Some(p) = pgarbor_types::catalog_data::builtin_proc(func) {
+            return (p.lang == builtin::LANG_INTERNAL).then_some(p.prosrc);
+        }
+        self.snapshot().function(func).filter(|f| f.language == builtin::LANG_INTERNAL).map(|f| f.body.as_str())
     }
 
     pub fn opclass_info(&self, oid: Oid) -> Option<OpClassInfo> {
@@ -1190,6 +1211,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             }
             None => None,
         },
+        ObjClass::EventTrigger => {
+            env.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| format!("event trigger {}", t.name))
+        }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
@@ -1200,7 +1224,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(e) => Some(format!("extension {}", e.name)),
             None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
         },
-        ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|c| format!("text search configuration {}", c.name)),
+        ObjClass::TsConfig => match env.ts_config_by_oid(oid) {
+            Some(c) => Some(format!("text search configuration {}", env.ts_display_name(c.namespace, &c.name, env.ts_config_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsDictionary => match env.ts_dict_by_oid(oid) {
+            Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
+            None => None,
+        },
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::Transform => match env.snapshot().transform(oid) {
             Some(t) => Some(format!(
@@ -1225,10 +1256,12 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::AmOp => env.amop_row(oid).map(|_| "operator of access method"),
         ObjClass::AmProc => env.amproc_row(oid).map(|_| "function of access method"),
         ObjClass::Conversion => env.conversion_info(oid).map(|_| "conversion"),
+        ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
+        ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         _ => return None,
@@ -1255,6 +1288,10 @@ impl CatalogEnv {
             ObjClass::Conversion => self.conversion_info(oid).map(|c| (c.owner, "conversion", c.name)),
             ObjClass::Collation => self.collation_info(oid).map(|c| (c.owner, "collation", c.name)),
             ObjClass::TsConfig => self.ts_config_by_oid(oid).map(|c| (c.owner, "text search configuration", c.name)),
+            ObjClass::EventTrigger => {
+                self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
+            }
+            ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),

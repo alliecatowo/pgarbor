@@ -15,7 +15,7 @@
 //!      wins, PG semantics); `dml_update::update_one` (policy from [`epq_policy`]); `Some(new)` => count + keep
 //!      `new` (+ the input's extra FROM columns for RETURNING).
 //!    * `Delete`: same with `dml_delete::delete_one`; the kept image is the deleted row.
-//! 4. After the last row: `fk::run_pending(ex)` (end-of-statement foreign-key checks); then, if
+//! 4. After the last row (AFTER events, foreign-key checks among them, fire later: `crate::after`), if
 //!    `returning` is non-empty, evaluate the RETURNING expressions for every kept row over the
 //!    RETURNING INPUT ROW = `kept image (ncols) ++ input[returning_extra_from..]` (see plan.rs) and
 //!    queue the result rows; `rows_affected` = number of rows inserted/updated/deleted (rows skipped by
@@ -54,7 +54,6 @@ use crate::dml_insert;
 use crate::dml_update::{self, EpqPolicy};
 use crate::error;
 use crate::eval;
-use crate::fk;
 use crate::perm;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::tabledesc::table_desc;
@@ -69,6 +68,7 @@ struct ModifyTableOp {
     update: Option<UpdateSpec>,
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<u32>,
+    returning_versions: bool,
     merge: Option<MergeSpec>,
     policy: EpqPolicy,
     /// The first `next` call has run the whole statement.
@@ -151,6 +151,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         update: n.update.clone(),
         returning: n.returning.clone(),
         returning_extra_from: n.returning_extra_from,
+        returning_versions: n.returning_versions,
         merge: n.merge.clone(),
         policy,
         started: false,
@@ -160,8 +161,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 }
 
 impl ModifyTableOp {
-    /// Lock the target, drain the input, apply every row, run the end-of-statement FK checks and
-    /// evaluate RETURNING into `queue` (module docs, steps 1-4).
+    /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     fn run(&mut self, ex: &mut Executor) -> Result<()> {
         let oid = self.target.table.oid;
         let locked = ex.txn().lock_relation(oid, LockMode::RowExclusive, WaitPolicy::Block)?;
@@ -199,8 +199,14 @@ impl ModifyTableOp {
                     {
                         count += 1;
                         if want_returning {
+                            let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
                             r.push(Datum::Oid(inserted.table));
+                            if self.returning_versions {
+                                let old = inserted.old.as_deref().map(|row| (row, inserted.table));
+                                push_version(&mut r, old, td.ncols());
+                                push_version(&mut r, Some((&image, inserted.table)), td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -223,17 +229,22 @@ impl ModifyTableOp {
                     }
                     let updated = if member == oid {
                         dml_update::update_one(ex, &td, &self.target, spec, &self.policy, input_row, rowid)?
-                            .map(|r| (oid, r))
+                            .map(|(old, new)| (oid, old, oid, new))
                     } else {
                         crate::dml_inherit::update_member(ex, &td, &self.target, spec, input_row, member, rowid)?
                     };
-                    if let Some((stored_in, new_row)) = updated
+                    if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
                         count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
+                            let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
                             let mut r = returning_input(new_row, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
+                            if self.returning_versions {
+                                push_version(&mut r, Some((&old_row, was_in)), td.ncols());
+                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -258,8 +269,13 @@ impl ModifyTableOp {
                         count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
+                            let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
                             let mut r = returning_input(deleted, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
+                            if self.returning_versions {
+                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
+                                push_version(&mut r, None, td.ncols());
+                            }
                             kept.push(r);
                         }
                     }
@@ -272,8 +288,6 @@ impl ModifyTableOp {
             count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
         }
 
-        // End-of-statement foreign-key checks run before any RETURNING row is released.
-        fk::run_pending(ex)?;
         for row in &kept {
             ex.tick(&mut ticks)?;
             let out = eval::eval_exprs(ex, &self.returning, row)?;
@@ -288,8 +302,6 @@ impl RowSource for ModifyTableOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.started {
             self.started = true;
-            // A failing statement must not leave its deferred FK checks behind.
-            let mark = ex.cx.stmt.pending_fk.len();
             let pushed = !self.target.wco.is_empty();
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
@@ -298,10 +310,7 @@ impl RowSource for ModifyTableOp {
             if pushed {
                 ex.cx.stmt.wco.pop();
             }
-            if let Err(e) = result {
-                ex.cx.stmt.pending_fk.truncate(mark);
-                return Err(e);
-            }
+            result?;
         }
         Ok(self.queue.pop_front())
     }
@@ -346,12 +355,15 @@ fn run_merge(
     let mut count: u64 = 0;
     let nulls = vec![Datum::Null; ncols];
     let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str| -> Row {
-        let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 1);
+        let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 3);
         r.extend_from_slice(image);
         r.extend_from_slice(old);
         r.extend_from_slice(new);
         r.extend_from_slice(input);
         r.push(Datum::Text(action.to_string()));
+        for absent in [action == "INSERT", action == "DELETE"] {
+            r.push(if absent { Datum::Null } else { Datum::Oid(td.oid) });
+        }
         r
     };
     for input_row in input_rows {
@@ -383,7 +395,7 @@ fn run_merge(
                         .iter()
                         .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
                         .collect();
-                    if let Some(new_row) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
+                    if let Some((_, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
                         count += 1;
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
@@ -432,6 +444,17 @@ fn rowid_of(input: &[Datum], slot: Option<u32>) -> Result<Option<u64>> {
         Some(Datum::Null) => Ok(None),
         Some(_) => Err(PgError::internal("ModifyTable: rowid slot is not int8")),
         None => Err(PgError::internal("ModifyTable: rowid slot out of range")),
+    }
+}
+
+/// Append one row version and its relation OID to the RETURNING input row, or NULLs when there is none.
+fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_common::Oid)>, ncols: usize) {
+    match version {
+        Some((row, table)) => {
+            out.extend_from_slice(row);
+            out.push(Datum::Oid(table));
+        }
+        None => out.resize(out.len() + ncols + 1, Datum::Null),
     }
 }
 
@@ -520,7 +543,7 @@ mod tests {
             col_types: vec![TypeId::of(23)],
         };
         let out = vec![OutCol { name: "a".to_string(), ty: TypeId::of(23) }];
-        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true] }), out)
+        PlanNode::new(NodeKind::SeqScan(SeqScan { table, filter, with_rowid, needed: vec![true], sample: None }), out)
     }
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {

@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, SelectItem, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -57,13 +57,13 @@ use super::context::{Binder, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
+use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
-use super::target::bind_target_list;
 use super::target_table::{open_target_table, DmlKind};
-use crate::diag::{self, ExprClause};
+use crate::diag;
 use crate::ir::{
     AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, ExprKind,
-    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable,
+    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetTable,
 };
 
 /// SQLSTATE 428C9 `generated_always` (PG `ERRCODE_GENERATED_ALWAYS`).
@@ -174,33 +174,6 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
     Ok(out)
 }
 
-/// Bind a RETURNING list in the current (DML) scope.
-pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>) -> Result<Vec<TargetEntry>> {
-    let items = match items {
-        Some(items) => items,
-        None => return Ok(Vec::new()),
-    };
-    let srf_before = b.scope()?.has_target_srfs;
-    let entries = bind_target_list(b, items, ExprCtx::returning(), false).map_err(returning_old_new)?;
-    if !srf_before && b.scope()?.has_target_srfs {
-        return Err(diag::srf_not_allowed(ExprClause::Other("RETURNING"), None));
-    }
-    Ok(entries)
-}
-
-/// PG 18 RETURNING may name the OLD and NEW row versions, which this binder does not provide yet
-/// (no such range entries). Their missing-FROM-entry error becomes a leased 0A000 instead.
-fn returning_old_new(e: PgError) -> PgError {
-    let named = e.sqlstate == SqlState::UNDEFINED_TABLE
-        && (e.message == "missing FROM-clause entry for table \"old\""
-            || e.message == "missing FROM-clause entry for table \"new\"");
-    if named {
-        PgError::unimplemented("SQL-28", "RETURNING OLD and NEW row references")
-    } else {
-        e
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Statement bodies (run with the DML scope already pushed; the caller pops it)
 // ---------------------------------------------------------------------------------------------
@@ -218,9 +191,11 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,
     };
-    let returning = bind_returning(b, u.returning.as_deref())?;
+    let returning = bind_returning(b, u.returning.as_deref(), target_rt)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
-    let mut upd = BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning };
+    let BoundReturning { items: returning, old_rt, new_rt } = returning;
+    let mut upd =
+        BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
@@ -242,9 +217,10 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,
     };
-    let returning = bind_returning(b, d.returning.as_deref())?;
+    let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
-    let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning };
+    let BoundReturning { items: returning, old_rt, new_rt } = returning;
+    let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {

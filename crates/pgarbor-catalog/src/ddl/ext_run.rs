@@ -13,9 +13,19 @@ impl<'a> CatalogTxn<'a> {
         use ExtDdl::*;
         match stmt {
             CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
+            CreateType { name, definition } => match definition {
+                TypeDefinition::Shell => self.create_shell_type(name).map(|_| ()),
+                TypeDefinition::Base(defs) => self.create_base_type(name, defs).map(|_| ()),
+                TypeDefinition::Range(defs) => self.create_range_type(name, defs).map(|_| ()),
+            },
+            AlterTypeSet { ty, defs } => self.alter_base_type(*ty, defs),
             AlterTsConfig { name, action } => self.alter_ts_config(name, action),
             MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
             DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
+            CreateTsDictionary { name, defs } => self.create_ts_dict(name, defs),
+            AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
+            AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
+            DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
             CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
             AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
             AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),
@@ -44,6 +54,11 @@ impl<'a> CatalogTxn<'a> {
             DropOpClasses { if_exists, names, method, cascade } => {
                 self.drop_opclasses(false, *if_exists, names, method, *cascade)
             }
+            CreateEventTrigger { name, event, filters, function } => {
+                self.create_event_trigger(name, event, filters, function)
+            }
+            AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
+            DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
             CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
@@ -202,6 +217,11 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                 )),
             }
         }
+        ExtObjRef::EventTrigger(name) => match env.snapshot().event_triggers().find(|t| &t.name == name) {
+            Some(t) => Ok(Some(ObjectAddress::new(ObjClass::EventTrigger, t.oid))),
+            None if missing_ok => Ok(None),
+            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("event trigger \"{name}\" does not exist"))),
+        },
         ExtObjRef::Conversion(name) => match env.lookup_conversion(name.schema.as_deref(), &name.name)? {
             Some(o) => Ok(Some(ObjectAddress::new(ObjClass::Conversion, o))),
             None if missing_ok => Ok(None),

@@ -81,6 +81,15 @@ pub fn execute_with_channel(
     cx: &mut ExecContext,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    crate::event_trigger::around(cx, stmt, |cx| dispatch(stmt, plan, cx, chan))
+}
+
+fn dispatch(
+    stmt: &BoundStatement,
+    plan: Option<&Plan>,
+    cx: &mut ExecContext,
+    chan: &mut dyn CopyChannel,
+) -> Result<ExecResult> {
     use BoundStatement as S;
     match stmt {
         S::Empty => Ok(ExecResult::Empty),
@@ -129,6 +138,10 @@ pub fn execute_with_channel(
         }
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
+        S::SetConstraints(set) => {
+            crate::after::set_constraints(cx, set)?;
+            Ok(ExecResult::Command { tag: stmt.tag() })
+        }
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),
         S::Rule(r) => crate::ddl_rewrite::exec_rule(cx, r),
         S::Rewritten(r) => crate::rewritten::execute(cx, r),

@@ -1,58 +1,40 @@
 //! Foreign-key enforcement (lease EXE-32, sonnet): PostgreSQL's RI triggers
 //! (`utils/adt/ri_triggers.c`) re-implemented as direct index probes.
 //!
-//! ## Hooks (called by `dml_insert`, `dml_update`, `dml_delete` AFTER the row and its index entries are written)
-//! * [`after_insert`]: new row in the referencing table -> queue a [`PendingFkCheck::Child`] per FK in
-//!   `td.fks_out` whose columns are all non-NULL (MATCH SIMPLE: any NULL skips the check; MATCH FULL:
-//!   all-NULL skips, a mix of NULL and non-NULL fails immediately with 23503 `insert or update on
-//!   table "c" violates foreign key constraint "fk"` DETAIL `MATCH FULL does not allow mixing of null
-//!   and nonnull key values.`).
-//! * [`after_update`]: referencing side: queue Child checks only for FKs whose referencing columns
-//!   CHANGED (identical key values need no check). Referenced side: for every FK in `td.fks_in` whose
-//!   referenced columns changed (compare with `compare::not_distinct` on the key columns), run the
-//!   ON UPDATE action for the old key.
-//! * [`after_delete`]: referenced side: for every FK in `td.fks_in`, run the ON DELETE action for the
-//!   old row's key (skip when any key column is NULL).
+//! ## Events
+//! A row change only queues events ([`queue_events`], called through `after::queue_row_events` when the
+//! row and its index entries are written); `crate::after` fires them at the end of the query, or at
+//! COMMIT for a deferred constraint. Referenced side first, then referencing side, by constraint OID.
+//! * Referencing side ([`fire_check`]): queued when a row with a new key is stored. MATCH SIMPLE: any
+//!   NULL skips the check; MATCH FULL: all NULL skips, a mix fails with 23503 DETAIL `MATCH FULL does not
+//!   allow mixing of null and nonnull key values.`. The row is read again when the event fires: a row
+//!   that is gone by then needs no parent, a row updated since is checked with its latest key. Looks up
+//!   the referenced key in the unique index `fk.ref_index` (values cast to the referenced column types),
+//!   locks that row `ForKeyShare` and requires its latest version to have the key (a concurrent
+//!   committed DELETE of the parent is a violation).
+//! * Referenced side ([`fire_action`]): queued when a row with a non-NULL key is deleted or its key
+//!   changes. NULL keys are referenced by nothing.
 //!
-//! ## Actions on the referenced side (`apply_parent_action`)
-//! Find the referencing rows: probe an index of the FK table whose leading key columns are exactly
-//! `fk.cols` (any btree index of `fks_in`'s table; encode the key with the FK-column types), else
-//! sequentially scan the FK table comparing `fk.cols` with the OLD key (`sql_eq`, cast to a common type
-//! when the FK column type differs from the referenced column type: use
-//! `eval_cast::cast_value` assignment/implicit casts from the referenced column type to the
-//! FK column type; if no cast exists the FK could not have been created).
-//! * `NO ACTION`: queue [`PendingFkCheck::ParentGone`] (checked at statement end: if a row with the old
-//!   key exists in the referenced table again, e.g. after `UPDATE p SET id = id + 1`, nothing is
-//!   wrong; else if referencing rows exist raise [`crate::error::fk_still_referenced`]).
-//! * `RESTRICT`: same check but IMMEDIATELY (not queued) and ignoring re-insertion.
-//! * `CASCADE` delete: delete each referencing row through `dml_delete::apply_delete` (which recurses
-//!   into its own `fks_in`); `CASCADE` update: update the FK columns of each referencing row to the new
-//!   referenced values through `dml_update::apply_update`.
+//! ## Actions on the referenced side
+//! The referencing rows are found through an index of the FK table whose leading key columns are exactly
+//! `fk.cols`, else by a scan comparing `fk.cols` with the old key cast to the FK column types.
+//! * `NO ACTION`: nothing is wrong when some row has the old key again (`UPDATE p SET id = id + 1`) or no
+//!   referencing row is left, else [`crate::error::fk_still_referenced`]. The only action that can be
+//!   deferred.
+//! * `RESTRICT`: the same without looking for a new row with the old key.
+//! * `CASCADE` delete: every referencing row goes through `dml_delete::apply_delete`; `CASCADE` update:
+//!   its FK columns get the new referenced values through `dml_update::apply_update`. The events those
+//!   changes cause join the queue being fired, so a chain of any length needs no recursion.
 //! * `SET NULL` / `SET DEFAULT`: update the FK columns (`delete_set_columns` if non-empty for ON
-//!   DELETE) of each referencing row to NULL / the column default (`TableDesc` default exprs via
-//!   the `tabledesc::bind_stored_text` of the column default, evaluated with `eval`); a NOT NULL FK
-//!   column then fails with 23502 as usual. `SET DEFAULT` then queues a `ParentGone` recheck for the
-//!   old key (PG `ri_set` -> NO ACTION): if the default still equals the vanished key, 23503 fires.
-//! * Recursion depth is bounded by 1000 nested cascade levels (54001 `stack depth limit exceeded`).
+//!   DELETE) of each referencing row to NULL / the column default; a NOT NULL FK column then fails with
+//!   23502 as usual. `SET DEFAULT` runs the NO ACTION check afterwards (PG `ri_set`): if the default is
+//!   still the vanished key, 23503 fires.
 //! Row locks: every referencing row is changed through `rowstore::lock_row` first (EvalPlanQual not
 //! needed: a concurrently deleted row is simply skipped).
-//!
-//! ## End-of-statement checks (`run_pending`)
-//! Called by `modify` after all rows were applied, before RETURNING rows are released.
-//! * `Child { fk, key }` (key values in the FK table's column types): look up the referenced key in
-//!   the unique index `fk.ref_index` of the referenced table (cast the values to the referenced column
-//!   types first; encode with the index `key_cols`; entry key `[ref_index][enc]` exists?), then take
-//!   `ExecTxn::lock_and_read_latest(heap row key, ForKeyShare)` on the parent row and require the
-//!   latest value to exist (a concurrent committed DELETE of the parent => violation). Missing =>
-//!   [`crate::error::fk_missing_parent`] with `key_description` of the FK column names/values.
-//! * `ParentGone { fk, old_key }`: see NO ACTION above.
-//! Deferrable constraints are treated as immediate-at-end-of-statement in v1 (known gap: INITIALLY
-//! DEFERRED is not honored until COMMIT; `SET CONSTRAINTS` is a no-op).
 //!
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
-use std::cell::Cell;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, StoredExpr};
@@ -65,6 +47,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::after::AfterEvent;
 use crate::dml_delete::apply_delete;
 use crate::dml_update::apply_update;
 use crate::error::{fk_missing_parent, fk_still_referenced, key_description, row_lock_not_available};
@@ -75,107 +58,81 @@ use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{bind_stored_text, columns_to_input_refs, table_desc, FkDesc, IndexDesc, TableDesc};
 
-/// A check postponed to the end of the statement (module docs).
-// CONTRACT
-#[derive(Clone, Debug)]
-pub enum PendingFkCheck {
-    /// The referencing row with these FK-column values must have a parent.
-    Child { fk: Oid, key: Vec<Datum> },
-    /// The referenced key `old_key` disappeared (or changed): no referencing row may remain.
-    ParentGone { fk: Oid, old_key: Vec<Datum> },
-}
-
-/// Maximum nesting of referential actions (module docs).
-const MAX_CASCADE_DEPTH: u32 = 1000;
-
-thread_local! {
-    /// Current nesting of cascading referential actions on this thread (one session = one thread).
-    static CASCADE_DEPTH: Cell<u32> = const { Cell::new(0) };
-}
-
-/// RAII marker for one nested cascade level; the depth is restored when it drops, also on error.
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> Result<DepthGuard> {
-        CASCADE_DEPTH.with(|depth| {
-            let n = depth.get();
-            if n >= MAX_CASCADE_DEPTH {
-                return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
+/// Queue the foreign-key events of one stored row change (module docs): `old` None = INSERT, `new`
+/// None = DELETE.
+pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&[Datum]>, new: Option<&[Datum]>) -> Result<()> {
+    if let Some(old) = old {
+        for fk in &td.fks_in {
+            let old_key = key_vals(old, &fk.ref_cols)?;
+            if old_key.iter().any(Datum::is_null) {
+                continue;
             }
-            depth.set(n + 1);
-            Ok(DepthGuard)
-        })
+            let new_key = match new {
+                Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+                Some(new) => Some(key_vals(new, &fk.ref_cols)?),
+                None => None,
+            };
+            ex.cx.stmt.after.push(AfterEvent::FkAction { fk: fk.oid, table: td.oid, old_key, new_key });
+        }
     }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        CASCADE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-/// Hook after a heap row was inserted (module docs).
-pub fn after_insert(ex: &mut Executor, td: &TableDesc, new_row: &[Datum]) -> Result<()> {
+    let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
-        if let Some(key) = child_key(new_row, fk)? {
-            ex.cx.stmt.pending_fk.push(PendingFkCheck::Child { fk: fk.oid, key });
+        if !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+            continue;
         }
+        if let Some(old) = old {
+            if !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
+                continue;
+            }
+        }
+        ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
     }
     Ok(())
 }
 
-/// Hook after a heap row was updated in place (module docs).
-pub fn after_update(ex: &mut Executor, td: &TableDesc, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
-    for fk in &td.fks_out {
-        if cols_changed(&ex.cx.se.env, td, &fk.cols, old_row, new_row)? {
-            if let Some(key) = child_key(new_row, fk)? {
-                ex.cx.stmt.pending_fk.push(PendingFkCheck::Child { fk: fk.oid, key });
-            }
-        }
-    }
-    for fk in &td.fks_in {
-        if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old_row, new_row)? {
-            continue;
-        }
-        let old_key = key_vals(old_row, &fk.ref_cols)?;
-        if old_key.iter().any(Datum::is_null) {
-            continue;
-        }
-        let new_key = key_vals(new_row, &fk.ref_cols)?;
-        apply_parent_action(ex, fk, &old_key, Some(new_key.as_slice()))?;
-    }
-    Ok(())
+/// Fire an [`AfterEvent::FkCheck`]: row `rowid` of the referencing table, if it still exists, must
+/// have a parent.
+pub fn fire_check(ex: &mut Executor, fk: Oid, rowid: u64) -> Result<()> {
+    let (fk_td, fk) = find_fk(ex, fk)?;
+    let Some(row) = rowstore::get_row(ex, &fk_td, rowid)? else { return Ok(()) };
+    check_row(ex, &fk_td, &fk, &row)
 }
 
-/// Hook after a heap row was deleted (module docs).
-pub fn after_delete(ex: &mut Executor, td: &TableDesc, old_row: &[Datum]) -> Result<()> {
-    for fk in &td.fks_in {
-        let old_key = key_vals(old_row, &fk.ref_cols)?;
-        if old_key.iter().any(Datum::is_null) {
-            continue;
-        }
-        apply_parent_action(ex, fk, &old_key, None)?;
+/// The referencing row `row` satisfies `fk`.
+fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -> Result<()> {
+    let key = key_vals(row, &fk.cols)?;
+    if !needs_parent(&key, fk) {
+        return Ok(());
     }
-    Ok(())
+    if key.iter().any(Datum::is_null) {
+        return Err(mixed_nulls_error(fk));
+    }
+    check_child_key(ex, fk_td, fk, &key)
 }
 
-/// Execute and clear `ex.cx.stmt.pending_fk` (module docs).
-pub fn run_pending(ex: &mut Executor) -> Result<()> {
-    let pending = std::mem::take(&mut ex.cx.stmt.pending_fk);
-    for check in pending {
-        match check {
-            PendingFkCheck::Child { fk, key } => {
-                let (fk_td, fk_desc) = find_fk(ex, fk)?;
-                check_child_key(ex, &fk_td, &fk_desc, &key)?;
-            }
-            PendingFkCheck::ParentGone { fk, old_key } => {
-                let (fk_td, fk_desc) = find_fk(ex, fk)?;
-                check_parent_gone(ex, &fk_td, &fk_desc, &old_key)?;
+/// Fire an [`AfterEvent::FkAction`]: run the referential action of `fk` for a referenced key that was
+/// deleted (`new_key` None) or updated to `new_key` (module docs).
+pub fn fire_action(ex: &mut Executor, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
+    let (fk_td, fk) = find_fk(ex, fk)?;
+    let action = if new_key.is_some() { fk.on_update } else { fk.on_delete };
+    match action {
+        FkAction::NoAction => check_parent_gone(ex, &fk_td, &fk, old_key),
+        FkAction::Restrict => {
+            let fk_types = col_types(&fk_td, &fk.cols)?;
+            let ref_types = referenced_types(ex, &fk)?;
+            let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
+            if find_referencing(ex, &fk_td, &fk, &fk_key, 1)?.is_empty() {
+                Ok(())
+            } else {
+                Err(parent_reference_error(ex, &fk, old_key, &ref_types, action)?)
             }
         }
+        FkAction::Cascade | FkAction::SetNull => change_referencing(ex, &fk_td, &fk, action, old_key, new_key),
+        FkAction::SetDefault => {
+            change_referencing(ex, &fk_td, &fk, action, old_key, new_key)?;
+            check_parent_gone(ex, &fk_td, &fk, old_key)
+        }
     }
-    Ok(())
 }
 
 /// Validate an existing foreign key against all rows of `table` (module docs).
@@ -189,9 +146,7 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
         .ok_or_else(|| PgError::internal(format!("foreign key {constraint} does not belong to relation {table}")))?;
     let mut cursor = HeapCursor::new(fk_td.oid);
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
-        if let Some(key) = child_key(&row, &fk)? {
-            check_child_key(ex, &fk_td, &fk, &key)?;
-        }
+        check_row(ex, &fk_td, &fk, &row)?;
     }
     Ok(())
 }
@@ -268,32 +223,23 @@ fn key_matches(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeI
     Ok(true)
 }
 
-/// The referencing key of a row, or `None` when the check is skipped (module docs, MATCH rules).
-fn child_key(row: &[Datum], fk: &FkDesc) -> Result<Option<Vec<Datum>>> {
-    let key = key_vals(row, &fk.cols)?;
-    let nulls = key.iter().filter(|d| d.is_null()).count();
+/// Does a referencing row with this key take part in the constraint (module docs, MATCH rules)?
+fn needs_parent(key: &[Datum], fk: &FkDesc) -> bool {
     match fk.match_type {
-        FkMatch::Simple => Ok(if nulls == 0 { Some(key) } else { None }),
-        FkMatch::Full => {
-            if nulls == 0 {
-                Ok(Some(key))
-            } else if nulls == key.len() {
-                Ok(None)
-            } else {
-                Err(PgError::new(
-                    SqlState::FOREIGN_KEY_VIOLATION,
-                    format!(
-                        "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
-                        fk.fk_table_name, fk.name
-                    ),
-                )
-                .with_detail("MATCH FULL does not allow mixing of null and nonnull key values.")
-                .with_table(fk.fk_schema.as_str(), fk.fk_table_name.as_str())
-                .with_constraint(fk.name.as_str()))
-            }
-        }
-        FkMatch::Partial => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "MATCH PARTIAL not yet implemented")),
+        FkMatch::Simple => !key.iter().any(Datum::is_null),
+        FkMatch::Full | FkMatch::Partial => !key.iter().all(Datum::is_null),
     }
+}
+
+/// 23503 for a MATCH FULL key that is only partly NULL.
+fn mixed_nulls_error(fk: &FkDesc) -> PgError {
+    PgError::new(
+        SqlState::FOREIGN_KEY_VIOLATION,
+        format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", fk.fk_table_name, fk.name),
+    )
+    .with_detail("MATCH FULL does not allow mixing of null and nonnull key values.")
+    .with_table(fk.fk_schema.as_str(), fk.fk_table_name.as_str())
+    .with_constraint(fk.name.as_str())
 }
 
 /// Cast one value between two types (no-op when the type OIDs are equal).
@@ -441,7 +387,7 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     }
 }
 
-/// End-of-statement NO ACTION check for a vanished referenced key (module docs).
+/// NO ACTION check for a vanished referenced key (module docs).
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
@@ -568,49 +514,16 @@ fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datu
     cast_value(ex, &value, expr.ty, col_ty)
 }
 
-/// Run the referential action of `fk` for a referenced key that was deleted (`new_key` None) or
-/// updated to `new_key` (module docs, "Actions on the referenced side").
-fn apply_parent_action(ex: &mut Executor, fk: &FkDesc, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
-    let action = if new_key.is_some() { fk.on_update } else { fk.on_delete };
-    match action {
-        FkAction::NoAction => {
-            ex.cx.stmt.pending_fk.push(PendingFkCheck::ParentGone { fk: fk.oid, old_key: old_key.to_vec() });
-            Ok(())
-        }
-        FkAction::Restrict => {
-            let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
-            let fk_types = col_types(&fk_td, &fk.cols)?;
-            let ref_types = referenced_types(ex, fk)?;
-            let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
-            if find_referencing(ex, &fk_td, fk, &fk_key, 1)?.is_empty() {
-                Ok(())
-            } else {
-                Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
-            }
-        }
-        FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => {
-            let _depth = DepthGuard::enter()?;
-            cascade_parent_action(ex, fk, action, old_key, new_key)?;
-            if action == FkAction::SetDefault {
-                // PostgreSQL (ri_set) re-runs the NO ACTION check after SET DEFAULT: the default may
-                // still be the vanished key, in which case the referencing rows point at it again.
-                ex.cx.stmt.pending_fk.push(PendingFkCheck::ParentGone { fk: fk.oid, old_key: old_key.to_vec() });
-            }
-            Ok(())
-        }
-    }
-}
-
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs).
-fn cascade_parent_action(
+fn change_referencing(
     ex: &mut Executor,
+    fk_td: &TableDesc,
     fk: &FkDesc,
     action: FkAction,
     old_key: &[Datum],
     new_key: Option<&[Datum]>,
 ) -> Result<()> {
-    let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
-    let fk_types = col_types(&fk_td, &fk.cols)?;
+    let fk_types = col_types(fk_td, &fk.cols)?;
     let ref_types = referenced_types(ex, fk)?;
     let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
     let new_fk_vals: Option<Vec<Datum>> = match new_key {
@@ -623,21 +536,21 @@ fn cascade_parent_action(
         fk.cols.clone()
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
-    for rowid in find_referencing(ex, &fk_td, fk, &fk_key, usize::MAX)? {
-        let Some(img) = lock_matching(ex, &fk_td, fk, rowid, mode, &fk_key)? else {
+    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
+        let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, &fk_key)? else {
             continue;
         };
         match action {
             FkAction::Cascade => match &new_fk_vals {
                 None => {
-                    apply_delete(ex, &fk_td, rowid, &img)?;
+                    apply_delete(ex, fk_td, rowid, &img)?;
                 }
                 Some(vals) => {
                     let mut row = img.clone();
                     for (a, v) in fk.cols.iter().zip(vals.iter()) {
                         set_col(&mut row, *a, v.clone())?;
                     }
-                    apply_update(ex, &fk_td, rowid, &img, row, Some(fk.cols.as_slice()))?;
+                    apply_update(ex, fk_td, rowid, &img, row, Some(fk.cols.as_slice()))?;
                 }
             },
             FkAction::SetNull | FkAction::SetDefault => {
@@ -646,11 +559,11 @@ fn cascade_parent_action(
                     let v = if action == FkAction::SetNull {
                         Datum::Null
                     } else {
-                        column_default(ex, &fk_td, *a, &img)?
+                        column_default(ex, fk_td, *a, &img)?
                     };
                     set_col(&mut row, *a, v)?;
                 }
-                apply_update(ex, &fk_td, rowid, &img, row, Some(set_cols.as_slice()))?;
+                apply_update(ex, fk_td, rowid, &img, row, Some(set_cols.as_slice()))?;
             }
             FkAction::NoAction | FkAction::Restrict => {
                 return Err(PgError::internal("unexpected referential action in cascade"));
@@ -709,18 +622,16 @@ mod tests {
     #[test]
     fn match_simple_skips_any_null_key() {
         let fk = fk_with(FkMatch::Simple, vec![1, 2]);
-        assert_eq!(child_key(&[Datum::Int4(1), Datum::Null], &fk).unwrap(), None);
-        assert_eq!(
-            child_key(&[Datum::Int4(1), Datum::Int4(2)], &fk).unwrap(),
-            Some(vec![Datum::Int4(1), Datum::Int4(2)])
-        );
+        assert!(!needs_parent(&[Datum::Int4(1), Datum::Null], &fk));
+        assert!(needs_parent(&[Datum::Int4(1), Datum::Int4(2)], &fk));
     }
 
     #[test]
     fn match_full_skips_all_null_and_rejects_mixed() {
         let fk = fk_with(FkMatch::Full, vec![1, 2]);
-        assert_eq!(child_key(&[Datum::Null, Datum::Null], &fk).unwrap(), None);
-        let err = child_key(&[Datum::Int4(1), Datum::Null], &fk).unwrap_err();
+        assert!(!needs_parent(&[Datum::Null, Datum::Null], &fk));
+        assert!(needs_parent(&[Datum::Int4(1), Datum::Null], &fk));
+        let err = mixed_nulls_error(&fk);
         assert!(err.sqlstate == SqlState::FOREIGN_KEY_VIOLATION);
         assert_eq!(err.detail.as_deref(), Some("MATCH FULL does not allow mixing of null and nonnull key values."));
     }
@@ -740,6 +651,7 @@ mod tests {
             name: "p_pkey".to_string(),
             unique: true,
             primary: true,
+            deferrable: false,
             nulls_not_distinct: false,
             keys: vec![key(2), key(1)],
             include: Vec::new(),
@@ -752,16 +664,5 @@ mod tests {
         };
         assert_eq!(index_order(&idx, &[1, 2]).unwrap(), vec![1, 0]);
         assert!(index_order(&idx, &[1, 3]).is_err());
-    }
-
-    #[test]
-    fn cascade_depth_is_bounded() {
-        let mut guards = Vec::new();
-        for _ in 0..MAX_CASCADE_DEPTH {
-            guards.push(DepthGuard::enter().unwrap());
-        }
-        assert!(DepthGuard::enter().is_err());
-        drop(guards);
-        assert!(DepthGuard::enter().is_ok());
     }
 }

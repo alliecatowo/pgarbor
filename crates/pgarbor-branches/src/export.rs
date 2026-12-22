@@ -192,6 +192,7 @@ fn write_export(
                 created_seq: s.created_seq,
                 created_unix_ms: s.created_unix_ms,
                 kind: SnapshotKind::Inherited,
+                fork: None,
             });
         }
     }

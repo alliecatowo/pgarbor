@@ -28,6 +28,7 @@
 //! `node_scan` + `node_basic` + `eval*` + `constraints`.
 #![allow(clippy::too_many_arguments)]
 
+pub mod after;
 pub mod build;
 pub mod constraints;
 pub mod context;
@@ -48,6 +49,7 @@ pub mod dml_delete;
 pub mod dml_insert;
 pub mod dml_update;
 pub mod error;
+mod event_trigger;
 pub mod eval;
 pub mod eval_call;
 pub mod eval_cast;
@@ -77,6 +79,7 @@ pub mod node_mergejoin;
 pub mod node_scan;
 pub mod node_setops;
 pub mod node_sort;
+mod tablesample;
 pub mod node_window;
 pub mod perm;
 pub mod plfunc;

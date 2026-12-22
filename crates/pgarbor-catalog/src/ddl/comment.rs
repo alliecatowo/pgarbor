@@ -164,7 +164,8 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database | ObjClass::Conversion | ObjClass::Rewrite => addr.class.classid(),
+            | ObjClass::Role | ObjClass::Database | ObjClass::Conversion | ObjClass::Rewrite
+            | ObjClass::EventTrigger => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -270,13 +271,22 @@ impl<'a> CatalogTxn<'a> {
             self.alter_database_owner(&name, new_owner)?;
         }
 
-        let configs: Vec<_> = self.data().ext.values().filter_map(|obj| match obj {
-            ExtObject::TsConfig(c) if old_roles.contains(&c.owner) => Some(c.clone()),
-            _ => None,
-        }).collect();
-        for mut config in configs {
-            config.owner = new_owner;
-            self.put_ext(ExtObject::TsConfig(config))?;
+        let text_search: Vec<_> = self
+            .data()
+            .ext
+            .values()
+            .filter_map(|obj| match obj {
+                ExtObject::TsConfig(c) if old_roles.contains(&c.owner) => {
+                    Some(ExtObject::TsConfig(crate::model::ext::TsConfig { owner: new_owner, ..c.clone() }))
+                }
+                ExtObject::TsDict(d) if old_roles.contains(&d.owner) => {
+                    Some(ExtObject::TsDict(crate::model::ext::TsDict { owner: new_owner, ..d.clone() }))
+                }
+                _ => None,
+            })
+            .collect();
+        for object in text_search {
+            self.put_ext(object)?;
         }
 
         for oid in self.large_objects_owned_by(old_roles)? {

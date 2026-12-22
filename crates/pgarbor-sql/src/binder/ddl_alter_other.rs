@@ -1105,6 +1105,7 @@ fn classify_alter_type(env: &CatalogEnv, ty: Oid, name: &str) -> Result<AlterTyp
             match &obj.def {
                 TypeDef::Enum { .. } => Ok(AlterTypeTarget::Enum),
                 TypeDef::Domain { .. } => Ok(AlterTypeTarget::Domain),
+                _ => Err(unsupported(&format!("ALTER TYPE on {name}"))),
             }
         }
         Some(UserTypeRef::RowType(rel)) => {

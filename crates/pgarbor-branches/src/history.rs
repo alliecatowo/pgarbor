@@ -9,8 +9,10 @@ use crate::error;
 use crate::name;
 use crate::options::{BranchRef, ResetOptions, ResetTarget};
 use crate::ops::OpCtx;
-use crate::record::{BranchRecord, DatabaseRoot, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH};
-use pgarbor_common::{KvRead, KvWrite, PageId, PgError, Result, SqlState};
+use crate::record::{
+    BranchRecord, DatabaseRoot, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
+};
+use pgarbor_common::{BranchId, KvRead, KvWrite, PageId, PgError, Result, SqlState};
 
 // CONTRACT
 /// Outcome of a reset.
@@ -28,7 +30,8 @@ pub struct ResetReport {
 /// the branch → `error::snapshot_exists(branch, label)`; `snapshots.len() >=
 /// MAX_SNAPSHOTS_PER_BRANCH` → `error::too_many_snapshots`. Appends
 /// `NamedSnapshot { label, root: data_root, created_seq: ctx.commit_seq, created_unix_ms: now,
-/// kind: User }`, `updated_unix_ms = now`, stores the record. Generation unchanged.
+/// kind: User, fork: the branch's fork point }`, `updated_unix_ms = now`, stores the record.
+/// Generation unchanged.
 pub fn create_snapshot(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, label: &str) -> Result<NamedSnapshot> {
     let mut rec = directory::resolve(&*dir, branch)?;
     name::validate_snapshot_label(label)?;
@@ -39,6 +42,7 @@ pub fn create_snapshot(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, l
         created_seq: ctx.commit_seq,
         created_unix_ms: ctx.now_unix_ms,
         kind: SnapshotKind::User,
+        fork: rec.known_fork(),
     };
     rec.snapshots.push(snap.clone());
     rec.updated_unix_ms = ctx.now_unix_ms;
@@ -71,6 +75,11 @@ pub fn drop_snapshot(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, lab
 /// kind: ResetRecovery, created_seq: ctx.commit_seq, ..}` BEFORE switching roots.
 /// Then: `data_root = new_root`, `head_seq = ctx.commit_seq`, `generation += 1`,
 /// `updated_unix_ms = now`; store. Parent pointer is unchanged.
+///
+/// Fork point (only for a branch with a parent): "since the fork" must keep meaning "changed by this
+/// branch", so it moves whenever the branch takes over someone else's state. `Branch` and `Parent`
+/// set it to the state taken over; `ForkPoint` keeps it; `Snapshot` brings back the one the snapshot was taken under, and
+/// an `Inherited` snapshot (the source's state, not this branch's) is itself the new fork point.
 /// Active-session checks and in-memory cache invalidation (sequences, id allocators) are done by
 /// pgarbor-core's `Engine::reset_branch` around this call.
 pub fn reset(
@@ -82,7 +91,8 @@ pub fn reset(
 ) -> Result<ResetReport> {
     // Everything that can fail is evaluated before the first write.
     let mut rec = directory::resolve(&*dir, branch)?;
-    let (new_root, new_extra) = resolve_target(&*dir, &rec, target)?;
+    let previous_fork = rec.known_fork();
+    let (new_root, new_extra, new_fork) = resolve_target(&*dir, ctx, &rec, target)?;
     let recovery_label = match opts.recovery_snapshot.as_deref() {
         Some(label) => {
             name::validate_snapshot_label(label)?;
@@ -101,8 +111,10 @@ pub fn reset(
             created_seq: ctx.commit_seq,
             created_unix_ms: ctx.now_unix_ms,
             kind: SnapshotKind::ResetRecovery,
+            fork: previous_fork,
         });
     }
+    rec.fork = new_fork;
     rec.data_root = new_root;
     if let Some(extra) = new_extra {
         rec.extra_databases = extra;
@@ -132,21 +144,49 @@ fn check_snapshot_slot(rec: &BranchRecord, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Root and (optionally) extra databases a reset takes from `target`. `None` extra databases
-/// means "keep the branch's own". Read-only: called before any write.
+/// Root, (optionally) extra databases and fork point a reset takes from `target`. `None` extra
+/// databases means "keep the branch's own". Read-only: called before any write.
 fn resolve_target(
     dir: &dyn KvRead,
+    ctx: &OpCtx,
     rec: &BranchRecord,
     target: &ResetTarget,
-) -> Result<(PageId, Option<Vec<DatabaseRoot>>)> {
+) -> Result<(PageId, Option<Vec<DatabaseRoot>>, Option<ForkPoint>)> {
+    // The branch starts over from `root`, which belongs to `source`. A branch without a parent has
+    // no fork point, whatever it is reset to.
+    let forked_from = |source: BranchId, root: PageId, databases: &[DatabaseRoot]| {
+        rec.parent.map(|_| ForkPoint {
+            source,
+            seq: ctx.commit_seq,
+            unix_ms: ctx.now_unix_ms,
+            base: ForkBase::Retained { root, databases: databases.to_vec() },
+        })
+    };
+    let from_branch = |src: BranchRecord| {
+        let fork = forked_from(src.id, src.data_root, &src.extra_databases);
+        (src.data_root, Some(src.extra_databases), fork)
+    };
     match target {
         ResetTarget::Snapshot(label) => {
             let snap = rec.snapshot(label).ok_or_else(|| error::snapshot_not_found(&rec.name, label))?;
-            Ok((snap.root, None))
+            let fork = match (snap.kind, rec.parent) {
+                (SnapshotKind::Inherited, Some(parent)) => forked_from(parent, snap.root, &rec.extra_databases),
+                _ if snap.fork.is_some() => snap.fork.clone(),
+                // Taken by an older version. The current fork point applies if it is the older of the two.
+                _ => rec.known_fork().filter(|f| f.seq <= snap.created_seq),
+            };
+            Ok((snap.root, None, fork))
         }
         ResetTarget::Branch(other) => {
             let src = directory::resolve(dir, other)?;
-            Ok((src.data_root, Some(src.extra_databases)))
+            if src.id == rec.id {
+                return Ok((rec.data_root, None, rec.known_fork()));
+            }
+            Ok(from_branch(src))
+        }
+        ResetTarget::ForkPoint => {
+            let (fork, root, databases) = retained_fork(rec)?;
+            Ok((root, Some(databases), Some(fork)))
         }
         ResetTarget::Parent => {
             let Some(parent_id) = rec.parent.as_ref() else {
@@ -156,13 +196,29 @@ fn resolve_target(
                 ));
             };
             match directory::load_record(dir, parent_id)? {
-                Some(parent) if parent.is_active() => Ok((parent.data_root, Some(parent.extra_databases))),
+                Some(parent) if parent.is_active() => Ok(from_branch(parent)),
                 _ => Err(PgError::new(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("parent of branch \"{}\" has been deleted", rec.name),
                 )),
             }
         }
+    }
+}
+
+/// The fork point of `rec` with the roots it keeps, or 55000 saying why there is none to read.
+pub(crate) fn retained_fork(rec: &BranchRecord) -> Result<(ForkPoint, PageId, Vec<DatabaseRoot>)> {
+    let fork = match rec.fork_status() {
+        ForkStatus::Recorded(fork) => fork,
+        ForkStatus::NoParent => return Err(error::no_fork_point(&rec.name)),
+        ForkStatus::NotRecorded => return Err(error::fork_not_recorded(&rec.name)),
+    };
+    match &fork.base {
+        ForkBase::Retained { root, databases } => {
+            let (root, databases) = (*root, databases.clone());
+            Ok((fork, root, databases))
+        }
+        ForkBase::Released { .. } => Err(error::fork_released(&rec.name)),
     }
 }
 

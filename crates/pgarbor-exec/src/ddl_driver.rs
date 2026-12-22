@@ -11,13 +11,15 @@
 //! 4. `finish_statement(stamp)` with `stamp = random u64 XOR txn id` (unique per call);
 //! 5. `cx.set_catalog_snapshot(res.snapshot)` (so later steps and statements see the change);
 //! 6. forwards `outcome.notices` to the client (`cx.notice`);
+//! 7. refuses a dropped table that has pending trigger events (55006);
 //! and returns the closure's value plus the [`DdlOutcome`]. The caller then performs the data-level
 //! `outcome.follow_ups` with `ddl_followup::run_followups`.
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
-use pgarbor_catalog::{CatalogTxn, DdlOutcome};
+use pgarbor_catalog::{CatalogTxn, DdlOutcome, FollowUp};
 use pgarbor_common::Result;
 
+use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::txn::ExecCatalogStore;
 
@@ -57,8 +59,16 @@ pub fn run_ddl<T>(
         (value, res)
     };
     cx.set_catalog_snapshot(res.snapshot.clone());
+    if !res.outcome.dropped.is_empty() {
+        crate::event_trigger::note_drop();
+    }
     for n in &res.outcome.notices {
         cx.notice(n.clone());
+    }
+    for f in &res.outcome.follow_ups {
+        if let FollowUp::DropRelationData { relation } = f {
+            check_no_pending_events(cx, env.snapshot(), *relation, "DROP TABLE")?;
+        }
     }
     Ok((value, res.outcome))
 }

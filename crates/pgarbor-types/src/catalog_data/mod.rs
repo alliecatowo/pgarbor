@@ -11,16 +11,20 @@
 //!
 //! CONTRACT: the struct shapes and the enums below are frozen (v1).
 use pgarbor_common::Oid;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub mod aggregates;
 pub mod casts;
 pub mod operators;
+mod pgarbor_procs;
 pub mod procs;
 pub mod types;
 
 pub use aggregates::AGGREGATES;
 pub use casts::CASTS;
 pub use operators::OPERATORS;
+pub use pgarbor_procs::PGARBOR_PROCS;
 pub use procs::PROCS;
 pub use types::TYPES;
 
@@ -346,9 +350,24 @@ pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {
     TYPES.binary_search_by_key(&oid, |t| t.oid).ok().map(|i| &TYPES[i])
 }
 
-/// Binary search a builtin proc row by OID.
+/// A builtin proc row by OID: PostgreSQL's, or one of PGArbor's own.
 pub fn builtin_proc(oid: Oid) -> Option<&'static BuiltinProc> {
-    PROCS.binary_search_by_key(&oid, |p| p.oid).ok().map(|i| &PROCS[i])
+    match PROCS.binary_search_by_key(&oid, |p| p.oid) {
+        Ok(i) => Some(&PROCS[i]),
+        Err(_) => PGARBOR_PROCS.iter().find(|p| p.oid == oid),
+    }
+}
+
+/// The builtin function whose C symbol (`prosrc`) is `symbol`, as `LANGUAGE internal` names it.
+pub fn builtin_proc_by_symbol(symbol: &str) -> Option<&'static BuiltinProc> {
+    /// `prolang` of functions compiled into the server.
+    const INTERNAL: Oid = 12;
+    static BY_SYMBOL: OnceLock<HashMap<&'static str, &'static BuiltinProc>> = OnceLock::new();
+    let map = BY_SYMBOL.get_or_init(|| {
+        // Several rows may share a symbol; the lowest OID is the function's own definition.
+        PROCS.iter().rev().filter(|p| p.lang == INTERNAL).map(|p| (p.prosrc, p)).collect()
+    });
+    map.get(symbol).copied()
 }
 
 /// Binary search a builtin operator row by OID.
@@ -366,9 +385,9 @@ pub fn builtin_cast(source: Oid, target: Oid) -> Option<&'static BuiltinCast> {
     CASTS.iter().find(|c| c.source == source && c.target == target)
 }
 
-/// All builtin procs with the given name (any namespace), in OID order.
+/// All builtin procs with the given name (any namespace), PostgreSQL's (in OID order) then PGArbor's.
 pub fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
-    PROCS.iter().filter(move |p| p.name == name)
+    PROCS.iter().chain(PGARBOR_PROCS).filter(move |p| p.name == name)
 }
 
 /// All builtin operators with the given name, in OID order.

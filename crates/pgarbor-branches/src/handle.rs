@@ -434,6 +434,7 @@ mod tests {
             roots_retained: false,
             snapshots: Vec::new(),
             extra_databases: Vec::new(),
+            fork: None,
         }
     }
 

@@ -261,7 +261,7 @@ pub fn prune_to_branch(
         new_rec.snapshots = keep
             .snapshots
             .iter()
-            .map(|s| NamedSnapshot { kind: SnapshotKind::Inherited, ..s.clone() })
+            .map(|s| NamedSnapshot { kind: SnapshotKind::Inherited, fork: None, ..s.clone() })
             .collect();
     }
     let entries = export::standalone_directory_entries(&new_rec, origin)?;
