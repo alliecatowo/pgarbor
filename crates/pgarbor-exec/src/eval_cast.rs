@@ -58,15 +58,15 @@ use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::ir::{
-    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptAssignExpr, SubscriptExpr,
-    SubscriptItem,
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
+    SubscriptExpr, SubscriptItem,
 };
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::array::Array;
 use pgarbor_types::cast::{apply_cast, plan_cast, record_field_casts, CastContext, CastPlan, CastStep};
 use pgarbor_types::datum::type_mismatch;
-use pgarbor_types::{Datum, TypeEnv, TypeId};
+use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 
 use crate::context::{EngineServices, ExecContext, SessionEnv};
 use crate::eval::eval;
@@ -286,36 +286,99 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
     subscript::fetch(&*arr, &subs)
 }
 
-/// `SET c[i] = value` on a fixed-length geometric value: a NULL subscript is an error; a NULL
-/// container or value leaves the column as it was.
+/// `container[subs] = value` (PG `array_subscript_assign`). An array container (or NULL, which is an
+/// empty array) takes the element or slice through `subscript::assign`. A fixed-length geometric
+/// container is updated component-wise; a NULL value or container leaves it unchanged. A NULL
+/// subscript is an error.
 pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &s.container, row)?;
-    let mut indexes = Vec::with_capacity(s.subscripts.len());
-    for subscript in &s.subscripts {
-        match eval(ex, subscript, row)? {
-            Datum::Int4(i) => indexes.push(i),
-            Datum::Null => {
-                return Err(PgError::new(
-                    SqlState::NULL_VALUE_NOT_ALLOWED,
-                    "array subscript in assignment must not be null",
-                ))
-            }
-            other => return Err(type_mismatch("integer", &other)),
-        }
+    let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
+    for item in &s.subscripts {
+        subs.push(Some(eval_assign_subscript(ex, item, s.is_slice, row)?));
     }
     let value = eval(ex, &s.value, row)?;
+    let env: &dyn TypeEnv = &ex.se().env;
+    let base = registry::base_type(env, s.container.ty.oid);
+    if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
+        return assign_geometric(container, value, &subs);
+    }
+    let Some(elem) = registry::element_type_of(env, base) else {
+        return Err(PgError::internal("subscript assignment into a type without element type"));
+    };
+    let arr = match container {
+        Datum::Array(a) => Some(*a),
+        Datum::Null => None,
+        other => return Err(type_mismatch("array", &other)),
+    };
+    Ok(Datum::Array(Box::new(subscript::assign(arr.as_ref(), elem, &subs, value)?)))
+}
+
+/// One subscript of an assignment. A subscript or slice bound that is written but evaluates to NULL is
+/// an error (PG `array_subscript_check_subscripts`); a slice bound that is not written is open.
+fn eval_assign_subscript(ex: &mut Executor, item: &SubscriptItem, is_slice: bool, row: &[Datum]) -> Result<Subscript> {
+    let null_subscript = || PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
+    if !is_slice {
+        let Some(e) = &item.lower else {
+            return Err(PgError::internal("array subscript without an index expression"));
+        };
+        return match eval(ex, e, row)? {
+            Datum::Int4(i) => Ok(Subscript::Index(i)),
+            Datum::Null => Err(null_subscript()),
+            other => Err(type_mismatch("integer", &other)),
+        };
+    }
+    let mut bound = |e: &Option<BoundExpr>| -> Result<Option<i32>> {
+        match e {
+            None => Ok(None),
+            Some(e) => match eval(ex, e, row)? {
+                Datum::Int4(i) => Ok(Some(i)),
+                Datum::Null => Err(null_subscript()),
+                other => Err(type_mismatch("integer", &other)),
+            },
+        }
+    };
+    let lo = bound(&item.lower)?;
+    let hi = bound(&item.upper)?;
+    Ok(Subscript::Slice(lo, hi))
+}
+
+/// Component-wise update of a fixed-length geometric value (see [`eval_subscript_assign`]).
+fn assign_geometric(container: Datum, value: Datum, subs: &[Option<Subscript>]) -> Result<Datum> {
     let mut geo = match container {
         Datum::Geo(geo) if !value.is_null() => geo,
         unchanged => return Ok(unchanged),
     };
     let out_of_range = |message: &str| PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, message);
-    let [index] = indexes.as_slice() else {
+    let [Some(Subscript::Index(index))] = subs else {
         return Err(out_of_range("wrong number of array subscripts"));
     };
     if !geo.set_component(*index, &value) {
         return Err(out_of_range("array subscript out of range"));
     }
     Ok(Datum::Geo(geo))
+}
+
+/// `container.field = value` (PG `ExecEvalFieldStore`). A NULL container reads as a row of NULL
+/// fields, so the result is never NULL.
+pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) -> Result<Datum> {
+    let container = eval(ex, &f.container, row)?;
+    let value = eval(ex, &f.value, row)?;
+    let index = usize::try_from(i64::from(f.field) - 1).map_err(|_| PgError::internal("invalid composite field number"))?;
+    let mut fields = match container {
+        Datum::Record(fields) => fields,
+        Datum::Null => {
+            let Some(desc) = ex.se().env.composite_fields(f.container.ty.oid) else {
+                return Err(PgError::internal("field assignment into a value without composite type"));
+            };
+            vec![Datum::Null; desc.len()]
+        }
+        other => return Err(type_mismatch("record", &other)),
+    };
+    if fields.len() <= index {
+        fields.resize(index + 1, Datum::Null);
+    }
+    fields[index] = value;
+    Ok(Datum::Record(fields))
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to

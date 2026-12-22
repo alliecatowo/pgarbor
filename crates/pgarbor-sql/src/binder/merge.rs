@@ -22,6 +22,7 @@ use super::insert;
 use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
 use super::update_delete::{bind_assignments, bind_returning, plain_table_target};
+use super::insert_target::InsertCol;
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
@@ -263,18 +264,22 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
             }
             let overriding = b.overriding;
             let explicit = !ins.columns.is_empty();
-            let cols: Vec<(i16, Option<u32>)> = if explicit {
+            let entries: Vec<InsertCol> = if explicit {
                 insert::resolve_column_list(b, &ins.columns, target)?
             } else {
-                insert::implicit_column_list(target).into_iter().map(|a| (a, None)).collect()
+                insert::implicit_column_list(target).into_iter().map(InsertCol::whole).collect()
             };
+            if let Some(part) = entries.iter().find(|e| !e.path.is_empty()) {
+                return Err(diag::unsupported_construct("assignment to a field or subscript of a column in MERGE INSERT", part.pos));
+            }
+            let cols: Vec<(i16, Option<u32>)> = entries.iter().map(|e| (e.attnum, e.pos)).collect();
             let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(0);
             let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { &cols };
             let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
             let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
             for &attnum in &attnums {
                 let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty });
+                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();

@@ -32,6 +32,26 @@ pub struct InsertTargetCol {
     pub attnum: i16,
     pub name: String,
     pub ty: TypeId,
+    /// `Some` when the cell assigns into a part of the column (`INSERT (a[1]) ..`): it is coerced with
+    /// the subscript/field wording (see `insert_target::coerce_indirect`). `ty` is then the part's type.
+    pub indirect: Option<Indirect>,
+}
+
+/// What an indirected INSERT cell assigns into: decides the coercion error wording, and `pos` is the
+/// position of the column entry, where PG reports that error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Indirect {
+    pub kind: IndirectKind,
+    pub pos: Option<u32>,
+}
+
+/// The part an indirected INSERT cell assigns into.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IndirectKind {
+    /// An array element or slice.
+    Element,
+    /// A composite field of this name.
+    Field(String),
 }
 
 /// Bind a VALUES list. `insert_targets`: `Some` when this VALUES is an INSERT source (then rows must
@@ -158,7 +178,10 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
         for (cell, target) in cells.into_iter().zip(targets.iter()) {
             let bound = match cell {
                 Cell::Default(_) => BoundExpr::new(ExprKind::SetToDefault { attnum: target.attnum }, target.ty),
-                Cell::Value(arg) => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
+                Cell::Value(arg) => match &target.indirect {
+                    None => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
+                    Some(kind) => super::insert_target::coerce_indirect(b, &arg, &target.name, target.ty, kind)?,
+                },
             };
             out.push(bound);
         }
@@ -209,8 +232,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4 },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None },
         ]
     }
 
