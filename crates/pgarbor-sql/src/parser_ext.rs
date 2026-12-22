@@ -48,6 +48,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
         return true;
     }
+    if at(0, "DROP") && at(1, "TRANSFORM") {
+        return true;
+    }
     // CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE; ALTER|DROP [PROCEDURAL] LANGUAGE.
     if at(0, "CREATE") {
         let mut i = 1;
@@ -283,6 +286,14 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             cx.expect_token(&Token::RParen)?;
             let cascade = parse_drop_behavior(cx);
             ExtStmt::DropCast { if_exists, source, target, cascade }
+        } else if cx.word("TRANSFORM") {
+            let if_exists = parse_if_exists(cx)?;
+            cx.expect_word("FOR")?;
+            let for_type = cx.data_type()?;
+            cx.expect_word("LANGUAGE")?;
+            let language = cx.ident()?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropTransform { if_exists, for_type, language, cascade }
         } else if cx.word("PROCEDURAL") || at_word(cx, "LANGUAGE") {
             cx.expect_word("LANGUAGE")?;
             let if_exists = parse_if_exists(cx)?;

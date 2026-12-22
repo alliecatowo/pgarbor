@@ -187,6 +187,9 @@ pub enum ExtStmt {
         to_sql: Option<TransformFuncAst>,
     },
 
+    /// gram.y `DropTransformStmt`: `DROP TRANSFORM [IF EXISTS] FOR type LANGUAGE lang [CASCADE|RESTRICT]`.
+    DropTransform { if_exists: bool, for_type: DataType, language: Ident, cascade: bool },
+
     /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
     CreateLanguage {
         or_replace: bool,

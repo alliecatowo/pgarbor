@@ -447,6 +447,12 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             };
             Ok(ext(ExtDdl::CreateTransform { or_replace: *or_replace, for_type, language: b.ident(language), from_sql, to_sql }))
         }
+        ExtStmt::DropTransform { if_exists, for_type, language, cascade } => Ok(ext(ExtDdl::DropTransform {
+            if_exists: *if_exists,
+            for_type: tn(b, for_type)?,
+            language: b.ident(language),
+            cascade: *cascade,
+        })),
         ExtStmt::CreateEventTrigger { name, event, filters, function } => {
             let filters = filters.iter().map(|(v, vals)| (b.ident(v), vals.clone())).collect();
             Ok(ext(ExtDdl::CreateEventTrigger { name: b.ident(name), event: b.ident(event), filters, function: qname(b, function)? }))
