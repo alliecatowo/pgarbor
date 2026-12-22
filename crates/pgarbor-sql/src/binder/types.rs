@@ -288,8 +288,23 @@ pub fn resolve_data_type(b: &mut Binder, dt: &DataType, pos: Option<u32>) -> Res
     }
     let tn = data_type_to_type_name(b, dt, pos)?;
     let ndims = tn.array_dims as i32;
-    let id = resolve_type_name(b.env, &tn).map_err(|e| diag::with_position(e, pos))?;
+    // PG (gram.y `opt_float`) reports a bad `float(p)` precision at the precision literal.
+    let error_pos = match dt {
+        DataType::Float(ExactNumberInfo::Precision(_)) => float_precision_position(b.src, pos).or(pos),
+        _ => pos,
+    };
+    let id = resolve_type_name(b.env, &tn).map_err(|e| diag::with_position(e, error_pos))?;
     Ok(ResolvedType { id, ndims })
+}
+
+/// Position of the precision literal in `float(p)` whose `float` keyword starts at `pos`.
+fn float_precision_position(src: &crate::source::SourceMap, pos: Option<u32>) -> Option<u32> {
+    let text = src.text();
+    let start = text.char_indices().nth(pos?.checked_sub(1)? as usize).map(|(byte, _)| byte)?;
+    let open = start + text[start..].find('(')?;
+    let rest = &text[open + 1..];
+    let blanks = rest.len() - rest.trim_start().len();
+    Some(src.pos_of_byte(open + 1 + blanks))
 }
 
 /// The parts of a `rel.col%TYPE` reference (`parser::pct_type_refs` writes it as one marker identifier).
