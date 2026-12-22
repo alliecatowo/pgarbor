@@ -2,7 +2,7 @@
 //! `rewriteRemove.c`. A user rule lives in its relation's `Relation::rules`; the `_RETURN` rule of a
 //! view is the view definition itself.
 use crate::errors;
-use crate::model::{ObjectAddress, RelKind, Relation, Rule, StoredExpr};
+use crate::model::{ObjClass, ObjectAddress, RelKind, Relation, Rule, StoredExpr};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::text::format::quote_identifier;
@@ -162,6 +162,10 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation(table, move |r| {
             r.rules.retain(|x| Some(x.oid) != oid);
             Ok(())
-        })
+        })?;
+        if let Some(oid) = oid {
+            self.record_dropped(ObjectAddress::new(ObjClass::Rewrite, oid));
+        }
+        Ok(())
     }
 }
