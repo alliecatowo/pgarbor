@@ -112,3 +112,18 @@ fn drop_type_cascade_rewrites_stored_composites() {
     let want = vec![Datum::Text("(1,2)".into()), Datum::Text("{\"(3,4)\"}".into()), Datum::Int4(2)];
     assert_eq!(got, vec![want]);
 }
+
+#[test]
+fn input_collation_passes_through_ctes_and_computed_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ct(x text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO ct VALUES ('É')");
+    for sql in [
+        "WITH c AS (SELECT x FROM ct) SELECT lower(x) FROM c",
+        "SELECT lower(y) FROM (SELECT x || '' AS y FROM ct) s",
+        "WITH c AS (SELECT x || '' AS y FROM ct) SELECT lower(y) FROM c",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Text("É".into())]], "{sql}");
+    }
+}
