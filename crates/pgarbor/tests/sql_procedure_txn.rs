@@ -13,3 +13,26 @@ fn commit_is_refused_inside_exception_blocks_and_transaction_blocks() {
     let err = s.simple_query("DO $$ BEGIN COMMIT; END $$").expect_err("atomic context");
     assert_eq!(err.message, "invalid transaction termination");
 }
+
+#[test]
+fn commit_is_refused_in_a_query_loop_that_changes_data() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t (a int)").expect("table");
+    s.simple_query("INSERT INTO t VALUES (1)").expect("row");
+    for query in [
+        "WITH d AS (INSERT INTO t VALUES (2) RETURNING a) SELECT * FROM d",
+        "WITH d AS (SELECT 1) UPDATE t SET a = 2 RETURNING a",
+        "EXECUTE 'UPDATE t SET a = 3 RETURNING a'",
+    ] {
+        let block = format!("DO $do$ DECLARE r record; BEGIN FOR r IN {query} LOOP COMMIT; END LOOP; END $do$");
+        let err = s.simple_query(&block).expect_err("loop portal writes");
+        assert_eq!(err.message, "cannot perform transaction commands inside a cursor loop that is not read-only");
+    }
+    s.simple_query("DO $do$ DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT 1' LOOP COMMIT; END LOOP; END $do$")
+        .expect("read-only loop");
+    let cursor = "DO $do$ DECLARE c CURSOR FOR WITH d AS (INSERT INTO t VALUES (4) RETURNING a) SELECT * FROM d; \
+                  BEGIN FOR r IN c LOOP COMMIT; END LOOP; END $do$";
+    let err = s.simple_query(cursor).expect_err("cursor loop portal writes");
+    assert_eq!(err.message, "cannot perform transaction commands inside a cursor loop that is not read-only");
+}
