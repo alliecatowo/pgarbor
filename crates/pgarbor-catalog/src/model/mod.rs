@@ -30,7 +30,8 @@ pub use common::{
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{
-    AggregateDef, AmOpEntry, AmProcEntry, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass, OpFamily,
+    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
+    OpFamily,
     Operator, Transform,
 };
 pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
