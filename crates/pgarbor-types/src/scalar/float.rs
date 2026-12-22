@@ -57,9 +57,98 @@ enum Lit<'a> {
     Inf(bool),
     /// (numeric text without surrounding whitespace, has a nonzero mantissa digit)
     Num(&'a str, bool),
+    Hex(HexLit),
 }
 
-/// Validate the strtod-style decimal syntax (no hex, no underscores) of already trimmed text.
+/// A C99 hexadecimal literal as `strtod` reads it: `mantissa * 2^exp`, plus a nonzero remainder
+/// below the mantissa's last bit when `sticky`.
+struct HexLit {
+    neg: bool,
+    mantissa: u64,
+    sticky: bool,
+    exp: i64,
+}
+
+/// The text after `0x`: hex digits with an optional point, then an optional binary exponent.
+fn classify_hex(t: &str, neg: bool) -> Option<HexLit> {
+    let b = t.as_bytes();
+    let (mut i, mut digits, mut point) = (0, 0usize, false);
+    let mut lit = HexLit { neg, mantissa: 0, sticky: false, exp: 0 };
+    while let Some(&c) = b.get(i) {
+        if c == b'.' && !point {
+            point = true;
+        } else if let Some(d) = (c as char).to_digit(16) {
+            digits += 1;
+            if lit.mantissa >> 60 == 0 {
+                lit.mantissa = lit.mantissa << 4 | u64::from(d);
+                lit.exp -= if point { 4 } else { 0 };
+            } else {
+                lit.sticky |= d != 0;
+                lit.exp += if point { 0 } else { 4 };
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'p' | b'P')) {
+        i += 1;
+        let down = b.get(i) == Some(&b'-');
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let start = i;
+        let mut exp: i64 = 0;
+        while let Some(&c) = b.get(i).filter(|c| c.is_ascii_digit()) {
+            exp = (exp * 10 + i64::from(c - b'0')).min(1 << 40);
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        lit.exp += if down { -exp } else { exp };
+    }
+    (i == b.len()).then_some(lit)
+}
+
+/// Round a hex literal to a binary format with `precision` significand bits and `min_exp` as the
+/// exponent of its smallest subnormal. The result is exact in f64; too large values are infinite.
+fn hex_value(lit: &HexLit, precision: i64, min_exp: i64) -> f64 {
+    if lit.mantissa == 0 {
+        return if lit.neg { -0.0 } else { 0.0 };
+    }
+    let top = lit.exp + i64::from(63 - lit.mantissa.leading_zeros());
+    let mut last = (top - (precision - 1)).max(min_exp);
+    let shift = last - lit.exp;
+    let q = if shift <= 0 {
+        lit.mantissa << -shift
+    } else if shift > 64 {
+        0
+    } else {
+        let wide = u128::from(lit.mantissa);
+        let (q, rest, half) = (wide >> shift, wide & ((1 << shift) - 1), 1u128 << (shift - 1));
+        let up = rest > half || (rest == half && (lit.sticky || q & 1 == 1));
+        (q + u128::from(up)) as u64
+    };
+    let mut v = q as f64;
+    // Scale in steps that keep every power of two a normal number.
+    last = last.clamp(-2000, 2000);
+    while last != 0 {
+        let step = last.clamp(-1022, 1023);
+        v *= f64::from_bits(((1023 + step) as u64) << 52);
+        last -= step;
+    }
+    if lit.neg {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Validate the strtod-style syntax (decimal or hex, no underscores) of already trimmed text.
 fn classify(t: &str) -> Option<Lit<'_>> {
     let b = t.as_bytes();
     let mut i = 0;
@@ -74,6 +163,9 @@ fn classify(t: &str) -> Option<Lit<'_>> {
     }
     if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
         return Some(Lit::Inf(neg));
+    }
+    if let Some(hex) = t.get(i..i + 2).filter(|p| p.eq_ignore_ascii_case("0x")).and_then(|_| t.get(i + 2..)) {
+        return classify_hex(hex, neg).map(Lit::Hex);
     }
     let mut digits = 0usize;
     let mut nonzero = false;
@@ -128,6 +220,13 @@ pub fn parse_float8(s: &str) -> Result<f64> {
             }
             Ok(v)
         }
+        Some(Lit::Hex(lit)) => {
+            let v = hex_value(&lit, 53, -1074);
+            if v.is_infinite() || (v == 0.0 && lit.mantissa != 0) {
+                return Err(out_of_range(s, T));
+            }
+            Ok(v)
+        }
     }
 }
 
@@ -144,6 +243,13 @@ pub fn parse_float4(s: &str) -> Result<f32> {
             // Parse directly to f32 (correctly rounded; avoids double rounding), like strtof.
             let v: f32 = n.parse().map_err(|_| bad_syntax(s, T))?;
             if v.is_infinite() || (v == 0.0 && nonzero) {
+                return Err(out_of_range(s, T));
+            }
+            Ok(v)
+        }
+        Some(Lit::Hex(lit)) => {
+            let v = hex_value(&lit, 24, -149) as f32;
+            if v.is_infinite() || (v == 0.0 && lit.mantissa != 0) {
                 return Err(out_of_range(s, T));
             }
             Ok(v)

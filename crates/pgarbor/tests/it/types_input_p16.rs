@@ -63,3 +63,13 @@ fn posix_and_linked_time_zone_names() {
            END;
          END $$");
 }
+
+#[test]
+fn input_forms_read_by_the_c_library_scanners() {
+    run("DO $$ BEGIN
+           ASSERT '0x1p4'::float8 = 16 AND '-0X1.8p1'::float4 = -3 AND ' 0x.8 '::float8 = 0.5;
+           ASSERT '0x1.00000100000001'::float4::text = '1.0000001';
+           ASSERT '10:-20:10,10'::pg_snapshot::text = '10:18446744073709551596:10';
+           ASSERT '08:00:2b:01:02:03:04:105'::macaddr8::text = '08:00:2b:01:02:03:04:10';
+         END $$");
+}

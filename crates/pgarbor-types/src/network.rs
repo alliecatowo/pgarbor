@@ -482,9 +482,7 @@ fn scan_macaddr8(b: &[u8]) -> Option<[u8; 8]> {
             }
         }
     }
-    if i < b.len() {
-        return None;
-    }
+    // Like `macaddr8_in`, a single character left over after the last pair is not looked at.
     match count {
         8 => Some(bytes),
         6 => Some([bytes[0], bytes[1], bytes[2], 0xff, 0xfe, bytes[3], bytes[4], bytes[5]]),

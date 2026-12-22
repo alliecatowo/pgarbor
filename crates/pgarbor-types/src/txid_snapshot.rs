@@ -37,20 +37,29 @@ fn is_c_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// One unsigned field starting at `*pos`. Overflow saturates at `u64::MAX`, as `strtoull` does.
-/// Returns `None` when no digit follows the optional whitespace and `+`.
+/// One unsigned field starting at `*pos`, read as `strtoull` does: a negative number wraps and
+/// overflow saturates at `u64::MAX`. Returns `None` when no digit follows the optional sign.
 fn parse_xid(b: &[u8], pos: &mut usize) -> Option<u64> {
     while b.get(*pos).is_some_and(|&c| is_c_space(c)) {
         *pos += 1;
     }
-    if b.get(*pos) == Some(&b'+') {
+    let negative = b.get(*pos) == Some(&b'-');
+    if matches!(b.get(*pos), Some(b'+' | b'-')) {
         *pos += 1;
     }
     let start = *pos;
     let mut value: u64 = 0;
+    let mut overflow = false;
     while let Some(&c) = b.get(*pos).filter(|c| c.is_ascii_digit()) {
-        value = value.saturating_mul(10).saturating_add(u64::from(c - b'0'));
+        let next = value.checked_mul(10).and_then(|v| v.checked_add(u64::from(c - b'0')));
+        overflow |= next.is_none();
+        value = next.unwrap_or(u64::MAX);
         *pos += 1;
+    }
+    if overflow {
+        value = u64::MAX;
+    } else if negative {
+        value = value.wrapping_neg();
     }
     (*pos > start).then_some(value)
 }
