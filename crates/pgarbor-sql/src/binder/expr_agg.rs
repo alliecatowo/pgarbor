@@ -97,18 +97,39 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         let Some(func) = snapshot.function(resolved.oid) else {
             return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
         };
-        if !snapshot.aggregate_def(resolved.oid).is_some_and(|def| def.kind == b'n') || !func.all_in() {
+        let Some(def) = snapshot.aggregate_def(resolved.oid).filter(|_| func.all_in()) else {
             return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
-        }
+        };
+        let kind = match def.kind {
+            b'o' => AggKind::OrderedSet,
+            b'h' => AggKind::Hypothetical,
+            _ => AggKind::Normal,
+        };
         if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
             !matches!(arg, FunctionArg::Unnamed(_))
         })) {
             return Err(at(PgError::unimplemented("SQL-13", "named arguments in aggregate calls"), pos));
         }
-        if args.is_empty() && !is_star_call(f) {
+        if args.is_empty() && !is_star_call(f) && def.kind == b'n' {
             return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
         }
-        (func.name.clone(), AggKind::Normal)
+        // parse_func.c: the call must split into as many direct arguments as declared.
+        let direct = positional_count(f);
+        if def.kind != b'n' && !f.within_group.is_empty() && i32::from(def.num_direct_args) != direct as i32 {
+            let types: Vec<String> = args
+                .iter()
+                .map(|a| pgarbor_types::names::display_name(b.env, a.expr.ty.oid))
+                .collect();
+            return Err(at(
+                PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {call_name}({}) does not exist", types.join(", ")))
+                    .with_hint(format!(
+                        "There is an ordered-set aggregate {call_name}, but it requires {} direct arguments, not {direct}.",
+                        def.num_direct_args
+                    )),
+                pos,
+            ));
+        }
+        (func.name.clone(), kind)
     };
     let ordered_set = !matches!(kind, AggKind::Normal);
     let clauses = call_clauses(f, pos)?;
@@ -303,15 +324,14 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
     let is_agg = matches!(resolved.kind, ProcKind::Aggregate);
-    let agg_info = if is_agg {
-        match builtin_aggregate(resolved.oid) {
-            Some(info) => Some(info),
+    let agg_info = if is_agg { builtin_aggregate(resolved.oid) } else { None };
+    let mut ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
+    if is_agg && agg_info.is_none() {
+        match b.env.snapshot().aggregate_def(resolved.oid) {
+            Some(def) => ordered_set = def.kind != b'n',
             None => return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}"))),
         }
-    } else {
-        None
-    };
-    let ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
+    }
     let clauses = call_clauses(f, pos)?;
 
     if distinct_flag(f) {
