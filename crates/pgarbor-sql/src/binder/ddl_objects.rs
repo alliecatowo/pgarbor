@@ -792,7 +792,11 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
     let collation = match &dom.collation {
         Some(id) => {
             let coll_name = b.ident(id);
-            Some(env.collation_oid(None, &coll_name)?)
+            let (schema, name) = match coll_name.split_once(crate::parser::COLLATION_QUALIFIER) {
+                Some((schema, name)) => (Some(schema), name),
+                None => (None, coll_name.as_str()),
+            };
+            Some(env.collation_oid(schema, name)?)
         }
         None => None,
     };

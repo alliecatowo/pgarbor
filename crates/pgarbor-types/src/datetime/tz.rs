@@ -794,7 +794,9 @@ mod tests {
         assert_eq!(fixed_offset_setting(-28800).expect("fixed"), fixed("<-08>+08", -28800));
         assert_eq!(fixed_offset_setting(19800).expect("fixed"), fixed("<+05:30>-05:30", 19800));
         assert_eq!(offset_at_utc(&fixed("x", -28800), 0).expect("offset"), -28800);
-        assert_eq!(abbrev_at_utc(&fixed("x", -28800), 0).expect("abbrev"), "-08");
+        assert_eq!(abbrev_at_utc(&fixed("<-08>+08", -28800), 0).expect("abbrev"), "-08");
+        assert_eq!(abbrev_at_utc(&fixed("UTC+4", -14400), 0).expect("abbrev"), "UTC");
+        assert_eq!(abbrev_at_utc(&fixed("+05:30", -19800), 0).expect("abbrev"), "");
         assert_eq!(abbrev_at_utc(&TimeZoneSetting::Utc, 0).expect("abbrev"), "UTC");
     }
 

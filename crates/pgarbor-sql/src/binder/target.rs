@@ -393,7 +393,10 @@ fn plain_name(id: &Ident) -> String {
 fn type_colname(b: &mut Binder, dt: &DataType, pos: Option<u32>) -> Result<String> {
     let resolved = types::resolve_data_type(b, dt, pos)?;
     let mut oid = resolved.id.oid;
-    if let Some(elem) = registry::element_type_of(b.env, oid) {
+    // PG uses the written type name: `int4[]` is `int4`, but `_int4` and `int2vector` keep theirs.
+    if matches!(dt, DataType::Array(_))
+        && let Some(elem) = registry::element_type_of(b.env, oid)
+    {
         oid = elem;
     }
     Ok(registry::type_info(b.env, oid)?.name.into_owned())

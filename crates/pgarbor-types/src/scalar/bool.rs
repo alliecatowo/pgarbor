@@ -99,10 +99,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `boolrecv`: exactly 1 byte.
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    match buf {
-        [b] => Ok(Datum::Bool(*b != 0)),
-        _ => Err(crate::io::invalid_binary("")),
-    }
+    let [b] = crate::io::bytes::<1>(buf)?;
+    Ok(Datum::Bool(b != 0))
 }
 
 /// `boolsend`: `[1]` / `[0]`.
@@ -320,7 +318,7 @@ mod tests {
         with_ctx(|ctx, _| {
             assert_eq!(recv(ctx, TypeId::BOOL, &[2]).unwrap(), Datum::Bool(true));
             assert_eq!(recv(ctx, TypeId::BOOL, &[0]).unwrap(), Datum::Bool(false));
-            assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[])), *b"22P03");
+            assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[])), *b"08P01");
             assert_eq!(sqlstate_of(recv(ctx, TypeId::BOOL, &[1, 0])), *b"22P03");
         });
     }

@@ -170,9 +170,9 @@ pub fn resolve_param(b: &mut Binder, n: u32, target: TypeId, pos: Option<u32>) -
     // Targets that cannot be a parameter type leave the parameter unresolved (PG `parse_param.c`:
     // only concrete types are pinned; pseudo-types such as `unknown` or `anyelement` are not).
     let unpinnable = target.oid == oids::UNKNOWN
-        || is_pseudo_type(target.oid)
+        || (target.oid != oids::RECORD && is_pseudo_type(target.oid))
         || is_polymorphic(target.oid)
-        || b.env.type_info(target.oid).map_or(false, |t| t.is_pseudo());
+        || (target.oid != oids::RECORD && b.env.type_info(target.oid).map_or(false, |t| t.is_pseudo()));
     if unpinnable {
         return Ok(BoundExpr::param(n, current.unwrap_or(TypeId::UNKNOWN)));
     }
@@ -227,6 +227,18 @@ mod tests {
             declared_params: declared,
             transform_null_equals: false,
         }
+    }
+
+    #[test]
+    fn record_is_a_parameter_type() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = ctx_for(&env, vec![]);
+        let src = SourceMap::new("");
+        let mut b = Binder::new(&ctx, &src);
+        bind_param(&mut b, "$1", None)?;
+        resolve_param(&mut b, 1, TypeId::of(oids::RECORD), None)?;
+        assert_eq!(finalize(&mut b)?, vec![TypeId::of(oids::RECORD)]);
+        Ok(())
     }
 
     #[test]

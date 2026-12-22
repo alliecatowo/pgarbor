@@ -335,18 +335,27 @@ pub(crate) fn inet_recv(buf: &[u8], cidr: bool) -> Result<Datum> {
             format!("invalid {what} in external \"{type_name}\" value"),
         )
     };
-    let &[family, bits, _, len, ref address @ ..] = buf else {
-        return Err(invalid_binary(""));
+    // Each header byte is checked as it is read, before looking for the next one.
+    let byte = |at: usize| {
+        let missing = || PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message");
+        buf.get(at).copied().ok_or_else(missing)
     };
+    let family = byte(0)?;
     if family != AF_INET && family != AF_INET6 {
         return Err(bad("address family"));
     }
+    let bits = byte(1)?;
     if bits > if family == AF_INET { 32 } else { 128 } {
         return Err(bad("bits"));
     }
-    if address.len() != usize::from(len) {
+    byte(2)?;
+    let len = usize::from(byte(3)?);
+    if len != if family == AF_INET { 4 } else { 16 } {
         return Err(bad("length"));
     }
+    let Some((address, rest)) = buf.get(4..).and_then(|b| b.split_at_checked(len)) else {
+        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message"));
+    };
     let value = Inet::from_parts(family, bits, address).ok_or_else(|| bad("length"))?;
     if cidr && value.has_host_bits() {
         return Err(PgError::new(
@@ -354,6 +363,9 @@ pub(crate) fn inet_recv(buf: &[u8], cidr: bool) -> Result<Datum> {
             "invalid external \"cidr\" value",
         )
         .with_detail("Value has bits set to right of mask."));
+    }
+    if !rest.is_empty() {
+        return Err(invalid_binary(""));
     }
     Ok(Datum::Inet(value))
 }

@@ -400,6 +400,15 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
                 _ => Datum::Null,
             });
         }
+        // `name` is a zero-based array of NAMEDATALEN "char"s, zero-padded past the text.
+        Datum::Text(name) => {
+            return Ok(match subs.as_slice() {
+                [Some(Subscript::Index(i @ 0..=63))] => {
+                    Datum::Char(usize::try_from(*i).ok().and_then(|i| name.as_bytes().get(i).copied()).unwrap_or(0))
+                }
+                _ => Datum::Null,
+            });
+        }
         other => return Err(type_mismatch("array", &other)),
     };
     subscript::fetch(&*arr, &subs)

@@ -613,7 +613,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let elem_ty = TypeId::new(elem, ty.typmod);
     let cap = (nitems as usize).min((buf.len() - pos) / 4 + 1);
     let mut items: Vec<Datum> = Vec::with_capacity(cap);
-    for _ in 0..nitems {
+    for index in 0..nitems {
         let itemlen = get_i32(buf, &mut pos)?;
         if itemlen == -1 {
             items.push(Datum::Null);
@@ -623,7 +623,13 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             return Err(PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, "insufficient data left in message"));
         }
         let end = pos + itemlen as usize;
-        items.push(tio::recv(ctx, elem_ty, &buf[pos..end])?);
+        items.push(tio::recv(ctx, elem_ty, &buf[pos..end]).map_err(|e| {
+            if !tio::is_unread_binary(&e) {
+                return e;
+            }
+            let message = format!("improper binary format in array element {}", index + 1);
+            PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, message)
+        })?);
         pos = end;
     }
     if pos != buf.len() {

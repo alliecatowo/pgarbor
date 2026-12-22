@@ -339,6 +339,8 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_statistic_ext" => ObjClass::Statistic.classid(),
         "pg_ts_config" => ObjClass::TsConfig.classid(),
         "pg_ts_dict" => ObjClass::TsDictionary.classid(),
+        "pg_ts_parser" => 3601,
+        "pg_ts_template" => 3764,
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
@@ -450,6 +452,9 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, style: PrintStyle) -> Result<Opti
 fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<String>> {
     let env = ctx.env;
     let snap = env.snapshot();
+    if let Some(system) = crate::system_objects::SYSTEM_RULES.iter().find(|r| r.oid == rule) {
+        return Ok(Some(system.definition(pretty)));
+    }
     let Some(r) = snap.relation(rule) else {
         let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
         return match user {

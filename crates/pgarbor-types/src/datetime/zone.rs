@@ -391,20 +391,28 @@ fn position(name: &str) -> Option<usize> {
     index::ZONES.binary_search_by(|(z, _, _)| fold(z).cmp(&wanted)).ok()
 }
 
+/// Names a PostgreSQL installation's zone directory links to another zone: the server's local time
+/// (UTC here) and the rules POSIX strings default to.
+const LINKS: [(&str, &str); 2] = [("localtime", "UTC"), ("posixrules", "America/New_York")];
+
+fn link(name: &str) -> Option<&'static (&'static str, &'static str)> {
+    LINKS.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+}
+
 /// The canonical spelling of a zone name, matched ASCII case-insensitively.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
-    position(name).map(|i| index::ZONES[i].0)
+    link(name).map(|l| l.0).or_else(|| position(name).map(|i| index::ZONES[i].0))
 }
 
 /// The names of all embedded zones.
 pub fn names() -> impl Iterator<Item = &'static str> {
-    index::ZONES.iter().map(|(name, _, _)| *name)
+    index::ZONES.iter().map(|(name, _, _)| *name).chain(LINKS.iter().map(|(name, _)| *name))
 }
 
 /// The rules of a named zone.
 pub fn zone(name: &str) -> Option<&'static Zone> {
     static CACHE: [OnceLock<Option<Zone>>; index::ZONES.len()] = [const { OnceLock::new() }; index::ZONES.len()];
-    let i = position(name)?;
+    let i = position(link(name).map_or(name, |l| l.1))?;
     CACHE[i]
         .get_or_init(|| {
             let (_, offset, len) = index::ZONES[i];

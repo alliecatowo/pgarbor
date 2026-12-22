@@ -68,8 +68,12 @@ pub(super) fn bind(
     let col = if target.live_columns().any(|c| c.name == root_name) {
         resolve_set_column(b, target, target_rt, &ObjectName(vec![ObjectNamePart::Identifier(root.clone())]))?
     } else {
-        let plain = name.0.len().saturating_sub(usize::from(marked));
-        resolve_set_column(b, target, target_rt, &ObjectName(name.0.iter().take(plain).cloned().collect()))?
+        // Keep the qualification (`t.col[1]`) for the error and its hint.
+        let mut parts = vec![ObjectNamePart::Identifier(root.clone())];
+        if let Some(AccessExpr::Dot(Expr::Identifier(id))) = chain.first() {
+            parts.push(ObjectNamePart::Identifier(id.clone()));
+        }
+        resolve_set_column(b, target, target_rt, &ObjectName(parts))?
     };
     let entry = insert_target::bind_path(b, target, root, chain.into_iter(), pos, true)?;
 

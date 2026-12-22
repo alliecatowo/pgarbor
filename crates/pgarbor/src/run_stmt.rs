@@ -5,7 +5,7 @@
 //! ## `run_statement(raw, params)` (simple protocol; `params` empty)
 //! Precondition: the caller ran `ensure_txn` (state `Started`/`ImplicitBlock`/`InBlock`/`Failed`).
 //! 1. **Activity / limits**: `shared.update_activity(|a| { a.state = Active; a.query = <whole query text>;
-//!    a.query_start_ms = now })`; `interrupts().begin_statement(deadline)` with `guc_derive::wait_limits`
+//!    a.query_start_us = now })`; `interrupts().begin_statement(deadline)` with `guc_derive::wait_limits`
 //!    (`statement_timeout`); `txn.set_limits(..)`. On exit (success or error): `end_statement`, activity back to
 //!    `idle` / `idle in transaction` / `idle in transaction (aborted)` (`BackendState::after_statement`).
 //! 2. **Failed block**: before binding anything else, if `block == Failed`: bind ONLY with the cached
@@ -113,10 +113,10 @@ impl Session {
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
     pub(crate) fn run_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
-        self.run_statement_started(raw, params, now_unix_ms())
+        self.run_statement_started(raw, params, now_unix_us())
     }
 
-    /// `run_statement` for a statement whose start time is `started` (unix ms). A simple Query
+    /// `run_statement` for a statement whose start time is `started` (unix us). A simple Query
     /// string shares one start time across its statements: PostgreSQL sets the statement start
     /// once per message, so `statement_timestamp()` agrees with the transaction start that the
     /// same message began.
@@ -131,8 +131,8 @@ impl Session {
         shared.update_activity(|a| {
             a.state = BackendState::Active;
             a.query = text;
-            a.query_start_ms = Some(started);
-            a.state_change_ms = started;
+            a.query_start_us = Some(started);
+            a.state_change_ms = started / 1000;
         });
 
         let outcome = self.run_statement_inner(raw, params);
@@ -781,6 +781,10 @@ fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
 }
 
 /// Wall-clock milliseconds since the unix epoch for `pg_stat_activity` (0 if the clock is before 1970).
+fn now_unix_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

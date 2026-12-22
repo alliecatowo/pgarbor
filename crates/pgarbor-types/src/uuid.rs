@@ -87,11 +87,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `uuid_recv`.
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    if buf.len() != 16 {
-        return Err(invalid_binary(""));
-    }
-    let mut u = [0u8; 16];
-    u.copy_from_slice(buf);
+    let u: [u8; 16] = crate::io::fixed(buf)?;
     Ok(Datum::Uuid(u))
 }
 
@@ -462,7 +458,7 @@ mod tests {
         assert_eq!(bytes, SAMPLE.to_vec());
         assert_eq!(recv(&ctx, TypeId::UUID, &bytes).unwrap(), d);
         let e = recv(&ctx, TypeId::UUID, &bytes[..15]).unwrap_err();
-        assert_eq!(e.sqlstate.code(), "22P03");
+        assert_eq!(e.sqlstate.code(), "08P01");
     }
 
     #[test]

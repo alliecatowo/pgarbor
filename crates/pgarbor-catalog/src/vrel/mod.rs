@@ -58,6 +58,7 @@
 //! | [`is_core`], [`is_columns`], [`is_constraints`], [`is_routines`], [`is_privileges`] | information_schema |
 //! | [`empty`], [`unsupported`] | the rest |
 pub mod empty;
+mod init_privs;
 mod foreign;
 pub mod is_columns;
 pub mod is_constraints;
@@ -155,6 +156,7 @@ pub trait VirtualRelation: Sync + Send {
 }
 
 const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
+    init_privs::RELATIONS,
     text_search::RELATIONS,
     triggers::RELATIONS,
     foreign::RELATIONS,

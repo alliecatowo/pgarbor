@@ -194,7 +194,13 @@ fn invoke_collated(
         }
     }
     let out = with_collated_ctx(&*ex.cx, collation, arg_types, result_type, |ctx| handle.call(args, ctx))?;
+    if is_populate_record(proc.name) {
+        check_populated_record(ex, result_type, &out)?;
+    }
     match proc.name {
+        "jsonb_populate_record_valid" if out == Datum::Bool(true) => {
+            populated_record_is_valid(ex, args, arg_types, collation)
+        }
         "pg_input_is_valid" if out == Datum::Bool(true) => {
             Ok(Datum::Bool(input_constraint_error(ex, args)?.is_none()))
         }
@@ -210,6 +216,58 @@ fn invoke_collated(
             })
         }
         _ => Ok(out),
+    }
+}
+
+/// The functions that build a row from JSON, whose values are input like any other.
+pub(crate) fn is_populate_record(name: &str) -> bool {
+    matches!(
+        name,
+        "json_populate_record"
+            | "jsonb_populate_record"
+            | "json_populate_recordset"
+            | "jsonb_populate_recordset"
+            | "json_to_record"
+            | "jsonb_to_record"
+            | "json_to_recordset"
+            | "jsonb_to_recordset"
+    )
+}
+
+/// The domain constraints of a row such a function built (PG `populate_record_field` ends in
+/// `domain_check`). The row type is a named composite, a domain over one, or a column definition
+/// list. A kept field of the base record was checked when that record was made.
+pub(crate) fn check_populated_record(ex: &mut Executor, row_ty: TypeId, row: &Datum) -> Result<()> {
+    use crate::eval_cast::check_domain_input;
+    let columns = ex.cx.se.env.record_shapes().named_fields(row_ty);
+    match (columns, row) {
+        (Some(columns), Datum::Record(fields)) => {
+            for ((_, ty), field) in columns.into_iter().zip(fields) {
+                check_domain_input(ex, ty, field)?;
+            }
+        }
+        (Some(_), _) => {}
+        (None, _) => check_domain_input(ex, row_ty, row)?,
+    }
+    Ok(())
+}
+
+/// `jsonb_populate_record_valid` for input the types accepted: false when a domain refuses it.
+fn populated_record_is_valid(
+    ex: &mut Executor,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    collation: u32,
+) -> Result<Datum> {
+    use crate::eval_cast::DomainCheckError;
+    const JSONB_POPULATE_RECORD: Oid = 3209;
+    let row_ty = arg_types.first().copied().ok_or_else(|| PgError::internal("no row argument"))?;
+    let handle = func::implementation(JSONB_POPULATE_RECORD)?;
+    let row = with_collated_ctx(&*ex.cx, collation, arg_types, row_ty, |ctx| handle.call(args, ctx))?;
+    match crate::eval_cast::check_domain_input(ex, row_ty, &row) {
+        Ok(()) => Ok(Datum::Bool(true)),
+        Err(DomainCheckError::Soft(_)) => Ok(Datum::Bool(false)),
+        Err(DomainCheckError::Hard(e)) => Err(e),
     }
 }
 

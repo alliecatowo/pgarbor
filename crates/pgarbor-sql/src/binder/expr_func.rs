@@ -74,6 +74,8 @@ use pgarbor_types::oids;
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -664,13 +666,13 @@ fn mark_sql_normalize(mut e: BoundExpr) -> BoundExpr {
     e
 }
 
-/// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
+/// Position of the `substring`/`substr`/`ceil`/`floor` keyword that opens a call whose first argument is `operand`:
 /// the word before the `(` and blanks that precede the operand's first token.
-fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
+fn call_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
     let text = src.text();
     let start = src.byte_offset(operand.span().start)?;
     let head = text.get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
-    ["substring", "substr"].into_iter().find_map(|kw| {
+    ["substring", "substr", "ceil", "floor"].into_iter().find_map(|kw| {
         let at = head.len().checked_sub(kw.len())?;
         head.get(at..)?.eq_ignore_ascii_case(kw).then(|| src.pos_of_byte(at))
     })
@@ -719,7 +721,7 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             // call, so resolution errors are reported at the function name rather than at the argument.
             let plain = *shorthand || *special || (substring_from.is_none() && substring_for.is_none());
             let call_pos = if plain {
-                substring_keyword_pos(b.src, expr).or(pos)
+                call_keyword_pos(b.src, expr).or(pos)
             } else {
                 pos
             };
@@ -969,10 +971,38 @@ fn bind_row_call_fields(b: &mut Binder, f: &Function, pos: Option<u32>, ec: Expr
     Ok(out)
 }
 
+/// Where PostgreSQL's parser gives up on `position(..)` without `IN`: the first comma of the call, or
+/// its closing parenthesis.
+fn position_syntax_error(b: &Binder, pos: Option<u32>) -> PgError {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location().unwrap_or_default();
+    let mut depth = 0usize;
+    for t in tokens.iter().skip_while(|t| b.src.char_pos(t.span.start) < pos) {
+        let near = match t.token {
+            Token::LParen => {
+                depth += 1;
+                continue;
+            }
+            Token::RParen if depth > 1 => {
+                depth -= 1;
+                continue;
+            }
+            Token::RParen => ")",
+            Token::Comma if depth == 1 => ",",
+            _ => continue,
+        };
+        return diag::syntax_error_near(near, b.src.char_pos(t.span.start));
+    }
+    diag::syntax_error_near(")", pos)
+}
+
 /// Special names handled without function lookup (module docs step 2). `None` when `name` is an
 /// ordinary function name.
 fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<Option<BoundExpr>> {
     let e = match name {
+        // POSITION has only its `x IN y` form: the grammar refuses a plain argument list.
+        "position" if matches!(f.name.0.as_slice(), [part] if part.as_ident().is_some_and(|i| i.quote_style.is_none())) => {
+            return Err(position_syntax_error(b, pos));
+        }
         "coalesce" => {
             let exprs = plain_exprs(f, pos)?;
             expr_misc::bind_coalesce(b, &refs(&exprs), pos, ec)?
@@ -1098,7 +1128,10 @@ fn ceil_floor(b: &mut Binder, name: &str, expr: &Expr, field: &CeilFloorKind, po
         CeilFloorKind::DateTimeField(_) => return Err(diag::syntax("syntax error", pos)),
         CeilFloorKind::Scale(v) => args.push(bind_arg(b, &Expr::Value(v.clone()), ec)?),
     }
-    pg_call(b, name, args, pos, ec)
+    // CEIL and FLOOR are ordinary function names in PG's grammar: no `pg_catalog` is implied.
+    let pos = call_keyword_pos(b.src, expr).or(pos);
+    let n = args.len();
+    resolve_and_build_call(b, None, name, args, vec![None; n], false, pos, ec)
 }
 
 /// Named/positional argument binding of a call (module docs step 3). WITHIN GROUP sort keys are
@@ -1393,7 +1426,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn substring_keyword_position_precedes_the_argument() {
+    fn call_keyword_position_precedes_the_argument() {
         use crate::source::SourceMap;
         use sqlparser::dialect::PostgreSqlDialect;
         use sqlparser::parser::Parser;
@@ -1405,7 +1438,7 @@ mod tests {
                 .and_then(|mut p| p.parse_expr())
                 .expect("test expression parses");
             match parsed {
-                Expr::Substring { expr, .. } => assert_eq!(substring_keyword_pos(&src, &expr), Some(want), "{sql}"),
+                Expr::Substring { expr, .. } => assert_eq!(call_keyword_pos(&src, &expr), Some(want), "{sql}"),
                 _ => unreachable!("test input is a SUBSTRING call"),
             }
         }
