@@ -1862,9 +1862,11 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         if let Some(feature) = database_session_word(cx) {
             return Ok(unsupported(feature));
         }
-        let guc = if cx.word("ALL") {
-            "all".to_string()
-        } else if cx.word("TIME") {
+        if cx.word("ALL") {
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterDatabase { name, action: AlterDatabaseAction::ResetAll });
+        }
+        let guc = if cx.word("TIME") {
             cx.expect_word("ZONE")?;
             "timezone".to_string()
         } else {
@@ -1887,7 +1889,7 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 /// `name FROM CURRENT`.
 fn alterdb_set(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     if cx.word("TABLESPACE") {
-        return Ok(Parsed::Unsupported("ALTER DATABASE SET TABLESPACE"));
+        return Ok(Parsed::Value(AlterDatabaseAction::SetTablespace(cx.ident()?)));
     }
     if let Some(feature) = database_session_word(cx) {
         return Ok(Parsed::Unsupported(feature));
@@ -1915,14 +1917,13 @@ fn alterdb_set(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     Ok(Parsed::Value(AlterDatabaseAction::Set { name: guc, value: Some(values), reset: false }))
 }
 
-/// `[WITH] alterdb_opt_item+`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
-/// most once, in any order.
+/// `[WITH] alterdb_opt_item*`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
+/// most once, in any order. An empty list is accepted (PG `createdb_opt_list`).
 fn alterdb_options(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
     cx.word("WITH");
     let mut allow_connections: Option<bool> = None;
     let mut connection_limit: Option<i32> = None;
     let mut is_template: Option<bool> = None;
-    let mut count = 0usize;
     loop {
         let t = cx.peek();
         if cx.word("CONNECTION") {
@@ -1950,10 +1951,6 @@ fn alterdb_options(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
         } else {
             break;
         }
-        count += 1;
-    }
-    if count == 0 {
-        return Err(cx.fail_here());
     }
     Ok(Parsed::Value(AlterDatabaseAction::Options { allow_connections, connection_limit, is_template }))
 }
@@ -2468,6 +2465,22 @@ mod tests {
     fn run(sql: &str) -> Result<ExtraStatement> {
         let src = SourceMap::new(sql);
         parse_extra(lex(sql), &src)
+    }
+
+    #[test]
+    fn alter_database_forms_parse_to_their_actions() {
+        let db = |action| ExtraStatement::AlterDatabase { name: "d".into(), action };
+        assert_eq!(
+            ok("ALTER DATABASE d"),
+            db(AlterDatabaseAction::Options { allow_connections: None, connection_limit: None, is_template: None })
+        );
+        assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::ResetAll));
+        assert_eq!(
+            ok("ALTER DATABASE d SET TABLESPACE pg_default"),
+            db(AlterDatabaseAction::SetTablespace("pg_default".into()))
+        );
+        assert!(run("ALTER DATABASE d SET TABLESPACE").is_err());
+        assert!(run("ALTER DATABASE d SET enable_indexscan").is_err());
     }
 
     #[test]

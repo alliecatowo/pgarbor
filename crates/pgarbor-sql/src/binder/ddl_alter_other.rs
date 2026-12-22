@@ -17,7 +17,7 @@
 //! | [`bind_alter_role`] | `ALTER ROLE|USER r WITH options` -> `Role{changes: RoleChanges}` (SUPERUSER, CREATEDB, CREATEROLE, INHERIT, LOGIN, REPLICATION, BYPASSRLS, CONNECTION LIMIT n, [ENCRYPTED] PASSWORD 'x'|NULL, VALID UNTIL 'ts' parsed with `io::input` as timestamptz -> µs); `RENAME TO` -> `RenameRole`; `SET guc = v|TO DEFAULT|FROM CURRENT`, `RESET guc` -> `RoleConfig`; `IN DATABASE` 0A000 |
 //! | extras: [`bind_alter_sequence`] | `ALTER SEQUENCE [IF EXISTS] s <options>` -> `Sequence{options: SequenceOptions, owned_by}` (value range checks as `CREATE SEQUENCE`: 22023 `MINVALUE (5) must be less than MAXVALUE (3)`, `START value (0) cannot be less than MINVALUE (1)`, `RESTART value (0) cannot be less than MINVALUE (1)`, `INCREMENT must not be zero`; `AS type` changes bounds); `RENAME TO`/`OWNER TO`/`SET SCHEMA`/`SET LOGGED|UNLOGGED` -> relation actions with `keyword = Sequence`; `OWNED BY t.c|NONE` (42809 `sequence must be in same schema as table it is linked to`, 55000 `sequence must have same owner as table it is linked to`) |
 //! | extras: [`bind_alter_domain`] | `ALTER DOMAIN d SET DEFAULT e|DROP DEFAULT|SET NOT NULL|DROP NOT NULL|ADD CONSTRAINT c CHECK (..) [NOT VALID]|DROP CONSTRAINT [IF EXISTS] c|RENAME CONSTRAINT|VALIDATE CONSTRAINT|RENAME TO|OWNER TO|SET SCHEMA` -> the matching `AlterAction::Domain*` |
-//! | extras: [`bind_alter_database`] | `ALTER DATABASE d RENAME TO|OWNER TO|WITH (ALLOW_CONNECTIONS, CONNECTION LIMIT, IS_TEMPLATE)|SET guc|RESET guc` -> `RenameDatabase`/`DatabaseOwner`/`DatabaseOptions`/`DatabaseConfig` |
+//! | extras: [`bind_alter_database`] | `ALTER DATABASE d RENAME TO|OWNER TO|WITH (ALLOW_CONNECTIONS, CONNECTION LIMIT, IS_TEMPLATE)|SET guc|SET guc FROM CURRENT|RESET guc|RESET ALL|SET TABLESPACE t` -> `RenameDatabase`/`DatabaseOwner`/`DatabaseOptions`/`DatabaseConfig`/`DatabaseConfigFromCurrent`/`DatabaseResetAll`/`DatabaseTablespace` |
 //! | extras: [`bind_alter_matview`] | `ALTER MATERIALIZED VIEW m RENAME TO|SET SCHEMA|OWNER TO|RENAME COLUMN` |
 //!
 //! Role references (`OWNER TO r`, `CURRENT_USER`, `SESSION_USER`, `CURRENT_ROLE`) resolve with
@@ -539,10 +539,17 @@ pub fn bind_alter_type_rename_attribute(
 pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseAction) -> Result<BoundStatement> {
     let env = b.env;
     let db = b.ident(name);
-    if env.snapshot().database_by_name(&db).is_none() {
+    // SET TABLESPACE checks the transaction block before the database lookup (executor), so it is
+    // bound without the lookup here.
+    if !matches!(action, AlterDatabaseAction::SetTablespace(_)) && env.snapshot().database_by_name(&db).is_none() {
         return Err(errors::database_does_not_exist(&db));
     }
     match action {
+        AlterDatabaseAction::SetTablespace(id) => {
+            let tablespace = b.ident(id);
+            Ok(alter(AlterAction::DatabaseTablespace { name: db, tablespace }))
+        }
+        AlterDatabaseAction::ResetAll => Ok(alter(AlterAction::DatabaseResetAll { name: db })),
         AlterDatabaseAction::RenameTo(id) => {
             let new_name = b.ident(id);
             if db == b.ctx.session.database {
@@ -576,7 +583,7 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
                 return Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }));
             }
             match value {
-                None => Err(unsupported("ALTER DATABASE ... SET ... FROM CURRENT")),
+                None => Ok(alter(AlterAction::DatabaseConfigFromCurrent { name: db, guc })),
                 // `TO DEFAULT` removes the setting, as RESET does.
                 Some(vals) if vals.len() == 1 && vals[0].eq_ignore_ascii_case("default") => {
                     Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }))
