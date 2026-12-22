@@ -746,7 +746,7 @@ fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<StoredE
     let mut refs: Vec<i16> = Vec::new();
     let no_names = |_: i16| -> Option<String> { None };
     let (_bound, stored_expr) =
-        stored::bind_ddl_expr(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
+        stored::bind_ddl_expr_with_source(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
     Ok(stored_expr)
 }
 
