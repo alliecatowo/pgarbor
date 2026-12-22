@@ -280,6 +280,7 @@ fn stage_statement(
         let toks = copy_on_option_values(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
+        reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
         let recursive = recursive_view(&toks);
         let is_recursive_view = recursive.is_some();
@@ -5237,6 +5238,33 @@ fn reject_constraint_storage_params(toks: &[TokenWithSpan], src: &SourceMap) -> 
     Ok(())
 }
 
+/// `CREATE [UNIQUE] INDEX .. INCLUDE (elements)`: gram.y accepts an expression as an included element
+/// (`index_elem`), and PG's `DefineIndex` rejects it as 0A000 with no position. sqlparser's `INCLUDE`
+/// takes bare identifiers only, so the statement is rejected here when a group element contains a `(`.
+/// Only that first `INCLUDE (` group of the index statement is examined.
+fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is_lparen = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::LParen));
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let Some(index_at) = (1..sig.len().min(4)).find(|&k| word(k).as_deref() == Some("INDEX")) else { return Ok(()) };
+    let Some(inc) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1))
+    else {
+        return Ok(());
+    };
+    let end = after_group(toks, &sig, inc + 1).saturating_sub(1);
+    if (inc + 2..end).any(is_lparen) {
+        return Err(expression_in_include());
+    }
+    Ok(())
+}
+
+fn expression_in_include() -> PgError {
+    PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "expressions are not supported in included columns")
+}
+
 /// Significant index just after the `)` that closes the `(` at significant index `open`; `open` itself
 /// when the parentheses never balance.
 fn after_group(toks: &[TokenWithSpan], sig: &[usize], open: usize) -> usize {
@@ -6014,6 +6042,8 @@ mod tests {
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 'abc'))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv DEFAULT (siglen = 100))").as_deref(), Some("42601"));
         assert!(parse("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").is_ok());
+        assert_eq!(code("CREATE INDEX i ON d (a) INCLUDE (lower(b))").as_deref(), Some("0A000"));
+        assert!(parse("CREATE INDEX i ON d (a) INCLUDE (b, c)").is_ok());
     }
 
     /// SQL/JSON parse-analysis errors: WITH WRAPPER + OMIT QUOTES, bad top-level ON ERROR, double ORDINALITY.
