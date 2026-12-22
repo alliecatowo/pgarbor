@@ -17,7 +17,7 @@ use pgarbor_types::TypeId;
 
 use crate::build;
 use crate::build_dml::{
-    check_update_targets, column_of, default_expr, generated_exprs, in_level, lower_assignment, lower_returning,
+    check_update_targets, column_of, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
     lower_value, remap_columns, table_ref, target_alias, target_checks, with_ctes,
 };
 use crate::context::PlannerState;
@@ -192,15 +192,19 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         actions.push(MergePlanAction { match_kind: w.match_kind, condition, kind });
     }
 
-    // RETURNING input: image ++ old ++ new ++ input row ++ [action].
     let (target_rt, old_rt, new_rt, action_rt) = (m.target_rt, m.old_rt, m.new_rt, m.action_rt);
+    // RETURNING input: image ++ old ++ new ++ input row ++ [action, old tableoid, new tableoid].
     let ret_map = |c: &ColumnRef| -> Result<u32> {
         if c.levels_up != 0 {
             return Err(PgError::internal("unexpected outer column reference in MERGE RETURNING"));
         }
+        // The relation OID of a row version, NULL when the row does not exist.
+        if c.attnum == TABLEOID_ATTNUM && (c.rt_index == old_rt || c.rt_index == new_rt) {
+            return Ok(3 * ncols + width + if c.rt_index == old_rt { 1 } else { 2 });
+        }
         let attslot = |c: &ColumnRef| -> Result<u32> {
             if c.attnum < 1 || c.attnum as u32 > ncols {
-                return Err(PgError::unimplemented("PLN-17", "whole-row or system column reference in MERGE RETURNING"));
+                return Err(PgError::unimplemented("PLN-17", "system column reference in MERGE RETURNING"));
             }
             Ok(c.attnum as u32 - 1)
         };
@@ -216,7 +220,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             Ok(3 * ncols + input_map(c)?)
         }
     };
-    let (returning, out) = lower_returning(st, &m.returning, &ret_map)?;
+    let entries = expand_whole_rows(&m.returning, target, &[(target_rt, false), (old_rt, true), (new_rt, true)])?;
+    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
     let node = ModifyTableNode {
@@ -228,6 +233,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         update: None,
         returning,
         returning_extra_from: None,
+        returning_versions: false,
         merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, actions }),
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))

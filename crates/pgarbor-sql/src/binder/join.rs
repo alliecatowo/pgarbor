@@ -118,6 +118,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         cols_visible: true,
         lateral_only: false,
         lateral_ok: true,
+        view: None,
     });
     Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals })))
 }
@@ -574,6 +575,7 @@ mod tests {
             cols_visible: true,
             lateral_only: false,
             lateral_ok: true,
+            view: None,
         };
         // a (rt 1), b (rt 2), join(a, b) output (index 2), c (rt 3)
         let ns = vec![item(Some(1)), item(Some(2)), item(None), item(Some(3))];

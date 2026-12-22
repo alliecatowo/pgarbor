@@ -57,7 +57,7 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::select::{self, QueryCtx};
 use super::setop;
 use super::target_table::{self, DmlKind};
-use super::update_delete;
+use super::returning::bind_returning;
 use super::values::{self, InsertTargetCol};
 use crate::diag;
 use crate::ir::{
@@ -223,7 +223,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         }
     }
 
-    let returning = update_delete::bind_returning(b, ins.returning.as_deref())?;
+    let returning = bind_returning(b, ins.returning.as_deref(), target_rt)?;
 
     Ok(BoundInsert {
         target,
@@ -233,7 +233,9 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         source,
         overriding,
         on_conflict,
-        returning,
+        returning: returning.items,
+        old_rt: returning.old_rt,
+        new_rt: returning.new_rt,
     })
 }
 

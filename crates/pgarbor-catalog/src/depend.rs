@@ -230,6 +230,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Collation(c) => (ObjClass::Collation, c.oid, c.owner, None),
             ExtObject::Extension(e) => (ObjClass::Extension, e.oid, e.owner, None),
             ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
+            ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) => continue,
@@ -468,6 +469,40 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
             push_expr_normal(out, me, d);
         }
     }
+    match &t.def {
+        TypeDef::Range(r) => {
+            push(out, me, type_addr(snapshot, r.subtype), DepType::Normal);
+            push(out, me, ObjectAddress::new(ObjClass::OpClass, r.opclass), DepType::Normal);
+            if r.collation != 0 {
+                push(out, me, ObjectAddress::new(ObjClass::Collation, r.collation), DepType::Normal);
+            }
+            for f in [r.canonical, r.subdiff] {
+                if f != 0 {
+                    push(out, me, ObjectAddress::proc(f), DepType::Normal);
+                }
+            }
+            push_constructors(out, me, &r.constructors);
+        }
+        TypeDef::Multirange { range, constructors } => {
+            push(out, me, ObjectAddress::type_(*range), DepType::Internal);
+            push_constructors(out, me, constructors);
+        }
+        TypeDef::Base(b) => {
+            for f in [b.input, b.output, b.receive, b.send] {
+                if f != 0 {
+                    push(out, me, ObjectAddress::proc(f), DepType::Normal);
+                }
+            }
+        }
+        TypeDef::Enum { .. } | TypeDef::Domain { .. } | TypeDef::Shell => {}
+    }
+}
+
+/// Constructor functions belong to the type they build.
+fn push_constructors(out: &mut Vec<DepEntry>, of: ObjectAddress, constructors: &[Oid]) {
+    for f in constructors {
+        push(out, ObjectAddress::proc(*f), of, DepType::Internal);
+    }
 }
 
 fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEntry>) {
@@ -601,6 +636,14 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsConfig(c) => {
             let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+            let dictionaries: std::collections::BTreeSet<_> = c.mappings.values().flatten().copied().collect();
+            for dictionary in dictionaries {
+                push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
+            }
+        }
+        ExtObject::TsDict(d) => {
+            let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
+            push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
         }
         // `derive_language` covers the builtin languages too.
         ExtObject::Language(_) => {}
