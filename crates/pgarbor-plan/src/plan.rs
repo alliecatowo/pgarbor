@@ -145,6 +145,8 @@ pub struct ViewAccess {
     /// Referenced attnums (empty: any one column will do).
     pub select_cols: Vec<i16>,
     pub check_as: Option<Oid>,
+    /// `FOR UPDATE` or `FOR SHARE` covers the view, which takes `UPDATE` on it.
+    pub locked: bool,
 }
 
 /// A complete plan.
@@ -1058,6 +1060,10 @@ pub struct LockTarget {
     pub system: Vec<(u32, i16)>,
     /// The rows can come from any member of the table's inheritance tree.
     pub inherited: bool,
+    pub strength: LockStrength,
+    pub wait: LockWait,
+    /// Whose UPDATE privilege counts, if not that of the current user: the owner of the view that reads the table.
+    pub check_as: Option<Oid>,
 }
 
 /// `FOR UPDATE ...`: for each input row take a key lock (`KvWrite` row lock via the txn's lock hook) on
@@ -1067,8 +1073,6 @@ pub struct LockTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockRowsNode {
     pub input: PlanNode,
-    pub strength: LockStrength,
-    pub wait: LockWait,
     pub targets: Vec<LockTarget>,
 }
 

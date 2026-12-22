@@ -65,7 +65,8 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalStarts, Policy, ScanReads, ScanSource};
+use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalStarts, Policy, ScanReads, ScanSource};
+use crate::row_marks;
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
@@ -85,6 +86,13 @@ fn internal(message: impl Into<String>) -> PgError {
 /// Build the logical plan of a complete query (module docs).
 pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     pgarbor_common::stack::check()?;
+    let locked;
+    let q = if q.locking.is_empty() {
+        q
+    } else {
+        locked = row_marks::spread(st, q)?;
+        &locked
+    };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();
@@ -132,6 +140,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         }
         note_columns_only_tested(st, &mut plan, sel)?;
     }
+    row_marks::check_outer_joins(&plan, &q.locking)?;
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -477,7 +486,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
-                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as, locked: entry.access.update });
             }
             ScanSource::Subquery(build_query(st, query)?)
         }
@@ -858,64 +867,35 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Range-table indexes that must carry a row-id slot: the scans named by the locking clauses
-/// (`of` empty = every base table of the block).
+/// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
+/// ([`row_marks::spread`]).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
-    for clause in &q.locking {
-        if clause.of.is_empty() {
-            for (i, entry) in sel.range_table.iter().enumerate() {
-                if matches!(entry.kind, RangeKind::Relation { .. }) || entry.access.rls_wrapper {
-                    out.push((i + 1) as u32);
-                }
-            }
-        } else {
-            out.extend(clause.of.iter().copied());
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
+    let is_table = |rt: &u32| {
+        entry_at(&sel.range_table, *rt).is_ok_and(|e| matches!(e.kind, RangeKind::Relation { .. }) || e.access.rls_wrapper)
+    };
+    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
 }
 
-fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+/// Lock the tables that the locking clauses name; a sub-select has clauses of its own.
+fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let mut tables: Vec<LockedTable> = Vec::new();
     for clause in &q.locking {
-        let mut tables: Vec<(Oid, u32)> = Vec::new();
-        let indexes: Vec<u32> = if clause.of.is_empty() {
-            (1..=sel.range_table.len() as u32).collect()
-        } else {
-            clause.of.clone()
-        };
-        for rt_index in indexes {
+        for &rt_index in &clause.of {
             let entry = entry_at(&sel.range_table, rt_index)?;
             let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
-            match &secured.as_ref().unwrap_or(entry).kind {
-                RangeKind::Relation { oid, .. } => tables.push((*oid, rt_index)),
-                _ if clause.of.is_empty() => {}
-                _ => return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a subquery or function in FROM")),
+            let entry = secured.as_ref().unwrap_or(entry);
+            if let RangeKind::Relation { oid, .. } = &entry.kind {
+                let (strength, wait, check_as) = (clause.strength, clause.wait, entry.access.check_as);
+                tables.push(LockedTable { table: *oid, rt_index, strength, wait, check_as });
             }
         }
-        if tables.is_empty() {
-            continue;
-        }
-        let vars = plan.vars.clone();
-        let out = plan.out.clone();
-        let rels = plan.rels.clone();
-        let level = plan.level;
-        plan = LogicalPlan {
-            node: LogicalNode::LockRows(Box::new(LogicalLockRows {
-                input: plan,
-                strength: clause.strength,
-                wait: clause.wait,
-                tables,
-            })),
-            vars,
-            out,
-            rels,
-            level,
-        };
     }
-    Ok(plan)
+    if tables.is_empty() {
+        return Ok(plan);
+    }
+    let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
+    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables }));
+    Ok(LogicalPlan { node, vars, out, rels, level })
 }
 
 /// The range entry for a 1-based range-table index.

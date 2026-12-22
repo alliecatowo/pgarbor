@@ -1128,16 +1128,11 @@ mod tests {
     }
 
     #[test]
-    fn move_before_orders_dependency_first() {
-        let mut order = vec![0, 1, 2];
-        assert!(move_before(&mut order, 2, 0));
-        assert_eq!(order, vec![2, 0, 1]);
-        // Now 2 sits before 0; an item already in front of `before` is not moved.
-        assert!(!move_before(&mut order, 2, 0));
-        assert_eq!(order, vec![2, 0, 1]);
-        // 0 is after 2, so it can move in front of 2.
-        assert!(move_before(&mut order, 0, 2));
-        assert_eq!(order, vec![0, 2, 1]);
+    fn with_items_follow_the_items_they_read() {
+        assert_eq!(dependency_order(3, &[]), Ok(vec![0, 1, 2]));
+        // Item 1 is the first that can lead, and trades places with item 0; then 2 does.
+        assert_eq!(dependency_order(3, &[(0, 2)]), Ok(vec![1, 2, 0]));
+        assert_eq!(dependency_order(2, &[(0, 1), (1, 0)]), Err(0));
     }
 
     #[test]

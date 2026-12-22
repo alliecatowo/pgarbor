@@ -268,10 +268,19 @@ pub struct LogicalStarts {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogicalLockRows {
     pub input: LogicalPlan,
+    /// The tables to lock, in this order; the scan of each has `with_rowid`.
+    pub tables: Vec<LockedTable>,
+}
+
+/// One table of [`LogicalLockRows`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockedTable {
+    pub table: Oid,
+    pub rt_index: u32,
     pub strength: LockStrength,
     pub wait: LockWait,
-    /// (table oid, rt_index) pairs to lock; each rt_index's scan has `with_rowid`.
-    pub tables: Vec<(Oid, u32)>,
+    /// Whose privilege to lock it counts, if not that of the current user.
+    pub check_as: Option<Oid>,
 }
 
 /// Convenience: the type list of a plan's output.

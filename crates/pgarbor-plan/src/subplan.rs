@@ -557,7 +557,8 @@ mod tests {
     #[test]
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_body(&mut root, &|_| 0, 1, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -582,7 +583,8 @@ mod tests {
         };
         let scan = |attnum| result_node(vec![col(1, 1, attnum)]);
         let mut root = nested_loop(scan(1), nested_loop(scan(2), scan(1)));
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_body(&mut root, &|_| 0, 1, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 1), col(0, 1, 2)]);
         let NodeKind::NestedLoop(top) = &root.kind else { return Err(PgError::internal("not a nested loop")) };
         let NodeKind::NestedLoop(low) = &top.inner.kind else { return Err(PgError::internal("not a nested loop")) };
@@ -609,7 +611,8 @@ mod tests {
             TypeId::BOOL,
         );
         let mut root = result_node(vec![nested]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_body(&mut root, &|_| 0, 1, &mut corr)?;
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -624,7 +627,8 @@ mod tests {
     #[test]
     fn plain_expressions_are_untouched() -> PgResult<()> {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_body(&mut root, &|_| 0, 1, &mut corr)?;
         assert!(corr.args.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())

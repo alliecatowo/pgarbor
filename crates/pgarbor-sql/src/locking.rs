@@ -17,7 +17,7 @@ use crate::strict_check::colid;
 const MARKER: &str = "\0pgarbor lock ";
 
 /// `FOR UPDATE` etc., as PostgreSQL writes the clause in messages.
-pub(crate) fn clause_name(strength: LockStrength) -> &'static str {
+pub fn clause_name(strength: LockStrength) -> &'static str {
     match strength {
         LockStrength::Update => "FOR UPDATE",
         LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",

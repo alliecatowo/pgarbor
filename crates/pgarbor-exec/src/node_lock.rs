@@ -51,8 +51,6 @@ struct LockRowsOp {
     last: Vec<Option<(Oid, u64)>>,
     tables_locked: bool,
     input: Box<dyn RowSource>,
-    strength: LockStrength,
-    wait: LockWait,
     targets: Vec<LockTargetRt>,
     /// The plan below, to run again for a row that has changed.
     recheck: Recheck,
@@ -85,7 +83,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
     // PG `markQueryForLocking` sets ACL_SELECT_FOR_UPDATE (= ACL_UPDATE) on every locked relation,
     // whatever the strength, so each locked table needs UPDATE (table-level, 42501 otherwise).
     for t in &n.targets {
-        perm::require_row_locks(&b.cx.se, t.table_oid, None)?;
+        perm::require_row_locks(&b.cx.se, t.table_oid, t.check_as)?;
     }
     let mut targets = Vec::with_capacity(n.targets.len());
     for t in &n.targets {
@@ -100,7 +98,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         }
         // PG `ExecCheckXactReadOnly`: a row lock needs write permission (ACL_UPDATE) on a non-temp relation.
         if !td.schema.starts_with("pg_temp") {
-            let what = match n.strength {
+            let what = match t.strength {
                 LockStrength::Update => "SELECT FOR UPDATE",
                 LockStrength::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
                 LockStrength::Share => "SELECT FOR SHARE",
@@ -113,7 +111,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         targets.push(LockTargetRt { td, members: members_of(t, b.cx.se.env.snapshot()), slots: t.clone() });
     }
     let recheck = Recheck::of(&n.input);
-    Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, recheck, tables_locked: false }))
+    Ok(Box::new(LockRowsOp { last: Vec::new(), input, targets, recheck, tables_locked: false }))
 }
 
 impl RowSource for LockRowsOp {
@@ -145,7 +143,7 @@ impl RowSource for LockRowsOp {
                 }
             };
             let rows: Vec<Option<(Oid, u64)>> = self.targets.iter().map(|t| identity(&row, t)).collect::<Result<_>>()?;
-            if let Some(row) = lock_row_targets(ex, &self.targets, &rows, &self.recheck, self.strength, self.wait, row)? {
+            if let Some(row) = lock_row_targets(ex, &self.targets, &rows, &self.recheck, row)? {
                 self.last = rows;
                 return Ok(Some(row));
             }
@@ -169,8 +167,6 @@ fn lock_row_targets(
     targets: &[LockTargetRt],
     rows: &[Option<(Oid, u64)>],
     recheck: &Recheck,
-    strength: LockStrength,
-    wait: LockWait,
     mut row: Row,
 ) -> Result<Option<Row>> {
     let mut changed = false;
@@ -178,7 +174,7 @@ fn lock_row_targets(
         // Outer-joined side without a match: nothing to lock.
         let Some((table, rowid)) = *locked else { continue };
         let member = if table == t.td.oid { Rc::clone(&t.td) } else { table_desc(&*ex.cx, table)? };
-        let mode = lock_mode(strength);
+        let (wait, mode) = (t.slots.wait, lock_mode(t.slots.strength));
         let policy = wait_policy(wait);
         if rowstore::written_since_query_start(ex, table, rowid) {
             return Ok(None);
@@ -256,6 +252,7 @@ fn replace_table_slots(row: &mut Row, start: usize, ncols: usize, latest: Vec<Da
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_common::SqlState;
 
     #[test]
     fn strength_maps_to_lock_mode() {
