@@ -80,3 +80,72 @@ fn parameter_privileges_are_shared_and_enforced() {
     let mut other = db.session("main", options).expect("connect to the other database");
     assert_eq!(text(&mut other, stored), ["log_statement {postgres=sA/postgres,holder=s/postgres}"]);
 }
+
+#[test]
+fn defaults_are_sorted_and_reads_miss_the_statement_own_large_objects() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE a; CREATE ROLE b");
+    execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO b");
+    execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT UPDATE ON TABLES TO a");
+    execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC");
+    execute(&mut s, "ALTER DEFAULT PRIVILEGES REVOKE USAGE ON TYPES FROM PUBLIC");
+    execute(&mut s, "CREATE TABLE t (id int); CREATE TYPE pair AS (x int)");
+    let sorted = ["{=r/postgres,postgres=arwdDxtm/postgres,a=w/postgres,b=a/postgres}"];
+    assert_eq!(text(&mut s, "SELECT relacl::text FROM pg_class WHERE relname = 't'"), sorted);
+    assert_eq!(text(&mut s, "SELECT defaclacl::text FROM pg_default_acl WHERE defaclobjtype = 'r'"), sorted);
+    // A composite type takes the defaults for types, a table's row type does not.
+    let types = "SELECT typname || ' ' || coalesce(typacl::text, '-') FROM pg_type WHERE typname IN ('t', 'pair') ORDER BY 1";
+    assert_eq!(text(&mut s, types), ["pair {postgres=U/postgres}", "t -"]);
+
+    // SELECT is checked on the object as the statement sees it, UPDATE on its latest state.
+    let sql = "SELECT has_largeobject_privilege('a', lo_create(5001), 'SELECT')::text, \
+               has_largeobject_privilege('a', lo_create(5002), 'UPDATE')::text";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Null, Datum::Text("false".to_string())]]);
+    assert_eq!(text(&mut s, "SELECT has_largeobject_privilege('a', 5001, 'SELECT')::text"), ["false"]);
+    let missing = ("42704".to_string(), "large object 5003 does not exist".to_string());
+    assert_eq!(error(&mut s, "SELECT lo_get(lo_from_bytea(5003, 'x'))"), missing);
+}
+
+#[test]
+fn type_usage_is_required_wherever_a_type_is_built_in() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u");
+    execute(&mut s, "CREATE DOMAIN d AS int; CREATE TYPE c AS (a int); CREATE TABLE r (a int); CREATE TABLE own (a int)");
+    execute(&mut s, "ALTER TABLE own OWNER TO u");
+    execute(&mut s, "REVOKE USAGE ON TYPE d, c, r, macaddr FROM PUBLIC");
+    execute(&mut s, "SET ROLE u");
+    for (name, sql) in [
+        ("d", "CREATE TABLE x (a d[])"),
+        ("r", "CREATE TABLE x (a r)"),
+        ("macaddr", "CREATE TABLE x (a macaddr)"),
+        ("c", "CREATE TABLE x OF c"),
+        ("d", "ALTER TABLE own ALTER a TYPE d"),
+        ("d", "CREATE VIEW x AS SELECT 1::d AS a"),
+        ("d", "CREATE DOMAIN x AS d"),
+        ("d", "CREATE TYPE x AS (a d)"),
+        ("d", "CREATE TYPE x AS RANGE (subtype = d)"),
+        ("d", "CREATE FUNCTION x(d) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("d", "CREATE FUNCTION x() RETURNS SETOF d LANGUAGE sql AS 'SELECT 1'"),
+    ] {
+        assert_eq!(error(&mut s, sql), ("42501".to_string(), format!("permission denied for type {name}")), "{sql}");
+    }
+    // Using a type in an expression needs no privilege.
+    execute(&mut s, "SELECT 1::d");
+    let held = "SELECT concat_ws(',', has_type_privilege('d', 'USAGE'), has_type_privilege('d[]', 'USAGE'), \
+                has_type_privilege('macaddr', 'USAGE'), has_type_privilege('int4', 'USAGE'))";
+    assert_eq!(text(&mut s, held), ["f,f,f,t"]);
+    execute(&mut s, "RESET ROLE; GRANT USAGE ON TYPE r, macaddr TO u; SET ROLE u; CREATE TABLE x (a r, b macaddr)");
+    execute(&mut s, "RESET ROLE; DROP TABLE x");
+    for (sql, message) in [
+        ("GRANT USAGE ON TYPE _int4 TO u", "cannot set privileges of array types"),
+        ("GRANT USAGE ON TYPE int4multirange TO u", "cannot set privileges of multirange types"),
+    ] {
+        assert_eq!(error(&mut s, sql), ("0LP01".to_string(), message.to_string()));
+    }
+    // The row type's privileges go with the table, and with the role that held them.
+    execute(&mut s, "DROP TABLE r; DROP OWNED BY u; DROP ROLE u");
+    let left = "SELECT typname || ' ' || typacl::text FROM pg_type WHERE typacl IS NOT NULL ORDER BY 1";
+    assert_eq!(text(&mut s, left), ["c {postgres=U/postgres}", "d {postgres=U/postgres}", "macaddr {postgres=U/postgres}"]);
+}

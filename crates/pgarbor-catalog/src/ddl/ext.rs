@@ -56,16 +56,22 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// USAGE on a type for the current user (42501 `permission denied for type t`). Builtin types and
-    /// rowtypes have no stored ACL, and the default grants USAGE to PUBLIC.
+    /// USAGE on a type for the current user (42501 `permission denied for type t`). Arrays go by their element
+    /// type, which the message then names (PG `aclcheck_error_type`).
     pub(crate) fn require_type_usage(&mut self, oid: Oid) -> Result<()> {
         let snap = self.snapshot()?;
-        let oid = match snap.user_type(oid) {
-            Some(UserTypeRef::TypeArray(elem)) => elem,
+        let Some((owner, acl)) = snap.type_owner_acl(snap.privilege_type(oid)) else { return Ok(()) };
+        // The default ACL lets everyone use the type.
+        if acl.is_none() {
+            return Ok(());
+        }
+        let shown = match snap.user_type(oid) {
+            Some(UserTypeRef::TypeArray(_) | UserTypeRef::RowTypeArray(_)) => snap.privilege_type(oid),
+            None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => snap.privilege_type(oid),
             _ => oid,
         };
-        let Some(t) = snap.type_obj(oid) else { return Ok(()) };
-        self.require_acl(&snap, AclObject::Type, t.owner, t.acl.as_ref(), acl_mode::USAGE, &t.name)
+        let name = pgarbor_types::names::format_type(&self.env()?, shown, -1)?;
+        self.require_acl(&snap, AclObject::Type, owner, acl, acl_mode::USAGE, &name)
     }
 
     /// EXECUTE on a function for the current user (42501 `permission denied for function f`).

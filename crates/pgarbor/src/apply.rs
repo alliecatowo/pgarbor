@@ -574,6 +574,7 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::Aggregate(_) => ObjClass::Proc,
         // Keyed by the OID of the built-in routine whose ACL it replaces.
         ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
+        ExtObject::TypeAcl(_) => ObjClass::Type,
         ExtObject::OpFamily(_) => ObjClass::OpFamily,
         ExtObject::OpClass(_) => ObjClass::OpClass,
         ExtObject::Cast(_) => ObjClass::Cast,

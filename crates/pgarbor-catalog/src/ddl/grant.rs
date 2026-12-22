@@ -127,7 +127,8 @@ fn missing_column(attnum: i16, rel: &str) -> PgError {
 enum Found {
     Relation(Relation),
     Sequence(Sequence),
-    Type(TypeObj),
+    /// OID, name, owner and current ACL.
+    Type(Oid, String, Oid, Option<Acl>),
     Namespace(Namespace),
     Function(Function),
     BuiltinRoutine(&'static BuiltinProc),
@@ -255,18 +256,18 @@ impl<'a> CatalogTxn<'a> {
                 Err(errors::cache_lookup_failed("relation", oid))
             }
             ObjClass::Type => {
-                if let Some(t) = data.types.get(&oid) {
-                    return Ok(Found::Type(t.clone()));
+                let governed_by = snap.privilege_type(oid);
+                if governed_by != oid {
+                    // PG `ExecGrant_Type_check`.
+                    let is_multirange = snap.type_obj(oid).is_some_and(|t| matches!(t.def, TypeDef::Multirange { .. }))
+                        || pgarbor_types::range::builtin_range_of_multirange(oid).is_some();
+                    let (what, instead) = if is_multirange { ("multirange", "range") } else { ("array", "element") };
+                    let e = PgError::new(SqlState(*b"0LP01"), format!("cannot set privileges of {what} types"));
+                    return Err(e.with_hint(format!("Set the privileges of the {instead} type instead.")));
                 }
-                if data.types.values().any(|t| t.array_type == oid) {
-                    let mut err = PgError::new(SqlState(*b"0LP01"), "cannot set privileges of array types");
-                    err.hint = Some("Set the privileges of the element type instead.".to_string());
-                    return Err(err);
-                }
-                if snap.type_obj(oid).is_some() {
-                    return Err(errors::system_catalog_permission("pg_type"));
-                }
-                Err(errors::cache_lookup_failed("type", oid))
+                let missing = || errors::cache_lookup_failed("type", oid);
+                let (owner, acl) = snap.type_owner_acl(oid).ok_or_else(missing)?;
+                Ok(Found::Type(oid, snap.type_name(oid).ok_or_else(missing)?, owner, acl.cloned()))
             }
             ObjClass::Namespace => {
                 if let Some(n) = data.namespaces.get(&oid) {
@@ -363,22 +364,10 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })
             }
-            Found::Type(t) => {
+            Found::Type(oid, name, owner, current) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_TYPE, acl_mode::ALL_TYPE, "type")?;
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Type,
-                    &t.name,
-                    t.owner,
-                    t.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
-                self.update_type(t.oid, |x| {
-                    x.acl = acl;
-                    Ok(())
-                })
+                let acl = self.grant_plain(snap, AclObject::Type, &name, owner, current.as_ref(), bits, spec, revoke)?;
+                self.store_type_acl(oid, acl)
             }
             Found::Namespace(n) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
@@ -467,6 +456,21 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })
             }
+        }
+    }
+
+    /// Store `typacl` (None = the default) with the type, or apart for a type that has no stored row.
+    pub(crate) fn store_type_acl(&mut self, oid: Oid, acl: Option<Acl>) -> Result<()> {
+        if self.data().types.contains_key(&oid) {
+            return self.update_type(oid, |t| {
+                t.acl = acl;
+                Ok(())
+            });
+        }
+        match acl {
+            Some(acl) => self.put_ext(ExtObject::TypeAcl(TypeAcl { oid, acl })),
+            None if self.data().ext.contains_key(&oid) => self.remove(ObjKind::Ext, oid),
+            None => Ok(()),
         }
     }
 

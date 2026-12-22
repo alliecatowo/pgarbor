@@ -34,7 +34,7 @@ pub use common::{
 pub use ext::{
     AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinRoutineAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
-    Operator, Transform,
+    Operator, Transform, TypeAcl,
 };
 pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
 pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};

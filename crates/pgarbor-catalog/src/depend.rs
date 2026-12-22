@@ -240,6 +240,13 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
             }
+            ExtObject::TypeAcl(a) => {
+                // The owner of a row type is recorded for its relation.
+                if snapshot.type_owner_acl(a.oid).is_some_and(|(owner, _)| owner != role) {
+                    note(ObjectAddress::type_(a.oid), None, Some(&a.acl));
+                }
+                continue;
+            }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
@@ -705,6 +712,8 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         }
         // A built-in routine depends on nothing that can be dropped.
         ExtObject::BuiltinRoutineAcl(_) => {}
+        // Removed with the relation (`CatalogTxn::remove`).
+        ExtObject::TypeAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);

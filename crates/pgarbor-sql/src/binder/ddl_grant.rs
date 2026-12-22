@@ -860,16 +860,12 @@ fn type_target(b: &mut Binder, name: &ObjectName, domain: bool) -> Result<Resolv
     let ty = types::resolve_type_by_name(b, name).map_err(super::ddl_drop::drop_comment_position)?;
     let shown = b.qual(name)?.display();
     let snap = b.env.snapshot();
-    let user = match snap.user_type(ty.oid) {
-        Some(UserTypeRef::Type(t)) => snap.type_obj(t),
-        // A relation's row type has no stored ACL yet.
-        Some(UserTypeRef::RowType(_)) => {
-            return Err(PgError::unimplemented("SQL-39", "GRANT or REVOKE on a relation's row type"));
-        }
-        _ => None,
+    let is_domain = match snap.type_obj(ty.oid) {
+        Some(t) => t.is_domain(),
+        None => pgarbor_types::catalog_data::builtin_type(ty.oid).is_some_and(|t| t.typtype == b'd'),
     };
-    if domain && !user.is_some_and(|t| matches!(t.def, TypeDef::Domain { .. })) {
-        return Err(cat_errors::not_a_domain(&shown));
+    if domain && !is_domain {
+        return Err(cat_errors::drop_not_a_domain(&shown));
     }
     Ok(Resolved {
         target: GrantTarget::Object(ObjectAddress::new(ObjClass::Type, ty.oid)),

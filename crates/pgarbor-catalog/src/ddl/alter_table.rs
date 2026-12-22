@@ -765,6 +765,7 @@ impl<'a> CatalogTxn<'a> {
         if in_partition_key(&rel, attnum) {
             return Err(errors::column_in_partition_key("alter", column, &rel.name));
         }
+        self.require_type_usage(new_type.oid)?;
         let old_col = rel.columns[(attnum - 1) as usize].clone();
         let addr = ObjectAddress::column(table, attnum);
         let snap = self.snapshot()?;

@@ -11,7 +11,7 @@ use crate::stored_names::{ambiguous, NameUse};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::model::*;
-use crate::snapshot::CatalogSnapshot;
+use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext, CastMethod, OprKind};
 use pgarbor_types::names::display_name;
@@ -568,6 +568,54 @@ impl CatalogSnapshot {
             Some(ExtObject::BuiltinRoutineAcl(a)) => a.acl.clone(),
             _ => builtin::proc_acl::builtin_proc_acl(oid),
         }
+    }
+    /// `typacl` of a built-in type or of a relation's row type (None = the default).
+    pub fn unstored_type_acl(&self, oid: Oid) -> Option<&Acl> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::TypeAcl(a)) => Some(&a.acl),
+            _ => None,
+        }
+    }
+    /// The type whose privileges govern the use of `oid` (PG `pg_type_aclmask`): an array's element type and a
+    /// multirange's range type, else the type itself.
+    pub fn privilege_type(&self, oid: Oid) -> Oid {
+        let oid = match self.user_type(oid) {
+            Some(UserTypeRef::TypeArray(elem)) => elem,
+            Some(UserTypeRef::RowTypeArray(rel)) => self.relation(rel).map_or(oid, |r| r.rowtype),
+            Some(_) => oid,
+            None => match catalog_data::builtin_type(oid) {
+                Some(t) if t.category == b'A' && t.elem != 0 => t.elem,
+                _ => oid,
+            },
+        };
+        match self.type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Multirange { range, .. }) => *range,
+            Some(_) => oid,
+            None => pgarbor_types::range::builtin_range_of_multirange(oid).unwrap_or(oid),
+        }
+    }
+    /// `typname` of a type that is not an array.
+    pub fn type_name(&self, oid: Oid) -> Option<String> {
+        if let Some(t) = self.type_obj(oid) {
+            return Some(t.name.clone());
+        }
+        match self.user_type(oid) {
+            Some(UserTypeRef::RowType(rel)) => self.relation(rel).map(|r| r.name.clone()),
+            Some(_) => None,
+            None => catalog_data::builtin_type(oid).map(|t| t.name.to_string()),
+        }
+    }
+    /// Owner and ACL (None = the default) of a type, or `None` when there is no such type.
+    pub fn type_owner_acl(&self, oid: Oid) -> Option<(Oid, Option<&Acl>)> {
+        if let Some(t) = self.type_obj(oid) {
+            return Some((t.owner, t.acl.as_ref()));
+        }
+        let owner = match self.user_type(oid) {
+            Some(UserTypeRef::RowType(rel) | UserTypeRef::RowTypeArray(rel)) => self.relation(rel)?.owner,
+            Some(UserTypeRef::TypeArray(elem) | UserTypeRef::Type(elem)) => self.type_obj(elem)?.owner,
+            None => catalog_data::builtin_type(oid).map(|_| builtin::BOOTSTRAP_SUPERUSER)?,
+        };
+        Some((owner, self.unstored_type_acl(oid)))
     }
     /// Built-in collations whose compiled-in row is current. ALTER COLLATION stores a changed one under its own
     /// OID, and it is then one of [`Self::user_collations`].

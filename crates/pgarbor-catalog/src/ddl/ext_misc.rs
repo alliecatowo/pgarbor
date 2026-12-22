@@ -135,6 +135,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", target.grammar_text())));
         }
         self.require_cast_owner(s, t)?;
+        self.require_type_usage(s)?;
+        self.require_type_usage(t)?;
         if st == b'd' {
             self.notice(
                 PgError::new(SqlState::WRONG_OBJECT_TYPE, "cast will be ignored because the source data type is a domain")

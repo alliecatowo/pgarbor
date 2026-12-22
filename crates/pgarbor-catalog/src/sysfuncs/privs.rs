@@ -429,18 +429,8 @@ fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
 }
 
 fn owned_type(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
-    if let Some(t) = snap.type_obj(oid) {
-        return Some(Owned { owner: t.owner, acl: t.acl.clone(), kind: AclObject::Type });
-    }
-    match snap.user_type(oid) {
-        Some(UserTypeRef::RowType(rel) | UserTypeRef::RowTypeArray(rel)) => {
-            snap.relation(rel).map(|r| builtin_owned(r.owner, AclObject::Type))
-        }
-        Some(UserTypeRef::TypeArray(elem)) => snap.type_obj(elem).map(|t| builtin_owned(t.owner, AclObject::Type)),
-        // Enum/domain types are answered by `type_obj` above.
-        Some(UserTypeRef::Type(_)) => None,
-        None => builtin_type(oid).map(|_| builtin_owned(builtin::BOOTSTRAP_SUPERUSER, AclObject::Type)),
-    }
+    let (owner, acl) = snap.type_owner_acl(snap.privilege_type(oid))?;
+    Some(Owned { owner, acl: acl.cloned(), kind: AclObject::Type })
 }
 
 /// Column attnum by name (PG `convert_column_name`): dropped columns are NULL (`None`), unknown
