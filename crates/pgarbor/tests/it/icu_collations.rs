@@ -246,3 +246,18 @@ fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
     let sql = format!("SELECT w FROM (VALUES {}) v(w) ORDER BY w COLLATE r", rows_of.join(","));
     assert_eq!(lines(&mut s, &sql), words);
 }
+
+#[test]
+fn a_pruned_case_keeps_its_indeterminate_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION de (provider = icu, locale = 'de'); CREATE COLLATION fr (provider = icu, locale = 'fr');
+        CREATE TABLE p(a text COLLATE de, b text COLLATE fr); INSERT INTO p VALUES ('b', 'x'), ('a', 'y'), ('c', 'z')");
+    for result in ["CASE WHEN true THEN a ELSE b END", "CASE WHEN false THEN b ELSE a END", "coalesce('q'::text, a, b)"] {
+        // PostgreSQL rejects these while analyzing, with 42P21.
+        let sql = format!("SELECT a FROM p ORDER BY {result}, a");
+        let sorted = s.simple_query(&sql);
+        assert!(sorted.is_err_and(|e| e.message.contains("collation")), "{sql}");
+    }
+    assert_eq!(lines(&mut s, "SELECT CASE WHEN true THEN a ELSE b END FROM p"), ["b", "a", "c"]);
+}
