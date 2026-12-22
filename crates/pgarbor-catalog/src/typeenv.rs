@@ -67,7 +67,8 @@ use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
 use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
-use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::collate::{TextCollation, TextOrder};
+use pgarbor_types::text::encoding::{LATIN1, SQL_ASCII, UTF8};
 use pgarbor_types::text::locale::{Ctype, DatabaseText};
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
@@ -869,6 +870,13 @@ fn provider_ctype(provider: u8, locale: Option<&str>, ctype: Option<&str>) -> Ct
 }
 
 impl TypeEnv for CatalogEnv {
+    fn text_order(&self) -> TextOrder<'_> {
+        match self.database_text().encoding {
+            // The order of the code points is the order of the bytes.
+            UTF8 | LATIN1 | SQL_ASCII => TextOrder::CodePoint,
+            encoding => TextOrder::Bytes(encoding),
+        }
+    }
     fn database_text(&self) -> DatabaseText {
         self.collations.database_text(|| self.read_database_text())
     }

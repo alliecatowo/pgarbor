@@ -327,7 +327,7 @@ impl<'a> CatalogTxn<'a> {
                     if if_exists {
                         self.notice(PgError::notice(format!("{word} \"{}\" does not exist, skipping", n.display())));
                     } else if class == ObjClass::Collation {
-                        return Err(errors::collation_does_not_exist(&n.display()));
+                        return Err(errors::collation_does_not_exist(&n.display(), env.database_encoding()));
                     } else {
                         return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("{word} \"{}\" does not exist", n.display())));
                     }
@@ -523,7 +523,12 @@ impl<'a> CatalogTxn<'a> {
         }
         // pg_newlocale_from_collation: the libc locale must exist.
         if provider == b'c' {
-            for l in [collate.as_deref(), ctype.as_deref()].into_iter().flatten() {
+            let superuser = self.current_is_superuser_ext()?;
+            let (collate, ctype) = (collate.as_deref().unwrap_or_default(), ctype.as_deref().unwrap_or_default());
+            if [collate, ctype].iter().all(|l| locale::libc_locale(l).is_some()) {
+                locale::check_libc_encoding(self.env()?.database_encoding(), collate, ctype, superuser)?;
+            }
+            for l in [collate, ctype] {
                 if locale::libc_locale(l).is_none() {
                     return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("could not create locale \"{l}\": No such file or directory"))
                         .with_detail(format!("The operating system could not find any locale data for the locale name \"{l}\".")));

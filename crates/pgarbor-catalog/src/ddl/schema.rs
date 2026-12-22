@@ -25,6 +25,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::encoding::is_supported_server_encoding;
 use pgarbor_types::text::icu_rules::{self, RuleCheck};
 
 /// PG `IsReservedName`: names with the `pg_` prefix belong to the system.
@@ -188,7 +189,7 @@ impl DatabaseLocale {
 
     /// 0A000 for the databases PostgreSQL creates and PGArbor cannot run.
     fn check_supported(&self) -> Result<()> {
-        if !matches!(self.encoding, builtin::UTF8_ENCODING) {
+        if !is_supported_server_encoding(self.encoding) {
             let encoding = crate::ext::encoding_name(self.encoding);
             return Err(PgError::unimplemented("BS-6", format!("CREATE DATABASE with encoding \"{encoding}\"")));
         }

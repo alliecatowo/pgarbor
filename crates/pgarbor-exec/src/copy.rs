@@ -56,6 +56,7 @@
 //! Signature `PGCOPY\n\377\r\n\0`, i32 flags (0), i32 extension length (0); per row i16 field count then
 //! per field i32 length (-1 NULL) + `io::send` bytes; trailer i16 -1. Input uses `io::recv`.
 //! Errors: 22P04 `COPY file signature not recognized`, `invalid COPY file header`, etc.
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
@@ -66,6 +67,7 @@ use pgarbor_sql::ir::stmt::CopyLogVerbosity;
 use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, TargetTable};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
+use pgarbor_types::text::encoding::{check_client_encoding, encoding_id, server_bytes, server_text, TextCodec};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::open_plan;
@@ -167,20 +169,29 @@ struct Fmt<'a> {
     delim: u8,
     quote: u8,
     escape: u8,
-    null: &'a [u8],
-    default: Option<&'a [u8]>,
+    null: Cow<'a, [u8]>,
+    default: Option<Cow<'a, [u8]>>,
+    /// Between the encoding of the data and the database's.
+    codec: TextCodec,
 }
 
 impl<'a> Fmt<'a> {
-    fn new(opts: &'a CopyOptions) -> Result<Fmt<'a>> {
+    /// `session` is the codec of the client, whose encoding the data has unless ENCODING names another.
+    fn new(opts: &'a CopyOptions, session: TextCodec) -> Result<Fmt<'a>> {
+        let client = match &opts.encoding {
+            Some(name) => encoding_id(name).ok_or_else(|| PgError::internal("unknown COPY encoding"))?,
+            None => session.client,
+        };
+        let codec = TextCodec { client, server: session.server };
         Ok(Fmt {
             opts,
             format: opts.format,
             delim: one_byte(opts.delimiter, "delimiter")?,
             quote: one_byte(opts.quote, "quote")?,
             escape: one_byte(opts.escape, "escape")?,
-            null: opts.null_string.as_bytes(),
-            default: opts.default_string.as_deref().map(str::as_bytes),
+            null: server_bytes(codec.server, &opts.null_string),
+            default: opts.default_string.as_deref().map(|s| server_bytes(codec.server, s)),
+            codec,
         })
     }
 
@@ -221,32 +232,14 @@ fn need_more(eof: bool) -> Result<Parse> {
     }
 }
 
-fn utf8_error(bytes: &[u8], e: std::str::Utf8Error) -> PgError {
-    encoding_error(bytes.get(e.valid_up_to()..).unwrap_or_default())
+/// The codec of the session's client.
+fn session_codec(cx: &ExecContext) -> TextCodec {
+    TextCodec { client: cx.se.io.client_encoding, server: cx.se.io_ctx().env.database_text().encoding }
 }
 
-/// PG `report_invalid_encoding`: the bytes of the offending character, as far as they are there.
-fn encoding_error(at: &[u8]) -> PgError {
-    let len = match at.first() {
-        Some(0xc0..=0xdf) => 2,
-        Some(0xe0..=0xef) => 3,
-        Some(0xf0..=0xf7) => 4,
-        _ => 1,
-    };
-    let shown: Vec<String> = at.iter().take(len).map(|b| format!("0x{b:02x}")).collect();
-    PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" ")))
-}
-
-/// PG `pg_verifymbstr`: valid UTF-8 without NUL bytes.
-fn verify_encoding(bytes: &[u8]) -> Result<()> {
-    let (valid, bad) = match std::str::from_utf8(bytes) {
-        Ok(_) => (bytes.len(), None),
-        Err(e) => (e.valid_up_to(), Some(e)),
-    };
-    if let Some(nul) = bytes.iter().take(valid).position(|b| *b == 0) {
-        return Err(encoding_error(bytes.get(nul..).unwrap_or_default()));
-    }
-    bad.map_or(Ok(()), |e| Err(utf8_error(bytes, e)))
+/// The string that the bytes of a field stand for; for messages also when they are no valid text.
+fn shown(fmt: &Fmt, bytes: &[u8]) -> String {
+    server_text(fmt.codec.server, bytes).map_or_else(|_| String::from_utf8_lossy(bytes).into_owned(), Cow::into_owned)
 }
 
 /// Text escapes can produce any byte, so decoded fields are verified again (PG
@@ -255,7 +248,7 @@ fn verify_fields(fmt: &Fmt, fields: &[RawField]) -> Result<()> {
     if fmt.format != CopyFormat::Text {
         return Ok(());
     }
-    fields.iter().filter(|f| !f.null_candidate && !f.default_marker).try_for_each(|f| verify_encoding(&f.bytes))
+    fields.iter().filter(|f| !f.null_candidate && !f.default_marker).try_for_each(|f| server_text(fmt.codec.server, &f.bytes).map(drop))
 }
 
 /// Column of a table by attnum; dropped or missing columns are an executor bug.
@@ -395,7 +388,7 @@ struct Reader {
     /// Lines read so far, the current record included.
     line: u64,
     /// Text of the current record without its terminator (text and CSV; for error contexts).
-    record: Option<Vec<u8>>,
+    record: Option<String>,
 }
 
 impl Reader {
@@ -426,13 +419,13 @@ impl Reader {
                 CopyFormat::Csv => match parse_csv(rest, self.eof, fmt) {
                     Ok(attempt) => attempt,
                     Err(e) => {
-                        self.record = Some(rest.to_vec());
+                        self.record = Some(fmt.codec.decode(rest).map_or_else(|_| String::from_utf8_lossy(rest).into_owned(), Cow::into_owned));
                         return Err(e);
                     }
                 },
                 CopyFormat::Binary => parse_binary_row(rest, self.eof, ncols)?,
             };
-            if let Some((parsed, used, term)) = attempt {
+            if let Some((mut parsed, used, term)) = attempt {
                 if let Some(t) = term {
                     self.note_eol(t)?;
                 }
@@ -443,14 +436,23 @@ impl Reader {
                 }
                 if fmt.format != CopyFormat::Binary {
                     let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
-                    let text = self.buf[self.pos..self.pos + used - ending].to_vec();
+                    let raw = &self.buf[self.pos..self.pos + used - ending];
                     // Line breaks inside quoted CSV fields count as lines.
                     // The input itself must be valid before it is split into fields (PG converts it
                     // first, so the error carries no line data).
-                    verify_encoding(&text)?;
+                    let text = fmt.codec.decode(raw)?;
                     let newline = if self.eol == Some(Eol::Cr) { b'\r' } else { b'\n' };
-                    self.line += text.iter().filter(|b| **b == newline).count() as u64;
-                    self.record = Some(text);
+                    self.line += raw.iter().filter(|b| **b == newline).count() as u64;
+                    let converted = server_bytes(fmt.codec.server, &text);
+                    if *converted != *raw {
+                        // Escapes in the fields stand for bytes of the database's encoding.
+                        let again = match fmt.format {
+                            CopyFormat::Csv => parse_csv(&converted, true, fmt)?,
+                            _ => parse_text(&converted, true, fmt)?,
+                        };
+                        (parsed, ..) = again.ok_or_else(|| PgError::internal("converted COPY line is incomplete"))?;
+                    }
+                    self.record = Some(text.into_owned());
                 }
                 self.pos += used;
                 return Ok(Some(parsed));
@@ -551,13 +553,13 @@ fn eol_error(pref: Eol, found: Eol) -> PgError {
 }
 
 fn text_field(raw: &[u8], fmt: &Fmt) -> RawField {
-    let default_marker = fmt.default == Some(raw);
-    RawField { bytes: unescape_text(raw), quoted: false, null_candidate: raw == fmt.null, default_marker }
+    let default_marker = fmt.default.as_deref() == Some(raw);
+    RawField { bytes: unescape_text(raw), quoted: false, null_candidate: *raw == *fmt.null, default_marker }
 }
 
 fn csv_field(bytes: Vec<u8>, quoted: bool, fmt: &Fmt) -> RawField {
-    let null_candidate = bytes.as_slice() == fmt.null;
-    let default_marker = !quoted && fmt.default == Some(bytes.as_slice());
+    let null_candidate = *bytes == *fmt.null;
+    let default_marker = !quoted && fmt.default.as_deref() == Some(bytes.as_slice());
     RawField { bytes, quoted, null_candidate, default_marker }
 }
 
@@ -859,7 +861,7 @@ fn escape_text_into(out: &mut Vec<u8>, bytes: &[u8], fmt: &Fmt) {
 /// the delimiter, quote, newline or carriage return, or a lone `\.` (single column).
 fn csv_field_into(out: &mut Vec<u8>, bytes: &[u8], force: bool, single: bool, fmt: &Fmt) {
     let needs_quote = force
-        || bytes == fmt.null
+        || fmt.codec.encode(&fmt.opts.null_string).is_ok_and(|null| *bytes == *null)
         || (single && bytes == &b"\\."[..])
         || bytes.iter().any(|&c| c == fmt.delim || c == fmt.quote || c == b'\n' || c == b'\r');
     if needs_quote {
@@ -876,15 +878,15 @@ fn csv_field_into(out: &mut Vec<u8>, bytes: &[u8], force: bool, single: bool, fm
     }
 }
 
-fn write_header(buf: &mut Vec<u8>, fmt: &Fmt, names: &[String]) {
+fn write_header(buf: &mut Vec<u8>, fmt: &Fmt, names: &[String]) -> Result<()> {
     if fmt.format == CopyFormat::Binary {
         buf.extend_from_slice(BIN_SIGNATURE);
         buf.extend_from_slice(&0u32.to_be_bytes());
         buf.extend_from_slice(&0u32.to_be_bytes());
-        return;
+        return Ok(());
     }
     if !fmt.opts.header {
-        return;
+        return Ok(());
     }
     let single = names.len() == 1;
     for (i, name) in names.iter().enumerate() {
@@ -892,12 +894,13 @@ fn write_header(buf: &mut Vec<u8>, fmt: &Fmt, names: &[String]) {
             buf.push(fmt.delim);
         }
         if fmt.format == CopyFormat::Csv {
-            csv_field_into(buf, name.as_bytes(), false, single, fmt);
+            csv_field_into(buf, &fmt.codec.encode(name)?, false, single, fmt);
         } else {
-            escape_text_into(buf, name.as_bytes(), fmt);
+            escape_text_into(buf, &fmt.codec.encode(name)?, fmt);
         }
     }
     buf.push(b'\n');
+    Ok(())
 }
 
 fn write_trailer(buf: &mut Vec<u8>, fmt: &Fmt) {
@@ -930,14 +933,15 @@ fn format_row(ctx: &IoCtx<'_>, fmt: &Fmt, cols: &[OutCol], row: &[Datum], out: &
         }
         let v = row.get(col.idx).ok_or_else(|| PgError::internal("COPY output row is too short"))?;
         if v.is_null() {
-            out.extend_from_slice(fmt.null);
+            out.extend_from_slice(&fmt.codec.encode(&fmt.opts.null_string)?);
             continue;
         }
         let text = io::output(ctx, col.ty, v)?;
+        let bytes = fmt.codec.encode(&text)?;
         if csv {
-            csv_field_into(out, text.as_bytes(), col.force_quote, cols.len() == 1, fmt);
+            csv_field_into(out, &bytes, col.force_quote, cols.len() == 1, fmt);
         } else {
-            escape_text_into(out, text.as_bytes(), fmt);
+            escape_text_into(out, &bytes, fmt);
         }
     }
     out.push(b'\n');
@@ -982,7 +986,7 @@ impl Sink<'_> {
 // ---------------------------------------------------------------------------------------------
 
 fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: &mut dyn CopyChannel) -> Result<ExecResult> {
-    let fmt = Fmt::new(&c.options)?;
+    let fmt = Fmt::new(&c.options, session_codec(cx))?;
     let table_info = match &c.target {
         CopyTarget::Table { table, columns } => {
             let td = table_desc(cx, table.oid)?;
@@ -1047,7 +1051,7 @@ fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt
         needed[(*a - 1) as usize] = true;
     }
     let mut buf: Vec<u8> = Vec::new();
-    write_header(&mut buf, fmt, &names);
+    write_header(&mut buf, fmt, &names)?;
     if fmt.format != CopyFormat::Binary {
         out.row_done(&cx.se, &mut buf)?;
     }
@@ -1089,7 +1093,7 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
         .collect();
     let names: Vec<String> = plan.output.iter().map(|d| d.name.clone()).collect();
     let mut buf: Vec<u8> = Vec::new();
-    write_header(&mut buf, fmt, &names);
+    write_header(&mut buf, fmt, &names)?;
     if fmt.format != CopyFormat::Binary {
         out.row_done(&cx.se, &mut buf)?;
     }
@@ -1128,7 +1132,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
             return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "COPY FROM a query is not supported"));
         }
     };
-    let fmt = Fmt::new(&c.options)?;
+    let fmt = Fmt::new(&c.options, session_codec(cx))?;
+    if fmt.format != CopyFormat::Binary {
+        check_client_encoding(fmt.codec.client, fmt.codec.server)?;
+    }
     let td = table_desc(cx, table.oid)?;
     let attnums: Vec<i16> = if columns.is_empty() {
         table.live_columns().filter(|tc| tc.generated.is_none()).map(|tc| tc.attnum).collect()
@@ -1247,8 +1254,7 @@ fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, ty: TypeId, f: &RawField) -> Result<D
     match fmt.format {
         CopyFormat::Binary => io::recv(ctx, ty, &f.bytes),
         _ => {
-            let s = std::str::from_utf8(&f.bytes).map_err(|e| utf8_error(&f.bytes, e))?;
-            io::input(ctx, ty, s)
+            io::input(ctx, ty, &server_text(fmt.codec.server, &f.bytes)?)
         }
     }
 }
@@ -1262,10 +1268,9 @@ fn is_soft_input_error(e: &PgError) -> bool {
 /// Values in error contexts are cut like PG's `limit_printout_length`.
 const MAX_COPY_DATA_DISPLAY: usize = 100;
 
-fn printable(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+fn printable(text: &str) -> String {
     if text.len() <= MAX_COPY_DATA_DISPLAY {
-        return text.into_owned();
+        return text.to_string();
     }
     let mut end = MAX_COPY_DATA_DISPLAY;
     while !text.is_char_boundary(end) {
@@ -1277,8 +1282,8 @@ fn printable(bytes: &[u8]) -> String {
 /// Position in the input for error contexts (`CopyFromErrorCallback`).
 struct Place {
     line: u64,
-    record: Option<Vec<u8>>,
-    column: Option<(String, Option<Vec<u8>>)>,
+    record: Option<String>,
+    column: Option<(String, Option<String>)>,
     /// Queued notices that already have their context.
     noted: usize,
 }
@@ -1323,10 +1328,10 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
                 fmt.opts.null_string
             )));
         }
-        if f.bytes != expected.as_bytes() {
+        if f.bytes != *server_bytes(fmt.codec.server, expected) {
             return Err(bad_format(format!(
                 "column name mismatch in header line field {n}: got \"{}\", expected \"{expected}\"",
-                String::from_utf8_lossy(&f.bytes)
+                shown(fmt, &f.bytes)
             )));
         }
     }
@@ -1368,7 +1373,7 @@ impl CopyFrom<'_> {
                 continue;
             }
             let is_null = field_is_null(self.fmt, *a, f);
-            place.column = Some((col.name.clone(), (!is_null).then(|| f.bytes.clone())));
+            place.column = Some((col.name.clone(), (!is_null).then(|| shown(self.fmt, &f.bytes))));
             let raw = if is_null { Ok(Datum::Null) } else { field_datum(&ex.se().io_ctx(), self.fmt, col.ty, f) };
             let converted = match raw {
                 Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
@@ -1381,7 +1386,7 @@ impl CopyFrom<'_> {
                 Err(eval_cast::DomainCheckError::Soft(_)) if opts.on_error_ignore => {
                     self.skipped += 1;
                     if opts.log_verbosity == CopyLogVerbosity::Verbose {
-                        let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&f.bytes)) };
+                        let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&shown(self.fmt, &f.bytes))) };
                         ex.cx.notice(PgError::notice(format!(
                             "skipping row due to data type incompatibility at line {} for column \"{}\": {value}",
                             place.line, col.name
@@ -1462,7 +1467,7 @@ impl CopyFrom<'_> {
             let done = match next {
                 Ok(None | Some(Parsed::Eod)) if header && self.fmt.opts.header_match => {
                     // An empty input has an empty header line.
-                    place.record.get_or_insert_with(Vec::new);
+                    place.record.get_or_insert_with(String::new);
                     check_header(self.td, self.attnums, self.fmt, &[csv_field(Vec::new(), true, self.fmt)]).map(|()| true)
                 }
                 Ok(None | Some(Parsed::Eod)) => Ok(true),
@@ -1556,7 +1561,7 @@ mod tests {
 
     /// All records of `data` read through `chan` (chunked), as decoded field bytes (`None` = NULL).
     fn read_all(data: &[u8], chunk: usize, o: &CopyOptions, ncols: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
-        let fmt = Fmt::new(o)?;
+        let fmt = Fmt::new(o, TextCodec::default())?;
         let mut chan = Chunks::split(data, chunk);
         let mut reader = Reader::new(true);
         if fmt.format == CopyFormat::Binary {
@@ -1595,7 +1600,7 @@ mod tests {
     #[test]
     fn text_output_escapes() {
         let o = opts(CopyFormat::Text);
-        let fmt = Fmt::new(&o).unwrap();
+        let fmt = Fmt::new(&o, TextCodec::default()).unwrap();
         let mut out = Vec::new();
         escape_text_into(&mut out, b"a\tb\\c\nd", &fmt);
         assert_eq!(out, b"a\\tb\\\\c\\nd".to_vec());
@@ -1662,7 +1667,7 @@ mod tests {
     #[test]
     fn csv_output_quoting_round_trip() {
         let o = opts(CopyFormat::Csv);
-        let fmt = Fmt::new(&o).unwrap();
+        let fmt = Fmt::new(&o, TextCodec::default()).unwrap();
         let mut out = Vec::new();
         csv_field_into(&mut out, b"a,b\nc\"d", false, false, &fmt);
         assert_eq!(out, b"\"a,b\nc\"\"d\"".to_vec());

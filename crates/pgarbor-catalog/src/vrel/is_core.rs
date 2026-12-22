@@ -110,8 +110,6 @@ const SCHEMA_ANY: u32 = acl_mode::CREATE | acl_mode::USAGE;
 const TYPE_ANY: u32 = acl_mode::USAGE;
 /// First OID of user objects; system relations (and builtins) are below it.
 const FIRST_USER_OID: Oid = 16384;
-/// `getdatabaseencoding()`: PGArbor databases are always UTF8 (`builtin::UTF8_ENCODING`).
-const DB_CHARSET: &str = "UTF8";
 
 /// Per-scan state shared by the information_schema producers (module docs, "Visibility"): the
 /// current user, the role graph built once for the scan, and the current database's attributes.
@@ -555,12 +553,13 @@ impl<'a> Session<'a> {
             Some(c) => (Some(self.ns_name(c.namespace)?), Some(c.name)),
             None => (None, None),
         };
+        let encoding = crate::ext::encoding_name(self.env.database_encoding());
         let mut b = RowBuilder::new(s);
         b.set("character_set_catalog", Datum::Null)
             .set("character_set_schema", Datum::Null)
-            .set("character_set_name", d::text(DB_CHARSET))
-            .set("character_repertoire", d::text("UCS"))
-            .set("form_of_use", d::text(DB_CHARSET))
+            .set("character_set_name", d::text(&encoding))
+            .set("character_repertoire", d::text(if encoding == "UTF8" { "UCS" } else { &encoding }))
+            .set("form_of_use", d::text(&encoding))
             .set("default_collate_catalog", d::text(&self.db_name))
             .set("default_collate_schema", d::opt_text(collate_schema))
             .set("default_collate_name", d::opt_text(collate_name.as_deref()));
@@ -591,7 +590,7 @@ impl<'a> Session<'a> {
                 .set("collation_name", d::text(&c.name))
                 .set("character_set_catalog", Datum::Null)
                 .set("character_set_schema", Datum::Null)
-                .set("character_set_name", d::text(DB_CHARSET));
+                .set("character_set_name", d::text(&crate::ext::encoding_name(self.env.database_encoding())));
             rows.push(b.finish()?);
         }
         Ok(rows)
