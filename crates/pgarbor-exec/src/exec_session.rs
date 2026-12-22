@@ -179,8 +179,8 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn table_at(&self, read: BranchTable) -> Result<Vec<Datum>> {
         self.se.services.table_at(read, self.se.guc.session_overrides())
     }
-    fn branch_admin(&self, op: BranchOp) -> Result<()> {
-        self.se.services.branch_admin(op)
+    fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
+        self.se.services.branch_admin(op, role)
     }
     fn backend_pid(&self) -> i32 {
         self.se.services.backend_pid()

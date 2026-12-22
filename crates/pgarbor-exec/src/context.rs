@@ -159,7 +159,7 @@ pub trait EngineServices {
     fn table_at(&self, _read: BranchTable, _settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }
-    fn branch_admin(&self, _op: BranchOp) -> Result<()> {
+    fn branch_admin(&self, _op: BranchOp, _role: &str) -> Result<()> {
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
