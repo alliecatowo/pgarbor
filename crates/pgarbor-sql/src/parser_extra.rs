@@ -264,7 +264,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "SERVER"], "CREATE SERVER"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
-    (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
@@ -291,7 +290,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SERVER"], "DROP SERVER"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
-    (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
@@ -794,13 +792,14 @@ fn parse_refresh(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::RefreshMaterializedView { name, concurrently, with_data })
 }
 
-/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`.
-/// Option lists (`(VERBOSE, ...)`) are not representable in the AST, so they are reported as
-/// unsupported rather than silently ignored.
+/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`. The option list
+/// is parsed like the VACUUM / ANALYZE one (`utility_option_elem`); its meaning is checked by the binder.
 fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("REINDEX")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("REINDEX with options"));
+    let mut options = Vec::new();
+    if cx.token(&Token::LParen) {
+        options = cx.comma_list(maintenance_option)?;
+        cx.expect_token(&Token::RParen)?;
     }
     let kind = if cx.word("INDEX") {
         ReindexKind::Index
@@ -833,16 +832,36 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     };
     cx.finish()?;
-    Ok(ExtraStatement::Reindex { kind, name, concurrently })
+    Ok(ExtraStatement::Reindex { kind, options, name, concurrently })
 }
 
 /// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
-/// option form. VERBOSE and options change the output, which the AST cannot carry, so they are
-/// reported as unsupported.
+/// option form. Option names are checked as PG's grammar and `cluster.c` do (unknown names are
+/// 42601 at the name). VERBOSE changes the output (INFO progress lines), which the AST cannot
+/// carry, so it is reported as unsupported.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("CLUSTER with options"));
+    if cx.token(&Token::LParen) {
+        loop {
+            let t = cx.peek();
+            let Token::Word(w) = &t.token else {
+                return Err(cx.fail_at(&t));
+            };
+            let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+            if name != "verbose" {
+                let e = PgError::syntax(format!("unrecognized CLUSTER option \"{name}\""), None);
+                return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
+            }
+            cx.p.next_token();
+            if !matches!(cx.peek().token, Token::Comma | Token::RParen) {
+                cx.bool_value("VERBOSE")?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        cx.expect_token(&Token::RParen)?;
+        return Ok(unsupported("CLUSTER VERBOSE"));
     }
     if cx.word("VERBOSE") {
         return Ok(unsupported("CLUSTER VERBOSE"));
@@ -2933,22 +2952,37 @@ mod tests {
     }
 
     #[test]
+    fn reindex_option_list() {
+        let ExtraStatement::Reindex { kind, options, name: target, concurrently } =
+            ok("REINDEX (VERBOSE, tablespace pg_default) TABLE t")
+        else {
+            panic!("expected REINDEX");
+        };
+        assert_eq!(kind, ReindexKind::Table);
+        assert_eq!(target, Some(name(&["t"])));
+        assert!(!concurrently);
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["VERBOSE", "TABLESPACE"]);
+        assert_eq!(options[1].value.as_deref(), Some("pg_default"));
+    }
+
+    #[test]
     fn reindex_forms() {
         assert_eq!(
             ok("REINDEX DATABASE CONCURRENTLY"),
-            ExtraStatement::Reindex { kind: ReindexKind::Database, name: None, concurrently: true }
+            ExtraStatement::Reindex { kind: ReindexKind::Database, options: Vec::new(), name: None, concurrently: true }
         );
         assert_eq!(
             ok("REINDEX TABLE s.t"),
-            ExtraStatement::Reindex { kind: ReindexKind::Table, name: Some(name(&["s", "t"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Table, options: Vec::new(), name: Some(name(&["s", "t"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SCHEMA x"),
-            ExtraStatement::Reindex { kind: ReindexKind::Schema, name: Some(name(&["x"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Schema, options: Vec::new(), name: Some(name(&["x"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SYSTEM"),
-            ExtraStatement::Reindex { kind: ReindexKind::System, name: None, concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::System, options: Vec::new(), name: None, concurrently: false }
         );
         let e = err("REINDEX SCHEMA");
         assert_eq!(e.message, "syntax error at end of input");
@@ -2967,6 +3001,11 @@ mod tests {
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
         assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        let e = err("CLUSTER (Bogus) t");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
+        assert_eq!(e.position, Some(10));
     }
 
     #[test]

@@ -94,6 +94,12 @@ impl<'a> CatalogTxn<'a> {
                 .get(parent)
                 .cloned()
                 .ok_or_else(|| errors::cache_lookup_failed("relation", *parent))?;
+            if !is_partition && spec.extra.partition_key.is_some() {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    "cannot create partitioned table as inheritance child",
+                ));
+            }
             if seen_parents.contains(parent) {
                 return Err(PgError::new(
                     SqlState::DUPLICATE_TABLE,

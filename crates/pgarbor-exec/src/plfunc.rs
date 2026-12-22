@@ -418,6 +418,15 @@ fn inlinable(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
     !text.contains(" from ") && !text.contains(" where ") && !text.contains("(select")
 }
 
+/// CONTEXT for an analysis error of an inlinable body: PG reports it as `during inlining`.
+fn inlining_context(mut e: PgError, f: &Function) -> PgError {
+    if let Some(p) = e.position.take() {
+        e.internal_position = Some(p);
+        e.internal_query = Some(f.body.clone());
+    }
+    e.with_context_line(format!("SQL function \"{}\" during inlining", f.name))
+}
+
 /// Run a SQL-language function (module docs).
 pub fn call_sql_function(
     cx: &mut ExecContext,
@@ -438,12 +447,17 @@ pub fn call_sql_function(
     let n = stmts.len();
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
+        // Analysis errors (bind, checks, plan) of an inlinable body are raised while PG inlines it into the
+        // caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
+        let analysis = |e: PgError| if inline { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?;
-            check_sql_statement(f, &bound.statement)?;
+            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?;
+            check_sql_statement(f, &bound.statement).map_err(analysis)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
-            let plan = spi::plan(cx, &bound.statement, &ptypes)?;
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args)
+            let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
+            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
+                if inline { e } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) }
+            })
         })();
         match step {
             Ok(r) => {
@@ -451,9 +465,7 @@ pub fn call_sql_function(
                     last = Some(r);
                 }
             }
-            Err(e) => {
-                return Err(if inline { e } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) });
-            }
+            Err(e) => return Err(e),
         }
     }
     if result_type.oid == oids::VOID || (f.kind == FuncKind::Procedure && result_type.oid != oids::RECORD) {

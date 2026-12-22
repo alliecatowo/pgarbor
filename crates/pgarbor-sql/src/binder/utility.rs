@@ -56,6 +56,7 @@ use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectN
 
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
+use super::ddl_alter::check_tablespace_name;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
@@ -700,8 +701,8 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
         return Err(PgError::internal("bind_maintenance called with an unexpected statement"));
     }
     match extra {
-        Some(ExtraStatement::Reindex { kind, name, concurrently }) => {
-            bind_reindex(b, *kind, name.as_ref(), *concurrently)
+        Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
+            bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
         }
         Some(ExtraStatement::Cluster { table, index }) => bind_cluster(b, table.as_ref(), index.as_ref()),
         Some(ExtraStatement::Checkpoint) => {
@@ -949,7 +950,18 @@ fn index_oid(b: &mut Binder, name: &ObjectName) -> Result<Oid> {
 }
 
 /// REINDEX {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM}. Accepted with no physical effect.
-fn bind_reindex(b: &mut Binder, kind: ReindexKind, name: Option<&ObjectName>, concurrently: bool) -> Result<BoundStatement> {
+fn bind_reindex(
+    b: &mut Binder,
+    kind: ReindexKind,
+    options: &[MaintenanceOption],
+    name: Option<&ObjectName>,
+    concurrently: bool,
+) -> Result<BoundStatement> {
+    let opts = reindex_options(options)?;
+    if let Some(tablespace) = &opts.tablespace {
+        check_tablespace_name(tablespace)?;
+    }
+    let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.
     if kind == ReindexKind::System && concurrently {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently"));
@@ -1012,9 +1024,91 @@ fn bind_reindex(b: &mut Binder, kind: ReindexKind, name: Option<&ObjectName>, co
             Vec::new()
         }
     };
+    if opts.verbose {
+        match kind {
+            ReindexKind::Index => {
+                // The index-level line names the index alone (unlike the table-level lines).
+                let line = match targets.first().and_then(|&oid| b.env.snapshot().class_identity(oid)) {
+                    Some((_, name, _)) => format!("index \"{name}\" was reindexed"),
+                    None => return Err(PgError::internal("REINDEX INDEX target has no catalog entry")),
+                };
+                b.notice(PgError::notice(line).with_severity(Severity::Info));
+            }
+            ReindexKind::Table | ReindexKind::Schema => reindex_verbose_tables(b, &targets),
+            ReindexKind::Database | ReindexKind::System => {
+                // The executor rebuilds every user table when no target is given (see exec `reindex_plan`).
+                let mut tables: Vec<Oid> = b
+                    .env
+                    .snapshot()
+                    .user_relations()
+                    .filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))
+                    .map(|r| r.oid)
+                    .collect();
+                tables.sort_unstable();
+                reindex_verbose_tables(b, &tables);
+            }
+        }
+    }
     let kind = if concurrently { MaintenanceKind::ReindexConcurrently } else { MaintenanceKind::Reindex };
     Ok(BoundStatement::Maintenance { kind, targets })
 }
+
+/// `REINDEX (...)` options as PG `ReindexParseOptions` reads them: VERBOSE and CONCURRENTLY take a Boolean
+/// (42601 otherwise), TABLESPACE takes a name, and any other name is 42601 at the name's position.
+struct ReindexOptions {
+    verbose: bool,
+    concurrently: bool,
+    tablespace: Option<String>,
+}
+
+fn reindex_options(options: &[MaintenanceOption]) -> Result<ReindexOptions> {
+    let mut out = ReindexOptions { verbose: false, concurrently: false, tablespace: None };
+    for opt in options {
+        match opt.name.as_str() {
+            "VERBOSE" => out.verbose = def_get_boolean(opt)?,
+            "CONCURRENTLY" => out.concurrently = def_get_boolean(opt)?,
+            "TABLESPACE" => {
+                let Some(name) = opt.value.clone() else {
+                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "tablespace requires a parameter"));
+                };
+                out.tablespace = Some(name);
+            }
+            _ => {
+                let shown = opt.name.to_ascii_lowercase();
+                return Err(diag::syntax(format!("unrecognized REINDEX option \"{shown}\""), opt.pos));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The INFO lines of `REINDEX (VERBOSE)` for each table in `tables` (indexcmds.c / index.c): every index of the
+/// table as `index "schema.name" was reindexed`, then the table as `table "schema.name" was reindexed`. PG adds a
+/// CPU timing detail to these lines; that timing is not produced here.
+fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid]) {
+    let lines: Vec<String> = {
+        let snap = b.env.snapshot();
+        let qualified = |oid: Oid| match snap.class_identity(oid) {
+            Some((ns, name, _)) => match snap.namespace(ns) {
+                Some(n) => format!("{}.{}", n.name, name),
+                None => name.to_string(),
+            },
+            None => String::new(),
+        };
+        let mut lines = Vec::new();
+        for &table in tables {
+            for idx in snap.indexes_of(table) {
+                lines.push(format!("index \"{}\" was reindexed", qualified(idx.oid)));
+            }
+            lines.push(format!("table \"{}\" was reindexed", qualified(table)));
+        }
+        lines
+    };
+    for line in lines {
+        b.notice(PgError::notice(line).with_severity(Severity::Info));
+    }
+}
+
 
 /// CLUSTER [table [USING index]]. Plain `CLUSTER table` needs a previously clustered index
 /// (indisclustered), else 42704; `targets` = `[table]` or `[table, index]`.
@@ -1022,29 +1116,42 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
     let mut targets: Vec<Oid> = Vec::new();
     match table {
         Some(name) => {
-            let (rel, pos) = resolve_relation(b, name)?;
+            // cluster.c raises these errors itself, so none of them carries a statement position.
+            let qn = b.qual(name)?;
+            check_database(b, &qn)?;
+            let env: &CatalogEnv = b.env;
+            let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
             if !is_table_like(rel.kind) {
-                let err = PgError::new(
+                return Err(PgError::new(
                     SqlState::WRONG_OBJECT_TYPE,
                     format!("\"{}\" is not a table or materialized view", rel.name),
-                );
-                return Err(diag::with_position(err, pos));
+                ));
             }
-            let env: &CatalogEnv = b.env;
             targets.push(rel.oid);
             match index {
                 Some(idx) => {
-                    // Looked up on the search path; the index must index this table (cluster.c).
+                    // The index name is looked up in the table's namespace, not the search path
+                    // (`get_relname_relid(indexname, RelationGetNamespace(rel))`).
                     let idx_name = b.ident(idx);
-                    match env.lookup_class(None, &idx_name)? {
-                        Some(ClassRef::Index(oid))
-                            if env.snapshot().index(oid).is_some_and(|i| i.table == rel.oid) =>
-                        {
+                    match env.lookup_class_in_namespace(rel.namespace, &idx_name) {
+                        Some(ClassRef::Index(oid)) => {
+                            if !env.snapshot().index(oid).is_some_and(|i| i.table == rel.oid) {
+                                return Err(PgError::new(
+                                    SqlState::WRONG_OBJECT_TYPE,
+                                    format!("\"{idx_name}\" is not an index for table \"{}\"", rel.name),
+                                ));
+                            }
                             // `targets[1]` is the index that becomes indisclustered (exec records it).
                             targets.push(oid);
                         }
                         Some(ClassRef::SystemIndex(_)) => {}
-                        _ => {
+                        Some(_) => {
+                            return Err(PgError::new(
+                                SqlState::WRONG_OBJECT_TYPE,
+                                format!("\"{idx_name}\" is not an index"),
+                            ));
+                        }
+                        None => {
                             return Err(PgError::new(
                                 SqlState::UNDEFINED_OBJECT,
                                 format!("index \"{idx_name}\" for table \"{}\" does not exist", rel.name),
