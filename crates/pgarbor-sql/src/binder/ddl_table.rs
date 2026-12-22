@@ -326,6 +326,14 @@ fn bind_column_options_entry(
     }
     let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
     let parent = hierarchy.partition_parent.ok_or_else(|| PgError::internal("PARTITION OF without a parent"))?;
+    // PG `MergeAttributes` looks for repeated names among all written entries before anything else.
+    let mut names = std::collections::HashSet::new();
+    for written in &ct.columns {
+        let written = b.ident(&written.name);
+        if !names.insert(written.clone()) {
+            return Err(errors::column_specified_more_than_once(&written));
+        }
+    }
     let ty = ddl_partition::partition_column_type(parent, &name)?;
     list.written.push(list.columns.len());
     list.columns.push(ColumnSpec::new(name, ty));

@@ -207,3 +207,19 @@ fn alter_extension_domain_rejects_other_types() {
     let error = s.simple_query("ALTER EXTENSION nosuch ADD DOMAIN ct").expect_err("no extension");
     assert_eq!(error.message, "extension \"nosuch\" does not exist");
 }
+
+#[test]
+fn partition_of_duplicate_columns_precede_defaults() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE p(a int, b int) PARTITION BY RANGE (a)");
+    for (columns, name) in [
+        ("a DEFAULT no_such_function(), a", "a"),
+        ("a, b DEFAULT no_such_function(), a", "a"),
+        ("z, a, a", "a"),
+    ] {
+        let sql = format!("CREATE TABLE c PARTITION OF p ({columns}) FOR VALUES FROM (0) TO (10)");
+        let error = s.simple_query(&sql).expect_err("duplicate");
+        assert_eq!(error.sqlstate.code(), "42701", "{columns}: {}", error.message);
+        assert_eq!(error.message, format!("column \"{name}\" specified more than once"));
+    }
+}
