@@ -87,7 +87,9 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     if !mentions(&expr.sql, &needle) {
         return Ok(expr.clone());
     }
-    let sql = if is_view_query(&expr.sql) {
+    let sql = if expr.sql.starts_with("RETURN ") || expr.sql.starts_with("BEGIN ATOMIC") {
+        rewrite_function_body(&expr.sql, change, env)?
+    } else if is_view_query(&expr.sql) {
         rewrite_view(&expr.sql, change, env, &expr.depends_on)?
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
@@ -503,6 +505,22 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let namer = TableColumns { names: post_names };
     let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
     deparse_expr(&dctx, &bound)
+}
+
+/// A `prosqlbody` text. It refers to functions, types and schemas by name, which the token rules follow.
+/// Following a relation or column into its statements needs the statement binder: refused until then.
+fn rewrite_function_body(sql: &str, change: &NameChange, env: &CatalogEnv) -> Result<String> {
+    if sql.starts_with("BEGIN")
+        && matches!(change, NameChange::Column { .. } | NameChange::Relation { .. } | NameChange::RelationSchema { .. })
+    {
+        return Err(PgError::unimplemented("SQL-45", "renaming an object that a BEGIN ATOMIC function body uses"));
+    }
+    let lx = lex(sql)?;
+    let sig = lx.significant();
+    let mut repl = lx.blank();
+    let regclass = |s: &str| regclass_value(s, change, env);
+    apply_common_rules(&sig, change, &regclass, &mut repl)?;
+    lx.render(&repl)
 }
 
 /// An expression with sublinks, renamed token by token as the target list of a query over its table

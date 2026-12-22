@@ -234,7 +234,7 @@ fn check_result_list<'a>(
 }
 
 /// Every object the condition and actions name, found by binding them into one synthetic query.
-fn dependencies(
+pub(crate) fn dependencies(
     rows: &[RangeEntry],
     qual: Option<&BoundExpr>,
     actions: &[BoundStatement],

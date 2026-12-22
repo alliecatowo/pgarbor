@@ -53,6 +53,7 @@
 //! across the newline; `refresh materialized view v` -> `Parsed::Extra`; `show tables` handled as
 //! `Parsed::Ast(ShowVariable)` or rejected per `classify` (document which); `create function f() ...
 //! begin atomic select 1; select 2; end` -> 1 statement.
+use pgarbor_types::text::format::quote_identifier;
 use std::sync::Arc;
 
 use pgarbor_common::{PgError, Result};
@@ -869,6 +870,8 @@ fn strip_drop_index_concurrently(toks: Vec<TokenWithSpan>) -> Result<Vec<TokenWi
 pub const FN_ATTR_COST: &str = "\0pgarbor function attribute cost";
 pub const FN_ATTR_ROWS: &str = "\0pgarbor function attribute rows";
 pub const FN_ATTR_LEAKPROOF: &str = "\0pgarbor function attribute leakproof";
+/// Marks the `AS` string of a function as the text between `BEGIN ATOMIC` and `END` ([`atomic_body_as_string`]).
+pub const FN_ATTR_ATOMIC: &str = "\0pgarbor function attribute atomic body";
 
 /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE name (args) .. COST n | ROWS n | [NOT] LEAKPROOF ..`: see
 /// [`FN_ATTR_COST`]. Only the attribute words between the argument list and the body (`BEGIN`/`RETURN`)
@@ -1403,7 +1406,7 @@ fn quoted_language_as_identifier(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 }
 
 /// Index of the `BEGIN` of a `BEGIN ATOMIC` body of `CREATE [OR REPLACE] FUNCTION|PROCEDURE` (the SQL-standard
-/// body). sqlparser 0.63 has no such body, so the caller reports it as 0A000 (SQL-37), not a syntax error.
+/// body). sqlparser 0.63 has no such body: [`atomic_body_as_string`] rewrites it.
 fn begin_atomic_body(toks: &[TokenWithSpan]) -> Option<usize> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let head: Vec<String> = sig.iter().filter_map(|&i| bare_word(&toks[i].token)).take(4).collect();
@@ -1414,6 +1417,95 @@ fn begin_atomic_body(toks: &[TokenWithSpan]) -> Option<usize> {
     sig.windows(2)
         .find(|w| bare_word(&toks[w[0]].token).as_deref() == Some("BEGIN") && bare_word(&toks[w[1]].token).as_deref() == Some("ATOMIC"))
         .map(|w| w[0])
+}
+
+/// `BEGIN ATOMIC stmt; ... END`, which starts at token `at` and ends the statement, becomes
+/// `SET "<FN_ATTR_ATOMIC>" TO 1 AS '<source text between ATOMIC and END>'`. The binder parses that text
+/// with the full statement parser. As in gram.y, every statement of the body ends with a `;`.
+fn atomic_body_as_string(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let sig: Vec<usize> = (at..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let error_at = |i: usize, near: &str| crate::diag::syntax_error_near(near, src.char_pos(toks[i].span.start));
+    let (Some(&atomic), Some(&end)) = (sig.get(1), sig.last()) else {
+        return Err(PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, "syntax error at end of input"));
+    };
+    if sig.len() < 3 || bare_word(&toks[end].token).as_deref() != Some("END") {
+        return Err(PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, "syntax error at end of input"));
+    }
+    let inner = &sig[2..sig.len() - 1];
+    if inner.last().is_some_and(|&i| !matches!(toks[i].token, Token::SemiColon)) {
+        return Err(error_at(end, "END"));
+    }
+    // The text starts at the body's first token, so positions inside it map back by a plain offset.
+    let first = inner.first().copied().unwrap_or(end);
+    let range = src.byte_offset(toks[first].span.start).zip(src.byte_offset(toks[end].span.start));
+    let text = range
+        .and_then(|(a, b)| src.text().get(a..b))
+        .ok_or_else(|| PgError::internal(format!("atomic body outside its statement text (token {atomic})")))?;
+    let mut out = toks[..at].to_vec();
+    let span = toks[first].span;
+    let mut new = marker_set(FN_ATTR_ATOMIC, Token::Number("1".to_string(), false));
+    new.push(Token::make_keyword("AS"));
+    new.push(Token::SingleQuotedString(text.to_string()));
+    for token in new {
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(token, span));
+    }
+    out.extend(toks.iter().skip(end + 1).cloned());
+    Ok(out)
+}
+
+/// The statements of an atomic body. `RETURN expr` parses as `SELECT expr` (both words have six letters,
+/// so positions hold) and is flagged `true`.
+pub(crate) fn parse_atomic_body(text: &str) -> Result<Vec<(RawStatement, bool)>> {
+    let dialect = PostgreSqlDialect {};
+    let toks = Tokenizer::new(&dialect, text)
+        .tokenize_with_location()
+        .map_err(|e| PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, e.message))?;
+    let src = SourceMap::new(text);
+    let mut rewritten = text.to_string();
+    let mut returns = Vec::new();
+    let mut starts_statement = true;
+    for t in toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF)) {
+        if starts_statement && !matches!(t.token, Token::SemiColon) {
+            let is_return = bare_word(&t.token).as_deref() == Some("RETURN");
+            if is_return {
+                if let Some(from) = src.byte_offset(t.span.start).filter(|&o| rewritten.get(o..o + 6).is_some()) {
+                    rewritten.replace_range(from..from + 6, "SELECT");
+                }
+            }
+            returns.push(is_return);
+        }
+        starts_statement = matches!(t.token, Token::SemiColon);
+    }
+    Ok(parse(&rewritten)?.into_iter().zip(returns).collect())
+}
+
+/// `sql` with each `$n` of a named parameter written as that name, `function.name` when `qualify`.
+pub(crate) fn name_positional_params(sql: &str, names: &[String], function: &str, qualify: bool) -> Result<String> {
+    let dialect = PostgreSqlDialect {};
+    let toks = Tokenizer::new(&dialect, sql).tokenize().map_err(|e| PgError::internal(e.message))?;
+    let mut out = String::with_capacity(sql.len());
+    for t in toks {
+        let name = match &t {
+            Token::Placeholder(p) => p
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| names.get(n.checked_sub(1)?))
+                .filter(|name| !name.is_empty()),
+            _ => None,
+        };
+        match name {
+            Some(name) => {
+                if qualify {
+                    out.push_str(&quote_identifier(function)?);
+                    out.push('.');
+                }
+                out.push_str(&quote_identifier(name)?);
+            }
+            None => out.push_str(&t.to_string()),
+        }
+    }
+    Ok(out)
 }
 
 /// `DROP ROUTINE` is parsed as `DROP FUNCTION` (sqlparser has no ROUTINE form for DROP): the keyword is
@@ -5668,13 +5760,10 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
             None => err,
         });
     }
-    if let Some(at) = begin_atomic_body(&toks) {
-        let err = PgError::unimplemented("SQL-01", "BEGIN ATOMIC function and procedure bodies");
-        return Err(match src.char_pos(toks[at].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
+    let toks = match begin_atomic_body(&toks) {
+        Some(at) => atomic_body_as_string(&toks, at, src)?,
+        None => toks,
+    };
     let toks = create_procedure_as_function(&toks);
     let toks = quoted_language_as_identifier(&toks);
     if parameter_privilege_statement(&toks) {

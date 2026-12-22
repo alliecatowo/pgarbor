@@ -43,8 +43,13 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
 
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
+    bind_in(&cx.se.env, cx, raw, declared, hook)
+}
+
+/// [`bind`] resolving names in `env` (stored text resolves them as its dependencies say).
+pub fn bind_in(env: &pgarbor_catalog::CatalogEnv, cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
     let ctx = BindContext {
-        env: &cx.se.env,
+        env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,

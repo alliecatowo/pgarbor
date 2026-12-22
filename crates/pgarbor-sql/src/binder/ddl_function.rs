@@ -53,6 +53,12 @@
 //!   gives 42809, otherwise 42883 / 42725 are re-worded as `procedure ...`. OUT parameters are supplied
 //!   by the caller as placeholders (positional calls): they are dropped for matching and re-inserted as
 //!   NULL in the bound argument list.
+use super::dispatch::bind_inner_statement;
+use super::rule_ddl::dependencies as rule_dependencies;
+use crate::deparse::query::{deparse_body_statement, qualifies_params};
+use crate::parser::{name_positional_params, parse_atomic_body};
+use crate::ir::RangeEntry;
+
 use pgarbor_catalog::builtin::{self, BuiltinLanguage};
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
@@ -1471,7 +1477,12 @@ fn sql_return_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], e: 
         .filter(|p| p.is_input() && !p.name.is_empty())
         .map(|p| (p.name.clone(), TypeId::of(p.type_oid)))
         .collect();
+    if specs.iter().any(|p| p.is_input() && is_polymorphic(p.type_oid)) {
+        return Err(polymorphic_sql_body());
+    }
+    let in_types: Vec<TypeId> = specs.iter().filter(|p| p.is_input()).map(|p| TypeId::of(p.type_oid)).collect();
     table_expr_scope(b, fname, &cols)?;
+    let saved_params = std::mem::replace(&mut b.params, ParamTable::new(&in_types));
     // The parameters are the scope's columns (attnum = 1-based position), so the stored text names them
     // by their declared names (PG `deparse` of the body shows parameter names).
     let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
@@ -1480,9 +1491,98 @@ fn sql_return_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], e: 
         names.get(idx).cloned()
     };
     let r = bind_ddl_expr(b, e, ExprCtx::check(), Some(TypeId::of(ret)), None, &mut Vec::new(), &column_names)
-        .map(|(_, stored)| stored);
+        .map(|(_, mut stored)| {
+            stored.sql = format!("RETURN {}", stored.sql);
+            stored
+        });
     b.scopes.pop();
+    b.params = saved_params;
     r
+}
+
+fn polymorphic_sql_body() -> PgError {
+    invalid_fn_def("SQL function with unquoted function body cannot have polymorphic arguments")
+}
+
+/// The body of a `BEGIN ATOMIC` function: every statement is analyzed now, with the parameters as outer
+/// references qualified by the function name, and stored as its canonical text (PG `prosqlbody`).
+fn atomic_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], text: &str, ret: Oid) -> Result<StoredExpr> {
+    if specs.iter().any(|p| p.is_input() && is_polymorphic(p.type_oid)) {
+        return Err(polymorphic_sql_body());
+    }
+    let cols: Vec<(String, TypeId)> = specs
+        .iter()
+        .filter(|p| p.is_input() && !p.name.is_empty())
+        .map(|p| (p.name.clone(), TypeId::of(p.type_oid)))
+        .collect();
+    let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+    let positional: Vec<String> = specs.iter().filter(|p| p.is_input()).map(|p| p.name.to_string()).collect();
+    let in_types: Vec<TypeId> = specs.iter().filter(|p| p.is_input()).map(|p| TypeId::of(p.type_oid)).collect();
+    let saved_params = std::mem::replace(&mut b.params, ParamTable::new(&in_types));
+    let deps_mark = b.deps.len();
+    let r = match table_expr_scope(b, fname, &cols) {
+        Ok(()) => {
+            let rows = b.scopes.last().map(|s| s.range_table.clone()).unwrap_or_default();
+            let r = atomic_statements(b, fname, &names, &positional, &rows, text);
+            b.scopes.pop();
+            r
+        }
+        Err(e) => Err(e),
+    };
+    b.params = saved_params;
+    b.deps.truncate(deps_mark);
+    let (stored, tail) = r?;
+    check_sql_result(b, ret, &tail)?;
+    Ok(stored)
+}
+
+fn atomic_statements(
+    b: &mut Binder<'_>,
+    fname: &str,
+    names: &[String],
+    positional: &[String],
+    rows: &[RangeEntry],
+    text: &str,
+) -> Result<(StoredExpr, BodyTail)> {
+    let mut sql = String::from("BEGIN ATOMIC\n");
+    let mut bound = Vec::new();
+    let mut tail = BodyTail::Empty;
+    for (raw, is_return) in parse_atomic_body(text)? {
+        b.identity_groups = raw.identity_groups.iter().cloned().collect();
+        b.overriding = raw.overriding;
+        let Parsed::Ast(ast) = &raw.parsed else {
+            return Err(PgError::unimplemented("SQL-37", "this statement in an unquoted SQL function body"));
+        };
+        let statement = bind_inner_statement(b, ast, false)?;
+        tail = BodyTail::Other;
+        match &statement {
+            BoundStatement::Query(q) => tail = BodyTail::Query(q.output.iter().map(|c| c.ty.oid).collect()),
+            BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_) => {}
+            BoundStatement::Merge(_) => return Err(PgError::unimplemented("SQL-44", "MERGE in an unquoted SQL function body")),
+            other => {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("{} is not yet supported in unquoted SQL function body", other.tag()),
+                ))
+            }
+        }
+        let deparsed = deparse_body_statement(b.env, &statement, fname, names)?;
+        let mut deparsed = name_positional_params(deparsed.trim_start(), positional, fname, qualifies_params(&statement))?;
+        if is_return {
+            if let Some(expr) = deparsed.strip_prefix("SELECT ") {
+                deparsed = format!("RETURN {}", expr.trim_start());
+            }
+        }
+        sql.push(' ');
+        sql.push_str(&deparsed);
+        sql.push_str(";\n");
+        bound.push(statement);
+    }
+    sql.push_str("END");
+    // The parameter scope is relation 0: nothing to depend on.
+    let mut depends_on = rule_dependencies(rows, None, &bound)?;
+    depends_on.retain(|d| d.oid != 0);
+    Ok((StoredExpr { sql, bound: None, depends_on, casts: Vec::new() }, tail))
 }
 
 /// `COST`, `ROWS` and `[NOT] LEAKPROOF` of a CREATE FUNCTION, carried by the parser as marker `SET`
@@ -1516,6 +1616,7 @@ fn take_attr_markers(items: &[FunctionDefinitionSetParam]) -> Result<(Vec<Functi
         };
         let conflict = || PgError::new(SqlState::SYNTAX_ERROR, "conflicting or redundant options");
         match (marker, number) {
+            (Some(crate::parser::FN_ATTR_ATOMIC), _) => {}
             (Some(crate::parser::FN_ATTR_COST), Some(n)) => {
                 if attrs.cost.replace(n as f32).is_some() {
                     return Err(conflict());
@@ -1672,11 +1773,14 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let required = check_param_list(&specs, is_procedure, &|oid: Oid| is_array_type(env, oid))?;
 
     // LANGUAGE (RETURN bodies default to SQL).
-    let inline_body = matches!(
+    let atomic = cf.set_params.iter().any(|p| {
+        matches!(p.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value == crate::parser::FN_ATTR_ATOMIC)
+    });
+    let inline_body = atomic || matches!(
         cf.function_body,
         Some(CreateFunctionBody::Return(_)) | Some(CreateFunctionBody::AsReturnExpr(_))
     );
-    if is_procedure && inline_body {
+    if is_procedure && inline_body && !atomic {
         return Err(syntax_error_near("RETURN", None));
     }
     let lang_name = match &cf.language {
@@ -1714,6 +1818,21 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let mut sql_check: Option<(&Expr, String)> = None;
     let (body, sql_body) = match &cf.function_body {
         None => return Err(invalid_fn_def("no function body specified")),
+        Some(CreateFunctionBody::AsAfterOptions(e) | CreateFunctionBody::AsBeforeOptions { body: e, link_symbol: None }) if atomic => {
+            if lang.oid != LANG_SQL {
+                return Err(invalid_fn_def("inline SQL function body only valid for language SQL"));
+            }
+            let text = as_string_body(b, e, false, lang)?;
+            let start = b.pos(e);
+            let stored = atomic_body(b, &qn.name, &specs, &text, ret).map_err(|mut err| {
+                err.position = match (err.position, start) {
+                    (Some(p), Some(start)) if p >= 1 && !text.contains('\n') => Some(start + (p - 1)),
+                    _ => None,
+                };
+                err
+            })?;
+            (String::new(), Some(stored))
+        }
         Some(CreateFunctionBody::AsBeforeOptions { body: e, link_symbol }) => {
             let text = as_string_body(b, e, link_symbol.is_some(), lang)?;
             sql_check = Some((e, text.clone()));

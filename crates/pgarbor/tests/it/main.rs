@@ -15,6 +15,7 @@ mod enum_rename_persistence;
 mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
+mod atomic_body;
 mod rename_stored_text;
 mod sql_branch_admin;
 mod sql_branch_contract;

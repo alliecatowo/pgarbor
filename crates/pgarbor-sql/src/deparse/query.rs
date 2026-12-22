@@ -1633,13 +1633,39 @@ pub fn deparse_rule_action(
     stmt: &BoundStatement,
     rule_rows: &[String],
 ) -> Result<String> {
-    let outer = RangeColumns {
-        scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
-        qualify: true,
-    };
+    let rows = vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())];
+    deparse_statement_over(env, stmt, RangeColumns { scopes: vec![rows], qualify: true }, true)
+}
+
+/// PG qualifies a parameter's name once the statement has a relation that could own the column.
+pub fn qualifies_params(stmt: &BoundStatement) -> bool {
+    !matches!(stmt, BoundStatement::Query(q) if matches!(&q.body, QueryBody::Select(s) if s.range_table.is_empty()))
+}
+
+/// One statement of a `BEGIN ATOMIC` body: its references to the parameters print as `function.name`.
+pub fn deparse_body_statement(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+    function: &str,
+    params: &[String],
+) -> Result<String> {
+    let outer = RangeColumns { scopes: vec![vec![(function.to_string(), params.to_vec())]], qualify: qualifies_params(stmt) };
+    deparse_statement_over(env, stmt, outer, false)
+}
+
+fn deparse_statement_over(
+    env: &pgarbor_catalog::CatalogEnv,
+    stmt: &BoundStatement,
+    outer: RangeColumns,
+    col_names_visible: bool,
+) -> Result<String> {
     let mut p = Printer::new(env, DeparseOptions::default(), true);
+    // A function body's statements start one column in (PG `print_function_sqlbody`).
+    if !col_names_visible {
+        p.level = 1;
+    }
     match stmt {
-        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, true)?,
+        BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, col_names_visible)?,
         BoundStatement::Insert(i) => p.insert_def(i, &outer)?,
         BoundStatement::Update(u) => p.update_def(u, &outer)?,
         BoundStatement::Delete(d) => p.delete_def(d, &outer)?,

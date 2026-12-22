@@ -405,6 +405,18 @@ fn inlinable(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
     !text.contains(" from ") && !text.contains(" where ") && !text.contains("(select")
 }
 
+/// The statements of a stored `prosqlbody` (`BEGIN ATOMIC ... END` or `RETURN expr`).
+fn stored_body_text(sql: &str) -> String {
+    match sql.strip_prefix("RETURN ") {
+        Some(expr) => format!("SELECT {expr}"),
+        None => {
+            let inner = sql.strip_prefix("BEGIN ATOMIC").and_then(|s| s.strip_suffix("END")).unwrap_or(sql);
+            // Each statement is on its own `;`-terminated line, a `RETURN` one included.
+            inner.replace("\n RETURN ", "\n SELECT ")
+        }
+    }
+}
+
 /// Run a SQL-language function (module docs).
 pub fn call_sql_function(
     cx: &mut ExecContext,
@@ -414,10 +426,13 @@ pub fn call_sql_function(
     result_type: TypeId,
     want_set: bool,
 ) -> Result<CallOutput> {
-    if f.sql_body.is_some() && f.body.trim().is_empty() {
-        return Err(PgError::unimplemented("EXE-06", "SQL-standard function bodies (BEGIN ATOMIC / RETURN)"));
-    }
-    let stmts = spi::parse(&f.body).map_err(|e| sql_fn_context(e, f, 0, None))?;
+    // A `prosqlbody` runs from its canonical text, whose names mean what its dependencies say.
+    let body = match &f.sql_body {
+        Some(stored) if f.body.is_empty() => Some((stored_body_text(&stored.sql), cx.se.env.for_stored_text(&stored.sql, &stored.depends_on))),
+        _ => None,
+    };
+    let source = body.as_ref().map_or(f.body.as_str(), |(text, _)| text.as_str());
+    let stmts = spi::parse(source).map_err(|e| sql_fn_context(e, f, 0, None))?;
     let inline = inlinable(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
@@ -425,7 +440,8 @@ pub fn call_sql_function(
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?;
+            let env = body.as_ref().map_or(&cx.se.env, |(_, env)| env);
+            let bound = spi::bind_in(env, cx, raw, arg_types, Some(Rc::clone(&hook)))?;
             check_sql_statement(f, &bound.statement)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes)?;
