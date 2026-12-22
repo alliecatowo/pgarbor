@@ -93,6 +93,28 @@ fn referential_actions_move_rows_between_partitions() {
 }
 
 #[test]
+fn set_default_uses_the_default_of_the_declared_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
+    execute(s, "CREATE TABLE r(gone int, n int, k int DEFAULT 2 REFERENCES k ON DELETE SET DEFAULT ON UPDATE SET DEFAULT) PARTITION BY LIST (n)");
+    // Partitions made after this number their columns differently from the parent.
+    execute(s, "ALTER TABLE r DROP COLUMN gone");
+    execute(s, "CREATE TABLE r1 PARTITION OF r(k DEFAULT 3) FOR VALUES IN (1)");
+    execute(s, "CREATE TABLE r2 PARTITION OF r(k DEFAULT 4) FOR VALUES IN (2)");
+    execute(s, "INSERT INTO k VALUES (1), (2), (3), (4), (5)");
+    execute(s, "INSERT INTO r VALUES (1, 1), (2, 1)");
+    let set = [[Datum::Int4(1), Datum::Int4(2)], [Datum::Int4(2), Datum::Int4(2)]];
+    let all = "SELECT n, k FROM r ORDER BY n";
+    execute(s, "DELETE FROM k WHERE id = 1");
+    assert_eq!(rows(s, all), set);
+    execute(s, "UPDATE r SET k = 5");
+    execute(s, "UPDATE k SET id = 6 WHERE id = 5");
+    assert_eq!(rows(s, all), set);
+}
+
+#[test]
 fn in_place_cascade_recomputes_generated_columns_of_the_partition() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

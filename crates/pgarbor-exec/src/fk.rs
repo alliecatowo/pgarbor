@@ -676,24 +676,29 @@ fn lock_matching(
 // Parent side
 // ---------------------------------------------------------------------------------------------
 
-/// The default value of column `attnum` of the FK table, evaluated for `row` (NULL when none).
-fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datum]) -> Result<Datum> {
+/// SET DEFAULT's value for column `attnum` of the partition or table `fk_td`. It is the default of the
+/// same-named column of `declared`, which PG's action statement targets: a partition's own default
+/// does not apply (NULL when there is none).
+fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, attnum: i16) -> Result<Datum> {
+    let missing = || PgError::internal("referential action column is missing from the table");
+    let name = &fk_td.cols.iter().find(|c| c.attnum == attnum).ok_or_else(missing)?.name;
+    let attnum = declared.cols.iter().find(|c| c.name == *name).ok_or_else(missing)?.attnum;
     let default: Option<StoredExpr> = ex
         .cx
         .se
         .env
         .snapshot()
-        .relation(fk_td.oid)
+        .relation(declared.oid)
         .and_then(|rel| rel.columns.iter().find(|c| c.attnum == attnum))
         .and_then(|c| c.default.as_ref())
         .map(|d| d.expr.clone());
     let Some(stored) = default else {
         return Ok(Datum::Null);
     };
-    let bound = bind_stored_text(&ex.cx.se, &stored, fk_td.oid)?;
+    let bound = bind_stored_text(&ex.cx.se, &stored, declared.oid)?;
     let expr = columns_to_input_refs(bound)?;
-    let value = eval(ex, &expr, row)?;
-    let col_ty = col_type(fk_td, attnum)?;
+    let value = eval(ex, &expr, &[])?;
+    let col_ty = col_type(declared, attnum)?;
     cast_value(ex, &value, expr.ty, col_ty)
 }
 
@@ -744,7 +749,7 @@ fn change_referencing(
                     let v = if action == FkAction::SetNull {
                         Datum::Null
                     } else {
-                        column_default(ex, fk_td, *a, &img)?
+                        column_default(ex, &declared, fk_td, *a)?
                     };
                     set_col(&mut row, *a, v)?;
                 }
