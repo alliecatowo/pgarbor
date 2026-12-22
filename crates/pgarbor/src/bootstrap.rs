@@ -271,11 +271,11 @@ fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, dat
     let mut notices = Vec::new();
     for entry in &database.config {
         let (name, value) = split_setting(entry)?;
-        notices.extend(guc.apply_stored(name, value, GucSource::Database));
+        notices.extend(guc.apply_stored(name, value, GucSource::Database, database.superuser_config.contains(entry)));
     }
     for entry in &role.config {
         let (name, value) = split_setting(entry)?;
-        notices.extend(guc.apply_stored(name, value, GucSource::User));
+        notices.extend(guc.apply_stored(name, value, GucSource::User, role.superuser_config.contains(entry)));
     }
     guc.force_value("session_authorization", &opts.user)?;
     guc.force_value("session_authorization_oid", &role.oid.to_string())?;

@@ -579,6 +579,7 @@ impl<'a> CatalogTxn<'a> {
             password,
             valid_until: spec.valid_until,
             config: Vec::new(),
+            superuser_config: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::new(ObjClass::Role, oid));
 
@@ -796,10 +797,15 @@ impl<'a> CatalogTxn<'a> {
 
         let matches =
             |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
+        let superuser = is_super(&self.data, cur);
         self.update_role(role, |r| {
+            r.superuser_config.retain(|e| !matches(e.as_str()));
             match value {
                 Some(v) => {
                     let item = format!("{guc}={v}");
+                    if superuser {
+                        r.superuser_config.push(item.clone());
+                    }
                     if let Some(slot) = r.config.iter_mut().find(|e| matches(e.as_str())) {
                         *slot = item;
                     } else {
