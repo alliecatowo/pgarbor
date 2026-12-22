@@ -354,8 +354,8 @@ pub struct PartitionKey {
     /// Result types of `exprs`, parallel to it (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub expr_types: Vec<TypeId>,
-    /// Collations of `exprs`, parallel to it; empty means the default collation of each type
-    /// (amendment pgarbor-catalog-partition-key-classes).
+    /// Collations of `exprs`, parallel to it; empty means those in `collations`, else the default
+    /// collation of each type (amendment pgarbor-catalog-partition-key-classes).
     #[serde(default)]
     pub expr_collations: Vec<Oid>,
     /// `COLLATE` written on each key item, parallel to `columns`; 0 or missing when there is none.

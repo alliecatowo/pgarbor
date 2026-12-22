@@ -471,7 +471,9 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
         .map(|(i, (attnum, ty))| {
             let declared = match rel.column(*attnum).filter(|_| *attnum > 0) {
                 Some(column) => Some(column.collation),
-                None => expr_collations.next().copied(),
+                // A catalog written before `expr_collations` has the expression's own collation in
+                // `collations`, its text holding any `COLLATE` that was written.
+                None => expr_collations.next().copied().or_else(|| written(&key.collations, i)),
             };
             let type_collation = declared.unwrap_or_else(|| env.type_info(ty.oid).map_or(0, |t| t.collation));
             KeyItem {

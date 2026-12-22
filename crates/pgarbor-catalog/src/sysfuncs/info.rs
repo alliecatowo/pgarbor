@@ -1101,4 +1101,53 @@ mod tests {
         assert_eq!(missing_type_word(ObjClass::Relation), "relation");
         assert_eq!(missing_type_word(ObjClass::Namespace), "schema");
     }
+
+    #[test]
+    fn partkeydef_of_an_older_expression_key_has_one_collate_clause() -> Result<()> {
+        use crate::model::relation::PartitionKey;
+        use crate::model::StoredExpr;
+        use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use crate::model::relation::{Persistence, RelKind};
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "t".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("b", pgarbor_types::TypeId::TEXT)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, mut env) = testing::run(&mut kv, &env, |t| {
+            oid = t.create_table(&spec)?.ok_or_else(|| PgError::internal("no table"))?.table;
+            Ok(())
+        })?;
+        let c = 950;
+        // As written before `expr_collations`: the expression's collation is in `collations`.
+        for sql in ["(lower(b) COLLATE \"C\")", "lower(b)"] {
+            let (_, next) = testing::run(&mut kv, &env, |t| {
+                t.update_relation(oid, |r| {
+                    r.partition_key = Some(PartitionKey {
+                        strategy: b'r',
+                        columns: vec![0],
+                        exprs: vec![StoredExpr::new(sql)],
+                        expr_types: vec![pgarbor_types::TypeId::TEXT],
+                        expr_collations: Vec::new(),
+                        collations: vec![c],
+                        opclasses: Vec::new(),
+                    });
+                    Ok(())
+                })
+            })?;
+            let expected = if sql.contains("COLLATE") { format!("RANGE (({sql}))") } else { format!("RANGE ({sql})") };
+            assert_eq!(partkeydef(&next, oid)?, Some(expected));
+            env = next;
+        }
+        Ok(())
+    }
 }
