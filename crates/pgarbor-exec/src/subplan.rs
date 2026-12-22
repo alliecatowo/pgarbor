@@ -210,13 +210,41 @@ fn eval_array(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) 
     // the result is one multidimensional array of their element type (`ARRAY(SELECT ARRAY[i, i*2] ..)`).
     let stacks = pgarbor_types::registry::stacks_in_array_constructor(&ex.se().env, elem);
     let v = match pgarbor_types::registry::element_type_of(&ex.se().env, elem).filter(|_| stacks) {
-        Some(inner) => Datum::array(pgarbor_types::array::subscript::construct(inner, items, true)?),
+        Some(inner) => {
+            check_accumulated_arrays(&items)?;
+            Datum::array(pgarbor_types::array::subscript::construct(inner, items, true)?)
+        }
         None => Datum::array(Array::from_vec(elem, items)),
     };
     if cacheable {
         set_cache(ex, idx, SubPlanCache::Value(v.clone()));
     }
     Ok(v)
+}
+
+/// The sub-arrays of `ARRAY(SELECT ..)` are accumulated like `array_agg`'s inputs, with its errors.
+fn check_accumulated_arrays(items: &[Datum]) -> Result<()> {
+    let subscript = |text: &str| PgError::new(pgarbor_common::SqlState::ARRAY_SUBSCRIPT_ERROR, text);
+    let mut first: Option<&Array> = None;
+    for item in items {
+        let array = match item {
+            Datum::Null => {
+                let state = pgarbor_common::SqlState::NULL_VALUE_NOT_ALLOWED;
+                return Err(PgError::new(state, "cannot accumulate null arrays"));
+            }
+            Datum::Array(a) => a,
+            _ => return Ok(()),
+        };
+        match first {
+            None if array.dims.is_empty() => return Err(subscript("cannot accumulate empty arrays")),
+            None => first = Some(array),
+            Some(first) if first.dims != array.dims => {
+                return Err(subscript("cannot accumulate arrays of different dimensionality"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// JSON_ARRAY(query) over arrays or composites aggregates each row independently with the

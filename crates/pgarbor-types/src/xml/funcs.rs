@@ -32,7 +32,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             Ok(Datum::Text(value.to_string()))
         },
         "xmlcomment" => |args, _| comment(text(args, 0)?).map(Datum::Text),
-        "xmltext" => |args, _| Ok(Datum::Text(escape_text(text(args, 0)?))),
+        "xmltext" => |args, _| Ok(Datum::Text(encode_special_chars(text(args, 0)?))),
         "xmlconcat2" => |args, _| match args {
             [Datum::Null, other] | [other, Datum::Null] => Ok(other.clone()),
             _ => concat([text(args, 0)?, text(args, 1)?]).map(Datum::Text),
@@ -248,3 +248,20 @@ impl AggState for XmlAgg {
         concat(self.values.iter().map(String::as_str)).map(Datum::Text)
     }
 }
+/// `xmltext` encodes as libxml2's `xmlEncodeSpecialChars` does, which unlike element content also
+/// escapes double quotes and writes a carriage return in decimal.
+fn encode_special_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+

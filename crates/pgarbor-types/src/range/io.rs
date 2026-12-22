@@ -91,7 +91,7 @@ impl RangeParser<'_> {
         Ok(Some(ParsedRange { lower, lower_inclusive, upper, upper_inclusive }))
     }
 
-    /// Reads up to an unquoted `,` `)` `]`, removing quotes and escapes. A bound with no
+    /// Reads up to an unquoted `,` `)` `]` (an opening parenthesis or bracket is part of the bound), removing quotes and escapes. A bound with no
     /// characters at all (not even quotes) is unbounded.
     fn bound(&mut self) -> Result<Option<String>> {
         if matches!(self.peek(), Some(b',' | b')' | b']')) {

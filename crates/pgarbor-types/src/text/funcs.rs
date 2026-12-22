@@ -289,11 +289,11 @@ fn take_chars(s: &str, skip: usize, take: Option<usize>) -> &str {
     }
 }
 
-/// `varstr_cmp` under the C collation: `memcmp` on the common prefix (glibc-style byte difference),
-/// then the shorter string first.
+/// `varstr_cmp` under the C collation: `memcmp` on the common prefix, then the shorter string first.
 fn str_cmp(x: &[u8], y: &[u8]) -> i32 {
-    if let Some(i) = x.iter().zip(y.iter()).position(|(p, q)| p != q) {
-        return x[i] as i32 - y[i] as i32;
+    let common = crate::compare::pg_memcmp(x, y);
+    if common != 0 {
+        return common;
     }
     match x.len().cmp(&y.len()) {
         std::cmp::Ordering::Less => -1,
@@ -669,6 +669,15 @@ pub(crate) fn simple_lower(c: char) -> char {
 /// Simple uppercase mapping. A character whose full mapping is multi-character keeps itself
 /// (`ß` stays `ß`), which is the simple mapping for it.
 pub(super) fn simple_upper(c: char) -> char {
+    // Greek vowels with an iota subscript have one-letter mappings although their full ones are longer.
+    let subscript = match u32::from(c) {
+        n @ (0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => Some(n + 8),
+        n @ (0x1FB3 | 0x1FC3 | 0x1FF3) => Some(n + 9),
+        _ => None,
+    };
+    if let Some(upper) = subscript.and_then(char::from_u32) {
+        return upper;
+    }
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {
         (Some(u), None) => u,
@@ -909,7 +918,8 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
     let skip: usize = if n < 0 {
-        (-n) as usize
+        // PostgreSQL negates in int4: the smallest value stays negative and skips nothing.
+        (n as i32).wrapping_neg().max(0) as usize
     } else {
         let len = s.chars().count() as i64;
         if n >= len {
@@ -1180,6 +1190,15 @@ mod tests {
         assert_eq!(call(3061, &[t("abcd"), i(2)], &[]).unwrap(), t("cd"));
         assert_eq!(call(3061, &[t("abcd"), i(-1)], &[]).unwrap(), t("bcd"));
         assert_eq!(call(3061, &[t("abc"), i(5)], &[]).unwrap(), t("abc"));
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t("abc"));
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN + 1)], &[]).unwrap(), t(""));
+    }
+
+    #[test]
+    fn byte_comparisons_return_what_glibc_memcmp_does() {
+        for (a, b, expected) in [("a", "e", -4), ("aa", "ae", -1), ("aaa", "aae", -4), ("aaa", "aea", -1), ("aaaa", "aaae", -1), ("ab", "e", -4)] {
+            assert_eq!(str_cmp(a.as_bytes(), b.as_bytes()), expected, "{a} {b}");
+        }
     }
 
     #[test]
@@ -1188,6 +1207,11 @@ mod tests {
         assert_eq!(call(874, &[t("hi"), i(5), t("xy")], &[]).unwrap(), t("hixyx"));
         assert_eq!(call(879, &[t("hello"), i(2)], &[]).unwrap(), t("he"));
         assert_eq!(call(873, &[t("hi"), i(5), t("")], &[]).unwrap(), t("hi"));
+    }
+
+    #[test]
+    fn initcap_capitalizes_with_the_uppercase_mapping() {
+        assert_eq!(call(872, &[t("\u{1c5} \u{1c6} \u{1fb3}")], &[]).unwrap(), t("\u{1c4} \u{1c4} \u{1fbc}"));
     }
 
     #[test]

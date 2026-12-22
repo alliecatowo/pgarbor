@@ -110,7 +110,7 @@ impl Parser {
     }
     fn error(&self) -> PgError {
         match self.toks.get(self.pos) {
-            Some(t) if t.tok != Tok::End => near("syntax error", &t.text),
+            Some(t) if t.tok != Tok::End && !t.text.is_empty() => syntax(format!("syntax error at or near \"{}\" of jsonpath input", t.text)),
             _ => syntax("syntax error at end of jsonpath input"),
         }
     }

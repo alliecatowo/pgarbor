@@ -745,6 +745,13 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                         Some("GIST") => !tsvector_gist,
                         _ => false,
                     };
+                    // Extension classes with options, which PGArbor does not implement.
+                    let extension_options = word(k - 1).is_some_and(|w| {
+                        matches!(w.as_str(), "GIST__INT_OPS" | "GIST__INTBIG_OPS" | "GIST_TRGM_OPS" | "GIST_LTREE_OPS" | "GIST__LTREE_OPS" | "GIST_HSTORE_OPS")
+                    });
+                    if extension_options && end > k + 1 {
+                        return Err(PgError::unimplemented("CAT-EXT-05", "options of an extension's operator class"));
+                    }
                     if no_opt_am && end > k + 1 {
                         // index_opclass_options: the access method's opclass has no options support procedure.
                         if let Token::Word(w) = &toks[sig[k - 1]].token {
@@ -2729,9 +2736,19 @@ fn last_significant(out: &[TokenWithSpan]) -> Option<&Token> {
 /// Does the last significant token already emitted end an operand, so that a following operator is binary?
 fn follows_operand(out: &[TokenWithSpan]) -> bool {
     match last_significant(out) {
-        Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)) => {
-            true
-        }
+        Some(
+            Token::RParen
+            | Token::RBracket
+            | Token::Number(..)
+            | Token::Placeholder(_)
+            | Token::SingleQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::HexStringLiteral(_),
+        ) => true,
         Some(Token::Word(w)) => {
             w.quote_style.is_some() || !OPERAND_BREAKING_WORDS.contains(&w.value.to_ascii_uppercase().as_str())
         }

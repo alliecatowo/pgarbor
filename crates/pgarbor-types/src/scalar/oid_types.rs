@@ -361,6 +361,15 @@ fn vector_output(ty: TypeId, d: &Datum) -> Result<String> {
 // reg* names
 // ---------------------------------------------------------------------------
 
+/// The spellings reg* input reads without a lookup, `-` and a number: `None` for a name.
+pub fn reg_numeric_input(kind: RegKind, s: &str) -> Option<Result<Oid>> {
+    // regoper/regoperator accept only numeric OIDs (parseNumericOid), not "-".
+    if s == "-" && !matches!(kind, RegKind::Oper | RegKind::Operator) {
+        return Some(Ok(0));
+    }
+    is_numeric_oid_text(s).then(|| parse_oid(s, "oid"))
+}
+
 fn is_numeric_oid_text(s: &str) -> bool {
     s.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) && s.bytes().all(|c| c.is_ascii_digit())
 }
@@ -441,21 +450,10 @@ fn reg_not_found(kind: RegKind, s: &str, encoding: i32) -> PgError {
     }
 }
 
-/// The forms of reg* input that need no catalog lookup: `-` (InvalidOid) and a numeric OID, which is
-/// taken as written whether or not an object has it. `None` when `s` is a name.
-pub fn reg_literal(kind: RegKind, s: &str) -> Option<Result<Datum>> {
-    // regoper/regoperator accept only numeric OIDs (parseNumericOid), not "-".
-    let dash_allowed = !matches!(kind, RegKind::Oper | RegKind::Operator);
-    if dash_allowed && s == "-" {
-        return Some(Ok(Datum::Oid(0)));
-    }
-    is_numeric_oid_text(s).then(|| parse_oid(s, "oid").map(Datum::Oid))
-}
-
 /// reg* text input (`regclassin` and friends).
 fn reg_input(env: &dyn TypeEnv, kind: RegKind, s: &str) -> Result<Datum> {
-    if let Some(oid) = reg_literal(kind, s) {
-        return oid;
+    if let Some(oid) = reg_numeric_input(kind, s) {
+        return Ok(Datum::Oid(oid?));
     }
     if kind == RegKind::Type {
         match names::parse_type_string(env, s) {

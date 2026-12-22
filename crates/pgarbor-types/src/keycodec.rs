@@ -174,7 +174,7 @@ fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], o
 /// PG `lookup_type_cache` for a comparison function: 42883 when `oid` has none. `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
 /// a type without one is still 42883.
 pub fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
-    if has_comparison(env, oid, &mut HashSet::new()) {
+    if has_comparison(env, oid, false, &mut HashSet::new()) {
         return Ok(());
     }
     Err(PgError::new(
@@ -183,18 +183,21 @@ pub fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
     ))
 }
 
-/// Whether PG has a default btree comparison for values of type `oid`. `seen` holds the composite
-/// types already looked into: many columns can share one, and a missing comparison ends the whole
-/// lookup, so none needs a second visit.
-fn has_comparison(env: &dyn TypeEnv, oid: Oid, seen: &mut HashSet<Oid>) -> bool {
+/// Whether PG has a default btree comparison for values of type `oid`, or with `eq_only` a default
+/// equality operator, which a hash operator class also provides (`xid`, `cid`). Arrays and composites
+/// have either only if every element or column does. `seen` holds the composite types already looked
+/// into: many columns can share one, and a missing operator ends the whole lookup, so none needs a
+/// second visit.
+pub(crate) fn has_comparison(env: &dyn TypeEnv, oid: Oid, eq_only: bool, seen: &mut HashSet<Oid>) -> bool {
     match oid {
         oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
-        | oids::CIRCLE | oids::XID | oids::CID => false,
+        | oids::CIRCLE | oids::UNKNOWN => false,
+        oids::XID | oids::CID => eq_only,
         _ => match env.type_info(oid) {
-            Some(info) if info.is_domain() && info.basetype != oid => has_comparison(env, info.basetype, seen),
-            Some(info) if info.is_array() => has_comparison(env, info.elem, seen),
+            Some(info) if info.is_domain() && info.basetype != oid => has_comparison(env, info.basetype, eq_only, seen),
+            Some(info) if info.is_array() => has_comparison(env, info.elem, eq_only, seen),
             Some(info) if info.is_composite() && seen.insert(oid) => env.composite_fields(oid).is_none_or(|fields| {
-                fields.iter().filter(|f| !f.dropped).all(|f| has_comparison(env, f.type_id.oid, seen))
+                fields.iter().filter(|f| !f.dropped).all(|f| has_comparison(env, f.type_id.oid, eq_only, seen))
             }),
             _ => true,
         },
@@ -445,6 +448,9 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
         _ => match env.type_info(base) {
             Some(info) if info.is_enum() => true,
             Some(info) if info.is_array() => can_encode(env, info.elem),
+            Some(info) if info.is_range() || info.is_multirange() => {
+                crate::range::range_subtype_of(env, base).is_some_and(|subtype| can_encode(env, subtype))
+            }
             Some(info) if info.is_composite() => env
                 .composite_fields(base)
                 .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),

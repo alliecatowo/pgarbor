@@ -374,6 +374,9 @@ fn web_tokens(input: &str) -> Vec<WebToken> {
                 want_operand = false;
                 first = false;
             }
+        } else if operator(c) {
+            // Punctuation after an operand separates nothing: an `or` may still follow.
+            rest = after;
         } else {
             want_operand = true;
             if c == '"' {

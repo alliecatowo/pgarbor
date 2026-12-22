@@ -318,6 +318,109 @@ fn layout_shortest(sci: &str, fixed_max: i32) -> String {
     out
 }
 
+/// A finite, positive binary float as `mantissa * 2^exponent`, with whether the gap below it is half
+/// the gap above (a power of two above the smallest binade).
+fn parts(bits: u64, mantissa_bits: u32, exponent_mask: u64, bias: i32) -> (u64, i32, bool) {
+    let fraction = bits & ((1 << mantissa_bits) - 1);
+    let biased = (bits >> mantissa_bits) & exponent_mask;
+    let exponent = biased.max(1) as i32 - bias - mantissa_bits as i32;
+    let mantissa = if biased == 0 { fraction } else { fraction | 1 << mantissa_bits };
+    (mantissa, exponent, fraction == 0 && biased > 1)
+}
+
+/// Whether the decimal `digits * 10^ten` is exactly `odd * 2^two`.
+fn decimal_equals(digits: u64, ten: i32, odd: u64, two: i32) -> bool {
+    let Some(shift) = two.checked_sub(ten).and_then(|s| u32::try_from(s).ok()) else {
+        return false;
+    };
+    let Some(five) = 5u128.checked_pow(ten.unsigned_abs()) else {
+        return false;
+    };
+    let (mut left, mut right) = (u128::from(digits), u128::from(odd));
+    if ten >= 0 {
+        match left.checked_mul(five) {
+            Some(v) => left = v,
+            None => return false,
+        }
+    } else {
+        match right.checked_mul(five) {
+            Some(v) => right = v,
+            None => return false,
+        }
+    }
+    shift < 128 && right.leading_zeros() >= shift && left == right << shift
+}
+
+/// PostgreSQL's shortest form of a finite float, in `{:e}` layout. Unlike Rust it never picks a
+/// decimal lying exactly halfway to a neighbouring float, although that would read back as `v`
+/// under round-half-even. `reads_back` says whether a text parses to `v`.
+fn shortest_inside(sci: String, value: (u64, i32, bool), round: impl Fn(usize) -> String, reads_back: impl Fn(&str) -> bool) -> String {
+    let (mantissa, exponent, narrow_below) = value;
+    // Zero has no neighbour to sit halfway to.
+    if mantissa == 0 {
+        return sci;
+    }
+    let on_boundary = |digits: u64, ten: i32| {
+        let above = (2 * mantissa + 1, exponent - 1);
+        let below = if narrow_below { (4 * mantissa - 1, exponent - 2) } else { (2 * mantissa - 1, exponent - 1) };
+        decimal_equals(digits, ten, above.0, above.1) || decimal_equals(digits, ten, below.0, below.1)
+    };
+    let decompose = |text: &str| {
+        let (sign, digits, exp) = split_sci(text);
+        let ten = exp - (digits.len() as i32 - 1);
+        (sign.to_string(), digits.parse::<u64>().unwrap_or(0), ten, digits.len())
+    };
+    let (_, digits, ten, length) = decompose(&sci);
+    if !on_boundary(digits, ten) {
+        // Between two equally near candidates PostgreSQL takes the even one, as exact rounding does.
+        let nearest = round(length);
+        if nearest != sci {
+            let (_, digits, ten, _) = decompose(&nearest);
+            if digits % 10 != 0 && !on_boundary(digits, ten) && reads_back(&nearest) {
+                return nearest;
+            }
+        }
+        return sci;
+    }
+    for precision in length..=17 {
+        let (sign, digits, ten, _) = decompose(&round(precision));
+        for candidate in [digits, digits + 1, digits.saturating_sub(1)] {
+            if candidate == 0 || on_boundary(candidate, ten) {
+                continue;
+            }
+            let mut text = candidate.to_string();
+            let exp = ten + text.len() as i32 - 1;
+            text.truncate(text.trim_end_matches('0').len());
+            if text.len() > 1 {
+                text.insert(1, '.');
+            }
+            let out = format!("{sign}{text}e{exp}");
+            if reads_back(&out) {
+                return out;
+            }
+        }
+    }
+    sci
+}
+
+fn shortest_f64(v: f64) -> String {
+    shortest_inside(
+        format!("{v:e}"),
+        parts(v.to_bits(), 52, 0x7ff, 1023),
+        |p| format!("{:.*e}", p - 1, v),
+        |text| text.parse::<f64>().is_ok_and(|read| read == v),
+    )
+}
+
+fn shortest_f32(v: f32) -> String {
+    shortest_inside(
+        format!("{v:e}"),
+        parts(u64::from(v.to_bits()), 23, 0xff, 127),
+        |p| format!("{:.*e}", p - 1, v),
+        |text| text.parse::<f32>().is_ok_and(|read| read == v),
+    )
+}
+
 /// Emulate C `%.{p}g` for a finite double.
 fn format_g(v: f64, p: usize) -> String {
     let p = p.max(1);
@@ -346,97 +449,6 @@ fn format_g(v: f64, p: usize) -> String {
     }
 }
 
-/// The shortest digits of a positive finite float as PostgreSQL's Ryu prints them. Rust's shortest form
-/// may be a decimal exactly halfway to a neighbouring float (it reads back by round-half-even);
-/// PostgreSQL never prints such a boundary and takes the next shortest decimal inside it.
-/// `mantissa * 2^exponent` is the value; `narrow_below` marks a power of two, whose lower
-/// neighbour is half as far away.
-fn shortest_inside(sci: String, mantissa: u64, exponent: i32, narrow_below: bool, exact: impl Fn(usize) -> String, reads_back: impl Fn(&str) -> bool) -> String {
-    let on_boundary = |text: &str| {
-        let (_, digits, exp) = split_sci(text);
-        let digits = digits.trim_end_matches('0');
-        let Ok(n) = digits.parse::<u64>() else { return false };
-        let k = exp - (digits.len() as i32 - 1);
-        let upper = (2 * mantissa + 1, exponent - 1);
-        let lower = if narrow_below { (4 * mantissa - 1, exponent - 2) } else { (2 * mantissa - 1, exponent - 1) };
-        decimal_is(n, k, upper) || decimal_is(n, k, lower)
-    };
-    if !on_boundary(&sci) {
-        // Two shortest decimals equally near the value: PostgreSQL takes the even one.
-        return even_of_tie(&sci, mantissa, exponent).filter(|c| reads_back(c) && !on_boundary(c)).unwrap_or(sci);
-    }
-    let digits = split_sci(&sci).1.len();
-    // 17 significant digits tell every float8 apart, so one of these qualifies.
-    (digits..=17).map(exact).find(|c| reads_back(c) && !on_boundary(c)).map_or(sci, trim_mantissa_zeros)
-}
-
-/// The other neighbour of `sci` when its last digit is odd and the value lies exactly halfway.
-fn even_of_tie(sci: &str, mantissa: u64, exponent: i32) -> Option<String> {
-    let (sign, digits, exp) = split_sci(sci);
-    let n = digits.parse::<u64>().ok()?;
-    if n % 2 == 0 {
-        return None;
-    }
-    let shift = mantissa.trailing_zeros();
-    let value = (mantissa >> shift, exponent + shift as i32);
-    let k = exp - (digits.len() as i32 - 1);
-    let other = [(n * 10 - 5, n - 1), (n * 10 + 5, n + 1)]
-        .into_iter()
-        .find(|(halfway, _)| decimal_is(*halfway, k - 1, value))?
-        .1;
-    let text = other.to_string();
-    let (first, rest) = text.split_at(1);
-    let exp = k + text.len() as i32 - 1;
-    Some(trim_mantissa_zeros(format!("{sign}{first}.{rest}e{exp}")))
-}
-
-/// Whether `n * 10^k` equals `odd * 2^j` exactly, for `n` without trailing zeros and an odd `odd`.
-fn decimal_is(n: u64, k: i32, (odd, j): (u64, i32)) -> bool {
-    // `odd * 2^j` with j < 0 has exactly -j decimal places.
-    if j < 0 {
-        return k == j
-            && 5u128.checked_pow(k.unsigned_abs()).and_then(|f| f.checked_mul(u128::from(odd))) == Some(u128::from(n));
-    }
-    // Otherwise it is an integer, and 5^k must divide `odd` (below 2^56, so k <= 24).
-    if !(0..=24).contains(&k) || k > j {
-        return false;
-    }
-    let product = u128::from(n) * 5u128.pow(k.unsigned_abs());
-    product.trailing_zeros() == (j - k).unsigned_abs() && product >> (j - k) == u128::from(odd)
-}
-
-/// `1.500e7` -> `1.5e7`.
-fn trim_mantissa_zeros(sci: String) -> String {
-    match sci.split_once('e') {
-        Some((m, e)) if m.contains('.') => format!("{}e{e}", m.trim_end_matches('0').trim_end_matches('.')),
-        _ => sci,
-    }
-}
-
-fn shortest_f8(v: f64) -> String {
-    let bits = v.to_bits();
-    let (biased, fraction) = ((bits >> 52 & 0x7ff) as i32, bits & ((1 << 52) - 1));
-    let (mantissa, exponent) = if biased == 0 { (fraction, -1074) } else { (fraction | 1 << 52, biased - 1075) };
-    if v == 0.0 {
-        return format!("{v:e}");
-    }
-    let exact = |digits: usize| format!("{:.*e}", digits - 1, v);
-    let reads_back = |c: &str| c.parse::<f64>().is_ok_and(|x| x.to_bits() == bits);
-    shortest_inside(format!("{v:e}"), mantissa, exponent, fraction == 0 && biased > 1, exact, reads_back)
-}
-
-fn shortest_f4(v: f32) -> String {
-    let bits = v.to_bits();
-    let (biased, fraction) = ((bits >> 23 & 0xff) as i32, u64::from(bits & ((1 << 23) - 1)));
-    let (mantissa, exponent) = if biased == 0 { (fraction, -149) } else { (fraction | 1 << 23, biased - 150) };
-    if v == 0.0 {
-        return format!("{v:e}");
-    }
-    let exact = |digits: usize| format!("{:.*e}", digits - 1, v);
-    let reads_back = |c: &str| c.parse::<f32>().is_ok_and(|x| x.to_bits() == bits);
-    shortest_inside(format!("{v:e}"), mantissa, exponent, fraction == 0 && biased > 1, exact, reads_back)
-}
-
 /// Format a float8 per module rules under `extra_float_digits`.
 /// Example: `format_float8(1e15, 1)` → `"1e+15"`.
 // CONTRACT
@@ -448,7 +460,7 @@ pub fn format_float8(v: f64, extra_float_digits: i32) -> Result<String> {
         return Ok(if v < 0.0 { "-Infinity" } else { "Infinity" }.to_string());
     }
     if extra_float_digits > 0 {
-        Ok(layout_shortest(&shortest_f8(v), 15))
+        Ok(layout_shortest(&shortest_f64(v), 15))
     } else {
         Ok(format_g(v, (15 + extra_float_digits).max(1) as usize))
     }
@@ -464,7 +476,7 @@ pub fn format_float4(v: f32, extra_float_digits: i32) -> Result<String> {
         return Ok(if v < 0.0 { "-Infinity" } else { "Infinity" }.to_string());
     }
     if extra_float_digits > 0 {
-        Ok(layout_shortest(&shortest_f4(v), 6))
+        Ok(layout_shortest(&shortest_f32(v), 6))
     } else {
         Ok(format_g(v as f64, (6 + extra_float_digits).max(1) as usize))
     }
@@ -558,14 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn shortest_digits_stay_off_the_rounding_boundary() {
-        assert_eq!(format_float4(99999744.0, 1).expect("float4"), "9.9999744e+07");
-        assert_eq!(format_float4(-0.000244140625, 1).expect("float4"), "-0.00024414062");
-        assert_eq!(format_float8(59001838350893056.0, 1).expect("float8"), "5.9001838350893056e+16");
-        assert_eq!(format_float8(1e23, 1).expect("float8"), "9.999999999999999e+22");
-    }
-
-    #[test]
     fn fmt4() {
         assert_eq!(format_float4(1e6, 1).unwrap(), "1e+06");
         assert_eq!(format_float4(123456.0, 1).unwrap(), "123456");
@@ -615,5 +619,20 @@ mod tests {
         assert!(recv(&ctx, TypeId::FLOAT4, &b).is_err());
         let d4 = input(&ctx, TypeId::FLOAT4, "0.1").unwrap();
         assert_eq!(output(&ctx, TypeId::FLOAT4, &d4).unwrap(), "0.1");
+    }
+}
+
+#[cfg(test)]
+mod shortest_tests {
+    use super::*;
+
+    #[test]
+    fn never_a_boundary_and_ties_to_even() {
+        // PostgreSQL 18.6 output.
+        assert_eq!(format_float4(42_874_232.0, 1).unwrap(), "4.2874232e+07");
+        assert_eq!(format_float8(-955_574e15, 1).unwrap(), "-9.555740000000001e+20");
+        assert_eq!(format_float4(0.000_244_140_625, 1).unwrap(), "0.00024414062");
+        assert_eq!(format_float8(0.1, 1).unwrap(), "0.1");
+        assert_eq!(format_float4(1.5, 1).unwrap(), "1.5");
     }
 }

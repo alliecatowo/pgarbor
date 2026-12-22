@@ -58,15 +58,17 @@ pub fn parse_timezone_setting(value: &str) -> Result<TimeZoneSetting> {
         if east.abs() >= i64::from(TZDISP_LIMIT) {
             return Err(tz_range_error(value));
         }
-        return Ok(TimeZoneSetting::Fixed { name: value.to_string(), secs_east: east as i32 });
+        // PostgreSQL keeps a POSIX string upper-cased, abbreviation included.
+        return Ok(TimeZoneSetting::Fixed { name: value.to_ascii_uppercase(), secs_east: east as i32 });
     }
     let canonical = zone::canonical_name(value);
     // A POSIX TZ string that is not a file name: `<-07>+07`, `PST8PDT`, `CST7CDT,M4.1.0,M10.5.0`.
     if canonical.is_none() {
-        if let Some(rules) = Zone::posix(value) {
+        let upper = value.to_ascii_uppercase();
+        if let Some(rules) = Zone::posix(&upper) {
             return Ok(match rules.fixed_east() {
-                Some(secs_east) => TimeZoneSetting::Fixed { name: value.to_string(), secs_east },
-                None => TimeZoneSetting::Named(value.to_string()),
+                Some(secs_east) => TimeZoneSetting::Fixed { name: upper, secs_east },
+                None => TimeZoneSetting::Named(upper),
             });
         }
     }
@@ -99,13 +101,14 @@ pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
     if is_zero_offset_word(name) {
         return Ok(Ok(ZoneSpec::Fixed { secs_east: 0, abbrev: Some("UTC".to_string()) }));
     }
-    if let Some(canon) = zone::canonical_name(name) {
+    // A leading colon asks for a zone file by name.
+    if let Some(canon) = zone::canonical_name(name.strip_prefix(':').unwrap_or(name)) {
         return Ok(Ok(match etc_gmt_offset(canon) {
             Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev_text(i64::from(secs_east))) },
             None => ZoneSpec::Region(canon.to_string()),
         }));
     }
-    // A POSIX TZ string (`est5edt`, `utc+4`), as `pg_tzset` takes where there is no zone file.
+    // Anything else may be a POSIX rule string (`utc+3`, `<+02>-2`, `pst8pdt`, `123`).
     if let Some(rules) = Zone::posix(name) {
         return Ok(Ok(match rules.fixed_east() {
             Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: None },
@@ -131,11 +134,25 @@ pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::resu
             return Ok(Ok(ZoneSpec::Region(format!("{zone_name}{ABBREV_SEPARATOR}{name}"))));
         }
     }
+    if let TimeZoneSetting::Fixed { name: zone_name, secs_east } = setting {
+        if !name.is_empty() && fixed_abbrev(zone_name, *secs_east).eq_ignore_ascii_case(name) {
+            return Ok(Ok(ZoneSpec::Fixed { secs_east: *secs_east, abbrev: Some(name.to_ascii_uppercase()) }));
+        }
+    }
     lookup_zone(name)
 }
 
+/// Like [`lookup_zone_in`] for a word with digits or punctuation, which PostgreSQL hands to `pg_tzset`:
+/// a POSIX TZ string such as `e3` also names a zone.
+pub(crate) fn lookup_tzset_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    Ok(match lookup_zone_in(setting, name)? {
+        Err(_) if Zone::posix(name).is_some() => Ok(ZoneSpec::Region(name.to_string())),
+        found => found,
+    })
+}
+
 /// Separates the zone and the abbreviation in a [`ZoneSpec::Region`] from [`lookup_zone_in`].
-const ABBREV_SEPARATOR: char = ' ';
+const ABBREV_SEPARATOR: char = '\u{1}';
 
 /// Seconds between the Unix and PostgreSQL (2000-01-01) epochs.
 const PG_EPOCH_UNIX: i64 = 946_684_800;
@@ -179,8 +196,19 @@ fn region(word: &str) -> Result<(&'static Zone, Option<&str>)> {
     Ok((session_zone(word)?, None))
 }
 
-/// Whether a region word names a zone (rather than an abbreviation), so that
-/// `TimeZoneSetting::Named` can carry it.
+/// The zone a region word stands for: the word itself when it names a zone, else the zone whose
+/// history gives the abbreviation its meaning (PG `lookup_timezone`).
+pub fn region_zone_name(word: &str) -> &str {
+    if let Some((zone_name, _)) = word.split_once(ABBREV_SEPARATOR) {
+        return zone_name;
+    }
+    match find_abbrev(word) {
+        Some((_, _, _, reference)) if !reference.is_empty() => reference,
+        _ => word,
+    }
+}
+
+/// Whether a region word names a zone (rather than an abbreviation).
 pub fn region_is_zone(word: &str) -> bool {
     !word.contains(ABBREV_SEPARATOR) && find_abbrev(word).is_none_or(|(_, _, _, reference)| reference.is_empty())
 }
@@ -294,22 +322,20 @@ pub fn default_abbrevs_at(utc_ts: i64) -> Result<Vec<ZoneListing>> {
 pub fn abbrev_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<String> {
     match setting {
         TimeZoneSetting::Utc => Ok("UTC".to_string()),
-        TimeZoneSetting::Fixed { name, secs_east } => Ok(fixed_abbrev(name, i64::from(*secs_east))),
+        TimeZoneSetting::Fixed { name, secs_east } => Ok(fixed_abbrev(name, *secs_east)),
         TimeZoneSetting::Named(name) => Ok(session_zone(name)?.at(unix_seconds(utc_ts)).abbrev.clone()),
     }
 }
 
-/// The abbreviation of a fixed zone is the one its POSIX spec carries: `<-03>+03` → `-03`,
-/// `UTC+4` → `UTC`, and none at all for a bare offset such as `+05:30`.
-fn fixed_abbrev(name: &str, secs_east: i64) -> String {
-    // `Etc/GMT+3` is a zone file, whose abbreviation is its numeric offset.
-    if name.starts_with("Etc/") {
-        return abbrev_text(secs_east);
+/// The abbreviation of a fixed setting is the name its POSIX string gives: `<+0530>-5:30` prints
+/// `+0530`, `UTC+3` prints `UTC`, and a bare `+05:30` has none.
+fn fixed_abbrev(name: &str, secs_east: i32) -> String {
+    if etc_gmt_offset(name).is_none() {
+        if let Some(rules) = Zone::posix(name) {
+            return rules.at(0).abbrev.clone();
+        }
     }
-    match name.strip_prefix('<') {
-        Some(quoted) => quoted.chars().take_while(|c| *c != '>').collect(),
-        None => name.chars().take_while(char::is_ascii_alphabetic).collect(),
-    }
+    abbrev_text(i64::from(secs_east))
 }
 
 /// `SHOW timezone` text for a setting.
@@ -727,6 +753,26 @@ mod tests {
     }
 
     #[test]
+    fn posix_rule_strings_resolve() {
+        // Accepted and refused like PostgreSQL 18.6 `AT TIME ZONE`.
+        for name in ["<+02>-2", "utc+3", "123", "pst8pdt", "ab+3", "<a>1", "x/y+3", "utc+3 junk"] {
+            assert!(lookup_zone(name).unwrap().is_ok(), "{name}");
+        }
+        for name in ["168", "abc", "<+02>", "foo/bar", "3,x", "gmt+200"] {
+            assert!(lookup_zone(name).unwrap().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn fixed_posix_settings_name_their_abbreviation() {
+        // PostgreSQL 18.6 `to_char(ts, 'TZ')`.
+        for (value, abbrev) in [("<+0530>-5:30", "+0530"), ("utc+3", "UTC"), ("+05:30", ""), ("-8", "-08"), ("foo-5:30", "FOO")] {
+            let setting = parse_timezone_setting(value).unwrap();
+            assert_eq!(super::abbrev_at_utc(&setting, 0).unwrap(), abbrev, "{value}");
+        }
+    }
+
+    #[test]
     fn posix_numeric_and_interval_settings() {
         assert_eq!(parse_timezone_setting("+05:30").expect("posix"), fixed("+05:30", -19800));
         assert_eq!(parse_timezone_setting("UTC+3").expect("posix"), fixed("UTC+3", -10800));
@@ -766,6 +812,12 @@ mod tests {
         assert_eq!(err.message, "invalid value for parameter \"TimeZone\": \"Mars/Base\"");
         let range = parse_timezone_setting("+16").expect_err("out of range");
         assert_eq!(range.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    }
+
+    #[test]
+    fn an_abbreviation_with_history_stands_for_its_zone() {
+        assert_eq!(super::region_zone_name("MSK"), "Europe/Moscow");
+        assert_eq!(super::region_zone_name("Asia/Tokyo"), "Asia/Tokyo");
     }
 
     #[test]

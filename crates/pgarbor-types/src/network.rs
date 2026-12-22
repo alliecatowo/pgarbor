@@ -292,6 +292,14 @@ fn parse_v6(s: &str) -> Option<Inet> {
     };
     // A dotted IPv4 tail may stop after two or three octets; the rest are zero.
     let mut text = text.to_owned();
+    // `inet_net_pton_ipv6` accepts one colon after the last group when a mask follows it.
+    if s.contains('/')
+        && let Some(head) = text.strip_suffix(':')
+        && head.ends_with(|c: char| c.is_ascii_hexdigit())
+        && !head.rsplit(':').next().is_some_and(|tail| tail.contains('.'))
+    {
+        text.pop();
+    }
     if let Some(dots) = text.rsplit(':').next().map(|tail| tail.matches('.').count()) {
         if (1..3).contains(&dots) {
             text.push_str(&".0".repeat(3 - dots));
@@ -494,7 +502,7 @@ fn scan_macaddr8(b: &[u8]) -> Option<[u8; 8]> {
             }
         }
     }
-    // Like `macaddr8_in`, a single character left over after the last pair is not looked at.
+    // PostgreSQL reads two characters at a time, so a single leftover character is ignored.
     match count {
         8 => Some(bytes),
         6 => Some([bytes[0], bytes[1], bytes[2], 0xff, 0xfe, bytes[3], bytes[4], bytes[5]]),
@@ -614,14 +622,10 @@ fn subtract(args: &[Datum]) -> Result<Datum> {
             "cannot subtract inet values of different sizes",
         ));
     }
-    let (x, y) = (a.value(), b.value());
-    let result = if x >= y {
-        i64::try_from(x - y).ok()
-    } else {
-        let magnitude = y - x;
-        (magnitude <= 1u128 << 63).then(|| (magnitude as u64).wrapping_neg() as i64)
-    };
-    result.map(Datum::Int8).ok_or_else(out_of_range)
+    // `network_mi` subtracts modulo 2^128 and only asks that the result then fits a bigint, so a
+    // difference near 2^128 wraps to a small number instead of being out of range.
+    let result = i64::try_from(a.value().wrapping_sub(b.value()) as i128);
+    result.map(Datum::Int8).map_err(|_| out_of_range())
 }
 
 fn zip<const N: usize>(a: &[u8; N], b: &[u8; N], op: impl Fn(u8, u8) -> u8) -> [u8; N] {
@@ -770,6 +774,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_leniency_matches_postgresql() {
+        assert!(super::parse_inet("2001:db8::1:/64", false).is_ok());
+        assert!(super::parse_inet("2001:db8::1:", false).is_err());
+        assert!(super::parse_macaddr8("08:00:2b:01:02:03:04:05x").is_ok());
+        assert!(super::parse_macaddr8("08:00:2b:01:02:03 x").is_err());
+    }
+
     use super::*;
 
     fn inet_text(s: &str) -> String {

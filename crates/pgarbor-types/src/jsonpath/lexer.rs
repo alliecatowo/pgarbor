@@ -305,11 +305,15 @@ pub(super) fn lex(src: &str) -> Result<Vec<Lexed>> {
                 c.bump();
                 return Err(near("syntax error", c.since(start)));
             }
+            // PG's scanner drops a bare word that a comment follows directly (`abc/*c*/`).
+            if c.src.get(c.pos..).is_some_and(|rest| rest.starts_with("/*")) {
+                continue;
+            }
             Tok::Word(name)
         };
-        // PG's scanner ends a word on the blank run after it and a string on its closing quote;
-        // that last match is what "at or near" shows. A word ended by anything else leaves no match,
-        // which reads "at end of jsonpath input".
+        // PG's scanner ends a word on the blank run after it, or on nothing at all (shown as
+        // "at end"), and a string on its closing quote; that last match is what
+        // "at or near" shows.
         let text = match &tok {
             Tok::Word(_) => {
                 let rest = c.src.get(c.pos..).unwrap_or_default();

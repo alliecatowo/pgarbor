@@ -277,7 +277,10 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
             None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
         }
     }
-    build_array(b, exprs, to, pos)
+    let mut array = build_array(b, exprs, to, pos)?;
+    // PG gives the node the named array type itself, which `int2vector` needs.
+    array.ty = target;
+    Ok(array)
 }
 
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without

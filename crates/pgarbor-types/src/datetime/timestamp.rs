@@ -483,8 +483,13 @@ fn special_text(v: i64) -> Option<&'static str> {
 pub fn adjust_timestamp_precision(ts: i64, precision: i32) -> Result<i64> {
     const SCALES: [i64; 7] = [1_000_000, 100_000, 10_000, 1_000, 100, 10, 1];
     const OFFSETS: [i64; 7] = [500_000, 50_000, 5_000, 500, 50, 5, 0];
-    if !is_finite_ts(ts) || !(0..MAX_TIMESTAMP_PRECISION).contains(&precision) {
+    if !is_finite_ts(ts) || precision == -1 || precision == MAX_TIMESTAMP_PRECISION {
         return Ok(ts);
+    }
+    // Only a direct call of the length coercion function can pass anything else.
+    if !(0..MAX_TIMESTAMP_PRECISION).contains(&precision) {
+        let message = format!("timestamp({precision}) precision must be between 0 and {MAX_TIMESTAMP_PRECISION}");
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message));
     }
     let p = precision as usize;
     let scale = SCALES[p];
