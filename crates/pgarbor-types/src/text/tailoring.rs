@@ -184,10 +184,7 @@ impl Tailoring {
                 plain.push_str(&element.stand_in);
                 third.extend_from_slice(&element.tertiary);
                 third.push(LEVEL_END);
-                // Marks between the matched ones follow the element.
-                for i in used.into_iter().rev() {
-                    text.remove(i);
-                }
+                at = skip_matched(&mut text, at, &used);
                 continue;
             }
             plain.push(c);
@@ -211,6 +208,21 @@ impl Tailoring {
         key.append(&mut third);
         key
     }
+}
+
+/// Where to go on after a match at the positions `used`, ascending, of `text` from `at` on. Marks between the
+/// matched ones follow the element, so they are moved up to the rest of the text. Only the matched span is
+/// touched: taking characters out of `text` would move all the rest of it each time.
+fn skip_matched(text: &mut [char], at: usize, used: &[usize]) -> usize {
+    let mut to = used.last().map_or(at, |last| last + 1);
+    let mut used = used.iter().rev().peekable();
+    for from in (at..to).rev() {
+        if used.next_if_eq(&&from).is_none() {
+            to -= 1;
+            text.swap(to, from);
+        }
+    }
+    to
 }
 
 /// The positions of `wanted` in `text` from `at` on. Its combining marks may have others between them that do not
@@ -237,4 +249,19 @@ fn matched(text: &[char], at: usize, wanted: &[char]) -> Option<Vec<usize>> {
         }
     }
     Some(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_marks_follow_the_match_in_their_order() {
+        let mut text: Vec<char> = "_a12b3c_".chars().collect();
+        // `a`, `b` and `c` matched.
+        let next = skip_matched(&mut text, 1, &[1, 4, 6]);
+        assert_eq!(text.get(next..), Some(&['1', '2', '3', '_'][..]));
+        let next = skip_matched(&mut text, next, &[next]);
+        assert_eq!(text.get(next..), Some(&['2', '3', '_'][..]));
+    }
 }

@@ -248,6 +248,17 @@ fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
 }
 
 #[test]
+fn long_runs_of_a_tailored_character_sort() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', rules = '&a < x')");
+    // Quick only if making a key takes time in proportion to the string.
+    let sql = "SELECT concat_ws('|', repeat('x', 300000) < repeat('x', 300000) || 'a' COLLATE r,
+        repeat('x', 300000) < 'b' COLLATE r, repeat('x', 300000) > repeat('a', 300000) COLLATE r)";
+    assert_eq!(lines(&mut s, sql), ["t|t|t"]);
+}
+
+#[test]
 fn a_pruned_case_keeps_its_indeterminate_collation() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
