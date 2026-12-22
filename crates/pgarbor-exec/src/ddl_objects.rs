@@ -354,7 +354,6 @@ mod tests {
 pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
     if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
         || f.language != crate::plfunc::LANG_PLPGSQL || f.retset || !f.args.is_empty()
-        || f.security_definer || !f.config.is_empty()
     {
         return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
     }
@@ -377,10 +376,9 @@ pub(crate) fn exec_create_trigger(cx: &mut ExecContext, spec: &pgarbor_catalog::
         let env = ddl.env()?;
         let snap = env.snapshot();
         let rel = snap.relation(spec.relation).ok_or_else(|| PgError::internal("trigger relation disappeared"))?;
-        if rel.kind != RelKind::Table || rel.partition_of.is_some() || !rel.inherits.is_empty()
-            || snap.user_relations().any(|r| r.inherits.contains(&rel.oid))
+        if rel.kind != RelKind::Table
             || !snap.data().relations.contains_key(&rel.oid)
-            || rel.columns.iter().any(|c| c.generated.is_some())
+            || rel.columns.iter().any(|c| c.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual))
         {
             return Err(PgError::unimplemented("EXE-35", "CREATE TRIGGER target relation"));
         }
