@@ -1,0 +1,577 @@
+//! `lo_*` / `loread` / `lowrite` (after `be-fsstubs.c` and `inv_api.c`), the `pg_largeobject*`
+//! catalog rows and large-object DDL. Storage layout: `pgarbor_catalog::large_object`.
+//!
+//! Descriptors are per backend and live until their transaction ends; those opened inside a
+//! subtransaction close when it is rolled back. As in PostgreSQL, a descriptor opened without
+//! `INV_WRITE` keeps reading the object as it was when opened.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
+use pgarbor_catalog::model::common::DescriptionKey;
+use pgarbor_catalog::builtin::system_rels::relid;
+use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SqlState};
+use pgarbor_sql::ir::LargeObjectChange;
+use pgarbor_types::Datum;
+
+use crate::context::ExecContext;
+use crate::ddl_driver::run_ddl;
+use crate::ddl_objects::ddl_command;
+use crate::result::ExecResult;
+use crate::runtime::Executor;
+use crate::txn::ExecTxn;
+use pgarbor_core::WaitPolicy;
+use pgarbor_core::locks::LockMode;
+
+const INV_WRITE: i32 = 0x2_0000;
+const INV_READ: i32 = 0x4_0000;
+/// Largest value a function may return (`MaxAllocSize` less the varlena header).
+const MAX_RESULT: u64 = 0x3fff_ffff - 4;
+
+const NAMES: &[&str] = &[
+    "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
+    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
+    "lo_put",
+];
+
+pub(crate) fn handles(name: &str) -> bool {
+    NAMES.contains(&name)
+}
+
+/// The contents a read-only descriptor saw when it was opened.
+struct Frozen {
+    size: u64,
+    pages: BTreeMap<u64, Vec<u8>>,
+}
+
+struct Descriptor {
+    oid: Oid,
+    offset: u64,
+    writable: bool,
+    /// Savepoint nesting at open (or the level it was released into).
+    depth: usize,
+    frozen: Option<Frozen>,
+}
+
+#[derive(Default)]
+struct Backend {
+    txn: u64,
+    savepoints: Vec<String>,
+    descriptors: Vec<Option<Descriptor>>,
+}
+
+thread_local! {
+    static BACKENDS: RefCell<HashMap<i32, Backend>> = RefCell::new(HashMap::new());
+}
+
+pub fn savepoint(pid: i32, name: &str) {
+    BACKENDS.with(|b| b.borrow_mut().entry(pid).or_default().savepoints.push(name.to_string()));
+}
+
+fn unwind(pid: i32, name: &str, rollback: bool) {
+    BACKENDS.with(|b| {
+        let mut backends = b.borrow_mut();
+        let Some(backend) = backends.get_mut(&pid) else { return };
+        let Some(level) = backend.savepoints.iter().rposition(|s| s == name) else { return };
+        // ROLLBACK TO keeps the savepoint itself; RELEASE removes it.
+        backend.savepoints.truncate(level + usize::from(rollback));
+        for slot in &mut backend.descriptors {
+            if let Some(d) = slot
+                && d.depth > level
+            {
+                if rollback {
+                    *slot = None;
+                } else {
+                    d.depth = level;
+                }
+            }
+        }
+    });
+}
+
+pub fn release(pid: i32, name: &str) {
+    unwind(pid, name, false);
+}
+
+pub fn rollback_to(pid: i32, name: &str) {
+    unwind(pid, name, true);
+}
+
+pub fn end_transaction(pid: i32) {
+    BACKENDS.with(|b| b.borrow_mut().remove(&pid));
+}
+
+/// Run `f` on this backend's descriptor state for the current transaction.
+fn with_backend<T>(ex: &mut Executor, f: impl FnOnce(&mut Backend) -> T) -> T {
+    let pid = ex.cx.se.services.backend_pid();
+    let txn = ex.txn().txn_id();
+    BACKENDS.with(|b| {
+        let mut backends = b.borrow_mut();
+        let backend = backends.entry(pid).or_default();
+        if backend.txn != txn {
+            // Savepoints are recorded before the first function call of the transaction, so only
+            // descriptors left by an earlier transaction are stale.
+            backend.descriptors.clear();
+            backend.txn = txn;
+        }
+        f(backend)
+    })
+}
+
+fn invalid_parameter(message: impl Into<String>) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, message.into())
+}
+
+fn bad_descriptor(fd: i32) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("invalid large-object descriptor: {fd}"))
+}
+
+fn with_descriptor<T>(ex: &mut Executor, fd: i32, f: impl FnOnce(&mut Descriptor) -> Result<T>) -> Result<T> {
+    with_backend(ex, |b| {
+        let d = usize::try_from(fd).ok().and_then(|i| b.descriptors.get_mut(i)).and_then(Option::as_mut);
+        f(d.ok_or_else(|| bad_descriptor(fd))?)
+    })
+}
+
+/// `(oid, offset, writable)` of an open descriptor.
+fn descriptor(ex: &mut Executor, fd: i32) -> Result<(Oid, u64, bool)> {
+    with_descriptor(ex, fd, |d| Ok((d.oid, d.offset, d.writable)))
+}
+
+fn writable_descriptor(ex: &mut Executor, fd: i32) -> Result<(Oid, u64)> {
+    let (oid, offset, writable) = descriptor(ex, fd)?;
+    if !writable {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("large object descriptor {fd} was not opened for writing"),
+        ));
+    }
+    Ok((oid, offset))
+}
+
+fn meta(ex: &mut Executor, oid: Oid) -> Result<Meta> {
+    lo::get(&*ex.cx.txn, oid)?.ok_or_else(|| lo::does_not_exist(oid))
+}
+
+/// Lock the object's metadata entry, so that writers of one object take turns.
+fn lock_meta(ex: &mut Executor, oid: Oid) -> Result<Meta> {
+    ex.txn().lock_and_read_latest(&lo::meta_key(oid), LockMode::ForUpdate, WaitPolicy::Block)?;
+    meta(ex, oid)
+}
+
+fn has_owner_rights(ex: &Executor, owner: Oid) -> Result<bool> {
+    let env = &ex.cx.se.env;
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let user = env.current_user();
+    Ok(graph.is_superuser(user) || graph.has_privs_of_role(user, owner)?)
+}
+
+/// PGArbor has no `GRANT ON LARGE OBJECT`, so only the owner (and superusers) may read or write.
+fn require_access(ex: &mut Executor, oid: Oid) -> Result<Meta> {
+    let meta = meta(ex, oid)?;
+    if has_owner_rights(ex, meta.owner)? {
+        return Ok(meta);
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for large object {oid}")))
+}
+
+/// Create large object `requested`, or one with a fresh OID when it is 0.
+fn create(ex: &mut Executor, requested: Oid, command: &str) -> Result<Oid> {
+    ex.txn().check_writable(command)?;
+    let oid = if requested != 0 {
+        requested
+    } else {
+        loop {
+            // A backend-independent counter that never hands out a number twice.
+            let id = ex.txn().alloc_rowids(lo::CLASS_ID, 1)?.start;
+            let candidate = u32::try_from(id)
+                .ok()
+                .and_then(|id| id.checked_add(16383))
+                .ok_or_else(|| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "out of large object OIDs"))?;
+            if lo::get(&*ex.cx.txn, candidate)?.is_none() {
+                break candidate;
+            }
+        }
+    };
+    ex.txn().lock_and_read_latest(&lo::meta_key(oid), LockMode::ForUpdate, WaitPolicy::Block)?;
+    if lo::get(&*ex.cx.txn, oid)?.is_some() {
+        return Err(PgError::new(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"pg_largeobject_metadata_oid_index\"",
+        )
+        .with_detail(format!("Key (oid)=({oid}) already exists."))
+        .with_table("pg_catalog", "pg_largeobject_metadata")
+        .with_constraint("pg_largeobject_metadata_oid_index"));
+    }
+    let owner = ex.cx.se.env.current_user();
+    lo::put(ex.txn(), oid, Meta { owner, size: 0 })?;
+    Ok(oid)
+}
+
+/// Where the bytes of an object are read from: the transaction, or a descriptor's frozen copy.
+fn read_pages(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, first: u64, last: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+    match frozen_fd {
+        Some(fd) => with_descriptor(ex, fd, |d| {
+            Ok(d.frozen.as_ref().map_or_else(Vec::new, |f| {
+                f.pages.range(first..=last).map(|(p, data)| (*p, data.clone())).collect()
+            }))
+        }),
+        None => lo::pages(&*ex.cx.txn, oid, first, last),
+    }
+}
+
+/// Up to `len` bytes from `offset` of an object `size` bytes long.
+fn read(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, size: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+    let len = len.min(size.saturating_sub(offset));
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > MAX_RESULT {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "large object read request is too large"));
+    }
+    let mut out = vec![0u8; usize::try_from(len).map_err(|_| PgError::internal("large object read size"))?];
+    let end = offset + len;
+    for (page, data) in read_pages(ex, oid, frozen_fd, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE)? {
+        let start = page * PAGE_SIZE;
+        let from = offset.max(start);
+        let to = end.min(start + data.len() as u64);
+        if from < to {
+            let source = data.get((from - start) as usize..(to - start) as usize);
+            let target = out.get_mut((from - offset) as usize..(to - offset) as usize);
+            match (source, target) {
+                (Some(source), Some(target)) => target.copy_from_slice(source),
+                _ => return Err(PgError::internal("large object page bounds")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stored_page(ex: &mut Executor, oid: Oid, page: u64) -> Result<Option<Vec<u8>>> {
+    ex.cx.txn.get(&lo::page_key(oid, page))
+}
+
+/// Write `data` at `offset`; the caller has checked the bounds and holds the object's lock.
+fn write(ex: &mut Executor, oid: Oid, meta: Meta, offset: u64, data: &[u8]) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut at = offset;
+    let mut rest = data;
+    while !rest.is_empty() {
+        ex.txn().check_interrupts()?;
+        let page = at / PAGE_SIZE;
+        let within = (at % PAGE_SIZE) as usize;
+        let n = rest.len().min(PAGE_SIZE as usize - within);
+        let (head, tail) = rest.split_at(n);
+        let mut bytes = stored_page(ex, oid, page)?.unwrap_or_default();
+        if bytes.len() < within + n {
+            bytes.resize(within + n, 0);
+        }
+        match bytes.get_mut(within..within + n) {
+            Some(target) => target.copy_from_slice(head),
+            None => return Err(PgError::internal("large object page bounds")),
+        }
+        ex.txn().put(&lo::page_key(oid, page), &bytes)?;
+        at += n as u64;
+        rest = tail;
+    }
+    lo::put(ex.txn(), oid, Meta { size: meta.size.max(at), ..meta })
+}
+
+fn truncate(ex: &mut Executor, oid: Oid, meta: Meta, len: u64) -> Result<()> {
+    let page = len / PAGE_SIZE;
+    for key in lo::page_keys(&*ex.cx.txn, oid, page + 1)? {
+        ex.txn().delete(&key)?;
+    }
+    // PostgreSQL leaves a page ending exactly at the new length, even an empty one.
+    let mut bytes = stored_page(ex, oid, page)?.unwrap_or_default();
+    bytes.resize((len % PAGE_SIZE) as usize, 0);
+    ex.txn().put(&lo::page_key(oid, page), &bytes)?;
+    lo::put(ex.txn(), oid, Meta { size: len, ..meta })
+}
+
+fn open(ex: &mut Executor, oid: Oid, mode: i32) -> Result<i32> {
+    let writable = mode & INV_WRITE != 0;
+    if writable {
+        ex.txn().check_writable("lo_open(INV_WRITE)")?;
+    } else if mode & INV_READ == 0 {
+        return Err(invalid_parameter(format!("invalid flags for opening a large object: {mode}")));
+    }
+    let meta = require_access(ex, oid)?;
+    let frozen = if writable {
+        None
+    } else {
+        let pages = lo::pages(&*ex.cx.txn, oid, 0, u64::MAX - 1)?.into_iter().collect();
+        Some(Frozen { size: meta.size, pages })
+    };
+    Ok(with_backend(ex, |b| {
+        let depth = b.savepoints.len();
+        let d = Some(Descriptor { oid, offset: 0, writable, depth, frozen });
+        let fd = b.descriptors.iter().position(Option::is_none).unwrap_or(b.descriptors.len());
+        match b.descriptors.get_mut(fd) {
+            Some(slot) => *slot = d,
+            None => b.descriptors.push(d),
+        }
+        i32::try_from(fd).unwrap_or(i32::MAX)
+    }))
+}
+
+/// The size a descriptor sees, and the descriptor to read frozen pages from.
+fn view(ex: &mut Executor, fd: i32) -> Result<(u64, Option<i32>)> {
+    let (oid, frozen) = with_descriptor(ex, fd, |d| Ok((d.oid, d.frozen.as_ref().map(|f| f.size))))?;
+    Ok(match frozen {
+        Some(size) => (size, Some(fd)),
+        None => (meta(ex, oid)?.size, None),
+    })
+}
+
+fn seek(ex: &mut Executor, fd: i32, offset: i64, whence: i32) -> Result<u64> {
+    let (_, current, _) = descriptor(ex, fd)?;
+    let base = match whence {
+        0 => 0,
+        1 => current,
+        2 => view(ex, fd)?.0,
+        _ => return Err(invalid_parameter(format!("invalid whence setting: {whence}"))),
+    };
+    let target = i128::from(base) + i128::from(offset);
+    let target = u64::try_from(target)
+        .ok()
+        .filter(|t| *t <= MAX_SIZE)
+        .ok_or_else(|| invalid_parameter(format!("invalid large object seek target: {target}")))?;
+    with_descriptor(ex, fd, |d| {
+        d.offset = target;
+        Ok(target)
+    })
+}
+
+/// `lo_lseek` / `lo_tell` return int4.
+fn narrow(function: &str, fd: i32, position: u64) -> Result<Datum> {
+    i32::try_from(position).map(Datum::Int4).map_err(|_| {
+        PgError::new(
+            SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("{function} result out of range for large-object descriptor {fd}"),
+        )
+    })
+}
+
+fn write_bounds(offset: u64, len: usize) -> Result<()> {
+    if offset.saturating_add(len as u64) > MAX_SIZE {
+        return Err(invalid_parameter(format!("invalid large object write request size: {len}")));
+    }
+    Ok(())
+}
+
+fn void() -> Datum {
+    Datum::Text(String::new())
+}
+
+fn int(args: &[Datum], i: usize) -> Result<i64> {
+    match args.get(i) {
+        Some(Datum::Int4(v)) => Ok(i64::from(*v)),
+        Some(Datum::Int8(v)) => Ok(*v),
+        _ => Err(PgError::internal("large object function expects an integer")),
+    }
+}
+
+fn int4(args: &[Datum], i: usize) -> Result<i32> {
+    i32::try_from(int(args, i)?).map_err(|_| PgError::internal("large object function expects int4"))
+}
+
+fn oid_arg(args: &[Datum], i: usize) -> Result<Oid> {
+    match args.get(i) {
+        Some(Datum::Oid(v)) => Ok(*v),
+        _ => Err(PgError::internal("large object function expects an oid")),
+    }
+}
+
+fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
+    match args.get(i) {
+        Some(Datum::Bytea(v)) => Ok(v),
+        _ => Err(PgError::internal("large object function expects bytea")),
+    }
+}
+
+/// Evaluate a large-object function (arguments already non-NULL: all are strict).
+pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
+    match name {
+        "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),
+        "lo_create" => Ok(Datum::Oid(create(ex, oid_arg(args, 0)?, "lo_create()")?)),
+        "lo_from_bytea" => {
+            let data = bytea(args, 1)?;
+            let oid = create(ex, oid_arg(args, 0)?, "lo_from_bytea()")?;
+            let meta = meta(ex, oid)?;
+            write(ex, oid, meta, 0, data)?;
+            Ok(Datum::Oid(oid))
+        }
+        "lo_open" => Ok(Datum::Int4(open(ex, oid_arg(args, 0)?, int4(args, 1)?)?)),
+        "lo_close" => {
+            let fd = int4(args, 0)?;
+            with_backend(ex, |b| {
+                usize::try_from(fd)
+                    .ok()
+                    .and_then(|i| b.descriptors.get_mut(i))
+                    .and_then(Option::take)
+                    .map(|_| Datum::Int4(0))
+                    .ok_or_else(|| bad_descriptor(fd))
+            })
+        }
+        "loread" => {
+            let fd = int4(args, 0)?;
+            let len = u64::try_from(int(args, 1)?).unwrap_or(0);
+            let (oid, offset, _) = descriptor(ex, fd)?;
+            let (size, frozen) = view(ex, fd)?;
+            let out = read(ex, oid, frozen, size, offset, len)?;
+            with_descriptor(ex, fd, |d| {
+                d.offset += out.len() as u64;
+                Ok(())
+            })?;
+            Ok(Datum::Bytea(out.into()))
+        }
+        "lowrite" => {
+            let fd = int4(args, 0)?;
+            let data = bytea(args, 1)?;
+            ex.txn().check_writable("lowrite()")?;
+            let (oid, offset) = writable_descriptor(ex, fd)?;
+            write_bounds(offset, data.len())?;
+            let meta = lock_meta(ex, oid)?;
+            write(ex, oid, meta, offset, data)?;
+            with_descriptor(ex, fd, |d| {
+                d.offset += data.len() as u64;
+                Ok(())
+            })?;
+            i32::try_from(data.len()).map(Datum::Int4).map_err(|_| PgError::internal("large object write size"))
+        }
+        "lo_lseek" => {
+            let fd = int4(args, 0)?;
+            narrow("lo_lseek", fd, seek(ex, fd, int(args, 1)?, int4(args, 2)?)?)
+        }
+        "lo_lseek64" => {
+            let fd = int4(args, 0)?;
+            Ok(Datum::Int8(seek(ex, fd, int(args, 1)?, int4(args, 2)?)? as i64))
+        }
+        "lo_tell" => {
+            let fd = int4(args, 0)?;
+            narrow("lo_tell", fd, descriptor(ex, fd)?.1)
+        }
+        "lo_tell64" => Ok(Datum::Int8(descriptor(ex, int4(args, 0)?)?.1 as i64)),
+        "lo_truncate" | "lo_truncate64" => {
+            let fd = int4(args, 0)?;
+            let len = int(args, 1)?;
+            ex.txn().check_writable(&format!("{name}()"))?;
+            let (oid, _) = writable_descriptor(ex, fd)?;
+            let len = u64::try_from(len)
+                .ok()
+                .filter(|l| *l <= MAX_SIZE)
+                .ok_or_else(|| invalid_parameter(format!("invalid large object truncation target: {len}")))?;
+            let meta = lock_meta(ex, oid)?;
+            truncate(ex, oid, meta, len)?;
+            Ok(Datum::Int4(0))
+        }
+        "lo_get" => {
+            let oid = oid_arg(args, 0)?;
+            let (offset, len) = if args.len() == 1 {
+                (0, None)
+            } else {
+                let len = u64::try_from(int(args, 2)?)
+                    .map_err(|_| invalid_parameter("requested length cannot be negative"))?;
+                (int(args, 1)?, Some(len))
+            };
+            let meta = require_access(ex, oid)?;
+            let offset = u64::try_from(offset)
+                .ok()
+                .filter(|o| *o <= MAX_SIZE)
+                .ok_or_else(|| invalid_parameter(format!("invalid large object seek target: {offset}")))?;
+            let len = len.unwrap_or(u64::MAX);
+            Ok(Datum::Bytea(read(ex, oid, None, meta.size, offset, len)?.into()))
+        }
+        "lo_put" => {
+            let oid = oid_arg(args, 0)?;
+            let offset = int(args, 1)?;
+            let data = bytea(args, 2)?;
+            ex.txn().check_writable("lo_put()")?;
+            require_access(ex, oid)?;
+            let offset = u64::try_from(offset)
+                .ok()
+                .filter(|o| *o <= MAX_SIZE)
+                .ok_or_else(|| invalid_parameter(format!("invalid large object seek target: {offset}")))?;
+            write_bounds(offset, data.len())?;
+            let meta = lock_meta(ex, oid)?;
+            write(ex, oid, meta, offset, data)?;
+            Ok(void())
+        }
+        "lo_unlink" => {
+            let oid = oid_arg(args, 0)?;
+            ex.txn().check_writable("lo_unlink()")?;
+            let meta = lock_meta(ex, oid)?;
+            if !has_owner_rights(ex, meta.owner)? {
+                return Err(PgError::new(
+                    SqlState::INSUFFICIENT_PRIVILEGE,
+                    format!("must be owner of large object {oid}"),
+                ));
+            }
+            unlink(ex, oid)?;
+            with_backend(ex, |b| {
+                for slot in &mut b.descriptors {
+                    if slot.as_ref().is_some_and(|d| d.oid == oid) {
+                        *slot = None;
+                    }
+                }
+            });
+            Ok(Datum::Int4(1))
+        }
+        other => Err(PgError::internal(format!("{other} is not a large object function"))),
+    }
+}
+
+fn unlink(ex: &mut Executor, oid: Oid) -> Result<()> {
+    let comment = DescriptionKey { objoid: oid, classoid: lo::CLASS_ID, objsubid: 0 };
+    if ex.cx.se.env.snapshot().description(&comment).is_some() {
+        // Removing the comment changes the catalog.
+        run_ddl(ex.cx, |d| d.unlink_large_object(oid))?;
+        return Ok(());
+    }
+    for key in lo::page_keys(&*ex.cx.txn, oid, 0)? {
+        ex.txn().delete(&key)?;
+    }
+    ex.txn().delete(&lo::meta_key(oid))?;
+    Ok(())
+}
+
+/// `ALTER LARGE OBJECT` / `COMMENT ON LARGE OBJECT`.
+pub(crate) fn exec_ddl(cx: &mut ExecContext, oid: Oid, change: &LargeObjectChange) -> Result<ExecResult> {
+    match change {
+        LargeObjectChange::Comment(text) => {
+            cx.txn.check_writable("COMMENT")?;
+            ddl_command(cx, "COMMENT", |d| d.comment_on_large_object(oid, text.as_deref()))
+        }
+        LargeObjectChange::Owner(new_owner) => {
+            cx.txn.check_writable("ALTER LARGE OBJECT")?;
+            ddl_command(cx, "ALTER LARGE OBJECT", |d| d.alter_large_object_owner(oid, *new_owner))
+        }
+    }
+}
+
+/// Rows of `pg_largeobject_metadata` / `pg_largeobject`; `None` for any other relation.
+pub(crate) fn catalog_rows(txn: &dyn ExecTxn, relation: Oid) -> Result<Option<Vec<Vec<Datum>>>> {
+    if relation == relid::PG_LARGEOBJECT_METADATA {
+        let rows = lo::list(txn)?;
+        return Ok(Some(
+            rows.into_iter().map(|(oid, m)| vec![Datum::Oid(oid), Datum::Oid(m.owner), Datum::Null]).collect(),
+        ));
+    }
+    if relation != relid::PG_LARGEOBJECT {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for (oid, _) in lo::list(txn)? {
+        txn.check_interrupts()?;
+        for (page, data) in lo::pages(txn, oid, 0, u64::MAX - 1)? {
+            let page = i32::try_from(page).map_err(|_| PgError::corruption("large object page number"))?;
+            out.push(vec![Datum::Oid(oid), Datum::Int4(page), Datum::Bytea(data.into())]);
+        }
+    }
+    Ok(Some(out))
+}

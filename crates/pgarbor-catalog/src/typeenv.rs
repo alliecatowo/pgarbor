@@ -58,61 +58,17 @@
 //! `Operator` → `+(integer,integer)`; `Namespace`/`Role`/`Collation` → quoted name (collation
 //! `"default"` is printed quoted as PG does). `Ok(None)` when the OID does not exist.
 use crate::env::CatalogEnv;
-use crate::model::{Column, Relation, TypeDef, TypeObj};
+use crate::model::{Column, RangeTypeDef, Relation, StoredCast, TypeDef, TypeObj};
 use crate::snapshot::UserTypeRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
 use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
+use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
 use std::sync::Arc;
-
-// Configuration and dictionary identities from the pinned PG 18.6 UTF-8 oracle.
-// The language-specific objects are installed by initdb's Snowball script.
-const TEXT_SEARCH_BUILTINS: &[(&str, Oid, &str, Oid)] = &[
-    ("simple", 3748, "simple", 3765),
-    ("arabic", 13236, "arabic_stem", 13235),
-    ("armenian", 13238, "armenian_stem", 13237),
-    ("basque", 13240, "basque_stem", 13239),
-    ("catalan", 13242, "catalan_stem", 13241),
-    ("danish", 13244, "danish_stem", 13243),
-    ("dutch", 13246, "dutch_stem", 13245),
-    ("english", 13248, "english_stem", 13247),
-    ("estonian", 13250, "estonian_stem", 13249),
-    ("finnish", 13252, "finnish_stem", 13251),
-    ("french", 13254, "french_stem", 13253),
-    ("german", 13256, "german_stem", 13255),
-    ("greek", 13258, "greek_stem", 13257),
-    ("hindi", 13260, "hindi_stem", 13259),
-    ("hungarian", 13262, "hungarian_stem", 13261),
-    ("indonesian", 13264, "indonesian_stem", 13263),
-    ("irish", 13266, "irish_stem", 13265),
-    ("italian", 13268, "italian_stem", 13267),
-    ("lithuanian", 13270, "lithuanian_stem", 13269),
-    ("nepali", 13272, "nepali_stem", 13271),
-    ("norwegian", 13274, "norwegian_stem", 13273),
-    ("portuguese", 13276, "portuguese_stem", 13275),
-    ("romanian", 13278, "romanian_stem", 13277),
-    ("russian", 13280, "russian_stem", 13279),
-    ("serbian", 13282, "serbian_stem", 13281),
-    ("spanish", 13284, "spanish_stem", 13283),
-    ("swedish", 13286, "swedish_stem", 13285),
-    ("tamil", 13288, "tamil_stem", 13287),
-    ("turkish", 13290, "turkish_stem", 13289),
-    ("yiddish", 13292, "yiddish_stem", 13291),
-];
-
-fn text_search_objects(kind: RegKind) -> impl Iterator<Item = (&'static str, Oid)> {
-    TEXT_SEARCH_BUILTINS.iter().map(move |&(config, config_oid, dictionary, dictionary_oid)| {
-        if matches!(kind, RegKind::Config) {
-            (config, config_oid)
-        } else {
-            (dictionary, dictionary_oid)
-        }
-    })
-}
 
 fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
@@ -123,7 +79,7 @@ fn trim_end_space(s: &str) -> &str {
 }
 
 /// PG `SplitIdentifierString(s, '.')` + `stringToQualifiedNameList`: `None` = invalid syntax.
-fn split_qualified(s: &str) -> Option<Vec<String>> {
+pub(crate) fn split_qualified(s: &str) -> Option<Vec<String>> {
     let b = s.as_bytes();
     let n = b.len();
     let mut i = 0;
@@ -319,7 +275,7 @@ fn array_info(oid: Oid, name: String, elem: &TypeInfo) -> TypeInfo {
         typtype: b'b',
         category: b'A',
         preferred: false,
-        delim: b',',
+        delim: elem.delim,
         relid: 0,
         elem: elem.oid,
         array: 0,
@@ -334,6 +290,45 @@ fn array_info(oid: Oid, name: String, elem: &TypeInfo) -> TypeInfo {
         ndims: 0,
         collation: elem.collation,
     }
+}
+
+/// The fields shared by the type kinds that have no other type behind them, for a variable-length
+/// type.
+fn varlena_info(t: &TypeObj) -> TypeInfo {
+    TypeInfo {
+        oid: t.oid,
+        name: Cow::Owned(t.name.clone()),
+        namespace: t.namespace,
+        len: -1,
+        byval: false,
+        typtype: b'b',
+        category: b'U',
+        preferred: false,
+        delim: b',',
+        relid: 0,
+        elem: 0,
+        array: t.array_type,
+        input: "-",
+        output: "-",
+        receive: "-",
+        send: "-",
+        align: b'i',
+        storage: b'x',
+        basetype: 0,
+        typmod: -1,
+        ndims: 0,
+        collation: 0,
+    }
+}
+
+/// Name of the builtin I/O routine behind a base type's function (`-` = none).
+fn io_name(symbol: &str) -> Result<&'static str> {
+    if symbol.is_empty() {
+        return Ok("-");
+    }
+    pgarbor_types::catalog_data::builtin_proc_by_symbol(symbol)
+        .map(|p| p.name)
+        .ok_or_else(|| PgError::corruption(format!("catalog is corrupt: unknown type I/O function \"{symbol}\"")))
 }
 
 fn composite_fields_from(rel: &Relation) -> Arc<[CompositeField]> {
@@ -402,7 +397,75 @@ impl CatalogEnv {
                     collation: *collation,
                 })
             }
+            // PG `TypeShellMake`.
+            TypeDef::Shell => Ok(TypeInfo {
+                len: 4,
+                byval: true,
+                typtype: b'p',
+                category: b'P',
+                input: "shell_in",
+                output: "shell_out",
+                receive: "-",
+                send: "-",
+                align: b'i',
+                storage: b'p',
+                ..varlena_info(t)
+            }),
+            TypeDef::Base(b) => Ok(TypeInfo {
+                len: b.len,
+                byval: b.byval,
+                typtype: b'b',
+                category: b.category,
+                preferred: b.preferred,
+                delim: b.delim,
+                elem: b.elem,
+                input: io_name(&b.input_symbol)?,
+                output: io_name(&b.output_symbol)?,
+                receive: io_name(&b.receive_symbol)?,
+                send: io_name(&b.send_symbol)?,
+                align: b.align,
+                storage: b.storage,
+                collation: b.collation,
+                ..varlena_info(t)
+            }),
+            TypeDef::Range(r) => Ok(TypeInfo {
+                typtype: b'r',
+                category: b'R',
+                input: "range_in",
+                output: "range_out",
+                receive: "range_recv",
+                send: "range_send",
+                align: self.range_align(r.subtype)?,
+                ..varlena_info(t)
+            }),
+            TypeDef::Multirange { range, .. } => {
+                let of_range = self.range_def(*range).ok_or_else(|| crate::errors::cache_lookup_failed("range type", *range))?;
+                Ok(TypeInfo {
+                    typtype: b'm',
+                    category: b'R',
+                    input: "multirange_in",
+                    output: "multirange_out",
+                    receive: "multirange_recv",
+                    send: "multirange_send",
+                    align: self.range_align(of_range.subtype)?,
+                    ..varlena_info(t)
+                })
+            }
         }
+    }
+
+    /// The user range type `oid`.
+    pub(crate) fn range_def(&self, oid: Oid) -> Option<&RangeTypeDef> {
+        match self.snapshot().type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Range(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Alignment of a range over `subtype`: that of the bounds, at least int4's.
+    fn range_align(&self, subtype: Oid) -> Result<u8> {
+        let sub = self.type_info(subtype).ok_or_else(|| crate::errors::cache_lookup_failed("type", subtype))?;
+        Ok(if sub.align == b'd' { b'd' } else { b'i' })
     }
 
     fn namespace_name_of(&self, oid: Oid) -> Option<String> {
@@ -427,7 +490,7 @@ impl CatalogEnv {
         self.snapshot().function(oid).map(|f| (f.name.clone(), f.namespace, f.in_arg_types()))
     }
 
-    fn qualified_if_invisible(&self, namespace: Oid, name: &str, visible: bool) -> Result<String> {
+    pub(crate) fn qualified_if_invisible(&self, namespace: Oid, name: &str, visible: bool) -> Result<String> {
         let q = quote_identifier(name)?;
         if visible {
             return Ok(q);
@@ -485,7 +548,7 @@ impl CatalogEnv {
                 v.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
                 Ok(Some(v.into()))
             }
-            TypeDef::Domain { .. } => Ok(None),
+            _ => Ok(None),
         }
     }
 
@@ -634,15 +697,16 @@ impl CatalogEnv {
                     }
                     _ => schema_and_name(&names)?,
                 };
-                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
-                let in_catalog = match schema {
-                    Some(schema) => self.explicit_namespace(schema) == Some(catalog),
-                    None => self.search_path().contains(&catalog),
+                let name = crate::ddl::ext_spec::QName::new(schema.map(str::to_string), object.to_string());
+                let found = if matches!(kind, RegKind::Config) {
+                    self.lookup_ts_config(&name).map(|c| c.map(|c| c.oid))
+                } else {
+                    self.lookup_ts_dict(&name).map(|d| d.map(|d| d.oid))
                 };
-                if !in_catalog {
-                    return Ok(None);
+                match found {
+                    Err(e) if e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(None),
+                    other => other,
                 }
-                Ok(text_search_objects(kind).find(|&(name, _)| name == object).map(|(_, oid)| oid))
             }
         }
     }
@@ -717,13 +781,20 @@ impl CatalogEnv {
                 None => Ok(None),
             },
             RegKind::Collation => Ok(self.format_collation(oid)),
-            RegKind::Config | RegKind::Dictionary => {
-                let Some((name, _)) = text_search_objects(kind).find(|&(_, entry_oid)| entry_oid == oid) else {
-                    return Ok(None);
-                };
-                let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
-                Ok(Some(self.qualified_if_invisible(catalog, name, self.search_path().contains(&catalog))?))
-            }
+            RegKind::Config => match self.ts_config_by_oid(oid) {
+                Some(c) => {
+                    let visible = self.ts_config_is_visible(oid)?;
+                    Ok(Some(self.qualified_if_invisible(c.namespace, &c.name, visible)?))
+                }
+                None => Ok(None),
+            },
+            RegKind::Dictionary => match self.ts_dict_by_oid(oid) {
+                Some(d) => {
+                    let visible = self.ts_dict_is_visible(oid)?;
+                    Ok(Some(self.qualified_if_invisible(d.namespace, &d.name, visible)?))
+                }
+                None => Ok(None),
+            },
         }
     }
 }
@@ -752,11 +823,42 @@ impl TypeEnv for CatalogEnv {
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.composite_fields_of(type_oid).ok().flatten()
     }
+    fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
+        if let Some(r) = pgarbor_types::range::builtin_range_info(oid) {
+            return Some(r);
+        }
+        let r = self.range_def(oid)?;
+        Some(RangeInfo {
+            range: oid,
+            subtype: r.subtype,
+            multirange: r.multirange,
+            collation: r.collation,
+            subopc: r.opclass,
+            canonical: self.internal_symbol(r.canonical).and_then(Canonical::of_symbol),
+            subdiff: r.subdiff,
+        })
+    }
+    fn range_of_multirange(&self, oid: Oid) -> Option<Oid> {
+        if let Some(r) = pgarbor_types::range::builtin_range_of_multirange(oid) {
+            return Some(r);
+        }
+        match self.snapshot().type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Multirange { range, .. }) => Some(*range),
+            _ => None,
+        }
+    }
     fn user_cast(&self, source: Oid, target: Oid) -> Option<pgarbor_types::catalog_data::BuiltinCast> {
         use pgarbor_types::catalog_data::{BuiltinCast, CastContext, CastMethod};
-        let c = self.snapshot().user_casts().find(|c| c.source == source && c.target == target)?;
+        let (oid, c) = match self.stored_casts.find(source, target) {
+            Some(c) => (0, c),
+            None => {
+                let c = self.snapshot().user_casts().find(|c| c.source == source && c.target == target)?;
+                let row = StoredCast { source, target, func: c.func, context: c.context, method: c.method };
+                (c.oid, row)
+            }
+        };
         Some(BuiltinCast {
-            oid: c.oid,
+            oid,
             source: c.source,
             target: c.target,
             func: c.func,
@@ -771,6 +873,11 @@ impl TypeEnv for CatalogEnv {
                 _ => CastMethod::InOut,
             },
         })
+    }
+    fn user_cast_function(&self, func: Oid) -> Option<(u8, pgarbor_types::catalog_data::Volatility)> {
+        let f = self.snapshot().function(func)?;
+        let nargs = u8::try_from(f.in_arg_types().len()).ok()?;
+        Some((nargs.min(3), f.volatility.to_types()))
     }
     fn reg_lookup(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
         self.reg_lookup_impl(kind, name)

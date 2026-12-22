@@ -35,20 +35,25 @@
 //! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
-use pgarbor_catalog::model::relation::{GeneratedKind, Persistence};
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
 
+use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::{run_followups, ColumnRewrite};
+use crate::perm::require_relation_privilege;
 use crate::result::ExecResult;
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
-    for constraint in &spec.constraints { reject_deferred(constraint)?; }
+    for &source in &spec.extra.like.sources {
+        require_like_source_privilege(cx, source)?;
+    }
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
@@ -67,9 +72,25 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
     Ok(ExecResult::command("CREATE TABLE"))
 }
 
+/// PG `transformTableLikeClause`: reading a source's definition needs SELECT on it (USAGE for a
+/// composite type).
+fn require_like_source_privilege(cx: &ExecContext, source: Oid) -> Result<()> {
+    let snap = cx.se.env.snapshot();
+    // The catalog checks USAGE on a composite type.
+    if snap.relation(source).is_some_and(|rel| rel.kind == RelKind::CompositeType) {
+        return Ok(());
+    }
+    require_relation_privilege(&cx.se, source, acl_mode::SELECT, &[])
+}
+
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
+    // Renaming changes nothing a pending event refers to.
+    let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
+    if !alter.commands.iter().all(renames) {
+        check_no_pending_events(cx, cx.se.env.snapshot(), table, "ALTER TABLE")?;
+    }
     let mut rewrites: Vec<ColumnRewrite> = Vec::new();
     let ((), outcome) = run_ddl(cx, |ddl| {
         for cmd in &alter.commands {
@@ -279,7 +300,6 @@ fn apply_command(
             ddl.set_column_attribute(table, column, attr)?;
         }
         AlterTableCmd::AddConstraint(spec) => {
-            reject_deferred(spec)?;
             ddl.add_constraint(table, spec)?;
         }
         AlterTableCmd::DropConstraint { name, cascade, missing_ok } => {
@@ -292,9 +312,6 @@ fn apply_command(
             ddl.validate_constraint(table, name)?;
         }
         AlterTableCmd::AlterConstraint { name, deferrable, initially_deferred, enforced } => {
-            if *deferrable == Some(true) || *initially_deferred == Some(true) {
-                return Err(PgError::unimplemented("EXE-33", "deferred constraint enforcement"));
-            }
             ddl.alter_constraint(table, name, *deferrable, *initially_deferred, *enforced)?;
         }
         AlterTableCmd::SetOptions { set, reset } => {
@@ -449,7 +466,7 @@ mod tests {
         let t = table_oid(&cx.se.env, "t");
 
         let mut d = ColumnSpec::new("d", TypeId::INT4);
-        d.default = Some(StoredExpr { sql: "7".into(), bound: None, depends_on: Vec::new() });
+        d.default = Some(StoredExpr::new("7"));
         d.fast_default = Some("7".into());
         let stmt = alter(t, vec![AlterTableCmd::AddColumn { spec: d, if_not_exists: false }]);
         exec_alter_table(&mut cx, &stmt).expect("add column with constant default");
@@ -471,7 +488,7 @@ mod tests {
         let t = table_oid(&cx.se.env, "t");
 
         let check = ConstraintSpecKind::Check {
-            expr: StoredExpr { sql: "(a > 0)".into(), bound: None, depends_on: Vec::new() },
+            expr: StoredExpr::new("(a > 0)"),
             columns: vec!["a".into()],
             no_inherit: false,
         };
@@ -511,11 +528,4 @@ mod tests {
         let res = exec_alter_table(&mut cx, &stmt).expect("alter type");
         assert_eq!(res.tag(), "ALTER TABLE");
     }
-}
-
-fn reject_deferred(spec: &pgarbor_catalog::ddl::spec::ConstraintSpec) -> Result<()> {
-    if spec.deferrable || spec.initially_deferred {
-        return Err(PgError::unimplemented("EXE-33", "deferred constraint enforcement"));
-    }
-    Ok(())
 }

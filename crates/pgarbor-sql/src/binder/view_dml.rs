@@ -21,7 +21,7 @@ use sqlparser::ast::{Ident, Statement};
 
 use super::context::Binder;
 use super::from::relation_range_entry;
-use super::scope::{add_range_entry, NsColumn, NsItem};
+use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
@@ -78,7 +78,7 @@ impl ViewInfo {
 }
 
 /// Bind the stored definition of view `rel` (PG `ApplyRetrieveRule`).
-fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -98,6 +98,7 @@ fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
         _ => return Err(PgError::internal(format!("stored definition of view \"{}\" is not a query", rel.name))),
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+    let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, &query, &names);
     b.expanding_views.pop();
@@ -142,6 +143,9 @@ fn query_detail(q: &BoundQuery) -> Option<&'static str> {
     }
     if sel.from.len() != 1 || !matches!(sel.from[0], FromItem::Range(_)) {
         return Some("Views that do not select from a single table or view are not automatically updatable.");
+    }
+    if sel.range_table.iter().any(|e| matches!(e.kind, RangeKind::Relation { sample: Some(_), .. })) {
+        return Some("Views containing TABLESAMPLE are not automatically updatable.");
     }
     None
 }
@@ -360,6 +364,7 @@ pub fn open_view_target(
         cols_visible: true,
         lateral_only: false,
         lateral_ok: false,
+        view: Some(ViewRow { oid: rel.oid, rowtype: rel.rowtype }),
     });
     let target = build_target_table(b, rel, bind_defaults)?;
     Ok((target, rt))

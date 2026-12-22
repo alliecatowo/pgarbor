@@ -1,0 +1,377 @@
+//! What each index access method can do, and how one operator class turns a row into index entries.
+//!
+//! PostgreSQL describes an index access method with `IndexAmRoutine` flags (`amcanorder`,
+//! `amcanunique`, ...) and a set of support functions per operator class. PGArbor keeps the flags as
+//! methods of [`IndexMethod`] and names the support behavior of an operator class with a [`KeyRule`]:
+//! the executor implements one entry extractor and one search per rule, and the planner only offers
+//! an operator to an index when the operator belongs to the operator family of the key AND the rule
+//! answers its strategy number ([`KeyRule::answers`]).
+//!
+//! An operator class without a rule is refused when the index is created (0A000): an index is never
+//! accepted and then ignored.
+use std::sync::OnceLock;
+
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::keycodec;
+use pgarbor_types::{TypeEnv, TypeId};
+
+use crate::builtin;
+use crate::env::CatalogEnv;
+use crate::errors;
+use crate::model::IndexMethod;
+
+impl IndexMethod {
+    /// `amcanunique`.
+    pub fn can_unique(self) -> bool {
+        matches!(self, IndexMethod::Btree)
+    }
+    /// `amcanmulticol`.
+    pub fn can_multicol(self) -> bool {
+        !matches!(self, IndexMethod::Hash | IndexMethod::SpGist)
+    }
+    /// `amcaninclude`.
+    pub fn can_include(self) -> bool {
+        matches!(self, IndexMethod::Btree | IndexMethod::Gist | IndexMethod::SpGist)
+    }
+    /// `amcanorder`: ASC/DESC and NULLS FIRST/LAST have a meaning.
+    pub fn can_order(self) -> bool {
+        matches!(self, IndexMethod::Btree)
+    }
+    /// `amclusterable`.
+    pub fn can_cluster(self) -> bool {
+        matches!(self, IndexMethod::Btree | IndexMethod::Gist)
+    }
+    /// 0A000 `access method "hash" does not support unique indexes` (DefineIndex wording).
+    pub fn unsupported(self, what: &str) -> PgError {
+        PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("access method \"{}\" does not support {what}", self.name()),
+        )
+    }
+}
+
+/// How the entries of one index key column are made and searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRule {
+    /// Ordered keys (btree).
+    Ordered,
+    /// One entry per row: a hash of the key. Answers `=` only; a match is always rechecked.
+    Hash,
+    /// One summary (smallest key, largest key, NULLs seen) per range of rows; always rechecked.
+    MinMax,
+    /// One entry per distinct array element.
+    GinArray,
+    /// One entry per distinct key and scalar of a jsonb document; always rechecked.
+    GinJsonb,
+    /// One entry per path from the root to a scalar of a jsonb document; always rechecked.
+    GinJsonbPath,
+}
+
+impl KeyRule {
+    /// Whether a search for `strategy` (`pg_amop.amopstrategy`) is implemented. The planner leaves an
+    /// operator with any other strategy to the filter of a different scan.
+    pub fn answers(self, strategy: i16) -> bool {
+        match self {
+            KeyRule::Ordered | KeyRule::MinMax => (1..=5).contains(&strategy),
+            KeyRule::Hash => strategy == 1,
+            KeyRule::GinArray => (1..=4).contains(&strategy),
+            // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
+            KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
+            KeyRule::GinJsonbPath => strategy == 7,
+        }
+    }
+    /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
+    pub fn answers_null_tests(self) -> bool {
+        matches!(self, KeyRule::MinMax)
+    }
+}
+
+/// A builtin `pg_opclass` row with parsed OIDs.
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinOpclass {
+    pub oid: Oid,
+    pub method: Oid,
+    pub name: &'static str,
+    pub namespace: Oid,
+    pub family: Oid,
+    pub input_type: Oid,
+    pub is_default: bool,
+}
+
+/// Every builtin operator class, parsed once.
+pub fn builtin_opclass_rows() -> &'static [BuiltinOpclass] {
+    static ROWS: OnceLock<Vec<BuiltinOpclass>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        builtin::OPCLASSES
+            .rows
+            .iter()
+            .filter_map(|r| {
+                let cell = |i: usize| r.get(i).copied().flatten();
+                let oid = |i: usize| cell(i).and_then(|s| s.parse::<Oid>().ok());
+                Some(BuiltinOpclass {
+                    oid: oid(0)?,
+                    method: oid(1)?,
+                    name: cell(2)?,
+                    namespace: oid(3)?,
+                    family: oid(5)?,
+                    input_type: oid(6)?,
+                    is_default: cell(7)? == "t",
+                })
+            })
+            .collect()
+    })
+}
+
+/// The builtin operator class with OID `oid`.
+pub fn builtin_opclass(oid: Oid) -> Option<&'static BuiltinOpclass> {
+    builtin_opclass_rows().iter().find(|r| r.oid == oid)
+}
+
+/// PG `GetDefaultOpClass`: the default operator class of `type_oid` for access method `method`.
+/// Domains use their base type; a type without its own class uses the class of the type it is
+/// binary-coercible to (varchar -> text, cidr -> inet) or of its polymorphic kind.
+pub fn default_opclass(env: &CatalogEnv, type_oid: Oid, method: IndexMethod) -> Option<Oid> {
+    let am = method.am_oid();
+    let mut t = type_oid;
+    let mut info = env.type_info(t);
+    for _ in 0..64 {
+        match &info {
+            Some(i) if i.typtype == b'd' && i.basetype != 0 => t = i.basetype,
+            _ => break,
+        }
+        info = env.type_info(t);
+    }
+    let find = |intype: Oid| {
+        builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype).map(|r| r.oid)
+    };
+    if let Some(o) = find(t) {
+        return Some(o);
+    }
+    let coerced = match t {
+        1043 => Some(25), // varchar -> text
+        650 => Some(869), // cidr -> inet
+        _ => None,
+    };
+    if let Some(o) = coerced.and_then(find) {
+        return Some(o);
+    }
+    let info = info?;
+    let poly: Oid = if info.category == b'A' {
+        2277 // anyarray
+    } else {
+        match info.typtype {
+            b'e' => 3500, // anyenum
+            b'c' => 2249, // record
+            b'r' => 3831, // anyrange
+            b'm' => 4537, // anymultirange
+            _ => return None,
+        }
+    };
+    find(poly)
+}
+
+/// The rule of builtin operator class `opclass`, `None` when PGArbor has no implementation of it.
+pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
+    let row = builtin_opclass(opclass)?;
+    match row.method {
+        403 => Some(KeyRule::Ordered),
+        405 => Some(KeyRule::Hash),
+        2742 => match row.name {
+            "array_ops" => Some(KeyRule::GinArray),
+            "jsonb_ops" => Some(KeyRule::GinJsonb),
+            "jsonb_path_ops" => Some(KeyRule::GinJsonbPath),
+            _ => None,
+        },
+        3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
+        _ => None,
+    }
+}
+
+/// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
+/// no implementation.
+pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<KeyRule> {
+    let missing = || {
+        let what = match builtin_opclass(opclass) {
+            Some(r) => format!(
+                "operator class \"{}\" of access method \"{}\"",
+                r.name,
+                builtin::ACCESS_METHODS.iter().find(|a| a.oid == r.method).map(|a| a.name).unwrap_or("?")
+            ),
+            None => "index on a user-defined operator class".to_string(),
+        };
+        PgError::unimplemented("CAT-13", what)
+    };
+    let rule = key_rule(opclass).ok_or_else(missing)?;
+    let stored = match rule {
+        KeyRule::Hash | KeyRule::MinMax => Some(ty.oid),
+        KeyRule::GinArray => {
+            let base = pgarbor_types::registry::base_type(env, ty.oid);
+            env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
+        }
+        KeyRule::Ordered | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
+    };
+    match stored {
+        Some(oid) if keycodec::can_encode(env, oid) => Ok(rule),
+        _ => Err(missing()),
+    }
+}
+
+/// Strategy of `operator` in the operator family of `opclass` for a search (`amoppurpose = 's'`).
+pub fn search_strategy(opclass: Oid, operator: Oid) -> Option<i16> {
+    let family = builtin_opclass(opclass)?.family;
+    builtin::ext_rows::AMOPS.iter().find(|r| r.1 == family && r.6 == operator && r.5 == b's').map(|r| r.4)
+}
+
+// ---------------------------------------------------------------------------------- reloptions
+
+/// Value domain of a storage parameter (`reloptions.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OptKind {
+    Bool,
+    Int { min: i64, max: i64 },
+    Real { min: f64, max: f64 },
+    Enum(&'static [&'static str], &'static str),
+}
+
+const FILLFACTOR: OptKind = OptKind::Int { min: 10, max: 100 };
+
+fn option_kind(method: IndexMethod, name: &str) -> Option<OptKind> {
+    let kind = match (method, name) {
+        (IndexMethod::Btree | IndexMethod::Hash | IndexMethod::Gist | IndexMethod::SpGist, "fillfactor") => FILLFACTOR,
+        (IndexMethod::Btree, "deduplicate_items") => OptKind::Bool,
+        (IndexMethod::Btree, "vacuum_cleanup_index_scale_factor") => OptKind::Real { min: 0.0, max: 1e10 },
+        (IndexMethod::Gist, "buffering") => {
+            OptKind::Enum(&["on", "off", "auto"], "Valid values are \"on\", \"off\", and \"auto\".")
+        }
+        (IndexMethod::Gin, "fastupdate") => OptKind::Bool,
+        (IndexMethod::Gin, "gin_pending_list_limit") => OptKind::Int { min: 64, max: i32::MAX as i64 },
+        (IndexMethod::Brin, "pages_per_range") => OptKind::Int { min: 1, max: 131_072 },
+        (IndexMethod::Brin, "autosummarize") => OptKind::Bool,
+        _ => return None,
+    };
+    Some(kind)
+}
+
+/// `name=value` -> (name, value); a bare name has no value.
+pub fn split_option(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('=') {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (raw.trim(), None),
+    }
+}
+
+/// PG `parse_bool` (case-insensitive; accepts the usual spellings and unambiguous prefixes).
+pub fn parse_bool_option(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "t" | "true" | "tr" | "tru" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "fa" | "fal" | "fals" | "n" | "no" | "of" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn bad_value(kind: &str, name: &str, v: &str) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for {kind} option \"{name}\": {v}"))
+}
+
+/// PG `index_reloptions`: check the storage parameters of an index and return them as `name=value`
+/// with the value text as written (`off` stays `off`). A bare name means `true`.
+pub fn validate_options(method: IndexMethod, opts: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::with_capacity(opts.len());
+    let mut seen: Vec<&str> = Vec::with_capacity(opts.len());
+    for raw in opts {
+        let (name, value) = split_option(raw);
+        let kind = option_kind(method, name).ok_or_else(|| errors::unrecognized_parameter(name))?;
+        if seen.contains(&name) {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("parameter \"{name}\" specified more than once"),
+            ));
+        }
+        seen.push(name);
+        let v = value.unwrap_or("true");
+        match kind {
+            OptKind::Bool => {
+                parse_bool_option(v).ok_or_else(|| bad_value("boolean", name, v))?;
+            }
+            OptKind::Int { min, max } => {
+                let n: i64 = v.parse().map_err(|_| bad_value("integer", name, v))?;
+                if !(min..=max).contains(&n) {
+                    return Err(errors::option_out_of_bounds(v, name, &min.to_string(), &max.to_string()));
+                }
+            }
+            OptKind::Real { min, max } => {
+                let x = v.parse::<f64>().ok().filter(|x| x.is_finite());
+                let x = x.ok_or_else(|| bad_value("floating point", name, v))?;
+                if !(min..=max).contains(&x) {
+                    return Err(errors::option_out_of_bounds(v, name, &format!("{min:.6}"), &format!("{max:.6}")));
+                }
+            }
+            OptKind::Enum(values, detail) => {
+                if !values.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+                    return Err(bad_value("enum", name, v).with_detail(detail));
+                }
+            }
+        }
+        out.push(format!("{name}={v}"));
+    }
+    Ok(out)
+}
+
+/// Integer storage parameter `name` of an index, `default` when it is not set.
+pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
+    opts.iter()
+        .find_map(|o| match split_option(o) {
+            (n, Some(v)) if n == name => v.parse().ok(),
+            _ => None,
+        })
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_cover_only_implemented_classes() {
+        assert_eq!(key_rule(10064), Some(KeyRule::GinArray));
+        assert_eq!(key_rule(10090), Some(KeyRule::GinJsonb));
+        assert_eq!(key_rule(10091), Some(KeyRule::GinJsonbPath));
+        for row in builtin_opclass_rows() {
+            let rule = key_rule(row.oid);
+            match row.method {
+                403 => assert_eq!(rule, Some(KeyRule::Ordered)),
+                405 => assert_eq!(rule, Some(KeyRule::Hash)),
+                783 | 4000 => assert_eq!(rule, None),
+                3580 if row.name.contains("bloom") || row.name.contains("multi") || row.name.contains("inclusion") => {
+                    assert_eq!(rule, None, "{}", row.name)
+                }
+                3580 => assert_eq!(rule, Some(KeyRule::MinMax), "{}", row.name),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn strategies_come_from_the_operator_family() {
+        assert_eq!(search_strategy(10064, 2751), Some(2)); // anyarray @> anyarray
+        assert_eq!(search_strategy(10090, 3246), Some(7)); // jsonb @> jsonb
+        assert_eq!(search_strategy(10064, 96), None); // int4 = int4
+    }
+
+    #[test]
+    fn options_are_checked_per_method() {
+        let one = |m, s: &str| validate_options(m, &[s.to_string()]);
+        assert_eq!(one(IndexMethod::Hash, "fillfactor=60").ok(), Some(vec!["fillfactor=60".to_string()]));
+        let err = one(IndexMethod::Hash, "fillfactor").err().expect("no value");
+        assert_eq!(err.message, "invalid value for integer option \"fillfactor\": true");
+        let err = one(IndexMethod::Gin, "gin_pending_list_limit=63").err().expect("bound");
+        assert_eq!(err.message, "value 63 out of bounds for option \"gin_pending_list_limit\"");
+        assert_eq!(err.detail.as_deref(), Some("Valid values are between \"64\" and \"2147483647\"."));
+        let err = one(IndexMethod::Gin, "fillfactor=50").err().expect("unknown");
+        assert_eq!(err.message, "unrecognized parameter \"fillfactor\"");
+        assert_eq!(one(IndexMethod::Brin, "autosummarize").ok(), Some(vec!["autosummarize=true".to_string()]));
+        let err = one(IndexMethod::Gist, "buffering=foo").err().expect("enum");
+        assert_eq!(err.message, "invalid value for enum option \"buffering\": foo");
+        assert_eq!(int_option(&["pages_per_range=4".to_string()], "pages_per_range", 128), 4);
+    }
+}

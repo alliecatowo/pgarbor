@@ -57,7 +57,7 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::select::{self, QueryCtx};
 use super::setop;
 use super::target_table::{self, DmlKind};
-use super::update_delete;
+use super::returning::bind_returning;
 use super::values::{self, InsertTargetCol};
 use crate::diag;
 use crate::ir::{
@@ -79,7 +79,11 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     let scope = scope.ok_or_else(|| PgError::internal("binder: INSERT scope missing"))?;
     bound.range_table = scope.range_table;
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
-        super::view_dml::rewrite_insert(b, &mut bound)?;
+        let env = b.env;
+        let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Insert));
+        if !by_rule {
+            super::view_dml::rewrite_insert(b, &mut bound)?;
+        }
     } else {
         let env = b.env;
         if let Some(rel) = env.snapshot().relation(bound.target.oid) {
@@ -219,7 +223,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         }
     }
 
-    let returning = update_delete::bind_returning(b, ins.returning.as_deref())?;
+    let returning = bind_returning(b, ins.returning.as_deref(), target_rt)?;
 
     Ok(BoundInsert {
         target,
@@ -229,7 +233,9 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         source,
         overriding,
         on_conflict,
-        returning,
+        returning: returning.items,
+        old_rt: returning.old_rt,
+        new_rt: returning.new_rt,
     })
 }
 

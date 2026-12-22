@@ -1,6 +1,6 @@
 # pgarbor-types — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-types.json` (TYP-01..TYP-57,
+Status: RATIFIED skeleton (contract freeze). Feature ids: (TYP-01..TYP-57,
 seed tasks TYPE-01..TYPE-15). Amendments: `contracts/amendments/pgarbor-types-01-regex-engine.md`,
 `-02-error-context.md`, `-03-datum-variants.md`, `-04-timezone-data.md`.
 
@@ -276,7 +276,7 @@ order of `depends_on_leases`:
    TYP-12 numeric functions/comparisons.
 
 `depends_on_leases` is an ordering hint for integration. It does not block granting: speculative work waits
-only on frozen contracts (RFC 003 §2).
+only on frozen contracts.
 
 A few edges were deliberately left out so the graph stays acyclic and the north-star set stays small:
 - TYP-57 → TYP-54

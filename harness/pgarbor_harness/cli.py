@@ -14,7 +14,7 @@ Commands (each maps to library calls; the CLI adds no semantics):
                                   unless --dry-run)
   diff --target pgarbor|pg|dsn [--binary PATH] [--dsn CONNINFO] [--family F] [--id GLOB]
        [--jobs N] [--out DIR]     runner.differential.run_cases; prints counts by Outcome;
-                                  exit 0 even with failures (the factory interprets results),
+                                  exit 0 even with failures (read the results file),
                                   exit 2 on HARNESS_ERROR-only runs
   minimize --case ID --target ... [--max-runs N]
   regress [--target ...] [--only t1,t2] [--use-existing] [--record-baseline]
@@ -28,7 +28,7 @@ Commands (each maps to library calls; the CLI adds no semantics):
 Global flags: ``--repo PATH`` (sets PGARBOR_REPO), ``--json`` (machine output on stdout;
 human text otherwise). Output dirs default to ``runs/adhoc/<UTC yyyymmddThhmmssZ>/``.
 
-Notes on choices this module makes (documented so the factory can rely on them):
+Notes on choices this module makes (documented so callers can rely on them):
 
 * ``--target`` for the live commands (minimize, regress, isolation, slt run, wire replay)
   selects the endpoint: ``pgarbor`` (default for the suite commands; a PGArbor process per

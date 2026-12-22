@@ -53,6 +53,10 @@ impl FunctionScanOp {
         for item in &self.funcs {
             let it: SrfIter = match &item.expr.kind {
                 ExprKind::FuncCall(call) => open_srf(ex, call, item.expr.ty, &[])?,
+                ExprKind::JsonTable(table) => {
+                    let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                }
                 _ => {
                     // Not a call (defensive): a scalar expression yields exactly one row.
                     let v = eval(ex, &item.expr, &[])?;
