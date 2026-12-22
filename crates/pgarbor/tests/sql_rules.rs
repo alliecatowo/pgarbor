@@ -30,7 +30,8 @@ fn renaming_a_name_that_rule_text_spells_is_refused() {
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE TABLE log (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)");
-    for sql in ["ALTER TABLE log RENAME TO log2", "ALTER TABLE t RENAME COLUMN a TO b"] {
+    execute(&mut s, "CREATE SCHEMA other");
+    for sql in ["ALTER TABLE log RENAME TO log2", "ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE log SET SCHEMA other"] {
         let error = s.simple_query(sql).expect_err(sql);
         assert_eq!(error.sqlstate.code(), "0A000", "{sql}");
     }

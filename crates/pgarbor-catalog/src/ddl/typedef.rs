@@ -975,6 +975,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
+                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
                 let ns = t.namespace;
                 let old_array_name =
                     t.array_type_name.clone().unwrap_or_else(|| naming::array_type_name(&t.name));
@@ -1028,6 +1029,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
+                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
                 if t.namespace == new_schema {
                     return Ok(());
                 }

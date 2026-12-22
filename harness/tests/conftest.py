@@ -1,10 +1,8 @@
-"""Shared pytest configuration (frozen; not leased).
+"""Shared pytest configuration.
 
-* Adds ``harness/`` to sys.path so ``import pgarbor_harness`` / ``pgarbor_factory`` work
-  without installation.
+* Adds ``harness/`` to sys.path so ``import pgarbor_harness`` works without installation.
 * Tests marked ``@pytest.mark.oracle`` need the pinned PG18 container (podman) and are
   skipped unless ``PGARBOR_ORACLE=1``.
-* Each lease writes its tests to ``harness/tests/test_<lease id lowercase, '-'->'_'>.py``.
 """
 
 import os

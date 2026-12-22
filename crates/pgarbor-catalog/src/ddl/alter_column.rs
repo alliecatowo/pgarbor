@@ -1100,6 +1100,9 @@ impl<'a> CatalogTxn<'a> {
         if rel < FIRST_NORMAL_OID {
             return Err(errors::system_catalog_permission(&name));
         }
+        if let Some(schema) = snap.namespace(old_ns).filter(|_| old_ns != new_schema) {
+            self.require_no_rule_names(super::rule::Renamed::Relation { schema: &schema.name, name: &name })?;
+        }
         match kind {
             RelKind::Toast => {
                 return Err(errors::alter_action_not_supported("SET SCHEMA", &name, kind_plural(kind)));

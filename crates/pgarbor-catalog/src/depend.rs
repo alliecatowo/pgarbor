@@ -222,9 +222,19 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         note(ObjectAddress::proc(f.oid), Some(f.owner), f.acl.as_ref());
     }
     for obj in data.ext.values() {
-        if let ExtObject::TsConfig(c) = obj {
-            note(ObjectAddress::new(ObjClass::TsConfig, c.oid), Some(c.owner), None);
-        }
+        let (class, oid, owner, acl) = match obj {
+            ExtObject::Operator(o) => (ObjClass::Operator, o.oid, o.owner, None),
+            ExtObject::OpFamily(f) => (ObjClass::OpFamily, f.oid, f.owner, None),
+            ExtObject::OpClass(c) => (ObjClass::OpClass, c.oid, c.owner, None),
+            ExtObject::Conversion(c) => (ObjClass::Conversion, c.oid, c.owner, None),
+            ExtObject::Collation(c) => (ObjClass::Collation, c.oid, c.owner, None),
+            ExtObject::Extension(e) => (ObjClass::Extension, e.oid, e.owner, None),
+            ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
+            ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            // No owner column: PG looks at the types, the functions or the pg_proc row instead.
+            ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) => continue,
+        };
+        note(ObjectAddress::new(class, oid), Some(owner), acl);
     }
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
@@ -497,11 +507,29 @@ fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEn
     if f.ret != 0 {
         push(out, me, type_addr(snapshot, f.ret), DepType::Normal);
     }
+    push(out, me, ObjectAddress::new(ObjClass::Language, f.language), DepType::Normal);
     for d in &f.depends_on {
         push(out, me, *d, DepType::Normal);
     }
     if let Some(b) = &f.sql_body {
         push_expr_normal(out, me, b);
+    }
+}
+
+/// Edges of the languages, and the membership of the preinstalled extension `plpgsql`.
+fn derive_languages(snapshot: &CatalogSnapshot, out: &mut Vec<DepEntry>) {
+    for l in snapshot.languages() {
+        let me = ObjectAddress::new(ObjClass::Language, l.oid);
+        for f in [l.call_handler, l.inline_handler, l.validator] {
+            if f != 0 {
+                push(out, me, ObjectAddress::proc(f), DepType::Normal);
+            }
+        }
+    }
+    let plpgsql = ObjectAddress::new(ObjClass::Extension, crate::builtin::EXTENSION_PLPGSQL);
+    push(out, ObjectAddress::new(ObjClass::Language, crate::builtin::LANG_PLPGSQL), plpgsql, DepType::Extension);
+    for f in crate::builtin::PLPGSQL_HANDLERS {
+        push(out, ObjectAddress::proc(f), plpgsql, DepType::Extension);
     }
 }
 
@@ -598,6 +626,18 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsConfig(c) => {
             let me = ObjectAddress::new(ObjClass::TsConfig, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
+        }
+        // `derive_language` covers the builtin languages too.
+        ExtObject::Language(_) => {}
+        ExtObject::Transform(t) => {
+            let me = ObjectAddress::new(ObjClass::Transform, t.oid);
+            push(out, me, ObjectAddress::new(ObjClass::Language, t.language), DepType::Normal);
+            push(out, me, type_addr(snapshot, t.type_oid), DepType::Normal);
+            for f in [t.from_sql, t.to_sql] {
+                if f != 0 {
+                    push(out, me, proc(f), DepType::Normal);
+                }
+            }
         }
         ExtObject::Extension(x) => {
             let me = ObjectAddress::new(ObjClass::Extension, x.oid);

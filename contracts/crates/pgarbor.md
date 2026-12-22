@@ -1,6 +1,6 @@
 # pgarbor (embedded API) — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor.json` (API-01..API-16, seed tasks CLI-08, TXN-05,
+Status: RATIFIED skeleton (contract freeze). Feature ids: (API-01..API-16, seed tasks CLI-08, TXN-05,
 TXN-06, SQL-13, CAT-05). Depends on all engine crates (common, storage, branches, types, catalog, core, sql, plan, exec). Consumed
 by `pgarbor-wire`, `pgarbor-cli` and language bindings.
 

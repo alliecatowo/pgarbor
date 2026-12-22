@@ -10,7 +10,7 @@
 //! and the constructors depend INTERNALly on the type they serve (`depend.rs`).
 use super::ext_operator::{def_qname, def_typename, func_rettype, func_signature, lookup_func_exact, resolve_tn};
 use super::ext_spec::{DefItem, QName};
-use super::index::default_btree_opclass_in;
+use crate::index_am::default_opclass;
 use crate::builtin::LANG_INTERNAL;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -101,7 +101,7 @@ fn constructor(name: &str, ns: Oid, ret: Oid, symbol: &str, args: Vec<(ArgMode, 
 /// PG `findRangeSubOpclass`: the named btree operator class if it takes the subtype, or the default.
 fn range_opclass(env: &CatalogEnv, written: Option<&DefItem>, subtype: Oid) -> Result<Oid> {
     let Some(d) = written else {
-        return default_btree_opclass_in(env, subtype).ok_or_else(|| {
+        return default_opclass(env, subtype, IndexMethod::Btree).ok_or_else(|| {
             let mut e = errors::no_default_opclass(&display_name(env, subtype), "btree");
             e.hint = Some(
                 "You must specify an operator class for the range type or define a default operator class for the subtype."
@@ -131,13 +131,13 @@ fn range_opclass(env: &CatalogEnv, written: Option<&DefItem>, subtype: Oid) -> R
 /// the subtype's default btree order. Text compares by code point under every collation, so the
 /// `*_pattern_ops` classes agree with it.
 fn check_opclass_order(env: &CatalogEnv, opclass: Oid, subtype: Oid) -> Result<()> {
-    if default_btree_opclass_in(env, subtype) == Some(opclass) {
+    if default_opclass(env, subtype, IndexMethod::Btree) == Some(opclass) {
         return Ok(());
     }
     let info = env.opclass_info(opclass);
     let same_order = opclass < FIRST_NORMAL_OID
         && info.as_ref().is_some_and(|c| {
-            c.name.ends_with("_pattern_ops") || default_btree_opclass_in(env, c.input_type) == Some(opclass)
+            c.name.ends_with("_pattern_ops") || default_opclass(env, c.input_type, IndexMethod::Btree) == Some(opclass)
         });
     if same_order {
         return Ok(());
