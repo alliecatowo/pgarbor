@@ -48,6 +48,16 @@ pub trait ExecTxn: KvWrite {
     // ---- identity / state --------------------------------------------------------------------
     /// In-process transaction id (diagnostics, `txid_current()`, catalog stamps).
     fn txn_id(&self) -> u64;
+    /// Whether the transaction has an id assigned yet (a write or `txid_current()` assigns it).
+    fn xid_assigned(&self) -> bool {
+        false
+    }
+    /// Assign the transaction id now without a write (`txid_current()`).
+    fn request_xid(&mut self) {}
+    /// The next id the engine would allocate: every id below it is assigned to some transaction.
+    fn next_txn_id(&self) -> u64 {
+        self.txn_id() + 1
+    }
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -178,6 +188,15 @@ pub fn kv_scan_vec(
 impl ExecTxn for TxnKv<'_> {
     fn txn_id(&self) -> u64 {
         self.txn().id().0
+    }
+    fn xid_assigned(&self) -> bool {
+        self.txn().xid_assigned()
+    }
+    fn request_xid(&mut self) {
+        self.txn_mut().request_xid();
+    }
+    fn next_txn_id(&self) -> u64 {
+        self.txn().engine().peek_next_txn_id()
     }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()
