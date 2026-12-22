@@ -55,6 +55,7 @@ use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
 };
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::agg;
@@ -655,6 +656,20 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
             ty: expr.type_id(),
         });
         exprs.push(expr);
+    }
+    // PG keeps the keys of every window as resjunk entries, ORDER BY before PARTITION BY
+    // (`transformWindowDefinitions`). Nothing reads them, so only a plan that lists its outputs has them.
+    if st.ctx.options.verbose {
+        for w in &sel.windows {
+            for key in w.order_by.iter().map(|k| &k.expr).chain(&w.partition_by) {
+                let key = simplify::simplify_expr(st, key.clone())?;
+                // Evaluating a volatile key once more would change what EXPLAIN ANALYZE measures.
+                if !exprs.contains(&key) && key.volatility() != Volatility::Volatile {
+                    out.push(OutCol { name: "?column?".into(), ty: key.type_id() });
+                    exprs.push(key);
+                }
+            }
+        }
     }
     let n_visible = sel.visible_targets().count();
     let rels = input.rels.clone();
