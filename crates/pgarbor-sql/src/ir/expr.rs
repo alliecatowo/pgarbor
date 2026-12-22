@@ -459,13 +459,27 @@ pub struct SubscriptExpr {
     pub is_slice: bool,
 }
 
-/// `SET c[i] = value` (PG `SubscriptingRef` with `refassgnexpr`): `container` with one element
-/// replaced. `ty` = the container's base type. Only the fixed-length geometric types bind to this yet.
+/// `container[subs] = value` (PG `SubscriptingRef` with `refassgnexpr`): `container` with one element
+/// or slice replaced. `ty` = the container's base type. A NULL array container is an empty array.
+/// Fixed-length geometric containers are updated in place (UPDATE only). `is_slice` makes every item a
+/// `[lower:upper]` range (an index then reads `[1:idx]` in `lower`); a written bound that is NULL is an error.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubscriptAssignExpr {
     pub container: BoundExpr,
-    pub subscripts: Vec<BoundExpr>,
+    pub subscripts: Vec<SubscriptItem>,
+    pub is_slice: bool,
+    pub value: BoundExpr,
+}
+
+/// `container.field = value` (PG `FieldStore`): `container` (a composite value, or NULL, which reads as
+/// a row of NULL fields) with one field replaced. `field` is the 1-based attribute number.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldAssignExpr {
+    pub container: BoundExpr,
+    pub field: i16,
+    pub field_name: String,
     pub value: BoundExpr,
 }
 
@@ -676,6 +690,7 @@ pub enum ExprKind {
     FieldSelect(Box<FieldSelect>),
     Subscript(Box<SubscriptExpr>),
     SubscriptAssign(Box<SubscriptAssignExpr>),
+    FieldAssign(Box<FieldAssignExpr>),
     ScalarArrayOp(Box<ScalarArrayOp>),
     RowCompare(Box<RowCompare>),
     SubLink(Box<SubLink>),
