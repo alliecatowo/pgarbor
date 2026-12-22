@@ -1,6 +1,6 @@
 {
   "case_id": "cmd-drop-procedure.owner-required-quarantined",
-  "case_sha256": "2eece37c07aec9fd61d3e469b0c03cdcaac38691c83ed87ef6d9e392a158f4a9",
+  "case_sha256": "12bace6fe7bf0ebf1af55bd8e7765a9f6b3fdac12fd6aa07aa8cc24b68124d98",
   "format": "pgarbor-expected/1",
   "reference": {
     "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",

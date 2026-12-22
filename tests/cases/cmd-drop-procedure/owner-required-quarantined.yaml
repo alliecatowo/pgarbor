@@ -1,6 +1,6 @@
 # Only the owner of a procedure may drop it: another role gets 42501, the procedure stays, and the owner succeeds.
 id: cmd-drop-procedure.owner-required-quarantined
-title: DROP PROCEDURE requires ownership, quarantined until a second role can be used
+title: DROP PROCEDURE requires ownership
 family: cmd-drop-procedure
 tier: extended
 feature_ids: [drop-procedure, create-procedure, privileges, roles]
