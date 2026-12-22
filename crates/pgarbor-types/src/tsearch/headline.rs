@@ -212,32 +212,53 @@ impl Source for Span<'_, '_, '_> {
 
 /// Alternative sets of conjunctive match spans. Keep the AND terms in each OR branch together
 /// so a candidate cover for `(a & b) | c` can include both `a` and `b`.
-fn locations(node: &Node, source: &Span) -> TsResult<Vec<Vec<Rc<Matches>>>> {
-    match node {
-        Node::Val(_) | Node::Phrase(..) => {
-            let mut found = Matches::default();
-            if phrase(node, source, &mut found) != Tri::Yes { return Ok(Vec::new()); }
-            Ok(vec![if found.negated { Vec::new() } else { vec![Rc::new(found)] }])
-        }
-        Node::Not(a) => Ok(if locations(a, source)?.is_empty() { vec![Vec::new()] } else { Vec::new() }),
-        Node::And(a, b) => {
-            let left = locations(a, source)?;
-            let right = locations(b, source)?;
-            if left.len().saturating_mul(right.len()) > super::query::MAX_NODES {
-                return Err(super::too_long("too many headline match alternatives".into()));
+fn locations(root: &Node, source: &Span) -> TsResult<Vec<Vec<Rc<Matches>>>> {
+    // A chain of `&` or `|` is a deep tree, so this keeps its own stack instead of recursing.
+    let mut work = vec![(root, false)];
+    let mut done: Vec<Vec<Vec<Rc<Matches>>>> = Vec::new();
+    while let Some((node, ready)) = work.pop() {
+        let found = match node {
+            Node::Val(_) | Node::Phrase(..) => {
+                let mut found = Matches::default();
+                if phrase(node, source, &mut found) != Tri::Yes {
+                    Vec::new()
+                } else {
+                    vec![if found.negated { Vec::new() } else { vec![Rc::new(found)] }]
+                }
             }
-            Ok(left.iter().flat_map(|l| right.iter().map(|r| {
-                let mut terms = l.clone();
-                terms.extend_from_slice(r);
-                terms
-            })).collect())
-        }
-        Node::Or(a, b) => {
-            let mut left = locations(a, source)?;
-            left.extend(locations(b, source)?);
-            Ok(left)
-        }
+            Node::Not(a) if !ready => {
+                work.extend([(node, true), (&**a, false)]);
+                continue;
+            }
+            Node::And(a, b) | Node::Or(a, b) if !ready => {
+                work.extend([(node, true), (&**b, false), (&**a, false)]);
+                continue;
+            }
+            Node::Not(_) => {
+                if done.pop().unwrap_or_default().is_empty() { vec![Vec::new()] } else { Vec::new() }
+            }
+            Node::And(..) => {
+                let right = done.pop().unwrap_or_default();
+                let left = done.pop().unwrap_or_default();
+                if left.len().saturating_mul(right.len()) > super::query::MAX_NODES {
+                    return Err(super::too_long("too many headline match alternatives".into()));
+                }
+                left.iter().flat_map(|l| right.iter().map(|r| {
+                    let mut terms = l.clone();
+                    terms.extend_from_slice(r);
+                    terms
+                })).collect()
+            }
+            Node::Or(..) => {
+                let right = done.pop().unwrap_or_default();
+                let mut left = done.pop().unwrap_or_default();
+                left.extend(right);
+                left
+            }
+        };
+        done.push(found);
     }
+    Ok(done.pop().unwrap_or_default())
 }
 
 struct Headline<'w, 'a, 'q> {

@@ -20,10 +20,13 @@ fn flatten(node: &Node) -> Flat {
         Node::And(a, b) | Node::Or(a, b) => {
             let and = matches!(node, Node::And(..));
             let mut children = Vec::new();
-            for child in [flatten(b), flatten(a)] {
+            // Right operand first; a chain is as deep as it is long, so walk it with a stack.
+            let mut chain: Vec<&Node> = vec![a, b];
+            while let Some(child) = chain.pop() {
                 match child {
-                    Flat::Set { and: same, children: inner } if same == and => children.extend(inner),
-                    other => children.push(other),
+                    Node::And(a, b) if and => chain.extend([&**a, &**b]),
+                    Node::Or(a, b) if !and => chain.extend([&**a, &**b]),
+                    other => children.push(flatten(other)),
                 }
             }
             Flat::Set { and, children }

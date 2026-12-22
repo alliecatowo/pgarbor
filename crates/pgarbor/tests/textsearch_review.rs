@@ -96,3 +96,25 @@ fn textsearch_query_rejects_locking_select() {
     assert_eq!(err.sqlstate.code(), "0A000");
     assert!(err.message.contains("SELECT FOR SHARE"), "{err:?}");
 }
+
+#[test]
+fn deep_tsquery_trees_do_not_overflow_the_stack() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let int = |s: &mut _, sql: &str, n: i32| assert_eq!(rows(s, sql), vec![vec![Datum::Int4(n)]], "{sql}");
+    int(&mut s, "SELECT numnode(to_tsquery('simple', repeat('(a) & ',1499)||'(a)'))", 2999);
+    int(&mut s, "SELECT length(to_tsquery('simple', repeat('a & ',1000)||'a')::text)", 6003);
+    int(&mut s, "SELECT numnode(phraseto_tsquery('simple', repeat('a ',2048)))", 4095);
+    int(&mut s, "SELECT length(querytree((repeat('a & ',2047)||'a')::tsquery))", 12285);
+    int(&mut s, "SELECT numnode((repeat('(',1023)||'a'||repeat(')',1023))::tsquery)", 1);
+    int(&mut s, "SELECT numnode((repeat('!',1023)||'a')::tsquery)", 1024);
+    int(&mut s, "SELECT numnode(ts_rewrite((repeat('a & ',2047)||'a')::tsquery, 'b'::tsquery, 'c'::tsquery))", 4095);
+    assert_eq!(
+        rows(&mut s, "SELECT ts_headline('simple','a b',(repeat('a & ',2047)||'a')::tsquery)"),
+        vec![vec![Datum::text("<b>a</b>")]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT '!!(a|b)&!(!c <2> d)'::tsquery::text, (('((a)|(b))<->!((c))')::tsquery)::text"),
+        vec![vec![Datum::text("!!( 'a' | 'b' ) & !( !'c' <2> 'd' )"), Datum::text("( 'a' | 'b' ) <-> !'c'")]]
+    );
+}

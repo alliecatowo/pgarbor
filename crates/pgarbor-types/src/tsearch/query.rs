@@ -31,6 +31,13 @@ pub struct TsQuery {
     pub root: Option<Node>,
 }
 
+/// One step of [`Node::try_fold`]: a node, with its children already folded.
+pub enum Fold<'a, T> {
+    Val(&'a Operand),
+    Not(T),
+    Join(Op, T, T),
+}
+
 /// Binary and unary operators in ascending binding strength.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -70,6 +77,50 @@ impl Node {
             Node::Val(_) => 1,
             Node::Not(a) => 1 + a.count(),
             Node::And(a, b) | Node::Or(a, b) | Node::Phrase(a, b, _) => 1 + a.count() + b.count(),
+        }
+    }
+
+    /// Combine the tree bottom up, left to right. A chain of operators makes a tree thousands of
+    /// levels deep, so this keeps its own stack instead of recursing.
+    pub fn try_fold<'a, T, E>(
+        &'a self,
+        mut f: impl FnMut(Fold<'a, T>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        enum Frame<'a, T> {
+            Not,
+            Right(Op, &'a Node),
+            Join(Op, T),
+        }
+        let mut stack = Vec::new();
+        let mut node = self;
+        loop {
+            let mut value = loop {
+                let (op, a, b) = match node {
+                    Node::Val(v) => break f(Fold::Val(v))?,
+                    Node::Not(a) => {
+                        stack.push(Frame::Not);
+                        node = a;
+                        continue;
+                    }
+                    Node::And(a, b) => (Op::And, a, b),
+                    Node::Or(a, b) => (Op::Or, a, b),
+                    Node::Phrase(a, b, d) => (Op::Phrase(*d), a, b),
+                };
+                stack.push(Frame::Right(op, b));
+                node = a;
+            };
+            loop {
+                match stack.pop() {
+                    None => return Ok(value),
+                    Some(Frame::Not) => value = f(Fold::Not(value))?,
+                    Some(Frame::Join(op, left)) => value = f(Fold::Join(op, left, value))?,
+                    Some(Frame::Right(op, right)) => {
+                        stack.push(Frame::Join(op, value));
+                        node = right;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -279,11 +330,11 @@ impl TsQuery {
 
     /// Parse `tsquery` input. An empty result is valid; the caller reports PostgreSQL's notice.
     pub fn parse(input: &str) -> Result<TsQuery> {
-        let mut parser = Parser { input, at: 0, nodes: 0, depth: 0 };
+        let mut parser = Parser { input, at: 0, nodes: 0 };
         if input.chars().all(super::is_space) {
             return Ok(TsQuery::default());
         }
-        let root = parser.expression(0)?;
+        let root = parser.expression()?;
         parser.skip_space();
         if parser.at < input.len() {
             return Err(syntax_error("tsquery", input));
@@ -331,19 +382,22 @@ impl TsQuery {
 
     /// The part of the query an index can use; `T` when nothing is indexable.
     pub fn querytree(&self) -> String {
-        fn clean(n: &Node) -> Option<Node> {
-            match n {
-                Node::Val(_) => Some(n.clone()),
-                Node::Not(_) => None,
-                Node::Or(a, b) => Some(Node::or(clean(a)?, clean(b)?)),
-                Node::And(a, b) => match (clean(a), clean(b)) {
-                    (Some(a), Some(b)) => Some(Node::and(a, b)),
-                    (a, b) => a.or(b),
-                },
-                Node::Phrase(a, b, d) => match (clean(a), clean(b)) {
-                    (Some(a), Some(b)) => Some(Node::phrase(a, b, *d)),
-                    (a, b) => a.or(b),
-                },
+        fn clean(root: &Node) -> Option<Node> {
+            let cleaned = root.try_fold(|step| {
+                Ok::<_, std::convert::Infallible>(match step {
+                    Fold::Val(v) => Some(Node::Val(v.clone())),
+                    Fold::Not(_) => None,
+                    Fold::Join(Op::Or, a, b) => a.zip(b).map(|(a, b)| Node::or(a, b)),
+                    Fold::Join(op, Some(a), Some(b)) => Some(match op {
+                        Op::Phrase(d) => Node::phrase(a, b, d),
+                        _ => Node::and(a, b),
+                    }),
+                    Fold::Join(_, a, b) => a.or(b),
+                })
+            });
+            match cleaned {
+                Ok(node) => node,
+                Err(never) => match never {},
             }
         }
         match &self.root {
@@ -368,7 +422,6 @@ struct Parser<'a> {
     input: &'a str,
     at: usize,
     nodes: usize,
-    depth: usize,
 }
 
 impl Parser<'_> {
@@ -451,55 +504,83 @@ impl Parser<'_> {
         Ok(Some(op))
     }
 
-    fn expression(&mut self, min: u8) -> Result<Node> {
-        let mut left = self.operand()?;
-        while let Some(op) = self.operator(min)? {
-            self.count()?;
-            let right = self.expression(op.priority() + 1)?;
-            left = match op {
-                Op::Or => Node::or(left, right),
-                Op::Phrase(d) => Node::phrase(left, right, d),
-                _ => Node::and(left, right),
-            };
+    /// A whole expression. Open `!`, `(` and operators wait on a stack of their own, so deeply
+    /// nested input does not use up the thread's stack.
+    fn expression(&mut self) -> Result<Node> {
+        enum Open {
+            Not,
+            Paren,
+            Binary(Op, Node),
         }
-        Ok(left)
-    }
-
-    fn operand(&mut self) -> Result<Node> {
-        self.skip_space();
-        self.depth += 1;
-        if self.depth > MAX_NODES / 4 {
-            return Err(too_long("tsquery is nested too deeply".into()));
-        }
-        let node = match self.peek() {
-            None => {
-                return Err(PgError::new(
-                    SqlState::SYNTAX_ERROR,
-                    format!("no operand in tsquery: \"{}\"", self.input),
-                ))
+        let mut open: Vec<Open> = Vec::new();
+        // The `!` and `(` among them.
+        let mut depth = 0;
+        loop {
+            self.skip_space();
+            if depth >= MAX_NODES / 4 {
+                return Err(too_long("tsquery is nested too deeply".into()));
             }
-            Some('!') => {
-                self.count()?;
-                self.bump();
-                Node::negate(self.operand()?)
-            }
-            Some('(') => {
-                self.bump();
-                let inner = self.expression(0)?;
-                self.skip_space();
-                if !self.eat(')') {
-                    return Err(self.fail());
+            let mut node = match self.peek() {
+                None => {
+                    return Err(PgError::new(
+                        SqlState::SYNTAX_ERROR,
+                        format!("no operand in tsquery: \"{}\"", self.input),
+                    ))
                 }
-                inner
+                Some('!') => {
+                    self.count()?;
+                    self.bump();
+                    open.push(Open::Not);
+                    depth += 1;
+                    continue;
+                }
+                Some('(') => {
+                    self.bump();
+                    open.push(Open::Paren);
+                    depth += 1;
+                    continue;
+                }
+                Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
+                Some(_) => {
+                    self.count()?;
+                    Node::Val(self.value()?)
+                }
+            };
+            // Close everything that ends here, up to the next binary operator.
+            loop {
+                while matches!(open.last(), Some(Open::Not)) {
+                    open.pop();
+                    depth -= 1;
+                    node = Node::negate(node);
+                }
+                let min = match open.last() {
+                    Some(Open::Binary(op, _)) => op.priority() + 1,
+                    _ => 0,
+                };
+                if let Some(op) = self.operator(min)? {
+                    self.count()?;
+                    open.push(Open::Binary(op, node));
+                    break;
+                }
+                match open.pop() {
+                    Some(Open::Binary(op, left)) => {
+                        node = match op {
+                            Op::Or => Node::or(left, node),
+                            Op::Phrase(d) => Node::phrase(left, node, d),
+                            _ => Node::and(left, node),
+                        };
+                    }
+                    Some(Open::Paren) => {
+                        self.skip_space();
+                        if !self.eat(')') {
+                            return Err(self.fail());
+                        }
+                        depth -= 1;
+                    }
+                    _ => return Ok(node),
+                }
             }
-            Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
-            Some(_) => {
-                self.count()?;
-                Node::Val(self.value()?)
-            }
-        };
-        self.depth -= 1;
-        Ok(node)
+        }
     }
 
     fn value(&mut self) -> Result<Operand> {
