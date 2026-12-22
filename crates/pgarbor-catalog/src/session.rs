@@ -60,6 +60,9 @@ pub struct ActivityRow {
     pub client_addr: Option<String>,
     pub client_hostname: Option<String>,
     pub client_port: Option<i32>,
+    /// The address this session was reached on (None = embedded or Unix socket).
+    pub server_addr: Option<String>,
+    pub server_port: Option<i32>,
     pub backend_start: Option<i64>,
     pub xact_start: Option<i64>,
     pub query_start: Option<i64>,

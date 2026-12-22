@@ -65,7 +65,15 @@ pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
     b.plain_view == Some(rel.oid)
         || has_instead_rule(rel, kind)
-        || (!b.merge_target && has_instead_of_trigger(b, rel.oid, kind))
+        || match &b.merge_kinds {
+            Some(kinds) => triggers_handle_merge(b, rel.oid, kinds),
+            None => has_instead_of_trigger(b, rel.oid, kind),
+        }
+}
+
+/// Whether INSTEAD OF triggers carry out every change a MERGE into `view` can make.
+pub(super) fn triggers_handle_merge(b: &Binder, view: Oid, kinds: &[DmlKind]) -> bool {
+    !kinds.is_empty() && kinds.iter().all(|k| has_instead_of_trigger(b, view, *k))
 }
 
 /// Whether `view` has a row-level INSTEAD OF trigger for this kind of change.
@@ -92,11 +100,10 @@ pub(super) fn read_triggered_view(
 ) -> Result<()> {
     let env = b.env;
     let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
-    if !has_instead_of_trigger(b, view, kind) || has_instead_rule(rel, kind) {
+    // An unconditional INSTEAD rule replaces the statement; after any other rule it still runs.
+    let replaced = has_instead_rule(rel, kind) && !has_conditional_instead_rule(rel, kind);
+    if !has_instead_of_trigger(b, view, kind) || replaced {
         return Ok(());
-    }
-    if !firing(rel, kind).is_empty() {
-        return Err(unsupported("INSTEAD OF triggers on a view that also has rules for the statement"));
     }
     let query = super::from::bind_view_query(b, rel, None)?;
     let entry = (target_rt as usize)

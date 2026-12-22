@@ -257,6 +257,9 @@ pub struct SessionOptions {
     pub application_name: String,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
+    /// The address this session was reached on (None = embedded or Unix socket).
+    pub server_addr: Option<String>,
+    pub server_port: Option<i32>,
     /// Length of the cancel secret in BackendKeyData (4 for protocol 3.0, 32 for 3.2).
     pub cancel_key_len: usize,
     /// Startup GUCs from the `options` parameter (`-c name=value`) and unrecognized startup
@@ -272,6 +275,8 @@ impl Default for SessionOptions {
             application_name: String::new(),
             client_addr: None,
             client_port: None,
+            server_addr: None,
+            server_port: None,
             cancel_key_len: 4,
             startup_gucs: Vec::new(),
         }

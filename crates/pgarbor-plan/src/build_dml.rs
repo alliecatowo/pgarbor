@@ -189,14 +189,14 @@ pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
 
 /// Whether the target entry `rt` is a view whose INSTEAD OF triggers do the work: its rows come from the
 /// view's query and have no rowid.
-fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
+pub(crate) fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
     let entry = (rt as usize).checked_sub(1).and_then(|i| entries.get(i));
     entry.is_some_and(|e| matches!(e.kind, RangeKind::Subquery { .. }))
 }
 
 /// The columns the statement reads of a target view, for its SELECT privilege: no scan of the view
 /// itself checks that. 0 stands for the whole row.
-fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
+pub(crate) fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
     if !is_triggered_view(entries, rt) {
         return Vec::new();
     }

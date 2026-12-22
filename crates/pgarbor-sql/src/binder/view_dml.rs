@@ -911,9 +911,17 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         }
     }
     for level in &info.levels {
-        if kinds.iter().any(|k| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k)) {
+        let triggered = |k: &DmlKind| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k);
+        if !kinds.iter().any(triggered) {
+            continue;
+        }
+        if kinds.iter().all(triggered) {
+            // A view underneath the target: MERGE does not retarget onto triggers yet.
             return Err(super::rule_rewrite::unsupported_instead_of());
         }
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot merge into view \"{}\"", level.view_name))
+            .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
+            .with_hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
     }
     // PG reports the first action kind whose view support is missing; DELETE needs no columns.
     for level in &info.levels {

@@ -30,6 +30,7 @@ pub struct ConnIo {
     pub(crate) reader: FrameReader,
     pub(crate) writer: FrameWriter,
     pub(crate) peer: PeerInfo,
+    pub(crate) local: Option<std::net::SocketAddr>,
     pub(crate) conn_id: u64,
     pub(crate) seq: u64,
     pub(crate) started: Instant,
@@ -41,12 +42,14 @@ impl ConnIo {
     /// `cfg.max_frame_bytes` bounds frames, `cfg.transcript` enables recording.
     pub fn new(stream: Stream, conn_id: u64, cfg: &ServerConfig) -> WireResult<ConnIo> {
         let peer = stream.peer_info();
+        let local = stream.local_addr();
         stream.set_nodelay(cfg.tcp_nodelay)?;
         let writer_stream = stream.try_clone()?;
         Ok(ConnIo {
             reader: FrameReader::new(stream, cfg.max_frame_bytes),
             writer: FrameWriter::new(writer_stream),
             peer,
+            local,
             conn_id,
             seq: 0,
             started: Instant::now(),
@@ -56,6 +59,10 @@ impl ConnIo {
 
     pub fn peer(&self) -> &PeerInfo {
         &self.peer
+    }
+
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.local
     }
 
     pub fn conn_id(&self) -> u64 {

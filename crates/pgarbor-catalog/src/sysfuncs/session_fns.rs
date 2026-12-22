@@ -22,6 +22,8 @@
 //! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the bundled extensions, as in `vrel::pg_builtin` |
 //! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
+use std::net::IpAddr;
+
 use super::CatalogCallCtx;
 use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
@@ -32,7 +34,7 @@ use crate::session::{
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::datetime::tz;
-use pgarbor_types::datum::Interval;
+use pgarbor_types::datum::{Inet, Interval};
 use pgarbor_types::{Array, Datum};
 
 /// Scalar procs handled here.
@@ -45,6 +47,10 @@ pub const NAMES: &[&str] = &[
     "current_database",
     "current_query",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
+    "inet_server_addr",
+    "inet_server_port",
     "pg_blocking_pids",
     "pg_is_in_recovery",
     "pg_last_wal_receive_lsn",
@@ -119,6 +125,26 @@ pub const SET_NAMES: &[&str] = &[
 
 /// Scalar dispatch on `proc.name`.
 // CONTRACT
+/// A session address as the `inet` PG returns for it: one host, all address bits.
+fn host_inet(address: Option<&str>) -> Datum {
+    let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
+        return Datum::Null;
+    };
+    let mut addr = [0; 16];
+    let (v6, bits) = match ip {
+        IpAddr::V4(v4) => {
+            addr[..4].copy_from_slice(&v4.octets());
+            (false, 32)
+        }
+        IpAddr::V6(v6) => {
+            addr = v6.octets();
+            (true, 128)
+        }
+    };
+    Datum::Inet(Inet { v6, bits, addr })
+}
+
+/// Evaluate a scalar catalog function.
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match proc.name {
         "pgarbor_current_branch" => Ok(ctx.session.current_branch()?.map_or(Datum::Null, Datum::text)),
@@ -137,6 +163,18 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         }
         "current_query" => Ok(opt_text(ctx.session.current_query())),
         "pg_backend_pid" => Ok(Datum::Int4(ctx.session.backend_pid())),
+        "inet_client_addr" | "inet_client_port" | "inet_server_addr" | "inet_server_port" => {
+            let pid = ctx.session.backend_pid();
+            let Some(row) = ctx.session.activity()?.into_iter().find(|row| row.pid == pid) else {
+                return Ok(Datum::Null);
+            };
+            Ok(match proc.name {
+                "inet_client_addr" => host_inet(row.client_addr.as_deref()),
+                "inet_server_addr" => host_inet(row.server_addr.as_deref()),
+                "inet_client_port" => row.client_port.map_or(Datum::Null, Datum::Int4),
+                _ => row.server_port.map_or(Datum::Null, Datum::Int4),
+            })
+        }
         "pg_blocking_pids" => match arg_int4(args, 0)? {
             None => Ok(Datum::Null),
             Some(pid) => Ok(int4_array(ctx.session.blocking_pids(pid)?)),
