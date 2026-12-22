@@ -154,7 +154,7 @@ impl Interp {
                 Ok(())
             }
             PlDecl::Alias { name, target, .. } => {
-                let r = if target.len() == 1 && target[0].starts_with('$') {
+                let r = if target.len() == 1 && target[0].starts_with('$') && target[0] != "$0" {
                     let n: usize = target[0][1..].parse().unwrap_or(0);
                     self.param_slots.get(n.wrapping_sub(1)).map(|i| VarRef::Var(*i))
                 } else {
