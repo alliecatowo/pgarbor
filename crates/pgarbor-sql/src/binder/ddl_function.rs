@@ -1585,6 +1585,22 @@ fn set_values_text(vals: &[Expr]) -> Result<String> {
     Ok(parts.join(", "))
 }
 
+/// PG `format_procedure` as the CREATE OR REPLACE hint prints it: argument types joined by `,`
+/// with no space (`add2(integer,integer)`), unlike the `, `-separated `func_signature_string` form.
+fn procedure_identity(env: &CatalogEnv, name: &str, in_types: &[Oid]) -> Result<String> {
+    let mut s = String::with_capacity(name.len() + 2 + in_types.len() * 8);
+    s.push_str(name);
+    s.push('(');
+    for (i, t) in in_types.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&pgarbor_types::names::display_name(env, *t));
+    }
+    s.push(')');
+    Ok(s)
+}
+
 /// PG `ProcedureCreate` checks for `CREATE OR REPLACE` of an existing routine with the same identity.
 #[allow(clippy::too_many_arguments)]
 fn check_replace(
@@ -1609,7 +1625,7 @@ fn check_replace(
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if is_procedure { "PROCEDURE" } else { "FUNCTION" };
-    let sig = signature_string(env, name, in_types)?;
+    let sig = procedure_identity(env, name, in_types)?;
     let hint = format!("Use DROP {drop_word} {sig} first.");
     if old.ret != ret || old.retset != retset {
         return Err(invalid_fn_def("cannot change return type of existing function").with_hint(hint));
