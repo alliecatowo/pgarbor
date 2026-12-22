@@ -341,8 +341,8 @@ fn bind_values_source(
             attnum: entry.attnum,
             name: col.name.clone(),
             ty: entry.value_ty(col.ty),
-            indirect: entry.indirect(),
             pos: entry.pos,
+            indirect: entry.indirect(),
         });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;

@@ -114,16 +114,17 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
         "bool_or" => Ok(Box::new(BoolAgg { is_and: false, n: 0, t: 0, f: 0 })),
         "bit_and" | "bit_or" | "bit_xor" => {
             let t = first_arg_type(name, spec)?;
-            let width = match t.oid {
-                oids::INT2 => BitWidth::I16,
-                oids::INT4 => BitWidth::I32,
-                oids::INT8 => BitWidth::I64,
-                _ => return Err(unsupported_aggregate(name, t, ctx)),
-            };
             let op = match name {
                 "bit_and" => BitOp::And,
                 "bit_or" => BitOp::Or,
                 _ => BitOp::Xor,
+            };
+            let width = match t.oid {
+                oids::INT2 => BitWidth::I16,
+                oids::INT4 => BitWidth::I32,
+                oids::INT8 => BitWidth::I64,
+                oids::BIT => return Ok(Box::new(BitStringAgg { op, cur: None })),
+                _ => return Err(unsupported_aggregate(name, t, ctx)),
             };
             Ok(Box::new(BitAgg { op, width, cur: None }))
         }
@@ -722,6 +723,34 @@ impl AggState for BitAgg {
     }
 }
 
+/// `bit_and(bit)` / `bit_or(bit)` / `bit_xor(bit)`: bitwise combination of equal-length bit strings
+/// (the operators `&`, `|`, `#`); NULL inputs are skipped, no input gives NULL.
+struct BitStringAgg {
+    op: BitOp,
+    cur: Option<Datum>,
+}
+
+impl AggState for BitStringAgg {
+    fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
+        let a = one_arg("bit_and", args)?;
+        if a.is_null() {
+            return Ok(());
+        }
+        self.cur = Some(match self.cur.take() {
+            None => a.clone(),
+            Some(c) => match self.op {
+                BitOp::And => crate::extra_types::bit_combine(&[c, a.clone()], "AND", |x, y| x & y)?,
+                BitOp::Or => crate::extra_types::bit_combine(&[c, a.clone()], "OR", |x, y| x | y)?,
+                BitOp::Xor => crate::extra_types::bit_combine(&[c, a.clone()], "XOR", |x, y| x ^ y)?,
+            },
+        });
+        Ok(())
+    }
+    fn finalize(&self, _ctx: &FuncCtx) -> Result<Datum> {
+        Ok(self.cur.clone().unwrap_or(Datum::Null))
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // any_value
 // ---------------------------------------------------------------------------------------------
@@ -768,6 +797,7 @@ mod tests {
             arg_types: arg_types.to_vec(),
             result_type: result,
             direct_args: Vec::new(),
+            sort_orders: Vec::new(),
         };
         let mut st = make_aggregate(&spec, &ctx)?;
         for r in rows {

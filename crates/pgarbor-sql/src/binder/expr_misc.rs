@@ -240,8 +240,13 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
     for e in elems {
         args.push(bind_arg(b, e, ec)?.expr);
     }
+    Ok(row_keep_unknown(args))
+}
+
+/// A `ROW` constructor over bound fields, each kept as bound (no unknown-literal resolution).
+pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD))
 }
 
 /// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
@@ -857,6 +862,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let raw = crate::parse_one(
             r#"SELECT COLLATION FOR (NULL::text), COLLATION FOR ('a' COLLATE "C"), COLLATION FOR ('a')"#,

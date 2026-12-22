@@ -203,6 +203,7 @@ pub(crate) fn key_expr(st: &mut PlannerState, stored: &StoredExpr, table: Oid, r
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(&stored.sql);
         let mut binder = Binder::new(&ctx, &src);

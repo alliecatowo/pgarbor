@@ -497,9 +497,9 @@ pub struct CreateRoleSpec {
     /// rejects anything else (22023 `password is not hashed`: PGArbor-specific guard).
     pub password: Option<String>,
     pub valid_until: Option<i64>,
-    /// `IN ROLE a, b` (make the new role a member of these).
+    /// `IN ROLE a, b` (make the new role a member of these). OID 0 names the role being created.
     pub in_roles: Vec<Oid>,
-    /// `ROLE a, b` (make these members of the new role).
+    /// `ROLE a, b` (make these members of the new role). OID 0 names the role being created.
     pub members: Vec<Oid>,
     /// `ADMIN a, b` (members WITH ADMIN OPTION).
     pub admins: Vec<Oid>,
@@ -593,10 +593,12 @@ pub struct MembershipSpec {
     pub role: Oid,
     pub member: Oid,
     pub grantor: Oid,
-    pub admin_option: bool,
+    /// None = ADMIN not specified (a new row gets false; an existing row keeps its value).
+    pub admin_option: Option<bool>,
     /// None = default (inherit = the member's `rolinherit`).
     pub inherit_option: Option<bool>,
-    pub set_option: bool,
+    /// None = SET not specified (a new row gets true; an existing row keeps its value).
+    pub set_option: Option<bool>,
 }
 
 /// What to do about stored data, reported to the executor after DDL (`DdlOutcome::follow_ups`).

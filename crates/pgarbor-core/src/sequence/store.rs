@@ -27,7 +27,7 @@
 //! # setval(txn, relid, params, value, is_called)
 //! Read-only → 25006 `cannot execute setval() in a read-only transaction`. `validate_setval`;
 //! persist immediately via mini-commit (PG WAL-logs every setval); clear this session's CACHE range
-//! for the sequence; record currval/lastval (PG sets currval to the setval value).
+//! for the sequence; record currval (PG sets currval to the setval value, lastval is untouched).
 //!
 //! # Transactional DDL helpers (write into the txn overlay through `TxnKv`, NOT mini-commits)
 //! `create(txn, relid, params)` → put `initial(start)`; `restart(txn, relid, value)` (ALTER SEQUENCE
@@ -351,7 +351,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
     if is_called {
         s.last.insert(skey, value);
     }
-    s.lastval = Some(skey);
+    // setval sets this sequence's currval only; lastval() keeps naming the last nextval() sequence.
     Ok(value)
 }
 

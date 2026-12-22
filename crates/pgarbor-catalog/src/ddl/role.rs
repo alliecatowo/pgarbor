@@ -582,8 +582,10 @@ impl<'a> CatalogTxn<'a> {
         }))?;
         self.record_created(ObjectAddress::new(ObjClass::Role, oid));
 
+        // OID 0 in the clause lists is the role being created (see `CreateRoleSpec`).
+        let own = |r: Oid| if r == 0 { oid } else { r };
         // IN ROLE: the new role becomes a member of each.
-        for &r in &spec.in_roles {
+        for r in spec.in_roles.iter().map(|&r| own(r)) {
             if attrs(&self.data, r).is_none() {
                 return Err(errors::cache_lookup_failed("role", r));
             }
@@ -598,10 +600,12 @@ impl<'a> CatalogTxn<'a> {
         }
 
         if !spec.members.is_empty() {
-            add_role_mems(self, cur, oid, &spec.members, 0, GrantOpts::default())?;
+            let members: Vec<Oid> = spec.members.iter().map(|&r| own(r)).collect();
+            add_role_mems(self, cur, oid, &members, 0, GrantOpts::default())?;
         }
         if !spec.admins.is_empty() {
-            add_role_mems(self, cur, oid, &spec.admins, 0, GrantOpts { admin: Some(true), ..GrantOpts::default() })?;
+            let admins: Vec<Oid> = spec.admins.iter().map(|&r| own(r)).collect();
+            add_role_mems(self, cur, oid, &admins, 0, GrantOpts { admin: Some(true), ..GrantOpts::default() })?;
         }
         Ok(oid)
     }
@@ -923,12 +927,11 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::cache_lookup_failed("role", spec.member));
         }
         check_membership_authorization(&self.data, cur, spec.role, true)?;
-        // The spec carries plain booleans: ADMIN counts as specified only when true, SET only when
-        // false (their non-default values); INHERIT is explicit when `Some`.
+        // Each option is explicit when `Some`; omitted options keep an existing row's value (PG AddRoleMems).
         let opts = GrantOpts {
-            admin: if spec.admin_option { Some(true) } else { None },
+            admin: spec.admin_option,
             inherit: spec.inherit_option,
-            set: if spec.set_option { None } else { Some(false) },
+            set: spec.set_option,
         };
         let grantor = normalize_grantor(cur, spec.grantor);
         add_role_mems(self, cur, spec.role, &[spec.member], grantor, opts)
@@ -1005,7 +1008,7 @@ mod tests {
     }
 
     fn grant_spec(role: Oid, member: Oid) -> MembershipSpec {
-        MembershipSpec { role, member, grantor: 0, admin_option: false, inherit_option: None, set_option: true }
+        MembershipSpec { role, member, grantor: 0, admin_option: None, inherit_option: None, set_option: None }
     }
 
     #[test]

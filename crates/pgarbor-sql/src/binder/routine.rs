@@ -788,6 +788,7 @@ fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawStatement, sto
         io_config: b.ctx.io_config.clone(),
         statement_timestamp: b.ctx.statement_timestamp,
         declared_params: types,
+        transform_null_equals: b.ctx.transform_null_equals,
     };
     let out = bind_with_hook(raw, &ctx, Rc::new(hook))?;
     b.notices.extend(out.notices);

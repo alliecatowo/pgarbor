@@ -68,7 +68,7 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                     // `(expr).*`: the parser marked the star (`crate::parser::STAR_MARKER`).
                     let kind = SelectItemQualifiedWildcardKind::Expr(inner);
                     let cols = bind_qualified_star(b, &kind, ec, pos)?;
-                    push_star(b, &mut out, cols)?;
+                    push_star(b, &mut out, cols, pos)?;
                     continue;
                 }
                 let bound = expr::bind_expr(b, e, ec)?;
@@ -105,13 +105,13 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                 let pos = b.pos(item);
                 check_wildcard_options(opts, pos)?;
                 let cols = scope::expand_star(b, None, pos)?;
-                push_star(b, &mut out, cols)?;
+                push_star(b, &mut out, cols, pos)?;
             }
             SelectItem::QualifiedWildcard(kind, opts) => {
                 let pos = b.pos(item);
                 check_wildcard_options(opts, pos)?;
                 let cols = bind_qualified_star(b, kind, ec, pos)?;
-                push_star(b, &mut out, cols)?;
+                push_star(b, &mut out, cols, pos)?;
             }
         }
     }
@@ -242,8 +242,13 @@ fn push_target(b: &Binder, out: &mut Vec<TargetEntry>, bound: BoundExpr, name: S
     Ok(())
 }
 
-fn push_star(b: &Binder, out: &mut Vec<TargetEntry>, cols: Vec<(String, BoundExpr)>) -> Result<()> {
-    for (name, bound) in cols {
+/// PG `ExpandColumnRefStar`: every column produced by a star carries the star's location, so
+/// errors raised on those references (42803 ungrouped column) point at the `*`.
+fn push_star(b: &Binder, out: &mut Vec<TargetEntry>, cols: Vec<(String, BoundExpr)>, pos: Option<u32>) -> Result<()> {
+    for (name, mut bound) in cols {
+        if let (Some(p), ExprKind::Column(cr)) = (pos, &mut bound.kind) {
+            cr.pos = p;
+        }
         push_target(b, out, bound, name)?;
     }
     Ok(())
@@ -524,6 +529,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(sql);
         let mut b = Binder::new(&ctx, &src);
@@ -595,6 +601,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new("");
         let mut b = Binder::new(&ctx, &src);

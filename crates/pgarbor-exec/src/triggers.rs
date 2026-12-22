@@ -70,6 +70,7 @@ fn condition_holds(
             io_config: cx.se.io.clone(),
             statement_timestamp: cx.se.txn_ts,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(&stored.sql);
         let mut binder = Binder::new(&ctx, &src);

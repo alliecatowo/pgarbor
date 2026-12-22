@@ -127,7 +127,9 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         ExprKind::Row(r) => r.args.iter().collect(),
         _ => vec![test],
     };
-    if lefts.len() != ops.len() || lefts.len() != root.out.len() {
+    // The hash table keys one column (`eval_hashed_any`): a multi-column test needs per-row
+    // three-valued row comparison, so it is never hashed.
+    if lefts.len() != 1 || lefts.len() != ops.len() || lefts.len() != root.out.len() {
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
@@ -532,6 +534,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let out = pgarbor_sql::bind(&raw, &ctx)?;
         match out.statement {

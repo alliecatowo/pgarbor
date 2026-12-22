@@ -52,6 +52,16 @@ pub struct AggSpec {
     pub result_type: TypeId,
     /// Evaluated direct arguments of ordered-set aggregates (`percentile_cont(0.5)` → `[0.5]`), else empty.
     pub direct_args: Vec<Datum>,
+    /// Direction and NULLS placement of each WITHIN GROUP sort column (hypothetical-set aggregates),
+    /// one entry per sort column; empty for every other aggregate.
+    pub sort_orders: Vec<SortOrder>,
+}
+
+/// Sort direction and NULLS placement of one sort column (`AggSpec::sort_orders`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
 }
 
 /// Instantiate a fresh state for `spec.agg_oid`.

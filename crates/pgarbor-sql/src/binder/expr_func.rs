@@ -684,9 +684,9 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            // Without FROM or FOR, gram.y reads `SUBSTRING(...)` as an ordinary call to `substring`,
-            // so resolution errors are reported at the keyword rather than at the argument.
-            let call_pos = if substring_from.is_none() && substring_for.is_none() {
+            // Comma form, or no FROM/FOR: gram.y reads `SUBSTRING(...)`/`SUBSTR(...)` as an ordinary
+            // call, so resolution errors are reported at the function name rather than at the argument.
+            let call_pos = if *shorthand || (substring_from.is_none() && substring_for.is_none()) {
                 substring_keyword_pos(b.src, expr).or(pos)
             } else {
                 pos
@@ -1086,7 +1086,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(name);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(name.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1096,7 +1096,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
                         seen_named = true;
                         let n = b.ident(id);
                         if names.iter().any(|x| x.as_deref() == Some(n.as_str())) {
-                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), pos));
+                            return Err(diag::syntax(format!("argument name \"{n}\" used more than once"), b.pos_span(id.span)));
                         }
                         let arg = bind_arg(b, e, ec)?;
                         args.push(arg);
@@ -1357,6 +1357,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
 
         let call = crate::parse_one("SELECT text(ROW(3,4))")?;

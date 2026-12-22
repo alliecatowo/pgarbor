@@ -667,11 +667,28 @@ struct SqlCursor {
     hold: bool,
     // None means WITH HOLD committed in an earlier transaction.
     depth: Option<usize>,
+    // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
+    statement: String,
+    creation_ms: u64,
 }
 
 impl PortalStore {
     pub(crate) fn name_taken(&self, name: &str) -> bool {
         self.contains(name) || self.cursors.contains_key(name)
+    }
+
+    /// `pg_cursors` rows for the SQL cursors of this session, in name order.
+    pub(crate) fn cursor_rows(&self) -> Vec<pgarbor_catalog::session::CursorRow> {
+        let mut rows: Vec<_> = self.cursors.iter().map(|(name, c)| pgarbor_catalog::session::CursorRow {
+            name: name.clone(),
+            statement: c.statement.clone(),
+            is_holdable: c.hold,
+            is_binary: false,
+            is_scrollable: c.scroll,
+            creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
+        }).collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows
     }
 
     pub(crate) fn end_cursors(&mut self, committed: bool) {
@@ -758,9 +775,12 @@ impl Session {
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
+                let shared = self.handle.shared().activity();
                 self.portals.cursors.insert(name.clone(), SqlCursor {
                     columns, rows, position: 0, hold: *hold, scroll: *scroll,
                     depth: Some(self.portals.cursor_savepoints.len()),
+                    statement: shared.query,
+                    creation_ms: shared.query_start_ms.unwrap_or(0),
                 });
                 output.result = StatementResult::Command { tag: "DECLARE CURSOR".into() };
                 return Ok(output);
@@ -781,5 +801,34 @@ impl Session {
         Ok(StatementOutput {
             result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(),
         })
+    }
+}
+
+#[cfg(test)]
+mod sql_cursor_rows_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_rows_report_flags_and_statement_in_name_order() {
+        let mut store = PortalStore::default();
+        for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
+            store.cursors.insert(name.to_string(), SqlCursor {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                position: 0,
+                scroll,
+                hold,
+                depth: Some(0),
+                statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
+                creation_ms: 946_684_800_000,
+            });
+        }
+        let rows = store.cursor_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(rows[0].is_scrollable && !rows[0].is_holdable && !rows[0].is_binary);
+        assert!(rows[1].is_holdable && !rows[1].is_scrollable);
+        assert_eq!(rows[0].statement, "DECLARE a CURSOR FOR SELECT 1");
+        assert_eq!(rows[0].creation_time, 0);
     }
 }

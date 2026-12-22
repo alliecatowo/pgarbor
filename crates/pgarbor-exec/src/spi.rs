@@ -49,6 +49,7 @@ pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Opt
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
+        transform_null_equals: false,
     };
     match hook {
         Some(h) => bind_with_hook(raw, &ctx, h),
