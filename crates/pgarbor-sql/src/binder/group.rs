@@ -125,11 +125,12 @@ pub fn resolve_pending_groupings(
         }
         pending.iter().map(|p| grouped.iter().position(|g| *g == p)).collect()
     };
+    let arg_pos: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
     for entry in target_list.iter_mut() {
-        resolve_grouping_node(&mut entry.expr, &map)?;
+        resolve_grouping_node(&mut entry.expr, &map, &arg_pos)?;
     }
     if let Some(having) = having {
-        resolve_grouping_node(having, &map)?;
+        resolve_grouping_node(having, &map, &arg_pos)?;
     }
     Ok(())
 }
@@ -458,7 +459,7 @@ fn too_many_sets() -> PgError {
 // GROUPING() resolution
 // ------------------------------------------------------------------------------------------------
 
-fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()> {
+fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>], arg_pos: &[Option<u32>]) -> Result<()> {
     if let ExprKind::Grouping(grouping) = &mut e.kind {
         for arg in grouping.args.iter_mut() {
             let mapped = match map.get(*arg) {
@@ -467,7 +468,10 @@ fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()>
             };
             match mapped {
                 Some(k) => *arg = k,
-                None => return Err(grouping_argument_error()),
+                None => {
+                    let pos = arg_pos.get(*arg).copied().flatten();
+                    return Err(diag::with_position(grouping_argument_error(), pos));
+                }
             }
         }
         return Ok(());
@@ -475,7 +479,7 @@ fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()>
     let mut failure: Option<PgError> = None;
     e.for_each_child_mut(&mut |child| {
         if failure.is_none() {
-            if let Err(err) = resolve_grouping_node(child, map) {
+            if let Err(err) = resolve_grouping_node(child, map, arg_pos) {
                 failure = Some(err);
             }
         }
