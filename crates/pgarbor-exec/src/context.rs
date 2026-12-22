@@ -133,11 +133,27 @@ impl GucAccess for NoGuc {
     }
 }
 
+/// One static statement or expression of a PL/pgSQL function.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PlStatementKey {
+    pub function: Oid,
+    /// Hash of the body: a replaced body is analysed anew.
+    pub body: u64,
+    pub site: usize,
+    pub text: String,
+}
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
+    /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement. The first
+    /// call for `key`, or one under another `search_path`, remembers and returns `current`
+    /// (amendment pgarbor-exec-plpgsql-analysis).
+    fn plpgsql_transform_null_equals(&self, _key: PlStatementKey, _search_path: &str, current: bool) -> bool {
+        current
+    }
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0

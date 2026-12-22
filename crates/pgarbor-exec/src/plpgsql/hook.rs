@@ -2,10 +2,12 @@
 //! of expressions and statements through [`crate::spi`] with PG's error decoration
 //! (`_SPI_error_callback`, `exec_eval_expr`).
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
@@ -13,8 +15,9 @@ use pgarbor_sql::RawStatement;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
-use crate::context::ExecContext;
+use crate::context::{ExecContext, PlStatementKey};
 use crate::spi::{self, SpiResult};
+use pgarbor_sql::BindOutput;
 
 thread_local! {
     static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
@@ -156,12 +159,37 @@ impl Interp {
         (t, v)
     }
 
+    /// Bind a static statement of the body. PG analyses it once per session and keeps the plan, so
+    /// `transform_null_equals` stays as it was then, until `search_path` changes or the plans are
+    /// discarded. `site` tells equal texts at different places of the body apart.
+    fn bind_cached(
+        &self,
+        cx: &ExecContext,
+        raw: &RawStatement,
+        text: &str,
+        site: usize,
+        ptypes: &[TypeId],
+        hook: Rc<dyn PlVarHook>,
+    ) -> Result<BindOutput> {
+        let mut transform = spi::transform_null_equals(cx);
+        // Only a `= NULL` can tell the two settings apart. A DO block is compiled anew each time.
+        if self.fn_oid != Oid::default() && text.to_ascii_lowercase().contains("null") {
+            let mut body = DefaultHasher::new();
+            crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
+            let key = PlStatementKey { function: self.fn_oid, body: body.finish(), site, text: text.to_string() };
+            let search_path = cx.se.guc.get("search_path").unwrap_or_default();
+            transform = cx.se.services.plpgsql_transform_null_equals(key, &search_path, transform);
+        }
+        spi::bind_with_null_equals(cx, raw, ptypes, Some(hook), transform)
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
     fn run_bound_text(
         &mut self,
         cx: &mut ExecContext,
         text: &str,
+        site: usize,
         decorate: &dyn Fn(PgError, bool) -> PgError,
         check: &dyn Fn(&BoundStatement) -> Result<()>,
     ) -> Result<(SpiResult, bool)> {
@@ -173,7 +201,7 @@ impl Interp {
         let hook = self.make_hook();
         let (ptypes, pvalues) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
+        let bound = self.bind_cached(cx, &raws[0], text, site, &ptypes, dynhook).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(bound.statement, BoundStatement::Transaction(_)) {
             return Err(spi::unsupported_transaction_command());
@@ -231,7 +259,7 @@ impl Interp {
             }
         };
         let mark = cx.se.notices.borrow().len();
-        let res = self.run_bound_text(cx, &text, &decorate, &|stmt| {
+        let res = self.run_bound_text(cx, &text, e.offset, &decorate, &|stmt| {
             if !matches!(stmt, BoundStatement::Query(_)) {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "query is not a SELECT"));
             }
@@ -290,7 +318,7 @@ impl Interp {
             err.with_context_line(format!("SQL statement \"{}\"", qt))
         };
         let mark = cx.se.notices.borrow().len();
-        let r = self.run_bound_text(cx, text, &decorate, check);
+        let r = self.run_bound_text(cx, text, 0, &decorate, check);
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         Ok(r?.0)
     }
@@ -315,7 +343,7 @@ impl Interp {
         let hook = self.make_hook();
         let (ptypes, _) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let bound = spi::bind(cx, raw, &ptypes, Some(dynhook)).map_err(&decorate)?;
+        let bound = self.bind_cached(cx, raw, text, 0, &ptypes, dynhook).map_err(&decorate)?;
         let BoundStatement::Call(call) = &bound.statement else {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };

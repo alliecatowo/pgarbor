@@ -37,7 +37,31 @@ fn spi_transform_null_equals_preserves_comparison_grammar() {
     execute(&mut s,"CREATE FUNCTION f(x int) RETURNS bool LANGUAGE plpgsql AS $$BEGIN IF x = NULL THEN RETURN true; END IF; RETURN false; END$$");
     assert_eq!(rows(&mut s,"SELECT f(NULL), f(1)"),vec![vec![Datum::Bool(true),Datum::Bool(false)]]);
     execute(&mut s,"SET transform_null_equals=off");
-    assert_eq!(rows(&mut s,"SELECT f(NULL)"),vec![vec![Datum::Bool(false)]]);
+    // The analysed expression is kept; one analysed now sees the new setting.
+    assert_eq!(rows(&mut s,"SELECT f(NULL)"),vec![vec![Datum::Bool(true)]]);
+    execute(&mut s,"CREATE FUNCTION g(x int) RETURNS bool LANGUAGE plpgsql AS $$BEGIN IF x = NULL THEN RETURN true; END IF; RETURN false; END$$");
+    assert_eq!(rows(&mut s,"SELECT g(NULL)"),vec![vec![Datum::Bool(false)]]);
+    execute(&mut s,"SET transform_null_equals=on");
+    assert_eq!(rows(&mut s,"SELECT g(NULL), f(NULL)"),vec![vec![Datum::Bool(false),Datum::Bool(true)]]);
+}
+
+#[test]
+fn plpgsql_expression_is_analysed_again_after_discard_or_a_search_path_change() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"SET transform_null_equals=on");
+    execute(&mut s,"CREATE FUNCTION f(x int, second bool) RETURNS bool LANGUAGE plpgsql AS $$BEGIN IF second THEN IF x = NULL THEN RETURN true; END IF; ELSE IF x = NULL THEN RETURN true; END IF; END IF; RETURN false; END$$");
+    let yes=vec![vec![Datum::Bool(true)]];
+    let no=vec![vec![Datum::Bool(false)]];
+    assert_eq!(rows(&mut s,"SELECT f(NULL,false)"),yes);
+    execute(&mut s,"SET transform_null_equals=off");
+    assert_eq!(rows(&mut s,"SELECT f(NULL,false)"),yes);
+    assert_eq!(rows(&mut s,"SELECT f(NULL,true)"),no);
+    execute(&mut s,"SET search_path=public,pg_catalog");
+    assert_eq!(rows(&mut s,"SELECT f(NULL,false)"),no);
+    execute(&mut s,"SET transform_null_equals=on");
+    assert_eq!(rows(&mut s,"SELECT f(NULL,false)"),no);
+    execute(&mut s,"DISCARD PLANS");
+    assert_eq!(rows(&mut s,"SELECT f(NULL,false)"),yes);
 }
 
 #[test]
