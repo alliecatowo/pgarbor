@@ -4266,6 +4266,60 @@ fn reject_table_command_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Resu
     Ok(())
 }
 
+/// `MERGE INTO name *` (gram.y `relation_expr`): the explicit star asks for descendants, which is already the
+/// default, and sqlparser does not read it. `ONLY name *` keeps the star, so it stays a syntax error.
+fn strip_merge_target_star(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |toks: &[TokenWithSpan], k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
+    let mut i = 0;
+    while i < toks.len() {
+        let into = if word(&toks, i, "MERGE") { next_significant(&toks, i + 1) } else { None };
+        i += 1;
+        let Some(into) = into.filter(|&k| word(&toks, k, "INTO")) else { continue };
+        let Some(mut k) = next_significant(&toks, into + 1) else { continue };
+        if word(&toks, k, "ONLY") {
+            continue;
+        }
+        while let Some(next) = next_significant(&toks, k + 1) {
+            match toks[next].token {
+                Token::Period => match next_significant(&toks, next + 1) {
+                    Some(part) => k = part,
+                    None => break,
+                },
+                Token::Mul => {
+                    toks.remove(next);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    toks
+}
+
+/// `TRUNCATE ... { RESTART | CONTINUE }` requires `IDENTITY` (gram.y `opt_restart_seqs`): PostgreSQL reads
+/// the first word and fails at whatever follows it, where sqlparser stops at the word itself.
+fn reject_truncate_identity_tail(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let Some(first) = next_significant(toks, 0) else { return Ok(()) };
+    if bare_word(&toks[first].token).as_deref() != Some("TRUNCATE") {
+        return Ok(());
+    }
+    let mut prev = first;
+    while let Some(i) = next_significant(toks, prev + 1) {
+        // Directly after these, the word is a table name.
+        let names_table = matches!(toks[prev].token, Token::Comma | Token::Period)
+            || matches!(bare_word(&toks[prev].token).as_deref(), Some("TRUNCATE" | "TABLE" | "ONLY"));
+        if !names_table && matches!(bare_word(&toks[i].token).as_deref(), Some("RESTART" | "CONTINUE")) {
+            return match next_significant(toks, i + 1) {
+                Some(n) if bare_word(&toks[n].token).as_deref() == Some("IDENTITY") => Ok(()),
+                Some(n) => Err(syntax_error::token_problem(&toks[n], src)),
+                None => Err(diag::syntax_error_eof(src.end_pos())),
+            };
+        }
+        prev = i;
+    }
+    Ok(())
+}
+
 /// PostgreSQL `TABLE name [clauses]` (gram.y simple_select) is `SELECT * FROM name [clauses]`. sqlparser
 /// reads TABLE only inside a query body, and its table form consumes three tokens (so `ORDER BY` after
 /// the name is lost), so a leading TABLE is rewritten to `SELECT * FROM` before parsing.
@@ -5760,6 +5814,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = mark_paren_star(&toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
+    let toks = strip_merge_target_star(toks);
+    reject_truncate_identity_tail(&toks, src)?;
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
     reject_using_alias(&toks, src)?;
