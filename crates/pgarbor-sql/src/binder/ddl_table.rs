@@ -68,6 +68,7 @@ use sqlparser::ast::{Statement,
     SequenceOptions as AstSequenceOption, SqlOption, TableConstraint, UnaryOperator,
 };
 
+use super::inline_volatility::inlined_volatility;
 use super::context::{Binder, ExprCtx};
 use super::ddl_constraint::{self, ConstraintTableCtx};
 use super::ddl_like::{self, LikeSource};
@@ -167,6 +168,8 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     let (namespace, persistence) = creation_target(b, &qn, written)?;
     remember_identity_table(b, namespace, &qn.name);
     let table = qn.name.clone();
+    let env = b.env;
+    let _pending = env.pending_relation(namespace, &table);
     let mut spec = CreateTableSpec {
         namespace,
         name: table.clone(),
@@ -855,7 +858,7 @@ fn bind_generated(
             ref_pos,
         ));
     }
-    if bound.volatility() != Volatility::Immutable {
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     if !is_stored {

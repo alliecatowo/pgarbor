@@ -38,12 +38,14 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
     /// Next pre-order node index.
     pub counter: usize,
+    /// A `LockRows` node was built.
+    pub locks_rows: bool,
 }
 
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, locks_rows: false }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -82,6 +84,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::FunctionScan(n) => node_func::build_function_scan(node, n, b),
         NodeKind::CteScan(n) => node_cte::build_cte_scan(node, n, b),
         NodeKind::WorkTableScan(n) => node_cte::build_worktable_scan(node, n, b),
+        NodeKind::TransitionScan(n) => node_scan::build_transition_scan(n),
         NodeKind::Filter(n) => node_basic::build_filter(node, n, b),
         NodeKind::Project(n) => node_basic::build_project(node, n, b),
         NodeKind::ProjectSet(n) => node_func::build_project_set(node, n, b),
@@ -96,7 +99,10 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::SetOp(n) => node_setops::build_setop(node, n, b),
         NodeKind::Append(n) => node_basic::build_append(node, n, b),
         NodeKind::Materialize(n) => node_basic::build_materialize(node, n, b),
-        NodeKind::LockRows(n) => node_lock::build_lock_rows(node, n, b),
+        NodeKind::LockRows(n) => {
+            b.locks_rows = true;
+            node_lock::build_lock_rows(node, n, b)
+        }
         NodeKind::ModifyTable(n) => modify::build_modify_table(node, n, b),
     }
 }
@@ -136,7 +142,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
-    let (root, mut rt) = {
+    let (root, mut rt, locks_rows) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;
         let mut rt = Runtime::default();
@@ -157,7 +163,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
             rt.ctes.push(node_cte::build_cte_rt(def, &mut b)?);
         }
         rt.stats = b.stats.clone();
-        (root, rt)
+        (root, rt, b.locks_rows)
     };
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
     // A statement that writes reads the data as it was when it started. Plain DML without
@@ -180,6 +186,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     let view = if reads_after_writes || stable_triggers { cx.txn.open_read_view() } else { None };
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
+    stream.locks_rows = locks_rows;
     stream.writes = modify_ctes
         || matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     Ok(stream)

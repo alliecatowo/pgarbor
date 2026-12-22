@@ -19,7 +19,7 @@ use std::rc::Rc;
 use pgarbor_common::{PgError, Result, SqlState};
 
 use super::context::{BindContext, BindOutput};
-use crate::ir::BoundExpr;
+use crate::ir::{BoundExpr, TransitionTable};
 use crate::parser::RawStatement;
 use crate::source::SourceMap;
 
@@ -46,6 +46,10 @@ pub trait PlVarHook {
     /// The statement is bound to be stored as text (see `Binder::storing_definition`).
     fn storing_definition(&self) -> bool {
         false
+    }
+    /// The transition table the running trigger function calls `name`.
+    fn transition_table(&self, _name: &str) -> Option<TransitionTable> {
+        None
     }
     /// Routine definition validation is parse analysis, not arbiter index planning.
     fn defer_arbiter_inference(&self) -> bool {
@@ -99,6 +103,12 @@ fn with_hook<T>(src: &SourceMap, f: impl FnOnce(&dyn PlVarHook) -> Result<Option
         Some(h) => f(&*h),
         None => Ok(None),
     }
+}
+
+/// The transition table an unqualified `name` means in the statement with source `src`. Such a name
+/// hides a table, but not a WITH item ([`PlVarHook::transition_table`]).
+pub fn transition_table(src: &SourceMap, name: &str) -> Option<TransitionTable> {
+    with_hook(src, |h| Ok(h.transition_table(name))).ok().flatten()
 }
 
 /// Column-reference resolution with the hook (called by `expr::resolve_name`). `column` performs the

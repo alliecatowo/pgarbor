@@ -1310,6 +1310,23 @@ mod tests {
     }
 
     #[test]
+    fn applies_rows_that_exchanged_a_unique_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("swap.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE t (id int PRIMARY KEY, u text UNIQUE); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "UPDATE t SET u = 'x' WHERE id = 1");
+        run("feat", "UPDATE t SET u = 'a' WHERE id = 2");
+        run("feat", "UPDATE t SET u = 'b' WHERE id = 1");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!((report.inserted, report.updated, report.deleted), (0, 2, 0));
+    }
+
+    #[test]
     fn dry_run_lists_changes_and_checks_deferred_constraints() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).expect("create");

@@ -451,15 +451,23 @@ pub fn signature(cx: &ExecContext, f: &Function) -> String {
     cx.se.services.compiled_signature(version.finish(), current)
 }
 
+/// PG `inline_function` analyzes a single-SELECT body before it looks at what the query does (a FROM clause,
+/// volatility), so an analysis error is reported from there even when the body is not inlined afterwards.
+fn analyzed_by_inlining(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
+    !f.retset
+        && f.ret != oids::RECORD
+        && !f.security_definer
+        && f.config.is_empty()
+        && stmts.len() == 1
+        && stmts[0].text.trim_start().to_ascii_lowercase().starts_with("select")
+}
+
 /// True when the body is a single expression-only SELECT that PG inlines (no CONTEXT line).
 fn inlinable(f: &Function, stmts: &[pgarbor_sql::RawStatement]) -> bool {
-    if f.retset || f.security_definer || !f.config.is_empty() || stmts.len() != 1 {
+    if !analyzed_by_inlining(f, stmts) {
         return false;
     }
     let text = stmts[0].text.trim_start().to_ascii_lowercase();
-    if !text.starts_with("select") {
-        return false;
-    }
     !text.contains(" from ") && !text.contains(" where ") && !text.contains("(select")
 }
 
@@ -494,6 +502,7 @@ pub fn call_sql_function(
     // folded into the body and only that folding fails `during inlining`.
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let inline = !folded && inlinable(f, &stmts);
+    let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
     let n = stmts.len();
@@ -501,7 +510,7 @@ pub fn call_sql_function(
     for (i, raw) in stmts.iter().enumerate() {
         // Analysis and folding errors (bind, checks, plan) of an inlinable body are raised while PG inlines
         // it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
-        let analysis = |e: PgError| if inline { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
+        let analysis = |e: PgError| if early_analysis { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
             let bound = {
                 // A SQL-standard body keeps the objects it was created with, whatever the caller's

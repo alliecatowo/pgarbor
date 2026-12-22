@@ -143,6 +143,7 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
             .is_some_and(|c| partitioned || matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull)),
         AlterTableCmd::SetOptions { .. }
         | AlterTableCmd::SetLogged(_)
+        | AlterTableCmd::SetAccessMethod(_)
         | AlterTableCmd::ReplicaIdentity(_)
         | AlterTableCmd::Inherit { .. }
         | AlterTableCmd::AttachPartition { .. }

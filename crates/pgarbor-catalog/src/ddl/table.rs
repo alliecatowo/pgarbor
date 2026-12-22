@@ -225,6 +225,9 @@ impl<'a> CatalogTxn<'a> {
         self.check_partition_key_spec(spec)?;
         let env = self.env()?;
         super::common::validate_column_specs(&env, &spec.name, &spec.columns)?;
+        for c in &spec.columns {
+            self.require_type_usage(c.type_id.oid)?;
+        }
         validate_constraint_list(&spec.name, &spec.columns, &spec.constraints)?;
         for c in &spec.columns {
             if c.identity.is_some() {

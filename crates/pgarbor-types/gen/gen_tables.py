@@ -148,6 +148,8 @@ oid_lines.append("/// pg_toast namespace OID.")
 oid_lines.append(f"pub const PG_TOAST_NAMESPACE: Oid = {nsps['pg_toast']};")
 oid_lines.append("/// Default collation OID (`default`).")
 oid_lines.append("pub const DEFAULT_COLLATION: Oid = 100;")
+oid_lines.append("/// Not a catalog OID: marks a call whose inputs have conflicting implicit collations.")
+oid_lines.append("pub const INDETERMINATE_COLLATION: Oid = Oid::MAX;")
 oid_lines.append("/// `C` collation OID.")
 oid_lines.append("pub const C_COLLATION: Oid = 950;")
 oid_lines.append("")
@@ -220,7 +222,7 @@ EXTERNAL = [
     r'^pg_relation_is_updatable$', r'^pg_relation_is_publishable$', r'^pg_column_is_updatable$',r'^pg_partition_', r'^pg_describe_object$',
     r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_index_column_has_property$',
     r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_get_keywords$', r'^pg_timezone_',
-    r'^pg_available_extension', r'^pg_options_to_table$', r'^aclexplode$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
+    r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
     r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^(makeaclitem|aclcontains|aclitemeq|hash_aclitem|aclinsert|aclremove)$',
@@ -280,7 +282,7 @@ def classify(p):
     src = p['prosrc']
     name = p['proname']
     arg_t = [tname.get(a, a) for a in p['proargtypes'].split()]
-    if name in TEXT_SEARCH_NAMES:
+    if name in TEXT_SEARCH_NAMES or name == 'aclexplode':
         return 'External'
     if any(a in GEO for a in arg_t) or tname.get(p['prorettype']) in GEO:
         return 'Unsupported'

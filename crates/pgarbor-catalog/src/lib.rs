@@ -32,6 +32,7 @@
 //! ```
 #![allow(clippy::too_many_arguments)]
 
+pub mod pending;
 pub mod acl;
 pub mod branch_read;
 pub mod builtin;

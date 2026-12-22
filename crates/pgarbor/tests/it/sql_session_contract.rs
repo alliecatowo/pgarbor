@@ -472,3 +472,29 @@ fn a_portal_runs_the_tree_parsed_at_parse_whatever_the_string_settings_are_by_th
         other => panic!("expected rows: {other:?}"),
     }
 }
+
+#[test]
+fn explain_needs_generic_plan_for_parameters_and_empty_reindex_schema_refuses_blocks() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let err = s.simple_query("EXPLAIN SELECT $1::int").expect_err("unbound parameter");
+    assert_eq!(err.message, "there is no parameter $1");
+    s.simple_query("CREATE SCHEMA empty_s").expect("setup");
+    s.simple_query("REINDEX SCHEMA empty_s").expect("outside a block");
+    s.simple_query("BEGIN").expect("begin");
+    let err = s.simple_query("REINDEX SCHEMA empty_s").expect_err("in a block");
+    assert_eq!(err.message, "REINDEX SCHEMA cannot run inside a transaction block");
+}
+
+#[test]
+fn explain_verbose_names_the_window_of_each_window_call() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE window_t(a int)").expect("setup");
+    let out = s.simple_query("EXPLAIN (VERBOSE, COSTS OFF) SELECT rank() OVER (ORDER BY a) FROM window_t").expect("explain");
+    assert!(
+        matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows.iter().any(|r| matches!(&r[0], Datum::Text(t) if t.contains("rank() OVER w1")))),
+        "{:?}",
+        out[0].result
+    );
+}

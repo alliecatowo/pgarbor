@@ -25,7 +25,7 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 use std::collections::HashSet;
 
 use crate::dml_insert;
@@ -173,7 +173,6 @@ mod tests {
         assert!(slot_index(3, -1).is_err());
         assert!(slot_index(3, 4).is_err());
     }
-
 
     #[test]
     fn touched_state_starts_empty() {

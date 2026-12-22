@@ -742,7 +742,7 @@ mod row_trigger_tests {
     }
 
     #[test]
-    fn unsupported_trigger_definitions_fail_before_catalog_write() {
+    fn invalid_trigger_definitions_fail_before_catalog_write() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
         s.simple_query("
@@ -750,9 +750,9 @@ mod row_trigger_tests {
             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
         ").unwrap();
         for definition in [
-            "CREATE TRIGGER bad AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
+            "CREATE TRIGGER bad BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
         ] {
-            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "0A000", "{definition}");
+            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "42P17", "{definition}");
         }
         assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
         s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()").unwrap();
@@ -761,5 +761,37 @@ mod row_trigger_tests {
         assert_eq!(s.simple_query("DROP FUNCTION f()").unwrap_err().sqlstate.code(), "2BP01");
         s.simple_query("DROP FUNCTION f() CASCADE").unwrap();
         assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
+    }
+
+    #[test]
+    fn on_conflict_non_arbiter_violation_leaves_no_phantom_row() -> pgarbor_common::Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE t (id int primary key, email text unique)")?;
+        s.simple_query("INSERT INTO t VALUES (1, 'a')")?;
+        for sql in [
+            "INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO UPDATE SET email = excluded.email",
+            "BEGIN; SAVEPOINT sp; INSERT INTO t VALUES (2, 'a') ON CONFLICT (id) DO NOTHING",
+        ] {
+            let code = s.simple_query(sql).err().map(|e| e.sqlstate.code().to_string());
+            assert_eq!(code.as_deref(), Some("23505"), "{sql}");
+            s.simple_query("ROLLBACK").ok();
+            let out = s.simple_query("SELECT count(*) FROM t")?;
+            assert_eq!(out[0].result.rows(), &[vec![Datum::Int8(1)]], "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn on_conflict_do_update_recomputes_stored_generated_column() -> pgarbor_common::Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE g (id int primary key, a int, b int GENERATED ALWAYS AS (a * 2) STORED)")?;
+        s.simple_query("INSERT INTO g (id, a) VALUES (1, 1)")?;
+        s.simple_query("INSERT INTO g (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = excluded.a")?;
+        let out = s.simple_query("SELECT b FROM g")?;
+        assert_eq!(out[0].result.rows(), &[vec![Datum::Int4(10)]]);
+        Ok(())
     }
 }

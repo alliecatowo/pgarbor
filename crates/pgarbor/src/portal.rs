@@ -54,6 +54,7 @@ use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
 use crate::guc_derive;
+use crate::prepared::cursor_command;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::types::{
@@ -85,6 +86,8 @@ pub struct Portal {
     pub result_formats: Vec<FormatCode>,
     pub columns: Option<Vec<ColumnInfo>>,
     pub state: PortalState,
+    /// Number of savepoints open when the portal was bound.
+    pub(crate) depth: usize,
 }
 
 /// Open portals by name (`""` = unnamed).
@@ -302,7 +305,12 @@ impl Session {
                 ),
             ));
         }
-        let ncols = ps.columns.as_ref().map_or(0, |c| c.len());
+        // FETCH describes the cursor that exists now, not the one that existed at Parse.
+        let columns = match cursor_command(&ps.text)? {
+            Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(&name)?,
+            _ => ps.columns.clone(),
+        };
+        let ncols = columns.as_ref().map_or(0, |c| c.len());
         column_formats(ncols, &result_formats)?;
         let plan = self.plan_for(&ps, &params.values)?;
         // Parse's tree is kept: the lexing settings may differ by the time of Execute.
@@ -319,8 +327,9 @@ impl Session {
             plan,
             params,
             result_formats,
-            columns: ps.columns.clone(),
+            columns,
             state: PortalState::Ready,
+            depth: self.portals.cursor_savepoints.len(),
         };
         self.portals.insert(portal);
         Ok(())
@@ -435,7 +444,7 @@ impl Session {
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(plan), Some(BoundStatement::Query(_))) => {
                     let mut notices = notices;
-                    let stream = self.open_stream(portal, plan, &mut notices)?;
+                    let stream = self.open_stream(portal, plan, limit.is_some(), &mut notices)?;
                     self.fetch_stream(portal, stream, limit, notices, Vec::new())
                 }
                 _ => self.run_once(portal, limit, notices),
@@ -443,8 +452,14 @@ impl Session {
         }
     }
 
-    /// Start the plan of `portal`.
-    fn open_stream(&mut self, portal: &Portal, plan: &Plan, notices: &mut Vec<PgError>) -> Result<PlanStream> {
+    /// Start the plan of `portal`. `suspendable`: other statements may run before its last row is read.
+    fn open_stream(
+        &mut self,
+        portal: &Portal,
+        plan: &Plan,
+        suspendable: bool,
+        notices: &mut Vec<PgError>,
+    ) -> Result<PlanStream> {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
         let env = self.refresh_env()?;
@@ -453,7 +468,13 @@ impl Session {
             &env,
             portal.params.values.clone(),
             portal.params.types.clone(),
-            |cx| open_plan(plan, cx),
+            |cx| {
+                let mut stream = open_plan(plan, cx)?;
+                if suspendable {
+                    stream.pin_snapshot(cx)?;
+                }
+                Ok(stream)
+            },
         )?;
         notices.extend(side.notices);
         Ok(stream)
@@ -487,7 +508,7 @@ impl Session {
             PortalState::Streaming(stream) => stream,
             PortalState::Ready => {
                 let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
-                self.open_stream(&portal, &plan, &mut notices)?
+                self.open_stream(&portal, &plan, false, &mut notices)?
             }
             _ => return Err(PgError::internal("the portal does not stream rows")),
         };
@@ -513,9 +534,13 @@ impl Session {
         let rows = self.pull_stream(portal, &mut stream, limit, &mut notices)?;
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
-            let tag = stream.command_tag();
-            let status = status_for(&tag);
-            Ok((PortalState::Done { tag }, portal_output(encoded, status, notices, param_status)))
+            // PG `PortalRunSelect`: a SELECT is tagged with the rows of this Execute only, and running
+            // a finished portal again returns none.
+            let (tag, done) = match stream.kind {
+                PlanKind::Select => (format!("SELECT {}", rows.len()), "SELECT 0".to_string()),
+                _ => (stream.command_tag(), stream.command_tag()),
+            };
+            Ok((PortalState::Done { tag: done }, portal_output(encoded, status_for(&tag), notices, param_status)))
         } else {
             Ok((
                 PortalState::Streaming(stream),
@@ -563,13 +588,18 @@ impl Session {
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let Some(raw) = portal.raw.as_ref() else {
-            return Ok((
-                PortalState::Done { tag: String::new() },
-                portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
-            ));
+        let out: StatementOutput = match cursor_command(&portal.text)? {
+            Some(command) => self.run_cursor_with(&command, &portal.params)?,
+            None => {
+                let Some(raw) = portal.raw.as_ref() else {
+                    return Ok((
+                        PortalState::Done { tag: String::new() },
+                        portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
+                    ));
+                };
+                self.run_statement(raw, &portal.params)?
+            }
         };
-        let out: StatementOutput = self.run_statement(raw, &portal.params)?;
         notices.extend(out.notices);
         let param_status = out.param_status;
         match out.result {
@@ -763,6 +793,13 @@ impl PortalStore {
     pub(crate) fn unwind_cursors(&mut self, name: &str, rollback: bool) {
         if let Some(i) = self.cursor_savepoints.iter().rposition(|s| s == name) {
             self.cursor_savepoints.truncate(i + usize::from(rollback));
+            self.map.retain(|_, p| {
+                if p.depth > i {
+                    if rollback { return false; }
+                    p.depth = i;
+                }
+                true
+            });
             self.cursors.retain(|_, c| {
                 if c.depth.is_some_and(|d| d > i) {
                     if rollback { return false; }
@@ -840,7 +877,28 @@ impl Session {
         Ok(StatementResult::Rows { columns, rows, tag: format!("FETCH {processed}") })
     }
 
+    /// The row description of FETCH from the named cursor; `None` when no such cursor is open (the
+    /// statement then fails when it runs).
+    pub(crate) fn cursor_columns(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
+        if let Some(cursor) = self.portals.cursors.get(name) {
+            return Ok(Some(cursor.columns.clone()));
+        }
+        let Some(txn_id) = self.txn.as_ref().map(|t| t.id().0) else { return Ok(None) };
+        let pid = self.handle.id().0;
+        if !pgarbor_exec::cursors::exists(pid, txn_id, name) {
+            return Ok(None);
+        }
+        let columns = pgarbor_exec::cursors::with_portal(pid, txn_id, name, |portal| Ok(portal.columns.clone()))?;
+        let env = self.refresh_env()?;
+        self.column_infos(&env, &columns).map(Some)
+    }
+
     pub(crate) fn run_cursor(&mut self, stmt: &SimpleStatement) -> Result<StatementOutput> {
+        self.run_cursor_with(stmt, &ParamValues::default())
+    }
+
+    /// [`Session::run_cursor`] with the parameters bound to the cursor's query.
+    pub(crate) fn run_cursor_with(&mut self, stmt: &SimpleStatement, params: &ParamValues) -> Result<StatementOutput> {
         use crate::txn_block::BlockState;
         if self.block == BlockState::Failed {
             return Err(pgarbor_core::error::in_failed_transaction());
@@ -859,7 +917,8 @@ impl Session {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
                 self.cursor_positions = Some(Vec::new());
-                let run = self.run_statement(query, &ParamValues::default());
+                self.cursor_backward = false;
+                let run = self.run_statement(query, params);
                 let positions = self.cursor_positions.take().unwrap_or_default();
                 let mut output = run?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
@@ -874,7 +933,7 @@ impl Session {
                 pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
                     place,
-                    columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
+                    columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
                     creation_ms: shared.query_start_ms.unwrap_or(0),

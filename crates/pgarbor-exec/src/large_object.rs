@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Bound;
 
-use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::sysfuncs::privs;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
 use pgarbor_catalog::model::common::DescriptionKey;
 use pgarbor_catalog::builtin::system_rels::relid;
@@ -35,7 +37,7 @@ const MAX_RESULT: u64 = 0x3fff_ffff - 4;
 const NAMES: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
-    "lo_put",
+    "lo_put", "has_largeobject_privilege",
 ];
 
 pub(crate) fn handles(name: &str) -> bool {
@@ -203,10 +205,16 @@ fn has_owner_rights(ex: &Executor, owner: Oid) -> Result<bool> {
     Ok(graph.is_superuser(user) || graph.has_privs_of_role(user, owner)?)
 }
 
-/// PGArbor has no `GRANT ON LARGE OBJECT`, so only the owner (and superusers) may read or write.
-fn require_access(ex: &mut Executor, oid: Oid) -> Result<Meta> {
+/// The caller needs every privilege in `mode` on the object.
+fn require_access(ex: &mut Executor, oid: Oid, mode: u32) -> Result<Meta> {
     let meta = meta(ex, oid)?;
-    if has_owner_rights(ex, meta.owner)? {
+    let acl = lo::get_acl(&*ex.cx.txn, oid)?;
+    let acl = effective_acl(AclObject::LargeObject, meta.owner, acl.as_ref())?;
+    let env = &ex.cx.se.env;
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let user = env.current_user();
+    let held = |bit: u32| mode & bit == 0 || has_privilege(&graph, user, meta.owner, &acl, bit).unwrap_or(false);
+    if graph.is_superuser(user) || (held(acl_mode::SELECT) && held(acl_mode::UPDATE)) {
         return Ok(meta);
     }
     Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for large object {oid}")))
@@ -242,6 +250,9 @@ fn create(ex: &mut Executor, requested: Oid, command: &str) -> Result<Oid> {
     }
     let owner = ex.cx.se.env.current_user();
     lo::put(ex.txn(), oid, Meta { owner, size: 0 })?;
+    if ex.cx.se.env.snapshot().default_acls().any(|d| d.objtype == b'L') {
+        run_ddl(ex.cx, |d| d.apply_large_object_default_acl(oid, owner))?;
+    }
     Ok(oid)
 }
 
@@ -334,7 +345,8 @@ fn open(ex: &mut Executor, oid: Oid, mode: i32) -> Result<i32> {
     } else if mode & INV_READ == 0 {
         return Err(invalid_parameter(format!("invalid flags for opening a large object: {mode}")));
     }
-    let meta = require_access(ex, oid)?;
+    let mode = if writable { acl_mode::SELECT | acl_mode::UPDATE } else { acl_mode::SELECT };
+    let meta = require_access(ex, oid, mode)?;
     let frozen = if writable {
         None
     } else {
@@ -430,6 +442,14 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
 /// Evaluate a large-object function (arguments already non-NULL: all are strict).
 pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     match name {
+        "has_largeobject_privilege" => {
+            let env = &ex.cx.se.env;
+            let txn = &*ex.cx.txn;
+            privs::has_large_object_privilege(env, args, |oid| {
+                let Some(meta) = lo::get(txn, oid)? else { return Ok(None) };
+                Ok(Some((meta.owner, lo::get_acl(txn, oid)?)))
+            })
+        }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),
         "lo_create" => Ok(Datum::Oid(create(ex, oid_arg(args, 0)?, "lo_create()")?)),
         "lo_from_bytea" => {
@@ -512,7 +532,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                     .map_err(|_| invalid_parameter("requested length cannot be negative"))?;
                 (int(args, 1)?, Some(len))
             };
-            let meta = require_access(ex, oid)?;
+            let meta = require_access(ex, oid, acl_mode::SELECT)?;
             let offset = u64::try_from(offset)
                 .ok()
                 .filter(|o| *o <= MAX_SIZE)
@@ -525,7 +545,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let offset = int(args, 1)?;
             let data = bytea(args, 2)?;
             ex.txn().check_writable("lo_put()")?;
-            require_access(ex, oid)?;
+            require_access(ex, oid, acl_mode::UPDATE)?;
             let offset = u64::try_from(offset)
                 .ok()
                 .filter(|o| *o <= MAX_SIZE)
@@ -588,11 +608,19 @@ pub(crate) fn exec_ddl(cx: &mut ExecContext, oid: Oid, change: &LargeObjectChang
 }
 
 /// Rows of `pg_largeobject_metadata` / `pg_largeobject`; `None` for any other relation.
-pub(crate) fn catalog_rows(txn: &dyn ExecTxn, relation: Oid) -> Result<Option<Vec<Vec<Datum>>>> {
+pub(crate) fn catalog_rows(
+    txn: &dyn ExecTxn,
+    relation: Oid,
+) -> Result<Option<Vec<Vec<Datum>>>> {
     if relation == relid::PG_LARGEOBJECT_METADATA {
         let rows = lo::list(txn)?;
         return Ok(Some(
-            rows.into_iter().map(|(oid, m)| vec![Datum::Oid(oid), Datum::Oid(m.owner), Datum::Null]).collect(),
+            rows.into_iter()
+                .map(|(oid, m)| {
+                    let acl = lo::get_acl(txn, oid)?;
+                    Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref())])
+                })
+                .collect::<Result<Vec<_>>>()?,
         ));
     }
     if relation != relid::PG_LARGEOBJECT {

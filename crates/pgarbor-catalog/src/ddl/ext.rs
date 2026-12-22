@@ -208,7 +208,9 @@ impl<'a> CatalogTxn<'a> {
                     .with_detail(format!(
                         "Key (oprname, oprleft, oprright, oprnamespace)=({name}, {}, {}, {ns}) already exists.",
                         o.left, o.right
-                    )));
+                    ))
+                    .with_table("pg_catalog", "pg_operator")
+                    .with_constraint("pg_operator_oprname_l_r_n_index"));
                 }
             }
             _ => {}

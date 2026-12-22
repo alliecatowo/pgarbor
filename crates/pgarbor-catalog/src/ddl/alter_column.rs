@@ -1595,6 +1595,26 @@ impl<'a> CatalogTxn<'a> {
 
     /// REPLICA IDENTITY.
     // CONTRACT
+    /// `ALTER {TABLE|MATERIALIZED VIEW} ... SET ACCESS METHOD`. `method` is `None` for `DEFAULT`, which
+    /// takes `default` (`default_table_access_method`), except that a partitioned table then records none.
+    /// Storage is the same for every table access method, so only `pg_class.relam` changes.
+    pub fn set_access_method(&mut self, table: Oid, method: Option<&str>, default: Option<&str>) -> Result<()> {
+        let mut rel = self.alter_target(
+            table,
+            &[RelKind::Table, RelKind::PartitionedTable, RelKind::MatView],
+            "SET ACCESS METHOD",
+        )?;
+        let partitioned = rel.kind == RelKind::PartitionedTable;
+        rel.access_method = match (method, default) {
+            // `heap` (pg_am OID 2) is recorded explicitly on a partitioned table.
+            (Some("heap"), _) if partitioned => 2,
+            (Some(name), _) => self.table_access_method(name)?,
+            (None, Some(name)) if !partitioned => self.table_access_method(name)?,
+            (None, _) => 0,
+        };
+        self.put(CatalogObject::Relation(rel))
+    }
+
     pub fn set_replica_identity(&mut self, table: Oid, setting: &ReplicaIdentitySetting) -> Result<()> {
         let rel = self.alter_target(
             table,
@@ -2079,6 +2099,7 @@ mod tests {
             query: q,
             or_replace: false,
             materialized: false,
+            access_method: None,
             populated: true,
             options: Vec::new(),
             check_option: None,

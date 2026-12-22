@@ -39,6 +39,7 @@
 //! - A relation-level REVOKE that carries table privileges also revokes the matching column
 //!   privileges of every column that has a column ACL (PG implicit column revoke). The warnings of
 //!   that implicit step are not emitted (PG's implicit step is silent for users).
+use crate::large_object;
 use super::spec::*;
 use crate::acl::{self, AclChange, AclObject, AclRequest};
 use crate::builtin;
@@ -132,6 +133,7 @@ enum Found {
     BuiltinRoutine(&'static BuiltinProc),
     Database(Database),
     Language(Language),
+    LargeObject(Oid, Oid),
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -151,6 +153,10 @@ impl<'a> CatalogTxn<'a> {
         let data = self.data();
         match target {
             GrantTarget::Object(addr) => Ok(vec![self.grant_resolve(snap, addr)?]),
+            GrantTarget::LargeObject(oid) => {
+                let meta = large_object::get(&*self.store, *oid)?.ok_or_else(|| large_object::does_not_exist(*oid))?;
+                Ok(vec![Found::LargeObject(*oid, meta.owner)])
+            }
             GrantTarget::AllTablesInSchema(ns) => {
                 self.grant_check_schema(snap, *ns)?;
                 Ok(data
@@ -309,6 +315,15 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         match found {
+            Found::LargeObject(oid, owner) => {
+                let all = AclObject::LargeObject.all_privileges();
+                let bits = requested_bits(spec.privileges, all, all, "large object")?;
+                let current = large_object::get_acl(&*self.store, oid)?;
+                let name = format!("large object {oid}");
+                let kind = AclObject::LargeObject;
+                let acl = self.grant_plain(snap, kind, &name, owner, current.as_ref(), bits, spec, revoke)?;
+                large_object::put_acl(&mut *self.store, oid, acl.as_ref())
+            }
             Found::Relation(rel) => self.grant_relation(snap, rel, spec, revoke),
             Found::Sequence(seq) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SEQUENCE, acl_mode::ALL_SEQUENCE, "sequence")?;

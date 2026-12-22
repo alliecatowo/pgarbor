@@ -40,6 +40,7 @@ use crate::eval;
 use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
+use crate::context::ExecContext;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -85,7 +86,9 @@ pub fn update_one(
 
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
-        match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)? {
+        match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(e, td, rowid, "updating"))?
+        {
             RowLock::Gone => return Ok(None),
             RowLock::Current(img) => (img, None),
             RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
@@ -224,7 +227,7 @@ fn update_in_place(
 
 /// The columns an UPDATE assigning `assigned` may have changed, for index maintenance: those and the
 /// stored generated ones. `None`: any, because a BEFORE trigger may have changed them.
-pub(crate) fn written_columns(cx: &crate::context::ExecContext, td: &TableDesc, assigned: &[i16]) -> Option<Vec<i16>> {
+pub(crate) fn written_columns(cx: &ExecContext, td: &TableDesc, assigned: &[i16]) -> Option<Vec<i16>> {
     if crate::triggers::has_row_before(cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update) {
         return None;
     }

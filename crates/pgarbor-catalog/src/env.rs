@@ -35,6 +35,8 @@ pub struct CatalogEnv {
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
     pub(crate) record_shapes: Arc<RecordShapes>,
+    /// The table a CREATE TABLE is binding expressions for (`pending`).
+    pub(crate) pending: crate::pending::PendingSlot,
     /// `TypeEnv::reg_as_oid`.
     pub(crate) reg_as_oid: bool,
     /// `TypeEnv::reads_role_oids`.
@@ -134,6 +136,7 @@ impl CatalogEnv {
             check_function_bodies: true,
             stored: Default::default(),
             stored_casts: Default::default(),
+            pending: Default::default(),
             committed: None,
             branch_catalogs: None,
             record_shapes: Arc::default(),
@@ -262,8 +265,8 @@ impl CatalogEnv {
         }
     }
 
-    /// The session's path even inside stored text, for objects whose dependencies are not recorded
-    /// (text search configurations and dictionaries).
+    /// The session's path even inside stored text, for definitions stored before the dependencies on
+    /// their text search configurations and dictionaries were recorded.
     pub(crate) fn session_path(&self) -> &ResolvedSearchPath {
         &self.path
     }

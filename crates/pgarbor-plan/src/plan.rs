@@ -50,7 +50,7 @@
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_catalog::persist::CatalogVersion;
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, OpRef, SubLinkKind, TableSample, TargetTable};
+use pgarbor_sql::ir::{BoundExpr, OpRef, SubLinkKind, TableSample, TargetTable, TransitionTable};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::TypeId;
 
@@ -215,6 +215,28 @@ impl PlanNode {
     }
     /// Direct children in execution order (outer/probe/left first). Sub-plans and CTEs are NOT
     /// children (they are reached through `Plan::subplans` / `Plan::ctes`).
+    /// PG `ExecSupportsBackwardScan`: a `DECLARE` without `[NO] SCROLL` is scrollable only then.
+    pub fn supports_backward_scan(&self) -> bool {
+        let children = self.children();
+        match &self.kind {
+            NodeKind::SeqScan(_)
+            | NodeKind::IndexScan(_)
+            | NodeKind::VirtualScan(_)
+            | NodeKind::ValuesScan(_)
+            | NodeKind::FunctionScan(_)
+            | NodeKind::CteScan(_)
+            | NodeKind::WorkTableScan(_)
+            | NodeKind::TransitionScan(_)
+            | NodeKind::Sort(_)
+            | NodeKind::Materialize(_) => true,
+            // These pass the question to their input; a `Result` without one cannot go back.
+            NodeKind::Result(_) | NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::Limit(_) | NodeKind::Append(_) => {
+                !children.is_empty() && children.iter().all(|c| c.supports_backward_scan())
+            }
+            _ => false,
+        }
+    }
+
     pub fn children(&self) -> Vec<&PlanNode> {
         match &self.kind {
             NodeKind::Result(_)
@@ -225,7 +247,8 @@ impl PlanNode {
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
-            | NodeKind::WorkTableScan(_) => Vec::new(),
+            | NodeKind::WorkTableScan(_)
+            | NodeKind::TransitionScan(_) => Vec::new(),
             NodeKind::BitmapHeapScan(n) => vec![&n.source],
             NodeKind::BitmapOr(inputs) => inputs.iter().collect(),
             NodeKind::Filter(n) => vec![&n.input],
@@ -257,7 +280,8 @@ impl PlanNode {
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
-            | NodeKind::WorkTableScan(_) => Vec::new(),
+            | NodeKind::WorkTableScan(_)
+            | NodeKind::TransitionScan(_) => Vec::new(),
             NodeKind::BitmapHeapScan(n) => vec![&mut n.source],
             NodeKind::BitmapOr(inputs) => inputs.iter_mut().collect(),
             NodeKind::Filter(n) => vec![&mut n.input],
@@ -303,6 +327,8 @@ pub enum NodeKind {
     CteScan(CteScan),
     /// Reads the working table of the enclosing `CteDef::Recursive` (previous iteration's rows).
     WorkTableScan(WorkTableScan),
+    /// Reads a transition table of the running trigger function.
+    TransitionScan(TransitionScan),
     Filter(Box<FilterNode>),
     Project(Box<ProjectNode>),
     /// Projection with set-returning functions (`SELECT generate_series(1,3), a`).
@@ -341,7 +367,7 @@ pub struct TableRef {
     pub col_types: Vec<TypeId>,
     /// The role whose privileges the scan or write checks instead of the current user's (rule actions).
     pub check_as: Option<Oid>,
-    /// Attnums the statement reads, for the column privileges of built-in catalogs.
+    /// Attnums the statement reads, for the column privileges of built-in catalogs and of a target view.
     pub select_cols: Vec<i16>,
     /// The relation whose ACL the scan checks `SELECT` on, for `select_cols` (empty: any one column
     /// will do). `None`: the statement does not read the relation. An inheritance child names its
@@ -581,6 +607,17 @@ pub struct VirtualScan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValuesScan {
     pub rows: Vec<Vec<BoundExpr>>,
+    pub filter: Option<BoundExpr>,
+}
+
+/// Rows of a transition table of the running trigger function (amendment
+/// pgarbor-sql-transition-tables). PG "Named Tuplestore Scan".
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionScan {
+    /// Its REFERENCING name.
+    pub name: String,
+    pub table: TransitionTable,
     pub filter: Option<BoundExpr>,
 }
 

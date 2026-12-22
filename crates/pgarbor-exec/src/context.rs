@@ -404,28 +404,23 @@ impl<'a> SessionEnv<'a> {
     }
 }
 
-/// Statement-trigger bookkeeping of one query level: what its row events share with its operators.
-#[derive(Default)]
-pub(crate) struct StatementTriggers {
-    /// Targets whose BEFORE STATEMENT triggers have fired: a CTE, the main plan and referential
-    /// actions writing the same table fire them once (PG `before_stmt_triggers_fired`).
-    pub(crate) fired_before: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
-    /// AFTER STATEMENT calls queued again since the last event fired: earlier ones are cancelled.
-    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
-}
-
 /// Per-statement bookkeeping.
 #[derive(Default)]
 pub struct StmtState {
     /// The column definition list of the `record` function in FROM that is being called, for the
     /// function to shape its result by. Taken by the function when it starts.
     pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
-    pub(crate) statement_triggers: StatementTriggers,
+    /// AFTER STATEMENT calls queued since the last event fired, by table and event: they replace the
+    /// ones still waiting (PG `cancel_prior_stmt_triggers`). Each query level has its own.
+    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
+    /// still runs with.
+    pub generic_plan: bool,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
@@ -436,6 +431,8 @@ pub struct StmtState {
     pub security_restricted: bool,
     /// Row events of the running query that fire when it ends (`crate::after`).
     pub after: Vec<crate::after::AfterEvent>,
+    /// What the running query changed, by table and event: its transition tables (`crate::triggers`).
+    pub(crate) changes: Vec<crate::triggers::TableChange>,
     /// Row events postponed to COMMIT and the `SET CONSTRAINTS` modes. The session owns them and
     /// lends them to each statement of the transaction (`crate::after`).
     pub deferred: crate::after::DeferredState,
@@ -461,6 +458,9 @@ pub struct StmtState {
     pub boundary_env: Option<CatalogEnv>,
     /// Procedural code committed or rolled back: the statement must not be run again.
     pub ended_transaction: bool,
+    /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
+    /// may still change its characteristics.
+    pub snapshot_unused: bool,
     /// Read view of the statement being executed: query scans read through it, so they do not see
     /// the statement's own writes. `None` = read the latest writes.
     pub view: Option<pgarbor_core::overlay::ReadView>,

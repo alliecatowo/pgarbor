@@ -189,3 +189,48 @@ fn nested_row_locks_apply_the_update_policy_once() {
         assert_eq!(notices, ["f 1", "f 2"], "{sql}");
     }
 }
+
+#[test]
+fn checks_follow_rows_into_partitions_and_children() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE p(k int, owner text) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE TABLE a(k int, owner text)",
+        "CREATE TABLE b() INHERITS (a)",
+        "CREATE TABLE log(k int, owner text)",
+        "INSERT INTO p VALUES (1,'u')",
+        "INSERT INTO b VALUES (1,'u')",
+        "CREATE VIEW pv AS SELECT * FROM p WHERE owner = 'u' WITH CHECK OPTION",
+        "CREATE FUNCTION copy_log() RETURNS trigger LANGUAGE plpgsql AS \
+         $$BEGIN INSERT INTO log VALUES (NEW.k, 'other'); RETURN NEW; END$$",
+        "CREATE TRIGGER c BEFORE INSERT ON log FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION copy_log()",
+        "CREATE VIEW lv AS SELECT * FROM log WHERE owner = 'u' WITH CHECK OPTION",
+        "GRANT ALL ON p, a, log, pv, lv TO u",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE a ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY x ON p USING (true) WITH CHECK (owner = current_user)",
+        "CREATE POLICY x ON a USING (true) WITH CHECK (owner = current_user)",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    for (sql, table) in [
+        ("INSERT INTO p VALUES (1,'other')", "p"),
+        ("INSERT INTO p VALUES (2,'other') ON CONFLICT DO NOTHING", "p"),
+        ("UPDATE p SET owner = 'other'", "p"),
+        ("UPDATE p SET owner = 'other', k = 2", "p"),
+        ("UPDATE a SET owner = 'other'", "a"),
+    ] {
+        let want = format!("new row violates row-level security policy for table \"{table}\"");
+        assert_eq!(error(&mut s, sql), ("42501".into(), want), "{sql}");
+    }
+    execute(&mut s, "RESET ROLE");
+    assert_eq!(error(&mut s, "INSERT INTO pv VALUES (1,'other')").0, "44000");
+    // What the trigger writes to the same table is not checked against the view the INSERT names.
+    execute(&mut s, "INSERT INTO lv VALUES (1,'u')");
+    assert_eq!(count(&mut s, "SELECT count(*) FROM log"), Datum::Int8(2));
+}

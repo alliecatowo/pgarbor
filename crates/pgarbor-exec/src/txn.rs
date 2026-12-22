@@ -21,6 +21,7 @@ use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
+use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
@@ -78,6 +79,12 @@ pub trait ExecTxn: KvWrite {
     ) -> Result<()> {
         Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
     }
+    /// `SET TRANSACTION` run by procedural code. `no_query_yet`: nothing has used the snapshot of
+    /// the transaction that code started, so it is taken again under the new characteristics.
+    fn set_transaction_modes(&mut self, modes: &pgarbor_sql::ir::TxnModes, no_query_yet: bool) -> Result<()> {
+        let _ = (modes, no_query_yet);
+        Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    }
     /// Live transaction mode, or None for adapters that only expose the session setting.
     fn transaction_deferrable(&self) -> Option<bool> {
         None
@@ -118,6 +125,11 @@ pub trait ExecTxn: KvWrite {
     /// `view_*` reads then see the latest writes).
     fn open_read_view(&mut self) -> Option<ReadView> {
         None
+    }
+    /// [`ExecTxn::open_read_view`] that stays on the current snapshot when later statements take
+    /// newer ones.
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        Ok(None)
     }
     /// `get` that does not see writes made after `view` was opened. For query scans only:
     /// constraint checks and row locks must keep reading the latest version.
@@ -161,6 +173,14 @@ pub trait ExecTxn: KvWrite {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
     }
+
+    /// Read the latest committed data (plus own writes) until [`ExecTxn::end_latest_read`]; see
+    /// `Txn::begin_latest_read` (amendment exec-latest-read). `None` when the adapter's reads
+    /// already see the latest data.
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        Ok(None)
+    }
+    fn end_latest_read(&mut self, _prior: TxnSnapshot) {}
 
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
@@ -346,6 +366,29 @@ impl ExecTxn for TxnKv<'_> {
     ) -> Result<()> {
         self.txn_mut().end_and_restart(commit, after_end)
     }
+    fn set_transaction_modes(&mut self, modes: &pgarbor_sql::ir::TxnModes, no_query_yet: bool) -> Result<()> {
+        use pgarbor_sql::ir::IsolationLevel as Sql;
+        let txn = self.txn_mut();
+        if no_query_yet {
+            txn.release_snapshot();
+        }
+        let set = (|| {
+            if let Some(level) = modes.isolation {
+                txn.set_isolation(match level {
+                    Sql::ReadUncommitted => IsolationLevel::ReadUncommitted,
+                    Sql::ReadCommitted => IsolationLevel::ReadCommitted,
+                    Sql::RepeatableRead => IsolationLevel::RepeatableRead,
+                    Sql::Serializable => IsolationLevel::Serializable,
+                })?;
+            }
+            if let Some(read_only) = modes.read_only {
+                txn.set_read_only(read_only)?;
+            }
+            modes.deferrable.map_or(Ok(()), |deferrable| txn.set_deferrable(deferrable))
+        })();
+        txn.begin_statement()?;
+        set
+    }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()
     }
@@ -369,6 +412,9 @@ impl ExecTxn for TxnKv<'_> {
 
     fn open_read_view(&mut self) -> Option<ReadView> {
         Some(TxnKv::open_read_view(self))
+    }
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        TxnKv::open_pinned_view(self).map(Some)
     }
     fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         TxnKv::get_in(self, view, key)
@@ -403,6 +449,12 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().scan_latest(lower, upper, limit)
     }
 
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        self.txn_mut().begin_latest_read()
+    }
+    fn end_latest_read(&mut self, prior: TxnSnapshot) {
+        self.txn_mut().end_latest_read(prior)
+    }
 
     fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
         self.txn_mut().announce(key, item, value)
