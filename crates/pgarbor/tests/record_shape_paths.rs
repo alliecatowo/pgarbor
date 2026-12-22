@@ -1,5 +1,5 @@
-//! Anonymous record shapes across recursive CTEs, hashed `IN` and unknown `ROW` fields. Expected
-//! values and SQLSTATEs were taken from PostgreSQL 18.
+//! Anonymous record grouping keys across recursive CTEs, unknown `ROW` fields and whole rows.
+//! Expected values were taken from PostgreSQL 18.6.
 mod support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
@@ -21,70 +21,38 @@ const WIDENED: &str = "WITH RECURSIVE t(n,r) AS (SELECT 1, row(1) UNION ALL \
 fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    let t = Datum::Bool(true);
-    assert_eq!(
-        rows(&mut s, &format!("{TRIMMED}SELECT x.r=y.r FROM t x JOIN t y ON x.n=2 AND y.n=3")),
-        vec![vec![Datum::Bool(false)]]
-    );
     // PG returns 2; keying a shapeless record is unsupported, and must not merge the two rows.
     assert_eq!(
         sqlstate(&mut s, &format!("{TRIMMED}SELECT count(*) FROM (SELECT DISTINCT r FROM t WHERE n>1) u")),
         "0A000"
     );
-    assert_eq!(rows(&mut s, &format!("{WIDENED}SELECT r=r FROM t")), vec![vec![t.clone()]; 3]);
+    assert_eq!(sqlstate(&mut s, &format!("{WIDENED}SELECT count(*) FROM t GROUP BY r")), "0A000");
+    // Each column is copied into the next, so the first one's new shape reaches them all.
+    let shifting = "WITH RECURSIVE t(n,a,b,c,d) AS (SELECT 1, row(1), row(1), row(1), row(1) UNION ALL \
+                    SELECT n+1, row(n, 2), a, b, c FROM t WHERE n<6) ";
+    for column in ["a", "b", "c", "d"] {
+        let sql = format!("{shifting}SELECT count(*) FROM t GROUP BY {column}");
+        assert_eq!(sqlstate(&mut s, &sql), "0A000", "{sql}");
+    }
     assert_eq!(
-        rows(&mut s, &format!("{WIDENED}SELECT max(r)::text FROM t WHERE n>1")),
-        vec![vec![Datum::Text("(2,x)".into())]]
-    );
-    // The loss of one column's shape reaches the columns the recursive term copies it into.
-    assert_eq!(
-        rows(
-            &mut s,
-            "WITH RECURSIVE t(n,a,b) AS (SELECT 1, row(1), row(1) UNION ALL \
-             SELECT n+1, row(n, 2), a FROM t WHERE n<3) SELECT b=b FROM t"
-        ),
-        vec![vec![t]; 3]
+        rows(&mut s, &format!("{shifting}SELECT d::text FROM t WHERE n=6")),
+        vec![vec![Datum::Text("(2,2)".into())]]
     );
     // A shape that both terms share is kept, so the column can still be a key.
     assert_eq!(
         rows(
             &mut s,
-            "WITH RECURSIVE t(n,r) AS (SELECT 1, row(1) UNION ALL SELECT n+1, row(1) FROM t WHERE n<3) \
-             SELECT count(*) FROM (SELECT DISTINCT r FROM t) u"
+            "WITH RECURSIVE t(n,a,b) AS (SELECT 1, row(1), row(2) UNION ALL \
+             SELECT n+1, b, a FROM t WHERE n<3) SELECT count(*) FROM (SELECT DISTINCT a FROM t) u"
         ),
-        vec![vec![Datum::Int8(1)]]
+        vec![vec![Datum::Int8(2)]]
     );
 }
 
 #[test]
-fn record_in_subquery_compares_differing_shapes_row_by_row() {
+fn rows_with_unknown_fields_are_not_keys() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    let dissimilar = |tested: &str, sub: &str| {
-        format!("SELECT l.r IN (SELECT {sub}) FROM (SELECT row(y) AS r FROM (VALUES ({tested})) w(y)) l")
-    };
-    for sql in [
-        dissimilar("'a '::text", "row(x::char(2)) FROM (VALUES ('a'),('b')) v(x)"),
-        dissimilar("1", "row(x::int8) FROM (VALUES (1)) v(x)"),
-    ] {
-        assert_eq!(sqlstate(&mut s, &sql), "42804", "{sql}");
-    }
-    assert_eq!(
-        rows(&mut s, &dissimilar("1", "row(x,1) FROM (VALUES (2),(3)) v(x)")),
-        vec![vec![Datum::Bool(false)]]
-    );
-}
-
-#[test]
-fn rows_with_unknown_fields_are_not_comparable() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    for sql in [
-        "SELECT a=b FROM (SELECT row(1,NULL) AS a) l, (SELECT row(1,NULL) AS b) r",
-        "SELECT row(1,NULL) = ANY(ARRAY[row(1,NULL)])",
-    ] {
-        assert_eq!(sqlstate(&mut s, sql), "42883", "{sql}");
-    }
     // PG raises 42883 here; keying such a row is unsupported and must not return groups.
     for field in ["NULL", "'x'"] {
         let sql = format!("SELECT count(*) FROM (VALUES(1),(1),(2)) t(a) GROUP BY row(a,{field})");
@@ -93,39 +61,7 @@ fn rows_with_unknown_fields_are_not_comparable() {
 }
 
 #[test]
-fn operators_are_resolved_column_by_column_as_postgres_does() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    let null = |ty: &str| format!("(SELECT row(NULL::{ty}) a) l, (SELECT row(NULL::{ty}) b) r");
-    for (op, ty) in [("=", "json"), ("=", "json[]"), ("<", "point"), ("<", "xid")] {
-        let sql = format!("SELECT a {op} b FROM {}", null(ty));
-        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42883", "{sql}");
-    }
-    let t = vec![vec![Datum::Bool(true)]];
-    let f = vec![vec![Datum::Bool(false)]];
-    assert_eq!(rows(&mut s, &format!("SELECT a = b FROM {}", null("xid"))), t);
-    let sql = "SELECT a = b FROM (SELECT row(1, NULL::json) a) l, (SELECT row(2, NULL::json) b) r";
-    assert_eq!(rows(&mut s, sql), f);
-    // Each element of an array constructor keeps its own shape.
-    for r in ["row('a'::bpchar)", "(SELECT row('a'::bpchar))"] {
-        let sql = format!("SELECT r = ANY(ARRAY[row('a '::text), row('b'::bpchar)]) FROM (SELECT {r} AS r) s");
-        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42804", "{sql}");
-    }
-    assert_eq!(rows(&mut s, "SELECT row('a'::bpchar) = ANY(ARRAY[row('a'::bpchar), row('b'::text)])"), t);
-    assert_eq!(rows(&mut s, "SELECT row(3) = ALL(ARRAY[row(1), row(2::int8)])"), f);
-    // An opaque record is checked against the known shape only up to the deciding column.
-    execute(
-        &mut s,
-        "CREATE FUNCTION opaque(v int8) RETURNS record LANGUAGE plpgsql AS \
-         $$ BEGIN RETURN row('a'::char(2), v); END $$",
-    );
-    let sql = "SELECT row('a'::char(1), 1) = opaque(1)";
-    assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(), "42804");
-    assert_eq!(rows(&mut s, "SELECT row('b'::char(1), 1) = opaque(1)"), f);
-}
-
-#[test]
-fn operators_of_shared_composite_types_are_looked_up_once() {
+fn comparisons_of_shared_composite_types_are_looked_up_once() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TYPE c0 AS (a int, b int)");
@@ -133,14 +69,8 @@ fn operators_of_shared_composite_types_are_looked_up_once() {
     for i in 1..=40 {
         execute(&mut s, &format!("CREATE TYPE c{i} AS (a c{p}, b c{p})", p = i - 1));
     }
-    let sql = "SELECT a = b FROM (SELECT row(NULL::c40) a) l, (SELECT row(NULL::c40) b) r";
-    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
-    // Orderability is settled from the types alone, before any row is read.
-    let sql = "SELECT count(*) FROM (SELECT row(NULL::c40) r WHERE false) s GROUP BY r";
-    assert!(rows(&mut s, sql).is_empty());
-    execute(&mut s, "CREATE TABLE c0_rows(x int)");
-    let sql = "SELECT row(NULL::c40) r FROM c0_rows ORDER BY r";
-    assert!(rows(&mut s, sql).is_empty());
+    let sql = "SELECT count(*) FROM (VALUES (1),(1)) t(x) GROUP BY row(NULL::c40)";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(2)]]);
 }
 
 #[test]

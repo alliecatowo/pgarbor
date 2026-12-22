@@ -696,15 +696,14 @@ fn analyze_recursive_union(
     scratch_set_num(b, KEY_DEF_POS, def_pos.map(|p| p as usize));
     scratch_set_num(b, KEY_SELFREF_POS, None);
     let rq = sub_query(&cte.query, right);
-    let rt = loop {
-        set_state(b, i, true, true, nr.output.clone())?;
-        let rt = select::bind_subselect(b, &rq, &[])?;
-        if !drop_unstable_shapes(&mut nr.output, &rt.output) {
-            break rt;
-        }
-        // The self reference was bound with a shape that later rows need not have.
+    set_state(b, i, true, true, nr.output.clone())?;
+    let mut rt = select::bind_subselect(b, &rq, &[])?;
+    if drop_unstable_shapes(&mut nr.output, &rt.output) {
+        // The self reference was bound with shapes that later rows need not have.
         b.notices.truncate(rec_notices_mark);
-    };
+        set_state(b, i, true, true, nr.output.clone())?;
+        rt = select::bind_subselect(b, &rq, &[])?;
+    }
     let selfrefs = self_ref_count(b, i)?;
     let self_pos = scratch_num(b, KEY_SELFREF_POS).map(|p| p as u32);
     scratch_restore(b, KEY_DEF_POS, saved.0);
@@ -726,17 +725,18 @@ fn analyze_recursive_union(
 }
 
 /// A record column of a recursive item keeps the shape of the non-recursive term only if the
-/// recursive term produces that very shape; otherwise rows of both shapes share the column, which
-/// then has none. Returns whether a column lost its shape, which the self reference must then see.
+/// recursive term produces that very shape. Otherwise rows of several shapes share the column, and
+/// the recursive term can copy them into other columns, so every record column loses its shape.
+/// Returns whether that happened, which the self reference must then see.
 fn drop_unstable_shapes(columns: &mut [OutputColumn], recursive: &[OutputColumn]) -> bool {
-    let mut dropped = false;
-    for (col, rec) in columns.iter_mut().zip(recursive) {
-        if col.ty.oid == oids::RECORD && col.ty.typmod >= 0 && rec.ty.oid == oids::RECORD && rec.ty != col.ty {
+    let shaped = |ty: TypeId| ty.oid == oids::RECORD && ty.typmod >= 0;
+    let unstable = columns.iter().zip(recursive).any(|(col, rec)| shaped(col.ty) && rec.ty != col.ty);
+    if unstable {
+        for col in columns.iter_mut().filter(|col| shaped(col.ty)) {
             col.ty = TypeId::RECORD;
-            dropped = true;
         }
     }
-    dropped
+    unstable
 }
 
 /// Post-bind check of the bound recursive term for the contexts that are not visible while

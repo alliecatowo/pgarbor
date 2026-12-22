@@ -31,10 +31,6 @@
 //! `src/common/hashfn.c` (`hash_bytes`, `hash_bytes_uint32`, extended 64-bit variants) exactly.
 //! Oracle fixtures: `hashint4(1)` = -1905060026, `hashint8(1)` = -1905060026, `hashtext('abc')` =
 //! -785388649, `hashint4extended(1, 0)` = -3670598878359251130, `hashfloat8(0.0)` = `hashfloat8(-0.0)` = 0.
-use std::sync::Arc;
-
-use crate::anon_record;
-use crate::names;
 use crate::array::Array;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
@@ -46,7 +42,6 @@ use crate::oids;
 use crate::registry;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::hash::Hasher;
 
 // ---------------------------------------------------------------------------------------------
@@ -83,7 +78,6 @@ enum Kind {
     Composite(Oid),
     /// Anonymous `record`: field types are inferred from the runtime values.
     Record,
-    Anonymous(Arc<[TypeId]>),
     Unsupported(String),
 }
 
@@ -110,18 +104,9 @@ impl Kind {
             Kind::Oid => "Oid",
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
-            Kind::Composite(_) | Kind::Record | Kind::Anonymous(_) => "Record",
+            Kind::Composite(_) | Kind::Record => "Record",
             Kind::Unsupported(_) => "unsupported",
         }
-    }
-}
-
-/// [`classify`], knowing the field types of an anonymous record when its typmod names them.
-fn classify_type(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
-    anon_record::check_shape(ty)?;
-    match anon_record::comparable_field_types(env, ty) {
-        Some(fields) => Ok(Kind::Anonymous(fields)),
-        None => classify(env, ty.oid),
     }
 }
 
@@ -212,21 +197,6 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Char(_) => Kind::Char,
         Datum::Record(_) => Kind::Record,
     })
-}
-
-/// SQL type name suggested by a runtime value, for records whose column types are not declared.
-fn value_type_name(d: &Datum) -> &'static str {
-    match d {
-        Datum::Int2(_) => "smallint",
-        Datum::Int4(_) => "integer",
-        Datum::Int8(_) => "bigint",
-        Datum::Float4(_) => "real",
-        Datum::Float8(_) => "double precision",
-        Datum::Numeric(_) => "numeric",
-        Datum::Text(_) => "text",
-        Datum::Bool(_) => "boolean",
-        _ => d.variant_name(),
-    }
 }
 
 fn json_err(eq: bool) -> PgError {
@@ -386,55 +356,6 @@ fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result
     Ok(out)
 }
 
-/// 42804 when two non-NULL values in record column `i` (from 0) are of different types.
-fn check_alike(a: &Datum, b: &Datum, i: usize) -> Result<()> {
-    if a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b) {
-        return Ok(());
-    }
-    Err(PgError::new(
-        SqlState::DATATYPE_MISMATCH,
-        format!(
-            "cannot compare dissimilar column types {} and {} at record column {}",
-            value_type_name(a),
-            value_type_name(b),
-            i + 1
-        ),
-    ))
-}
-
-/// PG `record_cmp` / `record_eq` look up a column's operator before looking at its values, so a NULL
-/// column of a type without one is still 42883.
-pub(crate) fn require_field_operator(env: &dyn TypeEnv, oid: Oid, eq: bool) -> Result<()> {
-    if has_operator(env, oid, eq, &mut HashSet::new()) {
-        return Ok(());
-    }
-    let what = if eq { "an equality operator" } else { "a comparison function" };
-    Err(PgError::new(
-        SqlState::UNDEFINED_FUNCTION,
-        format!("could not identify {what} for type {}", names::display_name(env, oid)),
-    ))
-}
-
-/// Whether PG has a default equality (`eq`) or btree comparison for values of type `oid`.
-/// `seen` holds the composite types already looked into: many columns can share one, and a missing
-/// operator ends the whole lookup, so none needs a second visit.
-fn has_operator(env: &dyn TypeEnv, oid: Oid, eq: bool, seen: &mut HashSet<Oid>) -> bool {
-    match oid {
-        oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
-        | oids::CIRCLE => false,
-        // Hashable only.
-        oids::XID | oids::CID => eq,
-        _ => match env.type_info(oid) {
-            Some(info) if info.is_domain() && info.basetype != oid => has_operator(env, info.basetype, eq, seen),
-            Some(info) if info.is_array() => has_operator(env, info.elem, eq, seen),
-            Some(info) if info.is_composite() && seen.insert(oid) => env.composite_fields(oid).is_none_or(|fields| {
-                fields.iter().filter(|f| !f.dropped).all(|f| has_operator(env, f.type_id.oid, eq, seen))
-            }),
-            _ => true,
-        },
-    }
-}
-
 fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
@@ -451,35 +372,16 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         }
         return Ok(Ordering::Equal);
     }
-    if let Kind::Anonymous(types) = kind {
-        if types.len() != x.len() || types.len() != y.len() {
-            return Err(anon_record::field_count_mismatch());
-        }
-        for (i, ((ty, a), b)) in types.iter().zip(x).zip(y).enumerate() {
-            require_field_operator(env, ty.oid, eq)?;
-            if a.is_null() && b.is_null() {
-                continue;
-            }
-            // A value from a record of undeclared types can still disagree with the shape.
-            check_alike(a, b, i)?;
-            let o = cmp_nullable(env, &classify_type(env, *ty)?, a, b, eq)?;
-            if o != Ordering::Equal {
-                return Ok(o);
-            }
-        }
-        return Ok(Ordering::Equal);
-    }
     if x.len() != y.len() {
         return Err(PgError::new(
             SqlState::DATATYPE_MISMATCH,
             "cannot compare record types with different numbers of columns",
         ));
     }
-    for (i, (a, b)) in x.iter().zip(y.iter()).enumerate() {
+    for (a, b) in x.iter().zip(y.iter()) {
         if a.is_null() && b.is_null() {
             continue;
         }
-        check_alike(a, b, i)?;
         let k = infer_kind(env, if a.is_null() { b } else { a })?;
         let o = cmp_nullable(env, &k, a, b, eq)?;
         if o != Ordering::Equal {
@@ -498,7 +400,7 @@ pub fn cmp_datums(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result
         (false, true) => return Ok(Ordering::Less),
         (false, false) => {}
     }
-    let kind = classify_type(env, ty)?;
+    let kind = classify(env, ty.oid)?;
     cmp_kind(env, &kind, a, b, false)
 }
 
@@ -523,7 +425,7 @@ pub fn sql_eq(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result<Opt
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
-    let kind = classify_type(env, ty)?;
+    let kind = classify(env, ty.oid)?;
     Ok(Some(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal))
 }
 
@@ -535,7 +437,7 @@ pub fn not_distinct(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Resu
         (true, false) | (false, true) => return Ok(false),
         (false, false) => {}
     }
-    let kind = classify_type(env, ty)?;
+    let kind = classify(env, ty.oid)?;
     Ok(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal)
 }
 
@@ -688,19 +590,6 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
                     hash_nullable(env, &k, v, state)?;
                 }
             }
-            Kind::Anonymous(types) => {
-                if types.len() != vals.len() {
-                    return Err(anon_record::field_count_mismatch());
-                }
-                state.write_usize(vals.len());
-                for (ty, v) in types.iter().zip(vals) {
-                    if v.is_null() {
-                        state.write_u8(0);
-                    } else {
-                        hash_nullable(env, &classify_type(env, *ty)?, v, state)?;
-                    }
-                }
-            }
             Kind::Record => {
                 state.write_usize(vals.len());
                 for v in vals {
@@ -725,36 +614,22 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
         state.write_u8(0);
         return Ok(());
     }
-    let kind = classify_type(env, ty)?;
+    let kind = classify(env, ty.oid)?;
     state.write_u8(1);
     hash_kind(env, &kind, d, state)
 }
 
 fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
-    orderable_once(env, kind, &mut HashSet::new())
-}
-
-/// `seen` holds the column types already looked into: many columns can share one record or composite
-/// type, and an unorderable column ends the whole walk, so none needs a second visit.
-fn orderable_once(env: &dyn TypeEnv, kind: &Kind, seen: &mut HashSet<TypeId>) -> Result<bool> {
     Ok(match kind {
         Kind::Json | Kind::Unsupported(_) => false,
-        Kind::Array(k) => orderable_once(env, k, seen)?,
-        Kind::Anonymous(fields) => {
-            for &ty in fields.iter() {
-                if seen.insert(ty) && !orderable_once(env, &classify_type(env, ty)?, seen)? {
-                    return Ok(false);
-                }
-            }
-            true
-        }
+        Kind::Array(k) => kind_orderable(env, k)?,
         Kind::Composite(oid) => {
             let fields = env
                 .composite_fields(*oid)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
             for f in fields.iter().filter(|f| !f.dropped) {
-                let oid = f.type_id.oid;
-                if seen.insert(TypeId::of(oid)) && !orderable_once(env, &classify(env, oid)?, seen)? {
+                let k = classify(env, f.type_id.oid)?;
+                if !kind_orderable(env, &k)? {
                     return Ok(false);
                 }
             }
@@ -767,7 +642,7 @@ fn orderable_once(env: &dyn TypeEnv, kind: &Kind, seen: &mut HashSet<TypeId>) ->
 /// True if values of `ty` can be ordered (default btree opclass exists: false for json, xml, point...).
 // CONTRACT
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    let kind = classify_type(env, ty)?;
+    let kind = classify(env, ty.oid)?;
     kind_orderable(env, &kind)
 }
 
@@ -915,28 +790,6 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
-    }
-
-    #[test]
-    fn shaped_record_orderability_checks_nested_fields() {
-        let env = crate::registry::builtin_env();
-        for ty in [TypeId::INT4, TypeId::of(oids::JSON), TypeId::of(oids::JSON_ARRAY)] {
-            let record = anon_record::record_type(crate::registry::builtin_env(), [ty]).unwrap();
-            let nested = anon_record::record_type(crate::registry::builtin_env(), [TypeId::INT4, record]).unwrap();
-            assert_eq!(is_orderable(env, nested).unwrap(), ty == TypeId::INT4);
-        }
-    }
-
-    #[test]
-    fn shaped_record_hash_agrees_with_equality() {
-        let inner = anon_record::record_type(crate::registry::builtin_env(), [TypeId::of(oids::BPCHAR), TypeId::INT4]).unwrap();
-        let ty = anon_record::record_type(crate::registry::builtin_env(), [inner, TypeId::INT4]).unwrap();
-        let record = |text: &str| {
-            Datum::Record(vec![Datum::Record(vec![Datum::text(text), Datum::Null]), Datum::Int4(7)])
-        };
-        let (a, b) = (record("a"), record("a  "));
-        assert!(not_distinct(env(), ty, &a, &b).unwrap());
-        assert_eq!(h(ty, &a), h(ty, &b));
     }
 
     #[test]

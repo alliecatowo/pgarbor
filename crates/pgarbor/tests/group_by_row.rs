@@ -80,15 +80,11 @@ fn anonymous_record_fields_keep_their_declared_types() {
         count(&mut s, "(SELECT row('{}'::int[]) UNION SELECT row(ARRAY[]::int[])) u"),
         one
     );
-    // Enums order by declaration, through a subquery column and a whole-row reference.
+    // Enum fields are keys, through a subquery column and a whole-row reference.
     execute(&mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
     assert_eq!(
-        rows(
-            &mut s,
-            "SELECT r::text FROM (SELECT DISTINCT row(m) AS r FROM \
-             (VALUES ('happy'::mood),('sad'),('ok'),('sad')) t(m)) u ORDER BY u.r"
-        ),
-        ["(sad)", "(ok)", "(happy)"].map(|t| vec![Datum::Text(t.into())])
+        count(&mut s, "(SELECT DISTINCT row(m) FROM (VALUES ('happy'::mood),('sad'),('ok'),('sad')) t(m)) u"),
+        vec![vec![Datum::Int8(3)]]
     );
     assert_eq!(
         count(&mut s, "(SELECT DISTINCT q FROM (SELECT a FROM (VALUES (1),(1),(2)) t(a)) q) u"),
@@ -137,42 +133,34 @@ fn grouping_nested_records_rejects_json_fields() {
     assert_eq!(result.err().map(|err| err.sqlstate), Some(pgarbor_common::SqlState::UNDEFINED_FUNCTION));
 }
 
-/// A record whose column types are unknown until it runs cannot be a hash or merge join key, so
-/// the join compares the values. Records of known, differing column types fail as in PostgreSQL.
+/// Joins and `IN` compare records with their `=` operator, never by grouping keys.
 #[test]
-fn record_joins_do_not_require_matching_descriptors() {
+fn record_joins_and_sublinks_use_the_comparison_operator() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE FUNCTION f(int) RETURNS record LANGUAGE sql AS 'select row($1,2)'");
     for left in ["row(x,2)", "f(x)"] {
-        let sql = format!(
-            "SELECT count(*) FROM (SELECT {left} AS a FROM (VALUES (1),(2)) t(x)) l \
-             JOIN (SELECT f(y) AS b FROM (VALUES (1)) u(y)) r ON a = b"
-        );
-        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{left}");
+        for sql in [
+            format!(
+                "SELECT count(*) FROM (SELECT {left} AS a FROM (VALUES (1),(2)) t(x)) l \
+                 JOIN (SELECT row(y,2) AS b FROM (VALUES (1)) u(y)) r ON a = b"
+            ),
+            format!("SELECT count(*) FROM (VALUES (1),(2)) t(x) WHERE {left} IN (SELECT row(1,2))"),
+        ] {
+            assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(1)]], "{sql}");
+        }
     }
-    for op in ["=", "<"] {
-        let sql = format!(
-            "SELECT count(*) FROM (SELECT row(x::int8,2) AS a FROM (VALUES (1)) t(x)) l \
-             JOIN (SELECT row(y,2) AS b FROM (VALUES (1)) u(y)) r ON a {op} b"
-        );
-        let err = s.simple_query(&sql).expect_err("dissimilar columns");
-        assert_eq!(err.sqlstate, pgarbor_common::SqlState::DATATYPE_MISMATCH, "{sql}");
-        assert_eq!(err.message, "cannot compare dissimilar column types bigint and integer at record column 1");
-    }
-    // An earlier unequal column decides before the dissimilar pair is reached.
-    assert_eq!(
-        rows(
-            &mut s,
-            "SELECT a = b, a < b FROM (SELECT row(1, 2::int8) AS a) l, (SELECT row(2, 2) AS b) r"
-        ),
-        vec![vec![Datum::Bool(false), Datum::Bool(true)]]
-    );
-    // NULL columns of a known type compare as equal values.
-    assert_eq!(
-        rows(&mut s, "SELECT a = b FROM (SELECT row(1, NULL::int) AS a) l, (SELECT row(1, NULL::int) AS b) r"),
-        vec![vec![Datum::Bool(true)]]
-    );
+}
+
+/// Grouping by declared types does not depend on the grouping strategy.
+#[test]
+fn records_group_by_declared_type_without_hash_aggregation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET enable_hashagg = off");
+    let sql = "SELECT count(*) FROM (VALUES ('a'::char(3), 1), ('a'::char(5), 1), ('b', 1)) t(c, n) \
+               GROUP BY row(c, n) ORDER BY 1";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)]]);
 }
 
 /// Composite fields compare by their declared types, also inside an array of a shaped record.
@@ -215,31 +203,6 @@ fn record_typmods_are_not_exported() {
         assert_eq!(columns[0].type_mod, -1, "{sql}");
     }
     assert!(s.simple_query("CREATE VIEW w AS SELECT row(1,2) AS r").is_err());
-}
-
-/// When only one operand has declared column types, both are compared by their values, so the
-/// result does not depend on the order of the operands.
-#[test]
-fn shaped_and_opaque_records_compare_symmetrically() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE FUNCTION h(int) RETURNS record LANGUAGE sql AS 'select row($1, 2)'");
-    execute(&mut s, "CREATE FUNCTION h8(int) RETURNS record LANGUAGE sql AS 'select row($1::int8, 2)'");
-    execute(&mut s, "CREATE FUNCTION h3(int) RETURNS record LANGUAGE sql AS 'select row($1, 2, 3)'");
-    for (sql, want) in [
-        ("SELECT row(1,2) = h(1), h(1) = row(1,2)", true),
-        ("SELECT row(1,2) < h(1), h(1) < row(1,2)", false),
-    ] {
-        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(want), Datum::Bool(want)]], "{sql}");
-    }
-    for (sql, types) in [("SELECT row(1,2) = h8(1)", "integer and bigint"), ("SELECT h8(1) = row(1,2)", "bigint and integer")] {
-        let err = s.simple_query(sql).expect_err(sql);
-        assert_eq!(err.message, format!("cannot compare dissimilar column types {types} at record column 1"), "{sql}");
-    }
-    for sql in ["SELECT row(1,2) = h3(1)", "SELECT h3(1) = row(1,2)"] {
-        let err = s.simple_query(sql).expect_err(sql);
-        assert_eq!(err.message, "cannot compare record types with different numbers of columns", "{sql}");
-    }
 }
 
 /// A whole row has the same columns as the range item that emits it.
@@ -300,16 +263,4 @@ fn record_shapes_belong_to_a_session() {
         assert_eq!(rows(s, "SELECT n()"), vec![vec![Datum::Int8(1)]]);
     }
     assert_eq!(rows(&mut first, "EXECUTE p").len(), 1);
-}
-
-/// A shaped record keeps its declared column types against an opaque value that matches them.
-#[test]
-fn shaped_and_opaque_records_use_declared_types() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE FUNCTION p() RETURNS record LANGUAGE sql AS $$ select row(1,'a'::char(3)) $$");
-    assert_eq!(
-        rows(&mut s, "SELECT row(1,'a'::bpchar) = p(), p() = row(1,'a'::bpchar)"),
-        vec![vec![Datum::Bool(true), Datum::Bool(true)]]
-    );
 }

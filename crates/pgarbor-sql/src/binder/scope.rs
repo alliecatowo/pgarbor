@@ -730,6 +730,7 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = whole_row_type(b, entry, pos)?;
         let (expr, origin) = match &entry.kind {
+            // The key encoder checks this shape's width against the value it is given.
             _ if ty == TypeId::RECORD => {
                 let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
                 (BoundExpr::column(0, rt, 0, ty), None)

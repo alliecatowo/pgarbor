@@ -49,14 +49,15 @@
 //! - other unsupported types → 0A000 (`PgError::unimplemented("TYP-50", ...)`).
 use crate::anon_record;
 use crate::array::Array;
-use crate::compare;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
+use crate::names;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::{oids, registry};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use std::collections::HashSet;
 
 /// Encoding of one key column.
 // CONTRACT
@@ -122,8 +123,11 @@ fn encode_typed_value(
     anon_record::check_shape(col.ty)?;
     let tag_pos = out.len();
     out.push(TAG_VALUE);
+    // A descriptor of another width does not describe this value, which then has none.
     let body = match (anon_record::comparable_field_types(env, col.ty), value) {
-        (Some(types), Datum::Record(fields)) => put_anonymous_record(env, &types, fields, out),
+        (Some(types), Datum::Record(fields)) if types.len() == fields.len() => {
+            put_anonymous_record(env, &types, fields, out)
+        }
         _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };
     if let Err(e) = body {
@@ -139,15 +143,42 @@ fn encode_typed_value(
 }
 
 fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], out: &mut Vec<u8>) -> Result<()> {
-    if types.len() != fields.len() {
-        return Err(anon_record::field_count_mismatch());
-    }
     for (ty, v) in types.iter().zip(fields) {
         // A NULL never reaches its type's encoder, but PG still needs a comparison for the column.
-        compare::require_field_operator(env, ty.oid, false)?;
+        require_comparison(env, ty.oid)?;
         encode_typed_value(env, &KeyColumn::asc(*ty), v, true, out)?;
     }
     Ok(())
+}
+
+/// PG `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
+/// a type without one is still 42883.
+fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
+    if has_comparison(env, oid, &mut HashSet::new()) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::UNDEFINED_FUNCTION,
+        format!("could not identify a comparison function for type {}", names::display_name(env, oid)),
+    ))
+}
+
+/// Whether PG has a default btree comparison for values of type `oid`. `seen` holds the composite
+/// types already looked into: many columns can share one, and a missing comparison ends the whole
+/// lookup, so none needs a second visit.
+fn has_comparison(env: &dyn TypeEnv, oid: Oid, seen: &mut HashSet<Oid>) -> bool {
+    match oid {
+        oids::JSON | oids::XML | oids::POINT | oids::LINE | oids::LSEG | oids::BOX | oids::PATH | oids::POLYGON
+        | oids::CIRCLE | oids::XID | oids::CID => false,
+        _ => match env.type_info(oid) {
+            Some(info) if info.is_domain() && info.basetype != oid => has_comparison(env, info.basetype, seen),
+            Some(info) if info.is_array() => has_comparison(env, info.elem, seen),
+            Some(info) if info.is_composite() && seen.insert(oid) => env.composite_fields(oid).is_none_or(|fields| {
+                fields.iter().filter(|f| !f.dropped).all(|f| has_comparison(env, f.type_id.oid, seen))
+            }),
+            _ => true,
+        },
+    }
 }
 
 const TAG_NULL_FIRST: u8 = 0x00;
@@ -549,6 +580,15 @@ mod tests {
             encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
         };
         assert_eq!(key("x "), key("x"));
+    }
+
+    #[test]
+    fn record_of_another_width_than_its_descriptor_has_no_shape() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
+        for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1); 3]] {
+            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut Vec::new()).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Static field types of anonymous `record` values.
+//! Static field types of anonymous `record` values, used only to build grouping and deduplication
+//! keys (`keycodec`). Comparison operators do not read them.
 //!
 //! A typmod names a descriptor interned in a [`RecordShapes`] registry, one per session as in PG
 //! (`TypeEnv::record_shapes`). IDs are never recycled while the registry lives, because a prepared
@@ -148,8 +149,8 @@ pub fn comparable_field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[Type
     field_types(env, ty).filter(|_| !has_unknown(env, ty))
 }
 
-/// 54000 for a record type whose shape could not be registered: its values must not be compared or
-/// keyed as if their column types had never been declared.
+/// 54000 for a record type whose shape could not be registered: its values must not be keyed as
+/// if their column types had never been declared.
 pub fn check_shape(ty: TypeId) -> Result<()> {
     if ty.oid == oids::RECORD && ty.typmod == OVERFLOW_TYPMOD {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct record types"));
@@ -164,15 +165,6 @@ pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
         oids::RECORD => env.record_shapes().flags(ty).is_some_and(|(_, keyed)| keyed),
         oids::RECORD_ARRAY | oids::UNKNOWN => false,
         _ => true,
-    }
-}
-
-/// The type of one element of an `ANY`/`ALL` operand: a `record[]` expression may name the shape its
-/// elements share.
-pub fn element_type(array: TypeId, elem: u32) -> TypeId {
-    match (array.oid, elem) {
-        (oids::RECORD_ARRAY, oids::RECORD) => TypeId::new(elem, array.typmod),
-        _ => TypeId::of(elem),
     }
 }
 
@@ -225,7 +217,6 @@ mod tests {
             unknown = record_type(env, [unknown, unknown]).unwrap();
         }
         assert!(has_key_shape(env, known) && !has_unknown(env, known));
-        assert!(crate::compare::is_orderable(env, known).unwrap());
         assert!(!has_key_shape(env, unknown) && !has_unknown(env, unknown));
     }
 

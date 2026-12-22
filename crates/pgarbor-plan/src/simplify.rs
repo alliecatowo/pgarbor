@@ -40,8 +40,6 @@ use pgarbor_sql::ir::{
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
     ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
-use pgarbor_types::anon_record;
-use pgarbor_types::oids;
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
@@ -318,10 +316,6 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if !a.multidims && items.iter().any(|d| matches!(d, Datum::Array(_))) {
                 return Ok(None);
             }
-            // Records of differing shapes stay expressions: a constant array cannot say which is which.
-            if a.elem_type == oids::RECORD && a.elements.iter().any(|x| Some(x.ty) != a.elements.first().map(|f| f.ty)) {
-                return Ok(None);
-            }
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;
             Ok(Some(Datum::Array(Box::new(arr))))
         }
@@ -459,7 +453,7 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         Some(h) => h,
         None => return Ok(None),
     };
-    let types = [s.left.ty, anon_record::element_type(s.right.ty, arr.elem)];
+    let types = [s.left.ty, TypeId::of(arr.elem)];
     let mut has_null = false;
     for item in &arr.items {
         let r = invoke(ctx, &h, &[lv.clone(), item.clone()], &types, TypeId::BOOL)?;

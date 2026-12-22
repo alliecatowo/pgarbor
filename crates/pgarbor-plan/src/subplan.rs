@@ -45,7 +45,6 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::is_orderable;
-use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
@@ -115,9 +114,7 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
 }
 
 /// `ANY`/`IN` may use a hash set when the sub-plan is uncorrelated, every operator is `=`, and the
-/// tested values have the same type as the sub-plan output and an orderable (hashable) type. A record
-/// must also have the very shape of the output, with all field types known: otherwise only the
-/// per-row operator compares (or rejects) the two sides as PG does.
+/// tested values have the same type as the sub-plan output and an orderable (hashable) type.
 fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &PlanNode) -> Result<bool> {
     let test = match test {
         Some(t) => t,
@@ -134,10 +131,8 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        if left.ty.oid != col.ty.oid || (left.ty.oid == oids::RECORD && left.ty != col.ty) {
-            return Ok(false);
-        }
-        if !has_key_shape(st.ctx.env, left.ty) {
+        // A hashed set compares key bytes; records are compared by their `=` operator, row by row.
+        if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
             return Ok(false);
         }
         if !is_orderable(st.ctx.env, left.ty)? {

@@ -8,8 +8,7 @@
 //! `Right`/`Full` unmatched output). Hash table: `HashMap<Vec<u8>, Vec<usize>>` from the key bytes to
 //! indexes into `Vec<InnerEntry{row, matched: bool}>`, where the key bytes are
 //! `keycodec::encode_key_vec(env, [KeyColumn::asc(ty_i)], key values)` (equal SQL values <=> equal
-//! bytes by the keycodec contract, so no separate hash/eq callbacks are needed; the planner uses a
-//! record key only when its column types are known). `outer_keys[i].ty`
+//! bytes by the keycodec contract, so no separate hash/eq callbacks are needed). `outer_keys[i].ty`
 //! and `inner_keys[i].ty` must be identical (the planner inserts casts); if not, XX000
 //! `hash join key types differ`.
 //!

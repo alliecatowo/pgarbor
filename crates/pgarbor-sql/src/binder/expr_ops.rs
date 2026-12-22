@@ -909,14 +909,13 @@ fn bind_in_items(
                     elements.push(coerce_operand(b, it, resolved.right)?);
                 }
             }
-            let ty = shaped_array_type(TypeId::of(arr), &elements);
             let array = BoundExpr::new(
                 ExprKind::Array(Box::new(ArrayExpr {
                     elements,
                     elem_type: resolved.right,
                     multidims: false,
                 })),
-                ty,
+                TypeId::of(arr),
             );
             let sao = BoundExpr::new(
                 ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
@@ -1081,10 +1080,6 @@ pub fn bind_any_all_array(
             .ok_or_else(|| PgError::internal("binder: operator right type has no array type"))?;
         coerce_operand(b, BoundArg::new(r_expr, rpos), arr)?
     };
-    let mut right_expr = right_expr;
-    if let ExprKind::Array(a) = &right_expr.kind {
-        right_expr.ty = shaped_array_type(right_expr.ty, &a.elements);
-    }
     Ok(BoundExpr::new(
         ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
             op,
@@ -1227,17 +1222,6 @@ pub fn bind_at_time_zone(
     let zone = bind_operand(b, time_zone, ec)?;
     let ts = bind_operand(b, timestamp, ec)?;
     expr_func::call_function_by_name(b, "timezone", vec![zone, ts], pos, ec)
-}
-
-/// `record[]` carrying the shape every element of a constructor shares, so that `ANY`/`ALL` compares
-/// the elements by their declared column types.
-fn shaped_array_type(array: TypeId, elements: &[BoundExpr]) -> TypeId {
-    match elements.first() {
-        Some(first) if first.ty.oid == oids::RECORD && elements.iter().all(|e| e.ty == first.ty) => {
-            TypeId::new(array.oid, first.ty.typmod)
-        }
-        _ => array,
-    }
 }
 
 #[cfg(test)]

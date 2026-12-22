@@ -47,9 +47,8 @@
 //! 5. `Plan` estimates via `cost::join_rows` etc.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
-use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::compare::is_orderable;
-use pgarbor_types::TypeId;
+use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -295,9 +294,9 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     if a.ty != b.ty || !is_orderable(st.ctx.env, a.ty)? || !is_orderable(st.ctx.env, b.ty)? {
         return Ok(None);
     }
-    // Hash and merge joins compare key bytes. A record of unknown column types has none, so it
-    // is left to the `=` operator in a nested loop.
-    if !has_key_shape(st.ctx.env, a.ty) {
+    // Hash and merge joins compare key bytes, which follow a record's declared column types. A
+    // join compares records with their `=` operator instead, in a nested loop.
+    if a.ty.oid == oids::RECORD {
         return Ok(None);
     }
     if is_volatile(a) || is_volatile(b) {

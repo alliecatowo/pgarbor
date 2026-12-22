@@ -34,7 +34,6 @@
 //!   VALUES bodies have no single target list to rewrite, so that case is 0A000.
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry::{array_type_of, is_array_type};
 use pgarbor_types::{oids, TypeEnv, TypeId};
@@ -107,7 +106,6 @@ pub fn bind_row_operand_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Resu
     let whole = sub_link_expr(SubLinkKind::Row, None, Vec::new(), sub, TypeId::of(oids::RECORD));
     let mut args: Vec<BoundExpr> = Vec::with_capacity(width);
     let mut names: Vec<String> = Vec::with_capacity(width);
-    let row_type = record_type(b.env, tys.iter().copied())?;
     for (i, ty) in tys.into_iter().enumerate() {
         let number = i16::try_from(i + 1).map_err(|_| PgError::internal("sub-select row has too many columns"))?;
         let name = format!("f{}", i + 1);
@@ -115,7 +113,7 @@ pub fn bind_row_operand_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Resu
         args.push(BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), ty));
         names.push(name);
     }
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), row_type))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
 }
 
 /// `Expr::InSubquery { expr, subquery, negated }`.

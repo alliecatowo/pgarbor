@@ -35,6 +35,7 @@
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, SortExpr};
+use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
@@ -226,7 +227,10 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
                 return Err(no_equality_error(env, g.ty));
             }
         }
-        if a.grouping_sets.is_some() {
+        // Streaming grouping delimits groups with the comparison operators, which ignore a record's
+        // declared column types; hashing keys such a record by them.
+        let shaped_record = a.group_exprs.iter().any(|g| g.ty.oid == oids::RECORD && has_key_shape(env, g.ty));
+        if a.grouping_sets.is_some() || shaped_record {
             // Grouping sets are always hashed (one pass per set over the hashed input).
             (AggStrategy::Hashed, child, Vec::new())
         } else if ordering_covers(&child.ordering, &a.group_exprs) {
