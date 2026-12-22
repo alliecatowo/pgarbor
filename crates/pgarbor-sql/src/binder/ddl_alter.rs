@@ -53,6 +53,7 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+use crate::parser::ALTER_CONSTRAINT_MARKER;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
@@ -105,6 +106,24 @@ fn dropped_placeholder(attnum: i16) -> String {
 }
 
 /// Columns that exist on every table but cannot be altered or dropped (PG `SystemAttributeDefinition`).
+/// Decode the item `parser::mark_alter_constraint` wrote.
+fn alter_constraint_cmd(b: &mut Binder, marked: &Ident) -> Result<AlterTableCmd> {
+    let (flags, name) = marked
+        .value
+        .strip_prefix(ALTER_CONSTRAINT_MARKER)
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or_else(|| PgError::internal("malformed ALTER CONSTRAINT marker"))?;
+    let mut flags = flags.chars().map(|c| match c {
+        'y' => Some(true),
+        'n' => Some(false),
+        _ => None,
+    });
+    let mut next = || flags.next().flatten();
+    let (deferrable, initially_deferred, enforced, quoted) = (next(), next(), next(), next());
+    let written = Ident { value: name.to_string(), quote_style: (quoted == Some(true)).then_some('"'), span: marked.span };
+    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced })
+}
+
 fn is_system_column(name: &str) -> bool {
     matches!(
         name,
@@ -369,6 +388,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::AddConstraint { .. } => "ADD CONSTRAINT",
         AlterTableOperation::DropConstraint { .. } => "DROP CONSTRAINT",
         AlterTableOperation::RenameConstraint { .. } => "RENAME CONSTRAINT",
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
+            "ALTER CONSTRAINT"
+        }
         AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
         AlterTableOperation::AlterColumn { op, .. } => match op {
             AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN TYPE",
@@ -1518,6 +1540,10 @@ fn bind_op(
             let old = b.ident(old_name);
             let new = b.ident(new_name);
             out.push(AlterTableCmd::RenameConstraint { old, new });
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
+            out.push(alter_constraint_cmd(b, name)?);
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } => {
