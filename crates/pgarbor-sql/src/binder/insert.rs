@@ -333,9 +333,9 @@ fn bind_values_source(
     let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
     let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
     let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
-    for &attnum in &attnums {
+    for (attnum, pos) in used.iter().copied() {
         let col = col_of(target, attnum)?;
-        targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty });
+        targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, pos });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(bound.rows.len());
