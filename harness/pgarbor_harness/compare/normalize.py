@@ -189,49 +189,32 @@ def _user_oids(t: Transcript) -> None:
 #: database is always "postgres". Masked only where the text names a database.
 _CASE_DB_RE = re.compile(
     r'(\b(?:database|DATABASE) "?|\btable ")(?:pgarbor_case_[0-9]+_[0-9a-f]{10}|postgres)\b')
-#: A temporary schema where a message names a schema: after "schema", or qualifying the name of an
-#: object. The same token anywhere else is data.
-_TEMP_SCHEMA_RE = re.compile(
-    r'(\bschema "?(?=pg_(?:toast_)?temp_[0-9]+\b)'
-    r'|\b(?:table|view|function|procedure|type|sequence|relation|index|operator) "?'
-    r'(?=pg_(?:toast_)?temp_[0-9]+\.))'
-    r"pg_(temp|toast_temp)_[0-9]+")
+_TEMP_SCHEMA_RE = re.compile(r"\bpg_(temp|toast_temp)_[0-9]+\b")
 #: "Process 1 waits for ShareLock on transaction 2; blocked by process 3."
 _DEADLOCK_RE = re.compile(
     r"Process [0-9]+ waits for (\w+) on transaction [0-9]+; blocked by process [0-9]+\.")
 _DUPLICATE_KEY_RE = re.compile(r"Key \(([^()]*)\)=\(([^()]*)\) already exists\.")
-#: pg_catalog unique constraints whose key holds the OID of the object's container, and the column.
-_CATALOG_OID_KEYS = {
-    "pg_amop_fam_strat_index": "amopfamily",
-    "pg_amop_opr_fam_index": "amopfamily",
-    "pg_enum_typid_label_index": "enumtypid",
-    "pg_enum_typid_sortorder_index": "enumtypid",
-    "pg_operator_oprname_l_r_n_index": "oprnamespace",
-    "pg_ts_config_map_index": "mapcfg",
-}
-_DECIMAL_RE = re.compile(r"[0-9]+")
+#: System-catalog key columns that hold the OID of the object's container.
+_CATALOG_OID_COLUMNS = frozenset({"amopfamily", "enumtypid", "mapcfg", "oprnamespace"})
 
 
-def _mask_catalog_key(detail: str, oid_column: str) -> str:
-    """Mask the user OID in the key of a duplicate-key detail reported by a system catalog."""
-    def mask(m: re.Match[str]) -> str:
-        columns, values = m.group(1).split(", "), m.group(2).split(", ")
-        if len(columns) != len(values):
-            return m.group(0)
-        masked = ["<oid>" if c == oid_column and _DECIMAL_RE.fullmatch(v) and _is_user_oid(int(v))
-                  else v for c, v in zip(columns, values)]
-        return f"Key ({m.group(1)})=({', '.join(masked)}) already exists."
-    return _DUPLICATE_KEY_RE.sub(mask, detail)
+def _mask_catalog_key(m: re.Match[str]) -> str:
+    columns, values = m.group(1).split(", "), m.group(2).split(", ")
+    if len(columns) != len(values):
+        return m.group(0)
+    masked = ["<oid>" if c in _CATALOG_OID_COLUMNS and v.isdigit() and _is_user_oid(int(v)) else v
+              for c, v in zip(columns, values)]
+    return f"Key ({m.group(1)})=({', '.join(masked)}) already exists."
 
 
 def _redact_volatile(text: Optional[str]) -> Optional[str]:
     if text is None:
         return None
     text = _CASE_DB_RE.sub(lambda m: m.group(1) + "<database>", text)
-    text = _TEMP_SCHEMA_RE.sub(lambda m: f"{m.group(1)}pg_{m.group(2)}_<n>", text)
+    text = _TEMP_SCHEMA_RE.sub(lambda m: f"pg_{m.group(1)}_<n>", text)
     text = _DEADLOCK_RE.sub(
         r"Process <pid> waits for \1 on transaction <xid>; blocked by process <pid>.", text)
-    return text
+    return _DUPLICATE_KEY_RE.sub(_mask_catalog_key, text)
 
 
 def _volatile_identifiers(t: Transcript) -> None:
@@ -239,12 +222,6 @@ def _volatile_identifiers(t: Transcript) -> None:
         for entry in [*step.notices, *(r.error for r in step.results if r.error is not None)]:
             for name in ("message", "detail", "hint", "context"):
                 setattr(entry, name, _redact_volatile(getattr(entry, name)))
-            # Notices carry no schema or constraint; only a catalog's own error identifies itself.
-            if not isinstance(entry, ErrorInfo) or entry.schema_name != "pg_catalog":
-                continue
-            oid_column = _CATALOG_OID_KEYS.get(entry.constraint_name)
-            if oid_column and entry.detail is not None:
-                entry.detail = _mask_catalog_key(entry.detail, oid_column)
 
 
 # ---------------------------------------------------------------------------------------------
