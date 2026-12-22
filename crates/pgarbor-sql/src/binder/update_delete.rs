@@ -8,7 +8,7 @@
 //! 1. Reject MySQL/other options: `or`, `order_by`, `limit`, `output`, multi-table `table` with joins
 //!    (`UPDATE a JOIN b ...` is MySQL: 42601).
 //! 2. `ScopeKind::Update`; target from `table.relation` (`TableFactor::Table { name, alias }`) via
-//!    `target_table::open_row_change_target(.., DmlKind::Update)`.
+//!    `target_table::open_target_table(.., DmlKind::Update, false)`.
 //! 3. `FROM a, b JOIN c ...` (`UpdateTableFromKind::AfterSet`/`BeforeSet`): `from::bind_from_clause`
 //!    items follow the target in the range table; the target is visible to the FROM items only through
 //!    LATERAL? (PG: not at all; sub-selects in FROM cannot reference the target).
@@ -59,7 +59,7 @@ use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
 use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
-use super::target_table::{open_row_change_target, DmlKind};
+use super::target_table::{open_target_table, DmlKind};
 use crate::diag;
 use crate::ir::{
     AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, ExprKind,
@@ -216,8 +216,8 @@ fn current_of_cursor(e: &Expr) -> Option<&Ident> {
 }
 
 fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
-    let (mut target, target_rt) = open_row_change_target(b, name, alias, DmlKind::Update)?;
-    // `open_row_change_target` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
+    let (mut target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
+    // `open_target_table` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
     let from = match &u.from {
         Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_from_clause(b, items)?,
         None => Vec::new(),
@@ -238,10 +238,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| {
-            super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)
-                || super::rule_rewrite::fires_instead_of(b, r, DmlKind::Update)
-        }) {
+        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)) {
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
     } else {
@@ -251,7 +248,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
 }
 
 fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
-    let (target, target_rt) = open_row_change_target(b, name, alias, DmlKind::Delete)?;
+    let (target, target_rt) = open_target_table(b, name, alias, DmlKind::Delete, false)?;
     let using = match &d.using {
         Some(items) => bind_from_clause(b, items)?,
         None => Vec::new(),
@@ -269,10 +266,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(del.target.oid).is_some_and(|r| {
-            super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)
-                || super::rule_rewrite::fires_instead_of(b, r, DmlKind::Delete)
-        }) {
+        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)) {
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
     } else {

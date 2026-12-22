@@ -99,8 +99,6 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
             *pseudo = Some(which);
             *oid
         }
-        // A view whose rows go to INSTEAD OF triggers is scanned as its query.
-        RangeKind::Subquery { .. } if item.view.is_none() => 0,
         _ => return Err(missing()),
     };
     entry.alias = alias.clone();
