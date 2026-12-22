@@ -49,6 +49,7 @@ use pgarbor_branches::{
     directory, ops, BranchManager, BranchRecord, BranchRef, CreateOptions, CreateSource, DeleteOptions, OpCtx,
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
+use crate::rowmarks::RowMarks;
 use pgarbor_common::{BranchId, KvWrite, Oid, Result, TxnId};
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,7 +62,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// First transaction id handed out (PG FirstNormalTransactionId = 3; we start at 3 too so
-/// `txid_current()` values look familiar). Not persisted (ARCHITECTURE §2).
+/// `txid_current()` values look familiar). An existing file continues after the ids its rows carry
+/// (amendment pgarbor-common-row-versions).
 pub const FIRST_TXN_ID: u64 = 3;
 
 // CONTRACT
@@ -97,6 +99,7 @@ pub struct Engine {
     pub(crate) sequences: SequenceStore,
     pub(crate) alloc: IdAllocator,
     pub(crate) ssi: SsiTracker,
+    pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
     pub(crate) closed: AtomicBool,
 }
@@ -123,6 +126,7 @@ impl Engine {
             sequences: SequenceStore::new(),
             alloc: IdAllocator::new(),
             ssi: SsiTracker::new(),
+            marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
             closed: AtomicBool::new(false),
         }
@@ -174,7 +178,10 @@ impl Engine {
         };
         let container = Container::open_with(vfs, path, &oopts)?;
         let branches = BranchManager::open(container.clone())?;
-        Ok(Arc::new(Engine::from_parts(container, branches, options.clone())))
+        let next_xid = directory::next_xid(&container.snapshot().directory())?;
+        let mut engine = Engine::from_parts(container, branches, options.clone());
+        engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
+        Ok(Arc::new(engine))
     }
 
     /// Clean shutdown: refuse new sessions (`closed = true`), `sequences.flush_all(self)` (skipped
@@ -213,6 +220,10 @@ impl Engine {
     }
     pub fn ids(&self) -> &IdAllocator {
         &self.alloc
+    }
+    /// Who deleted, replaced or locked stored row versions.
+    pub fn row_marks(&self) -> &RowMarks {
+        &self.marks
     }
     pub fn ssi(&self) -> &SsiTracker {
         &self.ssi
@@ -384,6 +395,7 @@ impl Engine {
     fn forget_branch_caches(&self, seqs: &mut SeqEntries, id: &BranchId) {
         SequenceStore::forget_entries(seqs, id);
         self.alloc.forget_branch(id);
+        self.marks.forget_branch(id);
     }
 
     /// Rename (module docs).

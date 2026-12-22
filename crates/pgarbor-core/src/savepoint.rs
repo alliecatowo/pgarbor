@@ -26,6 +26,7 @@ use crate::txn::Txn;
 use crate::types::SubXactId;
 use crate::error;
 use crate::types::{TxnKind, TxnState};
+use crate::versions::Storages;
 use pgarbor_common::Result;
 
 /// Name of the savepoint entries of internal subtransactions (cannot be written in SQL).
@@ -37,6 +38,8 @@ pub struct Savepoint {
     pub name: String,
     pub mark: OverlayMark,
     pub subxact: SubXactId,
+    /// Tables this transaction gave a new storage before the savepoint ([`crate::versions`]).
+    pub(crate) storages: Storages,
 }
 
 impl Txn {
@@ -49,7 +52,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact) };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -93,6 +96,8 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        let storages = self.savepoints[idx].storages.clone();
+        self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
@@ -117,7 +122,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact) };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -147,6 +152,8 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        let storages = self.savepoints[idx].storages.clone();
+        self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
         self.savepoints.truncate(idx);
