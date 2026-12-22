@@ -123,6 +123,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "int4abs" => op_abs::<O4>,
         "int8abs" => op_abs::<O8>,
         "int4inc" => op_inc,
+        "int8inc" | "int8inc_any" => op_inc8,
+        "int8dec" | "int8dec_any" => op_dec8,
         "int2larger" => op_larger::<O2>,
         "int4larger" => op_larger::<O4>,
         "int8larger" => op_larger::<O8>,
@@ -349,6 +351,16 @@ fn op_abs<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// `int4inc`: x + 1.
 fn op_inc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     fit(int_arg(args, 0)?.checked_add(1), Width::W4)
+}
+
+/// `int8inc` / `int8inc_any`: state + 1 (the second argument of the `_any` form is ignored).
+fn op_inc8(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_add(1), Width::W8)
+}
+
+/// `int8dec` / `int8dec_any`: state - 1.
+fn op_dec8(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    fit(int_arg(args, 0)?.checked_sub(1), Width::W8)
 }
 
 fn op_larger<O: Out>(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
