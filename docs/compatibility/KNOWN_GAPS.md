@@ -6,21 +6,17 @@ establish end-to-end PostgreSQL compatibility.
 
 ## Serializable isolation (CORE-16)
 
-SERIALIZABLE currently uses REPEATABLE READ snapshots and write-conflict checks.
-The SSI tracker in `crates/pgarbor-core/src/ssi.rs` has isolated tests, but normal
-transaction reads and writes do not call `on_read`/`on_write`, and transaction
-commit/rollback/drop do not call `on_finish`. `commit.rs` calls `pre_commit`, but
-an unregistered transaction provides no dependency history to validate. Empty
-commits also bypass that write path. The tracker is therefore not operational
-end-to-end SSI.
+SERIALIZABLE runs serializable snapshot isolation, and READ ONLY DEFERRABLE
+waits for a safe snapshot. Where it differs from PostgreSQL, it mostly differs
+in which transactions receive 40001:
 
-Two transactions can read the same predicate and update different keys, both
-commit, and produce write skew that PostgreSQL SERIALIZABLE would reject with
-40001. READ ONLY DEFERRABLE does not wait for a safe snapshot. Cases depending
-on these guarantees must be reported as unsupported or incompatible, never
-inferred to pass from tracker-only tests. Integration must cover every key/range
-read, writes, empty commits, rollback and drop before this gap can be closed,
-with two-session SQL and engine regressions.
+- Predicate locks are key ranges, not tuples and pages. A scan locks its whole
+  requested range, and past 1024 ranges a transaction's reads collapse into one,
+  so some transactions fail here that PostgreSQL would commit.
+- A READ ONLY transaction that is not DEFERRABLE stays tracked until it ends;
+  PostgreSQL stops tracking it once its snapshot becomes safe.
+- `max_pred_locks_per_*` settings have no effect, predicate locks do not appear
+  in `pg_locks`, and two-phase commit is not covered.
 
 ## Resource limits and unsupported type families
 
