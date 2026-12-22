@@ -57,3 +57,27 @@ fn actions_share_the_rows_of_their_sub_selects() {
     assert_eq!(error.message, "unexpected PARAM_MULTIEXPR ID: 65539");
     s.simple_query("UPDATE t SET (a) = (SELECT 5) WHERE id = 1").unwrap();
 }
+
+/// Every action's sub-select is planned, also one whose row a later action's replaces.
+#[test]
+fn a_replaced_sub_select_still_reports_its_planning_error() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE FOREIGN DATA WRAPPER w",
+        "CREATE SERVER srv FOREIGN DATA WRAPPER w",
+        "CREATE FOREIGN TABLE ft (a int, b int) SERVER srv",
+        "CREATE TABLE t (id int, a int, b int)",
+        "CREATE TABLE s (a int, b int)",
+    ] {
+        s.simple_query(sql).unwrap();
+    }
+    let error = s
+        .simple_query(
+            "MERGE INTO t USING (VALUES (1)) v (id) ON t.id = v.id
+             WHEN MATCHED AND t.a > 0 THEN UPDATE SET (a, b) = (SELECT a, b FROM ft)
+             WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT a, b FROM s)",
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "foreign-data wrapper \"w\" has no handler");
+}
