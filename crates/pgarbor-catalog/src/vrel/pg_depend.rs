@@ -106,7 +106,7 @@ fn merged_descriptions(snapshot: &CatalogSnapshot) -> Vec<(DescriptionKey, &str)
     let persisted = &snapshot.data().descriptions;
     let mut out: Vec<(DescriptionKey, &str)> = Vec::with_capacity(persisted.len() + builtin::BUILTIN_DESCRIPTIONS.len());
     out.extend(persisted.iter().map(|(k, v)| (*k, v.as_str())));
-    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS {
+    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS.iter().chain(builtin::OBJECT_DESCRIPTIONS) {
         let key = DescriptionKey { objoid, classoid, objsubid: 0 };
         if !persisted.contains_key(&key) {
             out.push((key, text));

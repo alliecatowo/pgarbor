@@ -340,6 +340,8 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_statistic_ext" => ObjClass::Statistic.classid(),
         "pg_ts_config" => ObjClass::TsConfig.classid(),
         "pg_ts_dict" => ObjClass::TsDictionary.classid(),
+        "pg_ts_parser" => 3601,
+        "pg_ts_template" => 3764,
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
