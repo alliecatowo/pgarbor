@@ -333,3 +333,19 @@ fn a_unique_check_waits_for_the_writer_that_removes_the_equal_key() {
         }
     }
 }
+
+/// A write calls the comparison function on the new key. Results from PostgreSQL 18.6.
+#[test]
+fn a_write_fails_when_the_comparison_function_rejects_the_key() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION num_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 < $2::int4';
+        CREATE FUNCTION num_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 - $2::int4';
+        CREATE OPERATOR |<| (leftarg = text, rightarg = text, procedure = num_lt);
+        CREATE OPERATOR CLASS num_ops FOR TYPE text USING btree AS OPERATOR 1 |<|, FUNCTION 1 num_cmp(text, text);
+        CREATE TABLE n (v text); CREATE INDEX ON n (v num_ops); INSERT INTO n VALUES (NULL), ('1')");
+    for sql in ["INSERT INTO n VALUES ('x')", "UPDATE n SET v = 'x' WHERE v = '1'"] {
+        assert_eq!(failure(&mut s, sql).0, "22P02", "{sql}");
+    }
+    assert_eq!(column(&mut s, "SELECT v FROM n"), "NULL 1");
+}

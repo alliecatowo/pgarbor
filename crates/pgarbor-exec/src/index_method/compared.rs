@@ -80,9 +80,48 @@ fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[
     }
 }
 
+/// How many entries [`probe`] compares a new key with.
+const PROBES: u32 = 8;
+
+/// Call the comparison function on a new key, so that a key it rejects fails the write, as descending
+/// PostgreSQL's tree does. A unique index compares every entry ([`find_equal`]); another one compares
+/// its first [`PROBES`] that have a leading key.
+fn probe(ex: &mut Executor, idx: &IndexDesc, keys: &[Datum]) -> Result<()> {
+    if (idx.unique && can_conflict(idx, keys)) || keys.first().is_none_or(Datum::is_null) {
+        return Ok(());
+    }
+    let prefix = index_prefix(idx.oid);
+    let upper = prefix_upper_bound(&prefix);
+    let mut last: Option<Vec<u8>> = None;
+    let mut left = PROBES;
+    let mut ticks = 0u32;
+    loop {
+        let lower = last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded);
+        let batch = ex.txn().latest_scan_vec(lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), SCAN_BATCH)?;
+        for (_, value) in &batch {
+            ex.tick(&mut ticks)?;
+            let entry = decode(value)?;
+            if entry.keys.first().is_some_and(|k| !k.is_null()) {
+                compare_keys(ex, idx, keys, &entry.keys)?;
+                left -= 1;
+                if left == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        if batch.len() < SCAN_BATCH {
+            return Ok(());
+        }
+        last = batch.into_iter().last().map(|(k, _)| k);
+    }
+}
+
 pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     match keys_of(ex, idx, row)? {
-        Some(keys) => store(ex, idx, rowid, row, &keys, true),
+        Some(keys) => {
+            probe(ex, idx, &keys)?;
+            store(ex, idx, rowid, row, &keys, true)
+        }
         None => Ok(()),
     }
 }
@@ -96,7 +135,10 @@ pub(super) fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[
 
 pub(super) fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
     match keys_of(ex, idx, new_row)? {
-        Some(keys) => store(ex, idx, rowid, new_row, &keys, false),
+        Some(keys) => {
+            probe(ex, idx, &keys)?;
+            store(ex, idx, rowid, new_row, &keys, false)
+        }
         None => delete(ex, idx, rowid, old_row),
     }
 }
