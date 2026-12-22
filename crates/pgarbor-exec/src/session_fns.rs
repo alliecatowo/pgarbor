@@ -77,6 +77,8 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_last_committed_xact",
     "pg_notify",
     "pg_listening_channels",
+    "pg_event_trigger_table_rewrite_oid",
+    "pg_event_trigger_table_rewrite_reason",
     "pg_notification_queue_usage",
     "pg_cancel_backend",
     "pg_reload_conf",
@@ -523,6 +525,9 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         "pg_listening_channels" => Err(PgError::internal(
             "set-returning function pg_listening_channels called in a scalar position",
         )),
+        "pg_event_trigger_table_rewrite_oid" | "pg_event_trigger_table_rewrite_reason" => {
+            crate::event_trigger::rewrite_info(name)
+        }
         "pg_event_trigger_dropped_objects" | "pg_event_trigger_ddl_commands" => Err(PgError::internal(format!(
             "set-returning function {name} called in a scalar position"
         ))),

@@ -111,3 +111,22 @@ fn inherit_is_a_subcommand_like_any_other() {
     }
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_inherits"), vec![vec![Datum::Int8(1)]]);
 }
+
+#[test]
+fn table_rewrite_triggers_read_the_table_and_reason() {
+    let (_db, mut s) = setup();
+    for sql in [
+        "CREATE TABLE t(a int)",
+        "CREATE TABLE log(rel text, reason int)",
+        "CREATE FUNCTION f() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log SELECT pg_event_trigger_table_rewrite_oid()::regclass::text, pg_event_trigger_table_rewrite_reason(); END $$",
+        "CREATE EVENT TRIGGER e ON table_rewrite EXECUTE FUNCTION f()",
+        "ALTER TABLE t ALTER a TYPE bigint",
+        "ALTER TABLE t ADD b float8 DEFAULT random()",
+    ] {
+        execute(&mut s, sql);
+    }
+    let row = |reason| vec![Datum::Text("t".into()), Datum::Int4(reason)];
+    assert_eq!(rows(&mut s, "SELECT rel, reason FROM log"), vec![row(4), row(2)]);
+    let err = s.query("SELECT pg_event_trigger_table_rewrite_reason()", &[]).expect_err("outside an event");
+    assert_eq!(err.sqlstate.code(), "39P03");
+}

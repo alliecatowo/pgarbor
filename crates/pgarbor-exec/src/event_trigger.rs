@@ -46,6 +46,8 @@ struct Listing {
     commands: Vec<Listed>,
     /// Set when `commands` cannot be listed completely for this command.
     commands_unsupported: bool,
+    /// `table_rewrite`: the table about to be rewritten and PG's `AT_REWRITE_*` reason bits.
+    rewrite: Option<(pgarbor_common::Oid, i32)>,
     /// `sql_drop`: the objects the command dropped, in deletion order.
     dropped: Vec<Listed>,
 }
@@ -269,14 +271,14 @@ pub(crate) fn around(
     if dropped_any {
         fire(cx, "sql_drop", &tag, Listing { dropped, ..Listing::default() })?;
     }
-    fire(cx, "ddl_command_end", &tag, Listing { commands, commands_unsupported, dropped: Vec::new() })?;
+    fire(cx, "ddl_command_end", &tag, Listing { commands, commands_unsupported, ..Listing::default() })?;
     Ok(result)
 }
 
 /// A command is about to rewrite a table.
-pub(crate) fn table_rewrite(cx: &mut ExecContext) -> Result<()> {
+pub(crate) fn table_rewrite(cx: &mut ExecContext, table: pgarbor_common::Oid, reason: i32) -> Result<()> {
     match FRAME.with(|f| f.borrow().as_ref().map(|frame| frame.tag.clone())) {
-        Some(tag) => fire(cx, "table_rewrite", &tag, Listing::default()),
+        Some(tag) => fire(cx, "table_rewrite", &tag, Listing { rewrite: Some((table, reason)), ..Listing::default() }),
         None => Ok(()),
     }
 }
@@ -324,6 +326,16 @@ fn command_row(l: &Listed) -> Datum {
         Datum::Bool(false),
         Datum::Null,
     ])
+}
+
+/// `pg_event_trigger_table_rewrite_oid()` and `_reason()`, only inside a `table_rewrite` function.
+pub(crate) fn rewrite_info(name: &str) -> Result<Datum> {
+    let rewrite = FIRING.with(|f| f.borrow().as_ref().and_then(|(_, listing)| listing.rewrite));
+    let Some((table, reason)) = rewrite else {
+        let msg = format!("{name}() can only be called in a table_rewrite event trigger function");
+        return Err(PgError::new(PROTOCOL_VIOLATED, msg));
+    };
+    Ok(if name == "pg_event_trigger_table_rewrite_oid" { Datum::Oid(table) } else { Datum::Int4(reason) })
 }
 
 /// Rows of a listing function called as `name`; errors outside the event that the function reads.
