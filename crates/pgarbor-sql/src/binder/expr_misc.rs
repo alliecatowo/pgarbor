@@ -328,7 +328,14 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
                 let expr = bind_column_ref(b, ids, root_pos, ec)?;
                 BoundArg::new(expr, root_pos)
             }
-            other => bind_arg(b, other, ec)?,
+            other => {
+                // PG has no node for parentheses: the value is located inside them.
+                let mut inner = other;
+                while let Expr::Nested(e) = inner {
+                    inner = e;
+                }
+                bind_arg(b, inner, ec)?
+            }
         }
     };
 
@@ -679,7 +686,8 @@ fn field_number(i: usize) -> Result<i16> {
 fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg> {
     match field_expr {
         Expr::Identifier(id) => {
-            let pos = b.pos_span(id.span);
+            // PG locates a field selection at the value it selects from.
+            let pos = cur.pos.or_else(|| b.pos_span(id.span));
             let expr = select_field(b, cur.expr, id, pos)?;
             Ok(BoundArg::new(expr, pos))
         }

@@ -102,7 +102,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
             !matches!(arg, FunctionArg::Unnamed(_))
         })) {
-            return Err(at(PgError::unimplemented("SQL-13", "named arguments in aggregate calls"), pos));
+            return Err(at(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments"), pos));
         }
         if args.is_empty() && !is_star_call(f) {
             return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
