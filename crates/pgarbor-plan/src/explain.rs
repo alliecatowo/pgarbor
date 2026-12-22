@@ -119,8 +119,9 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
 
 use crate::context::PlannerState;
+use crate::agg::key_expr;
 use crate::plan::{
-    AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
+    AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, SortKeySpec, TableRef, WindowAggNode,
 };
@@ -319,9 +320,13 @@ struct Scope<'x> {
 struct PropNamer {
     base: PlanColumnNamer,
     windows: Vec<(BoundExpr, String)>,
+    grouping_keys: Vec<String>,
 }
 
 impl ColumnNamer for PropNamer {
+    fn grouping_key(&self, index: usize) -> Option<String> {
+        self.grouping_keys.get(index).cloned()
+    }
     fn window_call(&self, call: &BoundExpr) -> Option<String> {
         self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
     }
@@ -395,8 +400,16 @@ fn render_with_windows(
     sc: Scope<'_>,
     windows: Vec<(BoundExpr, String)>,
 ) -> Result<String> {
+    if e.any(&mut |part| !std::ptr::eq(key_expr(st, part), part)) {
+        let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
+        return render_with_windows(st, &shown, sc, windows);
+    }
     let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
-    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() }, windows };
+    let grouping = e.any(&mut |part| matches!(part.kind, ExprKind::Grouping(_)));
+    let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
+    let grouping_keys = keys.iter().map(|key| render_one(st, key, sc)).collect::<Result<_>>()?;
+    let base = PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() };
+    let namer = PropNamer { base, windows, grouping_keys };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,
@@ -418,7 +431,7 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
 /// parenthesized, because PG reaches it through a child output that is not a `Var`.
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     let text = render_one(st, e, sc)?;
-    Ok(match &e.kind {
+    Ok(match &key_expr(st, e).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_) => text,
         _ => format!("({text})"),
     })
@@ -1004,7 +1017,9 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             let mut windows = Vec::new();
             window_texts(st, node, scope, true, &mut windows)?;
             let mut items = Vec::with_capacity(exprs.len());
-            for e in exprs.iter().filter(|e| !crate::index::is_unread(e)) {
+            // The mask column of grouping sets is no expression of the query.
+            let mask = crate::agg::grouping_mask();
+            for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                 items.push(render_with_windows(st, e, scope, windows.clone())?);
             }
             if !items.is_empty() {
@@ -1170,7 +1185,77 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     named?;
     name_scans(st, root);
+    let mut result = Ok(());
+    each_tree(st, root, &mut |tree| {
+        if result.is_ok() {
+            result = show_shared_subplans(tree, &mut Vec::new());
+        }
+    });
+    result?;
     annotate_all(st, root)
+}
+
+/// A node finds what a lower node computed by the expression as it was written. Where that holds a
+/// sub-select, write the sub-plan into both, so that the node above names the sub-plan too. `known` lists
+/// `(as written, with its sub-plans)` for the nodes below, each with its query level.
+fn show_shared_subplans(node: &mut PlanNode, known: &mut Vec<(u32, BoundExpr, BoundExpr)>) -> Result<()> {
+    let outside = known.len();
+    for child in node.children_mut() {
+        show_shared_subplans(child, known)?;
+    }
+    let level = node.level;
+    let replace = |e: &mut BoundExpr, known: &[(u32, BoundExpr, BoundExpr)]| -> Result<()> {
+        if known.is_empty() || !e.contains_sublink() {
+            return Ok(());
+        }
+        let taken = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = taken.transform_down(&mut |part| {
+            Ok(match known.iter().find(|(at, written, _)| *at == level && *written == part) {
+                Some((_, _, planned)) => (planned.clone(), false),
+                None => (part, true),
+            })
+        })?;
+        Ok(())
+    };
+    let below: Vec<_> = known.split_off(outside);
+    crate::setrefs::for_each_expr_mut(&mut node.kind, &mut |e, _| replace(e, &below))?;
+    for e in node.vars.iter_mut().chain(node.ordering.iter_mut().map(|k| &mut k.expr)) {
+        replace(e, &below)?;
+    }
+    let own: Vec<BoundExpr> = match &node.kind {
+        NodeKind::Project(p) => p.exprs.clone(),
+        NodeKind::Aggregate(a) => {
+            let keys = a.group_keys.iter().cloned();
+            keys.chain(node.vars.iter().skip(a.group_keys.len()).zip(&a.aggs).map(|(v, c)| planned_aggregate(v, c))).collect()
+        }
+        _ => Vec::new(),
+    };
+    known.extend(below);
+    for (var, planned) in node.vars.iter_mut().zip(own) {
+        if var.contains_sublink() && !matches!(planned.kind, ExprKind::InputRef(_)) && *var != planned {
+            let written = std::mem::replace(var, planned.clone());
+            known.push((level, written, planned));
+        }
+    }
+    // HAVING reads the node's own columns.
+    crate::setrefs::for_each_expr_mut(&mut node.kind, &mut |e, row| match row {
+        crate::setrefs::Scope::Own => replace(e, known),
+        _ => Ok(()),
+    })
+}
+
+/// The aggregate `var` with the arguments that `call` evaluates.
+fn planned_aggregate(var: &BoundExpr, call: &AggCall) -> BoundExpr {
+    let mut planned = var.clone();
+    if let ExprKind::Aggref(a) = &mut planned.kind {
+        a.args.clone_from(&call.args);
+        a.direct_args.clone_from(&call.direct_args);
+        a.filter = call.filter.clone().map(Box::new);
+        for (sort, key) in a.order_by.iter_mut().zip(&call.order_by) {
+            sort.expr.clone_from(&key.expr);
+        }
+    }
+    planned
 }
 
 /// The range entry a leaf node reads, as `(query level, index)`.
@@ -1220,16 +1305,21 @@ fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut dyn FnMut(&
             walk(child, f);
         }
     }
-    walk(root, f);
+    each_tree(st, root, &mut |tree| walk(tree, f));
+}
+
+/// The root of the plan, then those of its sub-plans and WITH queries.
+fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMut(&mut PlanNode)) {
+    walk(root);
     for sub in &mut st.subplans {
-        walk(&mut sub.plan, f);
+        walk(&mut sub.plan);
     }
     for cte in &mut st.ctes {
         match &mut cte.body {
-            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n, f),
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n),
             CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                walk(non_recursive, f);
-                walk(recursive, f);
+                walk(non_recursive);
+                walk(recursive);
             }
         }
     }

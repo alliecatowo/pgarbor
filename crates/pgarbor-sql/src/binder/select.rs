@@ -682,8 +682,8 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
     let group_by = group::bind_group_by(b, &sel.group_by, &mut target_list)?;
     let distinct = order::bind_distinct(b, sel.distinct.as_ref(), &sel.projection, &mut target_list, &sort_keys)?;
     b.scope_mut()?.aggs_allowed_here = false;
-    group::resolve_pending_groupings(b, &group_by, &mut target_list, having.as_mut())?;
-    let windows = std::mem::take(&mut b.scope_mut()?.windows);
+    let mut windows = std::mem::take(&mut b.scope_mut()?.windows);
+    group::resolve_pending_groupings(b, &group_by, &mut target_list, having.as_mut(), &mut windows)?;
     let has_aggs = b.scope()?.has_aggs;
     group::check_grouping(b, &group_by, &target_list, having.as_ref(), &windows, has_aggs)?;
     if !keep_unknown_outputs {

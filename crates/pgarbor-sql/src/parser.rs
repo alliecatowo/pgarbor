@@ -429,6 +429,7 @@ fn stage_tokens(
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
+    let toks = group_by_quantifier(not_before_exists(toks));
 
     let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
     let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
@@ -479,7 +480,7 @@ fn stage_tokens(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = create_table_oids(toks);
-        let toks = flatten_nested_grouping_sets(toks);
+        let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = unwrap_left_joins(toks);
         let toks = gist_siglen_params(toks, src)?;
         let toks = toast_storage_parameters(toks);
@@ -885,10 +886,9 @@ fn gs_split_commas(s: &[TokenWithSpan], from: usize, to: usize) -> Vec<(usize, u
 }
 
 /// Expand the elements of the `GROUPING SETS (...)` body `s[from..to]` into `out`: a nested
-/// `GROUPING SETS (..)` contributes its own elements, `CUBE`/`ROLLUP` their explicit sets (gram.y
-/// `group_by_item`). Returns false when the body is not of that shape (the caller keeps the tokens).
+/// `GROUPING SETS (..)` contributes its own elements (gram.y `group_by_item`). Returns false when the body
+/// is not of that shape (the caller keeps the tokens).
 fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<TokenWithSpan>>, changed: &mut bool) -> bool {
-    let mk = |t: Token| TokenWithSpan::new(t, Span::empty());
     let word = |k: usize| s.get(k).and_then(|t| bare_word(&t.token));
     for (a, b) in gs_split_commas(s, from, to) {
         if a >= b {
@@ -899,56 +899,9 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
             && word(a + 1).as_deref() == Some("SETS")
             && matches!(s.get(a + 2).map(|t| &t.token), Some(Token::LParen))
             && closes_at_end(a + 2);
-        let cube_or_rollup = match word(a).as_deref() {
-            Some("CUBE") => Some(true),
-            Some("ROLLUP") => Some(false),
-            _ => None,
-        };
         if is_gs {
             if a + 3 >= b - 1 || !gs_expand(s, a + 3, b - 1, out, changed) {
                 return false;
-            }
-            *changed = true;
-        } else if let (Some(is_cube), true) = (
-            cube_or_rollup,
-            matches!(s.get(a + 1).map(|t| &t.token), Some(Token::LParen)) && closes_at_end(a + 1),
-        ) {
-            if a + 2 >= b - 1 {
-                return false;
-            }
-            // Units: one expression or a parenthesized list each.
-            let mut units: Vec<Vec<TokenWithSpan>> = Vec::new();
-            for (ua, ub) in gs_split_commas(s, a + 2, b - 1) {
-                if ua >= ub {
-                    return false;
-                }
-                let wrapped = matches!(s[ua].token, Token::LParen) && gs_matching_paren(s, ua) == Some(ub - 1);
-                units.push(if wrapped { s[ua + 1..ub - 1].to_vec() } else { s[ua..ub].to_vec() });
-            }
-            let n = units.len();
-            if n > 12 {
-                return false;
-            }
-            let picks: Vec<Vec<usize>> = if is_cube {
-                (0..(1usize << n)).map(|m| (0..n).filter(|j| (m >> j) & 1 == 1).collect()).collect()
-            } else {
-                (0..=n).rev().map(|k| (0..k).collect()).collect()
-            };
-            for pick in picks {
-                let mut e = vec![mk(Token::LParen)];
-                let mut first = true;
-                for j in pick {
-                    if units[j].is_empty() {
-                        continue;
-                    }
-                    if !first {
-                        e.push(mk(Token::Comma));
-                    }
-                    first = false;
-                    e.extend(units[j].iter().cloned());
-                }
-                e.push(mk(Token::RParen));
-                out.push(e);
             }
             *changed = true;
         } else {
@@ -1007,9 +960,9 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// `GROUP BY GROUPING SETS (a, GROUPING SETS (b, CUBE (c)), ROLLUP (d, e))`: sqlparser 0.63 reads only
-/// plain expressions and tuples as grouping-set elements. A nested `GROUPING SETS`, `CUBE` or `ROLLUP`
-/// element is equivalent to its flattened sets (PG `flatten_grouping_sets`), so it is rewritten here into
-/// explicit tuples. Statements without such an element are returned unchanged.
+/// plain expressions and tuples as grouping-set elements. The elements of a nested `GROUPING SETS` are put
+/// into the list around it, as PostgreSQL does; a nested `CUBE` or `ROLLUP` parses as a function call, which
+/// the binder reads (`binder::group`). Statements without a nested list are returned unchanged.
 fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let has_gs = toks.windows(1).any(|w| bare_word(&w[0].token).as_deref() == Some("SETS"));
     if !has_gs {
@@ -2135,6 +2088,124 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
         Some(last) => matches!(bare_word(&last.token).as_deref(), Some("OPERATOR" | "EXISTS")),
         None => false,
     }
+}
+
+/// `NOT EXISTS (...) IS NULL` is `NOT (EXISTS (...) IS NULL)`: every operator but `AND` and `OR` binds tighter
+/// than `NOT` (gram.y). sqlparser takes `NOT EXISTS (...)` as one operand, so an `EXISTS` with such an operator
+/// behind it goes in parentheses, which hide it from that rule.
+fn not_before_exists(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize| bare_word(&toks[i].token);
+    let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let mut groups = Vec::new();
+    for (at, w) in significant.windows(3).enumerate() {
+        let exists = word(w[1]).as_deref() == Some("EXISTS") && matches!(toks[w[2]].token, Token::LParen);
+        if !exists || word(w[0]).as_deref() != Some("NOT") {
+            continue;
+        }
+        // `IF NOT EXISTS` is no expression.
+        if at > 0 && word(significant[at - 1]).as_deref() == Some("IF") {
+            continue;
+        }
+        let Some(close) = closing_paren(&toks, w[2]) else { continue };
+        let operator = match next_significant(&toks, close + 1).map(|next| (&toks[next].token, word(next))) {
+            Some((Token::Word(_), Some(next))) => matches!(
+                next.as_str(),
+                "IS" | "ISNULL" | "NOTNULL" | "NOT" | "IN" | "LIKE" | "ILIKE" | "SIMILAR" | "BETWEEN" | "COLLATE" | "AT"
+                    | "OPERATOR"
+            ),
+            Some((Token::Word(_), None) | (Token::EOF | Token::RParen | Token::RBracket | Token::Comma, _)) => false,
+            Some((Token::SemiColon | Token::Colon, _)) | None => false,
+            Some(_) => true,
+        };
+        if operator {
+            groups.push((w[1], close));
+        }
+    }
+    in_parens(toks, &groups)
+}
+
+/// `toks` with a pair of parentheses around the tokens from the first to the second index of each group.
+fn in_parens(toks: Vec<TokenWithSpan>, groups: &[(usize, usize)]) -> Vec<TokenWithSpan> {
+    if groups.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * groups.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        let span = t.span;
+        out.extend(groups.iter().filter(|g| g.0 == i).map(|_| synth(Token::LParen, span)));
+        out.push(t);
+        out.extend(groups.iter().filter(|g| g.1 == i).map(|_| synth(Token::RParen, span)));
+    }
+    out
+}
+
+/// First grouping item that stands for the word `DISTINCT` of `GROUP BY DISTINCT`. It holds a NUL, so user
+/// SQL cannot spell it.
+pub const GROUP_DISTINCT_MARKER: &str = "\0pgarbor group distinct";
+
+/// `GROUP BY { ALL | DISTINCT } item, ...` (gram.y `group_clause`), which sqlparser does not read: `ALL` is
+/// the default and `DISTINCT` becomes an item of its own ([`GROUP_DISTINCT_MARKER`]).
+fn group_by_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |i: usize| bare_word(&toks[i].token);
+    let mut quantifiers = Vec::new();
+    for i in 0..toks.len() {
+        if word(i).as_deref() != Some("GROUP") {
+            continue;
+        }
+        let by = next_significant(&toks, i + 1).filter(|&k| word(k).as_deref() == Some("BY"));
+        let Some(quantifier) = by.and_then(|k| next_significant(&toks, k + 1)) else { continue };
+        let distinct = match word(quantifier).as_deref() {
+            Some("ALL") => false,
+            Some("DISTINCT") => true,
+            _ => continue,
+        };
+        // An item must follow.
+        let item = next_significant(&toks, quantifier + 1).map(|k| &toks[k].token);
+        if !matches!(item, None | Some(Token::EOF | Token::SemiColon | Token::RParen | Token::Comma)) {
+            quantifiers.push((quantifier, distinct));
+        }
+    }
+    if quantifiers.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + quantifiers.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        match quantifiers.iter().find(|q| q.0 == i) {
+            Some((_, true)) => {
+                out.push(synth(Token::make_word(GROUP_DISTINCT_MARKER, Some('"')), t.span));
+                out.push(synth(Token::Comma, t.span));
+            }
+            Some((_, false)) => {}
+            None => out.push(t),
+        }
+    }
+    out
+}
+
+/// An element of `CUBE`, `ROLLUP` or `GROUPING SETS` that begins with a parenthesis but goes on after it,
+/// `ROLLUP ((a) + 1)`, or that is a sub-select goes in parentheses: sqlparser reads the first ones as the
+/// list of the element's expressions.
+fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut groups = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("CUBE" | "ROLLUP" | "SETS")) {
+            continue;
+        }
+        let Some(open) = next_significant(&toks, i + 1).filter(|&k| matches!(toks[k].token, Token::LParen)) else { continue };
+        let Some(close) = closing_paren(&toks, open) else { continue };
+        for (from, to) in gs_split_commas(&toks, open + 1, close) {
+            let Some(first) = next_significant(&toks, from).filter(|&k| k < to) else { continue };
+            let last = (first..to).rfind(|&k| !matches!(toks[k].token, Token::Whitespace(_)));
+            if let (Token::LParen, Some(last)) = (&toks[first].token, last) {
+                let select = next_significant(&toks, first + 1).and_then(|k| bare_word(&toks[k].token));
+                let select = matches!(select.as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                if select || closing_paren(&toks, first).is_some_and(|end| end != last) {
+                    groups.push((first, last));
+                }
+            }
+        }
+    }
+    in_parens(toks, &groups)
 }
 
 /// `(VALUES ...)` written where an expression is expected is a subquery (gram.y `select_with_parens`),

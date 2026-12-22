@@ -14,9 +14,9 @@
 //!   expressions are moved BELOW the aggregate as filters on the input (PG does this; result-equivalent
 //!   for plain GROUP BY, NOT for grouping sets or `Plain` aggregation without GROUP BY... only when
 //!   there is a GROUP BY and no grouping sets).
-//! * Output `vars = group_exprs ++ aggrefs` (+ `Const` mask placeholder `Column`-free var for the mask
-//!   when grouping sets: a `Grouping`-less `Const(Int8(0))` marker is NOT used: setrefs finds the mask
-//!   slot by position `group_exprs.len() + aggrefs.len()` from `AggregateNode`).
+//! * Output `vars = group_exprs ++ aggrefs` (+ [`grouping_mask`] when there are grouping sets: every
+//!   output slot has its var, so nodes that append columns to this row count them right, and setrefs
+//!   finds the mask by that var).
 //! * The query's target list is evaluated above (`Project`), where `Aggref` nodes and group-expression
 //!   subtrees are matched to aggregate output slots by `setrefs`.
 //!
@@ -36,12 +36,12 @@
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, SortExpr};
+use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
-use crate::context::{PlannerState, OUTER_AGG_RT};
-use crate::cte::declares_ctes;
+use crate::context::{PlannerState, FIXED_KEY_RT, OUTER_AGG_RT};
+use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
 use crate::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
@@ -142,6 +142,55 @@ fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr
     Ok(call)
 }
 
+/// Grouping sets leave a key NULL in the groups that do not have it. PG does that to the columns inside
+/// the key, so a key without any, such as `now()` or `(SELECT 1)`, is NULL only where it is the grouping
+/// target itself; the same expression anywhere else keeps its value (but not a bare column of an
+/// enclosing query, nor a volatile or set-returning key). Such a target, and the window keys equal to
+/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]).
+pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<()> {
+    if sel.group_by.sets.is_none() {
+        return Ok(());
+    }
+    for &idx in &sel.group_by.exprs {
+        let Some(entry) = sel.target_list.get_mut(idx) else { continue };
+        let e = &entry.expr;
+        if matches!(e.kind, ExprKind::Column(_)) || e.contains_srf() || calls_volatile(e) || reads_row(e)? {
+            continue;
+        }
+        let index = u32::try_from(st.fixed_keys.len()).map_err(|_| PgError::internal("too many grouping keys"))?;
+        let named = BoundExpr::column(0, FIXED_KEY_RT + index, 1, entry.expr.ty);
+        let key = std::mem::replace(&mut entry.expr, named.clone());
+        for w in &mut sel.windows {
+            for e in w.partition_by.iter_mut().chain(w.order_by.iter_mut().map(|k| &mut k.expr)) {
+                if *e == key {
+                    *e = named.clone();
+                }
+            }
+        }
+        st.fixed_keys.push(key);
+    }
+    Ok(())
+}
+
+/// Whether `e` reads a column of its own query level, in a sub-select too.
+fn reads_row(e: &BoundExpr) -> Result<bool> {
+    let mut found = false;
+    walk_expr(&mut e.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
+        found |= matches!(&n.kind, ExprKind::Column(c) if c.levels_up == depth);
+        Ok(found)
+    })?;
+    Ok(found)
+}
+
+/// What the grouping key `e` computes from an input row.
+pub fn key_expr<'e>(st: &'e PlannerState, e: &'e BoundExpr) -> &'e BoundExpr {
+    let index = match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index < OUTER_AGG_RT => c.rt_index.checked_sub(FIXED_KEY_RT),
+        _ => None,
+    };
+    index.and_then(|i| st.fixed_keys.get(i as usize)).unwrap_or(e)
+}
+
 /// Wrap `input` in a `LogicalAggregate` for `sel` (module docs "Logical build"). `lifted` are the
 /// level's aggregates found by [`lift_outer_aggregates`].
 pub fn build_aggregate(
@@ -224,14 +273,14 @@ pub fn build_aggregate(
             // Sub-selects read them too.
             walk_expr(&mut root.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
                 if let ExprKind::Column(c) = &n.kind {
-                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < OUTER_AGG_RT {
+                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < FIXED_KEY_RT {
                         let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
                         if !group_exprs.contains(&own) && !extra.contains(&own) {
                             extra.push(own);
                         }
                     }
                 }
-                // This level's aggregates read the input rows, not the groups, and so do the grouping expressions.
+                // This level's aggregates read the input rows, not the groups, and a key is read as a whole.
                 Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth) || depth == 0 && group_exprs.contains(n))
             })?;
         }
@@ -276,14 +325,20 @@ pub fn build_aggregate(
     };
 
     let level = input.level;
+    if st.ctx.options.for_explain {
+        st.group_keys.insert(level, group_exprs.iter().map(|g| key_expr(st, g).clone()).collect());
+    }
     let mut vars: Vec<BoundExpr> = group_exprs.clone();
     vars.extend(aggrefs.iter().cloned());
-    let out = output_cols(st, level, &group_exprs, &aggrefs, false);
+    if grouping_sets.is_some() {
+        vars.push(grouping_mask());
+    }
+    let out = output_cols(st, level, &group_exprs, &aggrefs, grouping_sets.is_some());
     // Plain column group keys are exposed directly by the aggregate's output.
     let mut rels: Vec<u32> = Vec::new();
     for g in &group_exprs {
         if let ExprKind::Column(c) = &g.kind {
-            if c.levels_up == 0 {
+            if c.levels_up == 0 && c.rt_index < FIXED_KEY_RT {
                 rels.push(c.rt_index);
             }
         }
@@ -314,6 +369,9 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let wanted = st.wanted.take().unwrap_or_default();
     let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
     vars.extend(a.aggrefs.iter().cloned());
+    if a.grouping_sets.is_some() {
+        vars.push(grouping_mask());
+    }
     let mut having = Vec::with_capacity(a.having.len());
     for h in &a.having {
         having.push(subplan::process_sublinks_over(st, &vars, h.clone())?);
@@ -392,7 +450,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let kind = NodeKind::Aggregate(Box::new(AggregateNode {
         strategy,
         input,
-        group_keys: a.group_exprs.clone(),
+        group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
         aggs,
         grouping_sets: a.grouping_sets.clone(),
         having,
@@ -478,6 +536,12 @@ fn output_cols(st: &PlannerState, level: u32, group_exprs: &[BoundExpr], aggrefs
         out.push(OutCol { name: "grouping".to_string(), ty: TypeId::INT8 });
     }
     out
+}
+
+/// The var of the grouping mask column of an aggregation with grouping sets. No query can write a
+/// `GROUPING` without arguments, so it equals no other expression.
+pub fn grouping_mask() -> BoundExpr {
+    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None })), TypeId::INT8)
 }
 
 /// Name of a plain local column from the range table of `level`; `?column?` otherwise.
@@ -648,7 +712,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, e)| TargetEntry { expr: e, name: format!("c{i}"), junk: false, origin: None })
                 .collect(),
-            group_by: GroupBy { exprs: group, sets: None },
+            group_by: GroupBy { exprs: group, ..GroupBy::default() },
             having,
             distinct: DistinctSpec::None,
             windows: Vec::new(),

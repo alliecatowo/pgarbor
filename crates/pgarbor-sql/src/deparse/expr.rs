@@ -740,8 +740,12 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             }
             None => window_expr(ctx, w, out),
         },
-        ExprKind::Grouping(_) => {
-            Err(PgError::unimplemented("SQL-43", "GROUPING() deparse (needs the grouping key list)"))
+        ExprKind::Grouping(g) => {
+            let key = |&index: &usize| ctx.namer.grouping_key(index).or_else(|| super::query::grouping_key(index));
+            let keys: Option<Vec<String>> = g.args.iter().map(key).collect();
+            let keys = keys.ok_or_else(|| PgError::internal("GROUPING outside of its grouped query"))?;
+            out.push_str(&format!("GROUPING({})", keys.join(", ")));
+            Ok(())
         }
         ExprKind::SqlValue(op) => {
             let typmod = e.ty.typmod;

@@ -153,3 +153,5 @@ mod lock_partitioned_rows;
 mod secured_system_columns;
 mod lock_sub_selects;
 mod joined_whole_rows;
+mod sql_grouped_queries;
+mod sql_conflict_row_checks;

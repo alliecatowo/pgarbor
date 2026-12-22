@@ -26,7 +26,9 @@ use pgarbor_sql::ir::{BoundExpr, BoundSelect, ExprKind, FrameBound, FrameExclusi
 use crate::context::PlannerState;
 use crate::subplan;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
+use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
+use crate::subplan::{process_sublinks_mut, process_sublinks_over};
 use crate::{planner, sort_limit};
 
 /// Sort key of a PARTITION BY expression: ascending, NULLS LAST (PG's partition clause defaults).
@@ -258,7 +260,10 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
         names.push(name);
     }
 
-    // 5. Stack the LogicalWindow nodes over the input, innermost first.
+    // 5. Stack the LogicalWindow nodes over the input, innermost first. A sub-select in a key is evaluated
+    // once per row, below the sort.
+    let keys = ordered.iter().flat_map(|a| a.def.partition_by.iter().chain(a.def.order_by.iter().map(|k| &k.expr)));
+    let input = append_columns(input, keys.filter(|e| e.contains_sublink()).cloned().collect());
     let mut plan = if st.ctx.options.verbose && !ordered.is_empty() { window_input(input, sel) } else { input };
     for (a, name) in ordered.into_iter().zip(names) {
         let mut out = plan.out.clone();

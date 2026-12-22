@@ -103,6 +103,8 @@ pub struct PlanContext<'a> {
 /// First range index that stands for an aggregate of an enclosing query (see
 /// [`PlannerState::outer_aggs`]). Range tables never come near it.
 pub const OUTER_AGG_RT: u32 = 1 << 30;
+/// First range index that stands for a grouping key that reads no row (see [`PlannerState::fixed_keys`]).
+pub const FIXED_KEY_RT: u32 = 1 << 29;
 
 /// One WITH list visible to a query level: the bound CTEs and the first `CteDef` id reserved for its
 /// materialized members.
@@ -153,6 +155,11 @@ pub struct PlannerState<'a> {
     /// Aggregates of a query that are written inside its sub-selects, in the owning query's terms
     /// (`agg::lift_outer_aggregates`); a reference is `Column{rt_index: OUTER_AGG_RT + index}`.
     pub outer_aggs: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// Keys of grouping sets that read no row, such as `now()` (`agg::name_fixed_keys`); a reference to the
+    /// key as the groups have it is `Column{rt_index: FIXED_KEY_RT + index}`.
+    pub fixed_keys: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
+    pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -189,6 +196,8 @@ impl<'a> PlannerState<'a> {
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
+            fixed_keys: Vec::new(),
+            group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),
