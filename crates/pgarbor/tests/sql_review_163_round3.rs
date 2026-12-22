@@ -139,3 +139,15 @@ fn routine_bodies_keep_insert_target_selectors() {
     execute(&mut s,"SELECT f(2)");
     assert_eq!(rows(&mut s,"SELECT a::text, b, c::text FROM t ORDER BY b, c::text").len(), 4);
 }
+
+#[test]
+fn statistics_source_may_have_column_aliases() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    execute(&mut s,"CREATE TABLE t(a int, b int)");
+    execute(&mut s,"CREATE STATISTICS s1 ON a, b FROM t AS r(x, y)");
+    execute(&mut s,"CREATE STATISTICS s2 ON a, b FROM ONLY (t) r(x)");
+    let code=|s: &mut pgarbor::Session, sql: &str| s.simple_query(sql).unwrap_err().sqlstate.code().to_string();
+    assert_eq!(code(&mut s,"CREATE STATISTICS s3 ON x, y FROM t AS r(x, y)"), "42703");
+    assert_eq!(code(&mut s,"CREATE STATISTICS s4 ON a, b FROM generate_series(1,2) r(x)"), "0A000");
+}

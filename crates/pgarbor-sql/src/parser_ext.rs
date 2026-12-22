@@ -1519,6 +1519,11 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
                 _ => None,
             }
         };
+        // Column aliases do not change which relation is named; PG ignores them here.
+        if alias.is_some() && p.consume_token(&Token::LParen) {
+            p.parse_comma_separated(|p| p.parse_identifier())?;
+            p.expect_token(&Token::RParen)?;
+        }
         match p.peek_token().token {
             Token::Comma | Token::EOF => Ok((name, alias)),
             _ => p.expected("end of the relation", p.peek_token()),
