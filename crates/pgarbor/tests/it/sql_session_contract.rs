@@ -432,3 +432,28 @@ fn each_extended_or_query_transaction_starts_when_its_own_statement_does() {
     let pgarbor::StatementResult::Rows { rows, .. } = &output[0].result else { panic!("expected rows") };
     assert_eq!(rows[0][0], pgarbor_types::Datum::Bool(true));
 }
+
+#[test]
+fn startup_options_outrank_stored_database_settings() {
+    let db = Database::in_memory().expect("create");
+    let mut admin = db.session("main", SessionOptions::default()).expect("session");
+    admin.simple_query("ALTER DATABASE postgres SET extra_float_digits = 2").expect("database setting");
+    let startup_gucs = vec![("extra_float_digits".to_string(), "0".to_string())];
+    let mut s = db.session("main", SessionOptions { startup_gucs, ..SessionOptions::default() }).expect("session");
+    s.simple_query("SET extra_float_digits = 3; RESET extra_float_digits").expect("reset");
+    let out = s.simple_query("SHOW extra_float_digits").expect("show");
+    assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Text("0".into())]]));
+}
+
+#[test]
+fn explain_generic_plan_keeps_parameters_in_the_plan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE generic_t(a int)").expect("setup");
+    let out = s.simple_query("EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM generic_t WHERE a > $1").expect("explain");
+    assert!(
+        matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows.iter().any(|r| matches!(&r[0], Datum::Text(t) if t.contains("$1")))),
+        "{:?}",
+        out[0].result
+    );
+}

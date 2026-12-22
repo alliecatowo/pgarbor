@@ -878,6 +878,14 @@ pub enum ExplainFormat {
     Yaml,
 }
 
+/// `SERIALIZE` output format: which wire representation EXPLAIN ANALYZE measures.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainSerialize {
+    Text,
+    Binary,
+}
+
 /// EXPLAIN options (PG defaults: COSTS on, others off).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -890,6 +898,8 @@ pub struct ExplainOptions {
     pub summary: bool,
     pub settings: bool,
     pub wal: bool,
+    /// `None` is `SERIALIZE NONE`.
+    pub serialize: Option<ExplainSerialize>,
     pub format: ExplainFormat,
 }
 
@@ -904,6 +914,7 @@ impl Default for ExplainOptions {
             summary: false,
             settings: false,
             wal: false,
+            serialize: None,
             format: ExplainFormat::Text,
         }
     }
