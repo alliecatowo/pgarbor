@@ -17,6 +17,8 @@ from pgarbor_harness.model import ErrorInfo, StatementResult, StepObservation, T
     ('finished analyzing table "pgarbor_case_12_0123456789.public.t"',
      'finished analyzing table "postgres.public.t"'),
     ("permission denied for schema pg_temp_26", "permission denied for schema pg_temp_3"),
+    ('schema "pg_toast_temp_26" does not exist', 'schema "pg_toast_temp_3" does not exist'),
+    ("drop cascades to function pg_temp_26.f()", "drop cascades to function pg_temp_3.f()"),
     ("Process 5 waits for ShareLock on transaction 15; blocked by process 6.",
      "Process 9 waits for ShareLock on transaction 71; blocked by process 8."),
 ])
@@ -30,6 +32,9 @@ def test_volatile_parts_compare_equal(reference: str, target: str) -> None:
     'database "other" does not exist',
     'relation "postgres" does not exist',
     "Process 5 is still waiting",
+    'invalid input syntax for type integer: "pg_temp_1"',
+    'relation "pg_temp_1" does not exist',
+    "Key (name)=(pg_temp_1) already exists.",
 ])
 def test_other_text_is_unchanged(text: str) -> None:
     assert _redact_volatile(text) == text

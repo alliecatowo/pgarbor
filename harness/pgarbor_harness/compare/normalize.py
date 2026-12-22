@@ -189,7 +189,13 @@ def _user_oids(t: Transcript) -> None:
 #: database is always "postgres". Masked only where the text names a database.
 _CASE_DB_RE = re.compile(
     r'(\b(?:database|DATABASE) "?|\btable ")(?:pgarbor_case_[0-9]+_[0-9a-f]{10}|postgres)\b')
-_TEMP_SCHEMA_RE = re.compile(r"\bpg_(temp|toast_temp)_[0-9]+\b")
+#: A temporary schema where a message names a schema: after "schema", or qualifying the name of an
+#: object. The same token anywhere else is data.
+_TEMP_SCHEMA_RE = re.compile(
+    r'(\bschema "?(?=pg_(?:toast_)?temp_[0-9]+\b)'
+    r'|\b(?:table|view|function|procedure|type|sequence|relation|index|operator) "?'
+    r'(?=pg_(?:toast_)?temp_[0-9]+\.))'
+    r"pg_(temp|toast_temp)_[0-9]+")
 #: "Process 1 waits for ShareLock on transaction 2; blocked by process 3."
 _DEADLOCK_RE = re.compile(
     r"Process [0-9]+ waits for (\w+) on transaction [0-9]+; blocked by process [0-9]+\.")
@@ -222,7 +228,7 @@ def _redact_volatile(text: Optional[str]) -> Optional[str]:
     if text is None:
         return None
     text = _CASE_DB_RE.sub(lambda m: m.group(1) + "<database>", text)
-    text = _TEMP_SCHEMA_RE.sub(lambda m: f"pg_{m.group(1)}_<n>", text)
+    text = _TEMP_SCHEMA_RE.sub(lambda m: f"{m.group(1)}pg_{m.group(2)}_<n>", text)
     text = _DEADLOCK_RE.sub(
         r"Process <pid> waits for \1 on transaction <xid>; blocked by process <pid>.", text)
     return text
