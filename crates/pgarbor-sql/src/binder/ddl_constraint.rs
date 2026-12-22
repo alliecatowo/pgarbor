@@ -98,14 +98,17 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
             let name = opt_name(b, c.name.as_ref());
             check_spec(b, name, &c.expr, c.no_inherit, c.enforced, tctx)
         }
-        TableConstraint::PrimaryKeyUsingIndex(_) => Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "PRIMARY KEY USING INDEX is not supported by PGArbor yet",
-        )),
-        TableConstraint::UniqueUsingIndex(_) => Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "UNIQUE USING INDEX is not supported by PGArbor yet",
-        )),
+        TableConstraint::PrimaryKeyUsingIndex(u) | TableConstraint::UniqueUsingIndex(u) => {
+            let primary = matches!(tc, TableConstraint::PrimaryKeyUsingIndex(_));
+            let name = opt_name(b, u.name.as_ref());
+            let (deferrable, initially_deferred) = key_deferrability(u.characteristics.as_ref())?;
+            let mut spec =
+                ConstraintSpec::new(ConstraintSpecKind::UsingIndex { primary, index: b.ident(&u.index_name) });
+            spec.name = name;
+            spec.deferrable = deferrable;
+            spec.initially_deferred = initially_deferred;
+            Ok(spec)
+        }
         TableConstraint::Exclude(x) => exclusion_spec(b, x, tctx),
         TableConstraint::Index(c) => {
             let token = if c.display_as_key { "KEY" } else { "INDEX" };

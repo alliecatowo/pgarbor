@@ -103,6 +103,9 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
     }
     for c in constraints {
         match &c.kind {
+            ConstraintSpecKind::UsingIndex { .. } => {
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"));
+            }
             ConstraintSpecKind::PrimaryKey { columns: cols, include } => {
                 if pk_seen {
                     return Err(errors::multiple_primary_keys(table));

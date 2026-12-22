@@ -146,6 +146,9 @@ impl ColumnSpec {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstraintSpecKind {
+    /// `ALTER TABLE ... ADD {PRIMARY KEY | UNIQUE} USING INDEX index` (amendment
+    /// pgarbor-catalog-using-index): an existing unique index becomes the constraint's index.
+    UsingIndex { primary: bool, index: String },
     PrimaryKey {
         columns: Vec<String>,
         /// `INCLUDE (...)` columns of the backing index.

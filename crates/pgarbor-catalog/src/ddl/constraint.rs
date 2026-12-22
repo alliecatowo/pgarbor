@@ -317,6 +317,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         match &spec.kind {
+            ConstraintSpecKind::UsingIndex { primary, index } => self.con_add_using_index(table, spec, *primary, index),
             ConstraintSpecKind::PrimaryKey { columns, include } => {
                 self.con_add_index_constraint(table, spec, columns, include, true, false, creating)
             }
@@ -509,6 +510,129 @@ impl<'a> CatalogTxn<'a> {
                 self.follow_up(FollowUp::BuildIndex { index, table });
             }
         }
+        created.push(coid);
+        Ok(created)
+    }
+
+    /// PG `transformIndexConstraint` + `ATExecAddIndexConstraint`.
+    fn con_add_using_index(
+        &mut self,
+        table: Oid,
+        spec: &ConstraintSpec,
+        primary: bool,
+        index_name: &str,
+    ) -> Result<Vec<Oid>> {
+        let rel = self.con_rel(table)?;
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
+        }
+        let snap = self.snapshot()?;
+        let index = self
+            .data
+            .indexes
+            .values()
+            .find(|i| i.namespace == rel.namespace && i.name == index_name)
+            .cloned()
+            .ok_or_else(|| {
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{index_name}\" does not exist"))
+            })?;
+        let state = |m: String| PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, m);
+        if index.constraint.is_some() {
+            return Err(state(format!("index \"{index_name}\" is already associated with a constraint")));
+        }
+        if index.table != table {
+            return Err(state(format!("index \"{index_name}\" does not belong to table \"{}\"", rel.name)));
+        }
+        if !index.valid {
+            return Err(state(format!("index \"{index_name}\" is not valid")));
+        }
+        let unusable = |m: String| {
+            PgError::new(SqlState::WRONG_OBJECT_TYPE, m)
+                .with_detail("Cannot create a primary key or unique constraint using such an index.")
+        };
+        if !index.unique {
+            return Err(unusable(format!("\"{index_name}\" is not a unique index")));
+        }
+        if index.keys.iter().any(|k| k.column.is_none()) {
+            return Err(unusable(format!("index \"{index_name}\" contains expressions")));
+        }
+        if index.predicate.is_some() {
+            return Err(unusable(format!("\"{index_name}\" is a partial index")));
+        }
+        if index.method != IndexMethod::Btree {
+            return Err(unusable(format!("index \"{index_name}\" is not a btree")));
+        }
+        let mut attnums = Vec::new();
+        for (i, key) in index.keys.iter().take(index.n_key_columns as usize).enumerate() {
+            let default = self.default_btree_opclass(key.type_id.oid)?;
+            if key.descending || key.nulls_first || default.is_some_and(|d| d != key.opclass) {
+                return Err(unusable(format!(
+                    "index \"{index_name}\" column number {} does not have default sorting behavior",
+                    i + 1
+                )));
+            }
+            attnums.extend(key.column);
+        }
+        if primary && self.data.constraints.values().any(|c| c.table == table && c.kind == ConstraintKind::PrimaryKey) {
+            return Err(errors::multiple_primary_keys(&rel.name));
+        }
+        let name = spec.name.clone().unwrap_or_else(|| index_name.to_string());
+        if name != index_name {
+            if snap.class_in_namespace(rel.namespace, &name).is_some() {
+                return Err(errors::relation_already_exists(&name));
+            }
+            if self.con_find(table, &name).is_some() {
+                return Err(errors::constraint_already_exists(&name, &rel.name));
+            }
+            self.notice(PgError::notice(format!(
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{index_name}\" to \"{name}\""
+            )));
+        }
+        let mut created = Vec::new();
+        if primary {
+            for a in &attnums {
+                let (oid, new) = self.ensure_not_null(table, *a, None, true)?;
+                if new {
+                    created.push(oid);
+                }
+            }
+        }
+        let coid = self.new_oid()?;
+        let renamed = name.clone();
+        self.update_index(index.oid, |i| {
+            i.name = renamed;
+            i.constraint = Some(coid);
+            i.primary = primary;
+            i.immediate = !spec.deferrable;
+            Ok(())
+        })?;
+        let con = Constraint {
+            oid: coid,
+            name,
+            namespace: rel.namespace,
+            kind: if primary { ConstraintKind::PrimaryKey } else { ConstraintKind::Unique },
+            table,
+            domain: 0,
+            columns: attnums,
+            index: index.oid,
+            deferrable: spec.deferrable,
+            initially_deferred: spec.initially_deferred,
+            validated: true,
+            enforced: true,
+            is_local: true,
+            inh_count: 0,
+            exclusion_ops: Vec::new(),
+            no_inherit: false,
+            period: false,
+            fk: None,
+            check: None,
+            parent: 0,
+        };
+        self.put(CatalogObject::Constraint(con))?;
+        self.record_created(ObjectAddress::constraint(coid));
         created.push(coid);
         Ok(created)
     }
@@ -977,6 +1101,9 @@ impl<'a> CatalogTxn<'a> {
         let mut exclusions: Vec<&ConstraintSpec> = Vec::new();
         for s in specs {
             match &s.kind {
+                ConstraintSpecKind::UsingIndex { .. } => {
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"));
+                }
                 ConstraintSpecKind::Exclusion { .. } => exclusions.push(s),
                 ConstraintSpecKind::Check { .. } => checks.push(s),
                 ConstraintSpecKind::NotNull { column } => {
