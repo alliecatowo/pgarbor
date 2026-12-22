@@ -2471,13 +2471,7 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                                 }
                                 // A user-defined method is resolved by the catalog: its name
                                 // travels as a leading part of the table name.
-                                _ if is_table => user_am = Some(name.clone()),
-                                _ => {
-                                    return Err(PgError::new(
-                                        pgarbor_common::SqlState::UNDEFINED_OBJECT,
-                                        format!("access method \"{name}\" does not exist"),
-                                    ));
-                                }
+                                _ => user_am = Some(name.clone()),
                             }
                         } else {
                             match name.as_str() {
@@ -2513,7 +2507,9 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> =
         toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
     if let Some(am) = user_am {
-        let after = if words.get(k + 1).map(String::as_str) == Some("IF") { k + 4 } else { k + 1 };
+        // `MATERIALIZED VIEW` is one word longer than `TABLE`.
+        let name_at = if is_matview { k + 2 } else { k + 1 };
+        let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
         if let Some(&at) = sig.get(after) {
             let marker = Word {
                 value: format!("{TABLE_AM_MARKER}{am}"),
@@ -5691,6 +5687,46 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
     Ok(out)
 }
 
+/// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `SET ACCESS METHOD`
+/// (see [`mark_set_access_method`]). The method name follows; nothing follows for `DEFAULT`.
+pub const SET_ACCESS_METHOD_MARKER: &str = "\0pgarbor set access method:";
+
+/// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`). sqlparser lacks it,
+/// so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
+fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
+        return toks;
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0usize;
+    for k in 2..sig.len() {
+        if word(k).as_deref() != Some("SET") || word(k + 1).as_deref() != Some("ACCESS") || word(k + 2).as_deref() != Some("METHOD") {
+            continue;
+        }
+        let Some(&name_at) = sig.get(k + 3) else { continue };
+        let name = if word(k + 3).as_deref() == Some("DEFAULT") {
+            String::new()
+        } else {
+            match ident_text(&toks[name_at].token) {
+                Some(n) => n,
+                None => continue,
+            }
+        };
+        let span = toks[sig[k]].span;
+        out.extend_from_slice(&toks[copied..sig[k]]);
+        out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_word(&format!("{SET_ACCESS_METHOD_MARKER}{name}"), Some('"')), toks[name_at].span));
+        copied = name_at + 1;
+    }
+    out.extend_from_slice(&toks[copied..]);
+    out
+}
+
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
 /// without `opt_indirection`), so `ARRAY[1,2][1]` is a syntax error at the `[`. sqlparser reads the subscript
 /// onto any expression, so it is rejected here.
@@ -6212,6 +6248,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_using_alias(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
     let toks = mark_alter_constraint(toks, src)?;
+    let toks = mark_set_access_method(toks);
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_quantified_operator(&toks);

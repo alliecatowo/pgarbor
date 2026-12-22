@@ -662,30 +662,8 @@ pub fn bind_alter_matview_cmds(
     }
     for cmd in cmds {
         match cmd {
-            // `heap` is the only method a materialized view can have here, so naming it (or the
-            // default, which is heap) changes nothing.
             MatViewCmd::AccessMethod(method) => {
-                let Some(method) = method else { continue };
-                let am = b.ident(method);
-                match am.as_str() {
-                    "heap" => {}
-                    "btree" | "hash" | "gist" | "gin" | "spgist" | "brin" => {
-                        return Err(PgError::new(
-                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                            format!("access method \"{am}\" is not of type TABLE"),
-                        ));
-                    }
-                    _ => {
-                        return Err(match env.snapshot().user_access_method_by_name(&am) {
-                            Some(user) if !user.index => unsupported("ALTER MATERIALIZED VIEW ... SET ACCESS METHOD"),
-                            Some(_) => PgError::new(
-                                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                                format!("access method \"{am}\" is not of type TABLE"),
-                            ),
-                            None => PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{am}\" does not exist")),
-                        });
-                    }
-                }
+                commands.push(AlterTableCmd::SetAccessMethod(method.as_ref().map(|m| b.ident(m))));
             }
             MatViewCmd::Options(RelOptionAction::SetOptions(opts)) => {
                 commands.push(AlterTableCmd::SetOptions { set: opts.clone(), reset: Vec::new() });

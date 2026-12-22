@@ -420,6 +420,8 @@ pub struct ViewSpec {
     pub query: StoredExpr,
     pub or_replace: bool,
     pub materialized: bool,
+    /// Materialized views: `USING name`, a table access method.
+    pub access_method: Option<String>,
     /// Materialized views: false for `WITH NO DATA`.
     pub populated: bool,
     /// `WITH (security_barrier=true)` etc.

@@ -475,6 +475,8 @@ pub enum AlterTableCmd {
     SetOptions { set: Vec<String>, reset: Vec<String> },
     /// `set_persistence`.
     SetLogged(bool),
+    /// `set_access_method`; `None` is `DEFAULT` (`default_table_access_method`).
+    SetAccessMethod(Option<String>),
     /// `set_replica_identity`.
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
