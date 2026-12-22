@@ -604,9 +604,10 @@ fn step_foldable(step: &CastStep) -> bool {
             None => false,
         },
         // Date/time I/O depends on DateStyle/TimeZone/IntervalStyle in either
-        // direction. Bytea output depends on bytea_output.
+        // direction. Bytea output depends on bytea_output, float output on extra_float_digits.
         CastStep::ViaIo { from, to } => {
-            !(is_text_like(from.oid) && is_clock_type(to.oid))
+            !prints_floats(from.oid)
+                && !(is_text_like(from.oid) && is_clock_type(to.oid))
                 && !(is_clock_type(from.oid) && is_text_like(to.oid))
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
@@ -614,6 +615,12 @@ fn step_foldable(step: &CastStep) -> bool {
         }
         CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
     }
+}
+
+/// Types whose output function reads extra_float_digits: the floats, the geometric types, arrays of
+/// either, and anonymous records, which may hold them.
+fn prints_floats(oid: Oid) -> bool {
+    matches!(oid, 700 | 701 | 1021 | 1022 | 600..=604 | 628 | 718 | 629 | 719 | 1017..=1020 | 1027 | 2249)
 }
 
 fn is_text_like(oid: Oid) -> bool {
