@@ -127,3 +127,21 @@ fn a_rolled_back_exception_block_closes_its_descriptors() {
         END$$",
     );
 }
+
+#[test]
+fn lo_put_needs_select_and_update() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE lo_w");
+    execute(&mut s, "SELECT lo_from_bytea(7004, 'abc'::bytea)");
+    execute(&mut s, "GRANT UPDATE ON LARGE OBJECT 7004 TO lo_w");
+    execute(&mut s, "SET ROLE lo_w");
+    let e = s.simple_query("SELECT lo_put(7004, 0, 'x'::bytea)").expect_err("UPDATE alone");
+    assert_eq!(e.sqlstate.0, *b"42501");
+    assert_eq!(e.message, "permission denied for large object 7004");
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "GRANT SELECT ON LARGE OBJECT 7004 TO lo_w");
+    execute(&mut s, "SET ROLE lo_w");
+    execute(&mut s, "SELECT lo_put(7004, 0, 'x'::bytea)");
+    assert_eq!(text(&mut s, "SELECT encode(lo_get(7004), 'escape')"), "xbc");
+}
