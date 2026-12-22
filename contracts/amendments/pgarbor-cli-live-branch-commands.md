@@ -9,7 +9,7 @@ Control socket: request `{"op":"branch","request":{"op":<command>,"json":bool,"p
 reply `{"ok":bool,"exit":n,"stdout":string,"error":null|{message,detail,hint,sqlstate}}`.
 A server without this operation answers `bad request`.
 
-Listeners address a branch by name, so `rename` and `delete` (with or without `--force`) of a branch
+The clients of a listener were given its branch name, so `rename` and `delete` (with or without `--force`) of a branch
 that has a listener in the serving process (the primary branch, or one in use by `branch exec`) are
 refused with exit 7.
 

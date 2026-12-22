@@ -26,7 +26,11 @@ pub struct InitReport {
 // CONTRACT
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListenerInfo {
+    /// The branch's name when this record was written.
     pub branch: String,
+    /// Identity of the branch (absent in records of older servers).
+    #[serde(default)]
+    pub branch_id: Option<String>,
     pub host: String,
     pub port: u16,
     /// Unix socket directory, if any.

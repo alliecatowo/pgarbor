@@ -108,16 +108,20 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
         } else { None };
         // The serving process (when there is one) lists its own listeners; without a live serve the
         // registry reads as absent and every branch is reported as not served.
-        let served: Vec<String> = crate::serve_registry::read_info(std::path::Path::new(path))?
-            .map(|info| info.listeners.iter().map(|l| l.branch.clone()).collect())
+        let listeners = crate::serve_registry::read_info(std::path::Path::new(path))?
+            .map(|info| info.listeners)
             .unwrap_or_default();
-        let mut rows = branches.iter().map(|b| {
+        // By identity: the recorded name goes stale when the branch is renamed.
+        let is_served = |b: &pgarbor::BranchInfo| listeners.iter().any(|l| match &l.branch_id {
+            Some(id) => *id == b.id,
+            None => l.branch == b.name,
+        });
+        let rows = branches.iter().map(|b| {
             let space = spaces.as_ref().and_then(|all| all.iter().find(|s| s.id.to_hyphenated() == b.id));
-            row_from_info(b, space)
+            let mut row = row_from_info(b, space);
+            row.served = Some(is_served(b));
+            row
         }).collect::<Vec<_>>();
-        for row in &mut rows {
-            row.served = Some(served.contains(&row.name));
-        }
         let now = crate::humanize::now_unix_ms();
         if ctx.json {
             ctx.emit_json(&BranchListReport { db_path: path.to_string(), branches: rows })?;
