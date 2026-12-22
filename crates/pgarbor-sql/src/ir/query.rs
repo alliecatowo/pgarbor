@@ -80,6 +80,9 @@ pub struct AccessNeeded {
     /// The role whose privileges the check uses instead of the current user's: the owner of the
     /// relation whose rule names this entry (PG `checkAsUser`).
     pub check_as: Option<pgarbor_common::Oid>,
+    /// Set on the sub-select that stands for a table under row-level security: the `SELECT` needs
+    /// recorded here are those of the wrapped table (its own list only names what it outputs).
+    pub rls_wrapper: bool,
 }
 
 /// A column visible through a range entry (after any column-alias list).
