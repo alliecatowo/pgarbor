@@ -576,8 +576,9 @@ fn build_array(b: &mut Binder, elements: Vec<BoundExpr>, common: TypeId, pos: Op
     })?;
     // An array of anonymous records keeps the shape its elements share, so that its values compare
     // by their field types (enum fields by sort order).
-    let shared = common.oid == oids::RECORD && elements.iter().all(|e| e.ty == common);
-    let typmod = if shared { common.typmod } else { -1 };
+    let first = elements.first().map_or(-1, |e| e.ty.typmod);
+    let shared = common.oid == oids::RECORD && elements.iter().all(|e| e.ty.oid == oids::RECORD && e.ty.typmod == first);
+    let typmod = if shared { first } else { -1 };
     Ok(BoundExpr::new(
         ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: common.oid, multidims: false })),
         TypeId::new(array_oid, typmod),

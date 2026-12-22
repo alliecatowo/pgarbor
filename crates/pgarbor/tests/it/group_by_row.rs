@@ -296,7 +296,7 @@ fn arrays_of_anonymous_records_compare_enum_fields_by_sort_order() {
         vec![vec![Datum::Bool(true)]]
     );
     assert_eq!(
-        rows(&mut s, "SELECT x::text FROM (VALUES (array[row('a'::e)]), (array[row('z'::e)])) t(x) ORDER BY x"),
+        rows(&mut s, "SELECT x::text AS s FROM (VALUES (array[row('a'::e)]), (array[row('z'::e)])) t(x) ORDER BY x"),
         vec![vec![Datum::Text("{(z)}".into())], vec![Datum::Text("{(a)}".into())]]
     );
 }

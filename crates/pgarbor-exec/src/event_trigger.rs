@@ -23,7 +23,7 @@ use crate::context::ExecContext;
 use crate::result::ExecResult;
 
 /// The set-returning event trigger helpers (PG `pg_event_trigger_dropped_objects`, `pg_event_trigger_ddl_commands`).
-pub(crate) const LISTING_FNS: &[&str] = &["pg_event_trigger_dropped_objects", "pg_event_trigger_ddl_commands"];
+pub(crate) const LISTING_FNS: &[&str] = pgarbor_types::func::EVENT_TRIGGER_LISTING_PROCS;
 
 /// SQLSTATE `event_trigger_protocol_violated` (39P03), used by PG for misplaced listing calls.
 const PROTOCOL_VIOLATED: SqlState = SqlState(*b"39P03");

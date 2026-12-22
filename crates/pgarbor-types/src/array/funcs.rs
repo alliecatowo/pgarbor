@@ -315,11 +315,19 @@ fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
 }
 
 /// PG `array_cmp` (also `btarraycmp`): element-wise, then item count, ndims, dims, lbounds.
-fn array_cmp_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<Ordering> {
+fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
+    let env = ctx.env;
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
-    let elem = TypeId::of(x.elem);
+    // Anonymous records name their field types in the typmod of the argument arrays.
+    let mut elem = TypeId::of(x.elem);
+    if x.elem == oids::RECORD {
+        let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
+        if ctx.arg_types.iter().all(|t| t.typmod == shape) {
+            elem = TypeId::new(x.elem, shape);
+        }
+    }
     if !compare::is_orderable(env, elem)? {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
@@ -367,37 +375,37 @@ fn array_ne_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn array_lt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? == Ordering::Less))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? == Ordering::Less))
 }
 
 fn array_gt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? == Ordering::Greater))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? == Ordering::Greater))
 }
 
 fn array_le_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? != Ordering::Greater))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? != Ordering::Greater))
 }
 
 fn array_ge_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_cmp_impl(ctx.env, x, y)? != Ordering::Less))
+    Ok(Datum::Bool(array_cmp_impl(ctx, x, y)? != Ordering::Less))
 }
 
 fn btarraycmp_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Int4(ordering_i32(array_cmp_impl(ctx.env, x, y)?)))
+    Ok(Datum::Int4(ordering_i32(array_cmp_impl(ctx, x, y)?)))
 }
 
 fn array_larger_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    if array_cmp_impl(ctx.env, x, y)? > Ordering::Equal {
+    if array_cmp_impl(ctx, x, y)? > Ordering::Equal {
         Ok(arg(args, 0)?.clone())
     } else {
         Ok(arg(args, 1)?.clone())
@@ -407,7 +415,7 @@ fn array_larger_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn array_smaller_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    if array_cmp_impl(ctx.env, x, y)? < Ordering::Equal {
+    if array_cmp_impl(ctx, x, y)? < Ordering::Equal {
         Ok(arg(args, 0)?.clone())
     } else {
         Ok(arg(args, 1)?.clone())

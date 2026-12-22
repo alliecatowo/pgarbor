@@ -14,7 +14,7 @@ fn case_mapping_honors_column_and_type_collations() {
     let text = |t: &str| Datum::Text(t.into());
     assert_eq!(
         rows(&mut s, "SELECT upper(c), upper(n), upper(d), upper(c||d), upper(n::text), upper('é'::name) FROM t"),
-        vec![vec![text("é"), text("é"), text("É"), text("é"), text("é"), text("é")]]
+        vec![vec![text("é"), text("é"), text("É"), text("éé"), text("é"), text("é")]]
     );
     assert_eq!(rows(&mut s, "SELECT upper(x) FROM (SELECT c AS x FROM t) s"), vec![vec![text("é")]]);
     let err = s.simple_query("SELECT lower(c||p) FROM t").unwrap_err();
