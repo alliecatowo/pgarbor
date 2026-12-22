@@ -1002,6 +1002,9 @@ pub struct MergeSpec {
     pub source_marker_slot: u32,
     /// Input slot of each target attnum (index = attnum - 1; `None` for dropped columns): the old row.
     pub target_slots: Vec<Option<u32>>,
+    /// The join condition over the INPUT row. READ COMMITTED EvalPlanQual re-checks it against the
+    /// latest target version (a concurrently updated row may no longer join its source row).
+    pub on_condition: Option<BoundExpr>,
     pub actions: Vec<MergePlanAction>,
 }
 

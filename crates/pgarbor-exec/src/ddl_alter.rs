@@ -59,7 +59,9 @@ fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
         AlterAction::RenameRelation { rel, .. }
         | AlterAction::SetRelationSchema { rel, .. }
         | AlterAction::RelationOwner { rel, .. } => (*rel, LockMode::AccessExclusive),
-        AlterAction::IndexOptions { index, .. } => (*index, LockMode::ShareUpdateExclusive),
+        AlterAction::IndexOptions { index, .. } | AlterAction::IndexStatistics { index, .. } => {
+            (*index, LockMode::ShareUpdateExclusive)
+        }
         AlterAction::ViewOptions { view, .. } => (*view, LockMode::AccessExclusive),
         AlterAction::Sequence { sequence, .. } => (*sequence, LockMode::ShareRowExclusive),
         _ => return Ok(()),
@@ -96,6 +98,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let index = *index;
             run_plain(cx, |d| d.alter_index_options(index, set, reset))?;
         }
+        AlterAction::IndexStatistics { index, column, target } => {
+            let (index, target) = (*index, *target);
+            run_plain(cx, |d| d.set_index_statistics(index, column, target))?;
+        }
         AlterAction::ViewOptions { view, set, reset } => {
             let view = *view;
             run_plain(cx, |d| d.set_view_options(view, set, reset))?;
@@ -107,7 +113,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
         AlterAction::RenameSchema { old, new } => {
-            run_plain(cx, |d| d.rename_schema(old, new))?;
+            run_plain(cx, |d| d.rename_schema(old, new, &rw))?;
         }
         AlterAction::SchemaOwner { name, new_owner } => {
             let new_owner = *new_owner;
@@ -139,10 +145,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let default = default.clone();
             run_plain(cx, |d| d.alter_domain_default(domain, default))?;
         }
-        AlterAction::DomainNotNull { domain, set } => {
+        AlterAction::DomainNotNull { domain, set, name } => {
             let domain = *domain;
             let set = *set;
-            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set))?;
+            let (cols, outcome) = run_ddl(cx, |d| d.alter_domain_not_null(domain, set, name.as_deref()))?;
             if set {
                 validate_domain_not_null(cx, &cols)?;
             }
@@ -222,6 +228,13 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
+            } else {
+                // PG validates a RESET only when the role has stored settings (`AlterSetting`).
+                let snapshot = cx.se.env.snapshot();
+                let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
+                if stored.is_some_and(|r| !r.config.is_empty()) {
+                    cx.se.guc.check_reset(guc)?;
+                }
             }
             run_plain(cx, |d| d.set_role_config(role, guc, value.as_deref()))?;
         }
@@ -236,6 +249,8 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
                 cx.se.guc.define_placeholder(guc)?;
+            } else if cx.se.env.snapshot().database_by_name(name).is_some_and(|d| !d.config.is_empty()) {
+                cx.se.guc.check_reset(guc)?;
             }
             run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
         }
@@ -244,6 +259,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let value = cx.se.guc.get(guc).ok_or_else(|| {
                 PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
             })?;
+            cx.se.guc.check_setting(guc, &value)?;
             run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
         }
         AlterAction::DatabaseResetAll { name } => {

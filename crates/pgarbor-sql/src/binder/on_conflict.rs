@@ -33,7 +33,7 @@
 //!   UPDATE command cannot affect row a second time` HINT `Ensure that no rows proposed for insertion
 //!   within the same command have duplicate constrained values.`
 use pgarbor_catalog::Index;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
 
 use super::coerce::coerce_to_boolean;
@@ -98,7 +98,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
 }
 
 /// PG 42P10 raised by `infer_arbiter_indexes` (plancat.c) when no index matches.
-fn no_arbiter_error() -> PgError {
+pub(super) fn no_arbiter_error() -> PgError {
     PgError::new(
         SqlState::INVALID_COLUMN_REFERENCE,
         "there is no unique or exclusion constraint matching the ON CONFLICT specification",
@@ -165,11 +165,23 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     }
     attnums.sort_unstable();
     let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
-    if b.storing_definition {
-        // PG picks the arbiter indexes when the statement is planned.
+    // PG picks the arbiter indexes when the statement is planned. Over a view they are those of its base
+    // table, which `view_dml::rewrite_insert` matches once the view is expanded.
+    if b.storing_definition || target.kind == pgarbor_catalog::model::RelKind::View {
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }
+    let indexes = match_arbiters(b, target, &attnums, &exprs, predicate.as_ref())?;
+    Ok(Arbiter { indexes, any_unique: false, index_predicate: None, spec })
+}
 
+/// The unique indexes of `target` over exactly the columns `attnums` (sorted) and expressions `exprs`.
+pub(super) fn match_arbiters(
+    b: &mut Binder,
+    target: &TargetTable,
+    attnums: &[i16],
+    exprs: &[BoundExpr],
+    predicate: Option<&BoundExpr>,
+) -> Result<Vec<Oid>> {
     let env = b.env;
     let mut matched: Vec<&Index> = Vec::new();
     for idx in env.snapshot().indexes_of(target.oid) {
@@ -177,14 +189,14 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             Some(cols) if cols == attnums => {}
             _ => continue,
         }
-        if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
+        if let (Some(stored), Some(want)) = (&idx.predicate, predicate) {
             // A partial index arbitrates only when the written predicate is the index predicate.
             let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
             if &have != want {
                 continue;
             }
         }
-        if index_expressions_match(b, idx, target, &exprs)? {
+        if index_expressions_match(b, idx, target, exprs)? {
             matched.push(idx);
         }
     }
@@ -192,7 +204,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
-    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None, spec })
+    Ok(matched.iter().map(|i| i.oid).collect())
 }
 
 /// `ON CONSTRAINT name`: the index backing the named constraint of the target (PG

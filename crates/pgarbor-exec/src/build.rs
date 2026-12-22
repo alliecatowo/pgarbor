@@ -100,6 +100,23 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
     }
 }
 
+/// Whether running `plan` may run other commands before it is done writing: BEFORE triggers of its
+/// target, or user functions. The query must not see what those write, and must notice when they write
+/// a row it is about to write itself (`rowstore::written_since_query_start`).
+fn nested_writes_possible(plan: &Plan, cx: &ExecContext) -> bool {
+    let NodeKind::ModifyTable(modify) = &plan.root.kind else { return false };
+    let snapshot = cx.se.env.snapshot();
+    let volatile = |oid: &pgarbor_common::Oid| {
+        snapshot
+            .function(*oid)
+            .is_some_and(|f| f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile)
+    };
+    plan.deps.functions.iter().any(volatile)
+        || snapshot.inheritance_tree(modify.target.table.oid).into_iter().any(|table| {
+            snapshot.triggers_of(table).any(|t| t.timing == pgarbor_catalog::model::TriggerTiming::Before)
+        })
+}
+
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     let (root, mut rt) = {
@@ -127,10 +144,14 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     };
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
     // A statement that writes reads the data as it was when it started. Plain DML without
-    // sub-queries reads its whole input before writing, so it needs no view.
+    // sub-queries reads its whole input before writing, so it needs no view, unless it may call a
+    // STABLE function, which runs its own queries with the statement's view between the writes.
+    let dml = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
     let reads_after_writes = modify_ctes
-        || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
-            && !(plan.subplans.is_empty() && plan.ctes.is_empty()));
+        || (dml
+            && (!(plan.subplans.is_empty() && plan.ctes.is_empty())
+                || cx.se.env.snapshot().has_non_volatile_functions()))
+        || nested_writes_possible(plan, cx);
     // A STABLE or IMMUTABLE trigger function reads the data as it was before the statement. The
     // writes can reach other tables (partitions, referential actions), so any such trigger counts.
     let stable_triggers = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge) && {

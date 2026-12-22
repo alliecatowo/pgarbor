@@ -106,6 +106,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
+    setrefs::note_function_deps(&mut plan);
     Ok(plan)
 }
 

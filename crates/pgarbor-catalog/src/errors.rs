@@ -140,6 +140,16 @@ pub fn schema_already_exists(name: &str) -> PgError {
     PgError::new(SqlState::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists"))
 }
 
+/// 23505 for `CREATE SCHEMA name` when another transaction committed the name while this statement
+/// waited for the catalog lock. PG checks the name against the statement's snapshot before it inserts
+/// the `pg_namespace` row, so the clash surfaces at the unique index, not as 42P06.
+pub fn schema_name_committed_while_waiting(name: &str) -> PgError {
+    PgError::new(SqlState::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_namespace_nspname_index\"")
+        .with_detail(format!("Key (nspname)=({name}) already exists."))
+        .with_table("pg_catalog", "pg_namespace")
+        .with_constraint("pg_namespace_nspname_index")
+}
+
 /// NOTICE 42P06 `schema "s" already exists, skipping`.
 pub fn schema_already_exists_skipping(name: &str) -> PgError {
     notice(SqlState::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists, skipping"))
@@ -805,6 +815,15 @@ pub fn fk_duplicate_referenced_columns() -> PgError {
 /// 54011 `cannot use more than 32 columns in an index` (PG limit INDEX_MAX_KEYS 32).
 pub fn too_many_index_columns() -> PgError {
     PgError::new(SqlState(*b"54011"), "cannot use more than 32 columns in an index")
+}
+
+/// 42P16 `cannot drop column "a" because it is part of the partition key of relation "t"` (`verb` is
+/// `drop` or `alter`).
+pub fn column_in_partition_key(verb: &str, col: &str, rel: &str) -> PgError {
+    PgError::new(
+        SqlState::INVALID_TABLE_DEFINITION,
+        format!("cannot {verb} column \"{col}\" because it is part of the partition key of relation \"{rel}\""),
+    )
 }
 
 /// 0A000 `cannot drop system column "ctid"`.

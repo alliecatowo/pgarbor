@@ -35,7 +35,7 @@
 //!   (`ALWAYS`/`BY DEFAULT`), `identity_start/increment/maximum/minimum` (text of the identity sequence
 //!   values) and `identity_cycle` `YES`/`NO` (NO for non-identity), `is_generated` `ALWAYS`/`NEVER`,
 //!   `generation_expression` (the generation expression text, e.g. `((a)::text || 'y'::text)`),
-//!   `is_updatable` `YES` for base-table columns (`YES` for views only if updatable: `NO`).
+//!   `is_updatable` `YES` for base-table columns (views: per `view_updatable_events`).
 //!   `scope_*`, `maximum_cardinality`, `character_set_*` NULL (`character_set_name` is set for
 //!   character types in PG: `character_set_catalog/schema` NULL, `character_set_name` = `UTF8`).
 //! - **element_types**: one row per array-typed column/parameter/attribute: `object_catalog,
@@ -61,7 +61,7 @@
 //! - `character_set_name` is NULL: the 18.6 `columns` view says `CAST(null AS sql_identifier)`.
 //! - System relations (OID < 16384) with no stored ACL are treated as `SELECT`-able by PUBLIC (initdb
 //!   grants `=r/postgres` on every system relation; the builtin `Relation`s carry no ACL).
-//! - `is_updatable` is `YES` for tables/partitioned tables only (no auto-updatable views in v1).
+//! - `is_updatable` is `YES` for tables and auto-updatable view columns.
 //! - Builtin types are owned by the bootstrap superuser, which matters for the views that test
 //!   `pg_has_role(typowner, 'USAGE')` only (`column_udt_usage`, `domain_udt_usage`, ...).
 use super::rowbuild::{d, RowBuilder};
@@ -304,6 +304,9 @@ impl TypeCache {
 }
 
 /// Current-user view of the catalog shared by all producers of this file.
+/// `pg_relation_is_updatable` UPDATE | DELETE bits.
+const UPDATE_DELETE_BITS: i32 = (1 << 2) | (1 << 4);
+
 struct Cx<'a> {
     env: &'a CatalogEnv,
     snap: &'a CatalogSnapshot,
@@ -570,10 +573,14 @@ impl VirtualRelation for IsColumns {
                     }
                 }
                 b.set("is_generated", d::text(if col.generated.is_some() { "ALWAYS" } else { "NEVER" }))
-                    .set(
-                        "is_updatable",
-                        d::text(yes_no(matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable))),
-                    );
+                    .set("is_updatable", d::text(yes_no(match rel.kind {
+                        RelKind::Table | RelKind::PartitionedTable => true,
+                        RelKind::View => {
+                            let events = ctx.session.view_updatable_events(rel.oid, false, Some(col.attnum))?;
+                            events & UPDATE_DELETE_BITS == UPDATE_DELETE_BITS
+                        }
+                        _ => false,
+                    })));
                 rows.push(b.finish()?);
             }
         }

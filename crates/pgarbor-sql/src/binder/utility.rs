@@ -211,9 +211,9 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
 
 /// Bind the statement inside PREPARE and finalize its parameter types.
 fn bind_prepared_inner(b: &mut Binder, inner: &Statement) -> Result<(BoundStatement, Vec<TypeId>)> {
-    let bound = dispatch::bind_inner_statement(b, inner, false)?;
     // PG rewrites a prepared statement by the rules of its target like any other.
-    let bound = super::rule_rewrite::rewrite(b, bound)?;
+    let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
+    let bound = super::rule_rewrite::rewrite(b, levels)?;
     let final_types = params::finalize(b)?;
     Ok((bound, final_types))
 }
@@ -606,8 +606,8 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o
         }
     };
-    let bound = dispatch::bind_inner_statement(b, inner, false)?;
-    super::rule_rewrite::check_nested(b, &bound, false)?;
+    let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
+    let bound = super::rule_rewrite::rewrite(b, levels)?;
     Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
 }
 
@@ -1075,7 +1075,13 @@ fn bind_reindex(
             }
         }
     }
-    let kind = if concurrently { MaintenanceKind::ReindexConcurrently } else { MaintenanceKind::Reindex };
+    let kind = match kind {
+        _ if concurrently => MaintenanceKind::ReindexConcurrently,
+        ReindexKind::Schema => MaintenanceKind::ReindexMultiple("REINDEX SCHEMA"),
+        ReindexKind::Database => MaintenanceKind::ReindexMultiple("REINDEX DATABASE"),
+        ReindexKind::System => MaintenanceKind::ReindexMultiple("REINDEX SYSTEM"),
+        ReindexKind::Index | ReindexKind::Table => MaintenanceKind::Reindex,
+    };
     Ok(BoundStatement::Maintenance { kind, targets })
 }
 

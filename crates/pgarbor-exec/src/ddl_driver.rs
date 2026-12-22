@@ -17,11 +17,30 @@
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::{CatalogTxn, DdlOutcome, FollowUp};
-use pgarbor_common::Result;
+use std::ops::Bound;
+
+use pgarbor_common::{KvIter, KvRead, Result};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
-use crate::txn::ExecCatalogStore;
+use crate::txn::{ExecCatalogStore, ExecTxn};
+
+/// The latest committed catalog merged with this transaction's own writes, not the statement's
+/// snapshot. Used after a [`crate::error::catalog_retry`] to see what the lock holder committed.
+pub(crate) struct LatestCatalog<'a> {
+    pub(crate) txn: &'a dyn ExecTxn,
+}
+
+impl KvRead for LatestCatalog<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let rows = self.txn.latest_scan_vec(Bound::Included(key), Bound::Included(key), 1)?;
+        Ok(rows.into_iter().next().map(|(_, value)| value))
+    }
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let rows = self.txn.latest_scan_vec(lower, upper, usize::MAX)?;
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+}
 
 /// Unique-per-call stamp for `finish_statement` (module docs, step 4).
 pub fn next_stamp(txn_id: u64) -> u64 {

@@ -1381,6 +1381,7 @@ mod tests {
             acl: None,
             replica_identity: ReplicaIdentity::Default,
             of_type: None,
+            access_method: 0,
             row_security: false,
             force_row_security: false,
             policies: Vec::new(),

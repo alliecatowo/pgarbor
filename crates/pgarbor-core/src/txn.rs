@@ -55,7 +55,7 @@ use crate::types::{
 };
 use pgarbor_common::{BranchId, CommitSeq, KvIter, KvRead, Oid, RelId, Result, TxnId};
 use pgarbor_storage::TreeSnapshot;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -160,8 +160,8 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
-    /// Temporary relations (tables, indexes, sequences) a read-only transaction may still write.
-    temp_relations: HashSet<Oid>,
+    /// Set while a statement writes a temporary relation, which a read-only transaction allows.
+    pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -223,7 +223,7 @@ impl Txn {
             kind: opts.kind,
             isolation: opts.isolation,
             read_only,
-            temp_relations: HashSet::new(),
+            temp_writes: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -362,18 +362,10 @@ impl Txn {
             _ => Ok(()),
         }
     }
-    /// Name the session's temporary relations. PostgreSQL lets a read-only transaction change their
-    /// contents (not their definitions), so writes to their data are exempt from 25006.
-    pub fn set_temp_relations(&mut self, relations: impl IntoIterator<Item = Oid>) {
-        self.temp_relations = relations.into_iter().collect();
-    }
-    /// Add to the set named by [`Txn::set_temp_relations`].
-    pub fn extend_temp_relations(&mut self, relations: impl IntoIterator<Item = Oid>) {
-        self.temp_relations.extend(relations);
-    }
-    /// Whether `relid` was named by [`Txn::set_temp_relations`].
-    pub fn is_temp_relation(&self, relid: Oid) -> bool {
-        self.temp_relations.contains(&relid)
+    /// Allow (or stop allowing) key-value writes in a read-only transaction, for writes to a
+    /// temporary relation. Returns the previous setting.
+    pub fn set_temp_writes(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.temp_writes, on)
     }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {

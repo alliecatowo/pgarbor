@@ -14,18 +14,19 @@
 //!   "cannot insert into view", 0A000 "cannot insert into column"), map view attnums to base attnums,
 //!   add the view quals to UPDATE/DELETE, build the WITH CHECK OPTIONs and replace the target by the base
 //!   table (view column defaults override the base defaults).
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{RelKind, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{Ident, Statement};
 
-use super::context::Binder;
+use super::context::{BindContext, Binder};
 use super::from::relation_range_entry;
 use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
-    Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, DistinctSpec,
+    ArbiterSpec, Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, ConflictAction,
+    DistinctSpec, PseudoRelation,
     ExprKind, FromItem, InsertSource, QueryBody, RangeKind, TargetTable, TargetWco, WcoKind,
 };
 use crate::parser;
@@ -49,6 +50,11 @@ pub struct ViewLevel {
     pub col_map: Vec<Option<i16>>,
     /// The view's WHERE, over the BASE table (`Column{0, 1, attnum}`).
     pub qual: Option<BoundExpr>,
+    /// Attnums of the view's columns that have a default of their own.
+    pub default_cols: Vec<i16>,
+    /// The role whose privileges apply to the relation the view selects from: its owner, or `None` (the
+    /// current user) for a `security_invoker` view.
+    pub runs_as: Option<Oid>,
 }
 
 /// Result of [`analyze_view`].
@@ -56,7 +62,8 @@ pub struct ViewLevel {
 pub struct ViewInfo {
     /// Outermost (the DML target) first. Analysis stops at the first non-updatable level.
     pub levels: Vec<ViewLevel>,
-    /// The base table when every level is updatable.
+    /// The base table when every level is updatable; a view underneath when the statement stops there
+    /// because that view takes it as written (`rule_rewrite::takes_view_as_written`).
     pub base: Option<Oid>,
     /// Per OUTER view attnum: the column expression over the base table (`None` when unavailable).
     pub col_exprs: Vec<Option<BoundExpr>>,
@@ -65,8 +72,13 @@ pub struct ViewInfo {
 impl ViewInfo {
     /// Base attnum of an outer view column (through every level), if it is updatable everywhere.
     pub fn base_attnum(&self, attnum: i16) -> Option<i16> {
+        self.base_attnum_from(0, attnum)
+    }
+
+    /// Base attnum of column `attnum` of the view at `level`.
+    fn base_attnum_from(&self, level: usize, attnum: i16) -> Option<i16> {
         let mut a = attnum;
-        for level in &self.levels {
+        for level in self.levels.iter().skip(level) {
             let idx = usize::try_from(a).ok()?.checked_sub(1)?;
             if level.col_details.get(idx).copied().flatten().is_some() {
                 return None;
@@ -159,8 +171,85 @@ enum Inner {
     View(Oid),
 }
 
-/// Analyze the chain of views starting at `rel` (module docs).
-pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
+/// Analyze the chain of views starting at `rel` (module docs). For a statement of `kind` the chain ends
+/// early at a view underneath that takes such a statement as written.
+pub fn analyze_view(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<ViewInfo> {
+    let ViewChain { mut levels, raw_exprs, base } = view_chain(b, rel, kind)?;
+    compose_view(rel, &mut levels, &raw_exprs, base)
+}
+
+/// The levels of a view chain before their expressions are composed over the base table.
+struct ViewChain {
+    levels: Vec<ViewLevel>,
+    /// Column expressions of each level over ITS from entry (rt k), plus that rt.
+    raw_exprs: Vec<(u32, Vec<Option<BoundExpr>>)>,
+    base: Option<Oid>,
+}
+
+/// PG `relation_is_updatable` (rewriteHandler.c) for a view: the events it supports, as
+/// `1 << CmdType` bits. `column` restricts the question to one view column.
+pub fn view_updatable_events(ctx: &BindContext, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
+    // System views are virtual relations without a definition to analyze.
+    if view < super::expr_func::FIRST_USER_OID {
+        return Ok(0);
+    }
+    let Some(rel) = ctx.env.snapshot().relation(view).cloned() else {
+        return Ok(0);
+    };
+    let src = crate::source::SourceMap::new("");
+    let mut b = Binder::new(ctx, &src);
+    let chain = view_chain(&mut b, &rel, None)?;
+    Ok(level_events(ctx, &chain, 0, include_triggers, column.map(Some)))
+}
+
+/// `column`: `None` = no column restriction, `Some(None)` = an empty set of columns.
+fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers: bool, column: Option<Option<i16>>) -> i32 {
+    const UPDATE: i32 = 1 << 2;
+    const INSERT: i32 = 1 << 3;
+    const DELETE: i32 = 1 << 4;
+    let Some(level) = chain.levels.get(i) else { return 0 };
+    let snap = ctx.env.snapshot();
+    let mut events = 0;
+    if let Some(rel) = snap.relation(level.view_oid) {
+        for rule in rel.rules.iter().filter(|r| r.instead && r.qual.is_none()) {
+            events |= match rule.event {
+                b'2' => UPDATE,
+                b'3' => INSERT,
+                b'4' => DELETE,
+                _ => 0,
+            };
+        }
+    }
+    if include_triggers {
+        for t in snap.triggers_of(level.view_oid).filter(|t| t.timing == TriggerTiming::InsteadOf) {
+            for (event, bit) in [(TriggerEvent::Update, UPDATE), (TriggerEvent::Insert, INSERT), (TriggerEvent::Delete, DELETE)] {
+                if t.events.contains(&event) {
+                    events |= bit;
+                }
+            }
+        }
+    }
+    if level.stmt_detail.is_some() {
+        return events;
+    }
+    let (updatable, mapped) = match column {
+        None => (level.has_updatable_col, None),
+        Some(c) => {
+            let idx = c.and_then(|a| usize::try_from(a).ok()).and_then(|a| a.checked_sub(1));
+            let mapped = idx.and_then(|k| level.col_map.get(k).copied().flatten());
+            (mapped.is_some(), Some(mapped))
+        }
+    };
+    let auto = if updatable { UPDATE | INSERT | DELETE } else { DELETE };
+    if i + 1 < chain.levels.len() {
+        events |= auto & level_events(ctx, chain, i + 1, include_triggers, mapped);
+    } else if chain.base.is_some() {
+        events |= auto;
+    }
+    events
+}
+
+fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<ViewChain> {
     let mut levels: Vec<ViewLevel> = Vec::new();
     // Column expressions of each level over ITS from entry (rt k), plus that rt.
     let mut raw_exprs: Vec<(u32, Vec<Option<BoundExpr>>)> = Vec::new();
@@ -182,6 +271,8 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
             col_details: vec![Some("View columns that are not columns of their base relation are not updatable."); ncols],
             col_map: vec![None; ncols],
             qual: None,
+            default_cols: cur.columns.iter().filter(|c| !c.dropped && c.default.is_some()).map(|c| c.attnum).collect(),
+            runs_as: (!super::ddl_view::is_security_invoker(&cur)).then_some(cur.owner),
         };
         if level.stmt_detail.is_some() {
             levels.push(level);
@@ -261,15 +352,28 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
                 break;
             }
             Inner::View(oid) => {
-                cur = env
+                let view = env
                     .snapshot()
                     .relation(oid)
-                    .cloned()
                     .ok_or_else(|| PgError::internal("view analysis: inner view vanished"))?;
+                if kind.is_some_and(|k| super::rule_rewrite::takes_view_as_written(b, view, k)) {
+                    base = Some(oid);
+                    break;
+                }
+                cur = view.clone();
             }
         }
     }
 
+    Ok(ViewChain { levels, raw_exprs, base })
+}
+
+fn compose_view(
+    rel: &Relation,
+    levels: &mut Vec<ViewLevel>,
+    raw_exprs: &[(u32, Vec<Option<BoundExpr>>)],
+    base: Option<Oid>,
+) -> Result<ViewInfo> {
     // Compose expressions from the innermost level outwards: substitute each level's references to
     // its FROM entry by the inner level's column expressions (over the base, rt 1).
     let mut inner_cols: Option<Vec<Option<BoundExpr>>> = None;
@@ -289,7 +393,7 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
         inner_cols = Some(composed);
     }
     let col_exprs = if base.is_some() { inner_cols.unwrap_or_default() } else { vec![None; rel.columns.len()] };
-    Ok(ViewInfo { levels, base, col_exprs })
+    Ok(ViewInfo { levels: std::mem::take(levels), base, col_exprs })
 }
 
 /// Rewrite references to range entry `from_rt` (level 0): to `inner[attnum-1]` when the entry is an
@@ -330,7 +434,7 @@ pub fn open_view_target(
     kind: DmlKind,
     bind_defaults: bool,
 ) -> Result<(TargetTable, u32)> {
-    let info = analyze_view(b, rel)?;
+    let info = analyze_view(b, rel, Some(kind))?;
     let alias_name: String = match alias {
         Some(id) => b.ident(id),
         None => rel.name.clone(),
@@ -440,7 +544,7 @@ fn column_error(kind: DmlKind, col: &str, view: &str, detail: &str) -> PgError {
 pub fn check_updatable(info: &ViewInfo, kinds: &[DmlKind], merge: bool, modified: &[i16]) -> Result<()> {
     let check_cols = kinds.iter().any(|k| matches!(k, DmlKind::Insert | DmlKind::Update | DmlKind::Copy));
     let mut cols: Vec<i16> = modified.to_vec();
-    for level in &info.levels {
+    for (depth, level) in info.levels.iter().enumerate() {
         if let Some(d) = level.stmt_detail {
             let k = kinds.first().copied().unwrap_or(DmlKind::Update);
             return Err(view_error(k, merge, &level.view_name, d));
@@ -448,6 +552,14 @@ pub fn check_updatable(info: &ViewInfo, kinds: &[DmlKind], merge: bool, modified
         if check_cols && !level.has_updatable_col {
             let k = kinds.iter().copied().find(|k| *k != DmlKind::Delete).unwrap_or(DmlKind::Update);
             return Err(view_error(k, merge, &level.view_name, "Views that have no updatable columns are not automatically updatable."));
+        }
+        // An INSERT also writes the columns that a view underneath has a default for.
+        if depth > 0 && kinds.contains(&DmlKind::Insert) {
+            for a in &level.default_cols {
+                if !cols.contains(a) {
+                    cols.push(*a);
+                }
+            }
         }
         let mut next: Vec<i16> = Vec::with_capacity(cols.len());
         for a in &cols {
@@ -512,22 +624,37 @@ fn and_all(mut parts: Vec<BoundExpr>) -> Option<BoundExpr> {
     }
 }
 
-/// Base `TargetTable` with the view's column defaults moved onto the base columns.
-fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool) -> Result<TargetTable> {
-    let base_oid = info.base.ok_or_else(|| PgError::internal("updatable view without a base table"))?;
-    let env = b.env;
-    let base = env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
-    let mut tt = build_target_table(b, base, bind_defaults)?;
-    for vc in &view_tt.columns {
-        if vc.dropped {
-            continue;
-        }
-        if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum(vc.attnum)) {
+/// Move the column defaults of the view at `level` onto the base columns.
+fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt: &TargetTable) {
+    for vc in view_tt.columns.iter().filter(|c| !c.dropped) {
+        if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum)) {
             if let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1)) {
                 bc.default = Some(d.clone());
             }
         }
     }
+}
+
+/// Base `TargetTable` with the column defaults of every view on the way moved onto the base columns.
+fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool) -> Result<TargetTable> {
+    let base_oid = info.base.ok_or_else(|| PgError::internal("updatable view without a base table"))?;
+    let env = b.env;
+    let base = env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
+    let mut tt = build_target_table(b, base, bind_defaults)?;
+    if base.kind == RelKind::View {
+        tt.check_as = info.levels.last().and_then(|l| l.runs_as);
+    }
+    // The outermost view that has a default for a column decides it.
+    if bind_defaults {
+        for (depth, level) in info.levels.iter().enumerate().skip(1).rev() {
+            if !level.default_cols.is_empty() {
+                let view = view_relation(b, level.view_oid)?;
+                let inner = build_target_table(b, view, true)?;
+                overlay_defaults(&mut tt, info, depth, &inner);
+            }
+        }
+    }
+    overlay_defaults(&mut tt, info, 0, view_tt);
     Ok(tt)
 }
 
@@ -546,11 +673,89 @@ fn map_defaults(info: &ViewInfo, e: BoundExpr) -> Result<BoundExpr> {
     })
 }
 
+/// What an `ON CONFLICT DO UPDATE` writes.
+struct Arbitration {
+    assigned: Vec<i16>,
+}
+
+fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
+    match &ins.on_conflict.as_ref()?.action {
+        ConflictAction::DoUpdate { assignments, .. } => Some(Arbitration {
+            assigned: assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect(),
+        }),
+        ConflictAction::DoNothing => None,
+    }
+}
+
+/// Move `ON CONFLICT` of an INSERT through a view onto the base table (PG `rewriteTargetView`): the
+/// inference columns, the SET targets and the `excluded` references name view columns. References to the
+/// existing row are already bound to base columns.
+fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins: &mut BoundInsert) -> Result<()> {
+    let Some(oc) = ins.on_conflict.as_mut() else { return Ok(()) };
+    if let ArbiterSpec::Inferred { elements, predicate } = &mut oc.arbiter.spec {
+        let mut attnums: Vec<i16> = Vec::with_capacity(elements.len());
+        for element in elements.iter_mut() {
+            let (view_attnum, ty) = match &element.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.attnum >= 1 && predicate.is_none() => (c.attnum, element.ty),
+                _ => {
+                    return Err(PgError::unimplemented(
+                        "SQL-25",
+                        "ON CONFLICT inference expressions and predicates on a view",
+                    ))
+                }
+            };
+            let Some(attnum) = info.base_attnum(view_attnum) else {
+                return Err(PgError::unimplemented("SQL-25", "ON CONFLICT inference on a computed view column"));
+            };
+            *element = BoundExpr::column(0, 1, attnum, ty);
+            if !attnums.contains(&attnum) {
+                attnums.push(attnum);
+            }
+        }
+        attnums.sort_unstable();
+        oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &[], None)?;
+    }
+    let excluded_rt = oc.excluded_rt;
+    let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };
+    let to_base = |e: BoundExpr| -> Result<BoundExpr> {
+        if e.contains_sublink() {
+            return Err(PgError::unimplemented("SQL-25", "sub-queries in ON CONFLICT DO UPDATE on a view"));
+        }
+        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match &x.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == excluded_rt => match info.base_attnum(c.attnum) {
+                    Some(attnum) => Ok(BoundExpr::column(0, excluded_rt, attnum, x.ty)),
+                    None => Err(PgError::unimplemented("SQL-25", "this excluded column of a view")),
+                },
+                _ => Ok(x),
+            }
+        })
+    };
+    for a in assignments.iter_mut() {
+        let v = std::mem::replace(&mut a.value, BoundExpr::bool_const(false));
+        a.value = to_base(v)?;
+    }
+    map_assignments(info, assignments)?;
+    if let Some(w) = where_.take() {
+        *where_ = Some(to_base(w)?);
+    }
+    // `excluded` holds a proposed base-table row.
+    let env = b.env;
+    let rel = env.snapshot().relation(base.oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
+    let mut entry = relation_range_entry(b, rel, Some("excluded"), false)?;
+    if let RangeKind::Relation { pseudo, .. } = &mut entry.kind {
+        *pseudo = Some(PseudoRelation::Excluded);
+    }
+    let slot = (excluded_rt as usize).checked_sub(1).and_then(|i| ins.range_table.get_mut(i));
+    *slot.ok_or_else(|| PgError::internal("binder: excluded range entry missing"))? = entry;
+    Ok(())
+}
+
 /// INSERT into a view (module docs).
 pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     let view = view_relation(b, ins.target.oid)?.clone();
-    let info = analyze_view(b, &view)?;
-    super::rule_rewrite::check_auto_update(b, &view, &info, DmlKind::Insert)?;
+    let info = analyze_view(b, &view, Some(DmlKind::Insert))?;
+    super::rule_rewrite::check_auto_update(b, &info, DmlKind::Insert)?;
     // Columns the statement writes: supplied ones and omitted ones that have a view default.
     let mut modified: Vec<i16> = ins.columns.clone();
     for c in ins.target.live_columns() {
@@ -558,12 +763,15 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
             modified.push(c.attnum);
         }
     }
-    check_updatable(&info, &[DmlKind::Insert], false, &modified)?;
-    if ins.on_conflict.is_some() {
-        return Err(PgError::unimplemented("SQL-25", "INSERT ... ON CONFLICT on a view"));
+    let mut kinds = vec![DmlKind::Insert];
+    if let Some(Arbitration { assigned, .. }) = arbitration(ins) {
+        kinds.push(DmlKind::Update);
+        modified.extend(assigned);
     }
+    check_updatable(&info, &kinds, false, &modified)?;
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);
+    rewrite_on_conflict(b, &info, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
         cols.push(map_attnum(&info, *a)?);
@@ -599,15 +807,31 @@ fn map_assignments(info: &ViewInfo, assignments: &mut [Assignment]) -> Result<()
     Ok(())
 }
 
+/// Resolve `SET column = DEFAULT` against the view itself: unlike an INSERT, which leaves an omitted column to
+/// the relation underneath, an UPDATE sets a view column without a default of its own to NULL (PG
+/// `rewriteTargetListIU`).
+fn resolve_update_defaults(view_tt: &TargetTable, assignments: &mut [Assignment]) -> Result<()> {
+    for a in assignments.iter_mut() {
+        let v = std::mem::replace(&mut a.value, BoundExpr::bool_const(false));
+        a.value = v.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            let ExprKind::SetToDefault { attnum } = &x.kind else { return Ok(x) };
+            let default = view_tt.column(*attnum).and_then(|c| c.default.clone());
+            Ok(default.unwrap_or_else(|| BoundExpr::null(x.ty)))
+        })?;
+    }
+    Ok(())
+}
+
 /// UPDATE of a view (module docs).
 pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     let view = view_relation(b, upd.target.oid)?.clone();
-    let info = analyze_view(b, &view)?;
-    super::rule_rewrite::check_auto_update(b, &view, &info, DmlKind::Update)?;
+    let info = analyze_view(b, &view, Some(DmlKind::Update))?;
+    super::rule_rewrite::check_auto_update(b, &info, DmlKind::Update)?;
     let modified: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
     let mut tt = base_target(b, &info, &upd.target, true)?;
     tt.wco = view_wcos(&info);
+    resolve_update_defaults(&upd.target, &mut upd.assignments)?;
     map_assignments(&info, &mut upd.assignments)?;
     let mut parts: Vec<BoundExpr> = upd.where_.take().into_iter().collect();
     parts.extend(view_quals(&info, upd.target_rt)?);
@@ -619,8 +843,8 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
 /// DELETE from a view (module docs).
 pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let view = view_relation(b, del.target.oid)?.clone();
-    let info = analyze_view(b, &view)?;
-    super::rule_rewrite::check_auto_update(b, &view, &info, DmlKind::Delete)?;
+    let info = analyze_view(b, &view, Some(DmlKind::Delete))?;
+    super::rule_rewrite::check_auto_update(b, &info, DmlKind::Delete)?;
     check_updatable(&info, &[DmlKind::Delete], false, &[])?;
     let tt = base_target(b, &info, &del.target, false)?;
     let mut parts: Vec<BoundExpr> = del.where_.take().into_iter().collect();
@@ -634,7 +858,11 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
 pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()> {
     use crate::ir::MergeActionKind;
     let view = view_relation(b, m.target.oid)?.clone();
-    let info = analyze_view(b, &view)?;
+    let info = analyze_view(b, &view, None)?;
+    // The caller checked the outer view; the views underneath are retargeted here.
+    for level in info.levels.iter().skip(1) {
+        super::rule_rewrite::reject_merge(b, level.view_oid)?;
+    }
     let mut kinds: Vec<DmlKind> = Vec::new();
     let mut modified: Vec<i16> = Vec::new();
     for w in &m.whens {
@@ -668,7 +896,10 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     tt.wco = view_wcos(&info);
     for w in m.whens.iter_mut() {
         match &mut w.action {
-            MergeActionKind::Update { assignments } => map_assignments(&info, assignments)?,
+            MergeActionKind::Update { assignments } => {
+                resolve_update_defaults(&m.target, assignments)?;
+                map_assignments(&info, assignments)?;
+            }
             MergeActionKind::Insert { columns, values, .. } => {
                 for a in columns.iter_mut() {
                     *a = map_attnum(&info, *a)?;

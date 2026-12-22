@@ -791,6 +791,7 @@ mod tests {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: Vec::new(),
         }
     }
@@ -843,6 +844,7 @@ mod tests {
                 opclass: 1978,
                 descending: false,
                 nulls_first: false,
+                stat_target: None,
             }],
             n_key_columns: 1,
             unique: true,

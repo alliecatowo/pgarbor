@@ -144,7 +144,7 @@ pub enum ReplicaIdentitySetting {
 // ---------------------------------------------------------------------------------------------
 
 /// Plural used by `ALTER action ... cannot be performed on relation` DETAIL lines.
-fn kind_plural(kind: RelKind) -> &'static str {
+pub(crate) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::Table => "tables",
         RelKind::PartitionedTable => "partitioned tables",
@@ -432,7 +432,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Re-deparse every stored expression that depends on one of `targets` (any sub-id) through
     /// `rewriter`, against the catalog AFTER the change was applied.
-    fn rewrite_dependents(
+    pub(crate) fn rewrite_dependents(
         &mut self,
         targets: &[ObjectAddress],
         change: &NameChange,

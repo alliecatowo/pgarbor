@@ -229,6 +229,8 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
             "tsvector_ops" => Some(KeyRule::TsVector),
             _ => None,
         },
+        // Inclusion summaries are lossy: every range holding a value is read and rechecked.
+        3580 if row.name.ends_with("_inclusion_ops") => Some(KeyRule::Scan),
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
         _ => None,
     }
@@ -273,6 +275,41 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
 pub fn search_strategy(opclass: Oid, operator: Oid) -> Option<i16> {
     let family = builtin_opclass(opclass)?.family;
     builtin::ext_rows::AMOPS.iter().find(|r| r.1 == family && r.6 == operator && r.5 == b's').map(|r| r.4)
+}
+
+/// `opcfamily` of a builtin or user operator class.
+pub fn opclass_family(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
+    builtin_opclass(opclass)
+        .map(|c| c.family)
+        .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.family))
+}
+
+/// The equality operator of a btree or hash operator class over its input type
+/// (PG `get_opfamily_member_for_cmptype` with `COMPARE_EQ`).
+pub fn equality_operator(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
+    let (method, input) = match builtin_opclass(opclass) {
+        Some(c) => (c.method, c.input_type),
+        None => env.snapshot().user_opclass(opclass).map(|c| (c.method, c.input_type))?,
+    };
+    let strategy = if method == IndexMethod::Btree.am_oid() {
+        3
+    } else if method == IndexMethod::Hash.am_oid() {
+        1
+    } else {
+        return None;
+    };
+    let family = opclass_family(env, opclass)?;
+    let builtin = builtin::ext_rows::AMOPS
+        .iter()
+        .find(|r| r.1 == family && r.2 == input && r.3 == input && r.4 == strategy && r.5 == b's')
+        .map(|r| r.6);
+    builtin.or_else(|| {
+        let entries = &env.snapshot().user_opfamily(family)?.operators;
+        entries
+            .iter()
+            .find(|o| o.lefttype == input && o.righttype == input && o.strategy == strategy)
+            .map(|o| o.operator)
+    })
 }
 
 // ---------------------------------------------------------------------------------- reloptions
@@ -401,9 +438,10 @@ mod tests {
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
                 783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),
                 783 | 4000 => assert_eq!(rule, Some(KeyRule::Scan)),
-                3580 if row.name.contains("bloom") || row.name.contains("multi") || row.name.contains("inclusion") => {
+                3580 if row.name.contains("bloom") || row.name.contains("multi") => {
                     assert_eq!(rule, None, "{}", row.name)
                 }
+                3580 if row.name.contains("inclusion") => assert_eq!(rule, Some(KeyRule::Scan), "{}", row.name),
                 3580 => assert_eq!(rule, Some(KeyRule::MinMax), "{}", row.name),
                 _ => {}
             }

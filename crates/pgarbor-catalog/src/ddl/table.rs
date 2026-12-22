@@ -103,6 +103,9 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
     }
     for c in constraints {
         match &c.kind {
+            ConstraintSpecKind::UsingIndex { .. } => {
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"));
+            }
             ConstraintSpecKind::PrimaryKey { columns: cols, include } => {
                 if pk_seen {
                     return Err(errors::multiple_primary_keys(table));
@@ -320,6 +323,11 @@ impl<'a> CatalogTxn<'a> {
             columns.push(col);
         }
 
+        let access_method = match &spec.extra.access_method {
+            None => 0,
+            Some(name) => self.table_access_method(name)?,
+        };
+
         // 4. the relation row. NOT NULL flags are set by the constraint creator (and re-asserted below).
         self.put(CatalogObject::Relation(Relation {
             oid: table_oid,
@@ -344,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: spec.extra.of_type,
+            access_method: access_method,
             inherits: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::relation(table_oid));
@@ -431,10 +440,26 @@ impl<'a> CatalogTxn<'a> {
         specs.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::Exclusion { .. })).cloned());
         let foreign_keys: Vec<ConstraintSpec> =
             spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::ForeignKey { .. })).cloned().collect();
+        // A partition gets its parent's indexes first, then the constraints it declares itself.
+        let mut own: Vec<ConstraintSpec> = Vec::new();
+        if spec.extra.partition_of.is_some() {
+            let on_index = |c: &ConstraintSpec| {
+                matches!(
+                    c.kind,
+                    ConstraintSpecKind::PrimaryKey { .. }
+                        | ConstraintSpecKind::Unique { .. }
+                        | ConstraintSpecKind::Exclusion { .. }
+                )
+            };
+            (own, specs) = specs.into_iter().partition(on_index);
+            own.extend(foreign_keys.iter().cloned());
+        }
         // The objects of LIKE clauses come between the table's own indexes and its foreign keys.
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
-        constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
+        if spec.extra.partition_of.is_none() {
+            constraints.extend(self.add_constraints_to_new_table(table_oid, &foreign_keys)?);
+        }
 
         // Re-assert Column::not_null for the folded NOT NULL columns.
         let need_fix = match self.data().relations.get(&table_oid) {
@@ -457,6 +482,10 @@ impl<'a> CatalogTxn<'a> {
             self.finish_inheritance(table_oid, m, spec)?;
         }
         self.finish_partitioning(table_oid, spec)?;
+        if !own.is_empty() {
+            constraints.extend(self.add_constraints_to_new_table(table_oid, &own)?);
+            self.check_partitioned_indexes(table_oid)?;
+        }
         if let Some(p) = &spec.extra.partition_of {
             self.clone_row_triggers_to_partition(p.parent, table_oid)?;
         }

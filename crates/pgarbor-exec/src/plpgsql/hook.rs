@@ -338,28 +338,37 @@ impl Interp {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };
         let proc_args = crate::plfunc::lookup(cx, call.procedure)?;
-        let names: Vec<String> = proc_args
+        // Each OUT / INOUT parameter as the errors name it: by name, else by its 1-based position.
+        let labels: Vec<String> = proc_args
             .args
             .iter()
-            .filter(|a| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
-            .map(|a| a.name.clone())
+            .enumerate()
+            .filter(|(_, a)| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
+            .map(|(i, a)| if a.name.is_empty() { (i + 1).to_string() } else { format!("\"{}\"", a.name) })
             .collect();
         let refs = hook.refs.borrow();
+        let vars = self.vars.borrow();
         let mut targets = Vec::with_capacity(call.outputs.len());
-        for (name, arg) in names.iter().zip(call.outputs.iter()) {
+        for (label, arg) in labels.iter().zip(call.outputs.iter()) {
             let var = match arg.kind {
                 pgarbor_sql::ir::ExprKind::Param(p) => p.checked_sub(hook.base + 1).and_then(|i| refs.get(i as usize)).cloned(),
                 _ => None,
             };
-            match var {
-                Some(v) => targets.push(v),
-                None => {
-                    return Err(PgError::new(
-                        SqlState::SYNTAX_ERROR,
-                        format!("procedure parameter \"{name}\" is an output parameter but corresponding argument is not writable"),
-                    ))
-                }
+            let Some(v) = var else {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("procedure parameter {label} is an output parameter but corresponding argument is not writable"),
+                ));
+            };
+            // PG `exec_check_assignable`: a CONSTANT variable, or a field of one, is not a target.
+            let (VarRef::Var(idx) | VarRef::Field(idx, _)) = &v;
+            if let Some(var) = vars.get(*idx).filter(|var| var.constant) {
+                return Err(PgError::new(
+                    SqlState::from_code("22005").unwrap_or(SqlState::SYNTAX_ERROR),
+                    format!("variable \"{}\" is declared CONSTANT", var.name),
+                ));
             }
+            targets.push(v);
         }
         Ok(targets)
     }

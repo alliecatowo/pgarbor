@@ -82,7 +82,7 @@ pub fn values_output_columns(values: &BoundValues, aliases: &[String]) -> Vec<Ou
 }
 
 /// True when `ty` is a composite (row) type, the only target a ROW literal is field-coerced into.
-pub(super) fn is_composite_type(b: &Binder, ty: TypeId) -> bool {
+fn is_composite_type(b: &Binder, ty: TypeId) -> bool {
     let env: &dyn pgarbor_types::TypeEnv = b.env;
     env.type_info(ty.oid).is_some_and(|t| t.typtype == b'c')
 }
@@ -171,7 +171,7 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
         for (i, e) in row.content.iter().enumerate() {
             if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
-            } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_fields(e), targets.get(i)) {
+            } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(i)) {
                 // A ROW literal for a composite column keeps its unknown fields unknown so each one
                 // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
                 if is_composite_type(b, target.ty) {
