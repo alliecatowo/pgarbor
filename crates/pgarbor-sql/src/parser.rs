@@ -4266,6 +4266,60 @@ fn reject_table_command_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Resu
     Ok(())
 }
 
+/// `MERGE INTO name *` (gram.y `relation_expr`): the explicit star asks for descendants, which is already the
+/// default, and sqlparser does not read it. `ONLY name *` keeps the star, so it stays a syntax error.
+fn strip_merge_target_star(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let word = |toks: &[TokenWithSpan], k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
+    let mut i = 0;
+    while i < toks.len() {
+        let into = if word(&toks, i, "MERGE") { next_significant(&toks, i + 1) } else { None };
+        i += 1;
+        let Some(into) = into.filter(|&k| word(&toks, k, "INTO")) else { continue };
+        let Some(mut k) = next_significant(&toks, into + 1) else { continue };
+        if word(&toks, k, "ONLY") {
+            continue;
+        }
+        while let Some(next) = next_significant(&toks, k + 1) {
+            match toks[next].token {
+                Token::Period => match next_significant(&toks, next + 1) {
+                    Some(part) => k = part,
+                    None => break,
+                },
+                Token::Mul => {
+                    toks.remove(next);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    toks
+}
+
+/// `TRUNCATE ... { RESTART | CONTINUE }` requires `IDENTITY` (gram.y `opt_restart_seqs`): PostgreSQL reads
+/// the first word and fails at whatever follows it, where sqlparser stops at the word itself.
+fn reject_truncate_identity_tail(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let Some(first) = next_significant(toks, 0) else { return Ok(()) };
+    if bare_word(&toks[first].token).as_deref() != Some("TRUNCATE") {
+        return Ok(());
+    }
+    let mut prev = first;
+    while let Some(i) = next_significant(toks, prev + 1) {
+        // Directly after these, the word is a table name.
+        let names_table = matches!(toks[prev].token, Token::Comma | Token::Period)
+            || matches!(bare_word(&toks[prev].token).as_deref(), Some("TRUNCATE" | "TABLE" | "ONLY"));
+        if !names_table && matches!(bare_word(&toks[i].token).as_deref(), Some("RESTART" | "CONTINUE")) {
+            return match next_significant(toks, i + 1) {
+                Some(n) if bare_word(&toks[n].token).as_deref() == Some("IDENTITY") => Ok(()),
+                Some(n) => Err(syntax_error::token_problem(&toks[n], src)),
+                None => Err(diag::syntax_error_eof(src.end_pos())),
+            };
+        }
+        prev = i;
+    }
+    Ok(())
+}
+
 /// PostgreSQL `TABLE name [clauses]` (gram.y simple_select) is `SELECT * FROM name [clauses]`. sqlparser
 /// reads TABLE only inside a query body, and its table form consumes three tokens (so `ORDER BY` after
 /// the name is lost), so a leading TABLE is rewritten to `SELECT * FROM` before parsing.
@@ -5227,25 +5281,88 @@ fn reject_cte_search_cycle(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()
     Ok(())
 }
 
+/// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `ALTER CONSTRAINT`
+/// (see [`mark_alter_constraint`]).
+pub const ALTER_CONSTRAINT_MARKER: &str = "\0pgarbor alter constraint:";
+
 /// `ALTER TABLE t ALTER CONSTRAINT name { [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY .. }` (gram.y
-/// `AlterConstraintStmt`): changing a constraint's attributes in place is not implemented, so the form is 0A000
-/// at `CONSTRAINT` instead of a syntax error.
-fn reject_alter_constraint(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+/// `AlterConstraintStmt`, `ConstraintAttributeSpec`). sqlparser lacks it, so the item becomes
+/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred and enforced
+/// (`y`, `n`, or `-` when not written) and one for a quoted name. `INHERIT` / `NO INHERIT` / `NOT VALID`
+/// stay 0A000.
+fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
-        return Ok(());
+        return Ok(toks);
     }
-    for k in 2..sig.len().saturating_sub(1) {
-        if word(k).as_deref() == Some("ALTER") && word(k + 1).as_deref() == Some("CONSTRAINT") {
-            let err = PgError::unimplemented("SQL-01", "ALTER TABLE ALTER CONSTRAINT");
-            return Err(match src.char_pos(toks[sig[k + 1]].span.start) {
-                Some(pos) => err.with_position(pos),
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0usize;
+    for k in 2..sig.len() {
+        if word(k).as_deref() != Some("ALTER") || word(k + 1).as_deref() != Some("CONSTRAINT") {
+            continue;
+        }
+        let Some(&name_at) = sig.get(k + 2) else { continue };
+        let Token::Word(name) = &toks[name_at].token else { continue };
+        let pos = |j: usize| sig.get(j).and_then(|&i| src.char_pos(toks[i].span.start));
+        let conflict = |j: usize| {
+            PgError::syntax("conflicting constraint properties", pos(j))
+        };
+        // [deferrable, initially deferred, enforced]
+        let mut flags: [Option<bool>; 3] = [None; 3];
+        let mut j = k + 3;
+        let mut last = k + 2;
+        while j < sig.len() {
+            let not = word(j).as_deref() == Some("NOT");
+            let at = j + usize::from(not);
+            let (slot, value, end) = match word(at).as_deref() {
+                Some("DEFERRABLE") => (0, !not, at),
+                Some("ENFORCED") => (2, !not, at),
+                Some("INITIALLY") if !not => match word(at + 1).as_deref() {
+                    Some("DEFERRED") => (1, true, at + 1),
+                    Some("IMMEDIATE") => (1, false, at + 1),
+                    _ => break,
+                },
+                _ => break,
+            };
+            if flags[slot].is_some_and(|v| v != value) {
+                return Err(conflict(j));
+            }
+            flags[slot] = Some(value);
+            if flags[0] == Some(false) && flags[1] == Some(true) {
+                return Err(PgError::syntax("constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos(j)));
+            }
+            last = end;
+            j = end + 1;
+        }
+        if !matches!(sig.get(j).map(|&i| &toks[i].token), None | Some(Token::Comma | Token::SemiColon)) {
+            let err = PgError::unimplemented("SQL-01", "this form of ALTER TABLE ALTER CONSTRAINT");
+            return Err(match pos(k + 1) {
+                Some(p) => err.with_position(p),
                 None => err,
             });
         }
+        let flag = |f: Option<bool>| match f {
+            Some(true) => 'y',
+            Some(false) => 'n',
+            None => '-',
+        };
+        let marked = format!(
+            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}:{}",
+            flag(flags[0]),
+            flag(flags[1]),
+            flag(flags[2]),
+            flag(Some(name.quote_style.is_some())),
+            name.value
+        );
+        out.extend_from_slice(&toks[copied..sig[k]]);
+        out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), toks[sig[k]].span));
+        out.extend_from_slice(&toks[sig[k] + 1..name_at]);
+        out.push(TokenWithSpan::new(Token::make_word(&marked, Some('"')), toks[name_at].span));
+        copied = sig[last] + 1;
     }
-    Ok(())
+    out.extend_from_slice(&toks[copied..]);
+    Ok(out)
 }
 
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
@@ -5760,11 +5877,13 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = mark_paren_star(&toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
+    let toks = strip_merge_target_star(toks);
+    reject_truncate_identity_tail(&toks, src)?;
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
     reject_using_alias(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
-    reject_alter_constraint(&toks, src)?;
+    let toks = mark_alter_constraint(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_quantified_multiply(&toks);
@@ -6653,7 +6772,8 @@ mod tests {
         assert!(parse("SELECT 1 AS U&\"a!!b\" UESCAPE '!'").is_ok());
         let e = parse("SELECT U&\"x\\zz\"").err().expect("bad escape");
         assert_eq!(e.sqlstate.code(), "42601");
-        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne ENFORCED").err().expect("unsupported");
+        assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne ENFORCED").is_ok());
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").err().expect("unsupported");
         assert_eq!(e.sqlstate.code(), "0A000");
     }
 

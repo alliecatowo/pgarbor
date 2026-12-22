@@ -14,7 +14,7 @@
 //!   CHAIN]` -> `Rollback{chain}`; `ROLLBACK [WORK] TO [SAVEPOINT] n` -> `RollbackToSavepoint(n)`;
 //!   `SAVEPOINT n` -> `Savepoint(n)`; `RELEASE [SAVEPOINT] n` -> `ReleaseSavepoint(n)`. Savepoint names
 //!   folded as identifiers. `COMMIT PREPARED`/`PREPARE TRANSACTION` are `ExtraStatement::Unsupported`.
-//! * `SET TRANSACTION modes` -> `SetTransaction(TxnModes)`; `SET TRANSACTION SNAPSHOT 'id'` 0A000;
+//! * `SET TRANSACTION modes` -> `SetTransaction(TxnModes)`; `SET TRANSACTION SNAPSHOT 'id'` -> `ImportSnapshot(id)`;
 //!   `SET SESSION CHARACTERISTICS AS TRANSACTION modes` -> `SetSessionCharacteristics`.
 //!
 //! ## SET (`Statement::Set(Set::...)`)
@@ -355,8 +355,11 @@ fn bind_set_stmt(b: &mut Binder, set: &Set, pos: Option<u32>) -> Result<BoundSta
             Ok(BoundStatement::SetSessionAuthorization { user, local })
         }
         Set::SetTransaction { modes, snapshot, session } => {
-            if snapshot.is_some() {
-                return Err(PgError::unimplemented("SQL-40", "SET TRANSACTION SNAPSHOT"));
+            if let Some(id) = snapshot {
+                let Value::SingleQuotedString(id) = &id.value else {
+                    return Err(diag::syntax("syntax error", pos));
+                };
+                return Ok(BoundStatement::Transaction(TransactionStmt::ImportSnapshot(id.clone())));
             }
             if modes.is_empty() {
                 return Err(PgError::syntax("syntax error at end of input", None));
@@ -588,9 +591,10 @@ mod tests {
     }
 
     #[test]
-    fn set_transaction_snapshot_is_unsupported() {
-        let err = run("SET TRANSACTION SNAPSHOT '00000003-0000001B-1'", bind_set).err().expect("must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+    fn set_transaction_snapshot_binds_the_identifier() {
+        let got = run("SET TRANSACTION SNAPSHOT '00000003-0000001B-1'", bind_set).expect("binds");
+        let want = TransactionStmt::ImportSnapshot("00000003-0000001B-1".to_string());
+        assert_eq!(got, BoundStatement::Transaction(want));
     }
 
     #[test]

@@ -6,12 +6,13 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, Subscript,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Subscript,
 };
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
+use super::insert_target;
 use super::update_delete::{check_default_only, claim, is_default_keyword, resolve_set_column, SetCol};
 use crate::diag;
 use crate::ir::{Assignment, BoundExpr, CoercionForm, ExprKind, SubscriptAssignExpr, SubscriptExpr, TargetTable};
@@ -46,6 +47,9 @@ pub(super) fn bind(
     let Some((chain, value)) = parts(call) else {
         return Err(diag::unsupported_construct("this form of subscripted assignment in SET", pos));
     };
+    if chain.iter().any(|a| matches!(a, AccessExpr::Dot(_))) {
+        return bind_field(b, &col, chain, value, target, target_rt, pos, seen, subscripted, out);
+    }
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, col.ty.oid);
     let fixed_length = matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX);
@@ -65,9 +69,6 @@ pub(super) fn bind(
         },
     };
 
-    if chain.iter().any(|a| matches!(a, AccessExpr::Dot(_))) {
-        return Err(diag::unsupported_construct("field assignment into a subscript in SET", pos));
-    }
     if fixed_length && chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. }))) {
         let msg = "updates on slices of fixed-length arrays not implemented";
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
@@ -100,17 +101,36 @@ pub(super) fn bind(
         return Err(diag::with_position(err, pos));
     };
 
-    let previous = subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
-    let container = match previous.and_then(|at| out.get(at)) {
-        Some(assignment) => assignment.value.clone(),
-        None => {
-            claim(seen, &col)?;
-            check_default_only(&col, false)?;
-            container_column(b, &col, base, target_rt, pos)?
-        }
-    };
+    let (previous, container) = partial_container(b, &col, base, target_rt, pos, seen, subscripted, out)?;
     let node = SubscriptAssignExpr { container, subscripts, is_slice, value };
     let value = BoundExpr::new(ExprKind::SubscriptAssign(Box::new(node)), TypeId::of(base));
+    store(&col, value, previous, subscripted, out);
+    Ok(())
+}
+
+/// The value a partial assignment to `col` starts from: the result of an earlier one in the same SET
+/// list (with its position in `out`), or else the old column.
+#[allow(clippy::too_many_arguments)]
+fn partial_container(
+    b: &mut Binder,
+    col: &SetCol,
+    base: pgarbor_common::Oid,
+    target_rt: u32,
+    pos: Option<u32>,
+    seen: &mut Vec<i16>,
+    subscripted: &[(i16, usize)],
+    out: &[Assignment],
+) -> Result<(Option<usize>, BoundExpr)> {
+    let previous = subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
+    if let Some(assignment) = previous.and_then(|at| out.get(at)) {
+        return Ok((previous, assignment.value.clone()));
+    }
+    claim(seen, col)?;
+    check_default_only(col, false)?;
+    Ok((None, container_column(b, col, base, target_rt, pos)?))
+}
+
+fn store(col: &SetCol, value: BoundExpr, previous: Option<usize>, subscripted: &mut Vec<(i16, usize)>, out: &mut Vec<Assignment>) {
     match previous.and_then(|at| out.get_mut(at)) {
         Some(assignment) => assignment.value = value,
         None => {
@@ -118,6 +138,36 @@ pub(super) fn bind(
             out.push(Assignment { targets: vec![col.assign_target()], value });
         }
     }
+}
+
+/// `SET col.field = value`, and any longer path that goes through a field (PG
+/// `transformAssignmentIndirection`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_field(
+    b: &mut Binder,
+    col: &SetCol,
+    chain: &[AccessExpr],
+    value: &Expr,
+    target: &TargetTable,
+    target_rt: u32,
+    pos: Option<u32>,
+    seen: &mut Vec<i16>,
+    subscripted: &mut Vec<(i16, usize)>,
+    out: &mut Vec<Assignment>,
+) -> Result<()> {
+    let root = Ident::with_quote('"', col.name.clone());
+    let entry = insert_target::bind_path(b, target, root, chain.iter().cloned(), pos)?;
+    if is_default_keyword(value) {
+        return Err(insert_target::default_error(&entry));
+    }
+    let arg = bind_arg(b, value, ExprCtx::update_set())?;
+    let value = match entry.indirect() {
+        Some(kind) => insert_target::coerce_indirect(b, &arg, &col.name, entry.value_ty(col.ty), &kind)?,
+        None => return Err(PgError::internal("field assignment without a path")),
+    };
+    let base = registry::base_type(b.env, col.ty.oid);
+    let (previous, container) = partial_container(b, col, base, target_rt, pos, seen, subscripted, out)?;
+    store(col, insert_target::compose(container, &entry.path, value), previous, subscripted, out);
     Ok(())
 }
 
