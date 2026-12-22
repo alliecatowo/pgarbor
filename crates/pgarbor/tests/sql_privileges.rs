@@ -149,3 +149,29 @@ fn type_usage_is_required_wherever_a_type_is_built_in() {
     let left = "SELECT typname || ' ' || typacl::text FROM pg_type WHERE typacl IS NOT NULL ORDER BY 1";
     assert_eq!(text(&mut s, left), ["c {postgres=U/postgres}", "d {postgres=U/postgres}", "macaddr {postgres=U/postgres}"]);
 }
+
+#[test]
+fn the_temporary_schema_follows_temporary_on_the_database() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; REVOKE TEMP ON DATABASE postgres FROM PUBLIC; SET ROLE u");
+    let sql = "CREATE TEMP TABLE x (a int)";
+    let e = s.simple_query(sql).expect_err("no TEMPORARY");
+    assert_eq!(e.message, "permission denied to create temporary tables in database \"postgres\"");
+    assert_eq!(e.position, Some(19));
+    let e = s.simple_query("CREATE TEMP TABLE x AS SELECT 1").expect_err("no TEMPORARY");
+    assert_eq!((e.sqlstate.code().to_string(), e.position), ("42501".to_string(), None));
+
+    // Once the schema exists the error names it.
+    execute(&mut s, "RESET ROLE; CREATE TEMP TABLE made (a int); SET ROLE u");
+    let e = s.simple_query(sql).expect_err("no TEMPORARY");
+    assert!(e.message.starts_with("permission denied for schema pg_temp_"), "{}", e.message);
+    assert_eq!(e.position, Some(19));
+    let held = "SELECT concat_ws(',', has_schema_privilege(pg_my_temp_schema(), 'CREATE'), \
+                has_schema_privilege(pg_my_temp_schema(), 'USAGE'))";
+    assert_eq!(text(&mut s, held), ["f,t"]);
+    execute(&mut s, "RESET ROLE; GRANT TEMP ON DATABASE postgres TO u; SET ROLE u");
+    execute(&mut s, sql);
+    execute(&mut s, "CREATE AGGREGATE pg_temp.total(int) (SFUNC = int4pl, STYPE = int)");
+    assert_eq!(text(&mut s, held), ["t,t"]);
+}

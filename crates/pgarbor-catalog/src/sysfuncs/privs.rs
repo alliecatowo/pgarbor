@@ -41,7 +41,7 @@ use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{acl_mode, Acl};
+use crate::model::{acl_mode, Acl, AclItem};
 use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, builtin_type, BuiltinProc};
@@ -677,7 +677,25 @@ fn resolve_schema(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
         Ref::Name(s) => env.namespace_oid(s)?,
         Ref::Id(o) => o,
     };
-    Ok(owned_namespace(env.snapshot(), oid))
+    let Some(mut owned) = owned_namespace(env.snapshot(), oid) else { return Ok(None) };
+    if env.path().temp_namespace == Some(oid) {
+        owned.acl = Some(temp_schema_acl(env)?);
+    }
+    Ok(Some(owned))
+}
+
+/// This session's temporary schema (PG `pg_namespace_aclmask`): everyone holds USAGE, and CREATE goes with
+/// TEMPORARY on the database. Nobody but a superuser can grant either.
+fn temp_schema_acl(env: &CatalogEnv) -> Result<Acl> {
+    let missing = || errors::cache_lookup_failed("database", env.database());
+    let db = env.snapshot().database(env.database()).ok_or_else(missing)?;
+    let grantor = builtin::BOOTSTRAP_SUPERUSER;
+    let item = |grantee: Oid, privileges: u32| AclItem { grantee, grantor, privileges, grant_options: 0 };
+    let on_database = acl::effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
+    let creators = on_database.iter().filter(|i| i.privileges & acl_mode::CREATE_TEMP != 0);
+    let mut out = vec![item(0, acl_mode::USAGE)];
+    out.extend(creators.map(|i| item(i.grantee, acl_mode::CREATE)));
+    Ok(out)
 }
 
 fn resolve_database(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {

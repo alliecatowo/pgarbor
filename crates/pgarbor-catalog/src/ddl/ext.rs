@@ -41,13 +41,17 @@ impl<'a> CatalogTxn<'a> {
 
     /// CREATE privilege of `role` on schema `ns` (42501 `permission denied for schema s`).
     pub fn require_schema_create_for(&mut self, role: Oid, ns: Oid) -> Result<()> {
+        self.ensure_temp_namespace(ns)?;
         if self.is_superuser(role)? {
             return Ok(());
+        }
+        let env = self.env()?;
+        if env.path().temp_namespace == Some(ns) {
+            return env.check_temp_create(role, ns);
         }
         let snap = self.snapshot()?;
         let schema = snap.namespace(ns).ok_or_else(|| errors::cache_lookup_failed("schema", ns))?;
         let eff = acl::effective_acl(AclObject::Schema, schema.owner, schema.acl.as_ref())?;
-        let env = self.env()?;
         let graph = RoleGraph::build(&snap, env.database())?;
         if acl::has_privilege(&graph, role, schema.owner, &eff, acl_mode::CREATE)? {
             Ok(())
