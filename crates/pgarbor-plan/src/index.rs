@@ -1616,6 +1616,7 @@ mod tests {
     use crate::context::PlanContext;
     use crate::context::PlanOptions;
     use crate::plan::SortKeySpec;
+    use crate::wanted::{RowCount, Share};
     use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, IndexKeySpec, IndexSpec};
     use pgarbor_catalog::model::relation::Persistence;
     use pgarbor_catalog::{testing, RelKind};
