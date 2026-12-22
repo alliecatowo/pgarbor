@@ -151,7 +151,7 @@ fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
 }
 
 fn into_set(rows: Vec<Datum>) -> Result<SetIter> {
-    Ok(Box::new(rows.into_iter().map(|d| Ok::<Datum, PgError>(d))))
+    Ok(Box::new(rows.into_iter().map(Ok::<Datum, PgError>)))
 }
 
 /// Text of a json/jsonb argument that the scanner can walk.

@@ -529,7 +529,7 @@ fn date_add_days(d: i32, days: i32) -> Result<i32> {
     if is_not_finite(d) {
         return Ok(d);
     }
-    let r = d.checked_add(days).ok_or_else(|| date_out_of_range_plain())?;
+    let r = d.checked_add(days).ok_or_else(date_out_of_range_plain)?;
     if !is_valid_date(r) {
         return Err(date_out_of_range_plain());
     }
@@ -540,7 +540,7 @@ fn date_sub_days(d: i32, days: i32) -> Result<i32> {
     if is_not_finite(d) {
         return Ok(d);
     }
-    let r = d.checked_sub(days).ok_or_else(|| date_out_of_range_plain())?;
+    let r = d.checked_sub(days).ok_or_else(date_out_of_range_plain)?;
     if !is_valid_date(r) {
         return Err(date_out_of_range_plain());
     }

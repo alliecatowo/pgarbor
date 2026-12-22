@@ -1107,7 +1107,7 @@ fn f_jsonb_delete_array(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     if keys.is_empty() {
         return Ok(Datum::Jsonb(j.clone()));
     }
-    Ok(Datum::Jsonb(delete_where(j, |k| keys.iter().any(|key| *key == k))))
+    Ok(Datum::Jsonb(delete_where(j, |k| keys.contains(&k))))
 }
 
 /// `jsonb #- text[]`.

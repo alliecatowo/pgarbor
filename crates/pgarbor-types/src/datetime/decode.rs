@@ -317,7 +317,7 @@ fn time_overflows(hour: i32, min: i32, sec: i32, fsec: i32) -> bool {
 
 /// The wall-clock reading of `tm` as a timestamp without time zone.
 fn local_micros(tm: &Tm) -> R<i64> {
-    let mut naive = tm.clone();
+    let mut naive = *tm;
     naive.fsec = 0;
     Ok(tm2timestamp(&naive, None)?)
 }

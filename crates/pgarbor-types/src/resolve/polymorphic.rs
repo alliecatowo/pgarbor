@@ -227,7 +227,7 @@ fn analyze(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) ->
                 ))
             });
         }
-        if declared.iter().any(|&d| d == oids::ANYCOMPATIBLEARRAY) && array_type_of(env, common).is_none() {
+        if declared.contains(&oids::ANYCOMPATIBLEARRAY) && array_type_of(env, common).is_none() {
             return bail(strict, || no_array_type(env, common));
         }
     }

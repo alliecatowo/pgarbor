@@ -533,7 +533,7 @@ mod tests {
         };
         let null = Datum::Null;
 
-        assert_eq!(enum_range_all(&[null.clone()], &ctx).unwrap(), mood_array(&["sad", "ok", "happy"]));
+        assert_eq!(enum_range_all(std::slice::from_ref(&null), &ctx).unwrap(), mood_array(&["sad", "ok", "happy"]));
         assert_eq!(
             enum_range_bounds(&[label("ok"), null.clone()], &ctx).unwrap(),
             mood_array(&["ok", "happy"])
@@ -544,8 +544,8 @@ mod tests {
             mood_array(&["ok"])
         );
         assert_eq!(enum_range_bounds(&[label("happy"), label("sad")], &ctx).unwrap(), mood_array(&[]));
-        assert_eq!(enum_first(&[null.clone()], &ctx).unwrap(), label("sad"));
-        assert_eq!(enum_last(&[null.clone()], &ctx).unwrap(), label("happy"));
+        assert_eq!(enum_first(std::slice::from_ref(&null), &ctx).unwrap(), label("sad"));
+        assert_eq!(enum_last(std::slice::from_ref(&null), &ctx).unwrap(), label("happy"));
     }
 
     #[test]

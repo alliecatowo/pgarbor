@@ -277,7 +277,7 @@ fn oversize_error(path: &Path) -> PgError {
 }
 
 fn push_unique(list: &mut Vec<PathBuf>, p: PathBuf) {
-    if !list.iter().any(|q| *q == p) {
+    if !list.contains(&p) {
         list.push(p);
     }
 }
