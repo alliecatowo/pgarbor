@@ -60,6 +60,23 @@ fn returned_rows_must_have_the_result_types_by_position() {
 }
 
 #[test]
+fn domain_fields_of_a_returned_record_keep_their_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN mid AS int");
+    for body in ["BEGIN RETURN row(1::mid); END", "DECLARE r record; BEGIN SELECT 1::mid AS a INTO r; RETURN r; END"] {
+        define(&mut s, "record", body);
+        assert_eq!(rows(&mut s, "SELECT * FROM f() AS t(x mid)"), vec![vec![Datum::Int4(1)]], "{body}");
+        let e = failure(&mut s, "SELECT * FROM f() AS t(x int)");
+        assert_eq!(
+            (e.sqlstate, e.detail.as_deref()),
+            (SqlState::DATATYPE_MISMATCH, Some("Returned type mid does not match expected type integer in column \"x\" (position 1).")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_kept_statement_keeps_its_constants_and_follows_catalog_and_variable_changes() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
