@@ -47,7 +47,7 @@ use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::names::format_type;
 use sqlparser::ast::{
     ArgMode, CascadeOption, CommentObject, DropBehavior, FunctionDesc, Ident, ObjectName, ObjectNamePart, ObjectType,
-    OperateFunctionArg, Statement, TruncateIdentityOption,
+    OperateFunctionArg, Spanned, Statement, TruncateIdentityOption,
 };
 
 use super::context::Binder;
@@ -246,32 +246,41 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
 }
 
 /// Resolve one TRUNCATE target to a table OID (PG `RangeVarCallbackForTruncate` + `truncate_check_rel`).
+/// PG attaches no error position to these lookup and relkind errors.
 fn truncate_target(env: &CatalogEnv, q: &QualName) -> Result<Oid> {
     let schema = q.schema.as_deref();
     let class = env.lookup_class(schema, &q.name).map_err(|e| at(e, q.pos))?;
     let oid = match class {
-        None => return Err(at(errors::relation_does_not_exist(schema, &q.name), q.pos)),
+        None => return Err(errors::relation_does_not_exist(schema, &q.name)),
         Some(ClassRef::Relation(oid)) => oid,
         // Indexes and sequences are not tables (PG checks the relkind after the lookup).
-        Some(_) => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        Some(_) => return Err(errors::not_a(&q.name, "table")),
     };
     let snap = env.snapshot();
-    let rel = snap.relation(oid).ok_or_else(|| at(errors::cache_lookup_failed("relation", oid), q.pos))?;
+    let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::ForeignTable => {
             // PGArbor has no foreign data wrappers, so no FDW supports TRUNCATE.
-            return Err(at(
-                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)),
-                q.pos,
-            ));
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)));
         }
-        _ => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        _ => return Err(errors::not_a(&q.name, "table")),
     }
     if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
-        return Err(at(errors::system_catalog_permission(&q.name), q.pos));
+        return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)
+}
+
+/// Position of the `*` that follows a TRUNCATE target name (the parser keeps no span for it).
+fn truncate_star_pos(b: &Binder, name: &ObjectName) -> Option<u32> {
+    let src = b.src;
+    let bytes = src.text().as_bytes();
+    let mut i = src.byte_offset(name.span().end)?.min(bytes.len());
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'*')).then(|| src.pos_of_byte(i))
 }
 
 /// `Statement::Truncate`.
@@ -294,16 +303,31 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let cascade = matches!(t.cascade, Some(CascadeOption::Cascade));
     let env = b.env;
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
+    let snap = env.snapshot();
     for target in &t.table_names {
-        // `BoundTruncate` carries no ONLY flag, so `TRUNCATE ONLY` would also truncate descendants;
-        // refuse it rather than run the wrong statement.
-        if target.only {
-            return Err(diag::unsupported_construct("TRUNCATE ONLY", b.pos(&target.name)));
+        // PG's grammar takes `ONLY name` or `name [*]`, never both: the `*` is the syntax error.
+        if target.only && target.has_asterisk {
+            return Err(diag::syntax_error_near("*", truncate_star_pos(b, &target.name)));
         }
         let q = name_of(b, &target.name)?;
         let oid = truncate_target(env, &q)?;
-        if !tables.contains(&oid) {
-            tables.push(oid);
+        if target.only {
+            // PG `ExecuteTruncate`: a partitioned table has no rows of its own to truncate.
+            if snap.relation(oid).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
+                    .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
+            }
+            if !tables.contains(&oid) {
+                tables.push(oid);
+            }
+            continue;
+        }
+        // Without ONLY the table and all of its inheritance descendants are truncated (PG
+        // `find_all_inheritors`), each listed once in breadth-first order.
+        for member in snap.inheritance_tree(oid) {
+            if !tables.contains(&member) {
+                tables.push(member);
+            }
         }
     }
     Ok(BoundStatement::Truncate(BoundTruncate { tables, restart_identity, cascade }))
@@ -644,6 +668,42 @@ pub fn bind_comment_routine(
     })
 }
 
+/// `ExtraStatement::CommentConstraint`: COMMENT ON CONSTRAINT name ON table (PG
+/// `get_object_address_relobject`). The table must exist (42P01), and the constraint must be one of its
+/// constraints (42704 `constraint "c" for table "t" does not exist`). Domain constraints are not supported.
+pub fn bind_comment_constraint(
+    b: &mut Binder,
+    name: &Ident,
+    table: &ObjectName,
+    domain: bool,
+    comment: Option<&str>,
+) -> Result<BoundStatement> {
+    if domain {
+        return Err(diag::unsupported_construct("COMMENT ON CONSTRAINT ... ON DOMAIN", None));
+    }
+    // PG treats an empty string like NULL: both remove the comment.
+    let text = match comment {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    };
+    let q = name_of(b, table).map_err(drop_comment_position)?;
+    let env = b.env;
+    let rel_oid = match env.lookup_class(q.schema.as_deref(), &q.name).map_err(|e| at(e, q.pos))? {
+        Some(ClassRef::Relation(oid)) => oid,
+        _ => return Err(errors::relation_does_not_exist(q.schema.as_deref(), &q.name)),
+    };
+    let snap = env.snapshot();
+    let con = snap.constraints_of(rel_oid).into_iter().find(|c| c.name == name.value);
+    let Some(con) = con else {
+        let rel_name = snap.relation(rel_oid).map(|r| r.name.clone()).unwrap_or_else(|| q.name.clone());
+        return Err(PgError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("constraint \"{}\" for table \"{rel_name}\" does not exist", name.value),
+        ));
+    };
+    Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con.oid), text })
+}
+
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
 fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
@@ -880,10 +940,10 @@ mod tests {
     }
 
     #[test]
-    fn truncate_only_is_refused_with_0a000() -> Result<()> {
+    fn truncate_only_on_plain_table_binds() -> Result<()> {
         let env = env_with_table("t")?;
-        let err = with_binder(&env, "truncate only t", bind_truncate).err().expect("TRUNCATE ONLY must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+        let bound = with_binder(&env, "truncate only t", bind_truncate)?;
+        assert!(matches!(bound, BoundStatement::Truncate(ref t) if t.tables.len() == 1));
         Ok(())
     }
 
