@@ -46,7 +46,7 @@ jobs:
             exit
           fi
           # A PR checks out the merge commit, whose first parent is the base branch.
-          git diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          git diff --no-renames --name-only -z HEAD^1 HEAD | tr '\0' '\n' > "$RUNNER_TEMP/changed"
           select_jobs() {
             local needed=false
             if grep -qE "$2" "$RUNNER_TEMP/changed"; then needed=true; fi
