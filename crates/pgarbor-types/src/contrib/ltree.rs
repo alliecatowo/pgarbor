@@ -483,6 +483,8 @@ pub struct Ltxtquery(Search);
 struct SearchParser<'a> {
     rest: std::str::Chars<'a>,
     depth: usize,
+    /// Bytes the operands read so far take in PostgreSQL's operand area.
+    operand_bytes: usize,
 }
 
 impl SearchParser<'_> {
@@ -569,6 +571,12 @@ impl SearchParser<'_> {
         if out.label.chars().count() > MAX_LABEL_CHARS {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "operand is too long"));
         }
+        // PostgreSQL addresses each operand with 16 bits. This also bounds the height of the tree that a
+        // chain of operators builds, which is written, matched and dropped recursively.
+        if self.operand_bytes >= usize::from(u16::MAX) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "value is too big"));
+        }
+        self.operand_bytes += out.label.len() + 1;
         Ok(Search::Label(out))
     }
 }
@@ -616,7 +624,7 @@ impl Search {
 
 impl Ltxtquery {
     pub fn parse(s: &str) -> Result<Ltxtquery> {
-        let mut parser = SearchParser { rest: s.chars(), depth: 0 };
+        let mut parser = SearchParser { rest: s.chars(), depth: 0, operand_bytes: 0 };
         parser.any_of().map(Ltxtquery)
     }
 

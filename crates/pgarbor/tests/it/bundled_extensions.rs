@@ -216,6 +216,22 @@ fn ltxtquery_reads_back_the_text_it_stores() {
 }
 
 #[test]
+fn ltxtquery_operands_are_limited_as_in_postgresql() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    for operator in ["&", "|"] {
+        let sql = format!("SELECT (repeat('a{operator}', 1000000) || 'a')::ltxtquery");
+        assert_eq!(failure(&mut s, &sql), "22023 value is too big", "{operator}");
+    }
+    // The 5959th operand of this length starts past the last offset that 16 bits hold.
+    let sql = "SELECT (repeat('bbbbbbbbbb|', 5958) || 'a')::ltxtquery";
+    assert_eq!(failure(&mut s, sql), "22023 value is too big");
+    let fits = "SELECT ('a'::ltree @ (repeat('bbbbbbbbbb|', 5957) || 'a')::ltxtquery)::text";
+    assert_eq!(text(&mut s, fits), "true");
+}
+
+#[test]
 fn ltree_paths_and_queries() {
     check(
         &[
