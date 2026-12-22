@@ -648,12 +648,19 @@ fn size_bytes_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 // to_regtype / to_regtypemod
 // ---------------------------------------------------------------------------------------------
 
+/// Errors PostgreSQL reports softly while reading a type name; a syntax error from the grammar is not one.
+fn is_soft_type_name_error(e: &PgError) -> bool {
+    e.sqlstate == SqlState::UNDEFINED_OBJECT
+        || e.sqlstate == SqlState::INVALID_SCHEMA_NAME
+        || (e.sqlstate == SqlState::SYNTAX_ERROR && e.message.starts_with("invalid type name"))
+}
+
 /// `to_regtype(text)`: NULL when the type does not exist (42704), other errors propagate.
 fn to_regtype_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let text = text_at(args, 0)?;
     match names::parse_type_string(ctx.env, text) {
         Ok(tid) => Ok(Datum::Oid(tid.oid)),
-        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(Datum::Null),
+        Err(e) if is_soft_type_name_error(&e) => Ok(Datum::Null),
         Err(e) => Err(e),
     }
 }
@@ -663,7 +670,7 @@ fn to_regtypemod_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let text = text_at(args, 0)?;
     match names::parse_type_string(ctx.env, text) {
         Ok(tid) => Ok(Datum::Int4(tid.typmod)),
-        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(Datum::Null),
+        Err(e) if is_soft_type_name_error(&e) => Ok(Datum::Null),
         Err(e) => Err(e),
     }
 }

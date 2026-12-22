@@ -96,7 +96,8 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
             return None;
         }
         let ident: String;
-        if b[i] == b'"' {
+        let quoted = b[i] == b'"';
+        if quoted {
             i += 1;
             let mut cur: Vec<u8> = Vec::new();
             loop {
@@ -123,7 +124,8 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
             }
             ident = pgarbor_types::text::encoding::clip_identifier(encoding, &s[start..i].to_ascii_lowercase()).to_string();
         }
-        if ident.is_empty() {
+        // `""` is an (empty) name; an unquoted part must have something in it.
+        if ident.is_empty() && !quoted {
             return None;
         }
         out.push(ident);
