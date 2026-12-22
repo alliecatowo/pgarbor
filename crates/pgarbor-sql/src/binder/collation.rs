@@ -8,6 +8,7 @@
 //! collation along.
 use std::sync::Arc;
 
+use pgarbor_catalog::model::Relation;
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
@@ -151,17 +152,29 @@ impl Assign<'_, '_> {
         relation.map_or_else(Vec::new, |r| r.columns.iter().map(|c| c.collation).collect())
     }
 
-    /// The collation attribute `field` of the composite type `ty`, or of a domain over one, was
-    /// declared with.
-    fn attribute_collation(&self, mut ty: Oid, field: i16) -> Option<Oid> {
+    /// The relation that declares the attributes of the composite type `ty`, or of a domain over one.
+    fn composite_relation(&self, mut ty: Oid) -> Option<&Relation> {
         let mut info = TypeEnv::type_info(self.b.env, ty)?;
         while info.basetype != 0 && info.basetype != ty {
             ty = info.basetype;
             info = TypeEnv::type_info(self.b.env, ty)?;
         }
-        let relation = self.b.env.snapshot().relation(info.relid)?;
-        let attribute = relation.columns.iter().find(|c| c.attnum == field)?;
+        self.b.env.snapshot().relation(info.relid)
+    }
+
+    /// The collation attribute `field` of the composite type `ty` was declared with.
+    fn attribute_collation(&self, ty: Oid, field: i16) -> Option<Oid> {
+        let attribute = self.composite_relation(ty)?.columns.iter().find(|c| c.attnum == field)?;
         Some(attribute.collation)
+    }
+
+    /// The collation of each column a function returning `ty` contributes to FROM, when those `width`
+    /// columns are the attributes of a composite type.
+    fn result_attributes(&self, ty: Oid, width: usize) -> Option<Vec<Oid>> {
+        let columns = &self.composite_relation(ty)?.columns;
+        let mut live: Vec<_> = columns.iter().filter(|c| c.attnum > 0 && !c.dropped).collect();
+        live.sort_by_key(|c| c.attnum);
+        (live.len() == width).then(|| live.into_iter().map(|c| c.collation).collect())
     }
 
     /// The query level `levels_up` levels out.
@@ -452,8 +465,11 @@ impl Assign<'_, '_> {
                     let mut columns = Vec::new();
                     for func in funcs {
                         let result = self.expr(&mut func.expr)?.collation();
-                        let scalar = func.columns.len() == 1;
-                        columns.extend(func.columns.iter().map(|_| if scalar { result } else { 0 }));
+                        let width = func.columns.len();
+                        match self.result_attributes(func.expr.ty.oid, width) {
+                            Some(declared) => columns.extend(declared),
+                            None => columns.extend((0..width).map(|_| if width == 1 { result } else { 0 })),
+                        }
                     }
                     columns
                 }

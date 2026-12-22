@@ -420,3 +420,21 @@ fn a_recursive_seed_takes_the_collation_of_an_outer_column() {
     let sql = "SELECT (WITH w(v) AS (SELECT o.a) SELECT COLLATION FOR (v) FROM w) FROM o";
     assert_eq!(lines(&mut s, sql), ["ci"]);
 }
+
+#[test]
+fn a_function_scan_keeps_the_declared_collations_of_a_row_type() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(
+        &mut s,
+        "CREATE TABLE r(n int, v text COLLATE ci); CREATE TABLE r1(v text COLLATE ci);
+         CREATE FUNCTION f() RETURNS SETOF r LANGUAGE sql AS 'SELECT 1, ''a''';
+         CREATE FUNCTION f1() RETURNS SETOF r1 LANGUAGE sql AS 'SELECT ''a''';
+         CREATE FUNCTION g() RETURNS r LANGUAGE sql AS 'SELECT 1, ''a'''",
+    );
+    for from in ["f()", "f1()", "g() WITH ORDINALITY", "unnest(ARRAY[ROW(1, 'a')::r])"] {
+        let sql = format!("SELECT concat_ws('|', COLLATION FOR (v), v = 'A') FROM {from}");
+        assert_eq!(lines(&mut s, &sql), ["ci|t"], "{sql}");
+    }
+}
