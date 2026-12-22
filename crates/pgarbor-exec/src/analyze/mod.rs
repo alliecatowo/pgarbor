@@ -22,7 +22,7 @@ use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
 use crate::heap_space::{stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
-use crate::index_method::{self, brin};
+use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
@@ -561,9 +561,10 @@ fn index_stats(
 }
 
 /// The estimates of an index whose expressions or predicate are not evaluated again: from its stored
-/// entries, or the existing ones for an access method that does not store one entry for each row.
+/// entries, or the existing ones for an access method that does not store one entry for each row. A
+/// compared btree does store one, with its keys in the value.
 fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc) -> Result<(IndexStats, IndexSize)> {
-    let (size, tuples) = if index_method::handles(idx) {
+    let (size, tuples) = if index_method::handles(idx) && !idx.is_compared() {
         let snap = cx.se.env.snapshot();
         let old = snap.relation_stats(table).and_then(|s| s.index(idx.oid));
         let pages = u32::try_from(old.map_or_else(|| index_pages(idx.method, 0, 0), |s| s.pages)).unwrap_or(0);
@@ -573,8 +574,16 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
         let mut bytes = 0;
         let mut entries = 0;
         for entry in cx.txn.scan_prefix(&idx.oid.to_be_bytes())? {
-            let (key, _) = entry?;
-            bytes += key.len().saturating_sub(if idx.unique { 4 } else { 12 });
+            let (key, value) = entry?;
+            bytes += if idx.is_compared() {
+                let mut width = 0;
+                for (v, k) in compared::decode(&value)?.keys.iter().zip(&idx.keys).filter(|(v, _)| !v.is_null()) {
+                    width += value_size(&cx.se.env, k.ty.oid, v)?;
+                }
+                width
+            } else {
+                key.len().saturating_sub(if idx.unique { 4 } else { 12 })
+            };
             entries += 1;
         }
         (index_size(cx, own, idx, entries, bytes / entries.max(1))?, entries as f32)

@@ -59,7 +59,7 @@ fn entry_key(idx: &IndexDesc, rowid: u64) -> Vec<u8> {
     [&index_prefix(idx.oid)[..], &rowid.to_be_bytes()].concat()
 }
 
-fn decode(value: &[u8]) -> Result<Entry> {
+pub(crate) fn decode(value: &[u8]) -> Result<Entry> {
     let (rowid, keys) = value
         .split_at_checked(8)
         .ok_or_else(|| PgError::corruption(format!("invalid index entry value of length {}", value.len())))?;
