@@ -172,6 +172,8 @@ pub struct FkDesc {
     pub validated: bool,
     /// `ON DELETE SET NULL/DEFAULT (cols)`: subset of `cols` to reset (empty = all).
     pub delete_set_columns: Vec<i16>,
+    /// The last column of either side is a `PERIOD`: the referenced rows together cover it.
+    pub period: bool,
 }
 
 /// Everything DML needs to know about a table (module docs).
@@ -222,7 +224,7 @@ impl TableDesc {
         self.indexes.iter().find(|i| i.oid == oid)
     }
     pub fn unique_indexes(&self) -> impl Iterator<Item = &IndexDesc> {
-        self.indexes.iter().filter(|i| i.unique)
+        self.indexes.iter().filter(|i| i.unique || i.without_overlaps)
     }
     pub fn primary_index(&self) -> Option<&IndexDesc> {
         self.indexes.iter().find(|i| i.primary)
@@ -684,6 +686,7 @@ fn fk_desc(snap: &CatalogSnapshot, c: &Constraint) -> Result<FkDesc> {
         initially_deferred: c.initially_deferred,
         validated: c.validated,
         delete_set_columns: fk.delete_set_columns.clone(),
+        period: c.period,
     })
 }
 

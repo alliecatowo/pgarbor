@@ -58,7 +58,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use crate::ir::ExprKind;
 use super::stored;
 use crate::diag::{self, ExprClause};
-use crate::temporal_keys::WITHOUT_OVERLAPS;
+use crate::temporal_keys::{PERIOD, WITHOUT_OVERLAPS};
 use pgarbor_types::registry::base_type;
 use pgarbor_types::TypeEnv;
 
@@ -452,6 +452,16 @@ fn unique_spec(
     Ok(spec)
 }
 
+/// The names of a foreign key's columns, and whether the last one was written with `PERIOD`.
+fn period_columns(mut columns: Vec<String>) -> (Vec<String>, bool) {
+    let name = columns.last().and_then(|c| c.strip_prefix(PERIOD)).map(str::to_string);
+    let period = name.is_some();
+    if let (Some(name), Some(last)) = (name, columns.last_mut()) {
+        *last = name;
+    }
+    (columns, period)
+}
+
 /// `ON DELETE` / `ON UPDATE` action (absent = NO ACTION).
 fn fk_action(a: Option<&ReferentialAction>) -> FkAction {
     match a {
@@ -531,12 +541,24 @@ fn fk_spec(
         b.env.resolve_relation(qn.schema.as_deref(), &qn.name)?.oid
     };
 
-    let ref_columns = ident_list(b, &fk.referred_columns);
+    let (columns, period) = period_columns(columns);
+    let (ref_columns, ref_period) = period_columns(ident_list(b, &fk.referred_columns));
     if !ref_columns.is_empty() && ref_columns.len() != columns.len() {
         return Err(PgError::new(
             SqlState::INVALID_FOREIGN_KEY,
             "number of referencing and referenced columns for foreign key disagree",
         ));
+    }
+
+    let one_sided = match (period, ref_period) {
+        (false, true) => Some("foreign key uses PERIOD on the referenced table but not the referencing table"),
+        (true, false) if !ref_columns.is_empty() => {
+            Some("foreign key uses PERIOD on the referencing table but not the referenced table")
+        }
+        _ => None,
+    };
+    if let Some(message) = one_sided {
+        return Err(PgError::new(SqlState::INVALID_FOREIGN_KEY, message));
     }
 
     let match_type = fk_match(fk.match_kind.as_ref())?;
@@ -560,6 +582,7 @@ fn fk_spec(
     spec.deferrable = deferrable;
     spec.initially_deferred = initially_deferred;
     spec.enforced = enforced;
+    spec.period = period;
     // PG: NOT ENFORCED constraints are always created NOT VALID (parse_utilcmd.c `transformConstraintAttrs`).
     spec.not_valid = !enforced;
     Ok(spec)

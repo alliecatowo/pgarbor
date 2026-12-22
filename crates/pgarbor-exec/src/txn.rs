@@ -648,7 +648,10 @@ impl ExecTxn for TxnKv<'_> {
             }
             LockOutcome::Changed(latest) => {
                 if !self.txn().isolation().uses_statement_snapshot() {
-                    return Err(if latest.is_some() {
+                    // Only `SELECT ... FOR SHARE`, by the user or a foreign key, takes a shared lock. PG's
+                    // `ExecLockRows` calls a deleted row updated too.
+                    let shared = matches!(mode, LockMode::ForKeyShare | LockMode::ForShare);
+                    return Err(if latest.is_some() || shared {
                         pgarbor_core::error::serialization_concurrent_update()
                     } else {
                         pgarbor_core::error::serialization_concurrent_delete()

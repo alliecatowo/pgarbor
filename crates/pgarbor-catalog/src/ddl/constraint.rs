@@ -178,6 +178,25 @@ fn eq_operator(env: &dyn TypeEnv, cands: &[OperCandidate], l: Oid, r: Oid) -> Op
     }
 }
 
+/// The `&&` for the `PERIOD` column `attnum` of the referenced index, from its operator class.
+fn period_operator(env: &CatalogEnv, index: Option<&Index>, attnum: i16) -> Result<Oid> {
+    let index = index.ok_or_else(|| PgError::internal("foreign key without a referenced index"))?;
+    let key = index
+        .key_columns()
+        .iter()
+        .find(|k| k.column == Some(attnum))
+        .ok_or_else(|| PgError::internal(format!("index \"{}\" does not have the referenced column", index.name)))?;
+    if index.method == IndexMethod::Gist {
+        return index_am::compare_operator(env, key.opclass, index_am::Compare::Overlap);
+    }
+    let family = index_am::opclass_family(env, key.opclass).and_then(|f| env.opfamily_info(f)).map(|f| f.name);
+    let method = env.access_method_display_name(index.am_oid()).unwrap_or_default();
+    Err(PgError::new(SqlState::UNDEFINED_OBJECT, "could not identify an overlaps operator for foreign key").with_detail(format!(
+        "Could not translate compare type 7 for operator family \"{}\" of access method \"{method}\".",
+        family.unwrap_or_default()
+    )))
+}
+
 /// `from` converts to `to` implicitly (identical, binary-coercible or an implicit cast).
 fn implicit_ok(env: &dyn TypeEnv, from: Oid, to: Oid) -> bool {
     from == to || matches!(pgarbor_types::cast::find_cast(env, from, to, CastContext::Implicit), Ok(Some(_)))
@@ -185,8 +204,9 @@ fn implicit_ok(env: &dyn TypeEnv, from: Oid, to: Oid) -> bool {
 
 /// PG `transformFkeyCheckAttrs` index search: the UNIQUE/PRIMARY btree index of `ref_table` whose
 /// key column set equals `attnums` (non-partial, no expression keys, valid, immediate). Prefers the
-/// primary key, then the lowest OID.
-fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], require_immediate: bool) -> Option<Oid> {
+/// primary key, then the lowest OID. With `period`, any index of an exclusion constraint whose last key
+/// is the last column.
+fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], require_immediate: bool, period: bool) -> Option<Oid> {
     let mut want: Vec<i16> = attnums.to_vec();
     want.sort_unstable();
     want.dedup();
@@ -195,7 +215,8 @@ fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], requir
     }
     let mut best: Option<(bool, Oid)> = None;
     for idx in data.indexes.values() {
-        if idx.table != ref_table || !idx.unique || !idx.valid || (require_immediate && !idx.immediate) || idx.predicate.is_some() {
+        let enforces = if period { idx.exclusion } else { idx.unique };
+        if idx.table != ref_table || !enforces || !idx.valid || (require_immediate && !idx.immediate) || idx.predicate.is_some() {
             continue;
         }
         let keys = idx.key_columns();
@@ -213,7 +234,7 @@ fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], requir
                 }
             }
         }
-        if !plain {
+        if !plain || (period && cols.last() != attnums.last()) {
             continue;
         }
         cols.sort_unstable();
@@ -977,11 +998,17 @@ impl<'a> CatalogTxn<'a> {
                 .find(|c| c.table == ref_oid && c.kind == ConstraintKind::PrimaryKey)
                 .filter(|c| self.data.indexes.get(&c.index).is_none_or(|i| i.valid))
                 .ok_or_else(|| errors::no_primary_key_for_referenced_table(&pkrel.name))?;
-            let (cols, idx) = (pk.columns.clone(), pk.index);
+            let (cols, idx, pk_period) = (pk.columns.clone(), pk.index, pk.period);
             if self.data.indexes.get(&idx).is_some_and(|i| !i.immediate) {
                 return Err(PgError::new(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("cannot use a deferrable primary key for referenced table \"{}\"", pkrel.name),
+                ));
+            }
+            if pk_period && !spec.period {
+                return Err(PgError::new(
+                    SqlState::INVALID_FOREIGN_KEY,
+                    "foreign key uses PERIOD on the referenced table but not the referencing table",
                 ));
             }
             (cols, idx)
@@ -992,8 +1019,8 @@ impl<'a> CatalogTxn<'a> {
                     return Err(errors::fk_duplicate_referenced_columns());
                 }
             }
-            let Some(idx) = self.find_referenced_index(ref_oid, &attnums)? else {
-                if find_unique_index(&self.data, ref_oid, &attnums, false).is_some() {
+            let Some(idx) = find_unique_index(&self.data, ref_oid, &attnums, true, spec.period) else {
+                if find_unique_index(&self.data, ref_oid, &attnums, false, spec.period).is_some() {
                     return Err(PgError::new(
                         SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                         format!("cannot use a deferrable unique constraint for referenced table \"{}\"", pkrel.name),
@@ -1003,6 +1030,12 @@ impl<'a> CatalogTxn<'a> {
             };
             (attnums, idx)
         };
+        if !spec.period && self.data.indexes.get(&ref_index).is_some_and(|i| i.exclusion) {
+            return Err(PgError::new(
+                SqlState::INVALID_FOREIGN_KEY,
+                "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS",
+            ));
+        }
 
         if !self.con_may_reference(&pkrel, &pk_attnums)? {
             return Err(errors::permission_denied_for("table", &pkrel.name));
@@ -1028,6 +1061,17 @@ impl<'a> CatalogTxn<'a> {
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "foreign key constraints on virtual generated columns are not supported",
                 ));
+            }
+        }
+
+        if spec.period {
+            for (event, action) in [("UPDATE", p.on_update), ("DELETE", p.on_delete)] {
+                if action != FkAction::NoAction {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("unsupported ON {event} action for foreign key constraint using PERIOD"),
+                    ));
+                }
             }
         }
 
@@ -1064,6 +1108,23 @@ impl<'a> CatalogTxn<'a> {
             };
             let fk_base = registry::base_type(&env, fkc.type_id.oid);
             let pk_base = registry::base_type(&env, pkc.type_id.oid);
+            let incompatible = || -> Result<PgError> {
+                let fk_type = names::format_type(&env, fkc.type_id.oid, -1)?;
+                let pk_type = names::format_type(&env, pkc.type_id.oid, -1)?;
+                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
+                let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
+                Ok(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type))
+            };
+            if spec.period && i + 1 == fk_attnums.len() {
+                let overlaps = period_operator(&env, ref_idx.as_ref(), *pa)?;
+                if fk_base != pk_base {
+                    return Err(incompatible()?);
+                }
+                for operators in [&mut pf_ops, &mut pp_ops, &mut ff_ops] {
+                    operators.push(overlaps);
+                }
+                continue;
+            }
             let raw_opc = ref_idx
                 .as_ref()
                 .and_then(|ix| ix.key_columns().iter().find(|k| k.column == Some(*pa)).and_then(|k| opclass_intype(k.opclass)))
@@ -1081,13 +1142,7 @@ impl<'a> CatalogTxn<'a> {
                     ff = None;
                 }
             }
-            let (Some(pf), Some(ff)) = (pf, ff) else {
-                let fk_type = names::format_type(&env, fkc.type_id.oid, -1)?;
-                let pk_type = names::format_type(&env, pkc.type_id.oid, -1)?;
-                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
-                let pk_name = if p.ref_columns.is_empty() { pkc.name.as_str() } else { p.ref_columns[i].as_str() };
-                return Err(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type));
-            };
+            let (Some(pf), Some(ff)) = (pf, ff) else { return Err(incompatible()?) };
             pf_ops.push(pf);
             ff_ops.push(ff);
             match pp {
@@ -1120,7 +1175,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             no_inherit: false,
-            period: false,
+            period: spec.period,
             fk: Some(ForeignKey {
                 ref_table: ref_oid,
                 ref_columns: pk_attnums,
@@ -1598,7 +1653,7 @@ impl<'a> CatalogTxn<'a> {
     /// order given by the FK, so only the index OID is returned. None if no match.
     // CONTRACT
     pub fn find_referenced_index(&mut self, ref_table: Oid, ref_attnums: &[i16]) -> Result<Option<Oid>> {
-        Ok(find_unique_index(&self.data, ref_table, ref_attnums, true))
+        Ok(find_unique_index(&self.data, ref_table, ref_attnums, true, false))
     }
 }
 
@@ -1956,10 +2011,10 @@ mod tests {
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));
         data.indexes.insert(20012, mk(20012, &[1], false, false));
-        assert_eq!(find_unique_index(&data, 20000, &[2, 1], true), Some(20011));
-        assert_eq!(find_unique_index(&data, 20000, &[1], true), None);
-        assert_eq!(find_unique_index(&data, 20000, &[1, 1], true), None);
-        assert_eq!(find_unique_index(&data, 20001, &[1, 2], true), None);
+        assert_eq!(find_unique_index(&data, 20000, &[2, 1], true, false), Some(20011));
+        assert_eq!(find_unique_index(&data, 20000, &[1], true, false), None);
+        assert_eq!(find_unique_index(&data, 20000, &[1, 1], true, false), None);
+        assert_eq!(find_unique_index(&data, 20001, &[1, 2], true, false), None);
     }
 
     #[test]
