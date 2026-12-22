@@ -28,7 +28,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, B
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
-use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlStatementKey};
+use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlStatementKey, SessionPrepared};
 use pgarbor_exec::EngineServices;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -215,6 +215,24 @@ impl EngineServices for SessionServices<'_> {
     }
     fn plpgsql_analyzed(&self, key: PlStatementKey, analysis: PlAnalysis) {
         self.prepared.plpgsql.borrow_mut().insert(key, analysis);
+    }
+    fn forget_plpgsql_analyses(&self, function: Oid) {
+        self.prepared.plpgsql.borrow_mut().retain(|key, _| key.function != function);
+    }
+    fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
+        if let Some(ps) = self.prepared.get(name) {
+            return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone() });
+        }
+        let queued = self.prepared.queued.borrow();
+        let p = queued.iter().find(|p| p.name == name)?;
+        Some(SessionPrepared { statement: pgarbor_sql::parse_one(&p.text).ok(), param_types: p.param_types.clone() })
+    }
+    fn prepare_statement(&self, prepare: pgarbor_sql::ir::BoundPrepare) -> Result<()> {
+        if self.prepared_statement(&prepare.name).is_some() {
+            return Err(crate::prepared::duplicate_statement(&prepare.name));
+        }
+        self.prepared.queued.borrow_mut().push(prepare);
+        Ok(())
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0

@@ -109,7 +109,7 @@ impl BranchCatalogs for TrackedCatalogs {
     }
 }
 
-fn bind_context<'a>(
+pub(crate) fn bind_context<'a>(
     cx: &ExecContext,
     env: &'a CatalogEnv,
     declared: &[TypeId],
@@ -477,12 +477,15 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::Reset(_)
         | S::Show(None)
-        | S::Prepare(_)
         | S::Execute(_)
         | S::Deallocate(_)
         | S::Discard(_)
         | S::Listen(_)
         | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        S::Prepare(p) => {
+            cx.se.services.prepare_statement((**p).clone())?;
+            Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))
+        }
         S::Notify { channel, payload } => {
             cx.se.services.notify(channel, payload.as_deref().unwrap_or(""))?;
             Ok(Some(SpiResult { tag: "NOTIFY".into(), ..SpiResult::default() }))

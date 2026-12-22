@@ -61,10 +61,10 @@ const INTERRUPT_EVERY: u64 = 1024;
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
-    // The session replaces the placeholder query with the prepared statement's before execution.
-    // Statements run from DO blocks and functions cannot reach prepared statements yet.
+    // The session replaces the placeholder query with the prepared statement's before execution; a
+    // statement run by a DO block or a function still has the placeholder.
     if bound.execute.is_some() {
-        return Err(PgError::unimplemented("SQL-30", "CREATE TABLE AS EXECUTE inside a function or DO block"));
+        return create_table_as_execute(cx, bound);
     }
     crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
@@ -94,6 +94,58 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     let td = tabledesc::table_desc(&*cx, oid)?;
     let (n, _) = insert_query_rows(&mut *cx, plan, &td, None)?;
     Ok(ExecResult::command(format!("SELECT {n}")))
+}
+
+/// `CREATE TABLE AS EXECUTE` inside a function: evaluate the arguments, then analyse and plan the
+/// prepared statement's query and create the table from it.
+fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> Result<ExecResult> {
+    let mut ctas = bound.clone();
+    let Some(execute) = ctas.execute.take() else {
+        return Err(PgError::internal("CREATE TABLE AS EXECUTE without EXECUTE"));
+    };
+    let (exe, aliases) = *execute;
+    let Some(prepared) = cx.se.services.prepared_statement(&exe.name) else {
+        return Err(PgError::new(
+            SqlState::INVALID_SQL_STATEMENT_NAME,
+            format!("prepared statement \"{}\" does not exist", exe.name),
+        ));
+    };
+    let not_select = || PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT");
+    let raw = prepared.statement.ok_or_else(not_select)?;
+    let args = {
+        let bctx = crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx));
+        pgarbor_sql::binder::utility::coerce_execute_args_at(
+            &bctx,
+            &pgarbor_sql::SourceMap::new(""),
+            &exe.name,
+            exe.args,
+            &prepared.param_types,
+            &exe.arg_positions,
+        )?
+    };
+    let values = args.iter().map(|arg| crate::eval::eval_standalone(cx, arg, &[])).collect::<Result<Vec<Datum>>>()?;
+    let analysed = crate::spi::bind(cx, &raw, &prepared.param_types, None)?;
+    let types = crate::spi::merged_types(&prepared.param_types, &analysed.param_types);
+    for notice in analysed.notices {
+        cx.notice(notice);
+    }
+    let pgarbor_sql::ir::BoundStatement::Query(query) = analysed.statement else {
+        return Err(not_select());
+    };
+    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+    ctas.query = query;
+    ctas.from_execute = true;
+    let statement = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
+    let plan = crate::spi::plan(cx, &statement, &types)?;
+    let pgarbor_sql::ir::BoundStatement::CreateTableAs(ctas) = statement else {
+        return Err(PgError::internal("CREATE TABLE AS changed its kind"));
+    };
+    let saved_values = std::mem::replace(&mut cx.se.params, values);
+    let saved_types = std::mem::replace(&mut cx.se.param_types, types);
+    let result = exec_create_table_as(cx, &ctas, plan.as_ref());
+    cx.se.params = saved_values;
+    cx.se.param_types = saved_types;
+    result
 }
 
 /// `EXPLAIN ANALYZE` of `CREATE TABLE AS` (PG: `ExplainOneUtility` hands the query to `ExplainOnePlan`

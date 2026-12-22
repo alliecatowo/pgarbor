@@ -23,3 +23,7 @@ counts as its trigger's table, as in PostgreSQL's `extract_query_dependencies`.
 The interpreter also keeps the bound form of queries and data changes (`KeptStatement`), which is
 good for one catalog snapshot, path and user only. This record decides over it: a statement without
 a valid `PlAnalysis` loses its binding too, and both are made anew by the same bind.
+
+`EngineServices::forget_plpgsql_analyses(function)` drops the session's analyses of a routine that
+`CREATE OR REPLACE` rewrote, also when the new definition is identical. Other sessions keep theirs
+until the body or a dependency changes.

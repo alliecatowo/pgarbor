@@ -1,0 +1,58 @@
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+#[test]
+fn stored_geometric_values_report_their_short_varlena_size() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a path, b polygon)");
+    execute(&mut s, "INSERT INTO t VALUES ('[(0,0),(1,1)]', '((0,0),(1,1))')");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_column_size(a), pg_column_size(b) FROM t"),
+        vec![vec![Datum::Int4(45), Datum::Int4(69)]]
+    );
+}
+
+#[test]
+fn replacing_a_function_with_the_same_body_analyses_it_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let create = "CREATE OR REPLACE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS \
+        'BEGIN RETURN (SELECT NULL::int = NULL); END'";
+    execute(&mut s, create);
+    execute(&mut s, "SET transform_null_equals = on");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
+    execute(&mut s, "SET transform_null_equals = off");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
+    execute(&mut s, create);
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Null]]);
+}
+
+#[test]
+fn cluster_on_a_point_gist_index_follows_the_z_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(i int, p point)");
+    execute(&mut s, "INSERT INTO t VALUES (5,'(5,5)'), (0,NULL), (1,'(1,1)'), (-1,'(-1,-1)'), (3,'(3,3)')");
+    execute(&mut s, "CREATE INDEX g ON t USING gist (p)");
+    execute(&mut s, "CLUSTER t USING g");
+    let want: Vec<Vec<Datum>> = [-1, 1, 3, 5, 0].into_iter().map(|i| vec![Datum::Int4(i)]).collect();
+    // Negative coordinates have the sign bit flipped, so they come first.
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), want);
+}
+
+#[test]
+fn functions_reach_the_prepared_statements_of_the_session() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "PREPARE p(int) AS SELECT $1 AS a");
+    execute(&mut s, "DO $$ BEGIN CREATE TABLE z AS EXECUTE p(7); END $$");
+    assert_eq!(rows(&mut s, "SELECT a FROM z"), vec![vec![Datum::Int4(7)]]);
+    execute(&mut s, "DO $$ BEGIN EXECUTE 'PREPARE q AS SELECT 2 AS b'; CREATE TABLE y AS EXECUTE q; END $$");
+    execute(&mut s, "EXECUTE q");
+    assert_eq!(rows(&mut s, "SELECT b FROM y"), vec![vec![Datum::Int4(2)]]);
+    let e = s.simple_query("DO $$ BEGIN EXECUTE 'PREPARE q AS SELECT 3'; END $$").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42P05");
+}

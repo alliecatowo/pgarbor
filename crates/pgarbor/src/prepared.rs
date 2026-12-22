@@ -93,6 +93,8 @@ pub struct PreparedStore {
     /// The catalog snapshot changed since the statements were last validated (set by
     /// `ctx_build::refresh_env`, cleared by `ensure_current` after revalidation).
     pub(crate) invalidated: bool,
+    /// `PREPARE` run by a function, to be stored once the running statement ends.
+    pub(crate) queued: RefCell<Vec<BoundPrepare>>,
     /// PL/pgSQL statements analysed so far.
     pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, PlAnalysis>>,
 }
@@ -130,6 +132,7 @@ impl PreparedStore {
     pub fn clear(&mut self) {
         self.named.clear();
         self.unnamed = None;
+        self.queued.get_mut().clear();
         self.plpgsql.get_mut().clear();
     }
     /// Names of named statements, sorted.
@@ -165,7 +168,7 @@ fn missing_statement(name: &str) -> PgError {
 }
 
 /// 42P05 `prepared statement "x" already exists`.
-fn duplicate_statement(name: &str) -> PgError {
+pub(crate) fn duplicate_statement(name: &str) -> PgError {
     PgError::new(SqlState::DUPLICATE_PREPARED_STATEMENT, format!("prepared statement \"{name}\" already exists"))
 }
 
