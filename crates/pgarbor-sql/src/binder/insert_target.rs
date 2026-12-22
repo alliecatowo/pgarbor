@@ -233,7 +233,7 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
         let msg = "updates on slices of fixed-length arrays not implemented";
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
     }
-    if update && base == oids::JSONB {
+    if base == oids::JSONB {
         // Each subscript is one key or index of the path; the assigned value is jsonb.
         let items = bind_jsonb_assign_subscripts(b, run, ExprCtx::update_set())?;
         return Ok(Step::Subscript { items, is_slice: false, ty: TypeId::of(oids::JSONB) });
