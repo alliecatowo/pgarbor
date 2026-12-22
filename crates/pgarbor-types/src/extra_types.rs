@@ -127,7 +127,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
         "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
         "tidin" => crate::tid::input(s),
-        "txid_snapshot_in" => crate::txid_snapshot::input(s),
+        "txid_snapshot_in" | "pg_snapshot_in" => crate::txid_snapshot::input(s),
         // PG `mcv.c`: a multivariate MCV list exists only in `pg_statistic_ext_data`.
         "pg_mcv_list_in" => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
@@ -146,7 +146,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
         "tidout" => crate::tid::output(d),
-        "txid_snapshot_out" => crate::txid_snapshot::output(d),
+        "txid_snapshot_out" | "pg_snapshot_out" => crate::txid_snapshot::output(d),
         "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
             geometry::output(ctx, d)
         }
