@@ -396,6 +396,8 @@ pub struct IndexSpec {
     pub if_not_exists: bool,
     /// Accepted and ignored (`CREATE INDEX CONCURRENTLY` behaves as a plain build).
     pub concurrently: bool,
+    /// `ON ONLY table`: do not create the index on the partitions of a partitioned table.
+    pub only: bool,
 }
 
 /// CREATE [OR REPLACE] [MATERIALIZED] VIEW.

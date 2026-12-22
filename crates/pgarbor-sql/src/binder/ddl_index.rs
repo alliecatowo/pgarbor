@@ -83,7 +83,13 @@ pub fn bind_create_index(b: &mut Binder, ci: &CreateIndex) -> Result<BoundStatem
         Some(n) => Some(index_name(b, n)?),
         None => None,
     };
-    let rel = resolve_table(b, &ci.table_name)?;
+    // `ON ONLY t` arrives as a leading marker part of the name (`parser::INDEX_ONLY_MARKER`).
+    let mut table_name = ci.table_name.clone();
+    let only = table_name.0.first().and_then(|p| p.as_ident()).is_some_and(|i| i.value == crate::parser::INDEX_ONLY_MARKER);
+    if only {
+        table_name.0.remove(0);
+    }
+    let rel = resolve_table(b, &table_name)?;
     let method = index_method(b, ci.using.as_ref(), ci)?;
 
     // Expression keys, the predicate and INCLUDE names are bound in a synthetic scope over the table's
@@ -91,7 +97,7 @@ pub fn bind_create_index(b: &mut Binder, ci: &CreateIndex) -> Result<BoundStatem
     let depth = b.scopes.len();
     let result = bind_parts(b, rel, ci, name, method);
     b.scopes.truncate(depth);
-    result.map(|spec| BoundStatement::CreateIndex(Box::new(spec)))
+    result.map(|spec| BoundStatement::CreateIndex(Box::new(IndexSpec { only, ..spec })))
 }
 
 /// Keys, INCLUDE, predicate and options, with the table scope already open.
@@ -132,6 +138,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
         options,
         if_not_exists: ci.if_not_exists,
         concurrently: ci.concurrently,
+        only: false,
     })
 }
 
