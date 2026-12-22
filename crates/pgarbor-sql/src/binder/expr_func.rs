@@ -758,7 +758,7 @@ struct CallFlags {
 }
 
 /// Is this argument the parser's `VARIADIC` marker (`crate::parser::VARIADIC_MARKER`)?
-fn is_variadic_marker(a: &FunctionArg) -> bool {
+pub(super) fn is_variadic_marker(a: &FunctionArg) -> bool {
     let id = match a {
         FunctionArg::Named { name, .. } => Some(name),
         FunctionArg::ExprNamed { name: Expr::Identifier(id), .. } => Some(id),
@@ -769,7 +769,7 @@ fn is_variadic_marker(a: &FunctionArg) -> bool {
 
 /// Does the call use the VARIADIC keyword (`f(a, VARIADIC arr)`)? PG grammar allows it only as the
 /// last argument, so a marker anywhere else is a syntax error.
-fn variadic_call(f: &Function, pos: Option<u32>) -> Result<bool> {
+pub(super) fn variadic_call(f: &Function, pos: Option<u32>) -> Result<bool> {
     let FunctionArguments::List(list) = &f.args else {
         return Ok(false);
     };
