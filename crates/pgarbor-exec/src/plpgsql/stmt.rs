@@ -1247,7 +1247,8 @@ impl Interp {
             }
         }
         let is_error = level == RaiseLevel::Exception;
-        let code = match code {
+        // `00000` packs to zero, which PG cannot tell from no SQLSTATE at all.
+        let code = match code.filter(|c| c != "00000") {
             Some(c) => c,
             None if is_error => "P0001".to_string(),
             None if level == RaiseLevel::Warning => "01000".to_string(),

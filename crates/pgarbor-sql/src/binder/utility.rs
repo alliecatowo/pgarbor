@@ -256,6 +256,8 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
 
 /// Bind the statement inside PREPARE and finalize its parameter types.
 fn bind_prepared_inner(b: &mut Binder, inner: &Statement) -> Result<(BoundStatement, Vec<TypeId>)> {
+    // The `$n` here are the prepared statement's own, not those of a routine that runs PREPARE.
+    let _outer = super::plhook::suspend();
     // PG rewrites a prepared statement by the rules of its target like any other.
     let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
     let bound = super::rule_rewrite::rewrite(b, levels)?;
