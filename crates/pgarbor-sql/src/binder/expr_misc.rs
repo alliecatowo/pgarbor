@@ -660,7 +660,7 @@ pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 }
 
 /// A run of consecutive `[..]` accesses applied to `cur` (PG groups them into one SubscriptingRef).
-fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
+pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
     let pos = cur.pos;
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, cur.ty().oid);

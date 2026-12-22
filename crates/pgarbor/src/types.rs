@@ -289,6 +289,17 @@ pub struct RoleAuth {
     pub conn_limit: i32,
 }
 
+/// What [`crate::Database::diff_branch`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchDiff {
+    pub branch: String,
+    /// Commit of the base state.
+    pub base_seq: u64,
+    pub head_seq: u64,
+    /// Changes turning the base schema into the head schema, in creation order of the object kinds.
+    pub schema: Vec<pgarbor_catalog::diff::SchemaChange>,
+}
+
 /// Branch summary for listings.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]

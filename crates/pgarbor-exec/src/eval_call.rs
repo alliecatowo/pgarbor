@@ -266,14 +266,13 @@ fn any_all_values(
     if left.is_null() && op.strict {
         return Ok(Datum::Null);
     }
-    let handle = resolve_handle(ex, op.proc, &op.name)?;
     let types = [left_ty, TypeId::of(arr.elem)];
     let mut saw_null = false;
     let mut ticks: u32 = 0;
     for item in arr.items.iter() {
         ex.tick(&mut ticks)?;
         let args = [left.clone(), item.clone()];
-        match invoke(ex, &handle, op.strict, &args, &types, TypeId::BOOL)? {
+        match call_operator(ex, op, &args, &types, TypeId::BOOL)? {
             // ANY: first TRUE decides. ALL: first FALSE decides.
             Datum::Bool(b) => {
                 if b == use_or {
@@ -502,7 +501,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn op_expr_evaluates_constants() {
         let plus = op(INT4PL_OPER, INT4PL_PROC, "+", true);
         let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
@@ -514,7 +512,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn row_compare_expression_with_nulls() {
         let c = |d: Datum| BoundExpr { kind: ExprKind::Const(d), ty: TypeId::INT4 };
         let mut rc = row_cmp(RowCompareKind::Lt, 2);

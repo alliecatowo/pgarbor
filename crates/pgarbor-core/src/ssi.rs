@@ -22,29 +22,28 @@
 //! when certain (`commit_lo >= S`); uncertainty is resolved toward reporting a conflict. The
 //! relative commit ORDER of transactions uses an internal counter assigned at `pre_commit`.
 //!
-//! # Wiring contract (for txn_kv.rs / commit.rs owners)
-//! For SERIALIZABLE transactions call `on_read` for every key/range read (after the snapshot is
-//! taken), `on_write` for every put/delete, `pre_commit` before `begin_write`, and `on_finish`
-//! exactly once on commit AND rollback (including read-only commits that skip the write path).
-//! All hooks are no-ops for transactions that are not SERIALIZABLE. Committed transactions are
-//! retained until every tracked active transaction can see them (plus a small grace window for
-//! transactions whose first hook call comes after their snapshot was taken).
+//! # Hooks
+//! `begin` takes the first snapshot of a SERIALIZABLE transaction and registers it atomically, so
+//! no conflict history it may still need is dropped. `on_read`/`on_write` (txn_kv.rs) record key
+//! accesses of user relations (catalogs and sequences are not predicate-locked, as in PG),
+//! `pre_commit` runs before every commit, and `on_finish` on commit, abort, rollback and drop.
+//! Committed transactions are retained until every active one can see them; what a dropped one
+//! contributed to dangerous structures survives as `Xact::gone_out`.
 //!
-//! # Not implemented
-//! READ ONLY DEFERRABLE "safe snapshot" waiting needs a begin-of-transaction hook that the
-//! contract does not have; deferrable read-only transactions are tracked like ordinary read-only
-//! SERIALIZABLE transactions (correct, but may be aborted instead of waiting).
-use crate::txn::Txn;
+//! # READ ONLY DEFERRABLE
+//! `begin` waits until every read-write transaction concurrent with the snapshot has finished, and
+//! retries with a new snapshot if one of them committed with a conflict out to a transaction the
+//! snapshot sees (`GetSafeSnapshot`). The resulting safe snapshot is not tracked at all.
+use crate::txn::{Txn, TxnSnapshot};
 use crate::types::IsolationLevel;
-use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId, FIRST_NORMAL_OID};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// Beyond this many distinct read ranges a transaction's reads collapse into their hull.
 const MAX_READ_RANGES: usize = 1024;
-/// Newest committed transactions always retained (see module docs, late registration).
-const DEFAULT_GRACE: usize = 64;
 const NEVER: u64 = u64::MAX;
 
 type Scope = (BranchId, Oid);
@@ -187,12 +186,20 @@ struct Xact {
     order: u64,
     commit_lo: u64,
     commit_hi: u64,
+    /// Earliest `(order, commit_lo)` among the dropped committed writers W with `self -> W`.
+    gone_out: Option<(u64, u64)>,
 }
 
 impl Xact {
     /// Could this transaction's effects be invisible to a snapshot taken at `snap`?
     fn concurrent_with(&self, snap: u64) -> bool {
         self.status != Status::Committed || self.commit_hi > snap
+    }
+
+    /// As a reader. A commit without writes does not advance the commit sequence, so a snapshot
+    /// at `commit_hi` may still have overlapped it.
+    fn read_concurrently_with(&self, snap: u64) -> bool {
+        self.concurrent_with(snap) || (self.writes.is_empty() && self.commit_hi == snap)
     }
 
     fn add_read(&mut self, range: KeyRange) {
@@ -216,26 +223,25 @@ impl Xact {
     }
 }
 
+/// A DEFERRABLE transaction waiting to learn whether its snapshot is safe.
 #[derive(Debug)]
+struct Waiter {
+    snap_seq: u64,
+    /// Read-write transactions that were running when the snapshot was taken.
+    pending: HashSet<TxnId>,
+    safe: bool,
+}
+
+#[derive(Debug, Default)]
 struct Inner {
     xacts: HashMap<TxnId, Xact>,
     next_order: u64,
     /// Committed transactions in commit order.
     finished: VecDeque<TxnId>,
-    grace: usize,
-}
-
-impl Default for Inner {
-    fn default() -> Inner {
-        Inner::new(DEFAULT_GRACE)
-    }
+    waiters: HashMap<TxnId, Waiter>,
 }
 
 impl Inner {
-    fn new(grace: usize) -> Inner {
-        Inner { xacts: HashMap::new(), next_order: 0, finished: VecDeque::new(), grace }
-    }
-
     fn register(&mut self, id: TxnId, scope: Scope, snap_seq: u64, read_only: bool) {
         self.xacts.entry(id).or_insert_with(|| Xact {
             scope,
@@ -250,6 +256,7 @@ impl Inner {
             order: NEVER,
             commit_lo: 0,
             commit_hi: NEVER,
+            gone_out: None,
         });
     }
 
@@ -257,39 +264,42 @@ impl Inner {
         self.xacts.get(&id).is_some_and(|x| x.status == Status::Active)
     }
 
-    /// Is `T1 -> T2 -> T3` a dangerous structure (T3 committed first, read-only T1 rule)?
-    fn dangerous(&self, t1: TxnId, t2: TxnId, t3: TxnId) -> bool {
-        if t1 == t2 || t2 == t3 {
+    /// `(order, commit_lo)` of the writers W with `id -> W` that committed or are committing.
+    fn committed_outs(&self, id: TxnId) -> Vec<(u64, u64)> {
+        let Some(x) = self.xacts.get(&id) else { return Vec::new() };
+        x.outs
+            .iter()
+            .filter_map(|o| self.xacts.get(o))
+            .filter(|y| y.status != Status::Active)
+            .map(|y| (y.order, y.commit_lo))
+            .chain(x.gone_out)
+            .collect()
+    }
+
+    /// Is `T1 -> T2 -> T3` a dangerous structure (T3 committed first, read-only T1 rule)? T3 is
+    /// given by its `(order, commit_lo)` from [`Inner::committed_outs`].
+    fn dangerous(&self, t1: TxnId, t2: TxnId, (order3, lo3): (u64, u64)) -> bool {
+        if t1 == t2 {
             return false;
         }
-        let (Some(x1), Some(x2), Some(x3)) = (self.xacts.get(&t1), self.xacts.get(&t2), self.xacts.get(&t3)) else {
+        let (Some(x1), Some(x2)) = (self.xacts.get(&t1), self.xacts.get(&t2)) else {
             return false;
         };
-        if x3.status == Status::Active {
-            return false;
-        }
-        if x3.order >= x2.order || x3.order > x1.order {
+        if order3 >= x2.order || order3 > x1.order {
             return false;
         }
         // A read-only T1 only matters if T3 may be visible to its snapshot.
-        if x1.read_only && x3.commit_lo >= x1.snap_seq {
-            return false;
-        }
-        true
+        !(x1.read_only && lo3 >= x1.snap_seq)
     }
 
     /// A new edge `a -> b` was added; look for dangerous structures it completes. `me` is the
     /// calling transaction.
     fn check_new_edge(&mut self, a: TxnId, b: TxnId, me: TxnId, phase: Phase) -> Result<()> {
-        let mut structs: Vec<(TxnId, TxnId, TxnId)> = Vec::new();
-        if let Some(xb) = self.xacts.get(&b) {
-            for &t3 in &xb.outs {
-                structs.push((a, b, t3));
-            }
-        }
-        if let Some(xa) = self.xacts.get(&a) {
-            for &t1 in &xa.ins {
-                structs.push((t1, a, b));
+        let mut structs: Vec<(TxnId, TxnId, (u64, u64))> =
+            self.committed_outs(b).into_iter().map(|t3| (a, b, t3)).collect();
+        if let (Some(xa), Some(xb)) = (self.xacts.get(&a), self.xacts.get(&b)) {
+            if xb.status != Status::Active {
+                structs.extend(xa.ins.iter().map(|&t1| (t1, a, (xb.order, xb.commit_lo))));
             }
         }
         for (t1, t2, t3) in structs {
@@ -367,7 +377,7 @@ impl Inner {
             .xacts
             .iter()
             .filter(|(oid, x)| {
-                **oid != id && x.scope == scope && x.concurrent_with(snap) && x.reads.iter().any(|r| r.contains(key))
+                **oid != id && x.scope == scope && x.read_concurrently_with(snap) && x.reads.iter().any(|r| r.contains(key))
             })
             .map(|(oid, _)| *oid)
             .collect();
@@ -404,18 +414,19 @@ impl Inner {
         self.doomed_error(id)?;
         let order = self.next_order;
         self.next_order += 1;
-        let (ins, outs): (Vec<TxnId>, Vec<TxnId>) = match self.xacts.get_mut(&id) {
+        let ins: Vec<TxnId> = match self.xacts.get_mut(&id) {
             Some(x) => {
                 x.status = Status::Committing;
                 x.order = order;
                 x.commit_lo = seq_now;
-                (x.ins.iter().copied().collect(), x.outs.iter().copied().collect())
+                x.ins.iter().copied().collect()
             }
             None => return Ok(()),
         };
         const PIVOT: &str = "Canceled on identification as a pivot, during commit attempt";
         const PREPARED: &str = "Canceled on commit attempt with conflict in from prepared pivot";
         // 1. We are the pivot: T1 -> me -> T3 with T3 already committed first.
+        let outs = self.committed_outs(id);
         for &t1 in &ins {
             for &t3 in &outs {
                 if self.dangerous(t1, id, t3) {
@@ -432,7 +443,7 @@ impl Inner {
                 None => continue,
             };
             for t1 in t1s {
-                if !self.dangerous(t1, p, id) {
+                if !self.dangerous(t1, p, (order, seq_now)) {
                     continue;
                 }
                 if self.is_active(p) {
@@ -469,8 +480,22 @@ impl Inner {
         }
     }
 
+    /// Tell DEFERRABLE waiters that `id` finished.
+    fn notify_waiters(&mut self, id: TxnId, committed: bool) {
+        // The earliest commit this transaction has a conflict out to, if it committed first.
+        let first_out = self.xacts.get(&id).filter(|_| committed).and_then(|x| {
+            self.committed_outs(id).into_iter().filter(|(order, _)| *order < x.order).map(|(_, lo)| lo).min()
+        });
+        for w in self.waiters.values_mut() {
+            if w.pending.remove(&id) && first_out.is_some_and(|lo| lo < w.snap_seq) {
+                w.safe = false;
+            }
+        }
+    }
+
     fn finish(&mut self, id: TxnId, committed: bool, seq_now: u64) {
         if !committed {
+            self.notify_waiters(id, false);
             self.remove_xact(id);
             self.finished.retain(|f| *f != id);
         } else if let Some(x) = self.xacts.get_mut(&id) {
@@ -482,43 +507,56 @@ impl Inner {
             x.status = Status::Committed;
             x.commit_hi = seq_now.max(x.commit_lo);
             self.finished.push_back(id);
+            self.notify_waiters(id, true);
         }
         self.cleanup();
     }
 
-    /// Drop committed transactions that every remaining active transaction can see.
+    /// Drop committed writers visible to every remaining active transaction, and completed readers
+    /// that can no longer conflict with a transaction capable of writing. A read-only transaction
+    /// cannot serve as T2 or T3 in a dangerous structure and does not pin other readers.
     fn cleanup(&mut self) {
-        let min_active = self
-            .xacts
-            .values()
-            .filter(|x| x.status != Status::Committed)
-            .map(|x| x.snap_seq)
-            .min()
-            .unwrap_or(NEVER);
-        while self.finished.len() > self.grace {
-            let Some(&front) = self.finished.front() else { break };
-            let removable = match self.xacts.get(&front) {
-                Some(x) => x.commit_hi <= min_active,
-                None => true,
-            };
-            if !removable {
-                break;
+        let mut horizons: HashMap<Scope, (u64, u64)> = HashMap::new();
+        for x in self.xacts.values().filter(|x| x.status != Status::Committed) {
+            let (all, writers) = horizons.entry(x.scope).or_insert((NEVER, NEVER));
+            *all = (*all).min(x.snap_seq);
+            if !x.read_only {
+                *writers = (*writers).min(x.snap_seq);
             }
-            self.finished.pop_front();
-            self.remove_xact(front);
+        }
+        let finished = std::mem::take(&mut self.finished);
+        for id in finished {
+            if let Some(x) = self.xacts.get(&id) {
+                let (all, writers) = horizons.get(&x.scope).copied().unwrap_or((NEVER, NEVER));
+                let horizon = if x.writes.is_empty() { writers } else { all };
+                if x.read_concurrently_with(horizon) {
+                    self.finished.push_back(id);
+                    continue;
+                }
+                let summary = (x.order, x.commit_lo);
+                for reader in x.ins.clone() {
+                    if let Some(r) = self.xacts.get_mut(&reader) {
+                        r.gone_out = Some(r.gone_out.map_or(summary, |g| g.min(summary)));
+                    }
+                }
+            }
+            self.remove_xact(id);
         }
     }
+
 }
 
 // CONTRACT
 #[derive(Debug, Default)]
 pub struct SsiTracker {
     inner: Mutex<Inner>,
+    /// Signalled when a transaction a DEFERRABLE one may be waiting for finishes.
+    finished_cv: Condvar,
 }
 
 impl SsiTracker {
     pub fn new() -> SsiTracker {
-        SsiTracker { inner: Mutex::new(Inner::default()) }
+        SsiTracker::default()
     }
 
     /// True: all hooks are implemented (module docs). The hooks are no-ops for non-SERIALIZABLE
@@ -539,32 +577,68 @@ impl SsiTracker {
         txn.engine().container().commit_seq().0
     }
 
-    fn register(inner: &mut Inner, txn: &Txn) {
-        let snap = match txn.snapshot() {
-            Some(s) => s.commit_seq.0,
-            None => Self::seq_now(txn),
-        };
-        inner.register(txn.id(), (txn.branch(), txn.database()), snap, txn.is_read_only());
+    /// Take the first snapshot of a SERIALIZABLE transaction through `take` and start tracking it,
+    /// or wait for a safe one (module docs) when it is READ ONLY DEFERRABLE.
+    pub(crate) fn begin(&self, txn: &Txn, mut take: impl FnMut() -> Result<TxnSnapshot>) -> Result<TxnSnapshot> {
+        let (id, scope) = (txn.id(), (txn.branch(), txn.database()));
+        loop {
+            let mut g = self.lock();
+            let snapshot = take()?;
+            let snap_seq = snapshot.commit_seq.0;
+            if !(txn.is_read_only() && txn.is_deferrable()) {
+                g.register(id, scope, snap_seq, txn.is_read_only());
+                return Ok(snapshot);
+            }
+            let pending: HashSet<TxnId> = g
+                .xacts
+                .iter()
+                .filter(|(_, x)| x.scope == scope && x.status != Status::Committed && !x.read_only)
+                .map(|(other, _)| *other)
+                .collect();
+            g.waiters.insert(id, Waiter { snap_seq, pending, safe: true });
+            loop {
+                match g.waiters.get(&id) {
+                    Some(w) if w.safe && !w.pending.is_empty() => {
+                        txn.session().update_activity(|a| {
+                            a.wait = Some(crate::session::WaitEvent { event_type: "IPC", event: "SafeSnapshot" });
+                        });
+                    }
+                    w => {
+                        let safe = w.is_some_and(|w| w.safe);
+                        g.waiters.remove(&id);
+                        txn.session().update_activity(|a| a.wait = None);
+                        if safe {
+                            return Ok(snapshot);
+                        }
+                        break;
+                    }
+                }
+                if let Err(e) = txn.check_interrupts() {
+                    g.waiters.remove(&id);
+                    txn.session().update_activity(|a| a.wait = None);
+                    return Err(e);
+                }
+                // Timed, to notice cancellation.
+                g = self.finished_cv.wait_timeout(g, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
     }
 
     /// Record a SIREAD range for a SERIALIZABLE txn.
     pub fn on_read(&self, txn: &Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<()> {
-        if !Self::applies(txn) {
+        let system = matches!(upper, Bound::Included(k) | Bound::Excluded(k) if k <= FIRST_NORMAL_OID.to_be_bytes().as_slice());
+        if !Self::applies(txn) || system {
             return Ok(());
         }
-        let mut g = self.lock();
-        Self::register(&mut g, txn);
-        g.read(txn.id(), KeyRange { lo: own(lower), hi: own(upper) })
+        self.lock().read(txn.id(), KeyRange { lo: own(lower), hi: own(upper) })
     }
 
     /// Record a write and create rw-conflict edges.
     pub fn on_write(&self, txn: &Txn, key: &[u8]) -> Result<()> {
-        if !Self::applies(txn) {
+        if !Self::applies(txn) || key < FIRST_NORMAL_OID.to_be_bytes().as_slice() {
             return Ok(());
         }
-        let mut g = self.lock();
-        Self::register(&mut g, txn);
-        g.write(txn.id(), key)
+        self.lock().write(txn.id(), key)
     }
 
     /// Dangerous-structure check at commit.
@@ -583,6 +657,7 @@ impl SsiTracker {
         }
         let seq = Self::seq_now(txn);
         self.lock().finish(txn.id(), committed, seq);
+        self.finished_cv.notify_all();
         Ok(())
     }
 }
@@ -619,8 +694,34 @@ mod tests {
     }
 
     #[test]
+    fn idle_reader_does_not_retain_completed_readers() {
+        let mut i = Inner::default();
+        reg(&mut i, 1, 1, true);
+        rd(&mut i, 1, b"x", b"x").unwrap();
+        for id in 2..100 {
+            reg(&mut i, id, 1, true);
+            rd(&mut i, id, b"x", b"x").unwrap();
+            i.pre_commit(t(id), 1).unwrap();
+            i.finish(t(id), true, 1);
+            assert_eq!(i.xacts.len(), 1);
+            assert!(i.finished.is_empty());
+        }
+        // A capable writer can conflict with a completed reader, so retain it until the writer finishes.
+        reg(&mut i, 100, 1, false);
+        reg(&mut i, 101, 1, true);
+        rd(&mut i, 101, b"x", b"x").unwrap();
+        i.pre_commit(t(101), 1).unwrap();
+        i.finish(t(101), true, 1);
+        assert!(i.xacts.contains_key(&t(101)));
+        i.write(t(100), b"x").unwrap();
+        assert!(i.xacts[&t(101)].outs.contains(&t(100)));
+        i.finish(t(100), false, 1);
+        assert_eq!(i.xacts.len(), 1);
+    }
+
+    #[test]
     fn write_skew_two_doctors_aborts_one() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         rd(&mut i, 1, b"doc1", b"doc2").unwrap();
@@ -641,7 +742,7 @@ mod tests {
 
     #[test]
     fn write_skew_second_committer_fails_at_write() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         rd(&mut i, 1, b"doc1", b"doc2").unwrap();
@@ -656,7 +757,7 @@ mod tests {
     #[test]
     fn pivot_aborted_at_own_commit_when_not_yet_doomed() {
         // T1 -> T2 -> T3, T3 commits first; T2 (pivot) must fail.
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         reg(&mut i, 3, 1, false);
@@ -672,7 +773,7 @@ mod tests {
 
     #[test]
     fn disjoint_ranges_never_conflict() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         rd(&mut i, 1, b"a1", b"a9").unwrap();
@@ -688,7 +789,7 @@ mod tests {
 
     #[test]
     fn adjacent_exclusive_bounds_do_not_touch() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         i.read(t(1), KeyRange { lo: Bound::Included(b"a".to_vec()), hi: Bound::Excluded(b"m".to_vec()) }).unwrap();
@@ -700,7 +801,7 @@ mod tests {
 
     #[test]
     fn empty_and_inverted_ranges_are_ignored() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         i.write(t(2), b"k").unwrap();
@@ -711,15 +812,15 @@ mod tests {
 
     #[test]
     fn visible_committed_writer_is_not_concurrent() {
-        let mut i = Inner::new(10);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         i.write(t(1), b"k").unwrap();
+        reg(&mut i, 3, 2, false); // older snapshot: concurrent
         i.pre_commit(t(1), 2).unwrap();
         i.finish(t(1), true, 3);
         reg(&mut i, 2, 3, false); // snapshot includes seq 3
         rd(&mut i, 2, b"k", b"k").unwrap();
         assert!(i.xacts[&t(2)].outs.is_empty());
-        reg(&mut i, 3, 2, false); // older snapshot: concurrent
         rd(&mut i, 3, b"k", b"k").unwrap();
         assert!(i.xacts[&t(3)].outs.contains(&t(1)));
     }
@@ -728,7 +829,7 @@ mod tests {
     /// T1 (report, READ ONLY) snapshots after T3 and reads receipts T2 is about to add.
     #[test]
     fn read_only_anomaly_aborts_pivot() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 2, 5, false);
         rd(&mut i, 2, b"batch", b"batch").unwrap();
         reg(&mut i, 3, 5, false);
@@ -748,7 +849,7 @@ mod tests {
 
     #[test]
     fn read_only_before_t3_commit_is_safe() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 2, 5, false);
         rd(&mut i, 2, b"batch", b"batch").unwrap();
         reg(&mut i, 1, 5, true); // report snapshots BEFORE T3 commits
@@ -766,7 +867,7 @@ mod tests {
 
     #[test]
     fn rolled_back_transactions_leave_no_edges() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         rd(&mut i, 1, b"a", b"z").unwrap();
@@ -780,7 +881,7 @@ mod tests {
 
     #[test]
     fn committed_state_is_garbage_collected() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         reg(&mut i, 2, 1, false);
         i.write(t(1), b"k").unwrap();
@@ -793,7 +894,7 @@ mod tests {
 
     #[test]
     fn read_ranges_collapse_but_still_conflict() {
-        let mut i = Inner::new(0);
+        let mut i = Inner::default();
         reg(&mut i, 1, 1, false);
         for n in 0..(MAX_READ_RANGES as u32 + 5) {
             let k = n.to_be_bytes();

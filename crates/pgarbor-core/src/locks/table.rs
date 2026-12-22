@@ -87,6 +87,8 @@ pub struct LockTable {
     pub held_by: HashMap<SessionId, HashSet<LockTag>>,
     /// Tag each blocked session is waiting on (a session waits on at most one tag).
     pub waiting_on: HashMap<SessionId, LockTag>,
+    /// Internal session -> the session whose statement waits for it (`LockManager::serve`).
+    pub serving: HashMap<SessionId, SessionId>,
     /// Transaction id of each session's current transaction (deadlock report text
     /// `ShareLock on transaction <txn>`; pg_locks virtualtransaction/transactionid).
     pub session_txn: HashMap<SessionId, TxnId>,

@@ -17,6 +17,7 @@
 //! PG reference: `src/backend/executor/execMain.c` (`ExecConstraints`, `ExecRelCheck`) and
 //! `src/backend/executor/execMain.c` (`ExecBuildSlotValueDescription`). The check order is the
 //! `CheckConstraintCmp` order (plain `strcmp` on the constraint name), which is byte order on `str`.
+use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
 
@@ -91,38 +92,36 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
 /// NOT NULL then CHECK, the order PG uses for INSERT and UPDATE (module docs). Row-security WITH
 /// CHECKs of the statement's target run first and view check options last (PG `ExecInsert`/`ExecUpdate`
 /// order: `WCO_RLS_*` before `ExecConstraints`, `WCO_VIEW_CHECK` after the row is stored).
-pub fn enforce(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+/// `rls` names the write being done (`RlsInsert` / `RlsUpdate`): MERGE and `ON CONFLICT DO UPDATE`
+/// carry both sets.
+pub fn enforce(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<()> {
     let wco = statement_wco(ex, td);
-    check_wco(ex, td, row, &wco, false)?;
+    check_wco(ex, td, row, &wco, rls)?;
     check_not_null(ex, td, row)?;
     check_constraints(ex, td, row)?;
-    check_wco(ex, td, row, &wco, true)
+    check_wco(ex, td, row, &wco, WcoKind::ViewCheck)
 }
 
 fn statement_wco(ex: &Executor, td: &TableDesc) -> Vec<pgarbor_sql::ir::TargetWco> {
     ex.cx.stmt.wco.iter().rev().find(|(oid, _)| *oid == td.oid).map(|(_, w)| w.clone()).unwrap_or_default()
 }
 
-/// Row-security WITH CHECKs of the statement's target for a proposed row: PG checks them before the
-/// speculative insertion of `INSERT ... ON CONFLICT`, so a conflicting row is still rejected.
-pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+/// The statement's row-security checks of one kind: an INSERT's proposed row (PG checks it before the
+/// speculative insertion of `INSERT ... ON CONFLICT`, so a conflicting row is still rejected), or the
+/// existing row a MERGE / `ON CONFLICT DO UPDATE` is about to change.
+pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
     let wco = statement_wco(ex, td);
-    check_wco(ex, td, row, &wco, false)
+    check_wco(ex, td, row, &wco, kind)
 }
 
-/// Evaluate the WITH CHECK OPTIONs of one phase (`views`: view check options, else row security).
-fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sql::ir::TargetWco], views: bool) -> Result<()> {
-    use pgarbor_sql::ir::WcoKind;
-    for w in wco {
-        let is_view = w.kind == WcoKind::ViewCheck;
-        if is_view != views {
-            continue;
-        }
+/// Evaluate the WITH CHECK OPTIONs of one kind.
+fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sql::ir::TargetWco], kind: WcoKind) -> Result<()> {
+    for w in wco.iter().filter(|w| w.kind == kind) {
         // PG ExecWithCheckOptions: the qual must be TRUE (NULL fails).
         if eval_bool3(ex, &w.expr, row)? == Some(true) {
             continue;
         }
-        if is_view {
+        if kind == WcoKind::ViewCheck {
             let desc = row_description(&ex.cx.se.io_ctx(), &td.desc_cols(), row)?;
             return Err(pgarbor_common::PgError::new(
                 pgarbor_common::SqlState(*b"44000"),
@@ -130,10 +129,13 @@ fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sq
             )
             .with_detail(format!("Failing row contains {desc}.")));
         }
-        let msg = match &w.polname {
-            Some(p) => format!("new row violates row-level security policy \"{p}\" for table \"{}\"", w.relname),
-            None => format!("new row violates row-level security policy for table \"{}\"", w.relname),
+        let policy = w.polname.as_ref().map(|p| format!(" \"{p}\"")).unwrap_or_default();
+        let (subject, using) = match kind {
+            WcoKind::RlsMergeUpdate | WcoKind::RlsMergeDelete => ("target", " (USING expression)"),
+            WcoKind::RlsConflict => ("new", " (USING expression)"),
+            _ => ("new", ""),
         };
+        let msg = format!("{subject} row violates row-level security policy{policy}{using} for table \"{}\"", w.relname);
         return Err(pgarbor_common::PgError::new(pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE, msg));
     }
     Ok(())
@@ -240,7 +242,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn check_constraint_null_passes_and_false_fails() {
         // Requires evaluating a bound CHECK expression (eval::eval_bool3, EXE-05).
     }

@@ -1,9 +1,17 @@
 """Fresh output and process success precede any comparison verdict."""
 import subprocess
 import pytest
+from pgarbor_harness import config
 from pgarbor_harness.model import Outcome
 from pgarbor_harness.regress import psql, runner
 from pgarbor_harness.regress.manifest import RegressTest
+
+
+@pytest.fixture(autouse=True)
+def fake_container_runtime(monkeypatch):
+    # Both psql argv construction and the bind-mount options resolve the runtime.
+    # None of these simulated launches needs a real container engine.
+    monkeypatch.setattr(config, "container_runtime", lambda: "podman")
 
 
 @pytest.mark.parametrize("code", [125, 126, 127, 1, 2])

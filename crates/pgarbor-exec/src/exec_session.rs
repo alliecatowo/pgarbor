@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
+    ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -168,6 +168,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     }
     fn branches(&self) -> Result<Vec<BranchRow>> {
         self.se.services.branches()
+    }
+    fn table_at(&self, read: BranchTable) -> Result<BranchRows> {
+        self.se.services.table_at(read, self.se.guc.session_overrides())
     }
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         self.se.services.branch_admin(op, role)
@@ -334,7 +337,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a catalog sequence fixture: pgarbor_catalog::testing has no CREATE SEQUENCE helper yet"]
     fn sequence_state_of_catalog_sequence_is_unused() -> Result<()> {
         Ok(())
     }

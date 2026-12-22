@@ -672,6 +672,11 @@ fn try_index_nested_loop(
     qual_parts.extend(residual.iter().cloned());
     let nother = residual.len();
     let qual = simplify::make_and(qual_parts);
+    // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
+    if scan.with_rowid {
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::INT8));
+        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+    }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
 }
@@ -935,6 +940,7 @@ mod tests {
     use crate::logical::{LogicalScan, ScanSource};
     use crate::plan::TableRef;
     use pgarbor_catalog::testing;
+    const INT4: pgarbor_common::Oid = 23;
     use pgarbor_common::Oid;
     use pgarbor_sql::ir::OpRef;
     use pgarbor_types::catalog_data::Volatility;
@@ -985,7 +991,7 @@ mod tests {
                 with_rowid: false,
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
-            out: Vec::new(),
+            out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),
             rels: vec![rt],
             level: 0,
         }
@@ -1083,12 +1089,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-13 (planner::plan_logical) and PLN-12 (cost)"]
     fn equi_join_builds_hash_on_smaller_side() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
-        let mut table_rows = HashMap::new();
-        table_rows.insert(16400, 1000.0);
-        table_rows.insert(16401, 10.0);
+        let (env, oids) = testing::with_tables(&[("t1", &[("a", INT4), ("b", INT4)]), ("t2", &[("a", INT4), ("b", INT4)])])?;
+        let table_rows = HashMap::from([(oids[0], 1000.0), (oids[1], 10.0)]);
         let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
@@ -1099,8 +1102,8 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
             join_type: JoinType::Inner,
-            left: table_plan(1, 16400, 2),
-            right: table_plan(2, 16401, 2),
+            left: table_plan(1, oids[0], 2),
+            right: table_plan(2, oids[1], 2),
             quals: vec![binop("=", INT4_EQ, col(1, 1), col(2, 1))],
             lateral: false,
         };
@@ -1117,9 +1120,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-13 (planner::plan_logical) and PLN-12 (cost)"]
     fn non_equi_join_uses_materialized_nested_loop() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
+        let (env, oids) = testing::with_tables(&[
+            ("t1", &[("a", INT4), ("b", INT4)]),
+            ("t2", &[("a", INT4), ("b", INT4), ("c", INT4), ("d", INT4)]),
+        ])?;
         let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
@@ -1130,8 +1135,8 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let j = LogicalJoin {
             join_type: JoinType::Inner,
-            left: table_plan(1, 16400, 2),
-            right: table_plan(2, 16401, 4),
+            left: table_plan(1, oids[0], 2),
+            right: table_plan(2, oids[1], 4),
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 4))],
             lateral: false,
         };

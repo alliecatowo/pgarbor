@@ -519,7 +519,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-22"]
     fn union_recursion_deduplicates() -> Result<()> {
         let calls = Rc::new(Cell::new(0));
         let nonrec = Fixed {

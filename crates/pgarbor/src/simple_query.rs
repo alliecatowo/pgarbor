@@ -49,6 +49,21 @@ struct StepFailure {
 }
 
 /// Wall-clock time in unix milliseconds for `pg_stat_activity` (0 if the clock is before 1970).
+/// True when a simple Query string has several statements and one of them is `COPY`. A wire server
+/// cannot order COPY data against the results of earlier statements yet (amendment
+/// `pgarbor-wire-01`), so it refuses such strings before anything runs. A string that does not parse
+/// reports `false`; `simple_query_raw` then reports the syntax error as usual.
+pub fn copy_in_multi_statement(sql: &str) -> bool {
+    let Ok(statements) = parse_simple(sql) else {
+        return false;
+    };
+    statements.len() > 1
+        && statements.iter().any(|statement| match statement {
+            SimpleStatement::Ordinary(raw) => raw.is_copy(),
+            _ => false,
+        })
+}
+
 fn now_unix_ms() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
@@ -102,6 +117,22 @@ impl Session {
     /// Simple Query message (module docs).
     pub fn simple_query_raw(&mut self, sql: &str) -> SimpleQueryOutput {
         self.simple_query_raw_with(sql, |_, _| Ok(()))
+    }
+
+    /// Report a transport-level rejection of a simple Query before any statement in it runs.
+    pub fn reject_simple_query(&mut self, sql: &str, error: PgError) -> SimpleQueryOutput {
+        self.set_activity(BackendState::Active, Some(sql));
+        let mut out = SimpleQueryOutput {
+            statements: Vec::new(),
+            error: None,
+            error_notices: Vec::new(),
+            error_param_status: Vec::new(),
+            status: TxnStatus::Idle,
+        };
+        self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
+        self.set_activity(self.idle_activity(), None);
+        out.status = self.txn_status();
+        out
     }
 
     /// Run a result-output check before advancing to the next statement or committing this one.
@@ -284,6 +315,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::StatementResult;
     use crate::database::Database;
     use crate::types::SessionOptions;
 
@@ -468,7 +500,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04 (Database::in_memory, Database::session)"]
     fn empty_string_gives_one_empty_result() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -480,7 +511,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn results_before_error_are_returned() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -492,7 +522,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn multi_statement_tags_in_order() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -502,7 +531,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn syntax_error_runs_nothing() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
@@ -512,17 +540,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn explicit_block_fails_and_commit_rolls_back() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
         let out = s.simple_query_raw("begin; select 1/0; commit;");
         assert_eq!(out.error.as_ref().unwrap().sqlstate.code(), "22012");
-        assert_eq!(out.status, TxnStatus::Idle);
+        // The error ends the whole message, so its trailing COMMIT never runs.
+        assert_eq!(out.status, TxnStatus::Failed);
+        let commit = s.simple_query_raw("commit");
+        assert!(matches!(&commit.statements[0].result, StatementResult::Command { tag } if tag == "ROLLBACK"));
+        assert_eq!(commit.status, TxnStatus::Idle);
     }
 
     #[test]
-    #[ignore = "needs API-04, API-06, API-08"]
     fn set_local_warns_only_as_single_statement() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();

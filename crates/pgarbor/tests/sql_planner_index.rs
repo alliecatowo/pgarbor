@@ -1,0 +1,102 @@
+//! Btree indexes serve partial predicates, expression keys and `= ANY(array parameter)`.
+//! Plans and results checked against PostgreSQL 18.6 with `enable_seqscan` and `enable_bitmapscan` off.
+use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor_types::Datum;
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
+    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
+    match &out.last().expect("a statement").result {
+        StatementResult::Rows { rows, .. } => rows.clone(),
+        other => panic!("expected rows: {other:?}"),
+    }
+}
+
+fn plan(s: &mut Session, query: &str) -> String {
+    rows(s, &format!("EXPLAIN (COSTS OFF) {query}"))
+        .iter()
+        .map(|r| match &r[0] {
+            Datum::Text(line) => line.trim().to_string(),
+            other => panic!("expected text: {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ints(s: &mut Session, sql: &str) -> Vec<i32> {
+    rows(s, sql)
+        .iter()
+        .map(|r| match r[0] {
+            Datum::Int4(v) => v,
+            ref other => panic!("expected int4: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn btree_serves_partial_expression_and_array_conditions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(id int PRIMARY KEY, a int, name text, active bool);
+         INSERT INTO t SELECT g, g % 5, 'N' || g, g % 2 = 0 FROM generate_series(1, 50) g;
+         CREATE INDEX t_part ON t(a) WHERE active;
+         CREATE INDEX t_low ON t(lower(name));
+         CREATE INDEX t_big ON t(name) WHERE a > 1;
+         SET enable_seqscan = off; SET enable_bitmapscan = off",
+    )
+    .expect("setup");
+
+    assert_eq!(plan(&mut s, "SELECT * FROM t WHERE active AND a = 3"), "Index Scan using t_part on t\nIndex Cond: (a = 3)");
+    assert_eq!(ints(&mut s, "SELECT id FROM t WHERE active AND a = 3 ORDER BY id"), [8, 18, 28, 38, 48]);
+    // `a > 2` implies `a > 1`; `a > 0` and a bare `a = 3` on t_part do not imply their predicates.
+    assert!(plan(&mut s, "SELECT * FROM t WHERE name = 'N7' AND a > 1").contains("t_big"));
+    assert!(plan(&mut s, "SELECT * FROM t WHERE name = 'N7' AND a > 0").starts_with("Seq Scan"));
+    assert!(plan(&mut s, "SELECT * FROM t WHERE a = 3").starts_with("Seq Scan"));
+
+    assert_eq!(
+        plan(&mut s, "SELECT * FROM t WHERE lower(name) = 'n7'"),
+        "Index Scan using t_low on t\nIndex Cond: (lower(name) = 'n7'::text)"
+    );
+    assert_eq!(ints(&mut s, "SELECT id FROM t WHERE lower(name) = 'n7'"), [7]);
+    assert_eq!(ints(&mut s, "UPDATE t SET name = 'zz' WHERE lower(name) = 'n7' RETURNING id"), [7]);
+    assert_eq!(ints(&mut s, "SELECT id FROM t WHERE lower(name) = 'zz'"), [7]);
+
+    s.simple_query("PREPARE p(int[]) AS SELECT id FROM t WHERE id = ANY($1) ORDER BY id").expect("prepare");
+    assert!(plan(&mut s, "EXECUTE p('{3,1,3,null}')").contains("Index Scan using t_pkey"));
+    assert_eq!(ints(&mut s, "EXECUTE p('{3,1,3,null}')"), [1, 3]);
+    assert!(rows(&mut s, "EXECUTE p(NULL)").is_empty());
+    assert!(rows(&mut s, "EXECUTE p('{}')").is_empty());
+}
+
+#[test]
+fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE FUNCTION reversed(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 < $2';
+         CREATE OPERATOR public.> (FUNCTION = reversed, LEFTARG = int, RIGHTARG = int);
+         CREATE TABLE t(id int, x int);
+         INSERT INTO t VALUES (1, -1), (1, 9);
+         CREATE INDEX t_part ON t(id) WHERE x > 0;
+         SET enable_seqscan = off; SET enable_bitmapscan = off",
+    ).expect("setup");
+    let query = "SELECT x FROM t WHERE id = 1 AND x OPERATOR(public.>) 0";
+    assert_eq!(ints(&mut s, query), [-1]);
+}
+
+#[test]
+fn user_equality_any_is_a_filter_not_an_index_probe() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE FUNCTION not_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 <> $2'; CREATE OPERATOR public.= (FUNCTION=not_equal,LEFTARG=int,RIGHTARG=int); CREATE TABLE t(a int PRIMARY KEY); INSERT INTO t VALUES (1),(2); SET search_path=public,pg_catalog; SET enable_seqscan=off; SET enable_bitmapscan=off").expect("setup");
+    s.simple_query("PREPARE p(int[]) AS SELECT a FROM t WHERE a = ANY ($1)").expect("prepare");
+    assert_eq!(ints(&mut s, "EXECUTE p(ARRAY[1])"), [2]);
+    s.simple_query("PREPARE qualified(int[]) AS SELECT a FROM t WHERE a OPERATOR(public.=) ANY ($1)").expect("qualified prepare");
+    assert_eq!(ints(&mut s, "EXECUTE qualified(ARRAY[1])"), [2]);
+    assert_eq!(ints(&mut s, "SELECT a FROM t WHERE a OPERATOR(pg_catalog.=) ANY(ARRAY[1])"), [1]);
+    s.simple_query("CREATE FUNCTION null_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE AS 'SELECT $1 IS NOT DISTINCT FROM $2'; CREATE OPERATOR public.=== (FUNCTION=null_equal,LEFTARG=int,RIGHTARG=int)").expect("non-strict operator");
+    assert_eq!(rows(&mut s, "SELECT NULL::int === SOME(ARRAY[1,NULL]), NULL::int OPERATOR(public.===) ALL(ARRAY[NULL::int]), 2 === ALL(ARRAY[2,NULL])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(false)]]);
+    assert_eq!(rows(&mut s, "SELECT 2 OPERATOR(public.=) ANY(ARRAY[1,NULL]), 1 OPERATOR(public.=) ALL(ARRAY[1,NULL]), 2 OPERATOR(public.=) ALL(ARRAY[1,NULL]), NULL::int OPERATOR(public.=) ANY(ARRAY[]::int[]), NULL::int OPERATOR(public.=) ALL(ARRAY[]::int[])"),
+        vec![vec![Datum::Bool(true), Datum::Bool(false), Datum::Null, Datum::Bool(false), Datum::Bool(true)]]);
+}

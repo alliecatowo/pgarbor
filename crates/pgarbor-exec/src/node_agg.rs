@@ -815,7 +815,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn plain_count_star_over_empty_input_yields_one_row() {
         let mut op = operator(Vec::new(), Vec::new(), vec![count_star()], None, false).expect("op");
         let rows = with_executor(|ex| drain(&mut op, ex)).expect("run");
@@ -823,7 +822,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn plain_sum_over_empty_input_is_null() {
         let mut op = operator(Vec::new(), Vec::new(), vec![sum_int4(0)], None, false).expect("op");
         let rows = with_executor(|ex| drain(&mut op, ex)).expect("run");
@@ -831,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn hashed_sum_groups_in_first_appearance_order_with_null_key() {
         let input = vec![
             vec![Datum::Int4(1), Datum::Int4(10)],
@@ -852,7 +849,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn grouping_sets_emit_masks_and_empty_set_row() {
         let keys = vec![BoundExpr::input_ref(0, int4()), BoundExpr::input_ref(1, int4())];
         let sets = Some(vec![vec![0], vec![1], vec![]]);
@@ -873,7 +869,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06, EXE-22"]
     fn string_agg_respects_order_by() {
         let mut agg = call(
             3538,
@@ -899,7 +894,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn count_distinct_skips_duplicates_and_nulls() {
         let mut agg = call(2147, vec![BoundExpr::input_ref(0, int4())], vec![int4()], int8());
         agg.distinct = true;
@@ -915,7 +909,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn filter_clause_restricts_input_rows() {
         let mut agg = sum_int4(1);
         agg.filter = Some(BoundExpr::input_ref(0, bool_ty()));
@@ -931,7 +924,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06, EXE-22"]
     fn sorted_strategy_streams_consecutive_groups() {
         let input = vec![
             vec![Datum::Int4(1), Datum::Int4(1)],
@@ -951,7 +943,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05, EXE-06"]
     fn having_filters_finalized_groups() {
         let input = vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]];
         let mut op = operator(input, Vec::new(), vec![count_star()], None, false).expect("op");

@@ -237,6 +237,7 @@ fn check_result_list<'a>(
 
 /// Every object the condition and actions name, found by binding them into one synthetic query.
 fn dependencies(
+    env: &CatalogEnv,
     rows: &[RangeEntry],
     qual: Option<&BoundExpr>,
     actions: &[BoundStatement],
@@ -269,7 +270,7 @@ fn dependencies(
         let mut sel = BoundSelect::empty();
         sel.range_table = rows.to_vec();
         sel.where_ = Some(q.clone());
-        add(query_dependencies(&query_over(sel))?);
+        add(query_dependencies(env, &query_over(sel))?);
     }
     for action in actions {
         let mut inner = BoundSelect::empty();
@@ -312,7 +313,7 @@ fn dependencies(
         let mut outer = BoundSelect::empty();
         outer.range_table = rows.to_vec();
         outer.range_table.push(nested(query_over(inner))?);
-        add(query_dependencies(&query_over(outer))?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
+        add(query_dependencies(env, &query_over(outer))?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
     }
     Ok(deps)
 }
@@ -430,7 +431,7 @@ fn bind_create(
         actions: Vec::with_capacity(bound_actions.len()),
         exec_qual: None,
         exec_actions: Vec::with_capacity(bound_actions.len()),
-        depends_on: dependencies(&rows, bound_qual.as_ref(), &bound_actions)?,
+        depends_on: dependencies(b.env, &rows, bound_qual.as_ref(), &bound_actions)?,
     };
     if let Some(q) = &bound_qual {
         stored.qual = Some(deparse_qual(b.env, &row_names, q)?);
@@ -489,7 +490,7 @@ fn bind_select_rule(
         out.name.clone_from(name);
     }
     let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
-    let mut depends_on = query_dependencies(&bq)?;
+    let mut depends_on = query_dependencies(b.env, &bq)?;
     for dep in sub.deps.split_off(mark.min(sub.deps.len())) {
         if !depends_on.contains(&dep) {
             depends_on.push(dep);

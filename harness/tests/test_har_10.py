@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import socket
+import threading
+import time
+
 import pytest
 
-from pgarbor_harness.cases.model import Case
-from pgarbor_harness.model import StatementResult
+from pgarbor_harness.cases.model import Case, Step
+from pgarbor_harness.model import Endpoint, StatementResult
 from pgarbor_harness.runner import executor, session as session_mod
 from pgarbor_harness.runner.session import StepOutput
 from pgarbor_harness.runner.targets import CaseEnv
+
+RealSession = session_mod.Session
 
 
 def rows_result(v: str) -> StatementResult:
@@ -253,3 +259,40 @@ def test_case_timeout():
     case = mk([{"sql": "select 1"}, {"sql": "select 2"}])
     tr = executor.execute_case(case, FakeTarget(), case_timeout_s=-1.0)
     assert len(tr.steps) == 1 and tr.steps[0].timed_out
+
+
+def test_connect_is_bounded_by_the_session_timeout():
+    """A server that accepts the socket and never answers must not outlast the budget."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        ep = Endpoint(host="127.0.0.1", port=server.getsockname()[1], dbname="d", user="u")
+        sess = RealSession(ep, "a", step_timeout_s=0.3)
+        errors = []
+
+        def connect():
+            try:
+                sess.connect()
+            except ConnectionError as e:
+                errors.append(e)
+
+        worker = threading.Thread(target=connect, daemon=True)
+        worker.start()
+        worker.join(5.0)
+        assert not worker.is_alive()
+        assert errors
+
+
+@pytest.mark.parametrize("kind", ["sql", "restart", "reconnect"])
+def test_reconnect_gets_the_remaining_budget_first(monkeypatch, kind):
+    seen = []
+    monkeypatch.setattr(FakeSession, "reconnect", lambda self: seen.append(self.step_timeout_s))
+    run = executor._Run(mk([]), FakeTarget(), FakeTarget().provision("c", 1), 10.0, 60.0)
+    sess = run.get("a")
+    sess.step_timeout_s = 10.0
+    run.deadline = time.monotonic() + 1.0
+    if kind == "sql":
+        run.stale.add("a")
+        run.get("a")
+    else:
+        step = Step(index=1, session="a", kind=kind, payload={})
+        assert executor._run_step(run, step).harness_error is None
+    assert len(seen) == 1 and seen[0] <= 1.0

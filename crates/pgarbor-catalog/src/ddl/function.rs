@@ -179,8 +179,16 @@ fn drop_command(f: &Function) -> &'static str {
 }
 
 /// The result row layout implied by the output parameters (name, type) in declaration order.
-fn output_row(args: &[FuncArg]) -> Vec<(&str, Oid)> {
-    args.iter().filter(|a| is_output_mode(a.mode)).map(|a| (a.name.as_str(), a.type_oid)).collect()
+pub fn output_row(args: &[FuncArg]) -> Vec<(String, Oid)> {
+    args.iter()
+        .filter(|a| is_output_mode(a.mode))
+        .enumerate()
+        .map(|(i, a)| {
+            // PG `build_function_result_tupdesc_d`: an unnamed output is `columnN`.
+            let name = if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() };
+            (name, a.type_oid)
+        })
+        .collect()
 }
 
 /// `name` part of a stored `name=value` configuration entry.
@@ -291,17 +299,19 @@ impl<'a> CatalogTxn<'a> {
         let cur_user = self.current_user();
         match f.language {
             LANG_SQL | LANG_PLPGSQL => {}
-            LANG_INTERNAL | LANG_C => {
-                let lang = if f.language == LANG_INTERNAL { "internal" } else { "c" };
+            LANG_INTERNAL => {
                 if !self.is_superuser(cur_user)? {
-                    return Err(errors::permission_denied_for("language", lang));
+                    return Err(errors::permission_denied_for("language", "internal"));
                 }
-                if f.language == LANG_C {
-                    return Err(PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("language \"{lang}\" functions cannot be loaded: PGArbor has no loadable code"),
-                    ));
+            }
+            LANG_C => {
+                if !self.is_superuser(cur_user)? {
+                    return Err(errors::permission_denied_for("language", "c"));
                 }
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
+                ));
             }
             other => return Err(PgError::internal(format!("cache lookup failed for language {other}"))),
         }
@@ -478,6 +488,14 @@ impl<'a> CatalogTxn<'a> {
                 oid
             }
         };
+        // PG `fmgr_internal_validator`: it runs after the row checks and ignores
+        // `check_function_bodies`. An error aborts the statement, so the row above is discarded.
+        if f.language == LANG_INTERNAL && pgarbor_types::catalog_data::procs_with_prosrc(&f.body).next().is_none() {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("there is no built-in function named \"{}\"", f.body),
+            ));
+        }
         Ok(oid)
     }
 
@@ -812,6 +830,12 @@ mod tests {
         assert_eq!(err.message, "cannot change return type of existing function");
         assert_eq!(err.hint.as_deref(), Some("Use DROP FUNCTION f(integer) first."));
         Ok(())
+    }
+
+    #[test]
+    fn output_row_names_unnamed_outputs_by_position() {
+        let args = [arg("a", INT4, ArgMode::In), arg("", INT4, ArgMode::Out), arg("label", TEXT, ArgMode::Out)];
+        assert_eq!(output_row(&args), vec![("column1".to_string(), INT4), ("label".to_string(), TEXT)]);
     }
 
     #[test]

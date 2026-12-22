@@ -403,29 +403,69 @@ impl Session {
             PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(plan), Some(BoundStatement::Query(_))) => {
-                    let plan: Rc<Plan> = Rc::clone(plan);
-                    let txn = self
-                        .txn
-                        .as_mut()
-                        .ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
-                    txn.begin_statement()?;
-                    let env = self.refresh_env()?;
-                    let cmd = plan_command(plan.kind);
-                    let plan_ref: &Plan = &plan;
-                    let (stream, side) = self.with_exec(
-                        cmd,
-                        &env,
-                        portal.params.values.clone(),
-                        portal.params.types.clone(),
-                        |cx| open_plan(plan_ref, cx),
-                    )?;
                     let mut notices = notices;
-                    notices.extend(side.notices);
+                    let stream = self.open_stream(portal, plan, &mut notices)?;
                     self.fetch_stream(portal, stream, limit, notices, Vec::new())
                 }
                 _ => self.run_once(portal, limit, notices),
             },
         }
+    }
+
+    fn open_stream(&mut self, portal: &Portal, plan: &Plan, notices: &mut Vec<PgError>) -> Result<PlanStream> {
+        let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
+        txn.begin_statement()?;
+        let env = self.refresh_env()?;
+        let (stream, side) = self.with_exec(
+            plan_command(plan.kind),
+            &env,
+            portal.params.values.clone(),
+            portal.params.types.clone(),
+            |cx| open_plan(plan, cx),
+        )?;
+        notices.extend(side.notices);
+        Ok(stream)
+    }
+
+    fn pull_stream(
+        &mut self,
+        portal: &Portal,
+        stream: &mut PlanStream,
+        limit: Option<usize>,
+        notices: &mut Vec<PgError>,
+    ) -> Result<Vec<Row>> {
+        let env = self.refresh_env()?;
+        let (rows, side) = self.with_exec(
+            plan_command(stream.kind),
+            &env,
+            portal.params.values.clone(),
+            portal.params.types.clone(),
+            |cx| stream.fetch(cx, limit),
+        )?;
+        notices.extend(side.notices);
+        Ok(rows)
+    }
+
+    /// Up to `limit` further rows of a query's portal as values, and whether it has ended: what an
+    /// internal session reads. Notices are dropped.
+    pub(crate) fn portal_rows(&mut self, name: &str, limit: usize) -> Result<(Vec<Row>, bool)> {
+        let mut portal = self.portals.remove(name).ok_or_else(|| PgError::internal("the portal is gone"))?;
+        let mut notices = Vec::new();
+        let mut stream = match std::mem::replace(&mut portal.state, PortalState::Ready) {
+            PortalState::Streaming(stream) => stream,
+            PortalState::Ready => {
+                let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
+                self.open_stream(&portal, &plan, &mut notices)?
+            }
+            _ => return Err(PgError::internal("the portal does not stream rows")),
+        };
+        let rows = self.pull_stream(&portal, &mut stream, Some(limit), &mut notices)?;
+        let done = stream.is_done();
+        if !done {
+            portal.state = PortalState::Streaming(stream);
+            self.portals.insert(portal);
+        }
+        Ok((rows, done))
     }
 
     /// Pull up to `limit` rows from a running plan (PG `PortalRunSelect`: the portal is at its end only
@@ -438,16 +478,7 @@ impl Session {
         mut notices: Vec<PgError>,
         param_status: Vec<(String, String)>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let cmd = plan_command(stream.kind);
-        let env = self.refresh_env()?;
-        let (rows, side) = self.with_exec(
-            cmd,
-            &env,
-            portal.params.values.clone(),
-            portal.params.types.clone(),
-            |cx| stream.fetch(cx, limit),
-        )?;
-        notices.extend(side.notices);
+        let rows = self.pull_stream(portal, &mut stream, limit, &mut notices)?;
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
             let tag = stream.command_tag();
@@ -645,7 +676,6 @@ mod tests {
     // contexts, API-11 prepared statements) and run centrally once those leases land.
 
     #[test]
-    #[ignore = "needs API-04/08/09/11"]
     fn three_row_suspension_follows_pg_completion_rule() {
         // Execute(max_rows=1) over `SELECT x FROM (VALUES (1),(2),(3)) t(x)`: Suspended, Suspended,
         // Suspended, then Complete{"SELECT 3"} with zero rows (PG pquery.c: atEnd only when fewer rows
@@ -653,7 +683,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04/08/09/11"]
     fn portals_disappear_at_commit() {}
 }
 

@@ -521,6 +521,7 @@ mod tests {
             client_addr: None,
             client_port: None,
             cancel_key_len: 4,
+            internal: false,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

@@ -12,7 +12,8 @@ use crate::ops::OpCtx;
 use crate::record::{
     BranchRecord, DatabaseRoot, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
 };
-use pgarbor_common::{BranchId, KvRead, KvWrite, PageId, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, PageId, PgError, Result, SqlState};
+use pgarbor_storage::Snapshot;
 
 // CONTRACT
 /// Outcome of a reset.
@@ -206,6 +207,65 @@ fn resolve_target(
     }
 }
 
+/// What [`diff_roots`] measures a branch against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffBase {
+    /// The state the branch was forked (or last reset) from.
+    ForkPoint,
+    /// The head of another branch.
+    Branch(BranchRef),
+    /// A named snapshot of the branch itself.
+    Snapshot(String),
+}
+
+/// The two "postgres" database trees of a diff, both readable through `snapshot`.
+pub struct DiffRoots {
+    pub snapshot: Snapshot,
+    /// Name of the branch whose head is compared.
+    pub branch: String,
+    pub head_root: PageId,
+    pub head_seq: CommitSeq,
+    pub base_root: PageId,
+    /// Commit the base state belongs to.
+    pub base_seq: CommitSeq,
+}
+
+/// Resolve both sides of a diff of `branch` in one snapshot, so that concurrent commits and branch
+/// operations cannot mix two states.
+pub(crate) fn diff_roots(snapshot: Snapshot, branch: &BranchRef, base: &DiffBase) -> Result<DiffRoots> {
+    let dir = snapshot.directory();
+    let rec = directory::resolve(&dir, branch)?;
+    let mut extra = !rec.extra_databases.is_empty();
+    let (base_root, base_seq) = match base {
+        DiffBase::ForkPoint => {
+            let (fork, root, databases) = retained_fork(&rec)?;
+            extra |= !databases.is_empty();
+            (root, fork.seq)
+        }
+        DiffBase::Branch(other) => {
+            let other = directory::resolve(&dir, other)?;
+            extra |= !other.extra_databases.is_empty();
+            (other.data_root, other.head_seq)
+        }
+        DiffBase::Snapshot(label) => {
+            let snap = rec.snapshot(label).ok_or_else(|| error::snapshot_not_found(&rec.name, label))?;
+            (snap.root, snap.created_seq)
+        }
+    };
+    if extra {
+        return Err(PgError::unimplemented("BR-06", "comparing branches with several databases"));
+    }
+    drop(dir);
+    Ok(DiffRoots {
+        head_root: rec.data_root,
+        head_seq: rec.head_seq,
+        branch: rec.name,
+        base_root,
+        base_seq,
+        snapshot,
+    })
+}
+
 /// The fork point of `rec` with the roots it keeps, or 55000 saying why there is none to read.
 pub(crate) fn retained_fork(rec: &BranchRecord) -> Result<(ForkPoint, PageId, Vec<DatabaseRoot>)> {
     let fork = match rec.fork_status() {
@@ -339,7 +399,7 @@ mod tests {
         assert_eq!(rep.new_root, PageId(30));
         let after = load(&kv, &feat.id);
         assert_eq!(after.data_root, PageId(30));
-        assert_eq!(after.parent, Some(id.clone()));
+        assert_eq!(after.parent, Some(id));
     }
 
     #[test]
@@ -386,7 +446,7 @@ mod tests {
             &mut kv,
             &ctx(6),
             &main_ref(),
-            &ResetTarget::Branch(BranchRef::Id(id.clone())),
+            &ResetTarget::Branch(BranchRef::Id(id)),
             &ResetOptions::default(),
         )
         .unwrap();

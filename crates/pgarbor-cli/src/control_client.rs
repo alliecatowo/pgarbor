@@ -11,6 +11,8 @@
 //! failure: exit 4 with the OS error; `{"ok":false,...}` response: `CliError::new(Exit(exit), error)`
 //! (unknown branch -> exit 5); malformed response: exit 1 `invalid response from serve control socket`.
 //! Non-unix targets: exit 8 unsupported.
+use pgarbor_common::BranchId;
+
 use crate::ctx::CliError;
 use crate::exit::Exit;
 use crate::reports::ServeInfo;
@@ -27,7 +29,7 @@ pub struct ListenLease {
 }
 
 /// Ask the serving process for a listener on `branch` (module docs).
-pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, CliError> {
+pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Option<BranchId>) -> Result<ListenLease, CliError> {
     #[cfg(unix)]
     {
         use std::io::{BufRead, BufReader, Write};
@@ -53,7 +55,7 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not set control socket timeout: {error}")))?;
 
-        let request = serde_json::json!({"op": "listen", "branch": branch});
+        let request = listener_request(branch, branch_id);
         writeln!(stream, "{request}")
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
 
@@ -63,19 +65,23 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
             reader.read_line(&mut response_line)
         };
         read_result.map_err(|_| invalid_response())?;
-        parse_listener_response(&response_line).map(|(host, port, on_demand)| ListenLease {
-            host,
-            port,
-            branch: branch.to_owned(),
-            on_demand,
-            _conn: Box::new(stream),
-        })
+        let (host, port, on_demand, branch) = parse_listener_response(&response_line, branch, branch_id)?;
+        Ok(ListenLease { host, port, branch, on_demand, _conn: Box::new(stream) })
     }
     #[cfg(not(unix))]
     {
-        let _ = (info, branch);
+        let _ = (info, branch, branch_id);
         Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
     }
+}
+
+#[cfg(unix)]
+fn listener_request(branch: Option<&str>, branch_id: Option<BranchId>) -> serde_json::Value {
+    let mut request = serde_json::json!({"op": "listen", "branch": branch});
+    if let Some(id) = branch_id {
+        request["branch_id"] = serde_json::json!(id.to_hyphenated());
+    }
+    request
 }
 
 /// Have the serving process run a branch command.
@@ -116,7 +122,9 @@ fn invalid_response() -> CliError {
     CliError::new(Exit::FAILURE, "invalid response from serve control socket")
 }
 
-fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> {
+fn parse_listener_response(
+    line: &str, requested: Option<&str>, branch_id: Option<BranchId>,
+) -> Result<(String, u16, bool, String), CliError> {
     let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_response())?;
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
         let message = value
@@ -149,30 +157,58 @@ fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> 
         .get("on_demand")
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(invalid_response)?;
-    Ok((host, port, on_demand))
+    // Older control servers omit the branch name. Only a name-only selector is
+    // unambiguous with those servers (they do not understand handles or defaults).
+    let branch = match value.get("branch") {
+        Some(v) => v.as_str().filter(|b| !b.is_empty()),
+        None if branch_id.is_none() => requested.filter(|b| !b.is_empty()),
+        None => None,
+    }.ok_or_else(invalid_response)?.to_owned();
+    Ok((host, port, on_demand, branch))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn older_server_name_request_has_no_unknown_fields() {
+        let request = listener_request(Some("feature"), None);
+        assert_eq!(request, serde_json::json!({"op":"listen", "branch":"feature"}));
+        let id = BranchId::parse("00000000-0000-0000-0000-000000000001").expect("id");
+        assert_eq!(listener_request(None, Some(id))["branch_id"], id.to_hyphenated());
+    }
+
     #[test]
     fn parses_success_response() {
         let parsed = parse_listener_response(
-            r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true}"#,
+            r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true,"branch":"feature"}"#, None, None,
         );
-        assert!(matches!(parsed, Ok((host, 41873, true)) if host == "127.0.0.1"));
+        assert!(matches!(parsed, Ok((host, 41873, true, branch)) if host == "127.0.0.1" && branch == "feature"));
+    }
+
+    #[test]
+    fn older_server_response_requires_name_only_selection() {
+        let reply = r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true}"#;
+        assert!(matches!(parse_listener_response(reply, Some("feature"), None),
+            Ok((_, _, _, branch)) if branch == "feature"));
+        assert!(parse_listener_response(reply, None, None).is_err());
+        assert!(parse_listener_response(reply, Some("feature"), Some(BranchId::parse(
+            "00000000-0000-0000-0000-000000000001").expect("id"))).is_err());
+        let invalid = r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true,"branch":null}"#;
+        assert!(parse_listener_response(invalid, Some("feature"), None).is_err());
     }
 
     #[test]
     fn parses_error_response_and_exit() {
-        let parsed = parse_listener_response(r#"{"ok":false,"error":"unknown branch","exit":5}"#);
+        let parsed = parse_listener_response(r#"{"ok":false,"error":"unknown branch","exit":5}"#, None, None);
         assert!(matches!(parsed, Err(error) if error.exit == Exit::NOT_FOUND && error.message == "unknown branch"));
     }
 
     #[test]
     fn rejects_malformed_success_response() {
-        let parsed = parse_listener_response(r#"{"ok":true,"host":"localhost"}"#);
+        let parsed = parse_listener_response(r#"{"ok":true,"host":"localhost"}"#, None, None);
         assert_eq!(parsed.err().map(|error| error.message), Some("invalid response from serve control socket".to_owned()));
     }
 }

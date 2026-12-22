@@ -1,7 +1,7 @@
 //! Domain constraints inside composite and array values: a literal of such a type is checked the way
 //! PostgreSQL's input function checks it (error at the literal), and a constructed value is checked
 //! without a position.
-mod support;
+use crate::support;
 use support::*;
 
 fn error_of(s: &mut pgarbor::Session, sql: &str) -> (String, Option<u32>) {

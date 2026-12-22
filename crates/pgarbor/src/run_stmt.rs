@@ -232,9 +232,10 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze, .. } => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
+            BoundStatement::Noop { tag, .. } if tag == "VACUUM" => self.prevent_in_transaction_block("VACUUM")?,
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
@@ -476,7 +477,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Vacuum => "VACUUM",
+        MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze => "VACUUM",
         MaintenanceKind::Analyze => "ANALYZE",
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
@@ -582,7 +583,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01"]
     fn snapshot_classification() {
         let session_sql = [
             "BEGIN",
@@ -607,7 +607,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-05, API-06, API-09, API-11, API-13 and SQL-01"]
     fn create_insert_select_tags_and_rows() {
         let db = crate::database::Database::in_memory().expect("in-memory database");
         let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");

@@ -16,6 +16,7 @@ use crate::reports::{BranchRow, BranchSpaceRow};
 
 pub mod basic;
 pub mod detach_export;
+pub mod diff;
 pub mod exec;
 pub mod hints;
 pub mod link;
@@ -38,6 +39,7 @@ pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
         BranchCommand::Delete(a) => basic::delete(ctx, a),
         BranchCommand::Reset(a) => reset_compare::reset(ctx, a),
         BranchCommand::Compare(a) => reset_compare::compare(ctx, a),
+        BranchCommand::Diff(a) => diff::diff(ctx, a),
         BranchCommand::ReleaseFork(a) => reset_compare::release_fork(ctx, a),
         BranchCommand::Detach(a) => detach_export::detach(ctx, a),
         BranchCommand::Export(a) => detach_export::export(ctx, a),
@@ -70,5 +72,6 @@ pub fn row_from_info(info: &BranchInfo, space: Option<&BranchSpace>) -> BranchRo
             bytes: s.bytes,
             exclusive_bytes: s.exclusive_bytes,
         }),
+        served: None,
     }
 }

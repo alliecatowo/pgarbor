@@ -5,6 +5,8 @@
 //! - hard: waiter W on tag T → every OTHER session holding a granted mode on T that conflicts with
 //!   W's requested mode;
 //! - soft: W → every other session queued AHEAD of W on T whose requested mode conflicts with W's.
+//! An internal session and the session it serves (`LockTable::serving`) are one node, named after
+//! the served session: its statement cannot go on until the internal one does.
 //! A deadlock exists iff a cycle passes through the checking session. PG's queue rearrangement to
 //! resolve soft-edge-only cycles is NOT implemented (documented gap: we report 40P01 where PG might
 //! reorder the queue instead).
@@ -35,6 +37,16 @@ fn scope_txn(scope: &LockScope) -> Option<TxnId> {
         LockScope::Transaction { txn, .. } => Some(*txn),
         LockScope::Session => None,
     }
+}
+
+/// The session `id` acts for: itself, unless it serves another session's statement.
+pub fn process_of(table: &LockTable, mut id: SessionId) -> SessionId {
+    // A chain of internal sessions is no longer than the map.
+    for _ in 0..table.serving.len() {
+        let Some(caller) = table.serving.get(&id) else { break };
+        id = *caller;
+    }
+    id
 }
 
 /// All edges of the current table (module docs), ordered by (waiter, queue position, blocker).
@@ -81,7 +93,11 @@ pub fn wait_for_edges(table: &LockTable) -> Result<Vec<WaitForEdge>> {
     }
     // Hard edges sort before soft ones for the same blocker; duplicates (same waiter, position,
     // blocker) are collapsed keeping the first.
-    keyed.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+    for (waiter, _, blocker, _, edge) in &mut keyed {
+        (*waiter, *blocker) = (process_of(table, *waiter), process_of(table, *blocker));
+        (edge.waiter, edge.blocker) = (*waiter, *blocker);
+    }
+    keyed.sort_by_key(|a| (a.0, a.1, a.2, a.3));
     let mut out: Vec<WaitForEdge> = Vec::with_capacity(keyed.len());
     let mut last: Option<(SessionId, usize, SessionId)> = None;
     for (waiter, pos, blocker, _soft, edge) in keyed {

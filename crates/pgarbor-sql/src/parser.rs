@@ -153,6 +153,10 @@ impl RawStatement {
             Parsed::Extra(_) => None,
         }
     }
+    /// Whether this statement uses COPY.
+    pub fn is_copy(&self) -> bool {
+        matches!(self.as_ast(), Some(Statement::Copy { .. }))
+    }
     /// The extra statement, if this is one.
     pub fn as_extra(&self) -> Option<&ExtraStatement> {
         match &self.parsed {
@@ -3322,6 +3326,12 @@ fn next_significant(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
 /// identifiers cannot contain.
 pub const SUBSCRIPT_TARGET_MARKER: &str = "\0pgarbor subscript target";
 
+/// Prefix of the identifier that stands for one indirected INSERT column-list entry (`INSERT INTO t
+/// (b[1:3], c.x)`). The identifier is this prefix followed by the entry's source text, which
+/// `binder::insert` parses with [`parse_expr_text`] into the column name and its subscripts and fields.
+/// It extends [`SUBSCRIPT_TARGET_MARKER`], so a check for that prefix finds both forms.
+pub const INSERT_TARGET_MARKER: &str = "\0pgarbor subscript target\0insert: ";
+
 /// Function name that carries a subscripted SET assignment. `SET p[1] = v` is rewritten to
 /// `p."<marker>" = "<this>"(p[1], v)` so that the subscripts and the value keep their source positions.
 pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
@@ -3329,6 +3339,56 @@ pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
 /// One indirected target found by [`scan_target_list`]: (name token index, first suffix token index,
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
+
+/// Whether the `ON <word>` whose word is at `conflict` opens INSERT's `ON CONFLICT` clause, not a join
+/// condition that starts with a function or column named `conflict`: the clause reads `DO`,
+/// `(..) DO` or `(..) WHERE predicate DO`.
+fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
+    let word = |i: usize| bare_word(&toks[i].token);
+    if word(conflict).as_deref() != Some("CONFLICT") {
+        return false;
+    }
+    let Some(open) = next_significant(toks, conflict + 1) else { return false };
+    if !matches!(toks[open].token, Token::LParen) {
+        // `ON CONFLICT DO ..` or `ON CONFLICT ON CONSTRAINT name DO ..`.
+        return matches!(word(open).as_deref(), Some("DO" | "ON"));
+    }
+    let mut depth = 0usize;
+    let close = (open..toks.len()).find(|&i| {
+        match toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    let Some(after) = close.and_then(|c| next_significant(toks, c + 1)) else { return false };
+    match word(after).as_deref() {
+        Some("DO") => true,
+        // A join condition may be followed by WHERE too: the clause's own predicate ends in DO.
+        Some("WHERE") => {
+            let mut depth = 0usize;
+            for i in after + 1..toks.len() {
+                match toks[i].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => return false,
+                    Token::RParen => depth -= 1,
+                    Token::SemiColon => return false,
+                    _ if depth > 0 => {}
+                    _ => match word(i).as_deref() {
+                        Some("DO") => return true,
+                        Some("ON") if next_significant(toks, i + 1).is_some_and(|n| word(n).as_deref() == Some("CONFLICT")) => {
+                            return false
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
 
 /// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
 /// (elem, ..)` inference list (PG `index_elem` with an expression, `gram.y`). sqlparser 0.63's
@@ -3353,7 +3413,7 @@ fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
@@ -3503,7 +3563,7 @@ fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<To
             continue;
         }
         let Some(conflict) = next_significant(toks, on + 1) else { continue };
-        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+        if !is_conflict_clause(toks, conflict) {
             continue;
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
@@ -3658,7 +3718,7 @@ fn conflict_element(
 /// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
 /// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
 /// is returned as it is.
-fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
     if let Some(head) = next_significant(toks, 0) {
         match bare_word(&toks[head].token).as_deref() {
@@ -3685,15 +3745,18 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     if found.is_empty() {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     found.sort_unstable();
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 2 * found.len());
     let mut at = 0usize;
     for (name, first, last, whole_entry) in found {
         if whole_entry {
+            let (start, _) = token_bytes(src, &toks[name].span)?;
+            let (_, end) = token_bytes(src, &toks[last].span)?;
+            let marker = format!("{INSERT_TARGET_MARKER}{}", src.slice(start, end));
             out.extend_from_slice(&toks[at..name]);
-            out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_MARKER, Some('"')), toks[name].span));
+            out.push(TokenWithSpan::new(Token::make_word(&marker, Some('"')), toks[name].span));
         } else {
             out.extend_from_slice(&toks[at..first]);
             out.push(TokenWithSpan::new(Token::Period, toks[first].span));
@@ -3714,7 +3777,7 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         at = last + 1;
     }
     out.extend_from_slice(&toks[at..]);
-    out
+    Ok(out)
 }
 
 /// The `=` that follows the SET target ending at token `last`, and the index just past its value: the
@@ -4234,48 +4297,83 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
+pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator\0";
 
-/// sqlparser 0.63's quantified expression parser accepts regex operators but rejects multiplication.
-/// Use a regex token to reach that parser and carry the original operator and its location to
-/// the scalar-array binder in a marked tuple.
-fn mark_quantified_multiply(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Read the operator syntax in `OPERATOR([schema.]op)`, including a quoted schema identifier.
+/// Returns the name used by the binder and the index of the closing parenthesis.
+fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usize) -> Option<(String, usize)> {
+    let open = next_significant(toks, i + 1)?;
+    if !matches!(toks[open].token, Token::LParen) {
+        return None;
+    }
+    let first = next_significant(toks, open + 1)?;
+    let next = next_significant(toks, first + 1)?;
+    let (schema, op, close) = if matches!(toks[next].token, Token::Period) {
+        let schema = ident_text(&toks[first].token)?;
+        let op = next_significant(toks, next + 1)?;
+        (Some(schema), op, next_significant(toks, op + 1)?)
+    } else {
+        (None, first, next)
+    };
+    if !matches!(toks[close].token, Token::RParen) || !operator_symbol(&toks[op], src) {
+        return None;
+    }
+    let name = toks[op].token.to_string();
+    Some((schema.map_or_else(|| name.clone(), |schema| format!("{schema}.{name}")), close))
+}
+
+/// sqlparser 0.63's quantified expression parser accepts a limited set of comparison operators.
+/// Use a regex token to reach that parser for multiplication and custom operators, carrying the
+/// original operator name and location to the scalar-array binder in a marked tuple.
+fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren = None;
+    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
-        match t.token {
-            Token::Mul => {
-                if let Some(paren) = next_significant(toks, i + 1)
-                    .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
-                    .and_then(|j| next_significant(toks, j + 1))
-                    .filter(|&j| matches!(toks[j].token, Token::LParen))
-                {
-                    // Leave quantified subqueries on the existing parser path.
-                    let mut rhs = next_significant(toks, paren + 1);
-                    while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
-                        rhs = next_significant(toks, j + 1);
-                    }
-                    if rhs.is_some_and(|j| {
-                        !matches!(toks[j].token, Token::RParen | Token::EOF)
-                            && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                    }) {
-                        marked_paren = Some((paren, t.span));
-                        out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                        continue;
-                    }
+        if skip_through.is_some_and(|end| i <= end) {
+            continue;
+        }
+        let candidate = match &t.token {
+            Token::Mul => Some(("*".to_string(), i)),
+            Token::CustomBinaryOperator(name) => Some((name.clone(), i)),
+            token if bare_word(token).as_deref() == Some("OPERATOR") => quantified_qualified_operator(toks, src, i),
+            _ => None,
+        };
+        if let Some((name, end)) = candidate {
+            if let Some(paren) = next_significant(toks, end + 1)
+                .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
+                .and_then(|j| next_significant(toks, j + 1))
+                .filter(|&j| matches!(toks[j].token, Token::LParen))
+            {
+                // Leave quantified subqueries on the existing parser path.
+                let mut rhs = next_significant(toks, paren + 1);
+                while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
+                    rhs = next_significant(toks, j + 1);
+                }
+                if rhs.is_some_and(|j| {
+                    !matches!(toks[j].token, Token::RParen | Token::EOF)
+                        && !matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+                }) {
+                    marked_paren = Some((paren, t.span, name));
+                    skip_through = Some(end);
+                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
+                    continue;
                 }
             }
+        }
+        match t.token {
             Token::LParen => {
-                let marker_span = marked_paren.filter(|&(paren, _)| paren == i).map(|(_, span)| span);
-                open.push(marker_span.is_some());
-                if let Some(span) = marker_span {
-                    marked_paren = None;
-                    out.push(t.clone());
-                    out.push(TokenWithSpan::new(Token::LParen, t.span));
-                    out.push(marker_word(QUANTIFIED_MULTIPLY_MARKER, span));
-                    out.push(TokenWithSpan::new(Token::Comma, t.span));
-                    continue;
+                let marked = marked_paren.as_ref().is_some_and(|(paren, _, _)| *paren == i);
+                open.push(marked);
+                if marked {
+                    if let Some((_, span, name)) = marked_paren.take() {
+                        out.push(t.clone());
+                        out.push(TokenWithSpan::new(Token::LParen, t.span));
+                        out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
+                        out.push(TokenWithSpan::new(Token::Comma, t.span));
+                        continue;
+                    }
                 }
             }
             Token::RParen => {
@@ -5644,7 +5742,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
     let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
-    let toks = mark_subscript_targets(&toks);
+    let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
@@ -5718,7 +5816,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_array_constructor_subscript(&toks, src)?;
     reject_constraint_storage_params(&toks, src)?;
     let toks = values_quantified_operand(&toks);
-    let toks = mark_quantified_multiply(&toks);
+    let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
     reject_table_command_clauses(&toks, src)?;
@@ -5832,7 +5930,7 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
-    let tokens = mark_quantified_multiply(&tokens);
+    let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
@@ -5936,15 +6034,34 @@ mod tests {
     }
 
     /// Indirected SET targets and INSERT column entries are marked; subscripts in values, query bodies and
+    /// An indirected INSERT column entry is one marker identifier carrying its source text, so the
+    /// binder can parse the subscripts and fields; a whole column name is left alone.
+    #[test]
+    fn insert_column_entry_carries_its_source_text() {
+        let sql = "insert into t (k, b[1:3], c . x, d) values (1, '{}', 5, 6)";
+        let dialect = PostgreSqlDialect {};
+        let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
+        let marked = mark_subscript_targets(&toks, &SourceMap::new(sql)).expect("marks");
+        let texts: Vec<String> = marked
+            .iter()
+            .filter_map(|t| match &t.token {
+                Token::Word(w) => w.value.strip_prefix(INSERT_TARGET_MARKER).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["b[1:3]".to_string(), "c . x".to_string()]);
+    }
+
     /// WHERE clauses are expressions and stay as they are.
     #[test]
     fn subscripted_targets_are_marked_only_in_target_lists() {
         let marked = |sql: &str| -> bool {
             let dialect = PostgreSqlDialect {};
             let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
-            mark_subscript_targets(&toks)
+            mark_subscript_targets(&toks, &SourceMap::new(sql))
+                .expect("marks")
                 .iter()
-                .any(|t| matches!(&t.token, Token::Word(w) if w.value == SUBSCRIPT_TARGET_MARKER))
+                .any(|t| matches!(&t.token, Token::Word(w) if w.value.starts_with(SUBSCRIPT_TARGET_MARKER)))
         };
         assert!(marked("update t set a[2] = 1, b[1:2][3] = 4 where k = 1"));
         assert!(marked("insert into t (k, b[1:3][1:3]) values (1, '{}')"));
@@ -6052,7 +6169,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_two_statements() {
         let v = parse("select 1; select 2").expect("parses");
         assert_eq!(v.len(), 2);
@@ -6064,7 +6180,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_empty_strings_yield_nothing() {
         assert!(parse("").expect("parses").is_empty());
         assert!(parse(";;").expect("parses").is_empty());
@@ -6072,14 +6187,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_literal_semicolons() {
         assert_eq!(parse("select ';'; select 2").expect("parses").len(), 2);
         assert_eq!(parse("select $$a;b$$").expect("parses").len(), 1);
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_syntax_error_fails_whole_string() {
         let err = parse("select 1; select 2 3").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -6088,7 +6201,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02 and SQL-03"]
     fn parse_select_1_2_is_42601_at_10() {
         let err = parse("select 1 2").expect_err("syntax error");
         assert_eq!(err.sqlstate.code(), "42601");
@@ -6097,7 +6209,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
+    #[ignore = "missing: BEGIN ATOMIC function bodies (0A000, SQL-01)"]
     fn parse_begin_atomic_is_one_statement() {
         let v = parse("create function f() returns int language sql begin atomic select 1; select 2; end")
             .expect("parses");
@@ -6105,7 +6217,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_refresh_is_extra() {
         let v = parse("refresh materialized view v").expect("parses");
         assert!(v[0].as_extra().is_some());
@@ -6198,7 +6309,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-02"]
     fn parse_one_requires_exactly_one() {
         assert!(parse_one("select 1; select 2").is_err());
         assert!(parse_one("select 1").is_ok());

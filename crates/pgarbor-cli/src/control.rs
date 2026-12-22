@@ -69,6 +69,9 @@ struct Request {
     op: String,
     #[serde(default)]
     branch: Option<String>,
+    /// Branch identity from a handle (`listen`).
+    #[serde(default)]
+    branch_id: Option<String>,
     /// Payload of the `branch` op.
     #[serde(default)]
     request: Option<crate::branch_ops::Forwarded>,
@@ -87,6 +90,30 @@ fn parse_request(line: &str) -> Option<Request> {
 #[cfg(unix)]
 fn success_response(host: &str, port: u16, on_demand: bool) -> serde_json::Value {
     serde_json::json!({"ok":true,"host":host,"port":port,"on_demand":on_demand})
+}
+
+/// Add the branch's current name to a `listen` reply.
+#[cfg(unix)]
+fn named(mut response: serde_json::Value, branch: &str) -> serde_json::Value {
+    if let Some(object) = response.as_object_mut() {
+        object.insert("branch".into(), branch.into());
+    }
+    response
+}
+
+/// The active branch a `listen` request asks for, chosen as an owning command would choose it.
+#[cfg(unix)]
+fn resolve_listen_branch(db: &Database, name: Option<&str>, id: Option<&str>) -> Result<String, CliError> {
+    if name == Some("") {
+        return Err(CliError::not_found("branch \"\" does not exist"));
+    }
+    let branches = db.list_branches(false)?;
+    let hint = name.or(id).unwrap_or_default();
+    let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
+    if !branches.iter().any(|b| b.name == branch) {
+        return Err(CliError::not_found(format!("branch \"{branch}\" does not exist")));
+    }
+    Ok(branch)
 }
 
 #[cfg(unix)]
@@ -403,23 +430,7 @@ fn serve_connection(
             None => error_response("bad request", 1),
         },
         "listen" => {
-            let branch = match req.branch {
-                Some(b) if !b.is_empty() => b,
-                _ => {
-                    let _ = writeln!(stream, "{}", error_response("bad request", 1));
-                    let _ = stream.flush();
-                    return;
-                }
-            };
-            if branch == state.cfg.primary_branch {
-                let _ = writeln!(
-                    stream,
-                    "{}",
-                    success_response(&state.cfg.primary_host, state.cfg.primary_port, false)
-                );
-                let _ = stream.flush();
-                return;
-            }
+            // Held from the lookup on, so that the name cannot move to another branch (run_branch_op).
             let mut entries = match state.entries.lock() {
                 Ok(v) => v,
                 Err(_) => {
@@ -428,21 +439,26 @@ fn serve_connection(
                     return;
                 }
             };
+            let requested = req.branch.as_deref();
+            let branch = match resolve_listen_branch(&state.db, requested, req.branch_id.as_deref()) {
+                Ok(branch) => branch,
+                Err(e) => {
+                    let _ = writeln!(stream, "{}", error_response(&e.message, e.exit.code()));
+                    let _ = stream.flush();
+                    return;
+                }
+            };
+            if branch == state.cfg.primary_branch {
+                let response = success_response(&state.cfg.primary_host, state.cfg.primary_port, false);
+                let _ = writeln!(stream, "{}", named(response, &branch));
+                let _ = stream.flush();
+                return;
+            }
             if let Some(entry) = entries.get_mut(&branch) {
                 entry.leases += 1;
                 lease_branch = Some(branch.clone());
                 success_response(&entry.host, entry.port, true)
             } else {
-                // Session creation validates that the requested branch exists and is active.
-                match state.db.session(&branch, pgarbor::SessionOptions::default()) {
-                    Ok(session) => session.close(),
-                    Err(e) => {
-                        let code = crate::exit::classify(&e).code();
-                        let _ = writeln!(stream, "{}", error_response(&e.message, code));
-                        let _ = stream.flush();
-                        return;
-                    }
-                }
                 let mut config = state.cfg.template.clone();
                 config.branch = branch.clone();
                 config.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: "127.0.0.1".into(), port: 0 }];
@@ -453,7 +469,7 @@ fn serve_connection(
                             let host = "127.0.0.1".to_string();
                             let port = addr.port();
                             lease_branch = Some(branch.clone());
-                            entries.insert(branch, OnDemand { server, leases: 1, host: host.clone(), port });
+                            entries.insert(branch.clone(), OnDemand { server, leases: 1, host: host.clone(), port });
                             drop(entries);
                             rewrite_info(&info, &state);
                             success_response(&host, port, true)
@@ -476,6 +492,10 @@ fn serve_connection(
     let is_lease = lease_branch.is_some()
         && response.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true)
         && response.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+    let response = match &lease_branch {
+        Some(branch) => named(response, branch),
+        None => response,
+    };
     let _ = writeln!(stream, "{response}");
     let _ = stream.flush();
     if !is_lease {
@@ -528,6 +548,15 @@ mod tests {
         assert_eq!(parse_request(r#"{"op":"listen","branch":"feature"}"#).and_then(|r| r.branch), Some("feature".into()));
         assert!(parse_request("not json").is_none());
         assert!(parse_request(r#"{"op":"ping","extra":true}"#).is_none());
+    }
+
+    #[test]
+    fn explicit_empty_branch_is_not_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("test.pga"), pgarbor::OpenOptions::default())
+            .expect("create database");
+        assert_eq!(resolve_listen_branch(&db, None, None).expect("default"), "main");
+        assert!(resolve_listen_branch(&db, Some(""), None).is_err());
     }
 
     #[test]

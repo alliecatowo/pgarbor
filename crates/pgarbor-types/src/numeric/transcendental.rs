@@ -120,7 +120,7 @@ fn to_f64(d: &BigDecimal) -> f64 {
 }
 
 fn clamp_rscale(r: i64) -> i64 {
-    r.max(NUMERIC_MIN_DISPLAY_SCALE).min(NUMERIC_MAX_DISPLAY_SCALE)
+    r.clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE)
 }
 
 /// Base-10000 view of a nonzero value: weight of the first group and the groups (trailing zero
@@ -281,7 +281,7 @@ pub fn exp(x: &Numeric) -> Result<Numeric> {
     if val.is_nan() {
         val = 0.0;
     }
-    let val = val.max(-MAX_RESULT_SCALE).min(MAX_RESULT_SCALE);
+    let val = val.clamp(-MAX_RESULT_SCALE, MAX_RESULT_SCALE);
     let rscale = clamp_rscale((NUMERIC_MIN_SIG_DIGITS - (val as i64)).max(dec_scale(d)));
     Ok(Numeric::from_decimal(exp_dec(d, rscale)?))
 }

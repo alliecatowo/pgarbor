@@ -58,8 +58,8 @@ use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::ir::{
-    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldSelect, RowExpr, SubscriptAssignExpr, SubscriptExpr,
-    SubscriptItem,
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, ExprKind, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
+    SubscriptExpr, SubscriptItem,
 };
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::array::subscript::{self, Subscript};
@@ -81,6 +81,10 @@ const MAX_DOMAIN_DEPTH: usize = 64;
 /// `Cast(c)`: NULL input -> NULL, otherwise the planned cast applied with the cast's own errors.
 pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let value = eval(ex, &c.arg, row)?;
+    cast_evaluated(ex, c, result_type, value)
+}
+
+fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: Datum) -> Result<Datum> {
     if value.is_null() && c.plan.user_functions().is_empty() {
         return Ok(Datum::Null);
     }
@@ -354,36 +358,138 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
     subscript::fetch(&*arr, &subs)
 }
 
-/// `SET c[i] = value` on a fixed-length geometric value: a NULL subscript is an error; a NULL
-/// container or value leaves the column as it was.
+/// `container[subs] = value` (PG `array_subscript_assign`). An array container (or NULL, which is an
+/// empty array) takes the element or slice through `subscript::assign`. A fixed-length geometric
+/// container is updated component-wise; a NULL value or container leaves it unchanged. A NULL
+/// subscript is an error.
 pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &s.container, row)?;
-    let mut indexes = Vec::with_capacity(s.subscripts.len());
-    for subscript in &s.subscripts {
-        match eval(ex, subscript, row)? {
-            Datum::Int4(i) => indexes.push(i),
-            Datum::Null => {
-                return Err(PgError::new(
-                    SqlState::NULL_VALUE_NOT_ALLOWED,
-                    "array subscript in assignment must not be null",
-                ))
-            }
-            other => return Err(type_mismatch("integer", &other)),
-        }
+    assign_subscript(ex, s, row, container)
+}
+
+fn assign_subscript(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
+    let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
+    for item in &s.subscripts {
+        subs.push(Some(eval_assign_subscript(ex, item, s.is_slice, row)?));
     }
-    let value = eval(ex, &s.value, row)?;
+    let value = if s.nested {
+        let old = match &container {
+            Datum::Array(a) => subscript::fetch(a, &subs)?,
+            Datum::Null => Datum::Null,
+            other => return Err(type_mismatch("array", other)),
+        };
+        assign_nested(ex, &s.value, row, old)?
+    } else {
+        eval(ex, &s.value, row)?
+    };
+    let env: &dyn TypeEnv = &ex.se().env;
+    let base = registry::base_type(env, s.container.ty.oid);
+    if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
+        return assign_geometric(container, value, &subs);
+    }
+    let Some(elem) = registry::element_type_of(env, base) else {
+        return Err(PgError::internal("subscript assignment into a type without element type"));
+    };
+    let arr = match container {
+        Datum::Array(a) => Some(*a),
+        Datum::Null => None,
+        other => return Err(type_mismatch("array", &other)),
+    };
+    Ok(Datum::Array(Box::new(subscript::assign(arr.as_ref(), elem, &subs, value)?)))
+}
+
+/// One subscript of an assignment. A subscript or slice bound that is written but evaluates to NULL is
+/// an error (PG `array_subscript_check_subscripts`); a slice bound that is not written is open.
+fn eval_assign_subscript(ex: &mut Executor, item: &SubscriptItem, is_slice: bool, row: &[Datum]) -> Result<Subscript> {
+    let null_subscript = || PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
+    if !is_slice {
+        let Some(e) = &item.lower else {
+            return Err(PgError::internal("array subscript without an index expression"));
+        };
+        return match eval(ex, e, row)? {
+            Datum::Int4(i) => Ok(Subscript::Index(i)),
+            Datum::Null => Err(null_subscript()),
+            other => Err(type_mismatch("integer", &other)),
+        };
+    }
+    let mut bound = |e: &Option<BoundExpr>| -> Result<Option<i32>> {
+        match e {
+            None => Ok(None),
+            Some(e) => match eval(ex, e, row)? {
+                Datum::Int4(i) => Ok(Some(i)),
+                Datum::Null => Err(null_subscript()),
+                other => Err(type_mismatch("integer", &other)),
+            },
+        }
+    };
+    let lo = bound(&item.lower)?;
+    let hi = bound(&item.upper)?;
+    Ok(Subscript::Slice(lo, hi))
+}
+
+/// Component-wise update of a fixed-length geometric value (see [`eval_subscript_assign`]).
+fn assign_geometric(container: Datum, value: Datum, subs: &[Option<Subscript>]) -> Result<Datum> {
     let mut geo = match container {
         Datum::Geo(geo) if !value.is_null() => geo,
         unchanged => return Ok(unchanged),
     };
     let out_of_range = |message: &str| PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, message);
-    let [index] = indexes.as_slice() else {
+    let [Some(Subscript::Index(index))] = subs else {
         return Err(out_of_range("wrong number of array subscripts"));
     };
     if !geo.set_component(*index, &value) {
         return Err(out_of_range("array subscript out of range"));
     }
     Ok(Datum::Geo(geo))
+}
+
+/// `container.field = value` (PG `ExecEvalFieldStore`). A NULL container reads as a row of NULL
+/// fields, so the result is never NULL.
+pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) -> Result<Datum> {
+    let container = eval(ex, &f.container, row)?;
+    assign_field(ex, f, row, container)
+}
+
+fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
+    let index = usize::try_from(i64::from(f.field) - 1).map_err(|_| PgError::internal("invalid composite field number"))?;
+    let mut fields = match container {
+        Datum::Record(fields) => fields,
+        Datum::Null => {
+            let Some(desc) = ex.se().env.composite_fields(f.container.ty.oid) else {
+                return Err(PgError::internal("field assignment into a value without composite type"));
+            };
+            vec![Datum::Null; desc.len()]
+        }
+        other => return Err(type_mismatch("record", &other)),
+    };
+    if fields.len() <= index {
+        fields.resize(index + 1, Datum::Null);
+    }
+    fields[index] = if f.nested {
+        let old = std::mem::replace(&mut fields[index], Datum::Null);
+        assign_nested(ex, &f.value, row, old)?
+    } else {
+        eval(ex, &f.value, row)?
+    };
+    Ok(Datum::Record(fields))
+}
+
+/// Evaluate the next step of an assignment using the selected field or element of the parent.
+fn assign_nested(ex: &mut Executor, expr: &BoundExpr, row: &[Datum], old: Datum) -> Result<Datum> {
+    match &expr.kind {
+        ExprKind::FieldAssign(f) => assign_field(ex, f, row, old),
+        ExprKind::SubscriptAssign(s) => assign_subscript(ex, s, row, old),
+        ExprKind::Cast(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            cast_evaluated(ex, c, expr.ty, value)
+        }
+        ExprKind::CoerceToDomain(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            check_value_domains(ex, c.domain, &value)?;
+            Ok(value)
+        }
+        _ => Err(PgError::internal("invalid nested assignment expression")),
+    }
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to
@@ -534,6 +640,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
 fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
     let sql = stored.sql.as_str();
     let env = se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let ctx = BindContext {
         env: &env,
@@ -580,7 +687,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn int4_to_int8_cast() {
         run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::INT4, TypeId::INT8, CastContext::Explicit)?;
@@ -593,7 +699,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn text_to_int4_failure_message() {
         let err = run(|ex| {
             let plan = plan_cast(&ex.se().env, TypeId::TEXT, TypeId::INT4, CastContext::Explicit)?;
@@ -607,7 +712,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn array_element_and_slice() {
         run(|ex| {
             let elements = vec![int4(10), int4(20), int4(30)];
@@ -646,7 +750,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05"]
     fn row_field_select() {
         run(|ex| {
             let args = vec![

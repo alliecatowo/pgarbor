@@ -454,7 +454,7 @@ impl Source {
     }
 }
 
-fn query_of(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery {
+pub(super) fn query_of(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery {
     BoundQuery {
         ctes: Vec::new(),
         body,
@@ -675,7 +675,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
 }
 
 /// `expr` moved `by` query levels deeper.
-fn deepen(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
+pub(super) fn deepen(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
     if by > 0 {
         walk_expr(&mut expr, 0, &mut |e, depth| {
             if let ExprKind::Column(c) = &mut e.kind {

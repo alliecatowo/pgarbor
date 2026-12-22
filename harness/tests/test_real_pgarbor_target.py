@@ -41,3 +41,22 @@ def test_real_target_select_two_sessions_and_crash_reopen(tmp_path):
             assert not any(p.suffix == ".pga" for p in tmp_path.iterdir())
     finally:
         target.stop()
+
+
+@pytest.mark.skipif(not os.environ.get("PGARBOR_REAL_BINARY"),
+                    reason="opt in with PGARBOR_REAL_BINARY; no live SQL coverage without it")
+def test_restarting_one_case_preserves_another_case_connection(tmp_path):
+    import psycopg
+    target = PgarborTarget(tmp_path, PgarborCommand(binary=os.environ["PGARBOR_REAL_BINARY"]))
+    target.start()
+    try:
+        a = target.provision("acceptance.restart")
+        b = target.provision("acceptance.concurrent")
+        assert a.endpoint.port != b.endpoint.port
+        with psycopg.connect(b.endpoint.conninfo(), autocommit=True) as peer:
+            peer.execute("CREATE TABLE marker(v int)")
+            peer.execute("INSERT INTO marker VALUES (42)")
+            target.restart(a, "kill")
+            assert peer.execute("SELECT v FROM marker").fetchone() == (42,)
+    finally:
+        target.stop()

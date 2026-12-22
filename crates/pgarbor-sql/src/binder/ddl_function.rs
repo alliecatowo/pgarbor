@@ -158,10 +158,10 @@ fn find_language(snapshot: &CatalogSnapshot, name: &str) -> Result<&'static Buil
         .ok_or_else(|| unsupported(&format!("functions in language {name}")))
 }
 
-/// Language for a user function: `c` and `internal` need object files / C symbols, not supported.
+/// Language for a user function: `c` needs loadable object files, which are not supported.
 fn resolve_language(snapshot: &CatalogSnapshot, name: &str) -> Result<&'static BuiltinLanguage> {
     let lang = find_language(snapshot, name)?;
-    if lang.oid == LANG_C || lang.oid == LANG_INTERNAL {
+    if lang.oid == LANG_C {
         return Err(unsupported(&format!("{} language functions", lang.name)));
     }
     Ok(lang)
@@ -290,7 +290,7 @@ fn bind_create_default(b: &mut Binder<'_>, e: &Expr, ty: Oid, pos: Option<u32>) 
 
 /// Bind a stored default of a catalog function (used when CALL omits a trailing argument).
 fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<BoundExpr> {
-    let _stored = b.env.enter_stored(&sd.sql, &sd.depends_on);
+    let _names = b.env.enter_stored(&sd.sql, &sd.depends_on);
     with_empty_scope(b, |b| {
         let e = parse_expr_text(&sd.sql)?;
         let bound = bind_expr(b, &e, ExprCtx::column_default())?;
@@ -1785,7 +1785,9 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         None if retset => 1000.0f32,
         None => 0.0f32,
     };
-    let cost = attrs.cost.unwrap_or(100.0f32);
+    let cost = attrs.cost.unwrap_or(if lang.oid == LANG_INTERNAL { 1.0f32 } else { 100.0f32 });
+    // PG `interpret_AS_clause`: an empty internal symbol means the function's own name.
+    let body = if lang.oid == LANG_INTERNAL && body.is_empty() { qn.name.clone() } else { body };
 
     // Parameter defaults and the catalog argument list.
     let mut args: Vec<FuncArg> = Vec::with_capacity(specs.len());
@@ -1807,6 +1809,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let n_defaults = specs.iter().filter(|p| p.default.is_some()).count();
     // PG ProcedureCreate: a polymorphic result must be deducible from the inputs (before the duplicate check).
     check_polymorphic_result(ret, &in_types)?;
+    // PG `check_valid_internal_signature`.
+    let out_internal = specs.iter().any(|p| !p.is_input() && p.type_oid == oids::INTERNAL);
+    if (ret == oids::INTERNAL || out_internal) && !in_types.contains(&oids::INTERNAL) {
+        return Err(invalid_fn_def("unsafe use of pseudo-type \"internal\"")
+            .with_detail("A result of type internal requires at least one input of type internal."));
+    }
     let existing = env
         .snapshot()
         .functions_in_namespace(ns, &qn.name)
@@ -2471,5 +2479,6 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "language \"nosuch\" does not exist");
         assert!(resolve_language(snapshot, "c").is_err());
+        assert_eq!(resolve_language(snapshot, "internal").unwrap().oid, LANG_INTERNAL);
     }
 }

@@ -160,6 +160,11 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
 pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
     match kind {
         MaintenanceKind::Vacuum => vacuum(cx, targets),
+        MaintenanceKind::VacuumAnalyze => {
+            let result = vacuum(cx, targets)?;
+            analyze(cx, targets)?;
+            Ok(result)
+        }
         MaintenanceKind::Analyze => analyze(cx, targets),
         MaintenanceKind::Cluster => cluster(cx, targets),
         MaintenanceKind::Checkpoint => {
@@ -533,7 +538,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-42"]
     fn lock_catalog_table_is_tagged() {
         let mut txn = MemTxn::new();
         let cell = Cell::new(1u64);

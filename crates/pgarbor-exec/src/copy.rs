@@ -75,6 +75,12 @@ use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 /// Byte channel between COPY and the client (module docs).
 // CONTRACT
 pub trait CopyChannel {
+    /// Called once per COPY, before its first `read_chunk` / `write_chunk`, with the direction, the
+    /// binary flag and the number of columns that cross the channel (amendment pgarbor-wire-05).
+    /// A wire channel sends CopyInResponse / CopyOutResponse here. Default: nothing to announce.
+    fn start(&mut self, _direction: CopyDirection, _binary: bool, _column_count: usize) -> Result<()> {
+        Ok(())
+    }
     /// Next chunk of COPY data; `None` = end of data.
     fn read_chunk(&mut self) -> Result<Option<Vec<u8>>>;
     /// Send COPY data to the client.
@@ -865,10 +871,15 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
         Some(f) => f,
         None => &mut *chan,
     };
+    let binary = fmt.format == CopyFormat::Binary;
     let count = match table_info {
-        Some((td, attnums)) => copy_to_table_rows(cx, &td, &attnums, &fmt, out)?,
+        Some((td, attnums)) => {
+            out.start(CopyDirection::To, binary, attnums.len())?;
+            copy_to_table_rows(cx, &td, &attnums, &fmt, out)?
+        }
         None => {
             let plan = plan.ok_or_else(|| PgError::internal("COPY (query) TO requires a planned query"))?;
+            out.start(CopyDirection::To, binary, plan.output.len())?;
             copy_to_query_rows(cx, plan, &fmt, out)?
         }
     };
@@ -989,6 +1000,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         Some(f) => f,
         None => &mut *chan,
     };
+    input.start(CopyDirection::From, fmt.format == CopyFormat::Binary, attnums.len())?;
     let count = copy_from_rows(cx, &td, &attnums, &spec, where_expr.as_ref(), &fmt, input)?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }

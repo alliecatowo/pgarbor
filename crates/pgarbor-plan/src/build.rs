@@ -951,7 +951,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-02 (simplify_expr) and PLN-09 (build_sort_limit_distinct)"]
     fn select_without_from_is_project_over_one_row() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {

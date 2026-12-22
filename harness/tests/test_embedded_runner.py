@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import subprocess
 import pytest
 from pgarbor_harness.cases.model import Case, Step
-from pgarbor_harness.model import ColumnDesc, StatementResult, StepObservation, Transcript
+from pgarbor_harness.model import CaseResult, ColumnDesc, StatementResult, StepObservation, Transcript
 from pgarbor_harness.runner import embedded
 
 
@@ -39,6 +39,37 @@ def test_async_is_blocked_before_process_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("launched")))
     result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
     assert result["outcome"] == "BLOCKED" and not result["executed"]
+
+
+def test_async_runs_over_the_wire_when_a_server_is_available(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch); case.steps[0].is_async = True
+    ran = []
+    def over_wire(case, server, expected_root, out_dir, reruns, timeout):
+        ran.append((server, timeout))
+        return CaseResult(case.id, case.family, embedded.Outcome.MISMATCH)
+    monkeypatch.setattr(embedded, "run_over_wire", over_wire)
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1, server="live")
+    assert ran == [("live", 1)] and result["outcome"] == "MISMATCH"
+    assert result["executed"] and result["transport"] == "server"
+
+
+def test_sync_multiple_sessions_require_wire(tmp_path, monkeypatch):
+    case, _, out = fixture(tmp_path, monkeypatch)
+    case.steps.append(Step(1, "sql", "b", {"sql": "SELECT 2"}))
+    monkeypatch.setattr(embedded.subprocess, "run", lambda *a, **kw: pytest.fail("launched embedded process"))
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1)
+    assert result["outcome"] == "BLOCKED" and result["reason"] == "embedded_multi_session"
+    called = []
+
+    def over_wire(case, server, expected_root, out_dir, reruns, timeout):
+        called.append((server, timeout))
+        return CaseResult(case.id, case.family, embedded.Outcome.PASS)
+
+    monkeypatch.setattr(embedded, "run_over_wire", over_wire)
+    result = embedded.run_case(case, Path("binary"), tmp_path, out, 1, server="live")
+    assert called == [("live", 1)] and result["outcome"] == "PASS"
+    assert result["transport"] == "server" and result["executed"]
+
 
 
 def test_timeout_never_counts_as_pass(tmp_path, monkeypatch):
@@ -462,3 +493,64 @@ def test_cli_mixed_ledger_keeps_executed_failures_and_offsetting_changes_visible
     assert "Delta (7/7 cases in both): outcome totals unchanged, 2 case(s) changed outcome" in stdout
     assert "Regressions (PASS to non-PASS): 1 (smoke.regressed)" in stdout
     assert "First executed non-PASS SQL cases: smoke.regressed\n" in stdout
+
+
+def test_embedded_campaign_does_not_start_unused_server(campaign, monkeypatch):
+    _, observed, out, args = campaign
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    server = binary.parent.parent / "pgarbor"
+    server.touch()
+    observed["endpoint"] = "target"
+    respond(monkeypatch, {"transcript": observed})
+    monkeypatch.setattr(embedded, "PgarborTarget", lambda *a, **kw: pytest.fail("unexpected wire server"))
+    assert embedded.main(args) == 0
+
+
+def test_bad_server_only_fails_wire_cases(campaign, monkeypatch):
+    from copy import deepcopy
+
+    case, observed, out, args = campaign
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    server = binary.parent.parent / "pgarbor"
+    server.touch()
+    server.chmod(0o600)
+    wire_case = deepcopy(case)
+    wire_case.id = "smoke.wire"
+    wire_case.steps[0].is_async = True
+    monkeypatch.setattr(embedded, "load_corpus", lambda *_: SimpleNamespace(cases=[case, wire_case], invalid=[]))
+    observed["endpoint"] = "target"
+    respond(monkeypatch, {"transcript": observed})
+
+    assert embedded.main(args) == 1
+    results = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+    assert results[0]["outcome"] == "PASS"
+    assert results[1]["outcome"] == "HARNESS_ERROR"
+    assert results[1]["reason"] == "server_start_failed"
+    assert results[1]["transport"] == "server"
+
+
+def test_campaign_stops_wire_target_when_results_log_cannot_open(campaign, monkeypatch):
+    case, _, out, args = campaign
+    case.steps[0].is_async = True
+    binary = Path(args[1]).parent / "examples" / "embedded_case"
+    binary.parent.mkdir()
+    binary.touch()
+    args[1] = str(binary)
+    (binary.parent.parent / "pgarbor").touch()
+    called = []
+
+    def start():
+        called.append("start")
+        (out / "results.jsonl").mkdir()
+
+    fake = SimpleNamespace(start=start, stop=lambda: called.append("stop"))
+    monkeypatch.setattr(embedded, "PgarborTarget", lambda *a, **kw: fake)
+    with pytest.raises(IsADirectoryError):
+        embedded.main(args)
+    assert called == ["start", "stop"]

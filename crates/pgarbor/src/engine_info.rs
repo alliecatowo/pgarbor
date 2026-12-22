@@ -21,7 +21,8 @@
 //! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
 use std::cell::RefCell;
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_types::Datum;
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -219,6 +220,10 @@ impl EngineServices for SessionServices<'_> {
         });
         Ok(rows.collect())
     }
+    fn table_at(&self, read: BranchTable, settings: Vec<(String, String)>) -> Result<BranchRows> {
+        let current = self.current_branch()?.unwrap_or_default();
+        crate::table_at::read(self.db, settings, &current, self.shared, read)
+    }
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         let what = match &op {
             BranchOp::Create { .. } => "CREATE BRANCH",
@@ -406,7 +411,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04/API-05 (Database::in_memory, Session connect) and API-11 (prepared store)"]
     fn activity_and_notify_over_session() {
         let db = Database::in_memory().expect("in-memory database");
         let s = db.session("main", SessionOptions::default()).expect("session");

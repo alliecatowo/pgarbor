@@ -1,6 +1,6 @@
 //! Deferred constraint checks: when they fire, what savepoints and exception blocks do to them, and
 //! duplicate keys written by concurrent transactions. Expected results are PostgreSQL 18.6's.
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
