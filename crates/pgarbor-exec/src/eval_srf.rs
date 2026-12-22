@@ -66,7 +66,7 @@ pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row
                 iter
             });
         }
-        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset)?;
+        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false)?;
         return Ok(values_iter(out.into_set()));
     }
     let handle = eval_call::resolve_handle(ex, call.func, &call.name)?;
