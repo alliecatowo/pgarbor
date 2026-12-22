@@ -1013,8 +1013,8 @@ mod tests {
         let err = storage_option(&kv("fillfactor", "5")).err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(SqlState::INVALID_PARAMETER_VALUE));
         assert_eq!(err.map(|e| e.message).as_deref(), Some("value 5 out of bounds for option \"fillfactor\""));
-        let err = storage_option(&kv("autovacuum_enabled", "on")).err();
-        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"autovacuum_enabled\""));
+        let err = storage_option(&kv("nosuch_parameter", "on")).err();
+        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"nosuch_parameter\""));
     }
 
     #[test]

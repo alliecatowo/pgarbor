@@ -740,7 +740,7 @@ mod tests {
     use crate::binder::context::{BindContext, BindSession};
     use crate::source::SourceMap;
     use pgarbor_catalog::builtin::{BOOTSTRAP_SUPERUSER, PUBLIC_NAMESPACE};
-    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
     use pgarbor_catalog::model::Persistence;
     use pgarbor_catalog::testing;
     use pgarbor_types::context::IoConfig;
@@ -772,7 +772,13 @@ mod tests {
             options: Vec::new(),
             if_not_exists: false,
             inherits: Vec::new(),
-            extra: Default::default(),
+            extra: CreateTableExtra {
+                partition_key: (kind == RelKind::PartitionedTable).then(|| PartitionKeySpec {
+                    strategy: b'r',
+                    items: vec![PartitionKeyItemSpec { column: Some("a".to_string()), expr: None, expr_type: None }],
+                }),
+                ..Default::default()
+            },
         };
         let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
         Ok(env)

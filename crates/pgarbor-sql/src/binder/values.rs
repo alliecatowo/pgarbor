@@ -252,8 +252,8 @@ mod tests {
 
     fn int_text_targets() -> [InsertTargetCol; 2] {
         [
-            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None, pos: None },
-            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None, pos: None },
+            InsertTargetCol { attnum: 1, name: "a".to_string(), ty: TypeId::INT4, indirect: None, pos: Some(9) },
+            InsertTargetCol { attnum: 2, name: "b".to_string(), ty: TypeId::TEXT, indirect: None, pos: Some(12) },
         ]
     }
 
