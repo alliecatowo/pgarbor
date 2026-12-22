@@ -174,7 +174,7 @@ pub fn apply_update(
     let Some(mut new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, updated)? else {
         return Ok(None);
     };
-    // A referential action assigns only the key: the columns generated from it follow here.
+    // The one evaluation for the updated row, over what the triggers left (PG `ExecUpdatePrepareSlot`).
     recompute_generated(ex, &td.stored_generated, &mut new_row)?;
     // A trigger may have changed any column.
     // Stored generated columns were recomputed, so their indexes are maintained too. `UPDATE OF`

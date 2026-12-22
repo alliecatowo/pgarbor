@@ -86,3 +86,17 @@ fn copy_of_a_view_statement_counts_the_views_also_rules() {
     assert_eq!(written.lock().expect("output").as_slice(), b"2\n");
     assert_eq!(rows(&mut s, "SELECT * FROM b"), vec![vec![Datum::Int4(2)]]);
 }
+
+#[test]
+fn on_conflict_update_computes_generated_columns_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION g(int) RETURNS int LANGUAGE plpgsql IMMUTABLE \
+                     AS $$BEGIN RAISE NOTICE 'gen %', $1; RETURN $1 * 2; END$$");
+    execute(&mut s, "CREATE TABLE t(id int PRIMARY KEY, a int, c int GENERATED ALWAYS AS (g(a)) STORED)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1)");
+    let results = s.simple_query("INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = 7").expect("upsert");
+    let notices: Vec<&str> = results.iter().flat_map(|r| r.notices.iter().map(|n| n.message.as_str())).collect();
+    assert_eq!(notices, ["gen 5", "gen 7"]);
+    assert_eq!(rows(&mut s, "SELECT a, c FROM t"), vec![vec![Datum::Int4(7), Datum::Int4(14)]]);
+}
