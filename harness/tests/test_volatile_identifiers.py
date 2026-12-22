@@ -5,7 +5,8 @@ import importlib
 import pytest
 
 from pgarbor_harness import config
-from pgarbor_harness.compare.normalize import _redact_volatile
+from pgarbor_harness.compare.normalize import _redact_volatile, _volatile_identifiers
+from pgarbor_harness.model import ErrorInfo, StatementResult, StepObservation, Transcript
 
 
 @pytest.mark.parametrize("reference, target", [
@@ -18,8 +19,6 @@ from pgarbor_harness.compare.normalize import _redact_volatile
     ("permission denied for schema pg_temp_26", "permission denied for schema pg_temp_3"),
     ("Process 5 waits for ShareLock on transaction 15; blocked by process 6.",
      "Process 9 waits for ShareLock on transaction 71; blocked by process 8."),
-    ("Key (oprname, oprleft, oprright, oprnamespace)=(===, 20, 20, 49155) already exists.",
-     "Key (oprname, oprleft, oprright, oprnamespace)=(===, 20, 20, 16400) already exists."),
 ])
 def test_volatile_parts_compare_equal(reference: str, target: str) -> None:
     assert _redact_volatile(reference) == _redact_volatile(target)
@@ -28,13 +27,40 @@ def test_volatile_parts_compare_equal(reference: str, target: str) -> None:
 
 @pytest.mark.parametrize("text", [
     "Key (id)=(49155) already exists.",
-    "Key (oprname, oprleft, oprright, oprnamespace)=(===, 20, 20, 2200) already exists.",
     'database "other" does not exist',
     'relation "postgres" does not exist',
     "Process 5 is still waiting",
 ])
 def test_other_text_is_unchanged(text: str) -> None:
     assert _redact_volatile(text) == text
+
+
+def _duplicate_key_detail(detail: str, schema: str, constraint: str) -> str:
+    error = ErrorInfo(severity="ERROR", sqlstate="23505", message="duplicate key", detail=detail,
+                      schema_name=schema, constraint_name=constraint)
+    step = StepObservation(index=0, session="a", kind="sql", results=[StatementResult(kind="error", error=error)])
+    _volatile_identifiers(Transcript(case_id="c", endpoint="target", steps=[step]))
+    return error.detail
+
+
+def test_catalog_duplicate_key_masks_only_the_container_oid() -> None:
+    detail = "Key (oprname, oprleft, oprright, oprnamespace)=(===, 20, 20, {}) already exists."
+    constraint = "pg_operator_oprname_l_r_n_index"
+    for oid in ("49155", "16400"):
+        assert _duplicate_key_detail(detail.format(oid), "pg_catalog", constraint) == \
+            detail.format("<oid>")
+    builtin = detail.format("2200")
+    assert _duplicate_key_detail(builtin, "pg_catalog", constraint) == builtin
+
+
+@pytest.mark.parametrize("detail, schema, constraint", [
+    ("Key (mapcfg)=(20000) already exists.", "public", "t_mapcfg_key"),
+    ("Key (mapcfg)=(20000) already exists.", "public", "pg_ts_config_map_index"),
+    ("Key (mapcfg, maptokentype, mapseqno)=(\u00b2, 1, 1) already exists.",
+     "pg_catalog", "pg_ts_config_map_index"),
+])
+def test_other_duplicate_keys_are_unchanged(detail: str, schema: str, constraint: str) -> None:
+    assert _duplicate_key_detail(detail, schema, constraint) == detail
 
 
 def test_private_oracle_is_selected_by_environment(monkeypatch: pytest.MonkeyPatch) -> None:
