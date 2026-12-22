@@ -137,3 +137,31 @@ fn exclusion_conflict_outside_the_transaction_snapshot_is_a_serialization_failur
     execute(&mut s,"COMMIT");
     assert_eq!(rows(&mut s,"SELECT count(*) FROM t"),vec![vec![Datum::Int8(2)]]);
 }
+
+#[test]
+fn alter_table_locks_descendants_only_for_commands_that_recurse() {
+    let (db,mut s)=setup();
+    let mut other=session(&db,"main");
+    execute(&mut s,"CREATE TABLE p(id int NOT NULL, a int, CONSTRAINT c CHECK (a > 0), CONSTRAINT u UNIQUE (id))");
+    execute(&mut s,"CREATE INDEX pi ON p(a)");
+    execute(&mut s,"CREATE TABLE child() INHERITS (p)");
+    execute(&mut other,"BEGIN");
+    execute(&mut other,"LOCK TABLE ONLY child IN ACCESS EXCLUSIVE MODE");
+    execute(&mut s,"SET lock_timeout='50ms'");
+    for command in [
+        "CLUSTER ON pi","SET WITHOUT CLUSTER","VALIDATE CONSTRAINT c",
+        "DROP CONSTRAINT u","RENAME CONSTRAINT u TO uu","REPLICA IDENTITY FULL","ENABLE ROW LEVEL SECURITY",
+    ] {
+        execute(&mut s,"BEGIN");
+        execute(&mut s,&format!("ALTER TABLE p {command}"));
+        execute(&mut s,"ROLLBACK");
+    }
+    for command in [
+        "ADD COLUMN z int","ALTER COLUMN a SET DEFAULT 1","ALTER COLUMN a SET STATISTICS 10","DROP CONSTRAINT c",
+        "RENAME COLUMN a TO b","ADD CHECK (a > 1)","REPLICA IDENTITY FULL, ALTER COLUMN a SET NOT NULL",
+    ] {
+        let error=s.simple_query(&format!("ALTER TABLE p {command}")).expect_err(command);
+        assert_eq!(error.sqlstate.code(),"55P03","{command}");
+    }
+    execute(&mut other,"ROLLBACK");
+}
