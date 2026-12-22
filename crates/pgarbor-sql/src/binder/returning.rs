@@ -79,7 +79,9 @@ pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>, target_rt: u
         return Err(diag::with_position(e, first_pos));
     }
     let read = version_reads(&mut items, &[old_rt, new_rt])?;
-    let used = close_row_versions(b, target_rt, &[old_rt, new_rt], read)?;
+    // Aliases the statement declares stay in its stored definition even when nothing reads them.
+    let renamed = options.iter().any(|o| b.ident(o.alias) != if o.is_old() { "old" } else { "new" });
+    let used = close_row_versions(b, target_rt, &[old_rt, new_rt], read, renamed)?;
     Ok(if used { BoundReturning { items, old_rt, new_rt } } else { BoundReturning { items, old_rt: 0, new_rt: 0 } })
 }
 
@@ -173,8 +175,14 @@ pub(super) fn null_unless_row(expr: BoundExpr, rt: u32) -> BoundExpr {
 }
 
 /// Take the row versions out of the namespace once the list is bound, and out of the range table when nothing
-/// reads them. What was read of them counts as read from the target. Returns whether they are used.
-fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32], mut read: AccessNeeded) -> Result<bool> {
+/// reads them. What was read of them counts as read from the target. Returns whether they are kept: read, or `declared` under other names.
+fn close_row_versions(
+    b: &mut Binder,
+    target_rt: u32,
+    rts: &[u32],
+    mut read: AccessNeeded,
+    declared: bool,
+) -> Result<bool> {
     let scope = b.scope_mut()?;
     scope.namespace.retain(|item| !item.rt_index.is_some_and(|rt| rts.contains(&rt)));
     let added = rts.iter().filter(|rt| **rt != 0).count();
@@ -188,6 +196,9 @@ fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32], mut read: Acc
         read.select_cols.extend(access.select_cols);
     }
     if !read.select {
+        if declared {
+            return Ok(true);
+        }
         let keep = scope.range_table.len() - added;
         scope.range_table.truncate(keep);
         return Ok(false);

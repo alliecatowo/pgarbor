@@ -558,3 +558,15 @@ fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
     let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
     assert!(def.contains("CASE\n") && def.contains("END, 2) AS x"), "{def}");
 }
+
+#[test]
+fn a_rule_keeps_returning_aliases_that_nothing_reads() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (new.a) RETURNING WITH (OLD AS o, NEW AS n) a");
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("WITH (OLD AS o, NEW AS n)"), "{def}");
+}
