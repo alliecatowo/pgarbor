@@ -1,0 +1,450 @@
+//! Methods that store entries per row: hash and GIN.
+//!
+//! ## Layout (ON-DISK FORMAT)
+//! ```text
+//! entry key   := [index oid u32 BE] [key column u8] [item] [rowid u64 BE]
+//! entry value := rowid u64 BE
+//! ```
+//! An item is a prefix-free byte string, so `[oid][column][item]` is the prefix of exactly the rows that
+//! have the item (the posting list), in rowid order.
+//!
+//! | rule | items of a non-NULL key |
+//! |---|---|
+//! | `Hash` | the 64-bit hash of the key encoding |
+//! | `GinArray` | each distinct element (`keycodec`, NULL elements too) |
+//! | `GinJsonb` | each object key and string element, each other scalar |
+//! | `GinJsonbPath` | for each scalar, a 64-bit hash of the object keys above it and the scalar |
+//!
+//! A key without items (empty array, `{}`) has the single item [`EMPTY`]. A NULL key has no entry: every
+//! operator these methods answer is strict. An item longer than [`MAX_ITEM`] is cut and completed with a
+//! hash of the whole; a search for such an item is always rechecked. PostgreSQL instead refuses an
+//! array element that does not fit an index tuple.
+use std::collections::BTreeSet;
+use std::ops::Bound;
+
+use pgarbor_catalog::index_am::KeyRule;
+use pgarbor_common::kv::prefix_upper_bound;
+use pgarbor_common::{PgError, Result};
+use pgarbor_types::compare::pg_hash_bytes_extended;
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::json::Jsonb;
+use pgarbor_types::keycodec::{self, KeyColumn};
+use pgarbor_types::{registry, Datum, TypeId};
+
+use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest};
+use crate::index_key::{entry_value, index_prefix, rowid_of_entry_value};
+use crate::rowstore::{HeapCursor, SCAN_BATCH};
+use crate::runtime::Executor;
+use crate::tabledesc::{IndexDesc, TableDesc};
+
+/// Item of a key that has no items. `keycodec` tags are 0x00, 0x80 and 0xFF; the jsonb tags are letters.
+const EMPTY: [u8; 1] = [0x01];
+/// Longest item stored as is.
+const MAX_ITEM: usize = 512;
+
+/// A set of items, each without its index and column prefix.
+type Items = BTreeSet<Vec<u8>>;
+
+/// What a condition asks of the items of a row.
+#[derive(Debug, PartialEq)]
+enum Query {
+    /// No row can match.
+    Nothing,
+    /// Every row with a non-NULL key.
+    Everything { recheck: bool },
+    /// Rows with at least one of the items.
+    Any { items: Items, recheck: bool },
+    /// Rows with all of the items.
+    All { items: Items, recheck: bool },
+}
+
+// ---------------------------------------------------------------------------------------- items
+
+fn encoded(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    keycodec::encode_value(env, &KeyColumn::asc(ty), v, &mut out)?;
+    Ok(out)
+}
+
+/// The item as stored, and whether it had to be shortened.
+fn bounded(mut item: Vec<u8>) -> Result<(Vec<u8>, bool)> {
+    if item.len() <= MAX_ITEM {
+        return Ok((item, false));
+    }
+    let hash = pg_hash_bytes_extended(&item, 0)?;
+    item.truncate(MAX_ITEM);
+    item.extend_from_slice(&hash.to_be_bytes());
+    Ok((item, true))
+}
+
+/// Add an item, noting in `cut` whether it was shortened.
+fn add(items: &mut Items, item: Vec<u8>, cut: &mut bool) -> Result<()> {
+    let (item, short) = bounded(item)?;
+    *cut |= short;
+    items.insert(item);
+    Ok(())
+}
+
+fn unexpected(what: &str) -> PgError {
+    PgError::internal(format!("index search got a value that is not {what}"))
+}
+
+fn hash_item(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
+    Ok(pg_hash_bytes_extended(&encoded(env, ty, v)?, 0)?.to_be_bytes().to_vec())
+}
+
+/// Element type of the array type `ty` (or of the array under a domain).
+fn element_type(env: &dyn TypeEnv, ty: TypeId) -> Result<TypeId> {
+    let info = registry::type_info(env, registry::base_type(env, ty.oid))?;
+    Ok(TypeId::of(info.elem))
+}
+
+fn elements(v: &Datum) -> Result<&[Datum]> {
+    match v {
+        Datum::Array(a) => Ok(&a.items),
+        _ => Err(unexpected("an array")),
+    }
+}
+
+/// Tagged item of an object key or of a string that is an array element: `?` looks for both.
+fn json_key(env: &dyn TypeEnv, s: &str) -> Result<Vec<u8>> {
+    tagged(env, b'K', TypeId::TEXT, &Datum::text(s))
+}
+
+fn tagged(env: &dyn TypeEnv, tag: u8, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
+    let mut out = vec![tag];
+    keycodec::encode_value(env, &KeyColumn::asc(ty), v, &mut out)?;
+    Ok(out)
+}
+
+/// Tagged item of a scalar that is not a key.
+fn json_scalar(env: &dyn TypeEnv, j: &Jsonb) -> Result<Vec<u8>> {
+    match j {
+        Jsonb::Null => Ok(vec![b'N']),
+        Jsonb::Bool(b) => Ok(vec![if *b { b'T' } else { b'F' }]),
+        Jsonb::Number(n) => tagged(env, b'M', TypeId::NUMERIC, &Datum::Numeric(n.clone())),
+        Jsonb::String(s) => tagged(env, b'S', TypeId::TEXT, &Datum::text(s)),
+        Jsonb::Array(_) | Jsonb::Object(_) => Err(unexpected("a jsonb scalar")),
+    }
+}
+
+/// Items of `jsonb_ops`. A scalar document counts as an array with one element.
+fn json_items(env: &dyn TypeEnv, j: &Jsonb, is_element: bool, out: &mut Items, cut: &mut bool) -> Result<()> {
+    match j {
+        Jsonb::Array(a) => a.iter().try_for_each(|e| json_items(env, e, true, out, cut)),
+        Jsonb::Object(o) => o.iter().try_for_each(|(k, v)| {
+            add(out, json_key(env, k)?, cut)?;
+            json_items(env, v, false, out, cut)
+        }),
+        Jsonb::String(s) if is_element => add(out, json_key(env, s)?, cut),
+        scalar => add(out, json_scalar(env, scalar)?, cut),
+    }
+}
+
+/// Items of `jsonb_path_ops`; `path` is the hash of the object keys above `j`.
+fn json_paths(env: &dyn TypeEnv, j: &Jsonb, path: u64, out: &mut Items) -> Result<()> {
+    match j {
+        Jsonb::Array(a) => a.iter().try_for_each(|e| json_paths(env, e, path, out)),
+        Jsonb::Object(o) => o.iter().try_for_each(|(k, v)| {
+            let below = pg_hash_bytes_extended(&json_key(env, k)?, path)?;
+            json_paths(env, v, below, out)
+        }),
+        scalar => {
+            out.insert(pg_hash_bytes_extended(&json_scalar(env, scalar)?, path)?.to_be_bytes().to_vec());
+            Ok(())
+        }
+    }
+}
+
+/// Items of the non-NULL key `v` of type `ty`, and whether one was shortened. Empty when it has none.
+fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(Items, bool)> {
+    let mut out = Items::new();
+    let mut cut = false;
+    match (rule, v) {
+        (KeyRule::Hash, _) => {
+            out.insert(hash_item(env, ty, v)?);
+        }
+        (KeyRule::GinArray, _) => {
+            let elem = element_type(env, ty)?;
+            for e in elements(v)? {
+                add(&mut out, encoded(env, elem, e)?, &mut cut)?;
+            }
+        }
+        (KeyRule::GinJsonb, Datum::Jsonb(j)) => json_items(env, j, true, &mut out, &mut cut)?,
+        (KeyRule::GinJsonbPath, Datum::Jsonb(j)) => json_paths(env, j, 0, &mut out)?,
+        (KeyRule::GinJsonb | KeyRule::GinJsonbPath, _) => return Err(unexpected("a jsonb document")),
+        (KeyRule::Ordered | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
+    }
+    Ok((out, cut))
+}
+
+/// Entry keys of row `rowid`.
+fn entry_keys(ex: &Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<BTreeSet<Vec<u8>>> {
+    let env: &dyn TypeEnv = &ex.cx.se.env;
+    let mut out = BTreeSet::new();
+    for (column, v) in keys.iter().enumerate() {
+        if v.is_null() {
+            continue;
+        }
+        let (mut items, _) = items_of(env, rule(idx, column)?, idx.key_cols[column].ty, v)?;
+        if items.is_empty() {
+            items.insert(EMPTY.to_vec());
+        }
+        let prefix = column_prefix(idx, column)?;
+        out.extend(items.iter().map(|item| entry_key(&prefix, item, rowid)));
+    }
+    Ok(out)
+}
+
+fn column_prefix(idx: &IndexDesc, column: usize) -> Result<Vec<u8>> {
+    let column = u8::try_from(column).map_err(|_| PgError::internal(format!("key column {column} is out of range")))?;
+    let mut out = index_prefix(idx.oid).to_vec();
+    out.push(column);
+    Ok(out)
+}
+
+fn entry_key(prefix: &[u8], item: &[u8], rowid: u64) -> Vec<u8> {
+    [prefix, item, &rowid.to_be_bytes()].concat()
+}
+
+// ---------------------------------------------------------------------------------- maintenance
+
+pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
+    for key in entry_keys(ex, idx, rowid, keys)? {
+        ex.txn().put_fresh(&key, &entry_value(rowid))?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
+    for key in entry_keys(ex, idx, rowid, keys)? {
+        ex.txn().delete_without_existence_read(&key)?;
+    }
+    Ok(())
+}
+
+pub(super) fn update(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    rowid: u64,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<()> {
+    let entries = |keys: Option<&[Datum]>| match keys {
+        Some(keys) => entry_keys(ex, idx, rowid, keys),
+        None => Ok(BTreeSet::new()),
+    };
+    let (old, new) = (entries(old)?, entries(new)?);
+    for key in old.difference(&new) {
+        ex.txn().delete(key)?;
+    }
+    for key in new.difference(&old) {
+        ex.txn().put(key, &entry_value(rowid))?;
+    }
+    Ok(())
+}
+
+pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    let mut cursor = HeapCursor::new(td.oid);
+    let (mut rows, mut ticks) = (0u64, 0u32);
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if let Some(keys) = keys_of(ex, idx, &row)? {
+            insert(ex, idx, rowid, &keys)?;
+            rows += 1;
+        }
+    }
+    Ok(rows)
+}
+
+// --------------------------------------------------------------------------------------- search
+
+/// The items a condition needs (strategy numbers: `pg_amop` of the GIN and hash families).
+fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> Result<Query> {
+    let unknown = || PgError::internal("index search with a condition its operator class does not answer");
+    let (strategy, value) = match (rule, test) {
+        (KeyRule::Hash, SearchTest::Op(1, v)) => {
+            return Ok(Query::All { items: Items::from([hash_item(env, ty, v)?]), recheck: true });
+        }
+        (KeyRule::Hash, SearchTest::AnyOf(1, values)) => {
+            let items =
+                values.iter().filter(|v| !v.is_null()).map(|v| hash_item(env, ty, v)).collect::<Result<Items>>()?;
+            return Ok(Query::Any { items, recheck: true });
+        }
+        (KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath, SearchTest::Op(s, v)) => (*s, v),
+        _ => return Err(unknown()),
+    };
+    let everything_or = |items: Items, recheck: bool| {
+        if items.is_empty() {
+            Query::Everything { recheck }
+        } else {
+            Query::All { items, recheck }
+        }
+    };
+    match (rule, strategy) {
+        (KeyRule::GinArray, 1..=4) => {
+            let has_null = elements(value)?.iter().any(|e| e.is_null());
+            let (mut items, cut) = items_of(env, rule, ty, value)?;
+            let null_item = encoded(env, element_type(env, ty)?, &Datum::Null)?;
+            Ok(match strategy {
+                // `&&`: a NULL element equals nothing.
+                1 => {
+                    items.remove(&null_item);
+                    Query::Any { items, recheck: cut }
+                }
+                // `@>`: a NULL element is in no array, the empty array is in every one.
+                2 if has_null => Query::Nothing,
+                2 => everything_or(items, cut),
+                // `<@`: a row may have other elements too. The empty array is in every array.
+                3 => {
+                    items.remove(&null_item);
+                    items.insert(EMPTY.to_vec());
+                    Query::Any { items, recheck: true }
+                }
+                // `=`: NULL elements are equal, order and repeats are not in the index.
+                _ => {
+                    if items.is_empty() {
+                        items.insert(EMPTY.to_vec());
+                    }
+                    Query::All { items, recheck: true }
+                }
+            })
+        }
+        (KeyRule::GinJsonb | KeyRule::GinJsonbPath, 7) => Ok(everything_or(items_of(env, rule, ty, value)?.0, true)),
+        (KeyRule::GinJsonb, 9) => match value {
+            Datum::Text(s) => {
+                Ok(Query::All { items: Items::from([bounded(json_key(env, s)?)?.0]), recheck: true })
+            }
+            _ => Err(unexpected("text")),
+        },
+        (KeyRule::GinJsonb, 10 | 11) => {
+            let mut items = Items::new();
+            for e in elements(value)? {
+                match e {
+                    Datum::Null => {}
+                    Datum::Text(s) => {
+                        items.insert(bounded(json_key(env, s)?)?.0);
+                    }
+                    _ => return Err(unexpected("text")),
+                }
+            }
+            Ok(if strategy == 10 { Query::Any { items, recheck: true } } else { everything_or(items, true) })
+        }
+        _ => Err(unknown()),
+    }
+}
+
+pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
+    let mut found: Option<Bitmap> = None;
+    for c in conds {
+        if found.as_ref().is_some_and(Bitmap::is_empty) {
+            break;
+        }
+        let query = query_of(&ex.cx.se.env, rule(idx, c.column)?, idx.key_cols[c.column].ty, &c.test)?;
+        let prefix = column_prefix(idx, c.column)?;
+        let rows = match query {
+            Query::Nothing => Bitmap::default(),
+            Query::Everything { recheck } => {
+                // Entries are in item order here, so a row comes up once per item.
+                let mut ids = Posting::open(ex, prefix)?.rest(ex)?;
+                ids.sort_unstable();
+                Bitmap::from_sorted(ids, recheck)
+            }
+            Query::Any { items, recheck } => {
+                let mut ids = Vec::new();
+                for item in &items {
+                    ids.append(&mut Posting::open(ex, [prefix.as_slice(), item].concat())?.rest(ex)?);
+                }
+                ids.sort_unstable();
+                Bitmap::from_sorted(ids, recheck)
+            }
+            Query::All { items, recheck } => Bitmap::from_sorted(rows_with_all(ex, &prefix, &items)?, recheck),
+        };
+        found = Some(match found {
+            Some(f) => f.intersect(&rows),
+            None => rows,
+        });
+    }
+    Ok(found.unwrap_or_default())
+}
+
+/// Rowids that have every item, ascending. Starts from an item with few rows and looks the others up
+/// row by row; reads the lists side by side when every item is common.
+fn rows_with_all(ex: &mut Executor, prefix: &[u8], items: &Items) -> Result<Vec<u64>> {
+    let mut lists = Vec::with_capacity(items.len());
+    for item in items {
+        lists.push((item, Posting::open(ex, [prefix, item.as_slice()].concat())?));
+    }
+    lists.sort_by_key(|(_, p)| (!p.done, p.rows.len()));
+    let mut lists = lists.into_iter();
+    let Some((_, first)) = lists.next() else { return Ok(Vec::new()) };
+    let probe = first.done;
+    let mut ids = first.rest(ex)?;
+    for (item, list) in lists {
+        if ids.is_empty() {
+            break;
+        }
+        if probe {
+            let mut kept = Vec::with_capacity(ids.len());
+            for id in ids {
+                if query_get(ex, &entry_key(prefix, item, id))?.is_some() {
+                    kept.push(id);
+                }
+            }
+            ids = kept;
+        } else {
+            let other = list.rest(ex)?;
+            let mut at = 0;
+            ids.retain(|id| {
+                while other.get(at).is_some_and(|o| o < id) {
+                    at += 1;
+                }
+                other.get(at) == Some(id)
+            });
+        }
+    }
+    Ok(ids)
+}
+
+/// Rowids of the entries under a key prefix, read in batches.
+struct Posting {
+    prefix: Vec<u8>,
+    rows: Vec<u64>,
+    last_key: Option<Vec<u8>>,
+    /// `rows` holds the whole list.
+    done: bool,
+}
+
+impl Posting {
+    /// Read the first batch.
+    fn open(ex: &Executor, prefix: Vec<u8>) -> Result<Posting> {
+        let mut p = Posting { prefix, rows: Vec::new(), last_key: None, done: false };
+        p.read(ex)?;
+        Ok(p)
+    }
+
+    fn read(&mut self, ex: &Executor) -> Result<()> {
+        ex.check_interrupts()?;
+        let upper = prefix_upper_bound(&self.prefix);
+        let batch = query_scan(
+            ex,
+            self.last_key.as_deref().map_or(Bound::Included(self.prefix.as_slice()), Bound::Excluded),
+            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            SCAN_BATCH,
+        )?;
+        self.done = batch.len() < SCAN_BATCH;
+        for (_, v) in &batch {
+            self.rows.push(rowid_of_entry_value(v)?);
+        }
+        self.last_key = batch.into_iter().last().map(|(k, _)| k);
+        Ok(())
+    }
+
+    /// The whole list.
+    fn rest(mut self, ex: &Executor) -> Result<Vec<u64>> {
+        while !self.done {
+            self.read(ex)?;
+        }
+        Ok(self.rows)
+    }
+}

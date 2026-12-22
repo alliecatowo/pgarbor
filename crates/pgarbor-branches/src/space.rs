@@ -21,6 +21,10 @@ pub struct BranchSpace {
     pub bytes: u64,
     pub exclusive_bytes: u64,
     pub snapshot_count: usize,
+    /// Pages kept only by the fork points of this branch and its snapshots: what
+    /// `BranchManager::release_fork` would free after compaction. Included in `exclusive_pages`.
+    pub fork_pages: u64,
+    pub fork_bytes: u64,
 }
 
 /// Compute per-branch space.
@@ -33,6 +37,7 @@ pub struct BranchSpace {
 ///    `exclusive_pages = |{p in R_b : !R_o.contains(p)}|` (iterate pages 1..=page_count and test
 ///    both `ReachSet`s). Cost O(branches x pages) — documented v1 limit.
 /// 3. `bytes = pages * page_size`, `exclusive_bytes` likewise; `state` = `BranchState::as_str`.
+///    `fork_pages` = pages of the fork points reached neither by `R_o` nor by the branch's own data.
 /// 4. Sort active branches by name, then deleted ones by name.
 pub fn branch_space(container: &Container) -> Result<(Vec<BranchSpace>, SpaceReport)> {
     let snap = container.snapshot();
@@ -45,10 +50,10 @@ pub fn branch_space(container: &Container) -> Result<(Vec<BranchSpace>, SpaceRep
     let page_size = u64::from(report.page_size);
 
     // Live roots of every record in sorted order; dropped tombstones contribute nothing.
-    let per_record: Vec<Vec<NamedRoot>> = records
-        .iter()
-        .map(|r| r.live_roots().into_iter().map(|(label, root)| NamedRoot { label, root }).collect())
-        .collect();
+    let named = |roots: Vec<(String, PageId)>| -> Vec<NamedRoot> {
+        roots.into_iter().map(|(label, root)| NamedRoot { label, root }).collect()
+    };
+    let per_record: Vec<Vec<NamedRoot>> = records.iter().map(|r| named(r.live_roots())).collect();
 
     let mut out = Vec::with_capacity(records.len());
     for (i, rec) in records.iter().enumerate() {
@@ -62,6 +67,8 @@ pub fn branch_space(container: &Container) -> Result<(Vec<BranchSpace>, SpaceRep
             bytes: 0,
             exclusive_bytes: 0,
             snapshot_count: if roots_live { rec.snapshots.len() } else { 0 },
+            fork_pages: 0,
+            fork_bytes: 0,
         };
         let own = &per_record[i];
         if own.is_empty() {
@@ -78,11 +85,20 @@ pub fn branch_space(container: &Container) -> Result<(Vec<BranchSpace>, SpaceRep
             .collect();
         let reach_o = pgarbor_storage::gc::trace(&snap, page_count, &others, false)?.reachable;
 
+        let data = if rec.fork_roots().is_empty() {
+            None
+        } else {
+            Some(pgarbor_storage::gc::trace(&snap, page_count, &named(rec.data_roots()), false)?.reachable)
+        };
+
         let mut exclusive = 0u64;
         for p in 1..=page_count {
             let id = PageId(p);
             if reach_b.contains(id) && !reach_o.contains(id) {
                 exclusive += 1;
+                if data.as_ref().is_some_and(|d| !d.contains(id)) {
+                    row.fork_pages += 1;
+                }
             }
         }
 
@@ -90,6 +106,7 @@ pub fn branch_space(container: &Container) -> Result<(Vec<BranchSpace>, SpaceRep
         row.exclusive_pages = exclusive;
         row.bytes = row.pages.saturating_mul(page_size);
         row.exclusive_bytes = exclusive.saturating_mul(page_size);
+        row.fork_bytes = row.fork_pages.saturating_mul(page_size);
         out.push(row);
     }
     Ok((out, report))

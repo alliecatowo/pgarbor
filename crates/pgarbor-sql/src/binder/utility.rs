@@ -590,6 +590,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         }
     };
     let bound = dispatch::bind_inner_statement(b, inner, false)?;
+    super::rule_rewrite::check_nested(b, &bound, false)?;
     Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
 }
 

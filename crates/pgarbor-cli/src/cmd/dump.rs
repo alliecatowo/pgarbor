@@ -197,6 +197,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_opclass WHERE oid >= 16384","user-defined operator classes"),
         ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
         ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
+        ("SELECT oid FROM pg_largeobject_metadata","large objects"),
     ] {
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }

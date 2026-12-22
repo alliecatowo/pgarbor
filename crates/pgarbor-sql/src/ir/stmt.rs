@@ -211,6 +211,29 @@ pub struct BoundInsert {
     pub overriding: Option<Overriding>,
     pub on_conflict: Option<BoundOnConflict>,
     pub returning: Vec<TargetEntry>,
+    /// Range entries of the `old` and `new` rows; 0 unless `returning` reads one of them. Never scanned.
+    pub old_rt: u32,
+    pub new_rt: u32,
+}
+
+/// A rule command (`binder::rule_ddl`), executed by the catalog writer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuleStmt {
+    Create { table: Oid, rule: Box<pgarbor_catalog::model::Rule>, or_replace: bool },
+    /// `CREATE OR REPLACE RULE "_RETURN" ... ON SELECT` over a view.
+    ReplaceViewQuery { view: Oid, query: StoredExpr, or_replace: bool },
+    Rename { table: Oid, name: String, new_name: String },
+    Drop { table: Oid, name: String, if_exists: bool },
+}
+
+/// A data-modifying statement after rule rewriting (PG `QueryRewrite`): the queries that replace it, in
+/// execution order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundRewritten {
+    pub queries: Vec<BoundStatement>,
+    /// The query whose rows and count the client sees; `None` reports `default_tag`.
+    pub tag_query: Option<usize>,
+    pub default_tag: &'static str,
 }
 
 /// Bound UPDATE. `range_table[target_rt - 1]` is the target; FROM items follow.
@@ -226,6 +249,9 @@ pub struct BoundUpdate {
     pub assignments: Vec<Assignment>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
+    /// As in [`BoundInsert`].
+    pub old_rt: u32,
+    pub new_rt: u32,
 }
 
 /// Bound DELETE.
@@ -240,6 +266,9 @@ pub struct BoundDelete {
     pub using: Vec<FromItem>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
+    /// As in [`BoundInsert`].
+    pub old_rt: u32,
+    pub new_rt: u32,
 }
 
 /// `WHEN [NOT] MATCHED [BY SOURCE|BY TARGET]` of a MERGE clause (amendment pgarbor-sql-rewrite-rls-merge).
@@ -274,9 +303,8 @@ pub struct BoundMergeWhen {
 }
 
 /// Bound MERGE (PG `transformMergeStmt`). `range_table[target_rt - 1]` is the target; the source FROM
-/// item follows. Three pseudo entries (never scanned) back the RETURNING-only references:
-/// `merge_action()` = `Column{action_rt, 1}` (text), `old.c` = `Column{old_rt, attnum}`, `new.c` =
-/// `Column{new_rt, attnum}`.
+/// item follows. Pseudo entries (never scanned) back the RETURNING-only references: `merge_action()` =
+/// `Column{action_rt, 1}` (text), `old_rt` and `new_rt` as in [`BoundInsert`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundMerge {
     pub target: TargetTable,
@@ -835,6 +863,15 @@ pub struct BoundLock {
     pub nowait: bool,
 }
 
+/// `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`. The executor looks the names up.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintsSet {
+    /// `None` = `ALL`.
+    pub names: Option<Vec<crate::names::QualName>>,
+    pub deferred: bool,
+}
+
 /// `DO [LANGUAGE x] 'code'` (execution of procedural languages is later work).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -865,6 +902,13 @@ pub enum MaintenanceKind {
     Checkpoint,
 }
 
+/// What a large-object DDL statement changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LargeObjectChange {
+    Comment(Option<String>),
+    Owner(Oid),
+}
+
 /// The statement variants.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -884,6 +928,10 @@ pub enum BoundStatement {
     Merge(Box<BoundMerge>),
     /// CREATE / ALTER / DROP POLICY (amendment pgarbor-sql-rewrite-rls-merge).
     Policy(Box<PolicyStmt>),
+    /// CREATE / ALTER / DROP RULE.
+    Rule(Box<RuleStmt>),
+    /// A statement replaced by the rewrite rules of its target.
+    Rewritten(Box<BoundRewritten>),
     CreateTableAs(Box<BoundCreateTableAs>),
     Truncate(BoundTruncate),
 
@@ -906,6 +954,8 @@ pub enum BoundStatement {
     Drop(Box<BoundDrop>),
     DropDatabase { name: String, if_exists: bool, force: bool },
     Comment { addr: ObjectAddress, text: Option<String> },
+    /// `ALTER LARGE OBJECT` / `COMMENT ON LARGE OBJECT` (amendment pgarbor-large-objects).
+    LargeObject { oid: Oid, change: LargeObjectChange },
     /// Extensibility DDL (operators, aggregates, operator classes/families, casts, conversions,
     /// collations, extensions): executed by `CatalogTxn::run_ext` (amendment pgarbor-sql-rewrite-rls-merge).
     Ext(Box<pgarbor_catalog::ddl::ext_spec::ExtDdl>),
@@ -944,6 +994,7 @@ pub enum BoundStatement {
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
     Lock(BoundLock),
+    SetConstraints(ConstraintsSet),
     Do(BoundDo),
     Call(Box<BoundCall>),
 }
@@ -964,6 +1015,15 @@ impl BoundStatement {
                 PolicyStmt::Create(_) => "CREATE POLICY".into(),
                 PolicyStmt::Alter { .. } | PolicyStmt::Rename { .. } => "ALTER POLICY".into(),
                 PolicyStmt::Drop { .. } => "DROP POLICY".into(),
+            },
+            BoundStatement::Rule(r) => match **r {
+                RuleStmt::Create { .. } | RuleStmt::ReplaceViewQuery { .. } => "CREATE RULE".into(),
+                RuleStmt::Rename { .. } => "ALTER RULE".into(),
+                RuleStmt::Drop { .. } => "DROP RULE".into(),
+            },
+            BoundStatement::Rewritten(r) => match r.tag_query.and_then(|i| r.queries.get(i)) {
+                Some(q) => q.tag(),
+                None => r.default_tag.into(),
             },
             BoundStatement::CreateTableAs(_) => "SELECT".into(),
             BoundStatement::Truncate(_) => "TRUNCATE TABLE".into(),
@@ -1000,6 +1060,8 @@ impl BoundStatement {
             BoundStatement::Drop(d) => format!("DROP {}", drop_kind_word(d.kind)),
             BoundStatement::DropDatabase { .. } => "DROP DATABASE".into(),
             BoundStatement::Comment { .. } => "COMMENT".into(),
+            BoundStatement::LargeObject { change: LargeObjectChange::Comment(_), .. } => "COMMENT".into(),
+            BoundStatement::LargeObject { change: LargeObjectChange::Owner(_), .. } => "ALTER LARGE OBJECT".into(),
             BoundStatement::Ext(e) => e.tag().into(),
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
@@ -1044,6 +1106,7 @@ impl BoundStatement {
                 DiscardKind::Temp => "DISCARD TEMP".into(),
             },
             BoundStatement::Lock(_) => "LOCK TABLE".into(),
+            BoundStatement::SetConstraints(_) => "SET CONSTRAINTS".into(),
             BoundStatement::Do(_) => "DO".into(),
             BoundStatement::Call(_) => "CALL".into(),
         }
@@ -1064,6 +1127,7 @@ impl BoundStatement {
             BoundStatement::Update(u) => returning_columns(&u.returning),
             BoundStatement::Delete(d) => returning_columns(&d.returning),
             BoundStatement::Merge(m) => returning_columns(&m.returning),
+            BoundStatement::Rewritten(r) => r.tag_query.and_then(|i| r.queries.get(i)).and_then(|q| q.result_columns()),
             BoundStatement::Show(None) => Some(vec![text_col("name"), text_col("setting"), text_col("description")]),
             BoundStatement::Show(Some(n)) => Some(vec![text_col(n)]),
             BoundStatement::Explain(e) => Some(vec![match e.options.format {

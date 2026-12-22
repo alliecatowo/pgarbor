@@ -19,11 +19,16 @@ use std::sync::{Arc, Mutex};
 use pgarbor_common::{PgError, Result, SqlState};
 
 use crate::types::Notification;
+use pgarbor_common::{BranchId, Oid};
 
 /// Wake-up callback (`Send + Sync`).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// What a notification may reach: sessions of the sender's branch and database.
+pub type NotifyScope = (BranchId, Oid);
+
 struct Mailbox {
+    scope: NotifyScope,
     channels: HashSet<String>,
     queue: VecDeque<Notification>,
     waker: Option<Waker>,
@@ -51,8 +56,8 @@ impl NotifyHub {
     }
 
     /// Create the mailbox of session `pid`.
-    pub fn register(&self, pid: i32, waker: Option<Waker>) {
-        self.lock().insert(pid, Mailbox { channels: HashSet::new(), queue: VecDeque::new(), waker });
+    pub fn register(&self, pid: i32, scope: NotifyScope, waker: Option<Waker>) {
+        self.lock().insert(pid, Mailbox { scope, channels: HashSet::new(), queue: VecDeque::new(), waker });
     }
 
     /// Install/replace the wake-up callback of `pid`.
@@ -91,13 +96,14 @@ impl NotifyHub {
         v
     }
 
-    /// Deliver a committed notification to every listener of `channel`.
+    /// Deliver a committed notification to every listener of `channel` in the sender's scope.
     pub fn post(&self, from_pid: i32, channel: &str, payload: &str) {
         let mut wake: Vec<Waker> = Vec::new();
         {
             let mut g = self.lock();
+            let Some(scope) = g.get(&from_pid).map(|b| b.scope) else { return };
             for b in g.values_mut() {
-                if b.channels.contains(channel) {
+                if b.scope == scope && b.channels.contains(channel) {
                     b.queue.push_back(Notification {
                         channel: channel.to_string(),
                         payload: payload.to_string(),
@@ -191,8 +197,8 @@ mod tests {
     #[test]
     fn deliver_at_commit_only() {
         let hub = NotifyHub::new();
-        hub.register(1, None);
-        hub.register(2, None);
+        hub.register(1, (BranchId([1; 16]), 5), None);
+        hub.register(2, (BranchId([1; 16]), 5), None);
         let mut st = ListenState::default();
         st.queue_op(ListenOp::Listen("ch".into()));
         st.queue_notify("ch", "hi").unwrap();

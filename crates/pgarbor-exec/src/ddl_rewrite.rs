@@ -1,7 +1,7 @@
 //! CREATE / ALTER / DROP POLICY and CREATE / ALTER / DROP RULE execution through the catalog writer
 //! (amendment pgarbor-exec-merge-wco-rls).
 use pgarbor_common::Result;
-use pgarbor_sql::ir::PolicyStmt;
+use pgarbor_sql::ir::{PolicyStmt, RuleStmt};
 
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
@@ -19,6 +19,24 @@ pub fn exec_policy(cx: &mut ExecContext, p: &PolicyStmt) -> Result<ExecResult> {
         PolicyStmt::Alter { table, name, changes } => ddl.alter_policy(*table, name, changes),
         PolicyStmt::Rename { table, name, new_name } => ddl.rename_policy(*table, name, new_name),
         PolicyStmt::Drop { table, name, missing_ok } => ddl.drop_policy(*table, name, *missing_ok),
+    })?;
+    Ok(ExecResult::command(tag))
+}
+
+/// One rule statement.
+pub fn exec_rule(cx: &mut ExecContext, r: &RuleStmt) -> Result<ExecResult> {
+    let tag = match r {
+        RuleStmt::Create { .. } | RuleStmt::ReplaceViewQuery { .. } => "CREATE RULE",
+        RuleStmt::Rename { .. } => "ALTER RULE",
+        RuleStmt::Drop { .. } => "DROP RULE",
+    };
+    run_ddl(cx, |ddl| match r {
+        RuleStmt::Create { table, rule, or_replace } => ddl.create_rule(*table, (**rule).clone(), *or_replace),
+        RuleStmt::ReplaceViewQuery { view, query, or_replace } => {
+            ddl.replace_return_rule(*view, query.clone(), *or_replace)
+        }
+        RuleStmt::Rename { table, name, new_name } => ddl.rename_rule(*table, name, new_name),
+        RuleStmt::Drop { table, name, if_exists } => ddl.drop_rule(*table, name, *if_exists),
     })?;
     Ok(ExecResult::command(tag))
 }

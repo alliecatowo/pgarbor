@@ -19,7 +19,7 @@ File outcome (model.Outcome): PASS if every executed record matched and none ski
 failing record decides: target error 0A000 where PG succeeded -> UNSUPPORTED; PG errored but
 target succeeded -> UNEXPECTED_ACCEPTANCE; connection lost -> CRASH; timeout -> HANG; else
 MISMATCH. Skipped records make an otherwise-passing file BLOCKED(reason="skipped_records").
-Sqllogictest checks query results only — never durability or concurrency (RFC 003 §6.5).
+Sqllogictest checks query results only — never durability or concurrency  .
 """
 
 from __future__ import annotations

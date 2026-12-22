@@ -100,10 +100,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_zone_output_keeps_typ25_in_transcript() {
+    fn unsupported_zone_feature_keeps_typ25_in_transcript() {
         let t = run(json!({"id":"t","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),
-            sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS london"),
+            sql("a","SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ')"),
             sql("a","SET TIME ZONE 'UTC'"),
             sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS utc")]}))
             .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
@@ -121,9 +121,9 @@ mod tests {
     }
 
     #[test]
-    fn output_error_ends_simple_query_results() {
+    fn unsupported_error_ends_simple_query_results() {
         let t=run(json!({"id":"t","steps":[sql("a",
-            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT timestamptz '2001-01-01 00:00+00'; SELECT 2 AS two")]}))
+            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ'); SELECT 2 AS two")]}))
             .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
         let results=t["steps"][0]["results"].as_array().cloned().unwrap_or_default();
         let kinds:Vec<_>=results.iter().map(|r|r["kind"].clone()).collect();
@@ -132,10 +132,10 @@ mod tests {
     }
 
     #[test]
-    fn output_error_skips_following_statement_and_prevents_commit() {
+    fn unsupported_error_skips_following_statement_and_prevents_commit() {
         let t=run(json!({"id":"t","setup":"CREATE TABLE marker(id int)","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),sql("a","BEGIN"),
-            sql("a","SELECT timestamptz '2001-07-01 12:00:00+00'; INSERT INTO marker VALUES (1)"),
+            sql("a","SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ'); INSERT INTO marker VALUES (1)"),
             sql("a","COMMIT"),sql("a","SELECT count(*) AS n FROM marker")]}))
             .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
         assert_eq!(t["steps"][2]["txn_status"],"E","{t}");

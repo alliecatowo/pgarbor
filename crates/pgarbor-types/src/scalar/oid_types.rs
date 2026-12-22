@@ -628,7 +628,7 @@ fn hash_uint32_ext(k: u32, seed: u64) -> u64 {
 }
 
 /// PG `hashint8`: fold the two halves so that equal values hash like int4/int2.
-fn hash_int8(v: i64) -> u32 {
+pub(crate) fn hash_int8(v: i64) -> u32 {
     let lo = v as u32;
     let hi = (v >> 32) as u32;
     let fold = if v >= 0 { hi } else { !hi };
@@ -636,7 +636,7 @@ fn hash_int8(v: i64) -> u32 {
 }
 
 /// PG `hashint8extended`.
-fn hash_int8_ext(v: i64, seed: u64) -> u64 {
+pub(crate) fn hash_int8_ext(v: i64, seed: u64) -> u64 {
     let lo = v as u32;
     let hi = (v >> 32) as u32;
     let fold = if v >= 0 { hi } else { !hi };

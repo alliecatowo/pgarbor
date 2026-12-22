@@ -13,7 +13,7 @@
 //! commands PGArbor deliberately does not implement (`CREATE RULE`, `CREATE CAST`, `ALTER DEFAULT
 //! PRIVILEGES`, `SECURITY LABEL`, `CREATE TABLESPACE`, `ALTER SYSTEM`, `CREATE EVENT TRIGGER`,
 //! `CREATE FOREIGN TABLE`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `CREATE STATISTICS`,
-//! `CREATE LANGUAGE`, `CREATE ACCESS METHOD`, `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
+//! `CREATE ACCESS METHOD`, `CREATE TRANSFORM`, `IMPORT FOREIGN SCHEMA`,
 //! `CREATE USER MAPPING`, `CREATE AGGREGATE`, `CREATE CONVERSION`, `ALTER DEFAULT PRIVILEGES`,
 //! `SECURITY LABEL`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `LOAD`,
 //! `START`-less `DECLARE`...) become [`ExtraStatement::Unsupported`] so the binder reports 0A000
@@ -191,6 +191,13 @@ pub enum AlterDatabaseAction {
     Set { name: String, value: Option<Vec<String>>, reset: bool },
 }
 
+/// The action of a large-object statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LargeObjectAction {
+    Comment(Option<String>),
+    OwnerTo(Ident),
+}
+
 /// Statements parsed by `parser_extra`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -198,6 +205,8 @@ pub enum ExtraStatement {
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
     /// conversions, collations, extensions, COMMENT ON those): amendment pgarbor-sql-rewrite-rls-merge.
     Ext(crate::ext_stmt::ExtStmt),
+    /// `CREATE | ALTER | DROP | COMMENT ON` RULE.
+    Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
     /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`.
@@ -215,6 +224,9 @@ pub enum ExtraStatement {
     /// `None` when the argument list was omitted; argument modes and names are kept (the binder ignores
     /// them for identity).
     CommentRoutine { kind: RoutineKind, name: ObjectName, args: Option<Vec<OperateFunctionArg>>, comment: Option<String> },
+    /// `ALTER LARGE OBJECT oid OWNER TO role` / `COMMENT ON LARGE OBJECT oid IS ...`. `oid` is the
+    /// numeric constant as written.
+    LargeObject { oid: String, action: LargeObjectAction },
     /// `SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }` (`names` None = ALL).
     SetConstraints { names: Option<Vec<ObjectName>>, deferred: bool },
     /// `BEGIN` / `START TRANSACTION` / `SET TRANSACTION` / `SET SESSION CHARACTERISTICS AS TRANSACTION`

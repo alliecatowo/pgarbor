@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
+    ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -154,11 +154,23 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn locks(&self) -> Result<Vec<LockRow>> {
         self.se.services.locks()
     }
+    fn transaction_timestamp(&self) -> Option<i64> {
+        Some(self.se.txn_ts)
+    }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         self.se.services.prepared_statements()
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         self.se.services.cursors()
+    }
+    fn current_branch(&self) -> Result<Option<String>> {
+        self.se.services.current_branch()
+    }
+    fn branches(&self) -> Result<Vec<BranchRow>> {
+        self.se.services.branches()
+    }
+    fn branch_admin(&self, op: BranchOp) -> Result<()> {
+        self.se.services.branch_admin(op)
     }
     fn backend_pid(&self) -> i32 {
         self.se.services.backend_pid()

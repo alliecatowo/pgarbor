@@ -64,6 +64,11 @@ fn is_valid_date(d: i32) -> bool {
     (DATE_MIN_DAYS..DATE_END_DAYS).contains(&d)
 }
 
+/// The day after a finite date, or `None` past the last valid date.
+pub(crate) fn next_day(d: i32) -> Option<i32> {
+    d.checked_add(1).filter(|next| is_valid_date(*next))
+}
+
 /// PG `IS_VALID_JULIAN(y, m, d)` (the day does not take part in the check).
 fn is_valid_julian(year: i32, mon: i32) -> bool {
     (year > JULIAN_MINYEAR || (year == JULIAN_MINYEAR && mon >= JULIAN_MINMONTH))
