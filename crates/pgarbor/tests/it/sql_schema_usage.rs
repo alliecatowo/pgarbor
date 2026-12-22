@@ -272,3 +272,30 @@ fn creating_without_usage_works_only_for_a_plain_table() {
     let again = "CREATE OPERATOR s.#### (FUNCTION = int4pl, LEFTARG = int, RIGHTARG = int)";
     assert_eq!(error(&mut s, again), ("42723".into(), "operator #### already exists".into()));
 }
+
+#[test]
+fn select_from_a_view_needs_select_on_the_view_itself() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE r",
+        "CREATE TABLE b(a int, b int)",
+        "INSERT INTO b VALUES (1, 2)",
+        "CREATE VIEW v AS SELECT a, b FROM b",
+        "CREATE VIEW o AS SELECT a, b FROM v",
+        "GRANT ALL ON v TO r",
+        "REVOKE ALL ON v FROM r",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    let denied_v = ("42501".to_string(), "permission denied for view v".to_string());
+    assert_eq!(error(&mut s, "SELECT a FROM v"), denied_v);
+    execute(&mut s, "RESET ROLE; GRANT SELECT (a) ON v TO r; SET ROLE r");
+    assert_eq!(rows(&mut s, "SELECT a FROM v"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM v"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(error(&mut s, "SELECT b FROM v"), denied_v);
+    // A view read through another one is checked as the outer view's owner.
+    execute(&mut s, "RESET ROLE; GRANT SELECT ON o TO r; SET ROLE r");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM o"), vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
