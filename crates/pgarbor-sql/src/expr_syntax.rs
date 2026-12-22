@@ -14,11 +14,13 @@ use crate::syntax_error::token_problem;
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().map(|t| unquoted_word(&t.token)).collect();
+    // Matched once for all the checks: a scan per clause is quadratic in nested queries.
+    let partners = bracket_partners(&sig);
     let stops = [
-        keyword_call_arity(&sig, &words),
-        empty_distinct(&sig, &words),
+        keyword_call_arity(&sig, &words, &partners),
+        empty_distinct(&sig, &words, &partners),
         chained_comparison(&sig, &words),
-        mixed_array_levels(&sig, &words),
+        mixed_array_levels(&sig, &words, &partners),
     ];
     // Bison stops at the first offending token of the statement.
     match stops.into_iter().flatten().min() {
@@ -41,8 +43,7 @@ fn opens_keyword_call(sig: &[&TokenWithSpan], i: usize) -> bool {
 
 /// `COALESCE`, `GREATEST` and `LEAST` take a non-empty `expr_list`; `NULLIF` takes exactly two arguments.
 /// One pass over the statement, so that nested calls stay linear; the stop is the first one bison meets.
-fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
-    let partners = bracket_partners(sig);
+fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>]) -> Option<usize> {
     // For each open bracket: the `NULLIF` call it opens and the commas of its argument list so far.
     let mut levels: Vec<Option<(usize, usize)>> = Vec::new();
     for (i, t) in sig.iter().enumerate() {
@@ -68,7 +69,7 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
             _ => None,
         };
         if let Some((open, stop)) = wrong {
-            if !names_statement(sig, words, open) && !names_relation(sig, words, &partners, open) {
+            if !names_statement(sig, words, open) && !names_relation(sig, words, partners, open) {
                 return Some(stop);
             }
         }
@@ -179,14 +180,14 @@ fn in_from_list(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usi
 }
 
 /// `SELECT DISTINCT [ON (..)]` needs a target list (unlike a plain `SELECT`, whose list may be empty).
-fn empty_distinct(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
+fn empty_distinct(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>]) -> Option<usize> {
     for i in 1..sig.len() {
         if words[i] != "distinct" || words[i - 1] != "select" {
             continue;
         }
         let mut next = i + 1;
         if words.get(next).is_some_and(|w| w == "on") && matches!(sig.get(next + 1).map(|t| &t.token), Some(Token::LParen)) {
-            next = closing(sig, next + 1)? + 1;
+            next = partners[next + 1]? + 1;
         }
         let ends_list = match sig.get(next).map(|t| &t.token) {
             Some(Token::EOF | Token::RParen) => true,
@@ -199,24 +200,6 @@ fn empty_distinct(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
         };
         if ends_list {
             return Some(next);
-        }
-    }
-    None
-}
-
-/// Index of the bracket that closes the one at `open`.
-fn closing(sig: &[&TokenWithSpan], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, t) in sig.iter().enumerate().skip(open) {
-        match t.token {
-            Token::LParen | Token::LBracket => depth += 1,
-            Token::RParen | Token::RBracket => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
         }
     }
     None
@@ -282,23 +265,10 @@ fn chained_comparison(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
 
 /// `array_expr: '[' expr_list ']' | '[' array_expr_list ']'`: the elements of one bracket level of an
 /// `ARRAY[..]` constructor are either all nested lists or all expressions.
-fn mixed_array_levels(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize> {
-    let mut stack = Vec::new();
-    let mut closes = vec![None; sig.len()];
-    for (i, token) in sig.iter().enumerate() {
-        match token.token {
-            Token::LParen | Token::LBracket => stack.push(i),
-            Token::RParen | Token::RBracket => {
-                if let Some(open) = stack.pop() {
-                    closes[open] = Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
+fn mixed_array_levels(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>]) -> Option<usize> {
     (1..sig.len())
         .filter(|&i| words[i - 1] == "array" && matches!(sig[i].token, Token::LBracket))
-        .find_map(|open| mixed_array_level(sig, &closes, open))
+        .find_map(|open| mixed_array_level(sig, partners, open))
 }
 
 fn mixed_array_level(sig: &[&TokenWithSpan], closes: &[Option<usize>], open: usize) -> Option<usize> {
@@ -433,6 +403,19 @@ mod tests {
         stops_at("SELECT DISTINCT ON (a) FROM t", "FROM", 24);
         accepts("SELECT DISTINCT ON (a) * FROM t");
         accepts("SELECT FROM t");
+    }
+
+    #[test]
+    fn deep_distinct_on_precheck_matches_brackets_once() {
+        use sqlparser::{dialect::PostgreSqlDialect, tokenizer::Tokenizer};
+        // A scan for the closing bracket at every level takes minutes at this depth.
+        let depth = 100_000;
+        let sql = format!("{}1{}", "SELECT DISTINCT ON ((".repeat(depth), ")) 1".repeat(depth));
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql)
+            .tokenize_with_location().expect("tokenize");
+        let started = std::time::Instant::now();
+        assert!(super::check(&toks, &crate::source::SourceMap::new(&sql)).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
     }
 
     #[test]
