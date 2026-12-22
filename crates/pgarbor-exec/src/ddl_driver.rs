@@ -35,6 +35,17 @@ pub fn next_stamp(txn_id: u64) -> u64 {
     r ^ txn_id
 }
 
+/// [`run_ddl`] for a statement that may write rows of this database before shared ones: it takes both
+/// catalog locks before it writes anything, so a concurrent change can still restart it.
+pub fn run_shared_ddl<T>(
+    cx: &mut ExecContext,
+    f: impl FnOnce(&mut CatalogTxn) -> Result<T>,
+) -> Result<(T, DdlOutcome)> {
+    cx.txn.lock_ddl()?;
+    cx.txn.lock_shared_ddl()?;
+    run_ddl(cx, f)
+}
+
 /// Run one catalog statement (module docs).
 pub fn run_ddl<T>(
     cx: &mut ExecContext,
