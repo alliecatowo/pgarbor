@@ -264,6 +264,20 @@ fn alter_column_type_tree(
             "type of inherited column \"{column}\" must be changed in child tables too"
         )));
     }
+    // All direct parents contributing an inherited column must be changed by
+    // this recursion. A diamond within this tree is fine; an outside parent is not.
+    for child in below.iter().filter_map(|oid| snap.relation(*oid)) {
+        if let Some(col) = child.column_by_name(column) {
+            let changing_parents = child.inherits.iter()
+                .filter(|parent| **parent == table || below.contains(parent))
+                .count();
+            if usize::try_from(col.inh_count).unwrap_or_default() > changing_parents {
+                return Err(invalid_table_definition(format!(
+                    "cannot alter inherited column \"{column}\" of relation \"{}\"", child.name
+                )));
+            }
+        }
+    }
     // The bound USING expression reads rows in the parent's column layout.
     if *needs_rewrite && using.is_some() {
         if let Some(parent) = snap.relation(table) {
