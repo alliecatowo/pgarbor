@@ -584,6 +584,7 @@ pub struct BranchResetArgs {
 
 #[derive(Args, Debug)]
 pub struct BranchApplyArgs {
+    /// Branch whose changes are applied to the branch it was forked from.
     pub name: String,
     /// Check the changes against the parent and roll them back.
     #[arg(long)]

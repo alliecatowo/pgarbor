@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn applies_disjoint_changes_and_refuses_rows_changed_on_both_sides() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Database::open(dir.path().join("apply.pga"), OpenOptions::default()).expect("open");
+        let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).expect("create");
         let run = |branch: &str, sql: &str| {
             db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
         };
