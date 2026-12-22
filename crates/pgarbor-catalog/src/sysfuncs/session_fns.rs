@@ -334,7 +334,9 @@ fn table_at(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     };
     let role = ctx.env.current_user();
     let name = ctx.env.snapshot().role_name(role).unwrap_or("").to_string();
-    ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name })
+    let session_role = ctx.env.session_user();
+    let session_name = ctx.env.snapshot().role_name(session_role).unwrap_or("").to_string();
+    ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name, session_role, session_role_name: &session_name })
 }
 
 fn branch_record(b: BranchRow) -> Datum {

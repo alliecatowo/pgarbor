@@ -189,6 +189,9 @@ pub struct BranchTable<'a> {
     /// The reading role, on the session's own branch.
     pub role: Oid,
     pub role_name: &'a str,
+    /// The session authorization identity on the session's own branch.
+    pub session_role: Oid,
+    pub session_role_name: &'a str,
 }
 
 /// Session/engine services for virtual relations and catalog functions.

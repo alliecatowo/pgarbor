@@ -428,7 +428,11 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(env, e.ty.oid, *o)),
+        ExprKind::Const(Datum::Oid(o)) => {
+            if let Some(dep) = reg_constant_dependency(env, e.ty.oid, *o) {
+                push_dep(out, dep);
+            }
+        }
         ExprKind::SubLink(sl) => {
             for dep in sublink_dependencies(env, &sl.subquery, table)? {
                 push_dep(out, dep);

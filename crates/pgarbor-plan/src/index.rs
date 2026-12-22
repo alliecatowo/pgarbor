@@ -112,13 +112,18 @@ impl Cmp {
     }
 }
 
-/// One conjunct that can be used as an index condition on a column of the scanned relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyIdentity {
+    Column(i16),
+    Expression(usize),
+}
+
+/// One conjunct that can be used as an index condition on a key of the scanned relation.
 #[derive(Clone, Debug)]
 struct QualInfo {
     /// Position of the conjunct in the quals it was taken from.
     pos: usize,
-    /// Attribute number of the key column.
-    attnum: i16,
+    key: KeyIdentity,
     /// Type of the key column.
     key_ty: TypeId,
     operator: Oid,
@@ -160,9 +165,8 @@ pub(crate) fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
     cur
 }
 
-/// Recognizes a key of the index being matched: `(key id, type)`. A column key's id is its attribute
-/// number; expression key `i` has the id `-(i + 1)`.
-type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(i16, TypeId)> + 'a;
+/// Recognizes a key of the index being matched by column or expression position.
+type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(KeyIdentity, TypeId)> + 'a;
 
 /// `(attnum, type)` when `e` is a plain attribute of this scan (level 0, range-table index `rt`).
 fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
@@ -210,23 +214,23 @@ fn classify(
             let cmp = Cmp::from_op(&o.op.name)?;
             let l = &o.args[0];
             let r = &o.args[1];
-            if let Some((attnum, key_ty)) = key_of(l) {
+            if let Some((key, key_ty)) = key_of(l) {
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, attnum, key_ty, operator: o.op.op, cmp, value: r.clone() });
+                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp, value: r.clone() });
             }
-            if let Some((attnum, key_ty)) = key_of(r) {
+            if let Some((key, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, attnum, key_ty, operator: o.op.op, cmp: cmp.commute(), value: l.clone() });
+                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp: cmp.commute(), value: l.clone() });
             }
             None
         }
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
             pgarbor_types::catalog_data::builtin_operator(s.op.op)?;
-            let (attnum, key_ty) = key_of(&s.left)?;
+            let (key, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
                 ExprKind::Array(arr) => arr.elem_type,
@@ -237,7 +241,7 @@ fn classify(
             if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
-            Some(QualInfo { pos, attnum, key_ty, operator: s.op.op, cmp: Cmp::AnyEq, value: s.right.clone() })
+            Some(QualInfo { pos, key, key_ty, operator: s.op.op, cmp: Cmp::AnyEq, value: s.right.clone() })
         }
         _ => None,
     }
@@ -245,7 +249,7 @@ fn classify(
 
 /// All classifiable conjuncts of `quals`, keeping their positions.
 fn collect_infos(env: &CatalogEnv, quals: &[BoundExpr], rt: u32, allow_other_rels: bool) -> Vec<QualInfo> {
-    let column = |e: &BoundExpr| scan_column(e, rt);
+    let column = |e: &BoundExpr| scan_column(e, rt).map(|(attnum, ty)| (KeyIdentity::Column(attnum), ty));
     quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &column)).collect()
 }
 
@@ -379,7 +383,7 @@ fn build_match(
     allow_other_rels: bool,
 ) -> Option<IndexMatch> {
     let keys = &idx.key_columns()[..usable.exprs.len()];
-    let ids: Vec<i16> = keys.iter().zip(1i16..).map(|(k, n)| k.column.unwrap_or(-n)).collect();
+    let ids: Vec<KeyIdentity> = keys.iter().enumerate().map(|(i, k)| k.column.map_or(KeyIdentity::Expression(i), KeyIdentity::Column)).collect();
     let mut infos = column_infos.to_vec();
     for (expr, id) in usable.exprs.iter().zip(&ids) {
         let Some(expr) = expr else { continue };
@@ -392,10 +396,10 @@ fn build_match(
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for (&attnum, key) in ids.iter().zip(keys) {
+    for (&identity, key) in ids.iter().zip(keys) {
         let mut hit: Option<(usize, KeyEq)> = None;
         for q in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match q.cmp {
@@ -426,9 +430,9 @@ fn build_match(
 
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
-    if let Some(&attnum) = ids.get(eq.len()) {
+    if let Some(&identity) = ids.get(eq.len()) {
         for q in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match q.cmp {
@@ -626,7 +630,10 @@ fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i1
     collect_infos(env, quals, rt, false)
         .into_iter()
         .filter(|q| q.cmp == Cmp::Eq && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
-        .map(|q| (q.attnum, q.value))
+        .filter_map(|q| match q.key {
+            KeyIdentity::Column(attnum) => Some((attnum, q.value)),
+            KeyIdentity::Expression(_) => None,
+        })
         .collect()
 }
 
@@ -1013,6 +1020,12 @@ mod tests {
 
     fn col(attnum: i16, ty: TypeId) -> BoundExpr {
         BoundExpr::column(0, 1, attnum, ty)
+    }
+
+    #[test]
+    fn expression_key_identity_is_distinct_from_system_attributes() {
+        assert_ne!(KeyIdentity::Expression(0), KeyIdentity::Column(-1));
+        assert!(scan_column(&col(-1, TypeId::of(oids::TID)), 1).is_none());
     }
 
     fn int4(v: i32) -> BoundExpr {

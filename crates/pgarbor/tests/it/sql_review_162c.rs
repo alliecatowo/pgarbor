@@ -25,6 +25,10 @@ fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
     };
     assert!(notices(&mut s, "VACUUM (VERBOSE)").contains(&"vacuuming \"postgres.public.t\"".into()));
     assert!(notices(&mut s, "ANALYZE (VERBOSE)").contains(&"analyzing \"public.t\"".into()));
+    assert_eq!(notices(&mut s, "VACUUM (ANALYZE, VERBOSE) t"), vec![r#"vacuuming "postgres.public.t""#, r#"analyzing "public.t""#]);
+    let all = notices(&mut s, "VACUUM (ANALYZE, VERBOSE)");
+    assert!(all.contains(&r#"vacuuming "postgres.public.t""#.into()));
+    assert!(all.contains(&r#"analyzing "public.t""#.into()));
     assert_eq!(notices(&mut s, "VACUUM (VERBOSE) ONLY p"), vec!["VACUUM ONLY of partitioned table \"p\" has no effect"]);
     assert!(notices(&mut s, "VACUUM (VERBOSE, ONLY_DATABASE_STATS)").is_empty());
     execute(&mut s, "BEGIN");
@@ -68,4 +72,24 @@ fn regconstant_dependencies_require_existing_objects() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid=4000000000::oid"), vec![vec![Datum::Int8(0)]]);
     execute(&mut s, "CREATE TABLE t(a regtype DEFAULT '4000000000'::regtype)");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid=4000000000::oid"), vec![vec![Datum::Int8(0)]]);
+}
+
+#[test]
+fn nested_insert_casts_typmodded_array_result() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE test_array_type AS (f varchar(3)[])");
+    execute(&mut s, "CREATE TABLE t(c test_array_type)");
+    execute(&mut s, "INSERT INTO t(c.f[1]) VALUES ('abc')");
+    assert_eq!(rows(&mut s, "SELECT (c).f::text FROM t"), vec![vec![Datum::Text("{abc}".into())]]);
+    assert_eq!(s.simple_query("INSERT INTO t(c.f[1]) VALUES ('abcd')").expect_err("typmod violation").sqlstate.code(), "22001");
+}
+
+#[test]
+fn defaults_deduplicate_regclass_dependencies() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE seq");
+    execute(&mut s, "CREATE TABLE t(a bigint DEFAULT nextval('seq'::regclass) + nextval('seq'::regclass))");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid='seq'::regclass AND classid='pg_attrdef'::regclass"), vec![vec![Datum::Int8(1)]]);
 }

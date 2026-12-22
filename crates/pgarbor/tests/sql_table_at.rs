@@ -153,3 +153,23 @@ fn reads_the_relation_resolved_during_planning_even_with_other_role_defaults() {
     execute(&mut dev, "DROP TABLE public.t; CREATE TABLE public.t(x int); INSERT INTO public.t VALUES(9); GRANT SELECT ON public.t TO reader");
     assert_eq!(main.simple_query("EXECUTE q").expect_err("replaced relation").sqlstate.code(), "0A000");
 }
+
+#[test]
+fn branch_reader_preserves_session_and_current_roles() {
+    let (db, mut main) = setup();
+    execute(&mut main, "CREATE ROLE login_role LOGIN; CREATE ROLE effective_role; GRANT effective_role TO login_role");
+    execute(&mut main, "GRANT SELECT ON t TO effective_role; ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    execute(&mut main, "CREATE POLICY p ON t USING (session_user = 'login_role' AND current_user = 'effective_role' AND id = 2)");
+    execute(&mut main, "SELECT pgarbor_create_branch('roles')");
+    let mut caller = db.session("main", pgarbor::SessionOptions { user: "login_role".into(), ..Default::default() }).expect("login role");
+    execute(&mut caller, "SET ROLE effective_role");
+    assert_eq!(rows(&mut caller, "SELECT id FROM pgarbor_table_at('roles', 't')"), vec![vec![int(2)]]);
+    let mut dest = session(&db, "roles");
+    execute(&mut dest, "ALTER ROLE login_role SET role=effective_role");
+    execute(&mut dest, "CREATE POLICY login_policy ON t USING (session_user = 'login_role' AND current_user = 'login_role' AND id = 1)");
+    execute(&mut caller, "SET ROLE NONE");
+    assert_eq!(rows(&mut caller, "SELECT id FROM pgarbor_table_at('roles', 't')"), vec![vec![int(1)]]);
+    execute(&mut caller, "SET ROLE effective_role");
+    execute(&mut dest, "REVOKE effective_role FROM login_role");
+    assert_eq!(caller.simple_query("SELECT id FROM pgarbor_table_at('roles', 't')").expect_err("destination membership").sqlstate.code(), "42501");
+}

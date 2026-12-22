@@ -918,6 +918,7 @@ pub struct BoundCall {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceKind {
     Vacuum,
+    VacuumAnalyze,
     Analyze,
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
@@ -1094,7 +1095,7 @@ impl BoundStatement {
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Vacuum => "VACUUM",
+                MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze => "VACUUM",
                 MaintenanceKind::Analyze => "ANALYZE",
                 MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",

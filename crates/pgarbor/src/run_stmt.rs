@@ -232,7 +232,7 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze, .. } => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
             BoundStatement::Noop { tag, .. } if tag == "VACUUM" => self.prevent_in_transaction_block("VACUUM")?,
@@ -477,7 +477,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Vacuum => "VACUUM",
+        MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze => "VACUUM",
         MaintenanceKind::Analyze => "ANALYZE",
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",

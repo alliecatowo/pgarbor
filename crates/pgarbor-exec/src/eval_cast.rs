@@ -81,6 +81,10 @@ const MAX_DOMAIN_DEPTH: usize = 64;
 /// `Cast(c)`: NULL input -> NULL, otherwise the planned cast applied with the cast's own errors.
 pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let value = eval(ex, &c.arg, row)?;
+    cast_evaluated(ex, c, result_type, value)
+}
+
+fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: Datum) -> Result<Datum> {
     if value.is_null() && c.plan.user_functions().is_empty() {
         return Ok(Datum::Null);
     }
@@ -475,6 +479,10 @@ fn assign_nested(ex: &mut Executor, expr: &BoundExpr, row: &[Datum], old: Datum)
     match &expr.kind {
         ExprKind::FieldAssign(f) => assign_field(ex, f, row, old),
         ExprKind::SubscriptAssign(s) => assign_subscript(ex, s, row, old),
+        ExprKind::Cast(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            cast_evaluated(ex, c, expr.ty, value)
+        }
         ExprKind::CoerceToDomain(c) => {
             let value = assign_nested(ex, &c.arg, row, old)?;
             check_value_domains(ex, c.domain, &value)?;

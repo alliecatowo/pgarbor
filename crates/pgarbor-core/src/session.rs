@@ -12,7 +12,7 @@ use crate::sequence::SessionSequences;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -64,10 +64,25 @@ impl Interrupts {
     /// (and clears the flag, like PG's QueryCancelPending); deadline passed → 57014
     /// `canceling statement due to statement timeout` (disarms it).
     pub fn check(&self) -> Result<()> {
-        let parent = self.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
-        if let Some(parent) = parent {
-            parent.interrupts.check()?;
+        let mut parent = self.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+        if parent.is_some() {
+            let mut seen = HashSet::from([self as *const Interrupts]);
+            let mut ancestors = Vec::new();
+            while let Some(shared) = parent {
+                if !seen.insert(&shared.interrupts as *const Interrupts) {
+                    break;
+                }
+                parent = shared.interrupts.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+                ancestors.push(shared);
+            }
+            for ancestor in ancestors.iter().rev() {
+                ancestor.interrupts.check_local()?;
+            }
         }
+        self.check_local()
+    }
+
+    fn check_local(&self) -> Result<()> {
         if self.terminate.load(Ordering::SeqCst) {
             return Err(error::terminated_by_administrator());
         }
@@ -397,6 +412,20 @@ mod tests {
             }
         }
         assert_eq!(reg.all().len(), 2);
+    }
+
+    #[test]
+    fn interrupt_parent_cycles_check_each_session_once() {
+        let reg = SessionRegistry::new();
+        let a = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        a.interrupts.set_parent(&a);
+        assert!(a.interrupts.check().is_ok());
+        a.interrupts.set_parent(&b);
+        b.interrupts.set_parent(&a);
+        b.interrupts.request_cancel();
+        assert_eq!(a.interrupts.check().unwrap_err().sqlstate, SqlState::QUERY_CANCELED);
+        assert!(a.interrupts.check().is_ok());
     }
 
     #[test]

@@ -52,8 +52,9 @@ pub(crate) fn read(
     // The attachment validates the expected role OID against the catalog used to connect.
     let mut startup_gucs = settings;
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
-    let opts = SessionOptions { user: request.role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
-    let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.role)?;
+    startup_gucs.push(("role".to_string(), "none".to_string()));
+    let opts = SessionOptions { user: request.session_role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
+    let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.session_role)?;
     reader.handle.shared().interrupts.set_parent(caller);
     rows(&mut reader, &|| caller.interrupts.check(), request)
 }
@@ -62,6 +63,18 @@ fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request
     reader.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
     // Takes the transaction's snapshot, so the column check and the rows see one state.
     reader.simple_query("SELECT 1")?;
+    let env = reader.env.clone().ok_or_else(|| PgError::internal("no catalog on the branch reader"))?;
+    for (role, name) in [(request.session_role, request.session_role_name), (request.role, request.role_name)] {
+        if env.snapshot().role_by_name(name).is_none_or(|r| r.oid != role) {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("role \"{name}\" does not exist on branch \"{}\"", request.branch)));
+        }
+    }
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    if request.role == request.session_role {
+        reader.simple_query("SET LOCAL ROLE NONE")?;
+    } else {
+        reader.simple_query(&format!("SET LOCAL ROLE {}", quote(request.role_name)))?;
+    }
     let env = reader.env.clone().ok_or_else(|| PgError::internal("no catalog on the branch reader"))?;
     // Types were compared at planning; the column list below covers any change since.
     let rel = resolve_on_branch(&env, &env, request.branch, request.table)?;
@@ -76,7 +89,6 @@ fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request
         .namespace(rel.namespace)
         .map(|n| n.name.clone())
         .ok_or_else(|| PgError::internal("namespace of the relation not found"))?;
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let columns: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| quote(&c.name)).collect();
     reader.simple_query(&format!(
         "DECLARE pgarbor_table_at NO SCROLL CURSOR FOR SELECT {} FROM {}.{}",

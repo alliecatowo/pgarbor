@@ -938,9 +938,8 @@ pub fn bind_maintenance_options(
                     targets.push(oid);
                     if verbose {
                         let target = b.env.snapshot().relation(oid).ok_or_else(|| PgError::internal("maintenance relation disappeared"))?;
-                        let vacuum_notice = vacuum && target.kind != RelKind::PartitionedTable;
                         if maintenance_permitted(b.env, target)? {
-                            maintenance_notice(b, target, vacuum_notice);
+                            maintenance_phase_notices(b, target, vacuum, analyze);
                         }
                     }
                 }
@@ -962,16 +961,20 @@ pub fn bind_maintenance_options(
     if tables.is_empty() && verbose {
         let snap = b.env.snapshot();
         let mut eligible: Vec<_> = snap.user_relations()
-            .filter(|r| is_table_like(r.kind) && (!vacuum || r.kind != RelKind::PartitionedTable))
+            .filter(|r| is_table_like(r.kind) && (analyze || !vacuum || r.kind != RelKind::PartitionedTable))
             .collect();
         eligible.sort_unstable_by_key(|r| r.oid);
         for rel in eligible {
             if maintenance_permitted(b.env, rel)? {
-                maintenance_notice(b, rel, vacuum);
+                maintenance_phase_notices(b, rel, vacuum, analyze);
             }
         }
     }
-    let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
+    let kind = match (vacuum, analyze) {
+        (true, true) => MaintenanceKind::VacuumAnalyze,
+        (true, false) => MaintenanceKind::Vacuum,
+        (false, _) => MaintenanceKind::Analyze,
+    };
     Ok(BoundStatement::Maintenance { kind, targets })
 }
 
@@ -1000,6 +1003,15 @@ fn maintenance_permitted(env: &CatalogEnv, rel: &Relation) -> Result<bool> {
     }
     let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
     Ok(privilege_mask(&graph, user, rel.owner, &acl, acl_mode::MAINTAIN, false)? != 0)
+}
+
+fn maintenance_phase_notices(b: &mut Binder, rel: &Relation, vacuum: bool, analyze: bool) {
+    if vacuum && rel.kind != RelKind::PartitionedTable {
+        maintenance_notice(b, rel, true);
+    }
+    if analyze {
+        maintenance_notice(b, rel, false);
+    }
 }
 
 fn maintenance_notice(b: &mut Binder, rel: &Relation, vacuum: bool) {
