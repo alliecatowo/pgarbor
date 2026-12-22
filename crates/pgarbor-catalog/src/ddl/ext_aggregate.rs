@@ -637,6 +637,7 @@ impl<'a> CatalogTxn<'a> {
             config: Vec::new(),
             acl: existing.as_ref().and_then(|f| f.acl.clone()),
             depends_on: Vec::new(),
+            support: 0,
         };
         self.put(CatalogObject::Function(func))?;
         let def = AggregateDef {

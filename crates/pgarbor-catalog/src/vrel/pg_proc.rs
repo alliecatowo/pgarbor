@@ -9,7 +9,7 @@
 //! ## pg_proc
 //! Builtin `BuiltinProc` -> `oid`, `proname`, `pronamespace`, `proowner` 10, `prolang` = `lang`,
 //! `procost` (100.0 for SQL language, 1.0 otherwise: `BuiltinProc` carries no cost; documented gap),
-//! `prorows` (1000.0 when `retset`, else 0.0), `provariadic` = `variadic`, `prosupport` 0, `prokind`
+//! `prorows` (1000.0 when `retset`, else 0.0), `provariadic` = `variadic`, `prosupport` from `builtin::proc_support`, `prokind`
 //! = `ProcKind::as_char`, `prosecdef` false, `proleakproof` false (gap), `proisstrict` = `strict`,
 //! `proretset`, `provolatile` = `Volatility::as_char` ('i','s','v'), `proparallel` 's' (gap),
 //! `pronargs` = `nargs`, `pronargdefaults` = `ndefaults`, `prorettype` = `ret`, `proargtypes` =
@@ -49,7 +49,7 @@
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
-use crate::builtin::{self, relid, SystemRel};
+use crate::builtin::{self, proc_support, relid, SystemRel};
 use crate::model::{ArgMode, Function};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
@@ -341,7 +341,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("procost", d::float4(procost))
         .set("prorows", d::float4(prorows))
         .set("provariadic", d::oid(p.variadic))
-        .set("prosupport", d::oid(0))
+        .set("prosupport", d::oid(proc_support::builtin(p.oid)))
         .set("prokind", d::char_(p.kind.as_char() as u8))
         .set("prosecdef", d::bool_(false))
         .set("proleakproof", d::bool_(false))
@@ -399,7 +399,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function, snap: &CatalogSnapsho
         .set("procost", d::float4(f.cost))
         .set("prorows", d::float4(f.rows))
         .set("provariadic", d::oid(user_variadic_elem(f)))
-        .set("prosupport", d::oid(0))
+        .set("prosupport", d::oid(f.support))
         .set("prokind", d::char_(f.kind.to_types().as_char() as u8))
         .set("prosecdef", d::bool_(f.security_definer))
         .set("proleakproof", d::bool_(f.leakproof))
@@ -558,6 +558,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }
     }
 

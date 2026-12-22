@@ -119,6 +119,9 @@ pub struct Function {
     /// `procost` (default 100; 1 for C/internal) and `prorows` (1000 for SRFs, else 0).
     pub cost: f32,
     pub rows: f32,
+    /// `prosupport`: the planner support function (`SUPPORT name`), 0 none.
+    #[serde(default)]
+    pub support: Oid,
     /// `prosrc`: the body text (for `AS $$...$$`).
     pub body: String,
     /// `prosqlbody` (SQL-standard `BEGIN ATOMIC ... END` / `RETURN expr` bodies), deparsed text.

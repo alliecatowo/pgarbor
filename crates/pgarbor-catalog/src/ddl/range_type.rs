@@ -96,6 +96,7 @@ fn constructor(name: &str, ns: Oid, ret: Oid, symbol: &str, args: Vec<(ArgMode, 
         config: Vec::new(),
         acl: None,
         depends_on: Vec::new(),
+        support: 0,
     }
 }
 

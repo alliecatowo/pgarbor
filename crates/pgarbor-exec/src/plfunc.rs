@@ -135,6 +135,24 @@ pub fn call_user_function_shaped(
     call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args)
 }
 
+/// Call the language validator `validator`, a user function, for the new routine `func` (the end of PG
+/// `ProcedureCreate`): with the routine's own SET clauses in effect unless `check_function_bodies` is
+/// off, without an EXECUTE check, and with its result ignored.
+pub(crate) fn validate_function(cx: &mut ExecContext, validator: Oid, func: Oid) -> Result<()> {
+    let checker = lookup(cx, validator)?;
+    let routine = lookup(cx, func)?;
+    // An SQL function that returns void has the result NULL.
+    let null_is_void = checker.ret == pgarbor_types::oids::VOID && checker.language != pgarbor_catalog::builtin::LANG_SQL;
+    let ret = TypeId::of(checker.ret);
+    let oid_type = vec![TypeId::of(pgarbor_types::oids::OID)];
+    let call = |cx: &mut ExecContext| call_checked_function(cx, checker, vec![Datum::Oid(func)], oid_type, ret, false, false);
+    let out = if cx.se.env.check_function_bodies() { with_proconfig(cx, &routine, call)? } else { call(cx)? };
+    if out.into_scalar().is_null() && !null_is_void {
+        return Err(PgError::internal(format!("function {validator} returned NULL")));
+    }
+    Ok(())
+}
+
 /// Run a function after its EXECUTE privilege has been checked for the appropriate role.
 pub(crate) fn call_checked_function(
     cx: &mut ExecContext,

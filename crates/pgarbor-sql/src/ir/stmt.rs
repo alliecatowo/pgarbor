@@ -690,6 +690,9 @@ pub struct BoundCreateFunction {
     pub or_replace: bool,
     /// `SET` clauses in written order (amendment pgarbor-sql-routine-statements).
     pub config: Vec<ConfigChange>,
+    /// The user function that is the validator of the routine's language: called with the routine's OID
+    /// once the routine exists. Builtin validators have already run in the binder.
+    pub validator: Option<Oid>,
 }
 
 /// One `SET` / `RESET` clause of a routine. Applying it needs the session settings (current values,

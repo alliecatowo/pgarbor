@@ -1082,6 +1082,10 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         buf.push_str(" ROWS ");
         buf.push_str(&fmt_g(f.rows as f64));
     }
+    if f.support != 0 {
+        buf.push_str(" SUPPORT ");
+        buf.push_str(&function_name(env, f.support)?);
+    }
     if buf.len() != oldlen {
         buf.push('\n');
     }
@@ -1315,6 +1319,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }));
         data.insert(CatalogObject::Function(Function {
             oid: 50002,
@@ -1339,6 +1344,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
         }));
         let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
         let env = CatalogEnv::with_default_path(snap);
@@ -1446,6 +1452,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            support: 0,
             extensions: Vec::new(),
         }
     }

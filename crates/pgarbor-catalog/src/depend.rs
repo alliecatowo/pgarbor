@@ -392,9 +392,6 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
         return;
     }
-    if i.user_am != 0 {
-        push(out, me, ObjectAddress::new(ObjClass::AccessMethod, i.user_am), DepType::Normal);
-    }
     let mut has_column_ref = false;
     // Expression dependency: anything on the index's own table is Auto, the rest Normal.
     let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress, has: &mut bool| {
@@ -581,6 +578,9 @@ fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEn
         push(out, me, ObjectAddress::type_(f.ret), DepType::Normal);
     }
     push(out, me, ObjectAddress::new(ObjClass::Language, f.language), DepType::Normal);
+    if f.support != 0 {
+        push(out, me, ObjectAddress::proc(f.support), DepType::Normal);
+    }
     for d in &f.depends_on {
         push(out, me, *d, DepType::Normal);
     }
@@ -647,6 +647,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         }
         ExtObject::OpFamily(f) => {
             let me = ObjectAddress::new(ObjClass::OpFamily, f.oid);
+            push(out, me, ObjectAddress::new(ObjClass::AccessMethod, f.method), DepType::Auto);
             push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
             for m in &f.operators {
                 let dep = ObjectAddress::new(ObjClass::AmOp, m.oid);
