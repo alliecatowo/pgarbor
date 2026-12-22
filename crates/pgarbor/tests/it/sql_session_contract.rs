@@ -457,3 +457,18 @@ fn explain_generic_plan_keeps_parameters_in_the_plan() {
         out[0].result
     );
 }
+
+#[test]
+fn a_portal_runs_the_tree_parsed_at_parse_whatever_the_string_settings_are_by_then() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("BEGIN").expect("begin");
+    s.parse("set", r"SET application_name = 'x\'", &[]).expect("parse");
+    s.bind("p", "set", &[], &[], &[]).expect("bind");
+    s.simple_query("SET standard_conforming_strings = off").expect("turn off");
+    s.execute("p", 0).expect("execute");
+    match &s.simple_query("SHOW application_name").expect("show")[0].result {
+        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Text(r"x\".into())]]),
+        other => panic!("expected rows: {other:?}"),
+    }
+}

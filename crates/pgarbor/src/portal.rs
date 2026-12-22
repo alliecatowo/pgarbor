@@ -31,7 +31,7 @@
 //!
 //! ## Implementation notes (API-12)
 //! * Only `BoundStatement::Query` with a bind-time plan streams through `PlanStream`. Every other statement
-//!   (DML, DDL, session statements) is re-parsed from the portal text and run once through `run_statement`,
+//!   (DML, DDL, session statements) runs once from the tree parsed at Parse through `run_statement`,
 //!   so it gets the full statement pipeline (activity, snapshot, catalog retry, COPY channel). Its
 //!   result is buffered and served in `max_rows` chunks; DML therefore completes on the first Execute.
 //! * Completion follows PG `PortalRunSelect` (`pquery.c`): the portal is at its end only when a fetch
@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse_client;
+use pgarbor_sql::RawStatement;
 use pgarbor_types::io;
 use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
@@ -77,6 +77,8 @@ pub struct Portal {
     pub name: String,
     pub stmt_name: String,
     pub text: String,
+    /// The tree parsed at Parse, for a statement run whole; `None` for an empty query or a streamed one.
+    pub raw: Option<RawStatement>,
     pub statement: Option<BoundStatement>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
@@ -303,10 +305,16 @@ impl Session {
         let ncols = ps.columns.as_ref().map_or(0, |c| c.len());
         column_formats(ncols, &result_formats)?;
         let plan = self.plan_for(&ps, &params.values)?;
+        // Parse's tree is kept: the lexing settings may differ by the time of Execute.
+        let raw = match (&plan, &ps.bound) {
+            (Some(_), Some(BoundStatement::Query(_))) => None,
+            _ => ps.raw.clone(),
+        };
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
             text: ps.text.clone(),
+            raw,
             statement: ps.bound.clone(),
             plan,
             params,
@@ -548,30 +556,20 @@ impl Session {
         }
     }
 
-    /// Run a non-streamed statement once through the statement pipeline and buffer its rows. The
-    /// statement is re-parsed from the portal text (a portal keeps its text, not the parse tree).
+    /// Run a non-streamed statement once through the statement pipeline and buffer its rows.
     fn run_once(
         &mut self,
         portal: &Portal,
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
-        if parsed.is_empty() {
+        let Some(raw) = portal.raw.as_ref() else {
             return Ok((
                 PortalState::Done { tag: String::new() },
                 portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
             ));
-        }
-        if parsed.len() != 1 {
-            return Err(PgError::internal(format!(
-                "portal \"{}\" holds {} statements, expected one",
-                portal.name,
-                parsed.len()
-            )));
-        }
-        let raw = parsed.swap_remove(0);
-        let out: StatementOutput = self.run_statement(&raw, &portal.params)?;
+        };
+        let out: StatementOutput = self.run_statement(raw, &portal.params)?;
         notices.extend(out.notices);
         let param_status = out.param_status;
         match out.result {
