@@ -130,6 +130,10 @@ pub fn execute_with_channel(
         S::Vacuum(v) => crate::analyze::exec_vacuum(cx, v),
         S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
         S::Lock(l) => utility::exec_lock(cx, l),
+        S::SetConstraints(set) => {
+            crate::after::set_constraints(cx, set)?;
+            Ok(ExecResult::Command { tag: stmt.tag() })
+        }
         S::Policy(p) => crate::ddl_rewrite::exec_policy(cx, p),
         S::Rule(r) => crate::ddl_rewrite::exec_rule(cx, r),
         S::Rewritten(r) => crate::rewritten::execute(cx, r),

@@ -40,6 +40,7 @@ pub mod class_oid {
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
     pub const PG_STATISTIC_EXT: Oid = 3381;
+    pub const PG_TS_DICT: Oid = 3600;
     pub const PG_TRANSFORM: Oid = 3576;
 }
 
@@ -80,6 +81,7 @@ pub enum ObjClass {
     TsConfig,
     /// pg_statistic_ext (amendment pgarbor-catalog-statistics).
     Statistic,
+    TsDictionary,
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
 }
@@ -113,6 +115,7 @@ impl ObjClass {
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
             ObjClass::Statistic => PG_STATISTIC_EXT,
+            ObjClass::TsDictionary => PG_TS_DICT,
             ObjClass::Transform => PG_TRANSFORM,
         }
     }
@@ -145,6 +148,7 @@ impl ObjClass {
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
             PG_STATISTIC_EXT => ObjClass::Statistic,
+            PG_TS_DICT => ObjClass::TsDictionary,
             PG_TRANSFORM => ObjClass::Transform,
             _ => return None,
         })

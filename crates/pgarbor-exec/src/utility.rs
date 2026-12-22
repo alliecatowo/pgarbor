@@ -174,6 +174,9 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
 /// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The physical
 /// reorder itself stays a no-op.
 fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+    if let Some(&table) = targets.first() {
+        crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
+    }
     if let &[table, index] = targets {
         let changes: Vec<(Oid, bool)> = cx
             .se

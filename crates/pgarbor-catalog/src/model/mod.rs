@@ -48,4 +48,4 @@ pub use sequence::Sequence;
 pub use stats::{
     ColumnStats, DependencyItem, ExtendedStats, IndexStats, McvItem, NDistinctItem, RelationStats, StatSlot, StatisticExt,
 };
-pub use types::{EnumLabelDef, TypeDef, TypeObj};
+pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};

@@ -2,7 +2,7 @@
 //! CREATE/ALTER/DROP OPERATOR [FAMILY|CLASS], AGGREGATE, CAST, CONVERSION, COLLATION, EXTENSION and
 //! COMMENT ON for those object kinds. Names are kept as written (`Ident` with quote style) so the
 //! binder applies PG's case folding and truncation; positions are 1-based character positions.
-use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg};
+use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg, UserDefinedTypeRepresentation};
 
 /// A possibly schema-qualified operator name (`schema.===`).
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +151,10 @@ pub enum ExtStmt {
     AlterTsConfig { name: ObjectName, action: AlterAct },
     MapTsConfig { name: ObjectName, tokens: Vec<Ident>, action: TsMappingAst },
     DropTsConfig { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    CreateTsDictionary { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionaryOptions { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionary { name: ObjectName, action: AlterAct },
+    DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -178,6 +182,17 @@ pub enum ExtStmt {
     CreateCast { source: DataType, target: DataType, method: CastMethodAst, context: u8 },
     DropCast { if_exists: bool, source: DataType, target: DataType, cascade: bool },
 
+    /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
+    CreateLanguage {
+        or_replace: bool,
+        trusted: bool,
+        name: Ident,
+        handler: Option<ObjectName>,
+        inline: Option<ObjectName>,
+        validator: Option<ObjectName>,
+    },
+    AlterLanguage { name: Ident, action: AlterAct },
+    DropLanguages { if_exists: bool, names: Vec<Ident>, cascade: bool },
     CreateConversion { is_default: bool, name: ObjectName, for_encoding: String, to_encoding: String, func: ObjectName },
     AlterConversion { name: ObjectName, action: AlterAct },
     DropConversion { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
@@ -198,6 +213,38 @@ pub enum ExtStmt {
     /// checked for syntax only: PG looks for the label provider before it resolves the object, and
     /// a server without loadable modules never has one.
     SecurityLabel { provider: Option<Ident> },
+    CreateType { name: ObjectName, body: CreateTypeBody },
+    /// `ALTER TYPE name SET (option = value, ...)`.
+    AlterTypeSet { name: ObjectName, defs: Vec<DefElem> },
+    /// `ALTER TYPE name {ADD | DROP | ALTER} ATTRIBUTE ..., ...` on a composite type.
+    AlterTypeAttributes { name: ObjectName, actions: Vec<AttributeAction> },
+}
+
+/// What follows the name in CREATE TYPE.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CreateTypeBody {
+    /// Nothing: a shell type.
+    Shell,
+    /// `(option = value, ...)`.
+    Base(Vec<DefElem>),
+    /// `AS RANGE (option = value, ...)`.
+    Range(Vec<DefElem>),
+    /// `AS ENUM (...)` or `AS (attribute type, ...)`.
+    Listed(UserDefinedTypeRepresentation),
+}
+
+/// One `alter_type_cmd` with its CASCADE / RESTRICT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeAction {
+    pub kind: AttributeChange,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttributeChange {
+    Add { name: Ident, data_type: DataType, collation: Option<ObjectName> },
+    Drop { if_exists: bool, name: Ident },
+    AlterType { name: Ident, data_type: DataType, collation: Option<ObjectName> },
 }
 
 /// `stats_param` of CREATE STATISTICS.

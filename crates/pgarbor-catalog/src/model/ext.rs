@@ -214,6 +214,17 @@ pub struct TsConfig {
     pub mappings: std::collections::BTreeMap<i32, Vec<Oid>>,
 }
 
+/// A text-search dictionary: a template and its `dictinitoption` text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsDict {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub template: Oid,
+    pub options: Option<String>,
+}
+
 /// `pg_language` row. Languages made with CREATE LANGUAGE have their own OID; a builtin language
 /// that was renamed, re-owned or granted is stored as a full row under its builtin OID and replaces
 /// the compiled-in one (amendment `pgarbor-catalog-languages`).
@@ -257,6 +268,7 @@ pub enum ExtObject {
     TsConfig(TsConfig),
     /// CREATE STATISTICS (amendment pgarbor-catalog-statistics); collected data is in `RelationStats`.
     Statistic(super::stats::StatisticExt),
+    TsDict(TsDict),
     Language(Language),
     Transform(Transform),
 }
@@ -275,6 +287,7 @@ impl ExtObject {
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
             ExtObject::Statistic(s) => s.oid,
+            ExtObject::TsDict(d) => d.oid,
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
         }

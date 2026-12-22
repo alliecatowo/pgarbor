@@ -666,6 +666,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::Statistic => "statistics object",
+        ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
     }
 }
@@ -851,6 +852,17 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 identity: qual(&schema, &s.name)?,
                 name: Some(s.name.clone()),
                 names: vec![schema, s.name.clone()],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::TsDictionary => {
+            let Some(dict) = env.ts_dict_by_oid(addr.oid) else { return Ok(None) };
+            let schema = nsname(env, dict.namespace);
+            Ok(Some(Ident {
+                schema: Some(schema.clone()),
+                identity: qual(&schema, &dict.name)?,
+                name: Some(dict.name.clone()),
+                names: vec![schema, dict.name],
                 args: Vec::new(),
             }))
         }

@@ -33,8 +33,8 @@
 //! (`SpaceDiff.space` names via Debug; counts from the report; sample keys listed below the table with
 //! `-v`.) `truncated` -> note `difference limit reached; counts are lower bounds`. Exit 0 whether or
 //! not they differ (use `--json` + `identical` for scripts). Unknown branch -> exit 5.
-use pgarbor_branches::{BranchRef, CompareOptions, ResetTarget};
-use crate::cli::{BranchCompareArgs, BranchResetArgs};
+use pgarbor_branches::{BranchRef, CompareOptions, ResetTarget, SinceForkReport};
+use crate::cli::{BranchCompareArgs, BranchReleaseForkArgs, BranchResetArgs};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::{confirm, open, paths};
@@ -42,16 +42,19 @@ use crate::{confirm, open, paths};
 fn select_reset_target(args: &BranchResetArgs) -> Result<ResetTarget, CliError> {
     let selected = (if args.to_snapshot.is_some() { 1 } else { 0 })
         + (if args.to_branch.is_some() { 1 } else { 0 })
-        + (if args.to_parent { 1 } else { 0 });
+        + (if args.to_parent { 1 } else { 0 })
+        + (if args.to_fork { 1 } else { 0 });
     if selected != 1 {
         return Err(CliError::usage(
-            "specify exactly one of --to-snapshot, --to-branch, --to-parent",
+            "specify exactly one of --to-snapshot, --to-branch, --to-parent, --to-fork",
         ));
     }
     if let Some(label) = &args.to_snapshot {
         Ok(ResetTarget::Snapshot(label.clone()))
     } else if let Some(branch) = &args.to_branch {
         Ok(ResetTarget::Branch(BranchRef::name(branch.clone())))
+    } else if args.to_fork {
+        Ok(ResetTarget::ForkPoint)
     } else {
         Ok(ResetTarget::Parent)
     }
@@ -63,6 +66,7 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
         ResetTarget::Snapshot(label) => format!("snapshot \"{label}\""),
         ResetTarget::Branch(branch) => format!("branch \"{branch}\""),
         ResetTarget::Parent => "parent".to_string(),
+        ResetTarget::ForkPoint => "its fork point".to_string(),
     };
     confirm::require(
         ctx,
@@ -113,6 +117,23 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
 pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::read_only())?;
+    if args.since_fork {
+        let report = db
+            .engine()
+            .branches()
+            .compare_since_fork(
+                &BranchRef::name(args.a.clone()),
+                &BranchRef::name(args.b.clone()),
+                &CompareOptions {
+                    max_differences: args.max_differences,
+                    samples_per_space: args.samples,
+                    include_pages: false,
+                },
+            )
+            .map_err(CliError::from)?;
+        db.close().map_err(CliError::from)?;
+        return print_since_fork(ctx, &report);
+    }
     let report = db
         .engine()
         .branches()
@@ -189,6 +210,76 @@ pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
     Ok(Exit::OK)
 }
 
+fn print_since_fork(ctx: &mut Ctx, report: &SinceForkReport) -> CliResult<Exit> {
+    if ctx.json {
+        ctx.emit_json(report)?;
+        return Ok(Exit::OK);
+    }
+    ctx.out_line(&format!("changes since the fork of \"{}\" (commit {})", report.forked, report.fork_seq.0));
+    for side in [&report.a, &report.b] {
+        ctx.out_line(&format!("{} (commit {}):", side.branch.name, side.branch.head_seq.0));
+        if side.spaces.is_empty() {
+            ctx.out_line("no changes");
+            continue;
+        }
+        let mut table = crate::table::Table {
+            headers: vec!["SPACE".into(), "ADDED".into(), "REMOVED".into(), "CHANGED".into()],
+            right_align: vec![false, true, true, true],
+            ..crate::table::Table::default()
+        };
+        for diff in &side.spaces {
+            table.rows.push(vec![
+                Some(format!("{:?}", diff.space)),
+                Some(diff.added.to_string()),
+                Some(diff.removed.to_string()),
+                Some(diff.changed.to_string()),
+            ]);
+        }
+        for line in crate::table::render_aligned(&table, false)?.lines() {
+            ctx.out_line(line);
+        }
+        if ctx.verbose > 0 {
+            for diff in &side.spaces {
+                for sample in &diff.samples {
+                    ctx.out_line(&format!("{:?} {} {}", diff.space, sample.change, sample.key_hex));
+                }
+            }
+        }
+    }
+    let both: Vec<String> = report.both.iter().map(|(space, n)| format!("{space:?} {n}")).collect();
+    ctx.out_line(&format!(
+        "keys changed on both sides: {}",
+        if both.is_empty() { "none".to_string() } else { both.join(", ") }
+    ));
+    if report.truncated {
+        ctx.info("difference limit reached; counts are lower bounds");
+    }
+    Ok(Exit::OK)
+}
+
+pub fn release_fork(ctx: &mut Ctx, args: &BranchReleaseForkArgs) -> CliResult<Exit> {
+    confirm::require(
+        ctx,
+        args.yes,
+        &format!(
+            "release the fork point of branch \"{}\": it can no longer be compared with or reset to",
+            args.name
+        ),
+    )?;
+    let path = paths::resolve_db(None, args.db.db.as_deref())?;
+    let db = open::open_database(&path, &open::OpenSpec::existing())?;
+    let released = db.release_branch_fork(&args.name).map_err(CliError::from)?;
+    db.close().map_err(CliError::from)?;
+    if ctx.json {
+        ctx.emit_json(&serde_json::json!({ "branch": &args.name, "released": released }))?;
+    } else if released {
+        ctx.out_line(&format!("released the fork point of branch \"{}\"", args.name));
+    } else {
+        ctx.out_line(&format!("the fork point of branch \"{}\" was already released", args.name));
+    }
+    Ok(Exit::OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +290,7 @@ mod tests {
             to_snapshot: snapshot.map(str::to_string),
             to_branch: branch.map(str::to_string),
             to_parent: parent,
+            to_fork: false,
             recovery_snapshot: None,
             force: false,
             yes: true,
