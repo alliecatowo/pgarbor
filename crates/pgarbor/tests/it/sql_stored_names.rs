@@ -217,3 +217,31 @@ fn stored_text_keeps_its_text_search_objects() {
         assert!(format!("{e:?}").contains("because other objects depend on it"), "{sql}: {e:?}");
     }
 }
+
+#[test]
+fn text_search_names_in_stored_text_keep_the_object_they_meant() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE SCHEMA mine",
+        "CREATE VIEW v AS SELECT to_tsvector('simple', 'the cats')::text AS doc,
+           ts_lexize('simple', 'The')::text AS lex",
+        "CREATE TEXT SEARCH DICTIONARY mine.simple (TEMPLATE = pg_catalog.simple, STOPWORDS = english)",
+        "CREATE TEXT SEARCH CONFIGURATION mine.simple (COPY = pg_catalog.english)",
+        "SET search_path = mine, pg_catalog",
+    ]);
+    // The view recorded the built-in objects, so the user's objects of the same names do not take them.
+    assert_rows(&mut s, "SELECT * FROM public.v", "VALUES ('''cats'':2 ''the'':1', '{the}')");
+
+    // A definition stored without those dependencies means what the session's path says, in its order.
+    let main = db.engine().branches().get(&pgarbor_branches::BranchRef::Name("main".into())).expect("branch");
+    let head = db.engine().branch_head(&main.id, 5).expect("head");
+    let snap = pgarbor_catalog::CatalogSnapshot::load(&head.tree).expect("read committed catalog");
+    let mine = snap.namespace_by_name("mine").expect("schema").oid;
+    let mut path = pgarbor_catalog::ResolvedSearchPath::builtin_default();
+    path.effective = vec![mine, pgarbor_catalog::builtin::PG_CATALOG_NAMESPACE];
+    let env = pgarbor_catalog::CatalogEnv::with_resolved(snap, path, 10).for_stored_text("'simple'", &[]);
+    let name = pgarbor_catalog::ddl::ext_spec::QName { schema: None, name: "simple".into() };
+    assert_eq!(env.lookup_ts_config(&name).unwrap().expect("configuration").namespace, mine);
+    assert_eq!(env.lookup_ts_dict(&name).unwrap().expect("dictionary").namespace, mine);
+}
