@@ -660,7 +660,8 @@ fn oper_argtypes(cx: &mut Cx<'_>) -> Result<(OperArg, OperArg)> {
     let left = oper_arg(cx)?;
     if !cx.token(&Token::Comma) {
         let t = cx.peek();
-        if matches!(t.token, Token::RParen) {
+        // A lone `(NONE)` is read as the start of `NONE, type`, so it fails at the `)`.
+        if matches!(t.token, Token::RParen) && left.is_some() {
             return Err(diag::syntax("missing argument", cx.src.pos_of_span(t.span.clone()))
                 .with_hint("Use NONE to denote the missing argument of a unary operator."));
         }

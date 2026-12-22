@@ -246,7 +246,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         table: TableRef {
                             check_as: entry.access.check_as,
                             select_cols: entry.access.select_cols.clone(),
-                            reads: entry.access.select || !entry.access.select_cols.is_empty(),
+                            select_acl: (entry.access.select || !entry.access.select_cols.is_empty()).then_some(*oid),
                             oid: *oid,
                             schema: schema.clone(),
                             name: name.clone(),
@@ -284,7 +284,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 table: TableRef {
                     check_as: entry.access.check_as,
                             select_cols: entry.access.select_cols.clone(),
-                            reads: entry.access.select || !entry.access.select_cols.is_empty(),
+                            select_acl: (entry.access.select || !entry.access.select_cols.is_empty()).then_some(*oid),
                     oid: *oid,
                     schema: schema.clone(),
                     name: name.clone(),

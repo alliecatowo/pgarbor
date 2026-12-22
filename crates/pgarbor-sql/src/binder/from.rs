@@ -378,6 +378,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                     cte_index: cr.cte_index,
                     levels_up: cr.levels_up,
                     recursive_self: cr.recursive_self,
+                    collations: cr.collations,
                 },
                 alias: alias_name.clone().unwrap_or_else(|| qn.name.clone()),
                 columns: range_columns(&cr.columns),

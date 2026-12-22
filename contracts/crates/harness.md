@@ -139,7 +139,8 @@ Row order:
 - otherwise a multiset comparison that keeps duplicates.
 
 Normalizers live in `compare.normalize.REGISTRY` and must be idempotent and documented with a
-justification. `user_oids` is the only default: a bijective canonical renumbering of descriptor
+justification. `user_oids` and `volatile_identifiers` are the defaults (amendment harness-06-volatile-identifiers).
+`user_oids` is a bijective canonical renumbering of descriptor
 OIDs ≥ 16384 per transcript. OID-typed row data stays exact until a separately reviewed
 allocated-object provenance schema exists (amendment harness-03-verifier-integrity). The opt-ins are `timestamps`, `uuids`, `pids`, `xids`, `lsns` and
 `explain_numbers`. SQLSTATE, NULL-ness, built-in type OIDs, transaction status and row

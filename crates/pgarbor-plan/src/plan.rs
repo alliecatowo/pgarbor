@@ -326,9 +326,10 @@ pub struct TableRef {
     pub check_as: Option<Oid>,
     /// Attnums the statement reads, for the column privileges of built-in catalogs.
     pub select_cols: Vec<i16>,
-    /// The statement reads the relation, so the scan needs SELECT (false for a DML target whose
-    /// columns are never referenced).
-    pub reads: bool,
+    /// The relation whose ACL the scan checks `SELECT` on, for `select_cols` (empty: any one column
+    /// will do). `None`: the statement does not read the relation. An inheritance child names its
+    /// parent here.
+    pub select_acl: Option<pgarbor_common::Oid>,
 }
 
 /// `Result`: evaluates `exprs` once (over no input row; `OuterRef`/`Param` allowed). If

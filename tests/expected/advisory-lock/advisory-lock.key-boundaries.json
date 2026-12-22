@@ -132,23 +132,23 @@
             "rows": [
               [
                 "advisory",
-                "U1",
-                "U2",
+                "2147483647",
+                "2147483648",
                 "2",
                 "ExclusiveLock",
                 "t"
               ],
               [
                 "advisory",
-                "U1",
-                "U3",
+                "2147483647",
+                "4294967295",
                 "1",
                 "ExclusiveLock",
                 "t"
               ],
               [
                 "advisory",
-                "U2",
+                "2147483648",
                 "0",
                 "1",
                 "ExclusiveLock",

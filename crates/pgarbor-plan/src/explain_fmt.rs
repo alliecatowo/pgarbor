@@ -1028,7 +1028,7 @@ mod tests {
         let table = TableRef {
             check_as: None,
             select_cols: Vec::new(),
-            reads: true,
+            select_acl: None,
             oid: 0,
             schema: "public".to_string(),
             name: "t".to_string(),

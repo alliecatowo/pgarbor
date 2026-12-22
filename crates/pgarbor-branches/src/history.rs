@@ -402,6 +402,61 @@ mod tests {
         assert_eq!(after.parent, Some(id));
     }
 
+    /// Root of the retained fork point and the branch it came from.
+    fn fork_of(rec: &BranchRecord) -> Option<(BranchId, PageId)> {
+        let fork = rec.fork.as_ref()?;
+        fork.database_root(crate::record::POSTGRES_DATABASE_OID).map(|root| (fork.source, root))
+    }
+
+    #[test]
+    fn first_commit_to_an_older_branch_records_its_fork_point() {
+        let (mut kv, main) = setup();
+        let feat = BranchId([7; 16]);
+        // As an older version left it: a parent, but no fork point.
+        let old = BranchRecord::new_active(feat, "feat", Some(main), PageId(10), CommitSeq(2), 1_002);
+        directory::store_record(&mut kv, &old).unwrap();
+        directory::store_name(&mut kv, "feat", &feat).unwrap();
+        assert_eq!(fork_of(&load(&kv, &feat)), None);
+
+        ops::advance_head(&mut kv, &ctx(3), &feat, 1, 5, PageId(20)).unwrap();
+        let after = load(&kv, &feat);
+        assert_eq!(after.data_root, PageId(20));
+        assert_eq!(fork_of(&after), Some((main, PageId(10))));
+        assert_eq!(after.fork.as_ref().map(|f| f.seq), Some(CommitSeq(2)));
+        // Later commits leave it alone, and the parent never gets one.
+        ops::advance_head(&mut kv, &ctx(4), &feat, 1, 5, PageId(21)).unwrap();
+        assert_eq!(load(&kv, &feat).fork, after.fork);
+        set_main_root(&mut kv, &main, 5, 30);
+        assert_eq!(load(&kv, &main).fork, None);
+    }
+
+    #[test]
+    fn reset_to_an_inherited_snapshot_forks_from_it() {
+        let (mut kv, main) = setup();
+        create_snapshot(&mut kv, &ctx(2), &main_ref(), "release").unwrap();
+        set_main_root(&mut kv, &main, 3, 20);
+        let opts = CreateOptions { copy_snapshots: true, ..CreateOptions::default() };
+        let feat = ops::create(&mut kv, &ctx(4), "feat", &CreateSource::branch("main"), &opts).unwrap();
+        assert_eq!(fork_of(&feat), Some((main, PageId(20))));
+        let name = BranchRef::name("feat");
+        create_snapshot(&mut kv, &ctx(5), &name, "own").unwrap();
+        ops::advance_head(&mut kv, &ctx(6), &feat.id, 1, 5, PageId(25)).unwrap();
+
+        // The inherited snapshot is main's state, so none of it counts as a change made by `feat`.
+        let to = |label: &str| ResetTarget::Snapshot(label.into());
+        reset(&mut kv, &ctx(7), &name, &to("release"), &ResetOptions::default()).unwrap();
+        let after = load(&kv, &feat.id);
+        assert_eq!(after.data_root, PageId(10));
+        assert_eq!(fork_of(&after), Some((main, PageId(10))));
+        assert_eq!(after.fork.map(|f| f.seq), Some(CommitSeq(7)));
+
+        // The branch's own snapshot brings back the fork point it was taken under.
+        reset(&mut kv, &ctx(8), &name, &to("own"), &ResetOptions::default()).unwrap();
+        let after = load(&kv, &feat.id);
+        assert_eq!(fork_of(&after), Some((main, PageId(20))));
+        assert_eq!(after.fork.map(|f| f.seq), Some(CommitSeq(4)));
+    }
+
     #[test]
     fn reset_to_parent_errors() {
         let (mut kv, id) = setup();

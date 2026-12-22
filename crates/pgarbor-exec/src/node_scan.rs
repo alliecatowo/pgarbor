@@ -7,8 +7,8 @@
 //! it yield again (re-evaluating, parameters may differ).
 //!
 //! ## SeqScan
-//! * Open: `perm::require_scan_select(&b.cx.se, &table)` (also for
-//!   IndexScan), then `b.table_desc(table.oid)`. On the first `next` of each scan take `lock_relation(table.oid,
+//! * Open: `perm::require_relation_privilege(&b.cx.se, oid, ..)` as `perm::require_scan_select` (also for
+//!   IndexScan): the columns the statement references, not the ones decoded, then `b.table_desc(table.oid)`. On the first `next` of each scan take `lock_relation(table.oid,
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
 //!   `needed` mask (`false` entries stay `Null`). Output row = table row (`ncols` slots; dropped

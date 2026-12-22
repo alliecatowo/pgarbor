@@ -77,6 +77,8 @@ pub struct CteEntry {
     /// Output columns once analyzed (after the column alias list); empty while the body is being
     /// analyzed for a not-yet-typed recursive reference (then `recursive_columns` is used).
     pub columns: Vec<OutputColumn>,
+    /// Collation of each column (0: none known).
+    pub collations: Vec<pgarbor_common::Oid>,
     /// Index in the owning query's `BoundQuery::ctes` / `BoundInsert::ctes`.
     pub index: u32,
     pub recursive: bool,
@@ -113,6 +115,7 @@ pub struct CteRef {
     pub levels_up: u32,
     pub recursive_self: bool,
     pub columns: Vec<OutputColumn>,
+    pub collations: Vec<pgarbor_common::Oid>,
 }
 
 /// `CteEntry::index` of a RECURSIVE WITH item that has not been analyzed yet.
@@ -276,6 +279,7 @@ fn pending_entry(name: &str) -> CteEntry {
     CteEntry {
         name: name.to_string(),
         columns: Vec::new(),
+        collations: Vec::new(),
         index: PENDING,
         recursive: false,
         in_progress: false,
@@ -579,6 +583,7 @@ fn analyze_dml(
     let entry = CteEntry {
         name: name.to_string(),
         columns: columns.clone(),
+        collations: Vec::new(),
         index: i as u32,
         recursive: false,
         in_progress: false,
@@ -602,6 +607,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
     let entry = CteEntry {
         name: name.to_string(),
         columns: columns.clone(),
+        collations: super::order::output_collations(b, &bq),
         index: i as u32,
         recursive,
         in_progress: false,
@@ -930,6 +936,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
             levels_up,
             recursive_self: true,
             columns: en.columns.clone(),
+            collations: en.collations.clone(),
         }));
     }
     let en = &mut b.cte_frames[f].entries[e];
@@ -943,6 +950,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
         levels_up,
         recursive_self: false,
         columns: en.columns.clone(),
+            collations: en.collations.clone(),
     }))
 }
 
@@ -1140,7 +1148,7 @@ mod tests {
 
     #[test]
     fn range_kind_variant_is_matchable() {
-        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true };
+        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true, collations: Vec::new() };
         assert!(matches!(k, RangeKind::Cte { recursive_self: true, .. }));
     }
 }

@@ -21,7 +21,26 @@ pgarbor branch compare main feature --db dev.pga
 pgarbor branch diff feature --db dev.pga
 ```
 
-`compare` reports which relations and pages differ. There is no branch merge command.
+`compare` reports which relations and pages differ.
+
+## Apply a branch to its parent
+
+```sh
+pgarbor branch apply feature --dry-run --db dev.pga
+pgarbor branch apply feature --db dev.pga
+```
+
+`branch apply` carries the rows and sequence values a branch changed since its fork point to the branch it
+was forked from, in one transaction. If anything conflicts, it lists every conflict and writes nothing.
+These are conflicts:
+
+- the same row, by primary key, changed on both sides
+- a schema change on the branch: apply it to the parent yourself
+- row changes in a table that has no primary key, that the parent redefined, or that has triggers or rules on
+  the parent
+
+A constraint that the combined rows would violate is reported as an error, and nothing is written either.
+The fork point does not move, so a branch can be applied once; fork a new branch to continue.
 
 ## Snapshots and reset
 

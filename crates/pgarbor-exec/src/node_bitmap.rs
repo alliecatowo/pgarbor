@@ -16,7 +16,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
-use crate::node_scan::{assign_cast, lock_scan_relation, needed_attnums, needed_mask, require_scannable};
+use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable};
 use crate::perm;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Row, RowSource};

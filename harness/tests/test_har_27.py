@@ -85,7 +85,7 @@ def test_mutant_names_match_contract():
         "ignore_type_oids", "ignore_nulls", "always_multiset", "ignore_sqlstate",
         "ignore_command_tags",
     }
-    assert len(mutants.EXPECTED_OUTCOME) == 19
+    assert len(mutants.EXPECTED_OUTCOME) == 20
     assert mutants.EXPECTED_OUTCOME["reorder_unordered"] is Outcome.PASS
 
 
