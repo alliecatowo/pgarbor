@@ -78,9 +78,21 @@ pub(crate) fn unsupported_trigger(feature: &'static str) -> pgarbor_common::PgEr
 /// snapshot (`retry` is that catalog_retry error, raised before any write). PG checked the name
 /// against its snapshot before waiting, so when the name is now committed the clash is the
 /// `pg_namespace` unique index (23505). Otherwise the session re-runs the statement as usual.
-fn schema_lost_wait(cx: &ExecContext, name: &str, retry: PgError) -> PgError {
-    if cx.se.env.snapshot().namespace_by_name(name).is_some() {
+fn schema_lost_wait(cx: &ExecContext, name: &str, owner: Oid, retry: PgError) -> PgError {
+    let env = &cx.se.env;
+    if env.snapshot().namespace_by_name(name).is_some() {
         return retry;
+    }
+    // PG fails these before it can collide on the name.
+    let checks = pgarbor_catalog::ddl::schema::check_new_schema(
+        env.snapshot(),
+        env.database(),
+        env.current_user(),
+        owner,
+        name,
+    );
+    if let Err(e) = checks {
+        return e;
     }
     let latest = LatestCatalog { txn: &*cx.txn };
     match pgarbor_catalog::persist::load_data(&latest) {
@@ -101,7 +113,7 @@ pub fn exec_create_schema(
 ) -> Result<ExecResult> {
     let created = match ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists)) {
         Ok(done) => done,
-        Err(e) if is_catalog_retry(&e) => return Err(schema_lost_wait(cx, name, e)),
+        Err(e) if is_catalog_retry(&e) => return Err(schema_lost_wait(cx, name, owner, e)),
         Err(e) => return Err(e),
     };
     if !elements.is_empty() {
