@@ -48,7 +48,7 @@ fn keyword_call_arity(sig: &[&TokenWithSpan], words: &[String]) -> Option<usize>
         }
         // Looked at only for a list that would be refused, so that nested calls stay linear.
         if let Some(stop) = wrong_arity(sig, name, open) {
-            if !names_relation(sig, words, open) {
+            if !names_statement(sig, words, open) && !names_relation(sig, words, open) {
                 return Some(stop);
             }
         }
@@ -85,6 +85,15 @@ fn wrong_arity(sig: &[&TokenWithSpan], name: &str, open: usize) -> Option<usize>
         }
     }
     None
+}
+
+/// Is the word before the `(` at `open` a prepared statement's name, in `PREPARE name (types) AS ..` or
+/// `EXPLAIN .. EXECUTE name (params)`? An empty list is a syntax error in both.
+fn names_statement(sig: &[&TokenWithSpan], words: &[String], open: usize) -> bool {
+    if matches!(sig.get(open + 1).map(|t| &t.token), Some(Token::RParen)) {
+        return false;
+    }
+    (open == 2 && words[0] == "prepare") || (open >= 2 && words[0] == "explain" && words[open - 2] == "execute")
 }
 
 /// Is the word before the `(` at `open` the name of a CTE, table or alias that has a column list,
