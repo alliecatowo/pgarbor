@@ -611,6 +611,15 @@ impl Rewriter<'_> {
         array.push(synth(Token::RParen, name));
         let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
         pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
+        // Rows that are arrays or composites cannot be collected into one SQL array, so the
+        // binder aggregates those directly.
+        let mut agg = vec![synth(Token::LParen, name), keyword("SELECT", name), keyword("json_agg_strict", name)];
+        agg.extend([synth(Token::LParen, name), keyword("q", name), synth(Token::Period, name), keyword("a", name)]);
+        agg.extend([synth(Token::RParen, name), keyword("FROM", name), synth(Token::LParen, name)]);
+        agg.extend_from_slice(query);
+        agg.extend([synth(Token::RParen, name), keyword("AS", name), keyword("q", name)]);
+        agg.extend([synth(Token::LParen, name), keyword("a", name), synth(Token::RParen, name), synth(Token::RParen, name)]);
+        pairs.push(("agg", self.expr_arg(&mut args, &agg, name)?));
         if c.eat("RETURNING") {
             let ty = c.until(|c| c.is(0, "FORMAT") && c.is(1, "JSON"));
             pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
