@@ -116,6 +116,7 @@ impl Kind {
 
 /// [`classify`], knowing the field types of an anonymous record when its typmod names them.
 fn classify_type(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
+    anon_record::check_shape(ty)?;
     match anon_record::field_types(ty) {
         Some(fields) => Ok(Kind::Anonymous(fields)),
         None => classify(env, ty.oid),
@@ -209,6 +210,21 @@ fn infer_kind(env: &dyn TypeEnv, d: &Datum) -> Result<Kind> {
         Datum::Char(_) => Kind::Char,
         Datum::Record(_) => Kind::Record,
     })
+}
+
+/// SQL type name suggested by a runtime value, for records whose column types are not declared.
+fn value_type_name(d: &Datum) -> &'static str {
+    match d {
+        Datum::Int2(_) => "smallint",
+        Datum::Int4(_) => "integer",
+        Datum::Int8(_) => "bigint",
+        Datum::Float4(_) => "real",
+        Datum::Float8(_) => "double precision",
+        Datum::Numeric(_) => "numeric",
+        Datum::Text(_) => "text",
+        Datum::Bool(_) => "boolean",
+        _ => d.variant_name(),
+    }
 }
 
 fn json_err(eq: bool) -> PgError {
@@ -405,9 +421,20 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             "cannot compare record types with different numbers of columns",
         ));
     }
-    for (a, b) in x.iter().zip(y.iter()) {
+    for (i, (a, b)) in x.iter().zip(y.iter()).enumerate() {
         if a.is_null() && b.is_null() {
             continue;
+        }
+        if !a.is_null() && !b.is_null() && std::mem::discriminant(a) != std::mem::discriminant(b) {
+            return Err(PgError::new(
+                SqlState::DATATYPE_MISMATCH,
+                format!(
+                    "cannot compare dissimilar column types {} and {} at record column {}",
+                    value_type_name(a),
+                    value_type_name(b),
+                    i + 1
+                ),
+            ));
         }
         let k = infer_kind(env, if a.is_null() { b } else { a })?;
         let o = cmp_nullable(env, &k, a, b, eq)?;

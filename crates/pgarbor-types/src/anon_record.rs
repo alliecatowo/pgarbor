@@ -12,6 +12,10 @@ use crate::{oids, TypeId};
 // Count both descriptors and fields so wide rows cannot bypass the memory bound.
 const MAX_SHAPE_ENTRIES: usize = 1 << 20;
 
+/// Typmod of a row whose shape found no room. Binding such a row still works, while anything that
+/// needs its column types fails ([`check_shape`]) instead of comparing it some other way.
+const OVERFLOW_TYPMOD: i32 = i32::MAX;
+
 #[derive(Default)]
 struct Shapes {
     ids: HashMap<Arc<[TypeId]>, i32>,
@@ -24,8 +28,8 @@ static SHAPES: LazyLock<RwLock<Shapes>> = LazyLock::new(Default::default);
 /// Intern resolved field types. Field typmods do not affect comparison, except the typmod of a
 /// nested record, which identifies its descriptor.
 ///
-/// The result is the shapeless [`TypeId::RECORD`] when a field is still `unknown` or the registry is
-/// full, so binding a row never fails for lack of room: only using such a row as a key does.
+/// The result is the shapeless [`TypeId::RECORD`] when a field is still `unknown`. A full registry
+/// gives a marked record type that [`check_shape`] rejects.
 pub fn record_type(fields: impl IntoIterator<Item = TypeId>) -> Result<TypeId> {
     let fields: Arc<[TypeId]> = fields
         .into_iter()
@@ -44,6 +48,10 @@ pub fn record_type(fields: impl IntoIterator<Item = TypeId>) -> Result<TypeId> {
 
 impl Shapes {
     fn intern(&mut self, fields: Arc<[TypeId]>) -> Result<TypeId> {
+        let overflow = TypeId::new(oids::RECORD, OVERFLOW_TYPMOD);
+        if fields.contains(&overflow) {
+            return Ok(overflow);
+        }
         // Only already registered descriptors may be nested. Otherwise an unrecognized
         // typmod could become a forward reference or a cycle after another insertion.
         if fields.iter().any(|ty| {
@@ -56,7 +64,7 @@ impl Shapes {
         }
         let remaining = MAX_SHAPE_ENTRIES - self.entries;
         if fields.len() >= remaining {
-            return Ok(TypeId::RECORD);
+            return Ok(overflow);
         }
         let typmod = self.fields.len() as i32;
         self.entries += fields.len() + 1;
@@ -72,6 +80,15 @@ pub fn field_types(ty: TypeId) -> Option<Arc<[TypeId]>> {
         return None;
     }
     SHAPES.read().ok()?.fields.get(ty.typmod as usize).cloned()
+}
+
+/// 54000 for a record type whose shape could not be registered: its values must not be compared or
+/// keyed as if their column types had never been declared.
+pub fn check_shape(ty: TypeId) -> Result<()> {
+    if ty.oid == oids::RECORD && ty.typmod == OVERFLOW_TYPMOD {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct record types"));
+    }
+    Ok(())
 }
 
 /// Whether values of `ty` can be turned into key bytes: a record, and every record nested in it,
@@ -123,7 +140,11 @@ mod tests {
         let mut shapes = Shapes { entries: MAX_SHAPE_ENTRIES - 2, ..Shapes::default() };
         let fields: Arc<[TypeId]> = vec![TypeId::INT4].into();
         let known = shapes.intern(fields.clone()).unwrap();
-        assert_eq!(shapes.intern(vec![TypeId::INT8].into()).unwrap(), TypeId::RECORD);
+        let overflow = shapes.intern(vec![TypeId::INT8].into()).unwrap();
+        assert_eq!(check_shape(overflow).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+        // A row nesting it is equally unusable, not an internal error.
+        assert_eq!(shapes.intern(vec![overflow].into()).unwrap(), overflow);
         assert_eq!(shapes.intern(fields).unwrap(), known);
+        assert!(check_shape(known).is_ok() && check_shape(TypeId::RECORD).is_ok());
     }
 }

@@ -216,3 +216,70 @@ fn record_typmods_are_not_exported() {
     }
     assert!(s.simple_query("CREATE VIEW w AS SELECT row(1,2) AS r").is_err());
 }
+
+/// When only one operand has declared column types, both are compared by their values, so the
+/// result does not depend on the order of the operands.
+#[test]
+fn shaped_and_opaque_records_compare_symmetrically() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION h(int) RETURNS record LANGUAGE sql AS 'select row($1, 2)'");
+    execute(&mut s, "CREATE FUNCTION h8(int) RETURNS record LANGUAGE sql AS 'select row($1::int8, 2)'");
+    execute(&mut s, "CREATE FUNCTION h3(int) RETURNS record LANGUAGE sql AS 'select row($1, 2, 3)'");
+    for (sql, want) in [
+        ("SELECT row(1,2) = h(1), h(1) = row(1,2)", true),
+        ("SELECT row(1,2) < h(1), h(1) < row(1,2)", false),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(want), Datum::Bool(want)]], "{sql}");
+    }
+    for (sql, types) in [("SELECT row(1,2) = h8(1)", "integer and bigint"), ("SELECT h8(1) = row(1,2)", "bigint and integer")] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!(err.message, format!("cannot compare dissimilar column types {types} at record column 1"), "{sql}");
+    }
+    for sql in ["SELECT row(1,2) = h3(1)", "SELECT h3(1) = row(1,2)"] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!(err.message, "cannot compare record types with different numbers of columns", "{sql}");
+    }
+}
+
+/// A whole row has the same columns as the range item that emits it.
+#[test]
+fn whole_rows_of_functions_and_other_range_items_are_keys() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE FUNCTION g(OUT x int, OUT y char(2)) RETURNS SETOF record LANGUAGE sql AS \
+         $$ VALUES (1,'a'::char(2)),(1,'a'::char(2)) $$",
+    );
+    for (from, q, count) in [
+        ("g()", "g", 1),
+        ("generate_series(1,2) WITH ORDINALITY q", "q", 2),
+        ("g() WITH ORDINALITY q", "q", 2),
+        ("generate_series(1,2) q", "q", 2),
+        ("unnest(ARRAY[1,1], ARRAY['a','a']) q", "q", 1),
+        ("(SELECT 1 AS n, 'a' AS m) q", "q", 1),
+    ] {
+        let sql = format!("SELECT count(*) FROM (SELECT DISTINCT {q} FROM {from}) u");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(count)]], "{sql}");
+    }
+}
+
+/// The internal typmod does not reach type names or prepared-statement metadata.
+#[test]
+fn record_type_names_carry_no_typmod() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_typeof(row(1,2))::text, pg_typeof(ARRAY[row(1,2)])::text"),
+        vec![vec![Datum::Text("record".into()), Datum::Text("record[]".into())]]
+    );
+    execute(&mut s, "PREPARE p AS SELECT row(1,2)");
+    assert_eq!(
+        rows(&mut s, "SELECT result_types::text FROM pg_prepared_statements"),
+        vec![vec![Datum::Text("{record}".into())]]
+    );
+    let out = s.simple_query("EXECUTE p").unwrap();
+    let pgarbor::StatementResult::Rows { columns, .. } = &out[0].result else { panic!("no rows") };
+    assert_eq!(columns[0].type_mod, -1);
+}

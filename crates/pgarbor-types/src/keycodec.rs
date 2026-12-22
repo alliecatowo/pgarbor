@@ -118,6 +118,7 @@ fn encode_typed_value(
         out.push(if col.nulls_first { TAG_NULL_FIRST } else { TAG_NULL_LAST });
         return Ok(());
     }
+    anon_record::check_shape(col.ty)?;
     let tag_pos = out.len();
     out.push(TAG_VALUE);
     let body = match (anon_record::field_types(col.ty), value) {
@@ -372,7 +373,7 @@ fn encode_body(
         oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
         | oids::CIRCLE => return Err(unorderable(env, base)),
         oids::RECORD => {
-            return Err(PgError::unimplemented("TYP-50", "grouping or deduplicating a record of unknown column types"));
+            return Err(PgError::unimplemented("TYP-50", "using a record of unknown column types as a key"));
         }
         _ => {
             let info = match env.type_info(base) {

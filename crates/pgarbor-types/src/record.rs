@@ -480,7 +480,7 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     if let Some((lt, rt)) = differing_shapes(ctx) {
         return Ok(shaped_cmp(ctx.env, &lt, &rt, a, b, true)? == Ordering::Equal);
     }
-    let ty = rec_type(ctx);
+    let ty = comparison_type(ctx)?;
     // A known column type says how to compare NULLs, so only a shapeless record needs the
     // first-NULL handling below.
     if ty.oid != oids::RECORD || anon_record::field_types(ty).is_some() {
@@ -513,11 +513,25 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     match differing_shapes(ctx) {
         Some((lt, rt)) => shaped_cmp(ctx.env, &lt, &rt, a, b, false),
-        None => compare::cmp_datums(ctx.env, rec_type(ctx), a, b),
+        None => compare::cmp_datums(ctx.env, comparison_type(ctx)?, a, b),
     }
 }
 
 type Shape = Arc<[TypeId]>;
+
+/// The type both operands are compared as, when their shapes do not differ column by column. If the
+/// operand types differ and either has no known shape, neither side's shape describes the other, so
+/// both are compared by their runtime values.
+fn comparison_type(ctx: &FuncCtx) -> Result<TypeId> {
+    for &ty in ctx.arg_types {
+        anon_record::check_shape(ty)?;
+    }
+    let first = rec_type(ctx);
+    match ctx.arg_types.get(1) {
+        Some(&second) if first.oid == oids::RECORD && first != second => Ok(TypeId::RECORD),
+        _ => Ok(first),
+    }
+}
 
 /// The column types of two anonymous operands, when both are known and they are not the same.
 fn differing_shapes(ctx: &FuncCtx) -> Option<(Shape, Shape)> {
@@ -547,17 +561,24 @@ fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Da
                 ),
             ));
         }
+        // Nested records of different or unknown shapes follow the same rules as the operands.
+        let nested = l.oid == oids::RECORD && l != r;
         let order = match (a.is_null(), b.is_null()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
             (false, false) => match (anon_record::field_types(l), anon_record::field_types(r)) {
                 (Some(ln), Some(rn)) if l != r => shaped_cmp(env, &ln, &rn, a, b, eq)?,
-                _ if eq => match compare::sql_eq(env, l, a, b)? {
-                    Some(true) => Ordering::Equal,
-                    _ => Ordering::Less,
-                },
-                _ => compare::cmp_datums(env, l, a, b)?,
+                _ => {
+                    let ty = if nested { TypeId::RECORD } else { l };
+                    if !eq {
+                        compare::cmp_datums(env, ty, a, b)?
+                    } else if compare::sql_eq(env, ty, a, b)? == Some(true) {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Less
+                    }
+                }
             },
         };
         if order != Ordering::Equal {

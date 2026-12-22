@@ -730,15 +730,6 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = whole_row_type(b, entry, pos)?;
         let (expr, origin) = match &entry.kind {
-            _ if ty == TypeId::RECORD && item.columns.iter().any(|c| c.dropped) => {
-                // The anonymous row has no named tuple descriptor to identify dropped slots.
-                // Build the value and its descriptor from the same live columns.
-                let args: Vec<_> = item.columns.iter().filter(|c| !c.dropped).map(|c| c.expr.clone()).collect();
-                let names = item.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
-                let ty = record_type(args.iter().map(|arg| arg.ty))?;
-                let row = crate::ir::RowExpr { args, names };
-                (BoundExpr::new(ExprKind::Row(Box::new(row)), ty), None)
-            }
             _ if ty == TypeId::RECORD => {
                 let ty = record_type(item.columns.iter().map(|c| c.expr.ty))?;
                 (BoundExpr::column(0, rt, 0, ty), None)
@@ -1099,22 +1090,6 @@ mod tests {
             assert_eq!(r.expr.ty.oid, pgarbor_types::oids::RECORD);
             let ExprKind::Column(c) = r.expr.kind else { panic!("expected a column reference") };
             assert_eq!((c.rt_index, c.attnum), (1, 0));
-        });
-    }
-
-    #[test]
-    fn anonymous_whole_row_shape_uses_the_emitted_fields() {
-        with_binder(|b| {
-            add_table(b, "t", &[("a", false), ("gone", true), ("c", false)]);
-            let resolved = whole_row(b, "t", None).unwrap().unwrap();
-            let ExprKind::Row(row) = resolved.expr.kind else { panic!("expected an explicit row") };
-            assert_eq!(row.names, ["a", "c"]);
-            let types: Vec<_> = row.args.iter().map(|arg| arg.ty).collect();
-            assert_eq!(
-                pgarbor_types::anon_record::field_types(resolved.expr.ty).as_deref(),
-                Some(types.as_slice()),
-            );
-            assert_eq!(row.args[1], BoundExpr::column(0, 1, 3, TypeId::INT4));
         });
     }
 
