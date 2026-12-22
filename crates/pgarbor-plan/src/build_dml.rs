@@ -279,7 +279,7 @@ fn from_slot(c: &ColumnRef, from_vars: &[BoundExpr], from_base: u32) -> Result<u
 /// UPDATE/DELETE input row: `table row (ncols) ++ rowid ++ system columns of the target ++ FROM columns`;
 /// `from_vars` names everything after the rowid.
 fn dml_input_slot(c: &ColumnRef, target_rt: u32, ncols: u32, from_vars: &[BoundExpr]) -> Result<u32> {
-    if c.levels_up == 0 && c.rt_index == target_rt && !build::is_stored_system_column(c.attnum) {
+    if c.levels_up == 0 && c.rt_index == target_rt && c.attnum >= 0 {
         return row_slot(c, ncols);
     }
     from_slot(c, from_vars, ncols + 1)
@@ -604,52 +604,71 @@ fn version_slot(c: &ColumnRef, old_rt: u32, new_rt: u32, base: u32, ncols: u32, 
     })
 }
 
-/// Spell out whole-row references to the target row versions `rows` (`(range table index, may be missing)`)
-/// as row constructors, which is NULL for a missing row.
-pub(crate) fn expand_whole_rows(
-    entries: &[TargetEntry],
-    target: &TargetTable,
-    rows: &[(u32, bool)],
-) -> Result<Vec<TargetEntry>> {
-    let mut out = entries.to_vec();
-    for entry in &mut out {
-        let expr = std::mem::replace(&mut entry.expr, BoundExpr::bool_const(false));
-        entry.expr = expr.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-            let ExprKind::Column(c) = &x.kind else { return Ok(x) };
-            let found = rows.iter().find(|(rt, _)| *rt == c.rt_index);
-            let Some(&(rt, may_be_missing)) = found.filter(|_| c.levels_up == 0 && c.attnum == 0) else { return Ok(x) };
-            let args = target
-                .columns
-                .iter()
-                .map(|col| match col.dropped {
-                    true => BoundExpr::null(TypeId::TEXT),
-                    false => BoundExpr::column(0, rt, col.attnum, col.ty),
-                })
-                .collect();
-            let names = target.columns.iter().map(|col| col.name.clone()).collect();
-            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), x.ty);
-            if !may_be_missing {
-                return Ok(row);
-            }
-            let identity = BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID);
-            let missing = NullTest { arg: identity, is_null: true, row_semantics: false };
-            let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
-            let case = CaseExpr {
-                arg: None,
-                arms: vec![CaseArm { cond, result: BoundExpr::null(x.ty) }],
-                default: Some(Box::new(row)),
-            };
-            Ok(BoundExpr::new(ExprKind::Case(Box::new(case)), x.ty))
-        })?;
-    }
-    Ok(out)
+/// Where the whole rows that a data-modifying statement reads come from.
+pub(crate) struct WholeRows<'a> {
+    pub target: &'a TargetTable,
+    /// The range table indexes of the target and its row versions, and whether the row may be missing.
+    pub versions: &'a [(u32, bool)],
+    /// The bind-time vars of the FROM items, with their `tableoid` where a row may be missing.
+    pub input: &'a [BoundExpr],
 }
 
-/// Lower a RETURNING list: simplify, plan sub-links, map columns with `map`. Returns the expressions and
+impl WholeRows<'_> {
+    /// `e` with whole-row references spelled out as row constructors, which are NULL for a missing row.
+    pub(crate) fn spell_out(&self, e: BoundExpr) -> Result<BoundExpr> {
+        e.transform(&mut |x: BoundExpr| {
+            Ok(match &x.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0 => self.row(c.rt_index, x.ty).unwrap_or(x),
+                _ => x,
+            })
+        })
+    }
+
+    fn row(&self, rt: u32, ty: TypeId) -> Option<BoundExpr> {
+        let (args, names, identity): (Vec<BoundExpr>, Vec<String>, _);
+        match self.versions.iter().find(|(version, _)| *version == rt) {
+            Some((_, may_be_missing)) => {
+                let columns = &self.target.columns;
+                args = columns.iter().map(|c| row_field(rt, c.attnum, c.ty, c.dropped)).collect();
+                names = columns.iter().map(|c| c.name.clone()).collect();
+                identity = may_be_missing.then(|| BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID));
+            }
+            None => {
+                let attr = |v: &BoundExpr| match &v.kind {
+                    ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt => Some(c.attnum),
+                    _ => None,
+                };
+                let mut fields: Vec<(i16, TypeId)> =
+                    self.input.iter().filter_map(|v| attr(v).filter(|n| *n > 0).map(|n| (n, v.ty))).collect();
+                fields.sort_unstable_by_key(|(attnum, _)| *attnum);
+                fields.dedup_by_key(|(attnum, _)| *attnum);
+                identity = self.input.iter().find(|v| attr(v) == Some(TABLEOID_ATTNUM)).cloned();
+                if fields.is_empty() && identity.is_none() {
+                    return None;
+                }
+                args = fields.iter().map(|(attnum, ty)| row_field(rt, *attnum, *ty, ty.oid == 0)).collect();
+                names = (1..=args.len()).map(|i| format!("f{i}")).collect();
+            }
+        }
+        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+        let Some(arg) = identity else { return Some(row) };
+        let missing = NullTest { arg, is_null: true, row_semantics: false };
+        let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
+        let arms = vec![CaseArm { cond, result: BoundExpr::null(ty) }];
+        Some(BoundExpr::new(ExprKind::Case(Box::new(CaseExpr { arg: None, arms, default: Some(Box::new(row)) })), ty))
+    }
+}
+
+fn row_field(rt: u32, attnum: i16, ty: TypeId, dropped: bool) -> BoundExpr {
+    if dropped { BoundExpr::null(TypeId::TEXT) } else { BoundExpr::column(0, rt, attnum, ty) }
+}
+
+/// Lower a RETURNING list: simplify, plan sub-links, spell out `rows`, map columns with `map`. Returns the expressions and
 /// the RowDescription-style output slots.
 pub(crate) fn lower_returning(
     st: &mut PlannerState,
     entries: &[TargetEntry],
+    rows: &WholeRows<'_>,
     map: &dyn Fn(&ColumnRef) -> Result<u32>,
 ) -> Result<(Vec<BoundExpr>, Vec<OutCol>)> {
     let mut exprs = Vec::with_capacity(entries.len());
@@ -658,7 +677,7 @@ pub(crate) fn lower_returning(
         let e = simplify::simplify_expr(st, t.expr.clone())?;
         let e = subplan::process_sublinks(st, e)?;
         reject_default(&e)?;
-        let e = remap_columns(e, map)?;
+        let e = remap_columns(rows.spell_out(e)?, map)?;
         out.push(OutCol { name: t.name.clone(), ty: e.ty });
         exprs.push(e);
     }
@@ -678,6 +697,9 @@ fn input_extras(
     let returned: Vec<&BoundExpr> = returning.iter().map(|t| &t.expr).collect();
     let returned = build::dml_extras(&[], &[], &returned)?;
     extras.system.extend(returned.system.into_iter().filter(|(rt, _)| *rt != target_rt));
+    extras.identity.extend(returned.identity.into_iter().filter(|(rt, _)| *rt != target_rt));
+    // The target's row is always there: only its `tableoid` takes a slot.
+    extras.identity.retain(|r| *r != (target_rt, 0));
     extras.rowid.push(target_rt);
     Ok(extras)
 }
@@ -701,8 +723,9 @@ fn dml_input(
     let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
     scan.with_rowid &= !catalog;
     let system = scan.system.len();
-    let target_lp = build::scan_to_plan(st, entries, scan)?;
+    let mut target_lp = build::scan_to_plan(st, entries, scan)?;
     let ncols = target_lp.vars.len().saturating_sub(system);
+    build::add_table_identity(&mut target_lp, &extras.identity, false);
     // A view whose INSTEAD OF triggers do the work: its rows have no rowid, the slot is NULL.
     let no_rowid = catalog || is_triggered_view(entries, target_rt);
     let (rowid_var, rowid_col) = planner::rowid_slot(target_rt);
@@ -721,13 +744,21 @@ fn dml_input(
             node = project_input(st, node, expected, out);
             return Ok((node, Vec::new()));
         }
-        return Ok((node, expected.split_off(ncols)));
+        let after = expected.split_off(ncols);
+        expected.push(rowid);
+        expected.extend(after.iter().cloned());
+        if node.vars != expected && expected.iter().all(|e| node.vars.contains(e)) {
+            out.insert(ncols, rowid_col);
+            node = project_input(st, node, expected, out);
+        }
+        return Ok((node, after));
     }
     let mut items = Vec::with_capacity(from.len());
     for item in from {
         items.push(build::build_from_item(st, entries, item, extras)?);
     }
-    let (from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
+    let (mut from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
+    build::add_table_identity(&mut from_lp, &extras.identity, false);
     let mut from_vars = target_lp.vars[ncols..].to_vec();
     from_vars.extend(from_lp.vars.iter().cloned());
     let target_vars = target_lp.vars[..ncols].to_vec();
@@ -857,16 +888,17 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
                     }
                     let excluded_rt = oc.excluded_rt;
                     let map = |c: &ColumnRef| conflict_slot(c, excluded_rt, ncols, &conflict_system);
+                    let rows = WholeRows { target, versions: &[(1, false), (excluded_rt, false)], input: &[] };
                     let mut mapped = Vec::with_capacity(pairs.len());
                     for (attnum, e) in pairs {
-                        mapped.push((attnum, remap_columns(e, &map)?));
+                        mapped.push((attnum, remap_columns(rows.spell_out(e)?, &map)?));
                     }
                     let where_ = match where_ {
                         Some(w) => {
                             let w = simplify::simplify_expr(st, w.clone())?;
                             let w = subplan::process_sublinks(st, w)?;
                             reject_default(&w)?;
-                            Some(remap_columns(w, &map)?)
+                            Some(remap_columns(rows.spell_out(w)?, &map)?)
                         }
                         None => None,
                     };
@@ -896,8 +928,8 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
             None => target_slot(c, 1, ncols),
         }
     };
-    let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
-    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
+    let rows = WholeRows { target, versions: &[(1, false), (ins.old_rt, true), (ins.new_rt, true)], input: &[] };
+    let (returning, out) = lower_returning(st, &ins.returning, &rows, &ret_map)?;
 
     let mut table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
     // An INSERT has no scan of its target: RETURNING and ON CONFLICT reads are checked by the write.
@@ -1030,9 +1062,11 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         assignments.extend(lower_assignment(st, target, a)?);
     }
     let input_map = |c: &ColumnRef| dml_input_slot(c, upd.target_rt, ncols, &from_vars);
+    let versions = [(upd.target_rt, false), (upd.old_rt, true), (upd.new_rt, true)];
+    let rows = WholeRows { target, versions: &versions, input: &from_vars };
     let mut assign_out = Vec::with_capacity(assignments.len());
     for (attnum, e) in assignments {
-        assign_out.push((attnum, remap_columns(e, &input_map)?));
+        assign_out.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
     }
 
     let generated = generated_exprs(st, target)?;
@@ -1043,9 +1077,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         version_slot(c, upd.old_rt, upd.new_rt, base, ncols, &system)
             .unwrap_or_else(|| dml_returning_slot(c, upd.target_rt, ncols, &from_vars, &system))
     };
-    let rows = [(upd.target_rt, false), (upd.old_rt, true), (upd.new_rt, true)];
-    let entries = expand_whole_rows(&upd.returning, target, &rows)?;
-    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
+    let (returning, out) = lower_returning(st, &upd.returning, &rows, &ret_map)?;
 
     let mut table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
     table.select_cols = view_columns_read(&upd.range_table, upd.target_rt);
@@ -1081,9 +1113,9 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         version_slot(c, del.old_rt, del.new_rt, base, ncols, &system)
             .unwrap_or_else(|| dml_returning_slot(c, del.target_rt, ncols, &from_vars, &system))
     };
-    let rows = [(del.target_rt, false), (del.old_rt, true), (del.new_rt, true)];
-    let entries = expand_whole_rows(&del.returning, target, &rows)?;
-    let (returning, out) = lower_returning(st, &entries, &ret_map)?;
+    let versions = [(del.target_rt, false), (del.old_rt, true), (del.new_rt, true)];
+    let rows = WholeRows { target, versions: &versions, input: &from_vars };
+    let (returning, out) = lower_returning(st, &del.returning, &rows, &ret_map)?;
 
     let mut table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
     table.select_cols = view_columns_read(&del.range_table, del.target_rt);

@@ -129,10 +129,9 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let (refs, extras) = row_identity_refs(sel)?;
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..select_extras(sel)? };
     let mut plan = build_from_clause(st, sel, &extras)?;
-    add_table_identity(&mut plan, sel, &refs, false)?;
+    add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -167,28 +166,18 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     project_targets(st, plan, sel)
 }
 
-/// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
-/// `(rt_index, attnum)`, and those to the system columns of a row version, as
-/// `(rt_index, attnum)`. Sublinks and LATERAL items see the same rows as the level itself, so their
+/// What `sel` reads of its range entries. Sublinks and LATERAL items see the same rows as the level itself, so their
 /// outer references count too.
-///
-/// The second part lists those system columns, and every column `sel` reads.
-fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16)>, ScanExtras)> {
-    let mut refs = Vec::new();
+fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
     let mut extras = ScanExtras::default();
     if sel.from.is_empty() {
-        return Ok((refs, extras));
+        return Ok(extras);
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
-        if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
-                refs.push((c.rt_index, c.attnum));
-            }
-        }
         extras.note(e, depth);
         Ok(false)
     })?;
-    Ok((refs, extras))
+    Ok(extras)
 }
 
 /// For a query of one table, all of whose conditions its scan `plan` tests: note which columns nothing
@@ -200,7 +189,7 @@ fn note_columns_only_tested(st: &PlannerState, plan: &mut LogicalPlan, sel: &Bou
     if !st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| i.predicate.is_some()) {
         return Ok(());
     }
-    let (_, elsewhere) = row_identity_refs(&BoundSelect { where_: None, ..sel.clone() })?;
+    let elsewhere = select_extras(&BoundSelect { where_: None, ..sel.clone() })?;
     let elsewhere = elsewhere.columns_of(scan.rt_index);
     reads.only_tested = reads.columns.iter().copied().filter(|c| !elsewhere.contains(c)).collect();
     reads.tested_by = scan.quals.clone();
@@ -214,6 +203,8 @@ pub struct ScanExtras {
     pub rowid: Vec<u32>,
     /// System columns the statement reads.
     pub system: Vec<(u32, i16)>,
+    /// Whole rows (attnum 0) and `tableoid` it reads, for [`add_table_identity`].
+    pub identity: Vec<(u32, i16)>,
     /// All columns the statement reads. Complete if `columns_known`.
     pub columns: Vec<(u32, i16)>,
     pub columns_known: bool,
@@ -237,6 +228,9 @@ impl ScanExtras {
             && c.levels_up == depth
         {
             self.columns.push((c.rt_index, c.attnum));
+            if matches!(c.attnum, 0 | -6) {
+                self.identity.push((c.rt_index, c.attnum));
+            }
         }
         if let ExprKind::Column(c) = &e.kind
             && c.levels_up == depth
@@ -342,12 +336,7 @@ pub(crate) fn dml_extras(entries: &[RangeEntry], from: &[FromItem], exprs: &[&Bo
 /// Whole-row references use the same slot to distinguish an absent tuple from an all-NULL tuple.
 /// Other row sources have no identity: where an outer join can null-extend one (`nullable`), a
 /// constant projected beside its columns stands in for it.
-fn add_table_identity(
-    plan: &mut LogicalPlan,
-    sel: &BoundSelect,
-    refs: &[(u32, i16)],
-    nullable: bool,
-) -> Result<()> {
+pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nullable: bool) {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
@@ -355,7 +344,7 @@ fn add_table_identity(
                 if nullable && rt != 0 && refs.iter().any(|&(r, attnum)| r == rt && attnum == 0) {
                     add_presence_marker(plan, rt);
                 }
-                return Ok(());
+                return;
             }
             if refs.iter().any(|&(r, _)| r == rt) {
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
@@ -365,14 +354,13 @@ fn add_table_identity(
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, refs, left_nullable)?;
-            add_table_identity(&mut j.right, sel, refs, right_nullable)?;
+            add_table_identity(&mut j.left, refs, left_nullable);
+            add_table_identity(&mut j.right, refs, right_nullable);
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// Project a non-null constant under the identity column of range entry `rt`.
