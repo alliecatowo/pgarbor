@@ -105,6 +105,11 @@ pub trait ExecTxn: KvWrite {
     fn open_read_view(&mut self) -> Option<ReadView> {
         None
     }
+    /// [`ExecTxn::open_read_view`] that stays on the current snapshot when later statements take
+    /// newer ones.
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        Ok(None)
+    }
     /// `get` that does not see writes made after `view` was opened. For query scans only:
     /// constraint checks and row locks must keep reading the latest version.
     fn view_get(&self, _view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -308,6 +313,9 @@ impl ExecTxn for TxnKv<'_> {
 
     fn open_read_view(&mut self) -> Option<ReadView> {
         Some(TxnKv::open_read_view(self))
+    }
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        TxnKv::open_pinned_view(self).map(Some)
     }
     fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         TxnKv::get_in(self, view, key)
