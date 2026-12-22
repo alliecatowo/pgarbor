@@ -117,10 +117,20 @@ fn explore_seeds() {
 }
 
 #[test]
-#[ignore = "bug: 4 of 4096 crash runs recover neither the acked nor the in-flight state (seeds 248, 376, 411)"]
+#[ignore = "nightly campaign: 4096 crash runs"]
 fn explore_seeds_large() {
     let rep = explore(&WorkloadSpec::small(0), 0..512, 8).expect("explore");
     assert!(rep.passed(), "{}", describe(&rep));
+}
+
+/// Seeds whose workload deletes from a root whose creation was aborted; the reference model
+/// once disagreed with the executor about the root that delete leaves behind.
+#[test]
+fn delete_on_aborted_root_regression() {
+    for seed in [248, 376, 411, 492] {
+        let rep = explore(&WorkloadSpec::small(0), seed..seed + 1, 8).expect("explore");
+        assert!(rep.passed(), "{}", describe(&rep));
+    }
 }
 
 #[test]
