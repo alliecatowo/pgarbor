@@ -188,13 +188,24 @@ fn opens_using_sources(toks: &[TokenWithSpan]) -> bool {
 /// and be followed by a column list: is `name (..)` at `index` such a name and not a construct?
 fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
     let at = |back: usize| index.checked_sub(back).and_then(|i| toks.get(i)).and_then(word);
-    // `[WITH] name (columns) AS [[NOT] MATERIALIZED] (query)`.
-    let cte = closing(toks, index + 1).is_some_and(|close| {
-        toks.get(close + 1).and_then(word).as_deref() == Some("AS")
-            && toks.get(close + 2).is_some_and(|t| {
-                t.token == Token::LParen || matches!(word(t).as_deref(), Some("NOT" | "MATERIALIZED"))
-            })
-    });
+    // `[WITH] name (columns) AS [[NOT] MATERIALIZED] (query)`. Without the name's position and the
+    // parenthesis, `AS materialized` is the alias of a construct.
+    let cte = || {
+        let Some(close) = closing(toks, index + 1) else { return false };
+        let word_at = |k: usize| toks.get(k).and_then(word);
+        let mut k = close + 1;
+        if word_at(k).as_deref() != Some("AS") {
+            return false;
+        }
+        k += 1;
+        if word_at(k).as_deref() == Some("NOT") {
+            k += 1;
+        }
+        if word_at(k).as_deref() == Some("MATERIALIZED") {
+            k += 1;
+        }
+        toks.get(k).is_some_and(|t| t.token == Token::LParen) && in_with_list(toks, index)
+    };
     // `FROM item name (columns)`, an alias without `AS`: the item is a relation or function name,
     // or ends in a parenthesis.
     let bare_alias = || {
@@ -249,11 +260,45 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
             && !toks[..on].iter().any(|t| word(t).as_deref() == Some("ON"))
     };
     match at(1).as_deref() {
-        Some("TABLE" | "INTO" | "REFERENCES" | "COPY" | "VIEW" | "TYPE" | "OF" | "AS") => true,
+        Some("PREPARE" | "TABLE" | "INTO" | "REFERENCES" | "COPY" | "VIEW" | "TYPE" | "OF" | "AS") => true,
         Some("EXISTS") => at(2).as_deref() == Some("NOT") && at(3).as_deref() == Some("IF"),
         Some("ON" | "ONLY") => indexed(),
-        _ => cte || bare_alias(),
+        _ => cte() || bare_alias(),
     }
+}
+
+/// Whether `toks[index]` is where a `WITH` list names a query: after `WITH [RECURSIVE]`, or after a
+/// comma of that list.
+fn in_with_list(toks: &[TokenWithSpan], index: usize) -> bool {
+    let Some(prev) = index.checked_sub(1).and_then(|i| toks.get(i)) else { return false };
+    if matches!(word(prev).as_deref(), Some("WITH" | "RECURSIVE")) {
+        return true;
+    }
+    if prev.token != Token::Comma {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (k, t) in toks[..index - 1].iter().enumerate().rev() {
+        match t.token {
+            Token::RParen | Token::RBracket => depth += 1,
+            Token::LParen | Token::LBracket if depth == 0 => return false,
+            Token::LParen | Token::LBracket => depth -= 1,
+            _ if depth == 0 => {
+                let next = |n: usize| toks.get(k + n).and_then(word);
+                match word(t).as_deref() {
+                    // `WITH ORDINALITY` and `WITH TIME ZONE` open no list.
+                    Some("WITH") => match (next(1).as_deref(), next(2).as_deref()) {
+                        (Some("ORDINALITY"), _) | (Some("TIME"), Some("ZONE")) => {}
+                        _ => return true,
+                    },
+                    Some("SELECT" | "FROM") => return false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {

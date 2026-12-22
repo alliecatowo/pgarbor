@@ -1088,3 +1088,25 @@ fn xmlexists_and_xmltable_operands_are_c_expr() {
         assert_eq!(rows(&mut s,sql),vec![vec![Datum::Bool(true)]],"{sql}");
     }
 }
+
+#[test]
+fn xml_constructors_may_be_aliased_materialized() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "SELECT XMLELEMENT(NAME r) AS materialized",
+        "SELECT xmlserialize(content XMLELEMENT(NAME r) AS text) AS materialized, 1",
+        "SELECT * FROM XMLELEMENT(NAME r) AS materialized(x)",
+        "SELECT x FROM (SELECT 1) a, XMLELEMENT(NAME r) AS materialized(x)",
+    ] {
+        assert_eq!(rows(&mut s,sql).len(),1,"{sql}");
+    }
+    // The same words still name a query of a `WITH` list.
+    for sql in [
+        "WITH xmlforest(a) AS MATERIALIZED (SELECT 2) SELECT a FROM xmlforest",
+        "WITH c AS (SELECT 1), xmlforest(a) AS NOT MATERIALIZED (SELECT 2) SELECT a FROM xmlforest",
+        "WITH RECURSIVE time AS (SELECT 1), xmlforest(a) AS (SELECT 2) SELECT a FROM xmlforest",
+    ] {
+        assert_eq!(rows(&mut s,sql),vec![vec![Datum::Int4(2)]],"{sql}");
+    }
+    execute(&mut s,"PREPARE xmlforest(int) AS (SELECT $1)");
+}
