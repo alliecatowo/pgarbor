@@ -814,6 +814,9 @@ impl TypeEnv for CatalogEnv {
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
         self.lookup_type(schema, typname).ok().flatten()
     }
+    fn type_by_name_checked(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
+        self.lookup_type(schema, typname)
+    }
     fn enum_labels(&self, oid: Oid) -> Option<Arc<[EnumLabel]>> {
         self.enum_labels_of(oid).ok().flatten()
     }

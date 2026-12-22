@@ -147,7 +147,7 @@ impl VirtualRelation for PgAm {
     fn oid(&self) -> Oid {
         relid::PG_AM
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
         let mut rows = Vec::with_capacity(builtin::ACCESS_METHODS.len());
         for am in builtin::ACCESS_METHODS {
@@ -166,6 +166,17 @@ impl VirtualRelation for PgAm {
                 .set("amname", d::name(am.name))
                 .set("amhandler", d::oid(handler))
                 .set("amtype", d::char_(am.amtype));
+            rows.push(b.finish()?);
+        }
+        for am in ctx.env.snapshot().user_access_methods() {
+            if !oid_passes(req, 0, am.oid) || !text_passes(req, 1, &am.name) {
+                continue;
+            }
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(am.oid))
+                .set("amname", d::name(&am.name))
+                .set("amhandler", d::oid(am.handler))
+                .set("amtype", d::char_(if am.index { b'i' } else { b't' }));
             rows.push(b.finish()?);
         }
         Ok(rows)

@@ -94,9 +94,11 @@ impl<'a> CatalogTxn<'a> {
             }
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
-            AlterExtensionMember { name, add, object, .. } => self.alter_extension_member(name, *add, object),
+            AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
             DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
+            CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
+            DropAccessMethod { if_exists, name, cascade } => self.drop_access_method(*if_exists, name, *cascade),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),

@@ -294,6 +294,9 @@ impl Session {
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
+            BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
+                self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
+            }
             _ => {}
         }
 
@@ -391,6 +394,9 @@ impl Session {
         let inner = prepared.bound.clone().ok_or_else(|| {
             PgError::internal(format!("prepared statement \"{}\" has no statement to explain", exe.name))
         })?;
+        if matches!(inner, BoundStatement::Rewritten(_)) {
+            return Err(PgError::unimplemented("SQL-28", "EXPLAIN of a statement that rules rewrite"));
+        }
         let coerced = {
             let env = self
                 .env

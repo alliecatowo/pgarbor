@@ -593,7 +593,8 @@ impl<'a> CatalogTxn<'a> {
                     }
                     true
                 }
-                ObjClass::AccessMethod | ObjClass::Tablespace => {
+                ObjClass::AccessMethod => self.drop_ext_object(a)?,
+                ObjClass::Tablespace => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };

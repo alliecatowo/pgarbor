@@ -266,21 +266,44 @@ impl<'a> CatalogTxn<'a> {
     /// superuser required.
     // CONTRACT
     pub fn set_database_config(&mut self, name: &str, guc: &str, value: Option<&str>) -> Result<()> {
+        let oid = self.database_config_target(name, "ALTER DATABASE SET")?;
+        self.update_database(oid, |d| {
+            apply_guc(&mut d.config, guc, value);
+            Ok(())
+        })
+    }
+
+    /// `ALTER DATABASE db RESET ALL`: removes every database-level setting (owner or superuser).
+    pub fn reset_database_config_all(&mut self, name: &str) -> Result<()> {
+        let oid = self.database_config_target(name, "ALTER DATABASE RESET ALL")?;
+        self.update_database(oid, |d| {
+            d.config.clear();
+            Ok(())
+        })
+    }
+
+    /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
+    /// 3D000, builtin template 0A000, not owner 42501. Returns the database oid.
+    fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;
 
         let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
         if !self.data.databases.contains_key(&db.oid) {
-            return Err(PgError::unimplemented("CAT-09", "ALTER DATABASE SET on a builtin template database"));
+            return Err(PgError::unimplemented("CAT-09", format!("{what} on a builtin template database")));
         }
         let graph = RoleGraph::build(&snap, session_db)?;
         check_database_owner(&graph, db, current)?;
-        let oid = db.oid;
-        self.update_database(oid, |d| {
-            apply_guc(&mut d.config, guc, value);
-            Ok(())
-        })
+        Ok(db.oid)
+    }
+
+    /// `ALTER DATABASE db SET TABLESPACE t`: the database must exist (3D000). Moving the database's files
+    /// is not implemented, so a database that exists is reported as unsupported.
+    pub fn alter_database_tablespace(&mut self, name: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
+        Err(PgError::unimplemented("CAT-09", "ALTER DATABASE SET TABLESPACE"))
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.

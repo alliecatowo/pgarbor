@@ -412,3 +412,23 @@ fn virtual_whole_row_is_null_on_unmatched_side_of_join() {
         other => panic!("expected rows: {other:?}"),
     }
 }
+
+#[test]
+fn each_extended_or_query_transaction_starts_when_its_own_statement_does() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", Default::default()).unwrap();
+    s.simple_query("CREATE TABLE stamps (n timestamptz, c timestamptz)").unwrap();
+    let insert = "INSERT INTO stamps VALUES (now(), clock_timestamp())";
+    for _ in 0..2 {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.parse("", insert, &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        s.sync().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.query(insert, &[]).unwrap();
+    }
+    let output = s.simple_query("SELECT bool_and(c - n < interval '500 ms') FROM stamps").unwrap();
+    let pgarbor::StatementResult::Rows { rows, .. } = &output[0].result else { panic!("expected rows") };
+    assert_eq!(rows[0][0], pgarbor_types::Datum::Bool(true));
+}

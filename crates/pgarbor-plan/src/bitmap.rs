@@ -334,6 +334,8 @@ fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr
         // The search does not look at the value (Scan), or the operators of the class take fixed types
         // (jsonb, text, text[]).
         KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => Some(value.clone()),
+        // `@@` takes a tsquery on the right; any other type is left to the filter.
+        KeyRule::TsVector => (registry::base_type(env, value.ty.oid) == oids::TSQUERY).then(|| value.clone()),
     }
 }
 

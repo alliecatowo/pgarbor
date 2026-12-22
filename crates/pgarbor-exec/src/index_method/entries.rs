@@ -14,6 +14,7 @@
 //! | `GinArray` | each distinct element (`keycodec`, NULL elements too) |
 //! | `GinJsonb` | each object key and string element, each other scalar |
 //! | `GinJsonbPath` | for each scalar, a 64-bit hash of the object keys above it and the scalar |
+//! | `TsVector` | each distinct lexeme (positions and weights are not indexed); GIN and GiST |
 //!
 //! A key without items (empty array, `{}`) has the single item [`EMPTY`]. A NULL key has no entry: every
 //! operator these methods answer is strict. An item longer than [`MAX_ITEM`] is cut and completed with a
@@ -179,6 +180,12 @@ fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(
         (KeyRule::GinJsonb, Datum::Jsonb(j)) => json_items(env, j, true, &mut out, &mut cut)?,
         (KeyRule::GinJsonbPath, Datum::Jsonb(j)) => json_paths(env, j, 0, &mut out)?,
         (KeyRule::GinJsonb | KeyRule::GinJsonbPath, _) => return Err(unexpected("a jsonb document")),
+        (KeyRule::TsVector, Datum::TsVector(v)) => {
+            for lexeme in v.lexemes() {
+                add(&mut out, tagged(env, b'L', TypeId::TEXT, &Datum::text(&lexeme.word))?, &mut cut)?;
+            }
+        }
+        (KeyRule::TsVector, _) => return Err(unexpected("a tsvector")),
         (KeyRule::Ordered | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
     }
     Ok((out, cut))
@@ -283,7 +290,9 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
                 values.iter().filter(|v| !v.is_null()).map(|v| hash_item(env, ty, v)).collect::<Result<Items>>()?;
             return Ok(Query::Any { items, recheck: true });
         }
-        (KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath, SearchTest::Op(s, v)) => (*s, v),
+        (KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath | KeyRule::TsVector, SearchTest::Op(s, v)) => {
+            (*s, v)
+        }
         _ => return Err(unknown()),
     };
     let everything_or = |items: Items, recheck: bool| {
@@ -322,6 +331,11 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
                 }
             })
         }
+        // `@@` and `@@@`: the query's terms are not split into keys, so every row with a tsvector is rechecked.
+        (KeyRule::TsVector, 1 | 2) => match value {
+            Datum::TsQuery(_) => Ok(Query::Everything { recheck: true }),
+            _ => Err(unexpected("a tsquery")),
+        },
         (KeyRule::GinJsonb | KeyRule::GinJsonbPath, 7) => Ok(everything_or(items_of(env, rule, ty, value)?.0, true)),
         (KeyRule::GinJsonb, 9) => match value {
             Datum::Text(s) => {

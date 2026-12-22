@@ -438,6 +438,22 @@ pub fn language_does_not_exist(name: &str) -> PgError {
 // ------------------------------------------------------------------ snapshot accessors
 
 impl CatalogSnapshot {
+    /// User-defined access methods (`CREATE ACCESS METHOD`), by OID.
+    pub fn user_access_methods(&self) -> Vec<AccessMethod> {
+        let mut out: Vec<AccessMethod> = self
+            .ext_objects()
+            .filter_map(|e| match e {
+                ExtObject::AccessMethod(a) => Some(a.clone()),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|a| a.oid);
+        out
+    }
+    /// User-defined access method by (already folded) name.
+    pub fn user_access_method_by_name(&self, name: &str) -> Option<AccessMethod> {
+        self.user_access_methods().into_iter().find(|a| a.name == name)
+    }
     /// Every persisted extensibility object, ordered by key OID.
     pub fn ext_objects(&self) -> impl Iterator<Item = &ExtObject> {
         self.data().ext.values()
@@ -787,7 +803,17 @@ impl CatalogEnv {
 
     /// Access method OID by name.
     pub fn access_method_oid(&self, name: &str) -> Option<Oid> {
-        builtin::ACCESS_METHODS.iter().find(|a| a.name == name).map(|a| a.oid)
+        builtin::ACCESS_METHODS
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.oid)
+            .or_else(|| self.snapshot().user_access_method_by_name(name).map(|a| a.oid))
+    }
+    /// Name of the built-in or user-defined access method `oid`.
+    pub fn access_method_display_name(&self, oid: Oid) -> Option<String> {
+        builtin::ACCESS_METHODS.iter().find(|a| a.oid == oid).map(|a| a.name.to_string()).or_else(|| {
+            self.snapshot().user_access_methods().into_iter().find(|a| a.oid == oid).map(|a| a.name)
+        })
     }
     /// Access method name by OID.
     pub fn access_method_name(&self, oid: Oid) -> Option<&'static str> {

@@ -226,10 +226,14 @@ pub enum ExtDdl {
     CreateExtension { if_not_exists: bool, name: String, schema: Option<String>, version: Option<String>, cascade: bool },
     AlterExtensionUpdate { name: String, version: Option<String> },
     AlterExtensionSchema { name: String, schema: String },
-    AlterExtensionMember { name: String, add: bool, object: ExtObjRef, kind_word: String },
+    AlterExtensionMember { name: String, add: bool, object: ExtObjRef },
     DependsOnExtension { object: ExtObjRef, no: bool, extension: String, tag: &'static str },
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
+    /// CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler (`index` for TYPE INDEX).
+    CreateAccessMethod { name: String, index: bool, handler: QName },
+    /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT].
+    DropAccessMethod { if_exists: bool, name: String, cascade: bool },
     CreateLanguage {
         or_replace: bool,
         trusted: bool,
@@ -332,6 +336,8 @@ impl ExtDdl {
             AlterExtensionUpdate { .. } | AlterExtensionSchema { .. } | AlterExtensionMember { .. } => "ALTER EXTENSION",
             DependsOnExtension { tag, .. } => tag,
             DropExtensions { .. } => "DROP EXTENSION",
+            CreateAccessMethod { .. } => "CREATE ACCESS METHOD",
+            DropAccessMethod { .. } => "DROP ACCESS METHOD",
             CreateLanguage { .. } => "CREATE LANGUAGE",
             AlterLanguage { .. } => "ALTER LANGUAGE",
             DropLanguages { .. } => "DROP LANGUAGE",

@@ -6,13 +6,15 @@
 //! `INV_WRITE` keeps reading the object as it was when opened.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::ops::Bound;
 
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
 use pgarbor_catalog::model::common::DescriptionKey;
 use pgarbor_catalog::builtin::system_rels::relid;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, Result, SqlState};
+use pgarbor_core::FrozenView;
 use pgarbor_sql::ir::LargeObjectChange;
 use pgarbor_types::Datum;
 
@@ -40,10 +42,28 @@ pub(crate) fn handles(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
-/// The contents a read-only descriptor saw when it was opened.
+/// What a read-only descriptor reads: the object as of its opening. Pages are loaded on demand.
+#[derive(Clone)]
 struct Frozen {
     size: u64,
-    pages: BTreeMap<u64, Vec<u8>>,
+    /// `None` when the transaction adapter cannot take snapshots.
+    at: Option<FrozenView>,
+}
+
+/// The transaction's data as of a [`FrozenView`].
+struct AsOf<'a> {
+    txn: &'a dyn ExecTxn,
+    at: &'a FrozenView,
+}
+
+impl KvRead for AsOf<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let found = self.txn.scan_frozen(self.at, Bound::Included(key), Bound::Included(key))?;
+        Ok(found.into_iter().next().map(|(_, value)| value))
+    }
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        Ok(Box::new(self.txn.scan_frozen(self.at, lower, upper)?.into_iter().map(Ok)))
+    }
 }
 
 struct Descriptor {
@@ -210,14 +230,13 @@ fn create(ex: &mut Executor, requested: Oid, command: &str) -> Result<Oid> {
     Ok(oid)
 }
 
-/// Where the bytes of an object are read from: the transaction, or a descriptor's frozen copy.
+/// Where the bytes of an object are read from: the transaction, or a descriptor's snapshot of it.
 fn read_pages(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, first: u64, last: u64) -> Result<Vec<(u64, Vec<u8>)>> {
     match frozen_fd {
-        Some(fd) => with_descriptor(ex, fd, |d| {
-            Ok(d.frozen.as_ref().map_or_else(Vec::new, |f| {
-                f.pages.range(first..=last).map(|(p, data)| (*p, data.clone())).collect()
-            }))
-        }),
+        Some(fd) => match with_descriptor(ex, fd, |d| Ok(d.frozen.as_ref().and_then(|f| f.at.clone())))? {
+            Some(at) => lo::pages(&AsOf { txn: &*ex.cx.txn, at: &at }, oid, first, last),
+            None => lo::pages(&*ex.cx.txn, oid, first, last),
+        },
         None => lo::pages(&*ex.cx.txn, oid, first, last),
     }
 }
@@ -304,8 +323,7 @@ fn open(ex: &mut Executor, oid: Oid, mode: i32) -> Result<i32> {
     let frozen = if writable {
         None
     } else {
-        let pages = lo::pages(&*ex.cx.txn, oid, 0, u64::MAX - 1)?.into_iter().collect();
-        Some(Frozen { size: meta.size, pages })
+        Some(Frozen { size: meta.size, at: ex.txn().freeze()? })
     };
     Ok(with_backend(ex, |b| {
         let depth = b.savepoints.len();

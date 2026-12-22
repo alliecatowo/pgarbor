@@ -21,6 +21,7 @@ use std::ops::Range;
 
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
+use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
 use pgarbor_core::overlay::ReadView;
@@ -106,6 +107,20 @@ pub trait ExecTxn: KvWrite {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
+    }
+    /// A snapshot that outlives the statement (amendment exec-statement-snapshot), or `None` when
+    /// the adapter has none (its `scan_frozen` then sees the latest writes).
+    fn freeze(&mut self) -> Result<Option<FrozenView>> {
+        Ok(None)
+    }
+    /// Every pair of the range as it was when `at` was taken.
+    fn scan_frozen(
+        &self,
+        _at: &FrozenView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan(lower, upper)?.collect()
     }
 
     /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
@@ -267,6 +282,17 @@ impl ExecTxn for TxnKv<'_> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         TxnKv::scan_in(self, view, lower, upper, limit)
+    }
+    fn freeze(&mut self) -> Result<Option<FrozenView>> {
+        TxnKv::freeze(self).map(Some)
+    }
+    fn scan_frozen(
+        &self,
+        at: &FrozenView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        TxnKv::scan_frozen(self, at, lower, upper)
     }
 
     fn latest_scan_vec(

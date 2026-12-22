@@ -13,7 +13,7 @@
 //! * `indexes_of(oid)` -> every `valid` btree `Index` as [`IndexDesc`], PRIMARY KEY first, then unique,
 //!   then others, each group by OID. Expression keys / predicates are bound with [`bind_stored_text`]
 //!   (+ [`columns_to_input_refs`]) so they evaluate over a full table row; `label` of an expression
-//!   key is its stored SQL text (what PG prints in `Key (lower(name))=(x)`), of a column key the
+//!   key is its SQL text as PG prints it (`Key (lower(name))=(x)`, `Key ((1))=(1)`), of a column key the
 //!   column name;
 //! * `constraints_of(oid)`: `Check` (enforced, `validated` flag kept) -> [`CheckDesc`] bound the same
 //!   way; `ForeignKey` where `table == oid` -> `fks_out`; `foreign_keys_referencing(oid)` -> `fks_in`
@@ -405,7 +405,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), stored.sql.clone()),
+        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
         None => (None, k.name.clone()),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })
