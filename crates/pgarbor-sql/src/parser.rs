@@ -55,6 +55,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use pgarbor_common::stack::borrowed;
 use pgarbor_common::{PgError, Result};
 use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -178,18 +179,22 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
-    let tokens = tokenize_batch(sql, &src)?;
-    parse_ranges(src, &tokens, split_statements(&tokens))
+    borrowed(|| {
+        let src = Arc::new(SourceMap::new(sql));
+        let tokens = tokenize_batch(sql, &src)?;
+        parse_ranges(src, &tokens, split_statements(&tokens))
+    })
 }
 
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
-    let (body, src) = parse_routine_body_form(sql)?;
-    Ok(match body {
-        RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
-        RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+    borrowed(|| {
+        let (body, src) = parse_routine_body_form(sql)?;
+        Ok(match body {
+            RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
+            RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+        })
     })
 }
 
@@ -6108,6 +6113,10 @@ pub fn parse_one(sql: &str) -> Result<RawStatement> {
 /// Algorithm: `Parser::new(&PostgreSqlDialect{}).try_with_sql(sql)?.parse_expr()`, then require
 /// `EOF`; errors -> `XX000 could not parse stored expression "<sql>"`.
 pub fn parse_expr_text(sql: &str) -> Result<Expr> {
+    borrowed(|| parse_expr_on_stack(sql))
+}
+
+fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
