@@ -234,3 +234,32 @@ fn checks_follow_rows_into_partitions_and_children() {
     execute(&mut s, "INSERT INTO lv VALUES (1,'u')");
     assert_eq!(count(&mut s, "SELECT count(*) FROM log"), Datum::Int8(2));
 }
+
+#[test]
+fn a_row_merge_or_update_moves_to_another_partition_meets_only_the_update_policy() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(id int, part int, v text) PARTITION BY LIST (part)",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1)",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON t FOR SELECT USING (true)",
+        "CREATE POLICY i ON t FOR INSERT WITH CHECK (v = 'ins')",
+        "CREATE POLICY w ON t FOR UPDATE USING (true) WITH CHECK (v <> 'no')",
+        "GRANT ALL ON t TO u",
+        "INSERT INTO t VALUES (1, 1, 'a')",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    let insert = "WHEN NOT MATCHED THEN INSERT VALUES (9, 1, 'ins')";
+    let merge = |set: &str| format!("MERGE INTO t USING (VALUES (1)) x(id) ON t.id = x.id WHEN MATCHED THEN UPDATE SET {set} {insert}");
+    for sql in [merge("part = 2"), "UPDATE t SET part = 1".into(), merge("part = 2"), "UPDATE t SET part = 1".into()] {
+        execute(&mut s, &sql);
+    }
+    assert_eq!(error(&mut s, &merge("part = 2, v = 'no'")), ("42501".into(), NEW_ROW.into()));
+    execute(&mut s, &merge("part = 2"));
+    assert_eq!(count(&mut s, "SELECT part FROM t"), Datum::Int4(2));
+}
