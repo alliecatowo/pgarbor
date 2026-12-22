@@ -445,7 +445,7 @@ fn read_role_name(s: &str, stop: Option<char>) -> Option<(String, &str)> {
     }
 }
 
-fn parse_acl_item(item: &str, whole: &str, role_oid: &dyn Fn(&str) -> Option<Oid>) -> Result<AclItem> {
+pub(crate) fn parse_acl_item(item: &str, whole: &str, role_oid: &dyn Fn(&str) -> Option<Oid>) -> Result<AclItem> {
     let lookup = |name: &str| -> Result<Oid> {
         role_oid(name)
             .ok_or_else(|| PgError::new(SqlState::INTERNAL_ERROR, format!("unknown role \"{name}\" in builtin acl")))
