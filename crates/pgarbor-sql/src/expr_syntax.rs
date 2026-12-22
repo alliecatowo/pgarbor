@@ -102,6 +102,10 @@ fn names_relation(sig: &[&TokenWithSpan], words: &[String], open: usize) -> bool
     if matches!(words[before].as_str(), "as" | "into") {
         return true;
     }
+    // `function(..) WITH ORDINALITY name (columns)`.
+    if words[before] == "ordinality" && before >= 2 && words[before - 1] == "with" && matches!(sig[before - 2].token, Token::RParen) {
+        return true;
+    }
     // An alias without `AS` follows a `)`; the only call that can is one after `DISTINCT ON (..)`.
     if matches!(sig[before].token, Token::RParen) {
         return !(0..before).any(|i| {
@@ -309,6 +313,8 @@ mod tests {
             "SELECT * FROM s.t nullif(x)",
             "SELECT * FROM u, ONLY t nullif(x)",
             "SELECT * FROM u JOIN \"T\" nullif(x) ON true",
+            "SELECT * FROM generate_series(1, 2) WITH ORDINALITY nullif(n)",
+            "SELECT * FROM ROWS FROM (generate_series(1, 2)) WITH ORDINALITY nullif(n)",
         ] {
             accepts(sql);
         }
@@ -316,6 +322,7 @@ mod tests {
         stops_at("SELECT a FROM t ORDER BY nullif(x)", ")", 34);
         stops_at("SELECT * FROM nullif(1)", ")", 23);
         stops_at("WITH c AS (SELECT nullif(x)) SELECT 1", ")", 27);
+        stops_at("SELECT * FROM generate_series(1, 2) WITH ORDINALITY coalesce()", ")", 62);
     }
 
     #[test]
