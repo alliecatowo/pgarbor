@@ -144,6 +144,11 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     // Lock table entries. LockInfo carries no branch, so the branch comes from the owning session
     // (a lock's tag always belongs to its session's branch).
     for info in engine.locks().snapshot()? {
+        // PG keeps held row locks on the tuples themselves: pg_locks shows a tuple only while a
+        // backend waits for it.
+        if info.granted && info.tag.locktype == "tuple" {
+            continue;
+        }
         let owner = sessions.get(info.session);
         if let Some(f) = branch_filter {
             match &owner {
