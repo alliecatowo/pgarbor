@@ -41,6 +41,7 @@ mod sql_compaction;
 mod sql_concurrency_contract;
 mod sql_deferred_constraints;
 mod sql_detach_export_handles;
+mod merge_row_sources;
 mod sql_domain_literal_checks;
 mod sql_event_triggers;
 mod sql_fault_recovery;

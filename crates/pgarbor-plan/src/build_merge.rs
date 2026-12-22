@@ -10,14 +10,14 @@
 //! join output (slots found structurally in the planned node's `vars`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{
-    BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
+    Assignment, BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
 };
 use pgarbor_catalog::model::GeneratedKind;
 use pgarbor_types::TypeId;
 
 use crate::build;
 use crate::build_dml::{
-    check_update_targets, column_of, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
+    assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
     lower_value, remap_columns, table_ref, target_alias, target_checks, with_ctes,
 };
 use crate::context::PlannerState;
@@ -27,6 +27,40 @@ use crate::plan::{
     NodeKind, OutCol, PlanNode, UpdateSpec,
 };
 use crate::{planner, simplify, subplan};
+
+/// The `(a, b) = (SELECT ..)` items that the statement's parameters stand for. PostgreSQL numbers these
+/// items within each action, but keeps one list of output parameters per number for the whole statement
+/// (`multiexpr_params`, set by `build_subplan`, read by `fix_param_node`): the last action with an item of
+/// that number provides them.
+fn last_row_sources(m: &BoundMerge) -> Vec<&Assignment> {
+    let mut last: Vec<&Assignment> = Vec::new();
+    for w in &m.whens {
+        let MergeActionKind::Update { assignments } = &w.action else { continue };
+        for (i, a) in assignments.iter().filter(|a| row_source(a).is_some()).enumerate() {
+            match last.get_mut(i) {
+                Some(slot) => *slot = a,
+                None => last.push(a),
+            }
+        }
+    }
+    last
+}
+
+/// Whether item `number` (from 1) `a` of an action takes its values from `last`, planned as `row`. A
+/// correlated `last` sets its parameters only when its own action runs, and parameters of another type
+/// are not values of the column at all: what PostgreSQL then reads is leftover memory, so the item
+/// keeps its own sub-select.
+fn reads_last_row(a: &Assignment, last: &Assignment, row: &BoundExpr, number: usize) -> Result<bool> {
+    if std::ptr::eq(a, last) {
+        return Ok(true);
+    }
+    if a.targets.len() > last.targets.len() {
+        let id = (number << 16) + last.targets.len() + 1;
+        return Err(PgError::internal(format!("unexpected PARAM_MULTIEXPR ID: {id}")));
+    }
+    let uncorrelated = matches!(&row.kind, ExprKind::SubPlan(p) if p.args.is_empty());
+    Ok(uncorrelated && a.targets.iter().zip(&last.targets).all(|(t, l)| t.ty.oid == l.ty.oid))
+}
 
 /// MERGE.
 pub fn plan_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
@@ -141,6 +175,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         let c = subplan::process_sublinks(st, c)?;
         Some(remap_columns(c, &input_map)?)
     };
+    let row_sources = last_row_sources(m);
+    let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
     let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
     for w in &m.whens {
         let condition = match &w.condition {
@@ -157,8 +193,26 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             MergeActionKind::Update { assignments } => {
                 check_update_targets(target, assignments)?;
                 let mut pairs = Vec::new();
+                let mut number = 0;
                 for a in assignments {
-                    pairs.extend(lower_assignment(st, target, a)?);
+                    if row_source(a).is_none() {
+                        pairs.extend(lower_assignment(st, target, a)?);
+                        continue;
+                    }
+                    let last = row_sources.get(number).copied().unwrap_or(a);
+                    let row = match planned_rows.get(number).cloned().flatten() {
+                        Some(row) => row,
+                        None => plan_row_source(st, last)?,
+                    };
+                    if let Some(slot) = planned_rows.get_mut(number) {
+                        *slot = Some(row.clone());
+                    }
+                    number += 1;
+                    if reads_last_row(a, last, &row, number)? {
+                        pairs.extend(assign_fields(a, &row));
+                    } else {
+                        pairs.extend(lower_assignment(st, target, a)?);
+                    }
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
