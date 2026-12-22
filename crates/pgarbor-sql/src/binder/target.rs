@@ -153,6 +153,14 @@ pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
             break;
         }
     }
+    // A column of the view a DML statement modifies, whatever it stands for in the base table.
+    for item in b.scopes.last().into_iter().flat_map(|s| s.namespace.iter()) {
+        if let Some(view) = item.view {
+            if let Some(i) = item.columns.iter().position(|c| !c.dropped && (c.expr == *e || c.expr == *cur)) {
+                return Ok(i16::try_from(i + 1).ok().map(|attnum| ColumnOrigin { table: view.oid, attnum }));
+            }
+        }
+    }
     let cr = match &cur.kind {
         ExprKind::Column(cr) => *cr,
         // A VIRTUAL generated column reads as its expansion but still reports its stored column.

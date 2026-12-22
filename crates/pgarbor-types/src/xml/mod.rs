@@ -1,0 +1,365 @@
+//! The xml type and SQL/XML value functions (PG `utils/adt/xml.c`).
+//!
+//! An xml value is its text (`Datum::Text`): input only checks well-formedness, so the text is kept
+//! as written. [`output`] drops a redundant XML declaration like `xml_out` does.
+pub mod parser;
+pub mod serialize;
+pub mod xpath;
+
+use crate::context::IoCtx;
+use crate::datum::{Datum, TypeId};
+use parser::{Doc, Kind, Options};
+use pgarbor_common::{PgError, Result, SqlState};
+
+pub const INVALID_DOCUMENT: SqlState = SqlState(*b"2200M");
+pub const INVALID_CONTENT: SqlState = SqlState(*b"2200N");
+
+/// The XML declaration at the start of a value.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Decl {
+    pub version: Option<String>,
+    /// `standalone` when written.
+    pub standalone: Option<bool>,
+    /// Bytes the declaration occupies (0 when there is none).
+    pub len: usize,
+}
+
+/// PG `parse_xml_decl`: `Err` carries the error detail.
+pub fn parse_decl(s: &str) -> std::result::Result<Decl, &'static str> {
+    let Some(mut rest) = s.strip_prefix("<?xml") else {
+        return Ok(Decl::default());
+    };
+    if rest.chars().next().is_some_and(|c| parser::is_name_char(c) || c == ':') {
+        return Ok(Decl::default());
+    }
+    const SPACE: &str = "Space required.";
+    const UNFINISHED: &str = "Parsing XML declaration: '?>' expected.";
+    fn blanks(rest: &mut &str) -> bool {
+        let trimmed = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+        let skipped = trimmed.len() != rest.len();
+        *rest = trimmed;
+        skipped
+    }
+    fn value<'a>(rest: &mut &'a str) -> std::result::Result<&'a str, &'static str> {
+        blanks(rest);
+        *rest = rest.strip_prefix('=').ok_or("Invalid character value.")?;
+        blanks(rest);
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\'')).ok_or("Invalid character value.")?;
+        let body = &rest[1..];
+        let end = body.find(quote).ok_or("Invalid character value.")?;
+        *rest = &body[end + 1..];
+        Ok(&body[..end])
+    }
+    let mut decl = Decl::default();
+    if !blanks(&mut rest) {
+        return Err(SPACE);
+    }
+    rest = rest.strip_prefix("version").ok_or("Malformed declaration: missing version.")?;
+    decl.version = Some(value(&mut rest)?.to_string());
+    let mut blank = blanks(&mut rest);
+    if let Some(after) = rest.strip_prefix("encoding") {
+        if !blank {
+            return Err(SPACE);
+        }
+        rest = after;
+        value(&mut rest)?;
+        blank = blanks(&mut rest);
+    }
+    if let Some(after) = rest.strip_prefix("standalone") {
+        if !blank {
+            return Err(SPACE);
+        }
+        rest = after;
+        decl.standalone = Some(match value(&mut rest)? {
+            "yes" => true,
+            "no" => false,
+            _ => return Err("standalone accepts only 'yes' or 'no'."),
+        });
+        blanks(&mut rest);
+    }
+    rest = rest.strip_prefix("?>").ok_or(UNFINISHED)?;
+    decl.len = s.len() - rest.len();
+    Ok(decl)
+}
+
+/// PG `print_xml_decl`: writes a declaration unless every part of it is the default.
+fn print_decl(out: &mut String, version: Option<&str>, standalone: Option<bool>) -> bool {
+    if version.is_none_or(|v| v == "1.0") && standalone.is_none() {
+        return false;
+    }
+    out.push_str("<?xml version=\"");
+    out.push_str(version.unwrap_or("1.0"));
+    out.push('"');
+    match standalone {
+        Some(true) => out.push_str(" standalone=\"yes\""),
+        Some(false) => out.push_str(" standalone=\"no\""),
+        None => {}
+    }
+    out.push_str("?>");
+    true
+}
+
+/// A declaration followed by `body`; with no declaration a leading newline of the body is dropped.
+fn with_decl(version: Option<&str>, standalone: Option<bool>, body: &str) -> String {
+    let mut out = String::new();
+    if print_decl(&mut out, version, standalone) {
+        out.push_str(body);
+    } else {
+        out.push_str(body.strip_prefix('\n').unwrap_or(body));
+    }
+    out
+}
+
+/// PG `xml_out`.
+pub fn output(value: &str) -> String {
+    match parse_decl(value) {
+        Ok(decl) if decl.len > 0 => with_decl(decl.version.as_deref(), decl.standalone, &value[decl.len..]),
+        _ => value.to_string(),
+    }
+}
+
+/// PG `xml_doctype_in_content`: a doctype after only blanks, comments and PIs.
+fn doctype_in_content(mut s: &str) -> bool {
+    loop {
+        s = s.trim_start_matches([' ', '\t', '\n', '\r']);
+        let end = if s.starts_with("<!--") {
+            "-->"
+        } else if s.starts_with("<?") {
+            "?>"
+        } else {
+            return s.starts_with("<!DOCTYPE");
+        };
+        match s.find(end) {
+            Some(i) => s = &s[i + end.len()..],
+            None => return false,
+        }
+    }
+}
+
+/// A parsed value: the tree and whether it was read as a document.
+#[derive(Debug)]
+pub struct Parsed {
+    pub doc: Doc,
+    pub as_document: bool,
+    pub decl: Decl,
+}
+
+/// PG `xml_parse`: check `text` as a document or as content.
+pub fn parse_value(text: &str, document: bool, drop_blanks: bool) -> Result<Parsed> {
+    let (code, message) = if document {
+        (INVALID_DOCUMENT, "invalid XML document")
+    } else {
+        (INVALID_CONTENT, "invalid XML content")
+    };
+    let decl = match parse_decl(text) {
+        Ok(d) => d,
+        Err(detail) if !document => {
+            return Err(PgError::new(code, "invalid XML content: invalid XML declaration").with_detail(detail))
+        }
+        // libxml2 reports a bad declaration of a document itself.
+        Err(_) => Decl::default(),
+    };
+    let body = if document { text } else { text.get(decl.len..).unwrap_or("") };
+    let as_document = document || doctype_in_content(body);
+    let source = if as_document { text } else { body };
+    let opts = Options { document: as_document, drop_blanks, strict_namespaces: false };
+    match parser::parse(source, opts) {
+        Ok(doc) => Ok(Parsed { doc, as_document, decl }),
+        Err(detail) => Err(PgError::new(code, message).with_detail(detail)),
+    }
+}
+
+/// `value IS DOCUMENT`.
+pub fn is_document(value: &str) -> bool {
+    parse_value(value, true, false).is_ok()
+}
+
+/// PG `xmltotext_with_options` with `INDENT`.
+pub fn indent(value: &str, document: bool) -> Result<String> {
+    let parsed = parse_value(value, document, true)?;
+    let doc = &parsed.doc;
+    if doc.has_internal_subset {
+        return Err(PgError::unimplemented("TYP-42", "XMLSERIALIZE INDENT of XML with an internal DTD subset"));
+    }
+    let style = serialize::Style { format: true, ascii_text: true, ascii_attr: false };
+    let mut out = String::new();
+    if parsed.as_document {
+        if parsed.decl.len > 0 {
+            out.push_str("<?xml version=\"");
+            out.push_str(parsed.decl.version.as_deref().unwrap_or("1.0"));
+            out.push_str("\" encoding=\"UTF-8\"");
+            match parsed.decl.standalone {
+                Some(true) => out.push_str(" standalone=\"yes\""),
+                Some(false) => out.push_str(" standalone=\"no\""),
+                None => {}
+            }
+            out.push_str("?>\n");
+        }
+        serialize::node(&mut out, doc, 0, style, &[]);
+        if document && out.ends_with('\n') {
+            out.pop();
+        }
+    } else {
+        for (i, &child) in doc.nodes[0].children.iter().enumerate() {
+            if i > 0 && doc.nodes[child].kind != Kind::Text {
+                out.push('\n');
+            }
+            serialize::node(&mut out, doc, child, style, &[]);
+        }
+    }
+    Ok(out)
+}
+
+/// PG `escape_xml`: text content.
+pub fn escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#x0d;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// PG `map_sql_identifier_to_xml_name`.
+pub fn map_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String {
+    let mut out = String::with_capacity(ident.len());
+    let mut chars = ident.char_indices();
+    while let Some((i, c)) = chars.next() {
+        let first = i == 0;
+        if c == ':' && (first || fully_escaped) {
+            out.push_str("_x003A_");
+        } else if c == '_' && ident[i + 1..].starts_with('x') {
+            out.push_str("_x005F_");
+        } else if fully_escaped && first && ident.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("xml")) {
+            out.push_str(if c == 'x' { "_x0078_" } else { "_x0058_" });
+        } else if escape_period && c == '.' {
+            out.push_str("_x002E_");
+        } else {
+            let valid = c == ':'
+                || if first { parser::is_name_start(c) } else { parser::is_name_char(c) };
+            if valid {
+                out.push(c);
+            } else {
+                out.push_str(&format!("_x{:04X}_", u32::from(c)));
+            }
+        }
+    }
+    out
+}
+
+/// `xmlcomment(text)`.
+pub fn comment(text: &str) -> Result<String> {
+    if text.contains("--") || text.ends_with('-') {
+        return Err(PgError::new(SqlState(*b"2200S"), "invalid XML comment"));
+    }
+    Ok(format!("<!--{text}-->"))
+}
+
+/// `XMLPI`: `None` when the content is NULL.
+pub fn processing_instruction(target: &str, content: Option<Option<&str>>) -> Result<Option<String>> {
+    let fail = |detail: String| {
+        Err(PgError::new(SqlState(*b"2200T"), "invalid XML processing instruction").with_detail(detail))
+    };
+    if target.eq_ignore_ascii_case("xml") {
+        return fail(format!("XML processing instruction target name cannot be \"{target}\"."));
+    }
+    let name = map_name(target, false, false);
+    let mut out = format!("<?{name}");
+    match content {
+        Some(None) => return Ok(None),
+        Some(Some(text)) => {
+            if text.contains("?>") {
+                return fail("XML processing instruction cannot contain \"?>\".".to_string());
+            }
+            out.push(' ');
+            out.push_str(text.trim_start_matches(' '));
+        }
+        None => {}
+    }
+    out.push_str("?>");
+    Ok(Some(out))
+}
+
+/// PG `xmlconcat`: one declaration replaces those of the values.
+pub fn concat<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<String> {
+    let mut body = String::new();
+    let mut standalone = Some(true);
+    let mut version: Option<String> = None;
+    let mut no_version = false;
+    for value in values {
+        let decl = parse_decl(value).unwrap_or_default();
+        match decl.standalone {
+            None => standalone = None,
+            Some(false) if standalone == Some(true) => standalone = Some(false),
+            _ => {}
+        }
+        match (&decl.version, &version) {
+            (None, _) => no_version = true,
+            (Some(v), None) => version = Some(v.clone()),
+            (Some(v), Some(seen)) if v != seen => no_version = true,
+            _ => {}
+        }
+        body.push_str(&value[decl.len..]);
+    }
+    let version = if no_version { None } else { version };
+    let mut out = String::new();
+    if !no_version || standalone.is_some() {
+        print_decl(&mut out, version.as_deref(), standalone);
+    }
+    out.push_str(&body);
+    Ok(out)
+}
+
+/// The `STANDALONE` option of `XMLROOT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standalone {
+    Yes,
+    No,
+    NoValue,
+    Omitted,
+}
+
+/// PG `xmlroot`. `version` `None` removes the version.
+pub fn root(value: &str, version: Option<&str>, standalone: Standalone) -> String {
+    let decl = parse_decl(value).unwrap_or_default();
+    let standalone = match standalone {
+        Standalone::Yes => Some(true),
+        Standalone::No => Some(false),
+        Standalone::NoValue => None,
+        Standalone::Omitted => decl.standalone,
+    };
+    let mut out = String::new();
+    print_decl(&mut out, version, standalone);
+    out.push_str(&value[decl.len..]);
+    out
+}
+
+fn value_of(d: &Datum) -> Result<&str> {
+    d.as_str().ok_or_else(|| PgError::internal("xml value is not text"))
+}
+
+/// `xml_in`: the value is checked according to `xmloption`.
+pub fn input(ctx: &IoCtx, _ty: TypeId, s: &str) -> Result<Datum> {
+    parse_value(s, ctx.config.xml_option_document, false)?;
+    Ok(Datum::Text(s.to_string()))
+}
+
+pub fn text_output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
+    Ok(output(value_of(d)?))
+}
+
+pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+    let s = std::str::from_utf8(buf).map_err(|_| {
+        PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\"")
+    })?;
+    input(ctx, ty, s)
+}
+
+pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+    Ok(output(value_of(d)?).into_bytes())
+}

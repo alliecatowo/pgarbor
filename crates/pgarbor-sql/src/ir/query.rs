@@ -114,7 +114,7 @@ pub enum RangeKind {
         rel_kind: RelKind,
         /// Written `ONLY t` (no inheritance children; irrelevant while inheritance is unsupported).
         only: bool,
-        /// Which pseudo relation this is, if any (ON CONFLICT `excluded`).
+        /// Which pseudo relation this is, if any (ON CONFLICT `excluded`, RETURNING `old` / `new`).
         pseudo: Option<PseudoRelation>,
         /// `TABLESAMPLE` clause; only set on tables, materialized views and partitioned tables.
         sample: Option<Box<TableSample>>,
@@ -137,6 +137,10 @@ pub enum RangeKind {
 pub enum PseudoRelation {
     /// The row proposed for insertion, visible in `ON CONFLICT DO UPDATE` as `excluded`.
     Excluded,
+    /// The target row before the change, visible in RETURNING as `old` (amendment pgarbor-sql-returning-old-new).
+    Old,
+    /// The target row after the change, visible in RETURNING as `new`.
+    New,
 }
 
 /// One range-table entry.

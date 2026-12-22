@@ -973,6 +973,10 @@ pub struct ModifyTableNode {
     pub update: Option<UpdateSpec>,
     pub returning: Vec<BoundExpr>,
     pub returning_extra_from: Option<u32>,
+    /// The RETURNING input row of INSERT, UPDATE and DELETE ends with the rows before and after the change:
+    /// `.. ++ tableoid ++ old (ncols) ++ old tableoid ++ new (ncols) ++ new tableoid`, all NULL for a row
+    /// that does not exist (amendment pgarbor-sql-returning-old-new).
+    pub returning_versions: bool,
     /// `ModifyOp::Merge` only (amendment pgarbor-plan-merge-wco).
     pub merge: Option<MergeSpec>,
 }
