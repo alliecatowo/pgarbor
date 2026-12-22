@@ -484,3 +484,28 @@ fn dump_refuses_stored_references_to_relations_outside_its_inventory() {
         json_ok(c.sql("main","DELETE FROM kept"));
     }
 }
+
+#[test]
+fn dump_import_restores_routines_and_triggers() {
+    let c=Cli::new(); c.init();
+    for sql in [
+        "CREATE TABLE t(a int, b int)",
+        "CREATE TABLE log(a int)",
+        "CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT $1 * 2; END",
+        "CREATE FUNCTION bump() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE t SET a = 1; UPDATE t SET b = twice(a); END",
+        "CREATE TABLE u(a int DEFAULT twice(21), g int GENERATED ALWAYS AS (twice(a)) STORED)",
+        "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (new.a); RETURN new; END $$",
+        "CREATE TRIGGER noted AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION note()",
+        "INSERT INTO t VALUES (7, 8)",
+    ] { json_ok(c.sql("main",sql)); }
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT a FROM log"),json!([[7]]));
+    ok(c.run(&["exec",path(&dest),"-c","SELECT bump()"]));
+    assert_eq!(rows("SELECT a, b FROM t"),json!([[1,2]]));
+    ok(c.run(&["exec",path(&dest),"-c","INSERT INTO u DEFAULT VALUES"]));
+    assert_eq!(rows("SELECT a, g FROM u"),json!([[42,84]]));
+}

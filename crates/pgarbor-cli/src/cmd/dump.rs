@@ -287,8 +287,10 @@ struct TableDdl {
 /// one. A table waiting on something that depends on its own existence is created up to such a
 /// column and completed with `ADD COLUMN`, which keeps the column order. A row type is complete
 /// once its table has every column and the row types of those columns are complete too. Tables for
-/// which neither works are returned.
-fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
+/// which neither works are returned. Routines are placed among the tables, each as soon as the
+/// routines and tables it depends on exist, and those that never can be are returned too.
+fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut String) -> Vec<String> {
+    let mut defined = vec![false; routines.len()];
     let mut created = std::collections::HashSet::<&str>::new();
     let mut complete = std::collections::HashSet::<&str>::new();
     let ready = |c: &ColumnDdl, created: &std::collections::HashSet<&str>, complete: &std::collections::HashSet<&str>| {
@@ -314,6 +316,18 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
         for (table, done) in tables.iter().zip(&emitted) {
             if *done == Some(table.columns.len()) && table.columns.iter().all(|c| c.row_type.as_deref().is_none_or(|oid| complete.contains(oid))) {
                 progressed |= complete.insert(table.oid.as_str());
+            }
+        }
+        for (routine, done) in routines.iter().zip(&mut defined) {
+            if !*done
+                && routine.needs.iter().all(|oid| created.contains(oid.as_str()))
+                && routine.needs_complete.iter().all(|oid| complete.contains(oid.as_str()))
+            {
+                text.push_str(routine.def.trim_end());
+                text.push_str(";\n");
+                created.insert(routine.oid.as_str());
+                *done = true;
+                progressed = true;
             }
         }
         for (table, done) in tables.iter().zip(&mut emitted) {
@@ -359,7 +373,54 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
         created.extend(provides(&tables[index], count));
         emitted[index] = Some(count);
     }
-    tables.iter().zip(emitted).filter(|(table, done)| *done != Some(table.columns.len())).map(|(table, _)| table.qualified.clone()).collect()
+    tables.iter().zip(emitted).filter(|(table, done)| *done != Some(table.columns.len())).map(|(table, _)| format!("{} (table): columns that cannot be declared after what they use", table.qualified))
+        .chain(routines.iter().zip(defined).filter(|(_, done)| !done).map(|(routine, _)| format!("{} (routine): depends on objects that cannot be created before it", routine.qualified)))
+        .collect()
+}
+
+/// One function or procedure, with what must exist before it can be defined.
+struct RoutineDdl {
+    oid: String,
+    qualified: String,
+    /// `pg_get_functiondef`, without the terminating semicolon.
+    def: String,
+    /// Routines and identity sequences the definition uses.
+    needs: Vec<String>,
+    /// Tables the definition uses, which needs all their columns.
+    needs_complete: Vec<String>,
+}
+
+/// The user's functions and procedures. Those the dump cannot reproduce are added to `blockers`.
+fn read_routines(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<RoutineDdl>> {
+    let mut routines=Vec::new();
+    for p in text_rows(s,"SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY p.oid")? {
+        let oid=required(&p,0)?.to_owned();
+        let qualified=qualified_name(required(&p,1)?,required(&p,2)?)?;
+        if !matches!(required(&p,3)?,"f"|"p") {blockers.push(format!("{qualified} (routine): aggregate or window function"));continue;}
+        if required(&p,4)?!="10" || p.get(5).is_some_and(Option::is_some) {blockers.push(format!("{qualified} (routine): custom ownership or privileges"));continue;}
+        let number=oid.parse::<u32>().map_err(|_|CliError::internal("invalid routine oid"))?;
+        let rows=text_rows(s,&format!("SELECT pg_get_functiondef({number}::oid)"))?;
+        let def=required(rows.first().ok_or_else(||CliError::internal("missing routine definition"))?,0)?.to_owned();
+        routines.push(RoutineDdl {oid,qualified,def,needs:Vec::new(),needs_complete:Vec::new()});
+    }
+    Ok(routines)
+}
+
+/// `CREATE TRIGGER` for every user trigger, each followed by its firing state when not the default.
+fn read_triggers(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+    let mut triggers=Vec::new();
+    for t in text_rows(s,"SELECT pg_get_triggerdef(t.oid), t.tgenabled, t.tgisinternal, n.nspname, c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY t.tgrelid, t.tgname")? {
+        let table=qualified_name(required(&t,3)?,required(&t,4)?)?;
+        let state=match required(&t,1)? {"D"=>Some("DISABLE"),"R"=>Some("ENABLE REPLICA"),"A"=>Some("ENABLE ALWAYS"),_=>None};
+        if required(&t,2)?=="t" {
+            // Reloading the constraint recreates its triggers in the default state only.
+            if state.is_some() {blockers.push(format!("{table} (table): disabled or replica constraint triggers"));}
+            continue;
+        }
+        triggers.push(format!("{};\n",required(&t,0)?));
+        if let Some(state)=state {triggers.push(format!("ALTER TABLE {table} {state} TRIGGER {};\n",quote_ident(required(&t,5)?)?));}
+    }
+    Ok(triggers)
 }
 
 fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,usize,u64)> {
@@ -374,9 +435,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     for t in text_rows(s,"SELECT n.nspname, t.typname, t.typtype FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND t.typtype IN ('e','d','r','m') ORDER BY n.nspname, t.typname")? {
         blockers.push(format!("{} ({})",qualified_name(required(&t,0)?,required(&t,1)?)?,typtype_name(required(&t,2)?)));
     }
-    for p in text_rows(s,"SELECT n.nspname, p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY n.nspname, p.proname")? {
-        blockers.push(format!("{} (routine)",qualified_name(required(&p,0)?,required(&p,1)?)?));
-    }
+    let mut routines=read_routines(s,&mut blockers)?;
+    let triggers=read_triggers(s,&mut blockers)?;
     for d in text_rows(s,"SELECT objoid FROM pg_description WHERE objoid >= 16384 ORDER BY objoid")? {
         let oid=required(&d,0)?;
         match relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid)) {
@@ -405,6 +465,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     for (sql,what) in [
         ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
         ("SELECT oid FROM pg_policy","row-level security policies"),
+        ("SELECT oid FROM pg_event_trigger","event triggers"),
         ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384","user-defined rules"),
         ("SELECT oid FROM pg_operator WHERE oid >= 16384","user-defined operators"),
         ("SELECT oid FROM pg_cast WHERE oid >= 16384","user-defined casts"),
@@ -423,6 +484,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}}
+    // A string body may name what a later statement creates, so it is not checked on reload.
+    if !args.data_only && !routines.is_empty() {text.push_str("SET check_function_bodies = false;\n");}
     let sequences=read_sequences(s,&relations)?;
     // Identity sequences are created by ADD ... AS IDENTITY; all others precede the tables whose
     // defaults call them.
@@ -461,6 +524,23 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             type_needs.entry(required(&row,0)?.to_owned()).or_default().push(table.clone());
         }
     }
+    // Per column default: the routines it calls, which are defined after some tables.
+    let mut routine_needs=std::collections::HashMap::<String,Vec<String>>::new();
+    for row in text_rows(s,"SELECT objid, refobjid FROM pg_depend WHERE classid=2604 AND refclassid=1255")? {
+        let routine=required(&row,1)?;
+        if routines.iter().any(|r|r.oid==routine) {routine_needs.entry(required(&row,0)?.to_owned()).or_default().push(routine.to_owned());}
+    }
+    for row in text_rows(s,"SELECT objid, refclassid, refobjid FROM pg_depend WHERE classid=1255")? {
+        let (routine,class,referenced)=(required(&row,0)?,required(&row,1)?,required(&row,2)?);
+        let is_routine=class=="1255" && referenced!=routine && routines.iter().any(|r|r.oid==referenced);
+        let Some(entry)=routines.iter_mut().find(|r|r.oid==routine) else {continue;};
+        if is_routine {entry.needs.push(referenced.to_owned());}
+        else if class=="1247" {entry.needs_complete.extend(row_types.get(referenced).cloned());}
+        else if class=="1259" {
+            if sequences.iter().any(|q|q.oid==referenced && q.owner.as_ref().is_some_and(|o|o.identity)) {entry.needs.push(referenced.to_owned());}
+            else if relations.iter().any(|r|r.first().and_then(|v|v.as_deref())==Some(referenced) && r.get(3).and_then(|v|v.as_deref())==Some("r")) {entry.needs_complete.push(referenced.to_owned());}
+        }
+    }
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
@@ -489,7 +569,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
                 def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
             } else if let Some(default)=expression {
-                if needs.is_some() || default_oid.is_some_and(|oid|type_needs.contains_key(oid)) {
+                if needs.is_some() || default_oid.is_some_and(|oid|type_needs.contains_key(oid) || routine_needs.contains_key(oid)) {
                     let delayed=if default_oid.is_some_and(|oid|index_needs.contains(oid)) {&mut index_defaults} else {&mut delayed_defaults};
                     delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
@@ -514,6 +594,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 Some(oid)=>(needs.cloned().unwrap_or_default(),column_reads.get(oid).cloned().unwrap_or_default()),
                 None=>Default::default(),
             };
+            if generated.is_some() {needs.extend(default_oid.and_then(|oid|routine_needs.get(oid)).into_iter().flatten().cloned());}
             let row_type=column_types.get(&attnum).cloned();
             needs.extend(row_type.clone());
             // A generation expression may build, or take apart, the values of its own column and
@@ -567,9 +648,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
-    for qualified in schedule_tables(&table_ddl,&mut text) {
-        blockers.push(format!("{qualified} (table): columns that cannot be declared after what they use"));
-    }
+    if args.data_only {routines.clear();}
+    blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
         blockers.retain(|b|seen.insert(b.clone()));
@@ -599,7 +679,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
     }
     // Foreign keys go last so forward, self and mutual references find their target unique index.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
+    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain(triggers) {text.push_str(&ddl);}}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     Ok((text,tables.len(),rows))

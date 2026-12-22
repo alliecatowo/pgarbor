@@ -80,6 +80,7 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     let mut parens = 0u32;
     let mut semis = Vec::new();
     let mut meaningful = false;
+    let mut routine = RoutineBody::default();
     while i < c.len() {
         match &mut state {
             LexState::Normal => {
@@ -94,10 +95,23 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
                 if c[i] == '$' {
                     if let Some(tag) = dollar_delimiter(&c, i) { i += tag.chars().count(); state = LexState::Dollar(tag); meaningful = true; continue; }
                 }
+                if c[i].is_alphabetic() || c[i] == '_' || !c[i].is_ascii() {
+                    let end = c[i..].iter().position(|&ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$' || !ch.is_ascii())).map_or(c.len(), |n| i + n);
+                    // `E'...'` is a literal prefix, not a word.
+                    if !(end == i + 1 && matches!(c[i], 'e' | 'E') && c.get(end) == Some(&'\'')) {
+                        routine.word(&c[i..end], parens);
+                    }
+                    meaningful = true;
+                    i = end;
+                    continue;
+                }
                 match c[i] {
                     '(' => { parens = parens.saturating_add(1); meaningful = true; }
                     ')' => { parens = parens.saturating_sub(1); meaningful = true; }
-                    ';' if parens == 0 => semis.push(i),
+                    ';' if parens == 0 && routine.depth == 0 => {
+                        semis.push(i);
+                        routine = RoutineBody::default();
+                    }
                     _ => meaningful = true,
                 }
                 i += 1;
@@ -124,6 +138,37 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     }
     let depth = parens;
     (semis, state, depth, meaningful)
+}
+
+/// psql's tracking of `CREATE [OR REPLACE] {FUNCTION | PROCEDURE}` statements, whose
+/// `BEGIN ATOMIC ... END` bodies hold semicolons that do not end the statement.
+#[derive(Default)]
+struct RoutineBody {
+    /// The first four words of the statement, lowercased.
+    head: Vec<String>,
+    /// `BEGIN` and `CASE` blocks still open.
+    depth: u32,
+}
+
+impl RoutineBody {
+    fn word(&mut self, word: &[char], parens: u32) {
+        let word = word.iter().collect::<String>().to_ascii_lowercase();
+        if self.head.len() < 4 {
+            self.head.push(word.clone());
+        }
+        let is_routine = |i: usize| self.head.get(i).is_some_and(|w| w == "function" || w == "procedure");
+        let create = self.head.first().is_some_and(|w| w == "create")
+            && (is_routine(1) || (self.head.get(1).is_some_and(|w| w == "or") && self.head.get(2).is_some_and(|w| w == "replace") && is_routine(3)));
+        if !create || parens != 0 {
+            return;
+        }
+        match word.as_str() {
+            "begin" => self.depth = self.depth.saturating_add(1),
+            "case" if self.depth > 0 => self.depth = self.depth.saturating_add(1),
+            "end" => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+    }
 }
 
 /// True only for `COPY <table> [(cols)] FROM STDIN ...`. Words inside parentheses (column
@@ -293,6 +338,14 @@ mod tests {
         assert_eq!(items[1].text, "select 2 -- ;");
         assert_eq!(items[2].text, "select $$;$$");
         assert_eq!(items[3].text, "select (1; 2)");
+    }
+
+    #[test]
+    fn atomic_routine_bodies_keep_their_semicolons() {
+        let items = split_script("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n SELECT CASE WHEN true THEN 1 END;\n SELECT 2;\nEND;\nBEGIN; SELECT 3; END;").expect("script");
+        assert_eq!(items.len(), 4);
+        assert!(items[0].text.ends_with("SELECT 2;\nEND"), "{}", items[0].text);
+        assert_eq!(items[1].text, "BEGIN");
     }
 
     #[test]
