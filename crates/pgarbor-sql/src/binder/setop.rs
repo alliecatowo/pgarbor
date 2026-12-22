@@ -172,6 +172,30 @@ fn wrap_set_operation(child: BoundQuery) -> Result<BoundQuery> {
     if matches!(child.body, QueryBody::SetOp(_)) { derived_select(child) } else { Ok(child) }
 }
 
+/// Undo [`derived_select`] when its target list still only reads the columns of the query under it.
+fn unwrap_uncast(query: &mut BoundQuery) -> Result<()> {
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
+    let uncast = sel.target_list.iter().enumerate().all(|(i, t)| {
+        matches!(&t.expr.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && usize::try_from(c.attnum).is_ok_and(|n| n == i + 1))
+    });
+    if !uncast {
+        return Ok(());
+    }
+    let Some(RangeEntry { kind: RangeKind::Subquery { query: mut child }, .. }) = sel.range_table.pop() else {
+        return Err(PgError::internal("set operation: derived SELECT lost its query"));
+    };
+    rule_walk::walk_query(&mut child, 1, &mut |e, depth| {
+        if let ExprKind::Column(c) = &mut e.kind {
+            if c.levels_up > depth {
+                c.levels_up -= 1;
+            }
+        }
+        Ok(false)
+    })?;
+    *query = *child;
+    Ok(())
+}
+
 /// `SELECT #1.c1, .., #1.cN FROM (<child>) unnamed_subquery`: the rows of `child` with a target list,
 /// whose entries can be cast like those of any SELECT body. `child` moves one query level down, away
 /// from the queries around it.
@@ -343,6 +367,7 @@ pub fn bind_set_operation(
     let lpos = column_positions(b, left, width);
     let rpos = column_positions(b, right, width);
 
+    let nested = [matches!(l.body, QueryBody::SetOp(_)), matches!(r.body, QueryBody::SetOp(_))];
     let mut l = wrap_set_operation(l)?;
     let mut r = wrap_set_operation(r)?;
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
@@ -364,6 +389,13 @@ pub fn bind_set_operation(
             order::require_equality_op(b, common, lpos.get(i).copied().flatten())?;
         }
         types.push(common);
+    }
+
+    // A nested operation whose columns needed no cast stays as written.
+    for (child, nested) in [(&mut l, nested[0]), (&mut r, nested[1])] {
+        if nested {
+            unwrap_uncast(child)?;
+        }
     }
 
     // Output names come from the LEFT side (PG `transformSetOperationTree`).
