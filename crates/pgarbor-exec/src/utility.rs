@@ -16,7 +16,7 @@
 //!     (`index_maint::build_index`); tag `REINDEX`;
 //!   - `Cluster`: `[table]` or `[table, index]`; records the chosen index as `indisclustered`
 //!     (clearing its siblings) via [`run_ddl`]; the reorder itself is a no-op; tag `CLUSTER`;
-//!   - `Vacuum`, `Analyze`, `Checkpoint`: accepted no-ops (no dead tuples exist, no
+//!   - `Checkpoint`: accepted no-ops (no dead tuples exist, no
 //!     statistics are kept, durability is per commit); tags `VACUUM`, `ANALYZE`, `CHECKPOINT`.
 use pgarbor_catalog::model::{acl_mode, IndexMethod, RelKind};
 use pgarbor_catalog::partition;
@@ -26,7 +26,6 @@ use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
-use crate::index_method::brin;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::error;
@@ -160,8 +159,6 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
 
 pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Vacuum => vacuum(cx, targets),
-        MaintenanceKind::Analyze => analyze(cx, targets),
         MaintenanceKind::Cluster => cluster(cx, targets),
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
@@ -171,54 +168,8 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
     }
 }
 
-/// VACUUM: there are no dead rows to remove (core reclaims old versions), so what is left is
-/// `brinvacuumcleanup`: summarize the ranges of BRIN indexes that need it. Tables the role may not
-/// maintain and tables being written are left alone. Empty `targets` = every table.
-fn vacuum(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
-    let snap = cx.se.env.snapshot().clone();
-    let mut tables: Vec<Oid> = snap
-        .data()
-        .indexes
-        .values()
-        .filter(|i| i.method == IndexMethod::Brin && i.valid && (targets.is_empty() || targets.contains(&i.table)))
-        .map(|i| i.table)
-        .collect();
-    tables.sort_unstable();
-    tables.dedup();
-    for table in tables {
-        let stored = snap.relation(table).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView));
-        if !stored || perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]).is_err() {
-            continue;
-        }
-        let td = tabledesc::build_table_desc(&cx.se, table)?;
-        let mut rt = Runtime::default();
-        let mut ex = Executor::new(&mut rt, &mut *cx);
-        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
-            brin::summarize(&mut ex, &td, idx, brin::Ranges::Stale)?;
-        }
-    }
-    Ok(ExecResult::command("VACUUM"))
-}
-
 /// ANALYZE (PG `vacuum_is_permitted_for_relation`): a table the role may not MAINTAIN is skipped with a
 /// WARNING (SQLSTATE 01000), not an error. Other errors propagate.
-fn analyze(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
-    for &oid in targets {
-        match perm::require_relation_privilege(&cx.se, oid, acl_mode::MAINTAIN, &[]) {
-            Ok(()) => {}
-            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
-                let name = cx.se.env.snapshot().relation(oid).map(|r| r.name.clone()).unwrap_or_default();
-                cx.notice(
-                    PgError::new(SqlState::WARNING, format!("permission denied to analyze \"{name}\", skipping it"))
-                        .with_severity(Severity::Warning),
-                );
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(ExecResult::command("ANALYZE"))
-}
-
 /// CLUSTER: `targets` is `[table]` (plain) or `[table, index]` (`USING index`). The chosen index
 /// becomes the table's `indisclustered` index and clears the flag on its siblings (cluster.c
 /// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The physical
@@ -559,8 +510,6 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Vacuum, &[]).unwrap().tag(), "VACUUM");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Analyze, &[]).unwrap().tag(), "ANALYZE");
         assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster, &[]).unwrap().tag(), "CLUSTER");
         assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
     }

@@ -21,3 +21,6 @@ proptest = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 libm = "0.2"
+
+[lints]
+workspace = true

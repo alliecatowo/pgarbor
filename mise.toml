@@ -9,3 +9,11 @@ uv = "latest"
 [tasks.clean-builds]
 description = "Delete idle build output from other worktrees (--dry-run to preview)"
 run = "bash scripts/clean-builds.sh"
+
+[tasks.lint]
+description = "Clippy on non-test engine code, with the rules in Cargo.toml [workspace.lints]"
+run = "cargo clippy --locked --workspace --lib --bins"
+
+[tasks.app-fixtures]
+description = "Run the apps in tests/apps against a live pgarbor serve (names optional)"
+run = "bash scripts/app-fixtures.sh"

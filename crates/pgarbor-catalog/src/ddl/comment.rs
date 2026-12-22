@@ -288,6 +288,12 @@ impl<'a> CatalogTxn<'a> {
         for object in text_search {
             self.put_ext(object)?;
         }
+        let statistics: Vec<_> =
+            self.data().statistics_objects().filter(|s| old_roles.contains(&s.owner)).cloned().collect();
+        for mut s in statistics {
+            s.owner = new_owner;
+            self.put_ext(ExtObject::Statistic(s))?;
+        }
 
         for oid in self.large_objects_owned_by(old_roles)? {
             self.set_large_object_owner(oid, new_owner)?;
