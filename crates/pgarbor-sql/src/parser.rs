@@ -281,14 +281,19 @@ fn stage_statement(
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
+        recursive_view_needs_columns(&toks, src)?;
         let recursive = recursive_view(&toks);
         let is_recursive_view = recursive.is_some();
         let toks = recursive.unwrap_or(toks);
-        if is_recursive_view && trailer.as_ref().is_some_and(|t| t.check_option.is_some()) {
-            return Err(PgError::new(
-                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                "WITH CHECK OPTION not supported on recursive views",
-            ));
+        if is_recursive_view {
+            if let Some(at) = trailer.as_ref().and_then(|t| t.check_option_at) {
+                let mut e = PgError::new(
+                    pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+                    "WITH CHECK OPTION not supported on recursive views",
+                );
+                e.position = src.char_pos(at);
+                return Err(e);
+            }
         }
         view_trailer = trailer;
         let (ast_toks, groups) = identity_opts::extract(&toks, src)?;
@@ -1100,6 +1105,38 @@ fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
     }
     out
+}
+
+/// gram.y `CREATE ... RECURSIVE VIEW qualified_name '(' columnList ')' AS`: a recursive view written
+/// without its column list fails with a syntax error at the `AS` that follows the name.
+fn recursive_view_needs_columns(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let kind = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let mut r = 1;
+    while matches!(word(r).as_deref(), Some("OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNLOGGED" | "LOCAL" | "GLOBAL")) {
+        r += 1;
+    }
+    if word(r).as_deref() != Some("RECURSIVE") || word(r + 1).as_deref() != Some("VIEW") {
+        return Ok(());
+    }
+    // qualified_name: word ('.' word)*
+    let mut k = r + 2;
+    if !matches!(kind(k), Some(Token::Word(_))) {
+        return Ok(());
+    }
+    k += 1;
+    while matches!(kind(k), Some(Token::Period)) && matches!(kind(k + 1), Some(Token::Word(_))) {
+        k += 2;
+    }
+    if word(k).as_deref() == Some("AS") {
+        return Err(diag::syntax_error_near("AS", src.char_pos(toks[sig[k]].span.start)));
+    }
+    Ok(())
 }
 
 /// `CREATE [OR REPLACE] [TEMP] RECURSIVE VIEW v (cols) [WITH (..)] AS query` is
