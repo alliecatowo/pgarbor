@@ -1285,6 +1285,7 @@ mod tests {
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
+            extensions: Vec::new(),
         }
     }
 }
