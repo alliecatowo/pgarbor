@@ -52,3 +52,21 @@ fn a_null_variable_folds_a_strict_operator_around_a_query() {
     let err = s.simple_query("DO $$ DECLARE a int := 0; s int; r bool; BEGIN r := (1 / a) <= s; END $$").expect_err("simple");
     assert_eq!(err.sqlstate.code(), "22012");
 }
+
+#[test]
+fn only_a_cloned_trigger_is_refused_for_moving_a_row_between_partitions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE pt (a int, b int) PARTITION BY LIST (a)");
+    execute(&mut s, "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)");
+    execute(&mut s, "CREATE TABLE pt2 PARTITION OF pt FOR VALUES IN (2)");
+    execute(&mut s, "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 2; RETURN NEW; END $$");
+    execute(&mut s, "CREATE TRIGGER x BEFORE INSERT ON pt1 FOR EACH ROW EXECUTE FUNCTION tf()");
+    let err = s.simple_query("INSERT INTO pt VALUES (1, 1)").expect_err("own trigger");
+    assert_eq!(err.sqlstate.code(), "23514");
+    execute(&mut s, "DROP TRIGGER x ON pt1");
+    execute(&mut s, "CREATE TRIGGER y BEFORE INSERT ON pt FOR EACH ROW EXECUTE FUNCTION tf()");
+    let err = s.simple_query("INSERT INTO pt VALUES (1, 1)").expect_err("cloned trigger");
+    assert_eq!(err.sqlstate.code(), "0A000");
+    assert_eq!(err.detail.as_deref(), Some("Before executing trigger \"y\", the row was to be in partition \"public.pt1\"."));
+}
