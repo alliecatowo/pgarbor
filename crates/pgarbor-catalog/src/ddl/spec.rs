@@ -705,6 +705,9 @@ pub enum NameChange {
     Schema { oid: Oid, old: String, new: String },
     /// Type rename / SET SCHEMA (`'a'::mood`). `old_schema.old` became `new_schema.new`.
     Type { oid: Oid, old_schema: String, old: String, new_schema: String, new: String },
+    /// Rename / SET SCHEMA of an object written as a `'name'::<regtype>` constant (text search
+    /// configurations and dictionaries).
+    RegObject { regtype: &'static str, old_schema: String, old: String, new_schema: String, new: String },
     /// Function rename / SET SCHEMA. `old_schema.old` became `new_schema.new`.
     Function { oid: Oid, old_schema: String, old: String, new_schema: String, new: String },
 }

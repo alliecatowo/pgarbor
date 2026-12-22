@@ -178,6 +178,7 @@ fn needle_of(change: &NameChange, env: &CatalogEnv) -> Result<String> {
         | NameChange::Relation { old, .. }
         | NameChange::Schema { old, .. }
         | NameChange::Type { old, .. }
+        | NameChange::RegObject { old, .. }
         | NameChange::Function { old, .. } => old.clone(),
         NameChange::RelationSchema { oid, .. } => relation_name(env, *oid)?,
     })
@@ -420,6 +421,13 @@ fn apply_common_rules(
                         repl[idx] = Some(sql_literal(&value));
                     }
                 }
+                if let NameChange::RegObject { regtype, old_schema, old, new_schema, new } = change {
+                    if matches!(at(sig, j + 1), Some(Token::DoubleColon)) && is_kw(at(sig, j + 2), &[regtype]) {
+                        if let Some(value) = reg_object_value(s, [old_schema, old, new_schema, new])? {
+                            repl[idx] = Some(sql_literal(&value));
+                        }
+                    }
+                }
             }
             Token::Word(_) => match change {
                 NameChange::Schema { old, new, .. } => {
@@ -554,6 +562,20 @@ fn regclass_value(s: &str, change: &NameChange, env: &CatalogEnv) -> Result<Opti
         },
         _ => Ok(None),
     }
+}
+
+/// The new text of a `'...'::regconfig` or `::regdictionary` literal, or `None` when the literal
+/// does not name the object that moved from `old_schema.old`.
+fn reg_object_value(s: &str, [old_schema, old, new_schema, new]: [&String; 4]) -> Result<Option<String>> {
+    let Some(parts) = split_qualified(s) else {
+        return Ok(None);
+    };
+    Ok(match parts.as_slice() {
+        [name] if name == old && old_schema == new_schema => Some(quote_identifier(new)?),
+        [name] if name == old => Some(qualified(new_schema, new)?),
+        [schema, name] if schema == old_schema && name == old => Some(qualified(new_schema, new)?),
+        _ => None,
+    })
 }
 
 /// Split `public."My Seq"` into unquoted parts (unquoted parts fold to lower case, as regclass input
@@ -844,7 +866,10 @@ fn apply_view_rules(sig: &Sig<'_>, scan: &FromScan, change: &NameChange, env: &C
         NameChange::RelationSchema { oid, old_schema, new_schema } => {
             relation_schema_view_rules(sig, scan, *oid, *old_schema, *new_schema, env, repl)
         }
-        NameChange::Schema { .. } | NameChange::Type { .. } | NameChange::Function { .. } => Ok(()),
+        NameChange::Schema { .. }
+        | NameChange::Type { .. }
+        | NameChange::RegObject { .. }
+        | NameChange::Function { .. } => Ok(()),
     }
 }
 
@@ -1186,6 +1211,20 @@ mod tests {
         let change = NameChange::Schema { oid: 16400, old: "s".to_string(), new: "Sx".to_string() };
         assert_eq!(common("s.f(x) + 1", &change)?, "\"Sx\".f(x) + 1");
         assert_eq!(common("'a'::s.mood", &change)?, "'a'::\"Sx\".mood");
+        Ok(())
+    }
+
+    #[test]
+    fn text_search_renames_follow_reg_literals() -> Result<()> {
+        let change = NameChange::RegObject {
+            regtype: "regconfig",
+            old_schema: "public".to_string(),
+            old: "c1".to_string(),
+            new_schema: "public".to_string(),
+            new: "c2".to_string(),
+        };
+        assert_eq!(common("to_tsvector('c1'::regconfig, 'c1')", &change)?, "to_tsvector('c2'::regconfig, 'c1')");
+        assert_eq!(common("'s.c1'::regconfig", &change)?, "'s.c1'::regconfig");
         Ok(())
     }
 
