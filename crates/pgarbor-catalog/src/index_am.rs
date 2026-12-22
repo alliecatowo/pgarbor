@@ -194,6 +194,8 @@ pub fn key_rule(opclass: Oid) -> Option<KeyRule> {
             "tsvector_ops" => Some(KeyRule::TsVector),
             _ => None,
         },
+        // Inclusion summaries are lossy: every range holding a value is read and rechecked.
+        3580 if row.name.ends_with("_inclusion_ops") => Some(KeyRule::Scan),
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
         _ => None,
     }
@@ -366,9 +368,10 @@ mod tests {
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
                 783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),
                 783 | 4000 => assert_eq!(rule, Some(KeyRule::Scan)),
-                3580 if row.name.contains("bloom") || row.name.contains("multi") || row.name.contains("inclusion") => {
+                3580 if row.name.contains("bloom") || row.name.contains("multi") => {
                     assert_eq!(rule, None, "{}", row.name)
                 }
+                3580 if row.name.contains("inclusion") => assert_eq!(rule, Some(KeyRule::Scan), "{}", row.name),
                 3580 => assert_eq!(rule, Some(KeyRule::MinMax), "{}", row.name),
                 _ => {}
             }
