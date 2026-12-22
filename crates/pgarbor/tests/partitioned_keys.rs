@@ -330,3 +330,17 @@ fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
     let inherited = "SELECT conislocal::text || ' ' || coninhcount::text FROM pg_constraint WHERE conrelid = 'c4'::regclass";
     assert_eq!(texts(s, inherited), [["false 1"]]);
 }
+
+#[test]
+fn detach_partition_unlinks_constraints_from_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int PRIMARY KEY) PARTITION BY LIST (i)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)");
+    let links = "SELECT conname::text, (conparentid <> 0)::text, conislocal::text, coninhcount::text \
+                 FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'p'";
+    assert_eq!(texts(s, links), [["c_pkey", "true", "false", "1"]]);
+    execute(s, "ALTER TABLE p DETACH PARTITION c");
+    assert_eq!(texts(s, links), [["c_pkey", "false", "true", "0"]]);
+}
