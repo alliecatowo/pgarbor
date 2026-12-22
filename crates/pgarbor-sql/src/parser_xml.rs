@@ -13,6 +13,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
+use crate::strict_check::is_reserved;
 
 /// Function name standing for a rewritten XML construct.
 pub const XML_MARKER: &str = "\0xml";
@@ -172,7 +173,8 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
     // `FROM item name (columns)`, an alias without `AS`: the item is a relation or function name,
     // or ends in a parenthesis.
     let bare_alias = || {
-        let identifier = |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.quote_style.is_some() || w.keyword == Keyword::NoKeyword);
+        // A function or relation name, which may be a keyword sqlparser knows (`UNNEST`, `CAST`).
+        let item_word = |k: usize| word(&toks[k]).filter(|w| !matches!(w.as_str(), "FROM" | "JOIN" | "LATERAL"));
         // `function(..) WITH ORDINALITY name (columns)`: the item ends before `WITH`.
         let ordinality = at(1).as_deref() == Some("ORDINALITY")
             && at(2).as_deref() == Some("WITH")
@@ -192,14 +194,24 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
                 let Some(k) = i.checked_sub(1) else { return false };
                 i = k;
             }
-            if i.checked_sub(1).is_some_and(|k| identifier(&toks[k])) {
-                i -= 1;
+            if let Some(k) = i.checked_sub(1) {
+                if matches!(toks[k].token, Token::Word(_)) && (toks[k].token.to_string().starts_with('"') || item_word(k).is_some()) {
+                    i = k;
+                }
             }
-        } else if !identifier(&toks[i]) {
-            return false;
+        } else if !matches!(&toks[i].token, Token::Word(w) if w.quote_style.is_some()) {
+            // A reserved word names an item only after a schema.
+            let qualified = i.checked_sub(1).is_some_and(|k| toks[k].token == Token::Period);
+            let named = item_word(i).is_some_and(|w| qualified || !is_reserved(&w.to_ascii_lowercase()));
+            if !named {
+                return false;
+            }
         }
         while i >= 2 && toks[i - 1].token == Token::Period {
             i -= 2;
+        }
+        if i.checked_sub(1).and_then(|k| word(&toks[k])).as_deref() == Some("ONLY") {
+            i -= 1;
         }
         xmltable_from_position(toks, i)
     };

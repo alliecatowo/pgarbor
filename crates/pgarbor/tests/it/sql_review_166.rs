@@ -969,3 +969,26 @@ fn xml_keyword_aliases_a_scan_with_ordinality() {
         assert_eq!(rows(&mut s,sql),one,"{sql}");
     }
 }
+
+/// The item before a bare XML-keyword alias may be named by a keyword (`UNNEST`, `COALESCE`, `data`).
+#[test]
+fn xml_keyword_aliases_an_item_named_by_a_keyword() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE data (id int)");
+    execute(&mut s,"INSERT INTO data VALUES (1)");
+    for sql in [
+        "SELECT n FROM unnest(ARRAY[1]) xmlparse(n)",
+        "SELECT n FROM pg_catalog.unnest(ARRAY[1]) xmlconcat(n)",
+        "SELECT n FROM data d, unnest(ARRAY[d.id]) xmlelement(n)",
+        "SELECT n FROM coalesce(1) xmlforest(n)",
+        "SELECT n FROM nullif(1, 2) xmlpi(n)",
+        "SELECT n FROM generate_series(1, 1) xmlroot(n)",
+        "SELECT n FROM data xmlserialize(n)",
+        "SELECT n FROM public.data xmlexists(n)",
+        "SELECT n FROM ONLY data xmlparse(n)",
+    ] {
+        assert_eq!(rows(&mut s,sql),vec![vec![Datum::Int4(1)]],"{sql}");
+    }
+    // A construct after `IS DISTINCT FROM NOT` is still an expression.
+    assert_eq!(rows(&mut s,"SELECT true IS DISTINCT FROM NOT xmlexists('/a' PASSING xml '<a/>')"),vec![vec![Datum::Bool(true)]]);
+}
