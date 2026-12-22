@@ -216,7 +216,6 @@ fn setop_estimate(cmd: SetOpCmd, left: &Estimate, right: &Estimate, width: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -379,7 +378,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

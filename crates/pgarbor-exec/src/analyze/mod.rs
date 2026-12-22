@@ -663,6 +663,7 @@ fn collect(
             }
         }
         stats.tuples = own.total as f32;
+        stats.counted_at = cx.txn.rows_written(oid)?;
         stats.pages = i32::try_from(own.pages).unwrap_or(i32::MAX);
         if v.vacuum && v.full && !v.analyze {
             sizes::as_rebuilt(&td, own.pages, &mut indexes);

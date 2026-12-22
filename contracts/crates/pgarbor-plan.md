@@ -1,7 +1,7 @@
 # pgarbor-plan — crate contract v1
 
 Status: RATIFIED skeleton (contract freeze). Feature ids: (PLN-01..PLN-17, seed
-tasks PLAN-01..PLAN-09). Amendments: `pgarbor-plan-01-row-count-hints`, `pgarbor-plan-02-btree-strategy-and-hash-support`.
+tasks PLAN-01..PLAN-09). Amendments: `pgarbor-plan-live-sizes`, `pgarbor-plan-index-only-scan`, `pgarbor-plan-02-btree-strategy-and-hash-support`.
 Depends on: pgarbor-common, pgarbor-types, pgarbor-catalog, pgarbor-sql.
 
 ## Purpose
@@ -70,7 +70,7 @@ default selectivities from PG `selfuncs.c`.
   `NestedLoop` parameter passing, `SubPlan` caching, `CteDef` buffering, `ModifyTable` constraint/index maintenance.
 - **pgarbor** calls `plan` after `bind` (generic plans for prepared statements, custom plans for known parameter
   values), caches plans keyed by statement text + catalog version (`Plan::deps` / `catalog_version` with
-  `invalidation::plan_is_stale`), supplies `table_rows` hints (amendment plan-01), and for EXPLAIN plans the inner
+  `invalidation::plan_is_stale`), supplies the live table sizes (amendment `pgarbor-plan-live-sizes`), and for EXPLAIN plans the inner
   statement with `options.for_explain = true` then calls `explain_plan`.
 
 ## Non-goals and known gaps
@@ -107,4 +107,4 @@ is_volatile}`, `planner::output_columns`, `explain::{PlanColumnNamer, is_shown}`
 
 ## Assembly decisions (2026-10-15)
 
-Steward decisions: amendments plan-01/02 deferred. Caller row hints and default estimates are heuristic only; no measured statistics or verified pg_amop metadata is claimed. Hash/merge joins require identical key types; mixed-type comparisons use the nested-loop fallback.
+Steward decisions: amendment plan-02 deferred. Estimates are heuristic only; no measured statistics or verified pg_amop metadata is claimed. Hash/merge joins require identical key types; mixed-type comparisons use the nested-loop fallback.

@@ -922,7 +922,6 @@ mod tests {
     use pgarbor_catalog::model::RelKind;
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{AccessNeeded, JoinItem, OutputColumn, RangeColumn, RangeFunction, TargetEntry};
-    use std::collections::HashMap;
 
     fn int4_column(name: &str) -> RangeColumn {
         RangeColumn {
@@ -958,7 +957,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -984,7 +983,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1014,7 +1013,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1048,7 +1047,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1089,7 +1088,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1121,7 +1120,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

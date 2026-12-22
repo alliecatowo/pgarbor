@@ -312,6 +312,12 @@ pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>)
     u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
 }
 
+/// Rows whose values take `width` bytes that fit on a page.
+pub fn rows_of_width(width: usize) -> u32 {
+    let row = max_align(max_align(TUPLE_HEADER) + width) + LINE_POINTER;
+    u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
+}
+
 /// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
 pub fn toast_chunks(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<u64> {
     toast(env, types, row).map(|(_, chunks)| chunks)

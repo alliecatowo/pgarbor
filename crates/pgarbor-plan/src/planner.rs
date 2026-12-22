@@ -701,7 +701,6 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use pgarbor_catalog::testing;
     use pgarbor_catalog::CatalogEnv;
@@ -732,7 +731,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         }
     }

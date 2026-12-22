@@ -1041,7 +1041,6 @@ mod tests {
     use pgarbor_common::Oid;
     use pgarbor_sql::ir::OpRef;
     use pgarbor_types::catalog_data::Volatility;
-    use std::collections::HashMap;
 
     const INT4_EQ: Oid = 96;
     const INT4_LT: Oid = 97;
@@ -1104,7 +1103,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
@@ -1134,7 +1133,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
@@ -1153,7 +1152,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1193,13 +1192,18 @@ mod tests {
     #[test]
     fn equi_join_builds_hash_on_smaller_side() -> Result<()> {
         let (env, oids) = testing::with_tables(&[("t1", &[("a", INT4), ("b", INT4)]), ("t2", &[("a", INT4), ("b", INT4)])])?;
-        let table_rows = HashMap::from([(oids[0], 1000.0), (oids[1], 10.0)]);
+        use pgarbor_catalog::model::stats::RowsWritten;
+        let large = oids[0];
+        let written = move |t: Oid| {
+            let rows = if t == large { 1_000_000 } else { 10 };
+            Ok(Some(RowsWritten { rows, versions: rows }))
+        };
         let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows,
+            rows_written: Some(Box::new(written)),
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1233,7 +1237,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

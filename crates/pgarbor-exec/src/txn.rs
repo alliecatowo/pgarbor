@@ -20,6 +20,7 @@
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
+use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader};
 use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -108,6 +109,10 @@ pub trait ExecTxn: KvWrite {
     fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
         let rowids = self.alloc_rowids(relid, n)?;
         Ok((rowids.clone(), rowids))
+    }
+    /// What was written to `relid` so far (core `Txn::rows_written`); `None` if nobody counts.
+    fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
+        Ok(None)
     }
     /// Slots for the new versions of `n` existing rows.
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
@@ -404,6 +409,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
         self.txn_mut().alloc_rows(relid, n)
+    }
+    fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
+        self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)

@@ -601,7 +601,6 @@ mod tests {
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::NullTest;
     use pgarbor_types::catalog_data::Volatility;
-    use std::collections::HashMap;
 
     fn col(rt: u32, attnum: i16) -> BoundExpr {
         BoundExpr::column(0, rt, attnum, TypeId::INT4)
@@ -693,7 +692,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -707,7 +706,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

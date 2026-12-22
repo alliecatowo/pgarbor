@@ -1,8 +1,10 @@
 //! Planner inputs and per-statement state. Fully implemented, frozen (v1).
+
 use std::collections::HashMap;
 
+use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::Oid;
+use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundCte;
 use pgarbor_types::{Datum, TypeId};
 
@@ -55,6 +57,25 @@ impl Default for PlanOptions {
     }
 }
 
+/// What was written to a table so far. `None` for a table nobody counts.
+pub type RowsWrittenFn<'a> = Box<dyn Fn(Oid) -> Result<Option<RowsWritten>> + 'a>;
+
+/// The table sizes one plan was made with, so that the same plan can be made again.
+#[derive(Debug, Default)]
+pub struct PlannedSizes(std::cell::RefCell<HashMap<Oid, Option<RowsWritten>>>);
+
+impl PlannedSizes {
+    /// The size of `table` when it was first asked for, which `live` tells then.
+    pub fn of(&self, table: Oid, live: impl FnOnce() -> Result<Option<RowsWritten>>) -> Result<Option<RowsWritten>> {
+        if let Some(known) = self.0.borrow().get(&table) {
+            return Ok(*known);
+        }
+        let now = live()?;
+        self.0.borrow_mut().insert(table, now);
+        Ok(now)
+    }
+}
+
 /// Everything `plan()` needs.
 pub struct PlanContext<'a> {
     pub env: &'a CatalogEnv,
@@ -64,9 +85,9 @@ pub struct PlanContext<'a> {
     /// folded to constants for index selection). `None` = generic plan: keep `Param`.
     pub param_values: Option<Vec<Datum>>,
     pub options: PlanOptions,
-    /// Optional row-count hints per table OID (approximate live row counts supplied by the engine,
-    /// e.g. from storage tree metadata). Missing entries use `options.default_table_rows`.
-    pub table_rows: HashMap<Oid, f64>,
+    /// Tells how far tables have grown since ANALYZE or VACUUM counted them. Estimates only: a plan gives the
+    /// right rows whatever the size of the table is when it runs.
+    pub rows_written: Option<RowsWrittenFn<'a>>,
     /// Notices raised by functions folded at plan time; the caller reports them.
     pub notices: std::cell::RefCell<Vec<pgarbor_common::PgError>>,
 }

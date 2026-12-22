@@ -924,7 +924,7 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     n.vars = vars;
     // Read and filter every input row, but only emit the estimated matches.
     let rows = cost::estimate_scan_rows(st, scan)?;
-    let total = match RelEstimate::of(st, table.oid) {
+    let total = match RelEstimate::of(st, table.oid)? {
         Some(rel) => scan_cost::sequential(&rel, &scan.quals).total,
         None => {
             let cpu = CPU_TUPLE_COST + scan.quals.len() as f64 * cost::CPU_OPERATOR_COST;
@@ -1318,7 +1318,7 @@ fn choose(
         }
     }
     let options = &st.ctx.options;
-    let rel = RelEstimate::of(st, table.oid).filter(|_| !lookup);
+    let rel = RelEstimate::of(st, table.oid)?.filter(|_| !lookup);
     let by_score = (0..all.len()).rev().max_by_key(|&i| all[i].score).filter(|&i| all[i].score.0 > 0);
     let (way, i) = match (&rel, by_score) {
         // The rows are wanted early.
@@ -1473,7 +1473,6 @@ mod tests {
     use pgarbor_catalog::{testing, RelKind};
     use pgarbor_common::MemKv;
     use pgarbor_sql::ir::{OpExpr, OpRef};
-    use std::collections::HashMap;
 
     /// `public.t(id int4, a int4, b int4, c text)` with unique `t_pkey(id)`, `t_a(a)`, `t_a_b(a, b)`.
     fn fixture() -> Result<(MemKv, CatalogEnv, Oid)> {
@@ -1587,7 +1586,7 @@ mod tests {
     }
 
     fn ctx_for(env: &CatalogEnv, options: PlanOptions) -> PlanContext<'_> {
-        PlanContext { env, param_types: Vec::new(), param_values: None, options, table_rows: HashMap::new(), notices: Default::default() }
+        PlanContext { env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default() }
     }
 
     fn index_scan_of(node: &PlanNode) -> Result<&IndexScan> {
@@ -1618,7 +1617,7 @@ mod tests {
     #[test]
     fn range_bounds_on_indexed_column() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
+        let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op(">", col(2, TypeId::INT4), int4(3)), op("<=", col(2, TypeId::INT4), int4(10))];
         let scan = table_scan(tbl, quals);
@@ -1635,7 +1634,7 @@ mod tests {
     #[test]
     fn composite_prefix_equality_then_range() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
+        let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op("=", col(2, TypeId::INT4), int4(1)), op(">", col(3, TypeId::INT4), int4(2))];
         let scan = table_scan(tbl, quals);
@@ -1679,7 +1678,7 @@ mod tests {
     #[test]
     fn int8_constant_on_int4_key_is_cast_to_key_type() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
+        let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let int8 = BoundExpr::constant(Datum::Int8(5), TypeId::INT8);
         let scan = table_scan(tbl, vec![op("=", col(2, TypeId::INT4), int8)]);

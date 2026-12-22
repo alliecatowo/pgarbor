@@ -1,4 +1,5 @@
-//! Index-only scans: the plans of PostgreSQL 18.6, and rows that never differ from those of the table.
+//! Index-only scans and the choice between scans by cost: the plans of PostgreSQL 18.6, and rows that never
+//! differ from those of the table.
 use crate::support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
@@ -212,4 +213,78 @@ fn under_joins_sub_selects_and_partitions() {
     ] {
         same_rows(&mut s, query);
     }
+}
+
+/// The row estimate of the plan's first line.
+fn estimate(s: &mut Session, query: &str) -> f64 {
+    let first = explain(s, "COSTS ON", query).remove(0);
+    let rows = first.split("rows=").nth(1).and_then(|r| r.split(' ').next()).unwrap_or_else(|| panic!("{first}"));
+    rows.parse().unwrap_or_else(|e| panic!("{first}: {e}"))
+}
+
+#[test]
+fn small_tables_are_read_whole() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE small (id int PRIMARY KEY, v int); INSERT INTO small SELECT g, g FROM generate_series(1, 50) g");
+    // Nobody has counted the rows.
+    assert_eq!(plan(&mut s, "SELECT v FROM small WHERE id = 7")[0], "Index Scan using small_pkey on small");
+    execute(&mut s, "ANALYZE small");
+    assert_eq!(plan(&mut s, "SELECT v FROM small WHERE id = 7"), ["Seq Scan on small", "  Filter: (id = 7)"]);
+    execute(&mut s, "SET enable_seqscan = off");
+    assert_eq!(plan(&mut s, "SELECT v FROM small WHERE id = 7")[0], "Index Scan using small_pkey on small");
+}
+
+#[test]
+fn estimates_grow_with_the_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g1 (id int, t text); INSERT INTO g1 SELECT g, 'x' || g FROM generate_series(1, 300) g; ANALYZE g1");
+    assert_eq!(estimate(&mut s, "SELECT * FROM g1"), 300.0);
+    execute(&mut s, "INSERT INTO g1 SELECT g, 'x' || g FROM generate_series(1, 3000) g");
+    let grown = estimate(&mut s, "SELECT * FROM g1");
+    // PostgreSQL: 2700.
+    assert!((2000.0..4000.0).contains(&grown), "{grown}");
+    // Deleted rows leave their pages.
+    execute(&mut s, "DELETE FROM g1 WHERE id > 10");
+    assert_eq!(estimate(&mut s, "SELECT * FROM g1"), grown);
+    execute(&mut s, "VACUUM ANALYZE g1");
+    assert!(estimate(&mut s, "SELECT * FROM g1") < 100.0);
+
+    execute(&mut s, "CREATE TABLE g3 (id int PRIMARY KEY); ANALYZE g3");
+    assert_eq!(estimate(&mut s, "SELECT * FROM g3"), 1.0);
+    execute(&mut s, "INSERT INTO g3 SELECT generate_series(1, 20000)");
+    let grown = estimate(&mut s, "SELECT * FROM g3");
+    assert!((15_000.0..30_000.0).contains(&grown), "{grown}");
+    execute(&mut s, "TRUNCATE g3");
+    assert_eq!(estimate(&mut s, "SELECT * FROM g3"), 2550.0);
+}
+
+#[test]
+fn a_cached_plan_lasts_until_the_table_is_analyzed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE gp (id int PRIMARY KEY, v int)",
+        "INSERT INTO gp SELECT g, g FROM generate_series(1, 20) g",
+        "ANALYZE gp",
+        "SET plan_cache_mode = force_generic_plan",
+        "SET enable_bitmapscan = off",
+        "PREPARE q AS SELECT v FROM gp WHERE id < 5",
+        "EXECUTE q",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE q")[0], [Datum::Text("Seq Scan on gp".into())]);
+    // EXPLAIN counts the plan it shows.
+    let counts = "SELECT generic_plans, custom_plans FROM pg_prepared_statements";
+    assert_eq!(rows(&mut s, counts), [[Datum::Int8(2), Datum::Int8(0)]]);
+    execute(&mut s, "INSERT INTO gp SELECT g, g FROM generate_series(21, 20000) g; INSERT INTO gp VALUES (0, 0)");
+    // The old plan, the new rows.
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE q")[0], [Datum::Text("Seq Scan on gp".into())]);
+    assert_eq!(rows(&mut s, "EXECUTE q").len(), 5);
+    assert_eq!(plan(&mut s, "SELECT v FROM gp WHERE id < 5")[0], "Index Scan using gp_pkey on gp");
+    execute(&mut s, "ANALYZE gp");
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE q")[0], [Datum::Text("Index Scan using gp_pkey on gp".into())]);
+    assert_eq!(rows(&mut s, "EXECUTE q").len(), 5);
 }

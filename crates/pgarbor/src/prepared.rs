@@ -37,6 +37,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use pgarbor_plan::context::PlannedSizes;
 use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
@@ -57,6 +58,13 @@ const CUSTOM_PLAN_LIMIT: i64 = 5;
 
 /// One prepared statement (module docs).
 // CONTRACT
+/// A plan kept for later executions, and the table sizes it was made with.
+#[derive(Clone, Debug)]
+pub struct GenericPlan {
+    pub plan: Rc<Plan>,
+    pub sizes: Rc<PlannedSizes>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
     pub name: String,
@@ -72,7 +80,7 @@ pub struct PreparedStatement {
     pub columns: Option<Vec<ColumnInfo>>,
     pub bound: Option<BoundStatement>,
     pub catalog_version: CatalogVersion,
-    pub generic_plan: Option<Rc<Plan>>,
+    pub generic_plan: Option<GenericPlan>,
     pub from_sql: bool,
     /// timestamptz us when prepared.
     pub prepare_time: i64,
@@ -248,8 +256,8 @@ fn needs_rebind(ps: &PreparedStatement, new: &CatalogSnapshot) -> bool {
     if inv.is_empty() {
         return false;
     }
-    match ps.generic_plan.as_deref() {
-        Some(plan) => invalidation::plan_is_stale(&plan.deps, &inv, old, new),
+    match ps.generic_plan.as_ref() {
+        Some(kept) => invalidation::plan_is_stale(&kept.plan.deps, &inv, old, new),
         None => true,
     }
 }
@@ -455,31 +463,57 @@ impl Session {
             Some(s) if s.starts_query() => s,
             _ => return Ok(None),
         };
-        let mode = self.guc.show("plan_cache_mode")?;
-        let generic = wants_generic(&mode, ps.custom_plans, ps.param_types.len());
-        let plan = if generic {
-            match ps.generic_plan.as_ref() {
-                Some(cached) => Rc::clone(cached),
-                None => {
-                    let built = self.build_plan(stmt, ps.param_types.clone(), None)?;
-                    if let Some(slot) = self.prepared.get_mut(&ps.name) {
-                        slot.generic_plan = Some(Rc::clone(&built));
-                    }
-                    built
-                }
-            }
+        let plan = if self.uses_generic(ps)? {
+            self.generic_plan(ps, stmt)?.plan
         } else {
             let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
-            self.build_plan(stmt, ps.param_types.clone(), param_values)?
+            self.build_plan(stmt, ps.param_types.clone(), param_values)?.plan
         };
-        if let Some(slot) = self.prepared.get_mut(&ps.name) {
-            if generic {
-                slot.generic_plans += 1;
-            } else {
-                slot.custom_plans += 1;
-            }
-        }
+        self.count_plan(ps)?;
         Ok(Some(plan))
+    }
+
+    /// For `EXPLAIN EXECUTE`, which plans the statement again to describe it: the sizes that lead to the
+    /// generic plan `ps` runs with, or `None` if it runs with a custom plan. As in PostgreSQL the plan shown is
+    /// counted, and kept if it is a generic one.
+    pub(crate) fn plan_to_explain(&mut self, ps: &PreparedStatement) -> Result<Option<Rc<PlannedSizes>>> {
+        let Some(stmt) = ps.bound.as_ref().filter(|s| s.starts_query()) else { return Ok(None) };
+        let sizes = if self.uses_generic(ps)? {
+            // EXPLAIN reports the notices of its own planning.
+            let reported = self.pending_notices.len();
+            let kept = self.generic_plan(ps, stmt)?;
+            self.pending_notices.truncate(reported);
+            Some(kept.sizes)
+        } else {
+            None
+        };
+        self.count_plan(ps)?;
+        Ok(sizes)
+    }
+
+    fn uses_generic(&self, ps: &PreparedStatement) -> Result<bool> {
+        Ok(wants_generic(&self.guc.show("plan_cache_mode")?, ps.custom_plans, ps.param_types.len()))
+    }
+
+    /// The generic plan of `ps`, made and kept if there is none.
+    fn generic_plan(&mut self, ps: &PreparedStatement, stmt: &BoundStatement) -> Result<GenericPlan> {
+        if let Some(kept) = &ps.generic_plan {
+            return Ok(kept.clone());
+        }
+        let built = self.build_plan(stmt, ps.param_types.clone(), None)?;
+        if let Some(slot) = self.prepared.get_mut(&ps.name) {
+            slot.generic_plan = Some(built.clone());
+        }
+        Ok(built)
+    }
+
+    fn count_plan(&mut self, ps: &PreparedStatement) -> Result<()> {
+        let generic = self.uses_generic(ps)?;
+        if let Some(slot) = self.prepared.get_mut(&ps.name) {
+            let count = if generic { &mut slot.generic_plans } else { &mut slot.custom_plans };
+            *count += 1;
+        }
+        Ok(())
     }
 
     /// Plan one bound statement against the current env (`None` values = generic plan).
@@ -488,13 +522,19 @@ impl Session {
         stmt: &BoundStatement,
         param_types: Vec<TypeId>,
         param_values: Option<Vec<Datum>>,
-    ) -> Result<Rc<Plan>> {
+    ) -> Result<GenericPlan> {
         let env = self.refresh_env()?;
-        let pc = self.plan_context(&env, param_types, param_values, false)?;
+        let sizes = Rc::new(PlannedSizes::default());
+        let mut pc = self.plan_context(&env, param_types, param_values, false)?;
+        if let Some(live) = pc.rows_written.take() {
+            let sizes = Rc::clone(&sizes);
+            pc.rows_written = Some(Box::new(move |table| sizes.of(table, || live(table))));
+        }
         let plan = pgarbor_plan::plan(stmt, &pc)?;
         let notices = pc.notices.take();
+        drop(pc);
         self.pending_notices.extend(notices);
-        Ok(Rc::new(plan))
+        Ok(GenericPlan { plan: Rc::new(plan), sizes })
     }
 
     /// `ColumnInfo`s of a bound statement's result (`None` = NoData).

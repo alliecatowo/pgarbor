@@ -134,7 +134,7 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
         param_types: param_types.to_vec(),
         param_values: None,
         options: plan_options(cx),
-        table_rows: Default::default(),
+        rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
         notices: Default::default()
     };
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;
