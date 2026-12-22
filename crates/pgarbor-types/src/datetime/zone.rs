@@ -215,8 +215,8 @@ impl PosixRule {
 
     /// Transitions around instant `t`, ascending.
     fn around(&self, d: &Daylight, t: i64) -> impl Iterator<Item = (i64, bool)> {
-        // Years beyond the calendar's range repeat its last ones; no rule is meaningful there.
-        let days = t.div_euclid(SECS_PER_DAY).clamp(-2_000_000, 100_000_000);
+        // The bounds cover every timestamp (4713 BC to 294276 AD) and keep the date arithmetic in range.
+        let days = t.div_euclid(SECS_PER_DAY).clamp(-2_440_000, 110_000_000);
         let (year, _, _) = j2date((days + UNIX_EPOCH_JDATE) as i32);
         (year - 1..=year + 1).flat_map(move |y| self.transitions(d, y))
     }
@@ -410,6 +410,7 @@ mod tests {
         assert_eq!(ny.at(unix(2024, 7, 1, 0)).east, -4 * 3600);
         // Far past the recorded transitions the footer rule applies.
         assert_eq!(ny.at(unix(2500, 7, 1, 0)).abbrev, "EDT");
+        assert_eq!(ny.at(unix(280_000, 7, 1, 0)).abbrev, "EDT");
         assert_eq!(ny.at(unix(1800, 1, 1, 0)).abbrev, "LMT");
         // Spring-forward gap keeps the standard offset; the fall-back overlap is standard too.
         assert_eq!(ny.at_local(unix(2024, 3, 10, 2) + 1800).abbrev, "EST");
