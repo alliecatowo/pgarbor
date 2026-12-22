@@ -95,9 +95,15 @@ impl CatalogEnv {
         }
     }
 
-    /// Like `lookup_class` but 42P01 `relation "x" does not exist` when not found.
+    /// Like `lookup_class` but 42P01 `relation "x" does not exist` when not found. An explicit schema
+    /// that does not exist is 3F000 `schema "s" does not exist` (RangeVarGetRelidExtended).
     // CONTRACT
     pub fn resolve_class(&self, schema: Option<&str>, name: &str) -> Result<ClassRef> {
+        if let Some(s) = schema {
+            if self.explicit_namespace(s).is_none() {
+                return Err(crate::errors::schema_does_not_exist(s));
+            }
+        }
         self.lookup_class(schema, name)?.ok_or_else(|| crate::errors::relation_does_not_exist(schema, name))
     }
 

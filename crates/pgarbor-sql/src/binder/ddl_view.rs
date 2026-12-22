@@ -368,7 +368,7 @@ fn bind_view_options(b: &mut Binder, opts: &CreateTableOptions, materialized: bo
         seen.push(name.clone());
         if materialized {
             // A materialized view has heap storage parameters, validated as for CREATE TABLE (reloptions.c).
-            stored.push(super::ddl_table::storage_option(opt)?);
+            stored.extend(super::ddl_table::storage_option(opt)?);
             continue;
         }
         match name.as_str() {
