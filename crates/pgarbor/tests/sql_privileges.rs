@@ -230,3 +230,19 @@ fn stored_settings_apply_at_login_and_role_is_what_reset_returns_to() {
     let mut a = login(&db, "a", &[]).expect("login");
     assert_eq!(text(&mut a, current), ["a none"]);
 }
+
+#[test]
+fn system_catalog_privileges_can_be_granted_and_revoked() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let acl = "SELECT coalesce(relacl::text, 'null') FROM pg_class WHERE oid = 'pg_authid'::regclass";
+    assert_eq!(text(&mut s, acl), ["{postgres=arwdDxtm/postgres}"]);
+    execute(&mut s, "CREATE ROLE reader; GRANT SELECT ON pg_authid TO reader; REVOKE SELECT ON pg_class FROM PUBLIC");
+    assert_eq!(text(&mut s, acl), ["{postgres=arwdDxtm/postgres,reader=r/postgres}"]);
+    execute(&mut s, "SET ROLE reader; SELECT rolname FROM pg_authid");
+    let denied = ("42501".to_string(), "permission denied for table pg_class".to_string());
+    assert_eq!(error(&mut s, "SELECT relname FROM pg_class"), denied);
+    execute(&mut s, "RESET ROLE");
+    let held = error(&mut s, "DROP ROLE reader");
+    assert_eq!(held.0, "2BP01");
+}

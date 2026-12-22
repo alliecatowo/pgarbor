@@ -26,8 +26,7 @@
 //! Ownership is not required: any role holding the privilege WITH GRANT OPTION may grant it
 //! (the grantor-selection step inside `acl::grant_privileges` (PG `select_best_grantor`)); if neither -> 42501 `permission denied for table t` (or
 //! `must be owner of`, PG `aclcheck_error` rules: owner-only kinds report `must be owner of`).
-//! pg_catalog objects (persisted ACL overrides of builtin relations) are refused: 42501
-//! `permission denied: "pg_class" is a system catalog`.
+//! Built-in tables and views keep a changed ACL in `ExtObject::BuiltinRelationAcl`.
 //! `GRANT role TO role` is `role::grant_role`.
 //!
 //! Implementation notes (this file):
@@ -174,7 +173,10 @@ impl<'a> CatalogTxn<'a> {
                 Ok(vec![Found::LargeObject(*oid, meta.owner)])
             }
             GrantTarget::AllTablesInSchema(ns) => {
-                self.grant_check_schema(snap, *ns)?;
+                if !data.namespaces.contains_key(ns) {
+                    let system = builtin::builtin_relations().iter().filter(|r| r.namespace == *ns);
+                    return Ok(system.filter_map(|r| snap.relation(r.oid)).map(|r| Found::Relation(r.clone())).collect());
+                }
                 Ok(data
                     .relations
                     .values()
@@ -250,7 +252,7 @@ impl<'a> CatalogTxn<'a> {
                     if r.kind == RelKind::Toast {
                         return Err(PgError::unimplemented("CAT-49", "privileges on a TOAST table"));
                     }
-                    return Err(errors::system_catalog_permission(&r.name));
+                    return Ok(Found::Relation(r.clone()));
                 }
                 if let Some(s) = snap.sequence(oid) {
                     return Err(errors::system_catalog_permission(&s.name));
@@ -545,7 +547,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
-        self.update_relation(rel.oid, |r| {
+        self.update_relation_acl(rel.oid, |r| {
             r.acl = table_acl;
             for (attnum, acl) in col_acls {
                 if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
@@ -589,7 +591,7 @@ impl<'a> CatalogTxn<'a> {
             let acl = self.take_change(change);
             col_acls.push((attnum, acl));
         }
-        self.update_relation(rel.oid, |r| {
+        self.update_relation_acl(rel.oid, |r| {
             for (attnum, acl) in col_acls {
                 if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
                     c.acl = acl;
