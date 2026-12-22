@@ -3,7 +3,7 @@
 //! the tables by running SQL, so privileges and row security apply as for any query.
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::BoundStatement;
+use pgarbor_sql::ir::{BoundStatement, CteBody};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::xml::{self, mapping, mapping::SchemaType};
 use pgarbor_types::{Datum, TypeId};
@@ -74,25 +74,33 @@ fn name_value(d: Option<&Datum>) -> Result<String> {
     d.and_then(Datum::as_str).map(str::to_string).ok_or_else(|| PgError::internal("missing name value"))
 }
 
+/// PG's error for a statement that writes, run by a read-only SPI call.
+fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
+    let command = match statement {
+        BoundStatement::Insert(_) => "INSERT",
+        BoundStatement::Update(_) => "UPDATE",
+        BoundStatement::Delete(_) => "DELETE",
+        BoundStatement::Merge(_) => "MERGE",
+        _ => return PgError::unimplemented(LEASE, "utility statements in XML mapping queries"),
+    };
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
+        .with_context_line(format!("SQL statement \"{sql}\""))
+}
+
 /// The query of `query_to_xml`: it runs read-only, and the last result is the one mapped.
 fn run_query(cx: &mut ExecContext, sql: &str, execute: bool) -> Result<Data> {
     let mut data = None;
     for raw in &spi::parse(sql)? {
         let bound = spi::bind(cx, raw, &[], None)?;
         let BoundStatement::Query(query) = &bound.statement else {
-            let command = match &bound.statement {
-                BoundStatement::Insert(_) => "INSERT",
-                BoundStatement::Update(_) => "UPDATE",
-                BoundStatement::Delete(_) => "DELETE",
-                BoundStatement::Merge(_) => "MERGE",
-                _ => return Err(PgError::unimplemented(LEASE, "utility statements in XML mapping queries")),
-            };
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("{command} is not allowed in a non-volatile function"),
-            )
-            .with_context_line(format!("SQL statement \"{sql}\"")));
+            return Err(read_only_error(&bound.statement, sql));
         };
+        if let Some(statement) = query.ctes.iter().find_map(|cte| match &cte.body {
+            CteBody::Modify(statement) => Some(statement),
+            _ => None,
+        }) {
+            return Err(read_only_error(statement, sql));
+        }
         let columns = pgarbor_plan::planner::output_columns(query).into_iter().map(|c| (c.name, c.type_id)).collect();
         let rows = if execute {
             let types = spi::merged_types(&[], &bound.param_types);
