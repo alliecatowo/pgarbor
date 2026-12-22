@@ -126,6 +126,16 @@ fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
+/// Whether `name (...)` closed at `end` declares a CTE and its columns: `AS (` or `AS [NOT]
+/// MATERIALIZED` follows, which no expression can be followed by.
+fn names_cte(toks: &[TokenWithSpan], end: usize) -> bool {
+    let next = |k: usize| toks.get(end + k);
+    next(1).and_then(word).as_deref() == Some("AS")
+        && next(2).is_some_and(|t| {
+            matches!(t.token, Token::LParen) || matches!(word(t).as_deref(), Some("MATERIALIZED" | "NOT"))
+        })
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut out = Vec::new();
     let mut c = Cursor { toks, at: 0 };
@@ -241,8 +251,11 @@ impl Rewriter<'_> {
                 }
             }
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
-            let call = !qualified && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
-            if let (true, Some(name), Some(end)) = (call, w.as_deref(), close_of(toks, i + 1)) {
+            // `AS name(...)` is an alias, not a call.
+            let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
+            let call = !qualified && !alias && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            let end = if call { close_of(toks, i + 1).filter(|&end| !names_cte(toks, end)) } else { None };
+            if let (Some(name), Some(end)) = (w.as_deref(), end) {
                 let inner = &toks[i + 2..end];
                 let replaced = match name {
                     "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {

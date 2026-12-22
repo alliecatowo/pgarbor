@@ -12,8 +12,8 @@ use super::*;
 use pgarbor_catalog::model::StoredCast;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
-    BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
-    TargetTable,
+    BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, PseudoRelation,
+    TargetEntry, TargetTable,
 };
 
 /// The outermost level of a routine body: parameters only.
@@ -318,6 +318,18 @@ impl<'e> Printer<'e> {
             return Ok(());
         }
         self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        // `get_returning_clause`: row aliases other than the default `old` / `new` are declared.
+        let mut options = Vec::new();
+        for (which, keyword, default) in [(PseudoRelation::Old, "OLD", "old"), (PseudoRelation::New, "NEW", "new")] {
+            for (entry, name) in range_table.iter().zip(&scope.names) {
+                if matches!(&entry.kind, RangeKind::Relation { pseudo: Some(p), .. } if *p == which) && entry.alias != default {
+                    options.push(format!("{keyword} AS {}", quote_identifier(name)?));
+                }
+            }
+        }
+        if !options.is_empty() {
+            self.buf.push_str(&format!(" WITH ({})", options.join(", ")));
+        }
         let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
         self.target_list(&sel, scope, None, false)
     }
