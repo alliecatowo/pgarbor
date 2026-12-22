@@ -645,7 +645,7 @@ mod tests {
     fn run<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
         let (_kv, env) = testing::bootstrapped()?;
         let mut txn = MemTxn::new();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         let mut rt = Runtime::default();

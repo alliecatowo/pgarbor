@@ -376,7 +376,7 @@ mod tests {
     fn with_session<T>(f: impl FnOnce(&mut ExecContext) -> Result<T>) -> Result<T> {
         let guc = crate::context::NoGuc;
         let services = crate::context::NoServices;
-        let rng = std::cell::Cell::new(12345u64);
+        let rng = std::cell::Cell::new(12345u128);
         let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut txn = crate::memtxn::MemTxn::new();
         txn.kv = kv;
