@@ -351,7 +351,8 @@ impl Cutter<'_, '_> {
                 }
                 renumber(&mut node.kind, &cut)?;
                 relabel(node, &cut);
-                (cut, mode)
+                // Its input columns are part of its output, for the windows above it too.
+                (cut, if mode == Mode::Exact { mode } else { Mode::Projects })
             }
             NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) | NodeKind::BindCtes(_) => {
                 let mut read = Slots::of(need);
