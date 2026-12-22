@@ -87,6 +87,36 @@ fn citext_ignores_case_everywhere() {
 }
 
 #[test]
+fn citext_orders_by_the_collation() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    for sql in [
+        "CREATE EXTENSION citext",
+        "CREATE COLLATION de (provider = icu, locale = 'de-DE')",
+        "CREATE TABLE t(x citext COLLATE de)",
+        "INSERT INTO t VALUES ('z'), ('\u{e4}'), ('A'), ('b')",
+        "CREATE INDEX ON t(x)",
+        "CREATE TABLE u(x citext)",
+        "INSERT INTO u SELECT x FROM t",
+        "SET enable_seqscan = off",
+    ] {
+        execute(&mut s, sql);
+    }
+    let german = "A,\u{e4},b,z";
+    for (sql, wanted) in [
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM t", german),
+        ("SELECT string_agg(x::text, ',') FROM (SELECT x FROM t ORDER BY x) o", german),
+        ("SELECT string_agg(x::text, ',' ORDER BY x COLLATE de) FROM u", german),
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM u", "A,b,z,\u{e4}"),
+    ] {
+        assert_eq!(text(&mut s, sql), wanted, "{sql}");
+    }
+    // The index orders by the collation too, and still finds values that differ only in case.
+    execute(&mut s, "CREATE UNIQUE INDEX ON t(x)");
+    assert_eq!(failure(&mut s, "INSERT INTO t VALUES ('\u{c4}')").split(' ').next(), Some("23505"));
+}
+
+#[test]
 fn cube_and_earthdistance() {
     check(
         &[

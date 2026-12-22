@@ -231,6 +231,15 @@ impl TypeEnv for CollatedEnv<'_> {
     fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
         self.env.type_info(oid)
     }
+    fn type_order(&self, oid: Oid) -> Option<crate::contrib::Order> {
+        self.env.type_order(oid)
+    }
+    fn reg_as_oid(&self) -> bool {
+        self.env.reg_as_oid()
+    }
+    fn reads_role_oids(&self) -> bool {
+        self.env.reads_role_oids()
+    }
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
         self.env.type_by_name(schema, typname)
     }
