@@ -7,9 +7,9 @@
 //! a sequence's `Sequence::acl` (`AclObject::Sequence`), column ACLs `Column::acl`.
 //!
 //! ## Where it is called (the callers' docs state it too)
-//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = attnums whose
-//!   `needed` flag is set; if the table-level privilege is missing PG falls back to requiring `SELECT` on
-//!   EVERY referenced column);
+//! * `node_scan::build_seq_scan/build_index_scan`: `SELECT` on the table (`columns` = the attnums the
+//!   query references; if the table-level privilege is missing PG falls back to requiring `SELECT` on
+//!   EVERY referenced column, or on ANY column when it references none);
 //! * `modify::build_modify_table`: `INSERT` (columns = supplied attnums), `UPDATE` (columns = assigned
 //!   attnums), `DELETE`; additionally `SELECT` on columns read by WHERE/RETURNING is checked by the SCAN
 //!   nodes below it;
@@ -117,6 +117,22 @@ pub(crate) fn require_relation_privilege_as(
     }
 
     Err(permission_denied_for(relation_word(r.kind), &r.name))
+}
+
+/// The `SELECT` check of a table scan that references `columns`. With none referenced
+/// (`SELECT count(*)`), `SELECT` on any one column is enough (PG `ExecCheckOneRelPerms`).
+pub(crate) fn require_scan_privilege(se: &SessionEnv, rel: Oid, columns: &[i16], check_as: Option<Oid>) -> Result<()> {
+    let denied = match require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, check_as) {
+        Err(e) if columns.is_empty() && e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => e,
+        other => return other,
+    };
+    let Some(r) = se.env.snapshot().relation(rel) else { return Err(denied) };
+    for c in r.columns.iter().filter(|c| !c.dropped) {
+        if require_relation_privilege_as(se, rel, acl_mode::SELECT, &[c.attnum], check_as).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(denied)
 }
 
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will

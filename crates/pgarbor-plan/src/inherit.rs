@@ -83,7 +83,15 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         let col_types: Vec<TypeId> = mrel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect();
         let mref = TableRef {
             check_as: parent.check_as,
-            select_cols: Vec::new(),
+            // Column privileges are granted by name, and a child numbers its columns its own way.
+            select_cols: parent
+                .select_cols
+                .iter()
+                .filter_map(|&attnum| {
+                    let name = &prel.columns.iter().find(|c| c.attnum == attnum)?.name;
+                    mrel.columns.iter().find(|c| !c.dropped && &c.name == name).map(|c| c.attnum)
+                })
+                .collect(),
             oid: member,
             schema,
             name: mrel.name.clone(),

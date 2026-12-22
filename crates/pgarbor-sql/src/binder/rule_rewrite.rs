@@ -192,6 +192,7 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result
     let BoundStatement::Rewritten(rewritten) = rewrite(b, stmt.clone())? else { return Ok(stmt) };
     let mut queries = rewritten.queries;
     match (queries.pop(), queries.is_empty()) {
+        (Some(BoundStatement::Notify { .. }), true) => Err(feature("COPY query must not be a utility command")),
         (Some(query), true) => Ok(query),
         (None, _) => Err(feature("DO INSTEAD NOTHING rules are not supported for COPY")),
         (Some(_), false) => Err(feature(
@@ -674,6 +675,8 @@ fn attach(action: &mut BoundStatement, source: &Source, qual: Option<&BoundExpr>
         }
     };
     let (rt, home) = match action {
+        // NOTIFY runs once, whatever the rows and the condition (PG `AddQual` skips it).
+        BoundStatement::Notify { .. } => return Ok(()),
         BoundStatement::Update(u) => {
             let rt = join(&mut u.range_table, &mut u.from)?;
             filter(&mut u.where_);
