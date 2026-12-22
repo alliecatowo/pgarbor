@@ -14,7 +14,7 @@ const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
 
 /// Whether a session belongs to the viewer's branch (`None` = no filter, every branch).
 fn in_scope(s: &SessionShared, branch_filter: Option<pgarbor_common::BranchId>) -> bool {
-    branch_filter.map_or(true, |b| s.branch == b)
+    branch_filter.is_none_or(|b| s.branch == b)
 }
 
 /// Current transaction of a session, read under its activity mutex (no clone of the query text).

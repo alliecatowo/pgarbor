@@ -5,9 +5,9 @@
 //! - hard: waiter W on tag T → every OTHER session holding a granted mode on T that conflicts with
 //!   W's requested mode;
 //! - soft: W → every other session queued AHEAD of W on T whose requested mode conflicts with W's.
-//! A deadlock exists iff a cycle passes through the checking session. PG's queue rearrangement to
-//! resolve soft-edge-only cycles is NOT implemented (documented gap: we report 40P01 where PG might
-//! reorder the queue instead).
+//!   A deadlock exists iff a cycle passes through the checking session. PG's queue rearrangement to
+//!   resolve soft-edge-only cycles is NOT implemented (documented gap: we report 40P01 where PG might
+//!   reorder the queue instead).
 use crate::error;
 use crate::locks::mode::LockMode;
 use crate::locks::table::{LockScope, LockTable};

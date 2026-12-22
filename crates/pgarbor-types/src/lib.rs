@@ -50,6 +50,7 @@ pub mod registry;
 pub mod resolve;
 pub mod scalar;
 pub mod system_funcs;
+pub mod tsearch;
 pub mod text;
 pub mod tuple;
 pub mod tslex;

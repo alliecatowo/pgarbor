@@ -286,38 +286,52 @@ pub struct CreateTableExtra {
     pub partition_key: Option<PartitionKeySpec>,
     pub partition_of: Option<PartitionOfSpec>,
     pub on_commit: OnCommitAction,
-    /// What `LIKE` clauses copy that only exists once the table does (amendment pgarbor-catalog-like).
-    pub like: LikeExtras,
+    /// `OF type`: OID of the composite type (`Relation::of_type`).
+    pub of_type: Option<Oid>,
+    /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
+    /// table's own indexes and before its foreign keys.
+    pub like_objects: Vec<LikeObject>,
+    /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
+    pub comments: Vec<LikeComment>,
 }
 
-/// Parts of `CREATE TABLE ... (LIKE ...)` applied after the table is created.
-// CONTRACT
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LikeExtras {
-    /// The LIKE source relations, for the caller's privilege checks.
-    pub sources: Vec<Oid>,
-    /// Indexes that back no constraint. `table` is unused; expression dependencies on a column use
-    /// `SELF_REL` with the new table's attnums.
-    pub indexes: Vec<LikeIndex>,
-    pub comments: Vec<(LikeCommentTarget, String)>,
-}
-
-/// One copied index and its comment.
-// CONTRACT
+/// A CHECK constraint or index copied by a LIKE clause (amendment pgarbor-catalog-10-like-and-typed-tables).
+/// Names of indexes and key constraints are chosen as for an unnamed index.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LikeIndex {
-    pub spec: IndexSpec,
+pub struct LikeObject {
+    pub source: LikeObjectSource,
+    /// Comment of the source constraint (CHECK) or index (`INCLUDING COMMENTS`).
     pub comment: Option<String>,
 }
 
-/// The new object a copied comment belongs to.
-// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum LikeObjectSource {
+    /// `IndexSpec::table` is `SELF_REL`.
+    Index(IndexSpec),
+    /// CHECK, PRIMARY KEY or UNIQUE.
+    Constraint(ConstraintSpec),
+}
+
+impl LikeObject {
+    /// Every stored expression of the object.
+    pub fn exprs_mut(&mut self) -> Vec<&mut StoredExpr> {
+        match &mut self.source {
+            LikeObjectSource::Index(ix) => {
+                ix.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(ix.predicate.as_mut()).collect()
+            }
+            LikeObjectSource::Constraint(c) => match &mut c.kind {
+                ConstraintSpecKind::Check { expr, .. } => vec![expr],
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// A column or constraint comment copied by `LIKE ... INCLUDING COMMENTS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LikeCommentTarget {
-    Column(String),
-    Constraint(String),
-    /// The index backing the PRIMARY KEY / UNIQUE constraint on exactly these columns.
-    KeyIndex { primary: bool, columns: Vec<String> },
+pub enum LikeComment {
+    Column { name: String, text: String },
+    Constraint { name: String, text: String },
 }
 
 /// What CREATE TABLE created.
@@ -610,8 +624,10 @@ pub enum FollowUp {
     /// composite type: PG allows it only when the table holds no rows (its
     /// `find_composite_type_dependencies` skips empty tables; oracle-verified). The executor raises
     /// 0A000 `cannot alter type "c" because column "u.c" uses it` (`errors::cannot_alter_type_column_uses_it`)
-    /// when the table is not empty.
-    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid },
+    /// when the table is not empty. `origin_table` is true when the change was ALTER TABLE on the
+    /// table whose row type is `type_oid` (ADD COLUMN that rewrites), which raises 0A000
+    /// `cannot alter table "t" because column "u.c" uses its row type` (`errors::cannot_alter_table_column_uses_row_type`).
+    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid, origin_table: bool },
     /// Partitioning (amendment pgarbor-catalog-09): every row of `table` (and of its partitions,
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be

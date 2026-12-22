@@ -129,11 +129,10 @@ impl Overlay {
         let mut over = self.map.range::<Vec<u8>, _>(bounds).peekable();
         let mut base = base.peekable();
         while out.len() < limit {
-            if matches!(base.peek(), Some(Err(_))) {
-                if let Some(Err(e)) = base.next() {
+            if matches!(base.peek(), Some(Err(_)))
+                && let Some(Err(e)) = base.next() {
                     return Err(e);
                 }
-            }
             let base_key = base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
             let keys = [base_key, over.peek().map(|(k, _)| k.as_slice()), old.peek().map(|(k, _)| k.as_slice())];
             let Some(key) = keys.into_iter().flatten().min().map(<[u8]>::to_vec) else { break };
@@ -287,9 +286,9 @@ impl Overlay {
 /// - key in overlay with `None` → skip (deleted), whether or not base has it;
 /// - output strictly ascending, no duplicates; the first base `Err` is yielded and then the
 ///   iterator is fused.
-/// `lower`/`upper` are the SAME bounds the base iterator was opened with (copied into owned
-/// `Bound<Vec<u8>>` before returning — implementations must not borrow the caller's bounds, see
-/// `KvRead::scan_prefix`).
+///   `lower`/`upper` are the SAME bounds the base iterator was opened with (copied into owned
+///   `Bound<Vec<u8>>` before returning — implementations must not borrow the caller's bounds, see
+///   `KvRead::scan_prefix`).
 pub fn merge_scan<'a>(
     base: KvIter<'a>,
     overlay: &'a Overlay,

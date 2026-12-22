@@ -16,8 +16,8 @@
 //!   2200H `nextval: reached maximum value of sequence "<name>" (<max_value>)`;
 //! - descending: underflow or candidate < min_value → `cycle` → `max_value`, else
 //!   2200H `nextval: reached minimum value of sequence "<name>" (<min_value>)`.
-//! Oracle: `maxvalue 2`: 1, 2, then `nextval: reached maximum value of sequence "s2" (2)`;
-//! `increment -1 minvalue -2 maxvalue -1`: -1, -2, then `... reached minimum value of sequence "zz_s4" (-2)`.
+//!   Oracle: `maxvalue 2`: 1, 2, then `nextval: reached maximum value of sequence "s2" (2)`;
+//!   `increment -1 minvalue -2 maxvalue -1`: -1, -2, then `... reached minimum value of sequence "zz_s4" (-2)`.
 //!
 //! # setval (`validate_setval`)
 //! value outside [min_value, max_value] → 22003 `setval: value <v> is out of bounds for sequence

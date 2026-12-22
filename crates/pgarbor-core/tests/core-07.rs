@@ -328,7 +328,7 @@ fn serializable_write_skew_pivot_fails_at_second_commit() {
     put(&mut a, b"r1", b"110");
     put(&mut b, b"r2", b"220");
     assert!(committed(a.commit().unwrap()));
-    let err = b.commit().err().expect("the pivot must be canceled at commit");
+    let err = b.commit().expect_err("the pivot must be canceled at commit");
     assert_eq!(err.sqlstate.code(), "40001");
 }
 

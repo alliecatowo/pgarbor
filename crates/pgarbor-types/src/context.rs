@@ -111,6 +111,14 @@ pub trait TypeEnv {
     fn reg_name(&self, _kind: RegKind, _oid: Oid) -> Option<String> {
         None
     }
+    /// The text search configuration with this OID. The default knows the builtin ones.
+    fn ts_config(&self, oid: Oid) -> Option<crate::tsearch::ConfigDef> {
+        crate::tsearch::config::builtin_config(oid)
+    }
+    /// The text search dictionary with this OID. The default knows the builtin ones.
+    fn ts_dictionary(&self, oid: Oid) -> Option<crate::tsearch::DictDef> {
+        crate::tsearch::config::builtin_dictionary(oid)
+    }
 }
 
 /// Run-time services. Implementations use interior mutability (methods take `&self`).
@@ -136,6 +144,10 @@ pub trait SessionContext {
     fn call_external(&self, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum>;
     /// Set-returning variant of `call_external` (e.g. `pg_get_keywords`, `pg_options_to_table`).
     fn call_external_set(&self, proc: &BuiltinProc, args: &[Datum]) -> Result<SetIter>;
+    /// OID of the configuration named by `default_text_search_config`.
+    fn default_ts_config(&self) -> Result<Oid> {
+        Err(PgError::unimplemented("FTS-01", "default_text_search_config outside a session"))
+    }
 }
 
 /// `DateStyle` output format component.

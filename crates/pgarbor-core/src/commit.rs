@@ -9,16 +9,16 @@
 //! 4. `w = container.begin_write()` (the container's single writer; held briefly). Then
 //!    `apply_commit(&mut w, ..)`:
 //!    a. `rec = directory::load_record(&w.tree(dir) .. )` — read the CURRENT branch record inside
-//!       the write txn (heads may have moved since our snapshot; keys we wrote are locked by us,
-//!       so applying our overlay to the newer head loses no update).
+//!    the write txn (heads may have moved since our snapshot; keys we wrote are locked by us,
+//!    so applying our overlay to the newer head loses no update).
 //!    b. Deleted, or `rec.generation != self.generation` → abort `w`, `release_all()`, return
-//!       `error::branch_changed_under_transaction(name)` (never apply onto a foreign root).
+//!    `error::branch_changed_under_transaction(name)` (never apply onto a foreign root).
 //!    c. `old_root = rec.database_root(db)`; `new_root = w.apply(old_root, &overlay.to_batch()?)`.
 //!    d. `ops::advance_head(&mut w.tree(dir), &OpCtx{commit_seq: w.commit_seq(), now},
 //!       &branch, generation, db, new_root)`; `w.set_directory_root(new_dir)`.
 //!    e. `seq = w.commit()?` — durable when Ok. Any Err (53100 disk full, 58030 I/O, poisoned) →
-//!       the transaction is rolled back (`release_all()`) and the error returned (PG reports the
-//!       error; nothing became visible).
+//!    the transaction is rolled back (`release_all()`) and the error returned (PG reports the
+//!    error; nothing became visible).
 //! 5. AFTER durability: `engine.sequences().invalidate_keys(branch, db, overlay space-2 keys)`
 //!    (DROP SEQUENCE / ALTER SEQUENCE committed), then `release_all()` — releasing key locks only
 //!    now guarantees a woken waiter's fresh head already contains our commit.
@@ -86,12 +86,11 @@ impl Txn {
         // 2. SSI hook (ssi.rs). Runs before the read-only shortcut: a read-only SERIALIZABLE
         //    transaction can still be the first committer that dooms a pivot.
         let engine = Arc::clone(&self.engine);
-        if engine.ssi().is_active() {
-            if let Err(e) = engine.ssi().pre_commit(&self) {
+        if engine.ssi().is_active()
+            && let Err(e) = engine.ssi().pre_commit(&self) {
                 self.abandon_commit();
                 return Err(e);
             }
-        }
         // 3. Nothing to write: no storage access at all.
         if self.overlay.is_empty() {
             crate::ssi::finish_txn(&self, true);

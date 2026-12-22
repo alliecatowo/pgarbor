@@ -289,7 +289,15 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     }
 
     // 2. Exact match on argument types.
-    let exact: Vec<usize> = (0..effs.len()).filter(|i| effs[*i].args == call.arg_types).collect();
+    let mut exact: Vec<usize> = (0..effs.len()).filter(|i| effs[*i].args == call.arg_types).collect();
+    // A VARIADIC candidate expanded to the call's own types (`f(VARIADIC int4range[])` called with one
+    // int4range) yields to a declared candidate with the same types, as PG prefers the non-variadic form.
+    if exact.len() > 1 {
+        let plain: Vec<usize> = exact.iter().copied().filter(|i| effs[*i].nvariadic == 0).collect();
+        if plain.len() == 1 {
+            exact = plain;
+        }
+    }
     let best = if exact.len() == 1 {
         exact[0]
     } else if exact.len() > 1 {
