@@ -68,8 +68,7 @@ pub struct SessionCtx<'a> {
     pub portal_formats: HashMap<String, Vec<FormatCode>>,
     /// An extended-protocol error happened: discard everything until Sync.
     pub skipping_until_sync: bool,
-    /// Handle to the COPY channel installed in the session (`None` until amendment
-    /// pgarbor-wire-01 lands; see `copy.rs`).
+    /// Handle to the COPY channel installed in the session (set at connection start; see `copy.rs`).
     pub copy: Option<crate::copy::CopyHandle>,
 }
 

@@ -131,7 +131,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
 
@@ -1676,6 +1676,8 @@ struct DepCollector {
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
+    /// The relation of the expression a sub-select sits in ([`sublink_dependencies`]).
+    outer_table: Option<Oid>,
 }
 
 impl DepCollector {
@@ -1704,8 +1706,36 @@ pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>>
     Ok(out)
 }
 
+/// The object a `reg*` constant names (PG `find_expr_references_walker`).
+pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAddr> {
+    use pgarbor_types::oids;
+    let class = match type_oid {
+        oids::REGCLASS => ObjClass::Relation,
+        oids::REGTYPE => ObjClass::Type,
+        oids::REGPROC | oids::REGPROCEDURE => ObjClass::Proc,
+        oids::REGOPER | oids::REGOPERATOR => ObjClass::Operator,
+        oids::REGCOLLATION => ObjClass::Collation,
+        _ => return None,
+    };
+    (value >= FIRST_NORMAL_OBJECT_ID).then(|| ObjAddr::new(class, value))
+}
+
+/// Dependencies of a sub-select inside an expression over the columns of `table` (a policy): the
+/// query level around it has that relation as its only entry.
+pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result<Vec<ObjAddr>> {
+    let mut d = DepCollector {
+        out: Vec::new(),
+        seen: HashSet::new(),
+        casts: Vec::new(),
+        outer_table: table,
+    };
+    collect_query(q, &mut vec![&[]], &mut d)?;
+    Ok(d.out)
+}
+
 fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
     let mut d = DepCollector {
+        outer_table: None,
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
@@ -1914,8 +1944,8 @@ fn collect_expr<'q>(
             // `nextval('s')` and other `regclass` literals reference the relation (PG
             // `find_expr_references_walker`: a REGCLASS Const records its relation).
             ExprKind::Const(pgarbor_types::Datum::Oid(o)) => {
-                if node.ty.oid == pgarbor_types::oids::REGCLASS && *o >= FIRST_NORMAL_OBJECT_ID {
-                    d.add(ObjAddr::new(ObjClass::Relation, *o));
+                if let Some(dep) = reg_constant_dependency(node.ty.oid, *o) {
+                    d.add(dep);
                 }
             }
             _ => {}
@@ -1941,6 +1971,11 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
     let idx = (c.rt_index as usize)
         .checked_sub(1)
         .ok_or_else(|| PgError::internal("column reference to range table entry 0"))?;
+    if level == 0 && idx == 0 {
+        if let Some(table) = d.outer_table {
+            d.add(ObjAddr::column(table, c.attnum));
+        }
+    }
     if let Some(entry) = stack[level].get(idx) {
         if let RangeKind::Relation { oid, .. } = &entry.kind {
             if *oid >= FIRST_NORMAL_OBJECT_ID {
@@ -2187,7 +2222,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43"]
     fn viewdef_order_offset_limit() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
@@ -2216,7 +2250,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-43"]
     fn viewdef_with_clause_layout() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut body = BoundSelect::empty();

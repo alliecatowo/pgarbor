@@ -354,7 +354,7 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
         }
         None
     };
-    let mut i = 1;
+    let i: usize;
     if is(1, |t| matches!(t, Token::LParen)) {
         let Some(close) = close_of(1) else { return Ok(()) };
         if !kw(close + 1, "TO") {

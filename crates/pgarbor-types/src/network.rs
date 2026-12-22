@@ -6,8 +6,7 @@ use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
 use crate::datum::{Datum, Inet, type_mismatch};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io::invalid_binary;
-use crate::oids;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, SqlState};
 use std::fmt::Write;
 use std::net::Ipv6Addr;
 
@@ -757,11 +756,6 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         _ => return None,
     };
     Some(FuncImpl::Scalar(f))
-}
-
-/// True for the four address types.
-pub(crate) fn is_address_type(oid: Oid) -> bool {
-    matches!(oid, oids::INET | oids::CIDR | oids::MACADDR | oids::MACADDR8)
 }
 
 #[cfg(test)]

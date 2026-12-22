@@ -13,7 +13,7 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
 use pgarbor_catalog::model::common::DescriptionKey;
 use pgarbor_catalog::builtin::system_rels::relid;
-use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, Result, SqlState};
+use pgarbor_common::{KvIter, KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::FrozenView;
 use pgarbor_sql::ir::LargeObjectChange;
 use pgarbor_types::Datum;

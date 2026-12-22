@@ -390,6 +390,10 @@ mod tests {
 
     /// Plain table scan with `ncols` int4 columns (range table entry 1).
     fn scan(ncols: usize) -> LogicalPlan {
+        scan_of(16384, ncols)
+    }
+
+    fn scan_of(oid: pgarbor_common::Oid, ncols: usize) -> LogicalPlan {
         let table = TableRef {
             check_as: None,
             oid: 16384,
@@ -574,9 +578,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-09 (ordering_satisfies) and PLN-13 (plan_logical)"]
     fn plan_window_adds_sort_for_unordered_child() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
+        let (env, oids) = testing::with_tables(&[("t", &[("a", 23), ("b", 23)])])?;
         let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
@@ -587,7 +590,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);
 
-        let lp = build_windows(&mut st, scan(2), &sel)?;
+        let lp = build_windows(&mut st, scan_of(oids[0], 2), &sel)?;
         let LogicalNode::Window(w) = &lp.node else {
             return Err(PgError::internal("expected a window node"));
         };

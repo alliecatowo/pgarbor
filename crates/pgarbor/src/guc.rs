@@ -523,6 +523,16 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
+    fn session_overrides(&self) -> Vec<(String, String)> {
+        let inner = self.inner.borrow();
+        let own = |name: &str| name == "role" || name.starts_with("transaction_") || name.starts_with("default_transaction_");
+        let changed = inner.slots.iter().filter(|s| {
+            !matches!(s.source, GucSource::Default) && matches!(s.def.context, GucContext::User) && !own(s.def.name)
+        });
+        let mut out: Vec<(String, String)> = changed.map(|s| (s.def.name.to_string(), s.value.clone())).collect();
+        out.extend(inner.placeholders.iter().map(|(name, p)| (name.clone(), p.value.clone())));
+        out
+    }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.setting_rows()
     }

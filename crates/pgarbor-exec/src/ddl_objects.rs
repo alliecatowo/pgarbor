@@ -243,7 +243,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-34"]
     fn create_schema_returns_tag() {
         let (mut txn, env) = setup();
         let guc = NoGuc;
@@ -258,7 +257,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-34"]
     fn create_enum_returns_tag() {
         let (mut txn, env) = setup();
         let guc = NoGuc;

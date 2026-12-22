@@ -4,7 +4,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use pgarbor::{SessionOptions, StatementResult};
-use pgarbor_common::PgError;
 
 use crate::cli::ImportArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
@@ -33,7 +32,7 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
 
     let mut spec = OpenSpec::existing();
     spec.create = args.create;
-    spec.initial_branch = target.branch.clone().unwrap_or_else(|| "main".to_string());
+    spec.initial_branch = target.branch.clone().or_else(|| target.env_branch.clone()).unwrap_or_else(|| "main".to_string());
     let db = open::open_database(&target.db_path, &spec)?;
     let branch = match paths::bind_branch(&db, &target) {
         Ok(branch) => branch,

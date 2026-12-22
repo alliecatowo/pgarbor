@@ -64,6 +64,16 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
+    attach(db, branch, opts, false)
+}
+
+/// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
+/// no LOGIN and no connection slot.
+pub(crate) fn connect_internal(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
+    attach(db, branch, opts, true)
+}
+
+fn attach(db: &Database, branch: &str, opts: SessionOptions, internal: bool) -> Result<Session> {
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
     let (branch_id, snapshot) = read_catalog(db, branch)?;
@@ -78,7 +88,7 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
             ))
         }
     };
-    if !role.can_login {
+    if !internal && !role.can_login {
         return Err(fatal_err(
             SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
             format!("role \"{}\" is not permitted to log in", opts.user),
@@ -112,7 +122,7 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
     // Connection limits (PG counts existing backends; superusers are exempt).
     // PGArbor: a branch is its own server here, so only its sessions count.
     let open_sessions = engine.sessions().on_branch(&branch_id, None);
-    if !role.superuser && role.conn_limit >= 0 {
+    if !internal && !role.superuser && role.conn_limit >= 0 {
         let open = open_sessions.iter().filter(|s| s.user == role.name).count();
         if open as i64 >= i64::from(role.conn_limit) {
             return Err(fatal_err(
@@ -121,7 +131,7 @@ pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions)
             ));
         }
     }
-    if !role.superuser && database.conn_limit >= 0 {
+    if !internal && !role.superuser && database.conn_limit >= 0 {
         let open = open_sessions.iter().filter(|s| s.database_oid == database.oid).count();
         if open as i64 >= i64::from(database.conn_limit) {
             return Err(fatal_err(
@@ -346,14 +356,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn in_memory_database_is_already_bootstrapped() {
         let db = Database::in_memory().expect("in-memory database");
         assert!(!bootstrap_branch(&db, "main").expect("bootstrap"));
     }
 
     #[test]
-    #[ignore = "needs API-04"]
     fn connect_resolves_role_and_database() {
         let db = Database::in_memory().expect("in-memory database");
         let mut unknown = SessionOptions::default();

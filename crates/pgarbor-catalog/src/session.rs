@@ -13,6 +13,7 @@
 //!
 //! Fully implemented, frozen (v1).
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_types::Datum;
 
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT
@@ -178,6 +179,18 @@ pub enum SizeKind {
     Total,
 }
 
+/// One `pgarbor_table_at` read.
+// CONTRACT
+pub struct BranchTable<'a> {
+    pub branch: &'a str,
+    pub table: &'a str,
+    /// Columns the statement was planned against (`branch_read::relation_shape`).
+    pub shape: &'a str,
+    /// The reading role, on the session's own branch.
+    pub role: Oid,
+    pub role_name: &'a str,
+}
+
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
 pub trait SessionInfo {
@@ -202,6 +215,11 @@ pub trait SessionInfo {
     /// `pg_locks` rows.
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
+    }
+    /// The table's rows as records, with `read.branch`'s row visibility and privileges.
+    fn table_at(&self, read: BranchTable) -> Result<Vec<Datum>> {
+        let _ = read;
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "other branches cannot be read in this session"))
     }
     /// Carry out `op`. Privileges in the session's own branch are the caller's to check; the
     /// implementation checks `role` in every other branch `op` changes or copies from.

@@ -53,7 +53,7 @@ pub use compare::{
 };
 pub use detach::{detach_branch, DetachReport, StrategyUsed};
 pub use export::export_branch;
-pub use history::ResetReport;
+pub use history::{DiffBase, DiffRoots, ResetReport};
 pub use handle::{HandleFile, ResolvedHandle, HANDLE_FORMAT, HANDLE_EXTENSION};
 pub use manager::BranchManager;
 pub use meta::{ExportOrigin, DIRECTORY_FORMAT_VERSION};

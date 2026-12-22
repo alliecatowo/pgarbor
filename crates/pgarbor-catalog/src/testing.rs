@@ -4,11 +4,14 @@
 //! env.snapshot().version()`. An env built with `CatalogSnapshot::build(CatalogVersion::ZERO, ..)` over a
 //! KV that was bootstrapped therefore fails with 40001. Use [`bootstrapped`] for the first env and
 //! [`next_env`] with the previous statement's `DdlResult::snapshot` for later statements.
+use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
 use crate::env::CatalogEnv;
+use crate::model::relation::{Persistence, RelKind};
 use crate::persist;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::DdlResult;
-use pgarbor_common::{MemKv, Result};
+use pgarbor_common::{MemKv, Oid, PgError, Result};
+use pgarbor_types::TypeId;
 
 /// A bootstrapped in-memory catalog store and an env over it (default search path `pg_catalog, public`,
 /// current user `postgres` 10). `MemKv` is a `CatalogStore` (OIDs from the `cat:next_oid` counter).
@@ -37,4 +40,29 @@ where
     let res = t.finish_statement(STAMP.fetch_add(1, Ordering::Relaxed))?;
     let next = next_env(env, &res);
     Ok((res, next))
+}
+
+/// A bootstrapped catalog with the given `public` tables, and their OIDs in the same order.
+pub fn with_tables(tables: &[(&str, &[(&str, Oid)])]) -> Result<(CatalogEnv, Vec<Oid>)> {
+    let (mut kv, mut env) = bootstrapped()?;
+    let mut oids = Vec::new();
+    for (name, columns) in tables {
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: columns.iter().map(|(column, ty)| ColumnSpec::new(*column, TypeId::of(*ty))).collect(),
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        env = run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?.1;
+        let oid = env.snapshot().user_relations().find(|r| r.name == *name).map(|r| r.oid);
+        oids.push(oid.ok_or_else(|| PgError::internal(format!("table {name} was not created")))?);
+    }
+    Ok((env, oids))
 }

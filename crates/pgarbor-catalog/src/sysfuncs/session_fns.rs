@@ -24,7 +24,7 @@
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
 use crate::acl::RoleGraph;
-use crate::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use crate::session::{ActivityRow, BranchOp, BranchRow, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Array, Datum};
@@ -74,6 +74,7 @@ pub const NAMES: &[&str] = &[
     "pgarbor_reset_branch",
     "pgarbor_reset_branch_to_snapshot",
     "pgarbor_create_snapshot",
+    "pgarbor_table_at",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -100,6 +101,7 @@ pub const SET_NAMES: &[&str] = &[
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
     "pgarbor_branches",
+    "pgarbor_table_at",
 ];
 
 /// Scalar dispatch on `proc.name`.
@@ -188,6 +190,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_stat_get_activity" => activity_records(ctx, proc, arg_int4(args, 0)?),
         "pg_lock_status" => Ok(ctx.session.locks()?.iter().map(lock_record).collect()),
         "pg_cursor" => Ok(ctx.session.cursors()?.into_iter().map(cursor_record).collect()),
+        "pgarbor_table_at" => table_at(ctx, args),
         "pgarbor_branches" => Ok(ctx.session.branches()?.into_iter().map(branch_record).collect()),
         "pg_prepared_statement" => Ok(ctx.session.prepared_statements()?.into_iter().map(prepared_record).collect()),
         "pg_available_extensions" => extension_records(ctx, false),
@@ -321,6 +324,19 @@ fn lock_record(l: &LockRow) -> Datum {
 }
 
 /// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
+fn table_at(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
+    // The two-argument form reaches execution only outside FROM, where nothing gives it columns.
+    let [branch, table, shape] = args else {
+        return Err(PgError::unimplemented("feat-sql", "pgarbor_table_at outside the FROM clause"));
+    };
+    let (Datum::Text(branch), Datum::Text(table), Datum::Text(shape)) = (branch, table, shape) else {
+        return Ok(Vec::new());
+    };
+    let role = ctx.env.current_user();
+    let name = ctx.env.snapshot().role_name(role).unwrap_or("").to_string();
+    ctx.session.table_at(BranchTable { branch, table, shape, role, role_name: &name })
+}
+
 fn branch_record(b: BranchRow) -> Datum {
     Datum::Record(vec![
         Datum::text(b.name),

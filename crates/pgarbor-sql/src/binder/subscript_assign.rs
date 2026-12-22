@@ -1,10 +1,10 @@
 //! `UPDATE .. SET col[i] = value` (PG `transformAssignmentSubscripts`). The parser hands the target and
 //! value over as one marker call (see [`crate::parser::SUBSCRIPT_ASSIGN_MARKER`]). Several element
 //! assignments to one column nest, so each reads the old row and keeps the others' results.
-//! `point`, `line`, `lseg` and `box` are executed; array and jsonb element assignment is 0A000.
+//! Arrays (elements and slices) and `point`, `line`, `lseg` and `box` are executed; jsonb is 0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use pgarbor_types::{oids, registry, TypeEnv, TypeId};
+use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, Subscript,
 };
@@ -14,7 +14,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
 use super::update_delete::{check_default_only, claim, is_default_keyword, resolve_set_column, SetCol};
 use crate::diag;
-use crate::ir::{Assignment, BoundExpr, CoercionForm, ExprKind, SubscriptAssignExpr, TargetTable};
+use crate::ir::{Assignment, BoundExpr, CoercionForm, ExprKind, SubscriptAssignExpr, SubscriptExpr, TargetTable};
 
 /// The `(target, value)` arguments of the marker call.
 fn parts(call: &Expr) -> Option<(&[AccessExpr], &Expr)> {
@@ -48,35 +48,37 @@ pub(super) fn bind(
     };
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, col.ty.oid);
+    let fixed_length = matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX);
     let elem = match base {
         oids::POINT | oids::LINE => oids::FLOAT8,
         oids::LSEG | oids::BOX => oids::POINT,
         oids::JSONB => return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in UPDATE")),
-        _ if registry::element_type_of(env, base).is_some() => {
-            return Err(PgError::unimplemented("SQL-28", "array element assignment in UPDATE"))
-        }
-        _ => {
-            let msg = format!(
-                "cannot subscript type {} because it does not support subscripting",
-                b.type_name(TypeId::of(base))
-            );
-            return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
-        }
+        _ => match registry::element_type_of(env, base) {
+            Some(elem) => elem,
+            None => {
+                let msg = format!(
+                    "cannot subscript type {} because it does not support subscripting",
+                    b.type_name(TypeId::of(base))
+                );
+                return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
+            }
+        },
     };
 
-    let mut subscripts = Vec::with_capacity(chain.len());
-    let mut is_slice = false;
-    for access in chain {
-        match access {
-            AccessExpr::Subscript(Subscript::Index { index }) => {
-                subscripts.push(super::expr_misc::bind_index(b, index, ExprCtx::update_set())?);
-            }
-            AccessExpr::Subscript(Subscript::Slice { .. }) => is_slice = true,
-            AccessExpr::Dot(_) => {
-                return Err(diag::unsupported_construct("field assignment into a subscript in SET", pos))
-            }
-        }
+    if chain.iter().any(|a| matches!(a, AccessExpr::Dot(_))) {
+        return Err(diag::unsupported_construct("field assignment into a subscript in SET", pos));
     }
+    if fixed_length && chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. }))) {
+        let msg = "updates on slices of fixed-length arrays not implemented";
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+    }
+    // The subscripts bind as in a read: a slice anywhere makes every subscript a slice.
+    let probe = BoundArg::new(BoundExpr::constant(Datum::Null, TypeId::of(base)), pos);
+    let bound = super::expr_misc::bind_subscripts(b, probe, chain, ExprCtx::update_set())?;
+    let ExprKind::Subscript(sub) = bound.expr.kind else {
+        return Err(PgError::internal("subscript binding did not produce a subscript expression"));
+    };
+    let SubscriptExpr { subscripts, is_slice, .. } = *sub;
 
     if is_default_keyword(value) {
         let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot set an array element to DEFAULT");
@@ -97,10 +99,6 @@ pub(super) fn bind(
             .with_hint("You will need to rewrite or cast the expression.");
         return Err(diag::with_position(err, pos));
     };
-    if is_slice {
-        let msg = "updates on slices of fixed-length arrays not implemented";
-        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
-    }
 
     let previous = subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
     let container = match previous.and_then(|at| out.get(at)) {
@@ -111,7 +109,7 @@ pub(super) fn bind(
             container_column(b, &col, base, target_rt, pos)?
         }
     };
-    let node = SubscriptAssignExpr { container, subscripts, value };
+    let node = SubscriptAssignExpr { container, subscripts, is_slice, value };
     let value = BoundExpr::new(ExprKind::SubscriptAssign(Box::new(node)), TypeId::of(base));
     match previous.and_then(|at| out.get_mut(at)) {
         Some(assignment) => assignment.value = value,

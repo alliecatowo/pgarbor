@@ -45,6 +45,15 @@ fn elements_are_replaced_from_the_old_row_and_null_changes_nothing() {
 }
 
 #[test]
+fn int_array_element_assignment_succeeds_as_on_postgresql() {
+    // PostgreSQL 18.6: `UPDATE t SET a[1] = 2` on int[] updates both rows, a NULL array
+    // becoming {2}.
+    let (_db, mut s) = setup();
+    execute(&mut s, "UPDATE t SET a[1] = 2");
+    assert_eq!(texts(&mut s, "a"), vec![Datum::Text("{2}".into()), Datum::Text("{2}".into())]);
+}
+
+#[test]
 fn errors_match_postgresql() {
     let (_db, mut s) = setup();
     let cases = [
@@ -56,7 +65,6 @@ fn errors_match_postgresql() {
         ("UPDATE t SET p = point(0, 0), p[1] = 1", "42601", "multiple assignments to same column \"p\""),
         ("UPDATE t SET n[1] = 'a'", "42804", "cannot subscript type text because it does not support subscripting"),
         ("UPDATE t SET b[0] = 1", "42804", "subscripted assignment to \"b\" requires type point but expression is of type integer"),
-        ("UPDATE t SET a[1] = 2", "0A000", ""),
     ];
     for (sql, code, message) in cases {
         let got = state(&mut s, sql);
