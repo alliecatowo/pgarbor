@@ -89,3 +89,19 @@ fn methods_and_predicates() {
     );
     assert_eq!(run("[1,2,3]", "strict $[2 to 1]").unwrap_err(), "jsonpath array subscript is out of bounds");
 }
+
+#[test]
+fn lax_existence_checks_stop_at_the_first_item() {
+    let exists = |doc: &str, path: &str| {
+        let doc = parse_jsonb(doc).ok()?;
+        let path = parse(path).ok()?;
+        let vars = Vars::default();
+        let io = IoConfig::default();
+        let zone = Zone { io: &io, use_tz: false };
+        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, false).ok().map(|f| !f.items.is_empty())
+    };
+    assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
+    assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));
+    assert_eq!(exists(r#"["x", 1]"#, "$[*].abs()"), None);
+    assert_eq!(exists(r#"[1, "x"]"#, "strict $[*].abs()"), None);
+}

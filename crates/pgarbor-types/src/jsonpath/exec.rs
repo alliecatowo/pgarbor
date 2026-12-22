@@ -104,6 +104,8 @@ impl<'a> Vars<'a> {
 enum Fail {
     Soft(PgError),
     Hard(PgError),
+    /// An existence check has its first item: nothing more needs evaluating.
+    Stop,
 }
 
 impl From<PgError> for Fail {
@@ -156,6 +158,10 @@ struct Walker<'v, 'a> {
     last: Option<usize>,
     /// Number of objects `.keyvalue()` has generated, for their ids.
     generated: i64,
+    /// Only whether the path yields an item matters (lax existence checks).
+    first_only: bool,
+    /// How many `eval` calls are active; the path's own result list is filled at depth one.
+    nesting: u32,
 }
 
 const MAX_DEPTH: u32 = 512;
@@ -170,7 +176,19 @@ impl<'v, 'a> Walker<'v, 'a> {
         if self.strict && !self.ignore_structural { Err(soft(code, msg)) } else { Ok(()) }
     }
 
+    /// Stop an existence check that has just added an item to the path's own result list.
+    fn halt(&self) -> Exec<()> {
+        if self.first_only && self.nesting == 1 { Err(Fail::Stop) } else { Ok(()) }
+    }
+
     fn eval(&mut self, node: &Node, cur: &Item<'a>, out: &mut Vec<Item<'a>>) -> Exec<()> {
+        self.nesting += 1;
+        let result = self.eval_node(node, cur, out);
+        self.nesting -= 1;
+        result
+    }
+
+    fn eval_node(&mut self, node: &Node, cur: &Item<'a>, out: &mut Vec<Item<'a>>) -> Exec<()> {
         match node {
             Node::Null => out.push(Item::owned(Jsonb::Null)),
             Node::Bool(b) => out.push(Item::owned(Jsonb::Bool(*b))),
@@ -201,6 +219,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                     };
                     let v = if minus { arith::neg(n)? } else { n.clone() };
                     out.push(Item::owned(Jsonb::Number(v)));
+                    self.halt()?;
                 }
             }
             predicate => {
@@ -412,7 +431,7 @@ impl<'v, 'a> Walker<'v, 'a> {
     fn walk(&mut self, steps: &[Step], item: Item<'a>, cur: &Item<'a>, out: &mut Vec<Item<'a>>, depth: u32) -> Exec<()> {
         let Some((step, rest)) = steps.split_first() else {
             out.push(item);
-            return Ok(());
+            return self.halt();
         };
         if depth > MAX_DEPTH {
             return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").into());
@@ -840,6 +859,16 @@ pub struct Found<'a> {
 
 /// Evaluate `path` against `root`. With `silent`, suppressible errors end the sequence quietly.
 pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, silent, false)
+}
+
+/// Like [`execute`] for callers that only ask whether anything matches: lax mode stops at the
+/// first item, so nothing after it can raise. Strict mode still evaluates the whole path.
+pub fn execute_exists<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, silent, !path.strict)
+}
+
+fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool, first_only: bool) -> Result<Found<'a>> {
     let mut walker = Walker {
         strict: path.strict,
         root: root.clone(),
@@ -848,10 +877,12 @@ pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<
         ignore_structural: false,
         last: None,
         generated: vars.named.len() as i64,
+        first_only,
+        nesting: 0,
     };
     let mut items = Vec::new();
     match walker.eval(&path.expr, &root, &mut items) {
-        Ok(()) => Ok(Found { items, suppressed: false }),
+        Ok(()) | Err(Fail::Stop) => Ok(Found { items, suppressed: false }),
         Err(Fail::Soft(_)) if silent => Ok(Found { items, suppressed: true }),
         Err(Fail::Soft(e) | Fail::Hard(e)) => Err(e),
     }
