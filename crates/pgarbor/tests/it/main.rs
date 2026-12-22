@@ -89,3 +89,4 @@ mod record_shape_paths;
 mod record_shape_reassign;
 mod index_conditions;
 mod bundled_extensions;
+mod acl_and_snapshot_functions;
