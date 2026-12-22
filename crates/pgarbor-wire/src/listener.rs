@@ -204,14 +204,8 @@ pub(crate) fn accept_with_cleanup(
         let Some(permit) = shared.threads.try_acquire() else { continue };
         let id = shared.next_conn_id();
         let worker_shared = Arc::clone(&shared);
-        // Large enough for any statement, so the engine never has to switch stacks (`stack::deep`).
-        let spawned = thread::Builder::new()
-            .name(format!("pgarbor-conn-{id}"))
-            .stack_size(pgarbor_common::stack::STACK_SIZE)
+        let _ = thread::Builder::new().name(format!("pgarbor-conn-{id}"))
             .spawn(move || crate::connection::serve_connection(worker_shared, stream, permit));
-        if let Err(error) = spawned {
-            eprintln!("pgarbor-wire: could not start a thread for connection {id}: {error}");
-        }
     }
     Ok(())
 }

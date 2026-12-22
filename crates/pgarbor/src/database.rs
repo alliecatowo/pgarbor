@@ -160,7 +160,9 @@ impl Database {
 
     /// New session bound to `branch` (module docs).
     pub fn session(&self, branch: &str, opts: SessionOptions) -> Result<Session> {
-        bootstrap::connect_session(self, branch, opts)
+        stack::deep(|| {
+            bootstrap::connect_session(self, branch, opts)
+        })
     }
 
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default

@@ -109,15 +109,19 @@ fn tombstone_id_by_name(db: &Database, name: &str) -> Result<BranchId> {
 impl Database {
     /// `CREATE DATABASE`-style fork of `from`'s current head into a new branch `name` (O(1)).
     pub fn create_branch(&self, name: &str, from: &str) -> Result<BranchInfo> {
-        let rec = self.inner.engine.create_branch(name, &CreateSource::branch(from), &CreateOptions::default())?;
-        info_of(self, &rec)
+        stack::deep(|| {
+            let rec = self.inner.engine.create_branch(name, &CreateSource::branch(from), &CreateOptions::default())?;
+            info_of(self, &rec)
+        })
     }
 
     /// Fork a new branch `name` from a named snapshot `label` of branch `branch` (O(1)).
     pub fn create_branch_from_snapshot(&self, name: &str, branch: &str, label: &str) -> Result<BranchInfo> {
-        let source = CreateSource::Snapshot { branch: BranchRef::name(branch), label: label.to_string() };
-        let rec = self.inner.engine.create_branch(name, &source, &CreateOptions::default())?;
-        info_of(self, &rec)
+        stack::deep(|| {
+            let source = CreateSource::Snapshot { branch: BranchRef::name(branch), label: label.to_string() };
+            let rec = self.inner.engine.create_branch(name, &source, &CreateOptions::default())?;
+            info_of(self, &rec)
+        })
     }
 
     /// All branches in name order; tombstones only when `include_deleted`.
@@ -129,20 +133,26 @@ impl Database {
     /// Delete branch `name` (retained tombstone, restorable). 55006 while other sessions use it unless
     /// `force`, which terminates them. The default branch cannot be deleted.
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<BranchInfo> {
-        let rec = self.inner.engine.delete_branch(&BranchRef::name(name), &DeleteOptions::default(), &admin(force))?;
-        info_of(self, &rec)
+        stack::deep(|| {
+            let rec = self.inner.engine.delete_branch(&BranchRef::name(name), &DeleteOptions::default(), &admin(force))?;
+            info_of(self, &rec)
+        })
     }
 
     /// Rename active branch `old` to `new`.
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<BranchInfo> {
-        let rec = self.inner.engine.rename_branch(&BranchRef::name(old), new)?;
-        info_of(self, &rec)
+        stack::deep(|| {
+            let rec = self.inner.engine.rename_branch(&BranchRef::name(old), new)?;
+            info_of(self, &rec)
+        })
     }
 
     /// Replace the data of branch `name` with `target`'s (BRANCH-06). 55006 while other sessions use
     /// it unless `force`, which terminates them.
     pub fn reset_branch(&self, name: &str, target: ResetTarget, force: bool) -> Result<BranchInfo> {
-        self.reset_branch_with_recovery(name, target, None, force)
+        stack::deep(|| {
+            self.reset_branch_with_recovery(name, target, None, force)
+        })
     }
 
     /// [`Database::reset_branch`] that, when `recovery_snapshot` is `Some(label)`, also keeps the old
@@ -156,26 +166,32 @@ impl Database {
         recovery_snapshot: Option<&str>,
         force: bool,
     ) -> Result<BranchInfo> {
-        let opts = ResetOptions { recovery_snapshot: recovery_snapshot.map(str::to_string) };
-        let report = self.inner.engine.reset_branch(&BranchRef::name(name), &target, &opts, &admin(force))?;
-        info_of(self, &report.branch)
+        stack::deep(|| {
+            let opts = ResetOptions { recovery_snapshot: recovery_snapshot.map(str::to_string) };
+            let report = self.inner.engine.reset_branch(&BranchRef::name(name), &target, &opts, &admin(force))?;
+            info_of(self, &report.branch)
+        })
     }
 
     /// Restore a retained tombstone, given its id or the name of a deleted branch, optionally under
     /// `new_name`.
     pub fn restore_branch(&self, name_or_id: &str, new_name: Option<&str>) -> Result<BranchInfo> {
-        let id = match BranchId::parse(name_or_id) {
-            Some(id) => id,
-            None => tombstone_id_by_name(self, name_or_id)?,
-        };
-        let rec = self.inner.engine.restore_branch(&id, new_name)?;
-        info_of(self, &rec)
+        stack::deep(|| {
+            let id = match BranchId::parse(name_or_id) {
+                Some(id) => id,
+                None => tombstone_id_by_name(self, name_or_id)?,
+            };
+            let rec = self.inner.engine.restore_branch(&id, new_name)?;
+            info_of(self, &rec)
+        })
     }
 
     /// Remove every tombstone (all deleted branches); returns how many were removed.
     pub fn purge_deleted(&self) -> Result<usize> {
-        let removed = self.inner.engine.purge_deleted(&PurgeFilter::All)?;
-        Ok(removed.len())
+        stack::deep(|| {
+            let removed = self.inner.engine.purge_deleted(&PurgeFilter::All)?;
+            Ok(removed.len())
+        })
     }
 
     /// Add a named snapshot `label` of the current head of `branch`.
@@ -245,7 +261,9 @@ impl Database {
     /// Returns false when it was already released. Comparing with and resetting to the fork point
     /// fail afterwards.
     pub fn release_branch_fork(&self, name: &str) -> Result<bool> {
-        Ok(self.inner.engine.branches().release_fork(&BranchRef::name(name))?.released)
+        stack::deep(|| {
+            Ok(self.inner.engine.branches().release_fork(&BranchRef::name(name))?.released)
+        })
     }
 
     /// Write branch `name` as a standalone `.pga` file at `dest` (copy export, fresh database uuid).
@@ -264,7 +282,9 @@ impl Database {
 
     /// Rewrite the file without unreachable pages (keeps every live branch and snapshot).
     pub fn compact(&self) -> Result<pgarbor_storage::CompactReport> {
-        self.inner.engine.compact(&CompactOptions::default())
+        stack::deep(|| {
+            self.inner.engine.compact(&CompactOptions::default())
+        })
     }
 }
 
