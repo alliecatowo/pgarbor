@@ -249,7 +249,7 @@ impl Interp {
     pub fn exec_close(&mut self, cx: &mut ExecContext, cursor: &str) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
         let name = self.portal_name(idx)?;
-        if !cursors::close(pid(cx), cx.txn.txn_id(), &name) {
+        if !cursors::close(pid(cx), cx.txn.txn_id(), &name)? {
             return Err(cursors::missing(&name));
         }
         Ok(Flow::Normal)
@@ -297,7 +297,7 @@ impl Interp {
             flow
         })();
         self.pop_scope();
-        cursors::close(pid(cx), cx.txn.txn_id(), &name);
+        cursors::close_pinned(pid(cx), &name);
         if unnamed {
             self.vars.borrow_mut()[idx].value = Datum::Null;
         }

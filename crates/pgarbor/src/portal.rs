@@ -895,9 +895,10 @@ impl Session {
             }
             SimpleStatement::Close(Some(name)) => {
                 if self.portals.cursors.remove(name).is_none() {
-                    let closed = self.txn.as_ref().is_some_and(|t| {
-                        pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)
-                    });
+                    let closed = match self.txn.as_ref() {
+                        Some(t) => pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)?,
+                        None => false,
+                    };
                     if !closed {
                         return Err(missing(name));
                     }

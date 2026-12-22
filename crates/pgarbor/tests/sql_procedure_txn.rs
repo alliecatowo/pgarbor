@@ -122,3 +122,23 @@ fn a_bound_cursor_loop_keeps_its_cursor_across_commit_and_rollback() {
     assert_eq!(err.sqlstate.code(), "24000");
     assert!(err.message.ends_with("is held from a previous transaction"), "{}", err.message);
 }
+
+#[test]
+fn a_loop_body_cannot_close_the_cursor_it_reads() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t (a int)").expect("table");
+    // Refused at once, also when the loop is left before it would read again.
+    let block = "DO $do$ DECLARE c CURSOR FOR SELECT 1; BEGIN FOR r IN c LOOP CLOSE c; EXIT; END LOOP; END $do$";
+    let err = s.simple_query(block).expect_err("pinned cursor");
+    assert_eq!(err.sqlstate.code(), "24000", "{}", err.message);
+    assert!(err.message.starts_with("cannot drop pinned portal \"<unnamed portal "), "{}", err.message);
+    // A caught refusal leaves the loop its cursor, and the loop's own end closes it.
+    s.simple_query(
+        "DO $do$ DECLARE c CURSOR FOR SELECT g FROM generate_series(1, 3) g; BEGIN FOR r IN c LOOP
+           BEGIN CLOSE c; EXCEPTION WHEN invalid_cursor_state THEN INSERT INTO t VALUES (r.g); END;
+         END LOOP;
+         IF (SELECT sum(a) FROM t) <> 6 THEN RAISE 'rows were lost'; END IF; END $do$",
+    )
+    .expect("loop goes on");
+}

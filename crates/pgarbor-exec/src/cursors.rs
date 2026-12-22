@@ -384,15 +384,32 @@ pub fn with_portal<T>(pid: i32, txn_id: u64, name: &str, f: impl FnOnce(&mut Por
     })
 }
 
-/// Close cursor `name`; false when it does not exist.
-pub fn close(pid: i32, txn_id: u64, name: &str) -> bool {
-    prune(pid, txn_id);
-    REGISTRY.with(|r| r.borrow_mut().remove(&(pid, name.to_string())).is_some())
+/// PG `PortalDrop` refuses the cursor a `FOR` loop is reading.
+fn pinned(name: &str) -> PgError {
+    PgError::new(SqlState::INVALID_CURSOR_STATE, format!("cannot drop pinned portal \"{name}\""))
 }
 
-/// `CLOSE ALL`.
+/// Close cursor `name`; false when it does not exist, 24000 when it is pinned.
+pub fn close(pid: i32, txn_id: u64, name: &str) -> Result<bool> {
+    prune(pid, txn_id);
+    REGISTRY.with(|r| {
+        let mut m = r.borrow_mut();
+        let key = (pid, name.to_string());
+        if m.get(&key).is_some_and(|p| p.pinned) {
+            return Err(pinned(name));
+        }
+        Ok(m.remove(&key).is_some())
+    })
+}
+
+/// `CLOSE ALL`. Only a client runs it, when no `FOR` loop is active to pin a cursor.
 pub fn close_all(pid: i32) {
     REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), _| *p != pid));
+}
+
+/// The `FOR` loop that pinned cursor `name` is done with it.
+pub fn close_pinned(pid: i32, name: &str) {
+    REGISTRY.with(|r| r.borrow_mut().remove(&(pid, name.to_string())));
 }
 
 /// Transaction end: non-holdable cursors go; an abort also drops holdable cursors created in it.
