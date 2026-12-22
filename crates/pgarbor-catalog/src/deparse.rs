@@ -363,7 +363,7 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
 }
 
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
-pub(crate) fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, am: Oid, buf: &mut String) -> Result<()> {
+pub fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, am: Oid, buf: &mut String) -> Result<()> {
     let class = env
         .all_opclasses()
         .into_iter()

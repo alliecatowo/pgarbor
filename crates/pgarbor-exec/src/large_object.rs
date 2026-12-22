@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Bound;
+use std::path::{Component, Path, PathBuf};
 
 use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
@@ -38,7 +39,7 @@ const MAX_RESULT: u64 = 0x3fff_ffff - 4;
 const NAMES: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
-    "lo_put", "has_largeobject_privilege",
+    "lo_put", "has_largeobject_privilege", "lo_import", "lo_export",
 ];
 
 pub(crate) fn handles(name: &str) -> bool {
@@ -107,7 +108,7 @@ pub(crate) fn writes(func: Oid) -> bool {
     pgarbor_types::catalog_data::builtin_proc(func).is_some_and(|p| {
         matches!(
             p.name,
-            "lo_creat" | "lo_create" | "lo_from_bytea" | "lo_unlink" | "lo_put" | "lowrite" | "lo_truncate" | "lo_truncate64"
+            "lo_creat" | "lo_create" | "lo_from_bytea" | "lo_import" | "lo_unlink" | "lo_put" | "lowrite" | "lo_truncate" | "lo_truncate64"
         )
     })
 }
@@ -498,6 +499,84 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
     }
 }
 
+/// Longest file name PostgreSQL passes to the system (`MAXPGPATH` less the terminator); it cuts longer ones.
+const MAX_PATH_LEN: usize = 1023;
+
+/// The server file name in argument `i`.
+fn server_file_name(args: &[Datum], i: usize) -> Result<&str> {
+    let Some(Datum::Text(name)) = args.get(i) else {
+        return Err(PgError::internal("large object file function expects a path"));
+    };
+    let mut end = name.len().min(MAX_PATH_LEN);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(&name[..end])
+}
+
+/// Where the server file `name` is on the host. As in PostgreSQL a relative name starts in the data
+/// directory, which is the directory of the database file (amendment exec-large-object-files). The error
+/// is what `action` on the name meets in a database without a file, whose data directory is empty.
+fn server_path(ex: &Executor, name: &str, action: &str) -> Result<PathBuf> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let missing = || Err(file_error(action, name, &std::io::ErrorKind::NotFound.into()));
+    if name.is_empty() {
+        return missing();
+    }
+    if let Some(directory) = ex.cx.se.services.database_file().as_deref().and_then(Path::parent) {
+        return Ok(directory.join(path));
+    }
+    let mut components = path.components().filter(|c| *c != Component::CurDir);
+    match (components.next(), components.next()) {
+        (None, _) if action == "open" => Err(file_error("read", name, &std::io::ErrorKind::IsADirectory.into())),
+        (None, _) => Err(file_error(action, name, &std::io::ErrorKind::IsADirectory.into())),
+        (Some(Component::Normal(_)), None) if action == "create" => {
+            Err(PgError::unimplemented("EXE-06", "creating a server file in the data directory of an in-memory database"))
+        }
+        (Some(Component::Normal(_)), _) => missing(),
+        _ => Err(PgError::unimplemented("EXE-06", "a server file relative to the data directory of an in-memory database")),
+    }
+}
+
+/// Creates or truncates the server file `name`, except the open database itself: PostgreSQL keeps no
+/// single file whose loss is the loss of the cluster, and truncating this one would be just that.
+fn create_server_file(ex: &Executor, name: &str) -> Result<std::fs::File> {
+    let path = server_path(ex, name, "create")?;
+    if let (Some(database), Ok(target)) = (ex.cx.se.services.database_file(), path.canonicalize())
+        && database.canonicalize().is_ok_and(|database| database == target)
+    {
+        return Err(PgError::new(
+            SqlState::OBJECT_IN_USE,
+            format!("could not create server file \"{name}\": it is the open database"),
+        ));
+    }
+    std::fs::File::create(path).map_err(|e| file_error("create", name, &e))
+}
+
+/// PG `errcode_for_file_access`, with the system's message without Rust's `(os error N)`.
+fn file_error(action: &str, path: &str, e: &std::io::Error) -> PgError {
+    use std::io::ErrorKind as Kind;
+    let code = match e.kind() {
+        Kind::NotFound => SqlState::UNDEFINED_FILE,
+        Kind::PermissionDenied | Kind::ReadOnlyFilesystem => SqlState::INSUFFICIENT_PRIVILEGE,
+        Kind::NotADirectory | Kind::IsADirectory => SqlState::WRONG_OBJECT_TYPE,
+        Kind::InvalidFilename => SqlState::FILE_NAME_TOO_LONG,
+        _ => return PgError::io(&format!("could not {action} server file \"{path}\""), e),
+    };
+    let text = e.to_string();
+    // Without a system error behind it, the text is Rust's own.
+    let reason = match e.raw_os_error() {
+        Some(_) => text.split(" (os error").next().unwrap_or(&text),
+        None if e.kind() == Kind::NotFound => "No such file or directory",
+        None if e.kind() == Kind::IsADirectory => "Is a directory",
+        None => &text,
+    };
+    PgError::new(code, format!("could not {action} server file \"{path}\": {reason}"))
+}
+
 /// Evaluate a large-object function (arguments already non-NULL: all are strict).
 pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     match name {
@@ -508,6 +587,28 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
                 Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
             })
+        }
+        "lo_import" => {
+            let name = server_file_name(args, 0)?;
+            let requested = if args.len() > 1 { oid_arg(args, 1)? } else { 0 };
+            ex.txn().check_writable("lo_import()")?;
+            let path = server_path(ex, name, "open")?;
+            let mut file = std::fs::File::open(path).map_err(|e| file_error("open", name, &e))?;
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| file_error("read", name, &e))?;
+            let oid = create(ex, requested, "lo_import()")?;
+            let meta = meta(ex, oid)?;
+            write(ex, oid, meta, 0, &data)?;
+            Ok(Datum::Oid(oid))
+        }
+        "lo_export" => {
+            let oid = oid_arg(args, 0)?;
+            let name = server_file_name(args, 1)?;
+            let meta = require_access(ex, oid, acl_mode::SELECT)?;
+            let data = read(ex, oid, Source::Statement, meta.size, 0, u64::MAX)?;
+            let mut file = create_server_file(ex, name)?;
+            std::io::Write::write_all(&mut file, &data).map_err(|e| file_error("write", name, &e))?;
+            Ok(Datum::Int4(1))
         }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),
         "lo_create" => Ok(Datum::Oid(create(ex, oid_arg(args, 0)?, "lo_create()")?)),

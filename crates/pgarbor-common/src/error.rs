@@ -113,6 +113,7 @@ impl SqlState {
     pub const PROGRAM_LIMIT_EXCEEDED: SqlState = SqlState(*b"54000");
     pub const STATEMENT_TOO_COMPLEX: SqlState = SqlState(*b"54001");
     pub const UNDEFINED_FILE: SqlState = SqlState(*b"58P01");
+    pub const FILE_NAME_TOO_LONG: SqlState = SqlState(*b"58P03");
     pub const IO_ERROR: SqlState = SqlState(*b"58030");
     pub const CONFIG_FILE_ERROR: SqlState = SqlState(*b"F0000");
     pub const PLPGSQL_ERROR: SqlState = SqlState(*b"P0000");

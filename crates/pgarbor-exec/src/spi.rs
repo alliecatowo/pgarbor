@@ -376,6 +376,7 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     if !name.eq_ignore_ascii_case("role") {
         let rights = ParameterRights::of(&cx.se.env)?;
         cx.se.guc.set_parameter_rights(rights);
+        cx.se.env.snapshot().check_setting_object(name, value)?;
         let new_value = cx.se.guc.set(name, value, local)?;
         refresh_search_path(cx, name)?;
         return Ok(new_value);
@@ -517,10 +518,13 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::Reset(_)
         | S::Show(None)
         | S::Execute(_)
-        | S::Deallocate(_)
         | S::Discard(_)
         | S::Listen(_)
         | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        S::Deallocate(name) => {
+            cx.se.services.deallocate_statement(name.as_deref())?;
+            Ok(Some(SpiResult { tag: stmt.tag(), ..SpiResult::default() }))
+        }
         S::Prepare(p) => {
             cx.se.services.prepare_statement((**p).clone())?;
             Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))

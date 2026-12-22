@@ -487,6 +487,10 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         }
         i += 1;
     }
+    // `name *` (the descendants too, which is the default).
+    if kind == "TABLE" && matches!(sig.get(i), Some(Token::Mul)) && matches!(word(i + 1).as_deref(), Some("INHERIT" | "NO")) {
+        i += 1;
+    }
     let lparen = matches!(sig.get(i + 1), Some(Token::LParen));
     let mut depth = 0usize;
     let listed = sig.iter().any(|t| {
@@ -511,8 +515,8 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),
         ("TABLE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTableSetSchema),
         ("TABLE", Some("RESET")) if lparen => Some(Known::AlterTableOptions),
-        ("TABLE", Some("INHERIT")) => Some(Known::AlterTableInherit),
-        ("TABLE", Some("NO")) if is(i + 1, "INHERIT") => Some(Known::AlterTableInherit),
+        ("TABLE", Some("INHERIT")) if !listed => Some(Known::AlterTableInherit),
+        ("TABLE", Some("NO")) if is(i + 1, "INHERIT") && !listed => Some(Known::AlterTableInherit),
         // In a list of subcommands they are rewritten for the general ALTER TABLE parser instead.
         ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") && !listed => Some(Known::AlterTableCluster),
         ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") && !listed => {
@@ -2601,8 +2605,11 @@ fn parse_alter_table_inherit(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("TABLE")?;
     let if_exists = parse_if_exists(cx)?;
-    cx.word("ONLY");
+    let only = cx.word("ONLY");
     let name = cx.object_name()?;
+    if !only && cx.peek().token == Token::Mul {
+        cx.p.next_token();
+    }
     let inherit = !cx.word("NO");
     cx.expect_word("INHERIT")?;
     let parent = cx.object_name()?;

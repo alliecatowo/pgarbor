@@ -225,7 +225,7 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
-    r'^pg_reload_conf$', r'^pg_filenode_relation$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$',
 ]
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
 # crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.
@@ -241,7 +241,7 @@ SYSTEM = [r'^pg_typeof$', r'^format_type$', r'^pgsql_version$', r'^pg_num_(nulls
           r'^getdatabaseencoding$', r'^pg_client_encoding$', r'^PG_encoding_to_char$', r'^PG_char_to_encoding$',
           r'^pg_size_pretty', r'^pg_size_bytes$', r'^to_regtype(mod)?$', r'^pg_basetype$', r'^oidvectortypes$',
           r'^pg_encoding_max_length_sql$', r'^pg_collation_for$', r'^current_setting$', r'^pg_get_userbyid$x',
-          r'^timeofday$', r'^pg_column_compression$', r'^parse_ident$', r'^unicode_version$', r'^icu_unicode_version$',
+          r'^timeofday$', r'^pg_column_compression$', r'^pg_column_toast_chunk_id$', r'^parse_ident$', r'^unicode_version$', r'^icu_unicode_version$',
           r'^pg_settings_get_flags$']
 SYSTEM_SQL_NAMES = {'_pg_char_max_length', '_pg_char_octet_length', '_pg_numeric_precision',
                     '_pg_numeric_precision_radix', '_pg_numeric_scale', '_pg_datetime_precision', '_pg_interval_type'}

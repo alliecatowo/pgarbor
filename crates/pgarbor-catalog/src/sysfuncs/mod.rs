@@ -24,6 +24,7 @@
 //! `pg_index.indexprs/indpred`, `pg_proc.proargdefaults`) hold the canonical expression TEXT in
 //! PGArbor (see `vrel`), so `pg_get_expr(node_tree, relid [, pretty])` simply returns its first
 //! argument unchanged (NULL in -> NULL out).
+mod amvalidate;
 pub mod info;
 pub mod introspect;
 pub mod mcv;

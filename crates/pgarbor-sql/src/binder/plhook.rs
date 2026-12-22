@@ -90,6 +90,19 @@ pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVar
     super::dispatch::bind_statement(stmt, ctx)
 }
 
+/// Bind `f` with no variables in scope: the arguments of an `EXECUTE` inside a utility statement, which
+/// PL/pgSQL does not substitute into.
+pub(crate) fn without_hook<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Vec<Active>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(ACTIVE.with(|a| std::mem::take(&mut *a.borrow_mut())));
+    f()
+}
+
 /// Run `f` with the hook active for the statement whose source is `src`, if any.
 fn with_hook<T>(src: &SourceMap, f: impl FnOnce(&dyn PlVarHook) -> Result<Option<T>>) -> Result<Option<T>> {
     let hook = ACTIVE.with(|a| {

@@ -292,6 +292,7 @@ impl BitmapHeapSource {
                 row.push(pgarbor_types::tid::from_rowid(rowid)?);
             }
             ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
             if !recheck || passes(ex, &self.recheck, &row)? {
                 return Ok(Some(row));
             }

@@ -525,7 +525,7 @@ impl<'a> CatalogTxn<'a> {
             .columns
             .iter()
             .filter(|c| !c.dropped && c.generated != Some(GeneratedKind::Virtual))
-            .map(|c| StoredColumn { ty: c.type_id, storage: c.storage })
+            .map(|c| StoredColumn { storage: c.storage, ..StoredColumn::from(c.type_id) })
             .collect();
         if !needs_toast_table(&self.env()?, &columns)? {
             return Ok(());
@@ -579,7 +579,9 @@ impl<'a> CatalogTxn<'a> {
                     let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
                     ix.name =
                         Some(naming::choose_index_name(&snap, rel.namespace, &rel.name, &names, false, false, &[])?);
-                    Some(ObjectAddress::relation(self.create_index_internal(ix, None, false, true)?))
+                    let index = self.create_index_internal(ix, None, false, true)?;
+                    self.con_record_index_created(index);
+                    Some(ObjectAddress::relation(index))
                 }
             };
             if let (Some(addr), Some(text)) = (commented, &o.comment) {

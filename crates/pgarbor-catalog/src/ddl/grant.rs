@@ -129,6 +129,7 @@ enum Found {
     /// OID, name, owner and current ACL.
     Type(Oid, String, Oid, Option<Acl>),
     Namespace(Namespace),
+    BuiltinSchema(Namespace),
     Function(Function),
     BuiltinRoutine(&'static BuiltinProc),
     Database(Database),
@@ -195,7 +196,8 @@ impl<'a> CatalogTxn<'a> {
                     .collect())
             }
             GrantTarget::AllSequencesInSchema(ns) => {
-                self.grant_check_schema(snap, *ns)?;
+                // No built-in schema comes with a sequence.
+                snap.namespace(*ns).ok_or_else(|| errors::cache_lookup_failed("schema", *ns))?;
                 Ok(data
                     .sequences
                     .values()
@@ -204,21 +206,18 @@ impl<'a> CatalogTxn<'a> {
                     .collect())
             }
             GrantTarget::AllFunctionsInSchema(ns) => {
-                self.grant_check_schema(snap, *ns)?;
+                snap.namespace(*ns).ok_or_else(|| errors::cache_lookup_failed("schema", *ns))?;
                 // PG: every routine of the schema except procedures (aggregates and window functions
                 // included).
-                Ok(data
-                    .functions
-                    .values()
-                    .filter(|f| f.namespace == *ns && !matches!(f.kind, FuncKind::Procedure))
-                    .map(|f| Found::Function(f.clone()))
-                    .collect())
+                let builtin = snap.builtin_routines(*ns).filter(|p| p.kind != ProcKind::Procedure);
+                let stored =
+                    data.functions.values().filter(|f| f.namespace == *ns && !matches!(f.kind, FuncKind::Procedure));
+                Ok(builtin.map(Found::BuiltinRoutine).chain(stored.map(|f| Found::Function(f.clone()))).collect())
             }
         }
     }
 
-    /// A schema-wide target must name a user schema: builtin schemas hold system objects whose
-    /// ACLs cannot be overridden.
+    /// The tables of a schema must be those of a user schema: system relations have no ACL storage.
     fn grant_check_schema(&self, snap: &CatalogSnapshot, ns: Oid) -> Result<()> {
         if self.data().namespaces.contains_key(&ns) {
             return Ok(());
@@ -280,10 +279,10 @@ impl<'a> CatalogTxn<'a> {
                 if let Some(n) = data.namespaces.get(&oid) {
                     return Ok(Found::Namespace(n.clone()));
                 }
-                if snap.namespace(oid).is_some() {
-                    return Err(errors::system_catalog_permission("pg_namespace"));
-                }
-                Err(errors::cache_lookup_failed("schema", oid))
+                // The pg_namespace row of a built-in schema is compiled in; only its ACL is stored.
+                snap.namespace(oid)
+                    .map(|n| Found::BuiltinSchema(n.clone()))
+                    .ok_or_else(|| errors::cache_lookup_failed("schema", oid))
             }
             ObjClass::Proc => {
                 if let Some(f) = data.functions.get(&oid) {
@@ -401,6 +400,12 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })
             }
+            Found::BuiltinSchema(n) => {
+                let bits = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
+                let kind = AclObject::Schema;
+                let acl = self.grant_plain(snap, kind, &n.name, n.owner, n.acl.as_ref(), bits, spec, revoke)?;
+                self.store_builtin_schema_acl(n.oid, n.owner, acl)
+            }
             Found::Function(f) => {
                 let word = if matches!(f.kind, FuncKind::Procedure) { "procedure" } else { "function" };
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
@@ -484,6 +489,15 @@ impl<'a> CatalogTxn<'a> {
                 })
             }
         }
+    }
+
+    /// Store the changed `nspacl` (None = the default) of a built-in schema.
+    pub(crate) fn store_builtin_schema_acl(&mut self, oid: Oid, owner: Oid, acl: Option<Acl>) -> Result<()> {
+        let acl = match acl {
+            Some(acl) => acl,
+            None => acl::acldefault(AclObject::Schema, owner)?,
+        };
+        self.put_ext(ExtObject::BuiltinSchemaAcl(BuiltinSchemaAcl { oid, acl }))
     }
 
     /// Store `typacl` (None = the default) with the type, or apart for a type that has no stored row.

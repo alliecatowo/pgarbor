@@ -72,6 +72,15 @@ pub(crate) const CTID_ATTNUM: i16 = -1;
 /// which changes with every update.
 pub(crate) const ROWID_ATTNUM: i16 = -7;
 
+/// The slot of a scan that says how each stored row keeps its values, for the functions below. Like
+/// [`ROWID_ATTNUM`] no query can name it.
+pub const STORED_FORMS_ATTNUM: i16 = -8;
+
+/// Functions that tell how a column is stored.
+pub const PG_COLUMN_SIZE: pgarbor_common::Oid = 1269;
+pub const PG_COLUMN_COMPRESSION: pgarbor_common::Oid = 2121;
+pub const PG_COLUMN_TOAST_CHUNK_ID: pgarbor_common::Oid = 6316;
+
 /// The row identity slot of range entry `rt`.
 pub(crate) fn rowid_slot(rt: u32) -> (BoundExpr, OutCol) {
     (BoundExpr::column(0, rt, ROWID_ATTNUM, TypeId::TID), OutCol { name: "ctid".to_string(), ty: TypeId::TID })
@@ -85,6 +94,7 @@ pub(crate) fn system_column(attnum: i16) -> (&'static str, TypeId) {
         -3 => ("cmin", TypeId::of(pgarbor_types::oids::CID)),
         -4 => ("xmax", TypeId::of(pgarbor_types::oids::XID)),
         -5 => ("cmax", TypeId::of(pgarbor_types::oids::CID)),
+        STORED_FORMS_ATTNUM => ("stored forms", TypeId::of(pgarbor_types::oids::BYTEA)),
         _ => ("tableoid", TypeId::OID),
     }
 }
