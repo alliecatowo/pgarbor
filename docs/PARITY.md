@@ -10,6 +10,7 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 | 2026-12-19 | main | 3,463 / 5,837 | 2,182 | not recorded |
 | 2026-12-21 | `1aa3576c` | 3,715 / 5,837 | 1,930 | 2,863 pass, 226 skipped |
 | 2026-12-21 | `fee5c649` | 4,136 / 5,837 | 1,509 | all pass (landing gate) |
+| 2026-12-22 | `8537b514` | 4,393 / 5,837 | 1,252 | all pass (landing gate) |
 
 Complete parity (100%) is not reached yet.
 
