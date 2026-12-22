@@ -141,7 +141,13 @@ fn a_user_access_method_works_as_its_handler() {
         "CREATE UNIQUE INDEX t_id ON public.t USING tree2 (id)"
     );
     assert_eq!(column(&mut s, "SELECT v FROM t WHERE id = 2"), "a");
-    assert_eq!(failure(&mut s, "DROP ACCESS METHOD tree2").0, "2BP01");
+    let error = s.simple_query("DROP ACCESS METHOD tree2").err().expect("the index needs the class");
+    assert_eq!(error.sqlstate.code(), "2BP01");
+    assert_eq!(error.message, "cannot drop access method tree2 because other objects depend on it");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("index t_id depends on operator class int4_tree2 for access method tree2")
+    );
     run(&mut s, "DROP ACCESS METHOD tree2 CASCADE");
     assert_eq!(column(&mut s, "SELECT count(*)::text FROM pg_class WHERE relname = 't_id'"), "0");
 }

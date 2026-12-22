@@ -943,10 +943,6 @@ impl CatalogEnv {
             self.snapshot().user_access_methods().into_iter().find(|a| a.oid == oid).map(|a| a.name)
         })
     }
-    /// Access method name by OID.
-    pub fn access_method_name(&self, oid: Oid) -> Option<&'static str> {
-        builtin::ACCESS_METHODS.iter().find(|a| a.oid == oid).map(|a| a.name)
-    }
 
     // -------------------------------------------------------------- operator families / classes
 
@@ -1285,7 +1281,7 @@ impl CatalogEnv {
     /// PG `getOpFamilyDescription`: `operator family x for access method btree`.
     pub fn opfamily_description(&self, oid: Oid) -> Option<String> {
         let f = self.opfamily_info(oid)?;
-        let am = self.access_method_name(f.method).unwrap_or("?");
+        let am = self.access_method_display_name(f.method)?;
         Some(format!("operator family {} for access method {am}", self.format_opfamily(oid)?))
     }
 
@@ -1331,7 +1327,8 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::OpClass => match env.opclass_info(oid) {
             Some(c) => env
                 .format_opclass(oid)
-                .map(|n| format!("operator class {n} for access method {}", env.access_method_name(c.method).unwrap_or("?"))),
+                .zip(env.access_method_display_name(c.method))
+                .map(|(n, am)| format!("operator class {n} for access method {am}")),
             None => None,
         },
         ObjClass::OpFamily => env.opfamily_description(oid),
