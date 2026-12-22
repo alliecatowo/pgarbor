@@ -844,6 +844,18 @@ fn json_write(v: &Val, indent: usize, out: &mut String) {
                 out.push_str("[]");
                 return;
             }
+            // PG `ExplainPropertyList` keeps a list of strings on the key's line.
+            if items.iter().all(|i| matches!(i, Val::Str(_))) {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    json_write(item, indent, out);
+                }
+                out.push(']');
+                return;
+            }
             out.push_str("[\n");
             let last = items.len() - 1;
             for (i, item) in items.iter().enumerate() {
