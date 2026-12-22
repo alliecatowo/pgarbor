@@ -123,6 +123,50 @@ fn evaluate(
     finish(&doc, value)
 }
 
+/// The values `XMLTABLE` takes from `document`: one row per node `row_path` selects, one value per
+/// column. A column is `(path, is_xml)`; `None` (the ordinality column) yields no value.
+pub fn table(
+    document: &str,
+    namespaces: &[(String, String)],
+    row_path: &str,
+    columns: &[Option<(String, bool)>],
+) -> Result<Vec<Vec<Option<String>>>> {
+    let doc = parse_value(document, true, false)?.doc;
+    let compile = |path: &str| xpath::compile(path).map_err(xpath_error);
+    let row_path = compile(row_path)?;
+    let paths = columns
+        .iter()
+        .map(|c| c.as_ref().map(|(path, is_xml)| Ok((compile(path)?, *is_xml))).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    let evaluator = Evaluator { doc: &doc, namespaces };
+    let Value::Nodes(rows) = evaluator.evaluate(&row_path, NodeRef::node(0)).map_err(xpath_error)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for node in rows {
+        let mut values = Vec::with_capacity(paths.len());
+        for column in &paths {
+            let Some((path, is_xml)) = column else {
+                values.push(None);
+                continue;
+            };
+            let value = evaluator.evaluate(path, node).map_err(xpath_error)?;
+            values.push(match value {
+                Value::Nodes(nodes) if nodes.is_empty() => None,
+                Value::Nodes(nodes) if *is_xml => Some(nodes.into_iter().map(|n| node_value(&doc, n)).collect()),
+                Value::Nodes(nodes) if nodes.len() > 1 => {
+                    let message = "more than one value returned by column XPath expression";
+                    return Err(PgError::new(SqlState(*b"21000"), message));
+                }
+                Value::Str(s) if *is_xml => Some(escape_text(&s)),
+                value => Some(evaluator.to_string(&value)),
+            });
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
 /// PG `xml_xpathobjtoxmlarray`: nodes are copied out as markup, other values become escaped text.
 fn results(doc: &Doc, value: Value) -> Vec<Datum> {
     match value {

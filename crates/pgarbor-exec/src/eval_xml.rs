@@ -2,13 +2,80 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{XmlExpr, XmlOp};
 use pgarbor_types::datum::{Datum, TypeId};
-use pgarbor_types::xml;
+use pgarbor_types::{oids, xml};
 
 use crate::eval::eval;
 use crate::Executor;
 
 fn text(d: &Datum) -> Result<&str> {
     d.as_str().ok_or_else(|| PgError::internal("XML argument is not text"))
+}
+
+/// The rows of an `XMLTABLE` (PG `nodeTableFuncscan.c`).
+pub(crate) fn table_rows(ex: &mut Executor, e: &XmlExpr, row: &[Datum]) -> Result<Vec<Vec<Datum>>> {
+    let XmlOp::Table { namespaces, columns } = &e.op else {
+        return Err(PgError::internal("not an XMLTABLE"));
+    };
+    let null_filter = |message: &str| PgError::new(SqlState(*b"22004"), message.to_string());
+    let mut args = e.args.iter();
+    let mut next = || args.next().ok_or_else(|| PgError::internal("XMLTABLE argument missing"));
+    let mut uris = Vec::with_capacity(namespaces.len());
+    for name in namespaces {
+        let uri = eval(ex, next()?, row)?;
+        if uri.is_null() {
+            return Err(null_filter("namespace URI must not be null"));
+        }
+        uris.push((name.clone(), text(&uri)?.to_string()));
+    }
+    let row_path = eval(ex, next()?, row)?;
+    let document = eval(ex, next()?, row)?;
+    if document.is_null() {
+        return Ok(Vec::new());
+    }
+    if row_path.is_null() {
+        return Err(null_filter("row filter expression must not be null"));
+    }
+    let mut paths = Vec::with_capacity(columns.len());
+    let mut defaults = Vec::with_capacity(columns.len());
+    for column in columns {
+        let path = if column.ordinality {
+            None
+        } else if column.has_path {
+            let path = eval(ex, next()?, row)?;
+            if path.is_null() {
+                return Err(null_filter("column filter expression must not be null"));
+            }
+            Some((text(&path)?.to_string(), column.ty.oid == oids::XML))
+        } else {
+            Some((column.name.clone(), column.ty.oid == oids::XML))
+        };
+        paths.push(path);
+        defaults.push(if column.has_default { Some(next()?) } else { None });
+    }
+    let found = xml::table(text(&document)?, &uris, text(&row_path)?, &paths)?;
+    let mut rows = Vec::with_capacity(found.len());
+    for (number, values) in (1..).zip(found) {
+        let mut out = Vec::with_capacity(columns.len());
+        for ((column, value), default) in columns.iter().zip(values).zip(&defaults) {
+            let mut datum = match value {
+                _ if column.ordinality => Datum::Int4(number),
+                Some(value) => pgarbor_types::io::input(&ex.cx.se.io_ctx(), column.ty, &value)?,
+                None => Datum::Null,
+            };
+            if datum.is_null() {
+                if let Some(default) = default {
+                    datum = eval(ex, default, row)?;
+                }
+                if datum.is_null() && column.not_null {
+                    let message = format!("null is not allowed in column \"{}\"", column.name);
+                    return Err(PgError::new(SqlState(*b"22004"), message));
+                }
+            }
+            out.push(datum);
+        }
+        rows.push(out);
+    }
+    Ok(rows)
 }
 
 pub(crate) fn eval_xml(ex: &mut Executor, e: &XmlExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
@@ -108,6 +175,7 @@ pub(crate) fn eval_xml(ex: &mut Executor, e: &XmlExpr, ty: TypeId, row: &[Datum]
             // Implicit coercion to the target type: a too long value is an error, not truncated.
             pgarbor_types::io::input(&io, ty, &result)
         }
+        XmlOp::Table { .. } => Err(PgError::internal("XMLTABLE outside a FROM item")),
         XmlOp::IsDocument { negated } => match args.first() {
             None | Some(Datum::Null) => Ok(Datum::Null),
             Some(value) => Ok(Datum::Bool(xml::is_document(text(value)?) != *negated)),

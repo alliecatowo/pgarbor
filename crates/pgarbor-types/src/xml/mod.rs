@@ -6,6 +6,7 @@ pub(crate) mod funcs;
 pub mod parser;
 pub mod serialize;
 pub mod xpath;
+pub use funcs::table;
 
 use crate::context::{DateStyle, IoConfig, IoCtx};
 use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};

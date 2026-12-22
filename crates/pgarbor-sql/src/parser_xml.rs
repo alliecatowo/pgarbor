@@ -19,8 +19,8 @@ pub const IS_DOCUMENT_MARKER: &str = "\0isdocument";
 pub const SPEC_SEPARATOR: char = '\u{1}';
 
 const MAX_NESTING: u32 = 64;
-const NAMES: [&str; 8] =
-    ["XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT", "XMLSERIALIZE"];
+const NAMES: [&str; 9] =
+    ["XMLTABLE", "XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT", "XMLSERIALIZE"];
 
 /// Rewrite the XML syntax of a statement; `None` when it has none.
 pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
@@ -242,6 +242,7 @@ impl Rewriter<'_> {
                 cast_to = Some(ty.to_vec());
             }
             "XMLEXISTS" => return self.exists(head, close, body, depth, out),
+            "XMLTABLE" => self.table(body, close, depth, &mut call)?,
             _ => return Err(self.syntax(head)),
         }
         if let Some(ty) = &cast_to {
@@ -364,6 +365,127 @@ impl Rewriter<'_> {
             },
         };
         call.spec.push(mode.to_string());
+        Ok(())
+    }
+
+    /// `[XMLNAMESPACES(..),] c_expr PASSING .. COLUMNS column, ..`. The spec holds the number of
+    /// namespaces and their names, then per column its name and option letters; the arguments are the
+    /// namespace URIs, the row path, the document and per column a typed NULL, path and default.
+    fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+        let at = |name: &str, toks: &[TokenWithSpan]| {
+            top_level(toks, |t| word(t).as_deref() == Some(name)).first().copied()
+        };
+        let passing = at("PASSING", body).ok_or_else(|| self.syntax(close))?;
+        let head = split_commas(&body[..passing]);
+        let (namespaces, row) = match head.as_slice() {
+            [row] => (None, *row),
+            [ns, row] => (Some(*ns), *row),
+            _ => return Err(self.syntax(close)),
+        };
+        let mut names = Vec::new();
+        if let Some(ns) = namespaces {
+            let wrapped = ns.first().and_then(word).as_deref() == Some("XMLNAMESPACES")
+                && ns.get(1).is_some_and(|t| t.token == Token::LParen)
+                && closing(ns, 1) == Some(ns.len() - 1);
+            if !wrapped {
+                return Err(self.syntax(ns.first().unwrap_or(close)));
+            }
+            for part in split_commas(&ns[2..ns.len() - 1]) {
+                if part.first().and_then(word).as_deref() == Some("DEFAULT") {
+                    names.push(String::new());
+                    call.args.push(self.expr(&part[1..], close, depth)?);
+                } else {
+                    let mut named = Call { spec: Vec::new(), args: Vec::new() };
+                    self.labelled(part, close, depth, &mut named)?;
+                    if named.spec.iter().any(String::is_empty) {
+                        return Err(self.syntax(close));
+                    }
+                    names.append(&mut named.spec);
+                    call.args.append(&mut named.args);
+                }
+            }
+        }
+        call.spec.push(names.len().to_string());
+        call.spec.append(&mut names);
+        call.args.push(self.expr(row, close, depth)?);
+        let rest = &body[passing + 1..];
+        let columns = at("COLUMNS", rest).ok_or_else(|| self.syntax(close))?;
+        let mechanism = |toks: &[TokenWithSpan]| {
+            matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
+                && matches!(word(how).as_deref(), Some("REF" | "VALUE")))
+        };
+        let mut document = &rest[..columns];
+        if document.len() > 2 && mechanism(&document[..2]) {
+            document = &document[2..];
+        }
+        if document.len() > 2 && mechanism(&document[document.len() - 2..]) {
+            document = &document[..document.len() - 2];
+        }
+        call.args.push(self.expr(document, close, depth)?);
+        for column in split_commas(&rest[columns + 1..]) {
+            self.table_column(column, close, depth, call)?;
+        }
+        Ok(())
+    }
+
+    /// `name FOR ORDINALITY` or `name type [PATH e] [DEFAULT e] [NOT NULL | NULL]`.
+    fn table_column(&self, column: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+        let Some((first, rest)) = column.split_first() else { return Err(self.syntax(close)) };
+        call.spec.push(label(first).ok_or_else(|| self.syntax(first))?);
+        if rest.iter().filter_map(word).collect::<Vec<_>>() == ["FOR", "ORDINALITY"] && rest.len() == 2 {
+            let position = self.src.char_pos(first.span.start).map_or_else(String::new, |p| p.to_string());
+            call.spec.push(format!("o{position}"));
+            return Ok(());
+        }
+        let is_option = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("PATH" | "DEFAULT" | "NOT" | "NULL"));
+        // `DEFAULT NULL` and `NOT NULL`: the word after an option keyword is its operand.
+        let mut starts: Vec<usize> = Vec::new();
+        for k in top_level(rest, is_option) {
+            let operand = starts.last().is_some_and(|&s| s + 1 == k);
+            if !operand {
+                starts.push(k);
+            }
+        }
+        let type_end = starts.first().copied().unwrap_or(rest.len());
+        if type_end == 0 {
+            return Err(self.syntax(rest.first().unwrap_or(close)));
+        }
+        let mut null = vec![keyword("CAST", first), synth(Token::LParen, first), keyword("NULL", first)];
+        null.push(keyword("AS", first));
+        null.extend_from_slice(&rest[..type_end]);
+        null.push(synth(Token::RParen, first));
+        call.args.push(null);
+        let (mut path, mut default, mut nullability) = (None, None, None);
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(rest.len());
+            let operand = &rest[start + 1..end];
+            let option = word(&rest[start]).unwrap_or_default();
+            let repeated = match option.as_str() {
+                "PATH" => path.replace(operand).is_some(),
+                "DEFAULT" => default.replace(operand).is_some(),
+                "NULL" if operand.is_empty() => nullability.replace(false).is_some(),
+                "NOT" if operand.len() == 1 && word(&operand[0]).as_deref() == Some("NULL") => {
+                    nullability.replace(true).is_some()
+                }
+                _ => return Err(self.syntax(&rest[start])),
+            };
+            if repeated {
+                return Err(self.syntax(&rest[start]));
+            }
+        }
+        let mut letters = String::new();
+        if nullability == Some(true) {
+            letters.push('n');
+        }
+        if let Some(path) = path {
+            letters.push('p');
+            call.args.push(self.expr(path, close, depth)?);
+        }
+        if let Some(default) = default {
+            letters.push('d');
+            call.args.push(self.expr(default, close, depth)?);
+        }
+        call.spec.push(letters);
         Ok(())
     }
 

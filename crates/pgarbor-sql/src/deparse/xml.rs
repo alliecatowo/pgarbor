@@ -1,5 +1,5 @@
 //! Deparse of the SQL/XML constructs (PG `get_rule_expr`, `T_XmlExpr`).
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result};
 use pgarbor_types::datum::TypeId;
 use pgarbor_types::xml::Standalone;
 
@@ -88,6 +88,7 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             list(ctx, &x.args, &[], out)?;
             out.push_str(if *negated { " IS NOT DOCUMENT" } else { " IS DOCUMENT" });
         }
+        XmlOp::Table { .. } => return Err(PgError::unimplemented("TYP-42", "deparse of XMLTABLE")),
     }
     out.push(')');
     Ok(())

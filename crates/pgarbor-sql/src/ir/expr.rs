@@ -408,6 +408,21 @@ pub enum XmlOp {
     /// `XMLSERIALIZE`; the node's type is the target type.
     Serialize { document: bool, indent: bool },
     IsDocument { negated: bool },
+    /// `XMLTABLE`: the arguments are the namespace URIs, the row path, the document, then each
+    /// column's path and default where it has one.
+    Table { namespaces: Vec<String>, columns: Vec<XmlColumn> },
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct XmlColumn {
+    pub name: String,
+    pub ty: TypeId,
+    /// `FOR ORDINALITY`.
+    pub ordinality: bool,
+    pub not_null: bool,
+    pub has_path: bool,
+    pub has_default: bool,
 }
 
 // CONTRACT

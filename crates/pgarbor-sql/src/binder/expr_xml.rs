@@ -10,7 +10,7 @@ use super::coerce;
 use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_arg;
-use crate::ir::{BoundExpr, ExprKind, XmlExpr, XmlOp};
+use crate::ir::{BoundExpr, ExprKind, RangeColumn, XmlColumn, XmlExpr, XmlOp};
 use crate::parser_xml::{IS_DOCUMENT_MARKER, SPEC_SEPARATOR, XML_MARKER};
 
 fn broken() -> PgError {
@@ -35,6 +35,12 @@ fn call(f: &Function) -> Option<(Vec<&str>, Vec<&Expr>)> {
     let Expr::Value(spec) = args.remove(0) else { return None };
     let Value::SingleQuotedString(spec) = &spec.value else { return None };
     Some((spec.split(SPEC_SEPARATOR).collect(), args))
+}
+
+/// Whether the marker call with these arguments is `XMLTABLE`.
+pub(super) fn is_table(args: &[FunctionArg]) -> bool {
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(spec)))) = args.first() else { return false };
+    matches!(&spec.value, Value::SingleQuotedString(s) if s.split(SPEC_SEPARATOR).next() == Some("xmltable"))
 }
 
 /// PG `FigureColname`: the construct's name.
@@ -69,6 +75,64 @@ fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
     };
     let name = if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_lowercase() };
     Ok(map_name(&name, true, false))
+}
+
+/// `XMLTABLE` in FROM: the table expression and its columns.
+pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec<RangeColumn>)> {
+    let (spec, args) = call(f).ok_or_else(broken)?;
+    if spec.first() != Some(&"xmltable") {
+        return Err(broken());
+    }
+    let ec = ExprCtx::function_in_from();
+    let mut fields = spec.into_iter().skip(1);
+    let mut args = args.into_iter();
+    let mut field = move || fields.next().ok_or_else(broken);
+    let count: usize = field()?.parse().map_err(|_| broken())?;
+    let mut namespaces = Vec::new();
+    let mut bound = Vec::new();
+    for _ in 0..count {
+        let name = field()?;
+        if name.is_empty() {
+            // PG has no default namespace in XPath 1.0 either.
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "DEFAULT namespace is not supported"));
+        }
+        namespaces.push(name.to_string());
+        bound.push(typed(b, args.next().ok_or_else(broken)?, oids::TEXT, "XMLTABLE", ec)?);
+    }
+    bound.push(typed(b, args.next().ok_or_else(broken)?, oids::TEXT, "XMLTABLE", ec)?);
+    bound.push(typed(b, args.next().ok_or_else(broken)?, oids::XML, "XMLTABLE", ec)?);
+    let mut columns: Vec<XmlColumn> = Vec::new();
+    while let Ok(name) = field() {
+        let letters = field()?;
+        if columns.iter().any(|c| c.name == name) {
+            return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("column name \"{name}\" is not unique")));
+        }
+        let ordinality = letters.starts_with('o');
+        let ty = if ordinality {
+            if columns.iter().any(|c| c.ordinality) {
+                let message = "only one FOR ORDINALITY column is allowed";
+                let position = letters.get(1..).and_then(|p| p.parse().ok());
+                return Err(diag::with_position(PgError::new(SqlState::SYNTAX_ERROR, message), position));
+            }
+            TypeId::of(oids::INT4)
+        } else {
+            bind_arg(b, args.next().ok_or_else(broken)?, ec)?.expr.ty
+        };
+        let has_path = letters.contains('p');
+        let has_default = letters.contains('d');
+        if has_path {
+            bound.push(typed(b, args.next().ok_or_else(broken)?, oids::TEXT, "XMLTABLE", ec)?);
+        }
+        if has_default {
+            let value = bind_arg(b, args.next().ok_or_else(broken)?, ec)?;
+            bound.push(coerce::coerce_to_specific(b, &value, ty, "XMLTABLE")?);
+        }
+        let not_null = letters.contains('n');
+        columns.push(XmlColumn { name: name.to_string(), ty, ordinality, not_null, has_path, has_default });
+    }
+    let range = columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+    let node = XmlExpr { op: XmlOp::Table { namespaces, columns }, args: bound };
+    Ok((BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::RECORD), range))
 }
 
 pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundExpr> {
@@ -146,6 +210,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
             }
             XmlOp::Serialize { document: field(1)? == "document", indent: field(2)? == "1" }
         }
+        "xmltable" => return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "XMLTABLE is only supported in FROM")),
         _ => return Err(broken()),
     };
     Ok(BoundExpr::new(ExprKind::Xml(Box::new(XmlExpr { op, args: bound })), ty))

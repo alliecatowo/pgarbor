@@ -572,6 +572,9 @@ fn bind_function_factor(
     if is_marker_name(name, crate::parser_sqljson::SQLJSON_MARKER) {
         return bind_json_table(b, &args, with_ordinality, alias);
     }
+    if is_marker_name(name, crate::parser_xml::XML_MARKER) && super::expr_xml::is_table(&args) {
+        return bind_xml_table(b, name, args, with_ordinality, alias);
+    }
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
@@ -681,14 +684,47 @@ fn bind_function_factor(
 
 /// `FROM JSON_TABLE(..)`: a function item whose columns the table itself declares.
 fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, alias: Option<&TableAlias>) -> Result<FromItem> {
-    let (call, mut columns) = super::expr_sqljson::bind_table(b, args)?;
+    let (call, columns) = super::expr_sqljson::bind_table(b, args)?;
+    register_table(b, "json_table", call, columns, with_ordinality, alias)
+}
+
+fn bind_xml_table(
+    b: &mut Binder,
+    name: &ObjectName,
+    args: Vec<FunctionArg>,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
+    let func = Function {
+        name: name.clone(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    };
+    let (call, columns) = super::expr_xml::bind_table(b, &func)?;
+    register_table(b, "xmltable", call, columns, with_ordinality, alias)
+}
+
+/// The range entry of a table function written as syntax (`JSON_TABLE`, `XMLTABLE`).
+fn register_table(
+    b: &mut Binder,
+    default_name: &str,
+    call: BoundExpr,
+    mut columns: Vec<RangeColumn>,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
     let count = columns.len();
     if with_ordinality {
         columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
-        alias: alias.map_or_else(|| "json_table".to_string(), |a| b.ident(&a.name)),
+        alias: alias.map_or_else(|| default_name.to_string(), |a| b.ident(&a.name)),
         columns,
         lateral: true,
         visible: true,

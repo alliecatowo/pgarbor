@@ -21,6 +21,7 @@
 //! for which every set expression yields zero rows produces no output at all. Composite results are
 //! NOT expanded here (the planner puts a `FunctionScan` for `SELECT * FROM f()`).
 //! Output width = `exprs.len()`.
+use pgarbor_sql::ir::XmlOp;
 use pgarbor_plan::plan::{FunctionItem, FunctionScan, PlanNode, ProjectSetNode};
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -55,6 +56,10 @@ impl FunctionScanOp {
                 ExprKind::FuncCall(call) => open_srf(ex, call, item.expr.ty, &[])?,
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                }
+                ExprKind::Xml(table) if matches!(table.op, XmlOp::Table { .. }) => {
+                    let rows = crate::eval_xml::table_rows(ex, table, &[])?;
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
                 }
                 _ => {
