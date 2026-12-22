@@ -47,7 +47,7 @@ fn store(t: &mut Txn, rowid: u64, header: &RowHeader) {
 
 fn update(t: &mut Txn, rowid: u64, old: &RowHeader) -> RowHeader {
     let cid = t.next_command().unwrap();
-    let xmax = t.end_version(T, old, cid);
+    let xmax = t.end_version(T, old, cid, LockMode::ForNoKeyUpdate);
     let new = RowHeader { xmax, ..RowHeader::new(t.write_xid(), cid, t.alloc_slots(T, 1).unwrap().start) };
     store(t, rowid, &new);
     new
@@ -110,7 +110,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
     for v in &rows {
         assert_eq!(reader.version_state(T, v), (0, v.cid));
         let cid = t.next_command().unwrap();
-        t.end_version(T, v, cid);
+        t.end_version(T, v, cid, LockMode::ForNoKeyUpdate);
         assert_eq!(reader.version_state(T, v), (xid, cid));
     }
     t.rollback().unwrap();
@@ -120,7 +120,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
     let mut t = begin(&e, &a);
     let xid = t.request_xid().0;
     let cid = t.next_command().unwrap();
-    t.end_version(T, &rows[0], cid);
+    t.end_version(T, &rows[0], cid, LockMode::ForNoKeyUpdate);
     t.kv("DELETE").delete(&row_key(T, 1)).unwrap();
     t.commit().unwrap();
     assert_eq!(reader.version_state(T, &rows[0]), (xid, 0));
@@ -139,7 +139,7 @@ fn a_version_written_and_ended_by_one_transaction_has_a_combo_command() {
     let (_, v) = insert(&mut t);
     let cid = t.next_command().unwrap();
     assert_eq!((v.cid, cid), (1, 2));
-    t.end_version(T, &v, cid);
+    t.end_version(T, &v, cid, LockMode::ForNoKeyUpdate);
     // PG numbers the (1, 2) pair 0.
     assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, 0));
 }

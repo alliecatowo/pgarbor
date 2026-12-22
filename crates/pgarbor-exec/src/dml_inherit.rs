@@ -153,7 +153,7 @@ pub(crate) fn update_or_move(
     }
     let written = dml_update::written_columns(ex.cx, mtd, modified);
     let stored =
-        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated", LockMode::ForUpdate)?;
+        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated")?;
     Ok(Some((None, stored)))
 }
 

@@ -7,8 +7,8 @@
 //! seen by the statement snapshot.
 //!
 //! ## `update_one` (one input row)
-//! 1. `rowstore::lock_row(ex, td, rowid, ForNoKeyUpdate, Block)` (use `ForUpdate` if any assigned
-//!    column is a key of a unique index or referenced by a foreign key). Outcomes:
+//! 1. `rowstore::lock_row(ex, td, rowid, ForNoKeyUpdate, Block)` (`ForUpdate` if it gives a
+//!    key column of a unique index or a foreign key another value). Outcomes:
 //!    * `Gone` -> skip the row (concurrently deleted); returns `None`.
 //!    * `Current(img)` -> old image `img`.
 //!    * `Changed(latest)` (READ COMMITTED) -> EvalPlanQual per [`EpqPolicy`]: if `policy.quals` is `None`
@@ -57,16 +57,31 @@ pub struct EpqPolicy {
     pub system: Vec<(u32, i16)>,
 }
 
-/// The row-lock mode an UPDATE of `spec` takes on its target row: `ForUpdate` when a BEFORE ROW trigger
-/// or a key column is involved, else `ForNoKeyUpdate`.
-pub fn update_lock_mode(ex: &Executor, td: &TableDesc, spec: &UpdateSpec) -> LockMode {
-    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let assigned = assigned_attnums(spec);
-    if crate::triggers::has_row_before(ex.cx, td.oid, event) || touches_key(td, &assigned) {
-        LockMode::ForUpdate
-    } else {
-        LockMode::ForNoKeyUpdate
+/// The row-lock mode an UPDATE of `spec` takes on its target row before it computes the new one:
+/// `ForUpdate` when it may change a key column ([`TableDesc::key_columns`]) or one a foreign key references,
+/// else `ForNoKeyUpdate`. PG `heap_update` compares the values, so `SET id = $1` with the value the row has
+/// does not count. `old`: the target's columns as the plan read them, if at hand. A concurrent change or a
+/// BEFORE trigger can still change the key: [`store_update`] then takes the stronger lock.
+pub fn update_lock_mode(
+    ex: &mut Executor,
+    td: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    old: Option<&[Datum]>,
+) -> Result<LockMode> {
+    let is_key = |c: i16| td.key_columns().any(|k| k == c) || td.fks_in.iter().any(|f| f.ref_cols.contains(&c));
+    if spec.generated.iter().any(|(c, _)| is_key(*c)) {
+        return Ok(LockMode::ForUpdate);
     }
+    for (c, expr) in spec.assignments.iter().filter(|(c, _)| is_key(*c)) {
+        // Only what costs nothing to compute twice.
+        let plain = matches!(expr.kind, ExprKind::Const(_) | ExprKind::Param(_) | ExprKind::InputRef(_));
+        let Some(old) = old.filter(|_| plain) else { return Ok(LockMode::ForUpdate) };
+        if old.get(slot(*c, td.ncols())?) != Some(&assignment_value(ex, target, expr, old)?) {
+            return Ok(LockMode::ForUpdate);
+        }
+    }
+    Ok(LockMode::ForNoKeyUpdate)
 }
 
 pub fn update_one(
@@ -79,7 +94,7 @@ pub fn update_one(
     rowid: u64,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let n = td.ncols();
-    let mode = update_lock_mode(ex, td, spec);
+    let mode = update_lock_mode(ex, td, target, spec, Some(input))?;
 
     let change = if policy.merge { "updated or deleted" } else { "updated" };
     // PG `GetTupleForTrigger` always says "updated".
@@ -156,9 +171,8 @@ pub fn update_locked(
     change: &str,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
-    let mode = update_lock_mode(ex, td, spec);
     let assigned = trigger_columns(spec);
-    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, mode, false)?;
+    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, false)?;
     Ok(stored.map(|stored| (old_row, stored)))
 }
 
@@ -215,7 +229,7 @@ pub fn apply_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
 ) -> Result<Option<Vec<Datum>>> {
-    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", LockMode::ForUpdate, true)
+    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", true)
 }
 
 /// BEFORE ROW triggers, stored generated columns (computed once, over what the triggers left: PG
@@ -229,7 +243,6 @@ fn update_in_place(
     new_row: Vec<Datum>,
     assigned: Option<&[i16]>,
     change: &str,
-    mode: LockMode,
     on_conflict: bool,
 ) -> Result<Option<Vec<Datum>>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
@@ -247,7 +260,7 @@ fn update_in_place(
             .with_detail("The result tuple would appear in a different partition than the original tuple."));
     }
     let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
-    store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change, mode).map(Some)
+    store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change).map(Some)
 }
 
 /// The columns an UPDATE assigning `assigned` may have changed, for index maintenance: those and the
@@ -262,7 +275,7 @@ pub(crate) fn written_columns(cx: &ExecContext, td: &TableDesc, assigned: &[i16]
 /// Check and store the new row. `modified_cols`: see [`written_columns`]. `updated`: the assigned
 /// columns; matching `UPDATE OF` triggers adds the generated ones itself. `change` names the running
 /// command's change in the error for a row its BEFORE triggers or expressions already wrote
-/// ([`rowstore::check_not_self_modified`]). `mode`: the lock the update takes on the row.
+/// ([`rowstore::check_not_self_modified`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_update(
     ex: &mut Executor,
@@ -273,7 +286,6 @@ pub(crate) fn store_update(
     modified_cols: Option<&[i16]>,
     updated: &[i16],
     change: &str,
-    mode: LockMode,
 ) -> Result<Vec<Datum>> {
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
@@ -282,6 +294,7 @@ pub(crate) fn store_update(
     constraints::enforce(ex, td, &new_row, WcoKind::RlsUpdate)?;
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     let update = crate::heap_space::Update::of(ex, td, old_row, &new_row)?;
+    let mode = if td.key_changed(old_row, &new_row) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
     rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement())?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
@@ -298,27 +311,6 @@ fn serialization_failure() -> PgError {
 /// adds the generated columns computed from them).
 pub(crate) fn trigger_columns(spec: &UpdateSpec) -> Vec<i16> {
     spec.assignments.iter().map(|(attnum, _)| *attnum).collect()
-}
-
-/// Attnums written by the UPDATE: assignments plus stored generated columns (recomputed).
-fn assigned_attnums(spec: &UpdateSpec) -> Vec<i16> {
-    let mut out: Vec<i16> = Vec::with_capacity(spec.assignments.len() + spec.generated.len());
-    out.extend(spec.assignments.iter().map(|(a, _)| *a));
-    out.extend(spec.generated.iter().map(|(a, _)| *a));
-    out
-}
-
-/// True when the UPDATE may change a key: a column of a unique index (expression keys are treated
-/// conservatively as keys) or a column referenced by a foreign key. Such updates take `FOR UPDATE`
-/// instead of `FOR NO KEY UPDATE` (PG `ExecUpdate`, `RelationGetIndexAttrBitmap`).
-fn touches_key(td: &TableDesc, assigned: &[i16]) -> bool {
-    let unique_key_hit = td.unique_indexes().any(|idx| {
-        idx.keys.iter().any(|k| k.expr.is_some() || k.column.map_or(false, |c| assigned.contains(&c)))
-    });
-    if unique_key_hit {
-        return true;
-    }
-    td.fks_in.iter().any(|f| f.ref_cols.iter().any(|c| assigned.contains(c)))
 }
 
 /// Map a 1-based attnum to a slot of a row with `n` slots.

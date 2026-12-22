@@ -175,7 +175,8 @@ fn lock_row_targets(
         }
         let read = rowstore::version_at_open(ex, t.td.oid, rowid)?;
         let lock = match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
-            RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(t.td.oid, rowid) => RowLock::Changed(latest),
+            // FOR KEY SHARE compared the version read with the latest one itself.
+            RowLock::Current(latest) if mode != LockMode::ForKeyShare && read.is_some() && read != ex.rt.versions.latest(t.td.oid, rowid) => RowLock::Changed(latest),
             lock => lock,
         };
         match lock {

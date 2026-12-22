@@ -3,7 +3,7 @@
 //! numbers (`ctid`) of the tables it rewrote.
 use crate::alloc;
 use crate::locks::mode::LockMode;
-use crate::rowmarks::{EndedRun, StorageKey};
+use crate::rowmarks::{EndedRun, Replaced, StorageKey};
 use crate::txn::Txn;
 use crate::types::SubXactId;
 use pgarbor_common::{PgError, RelId, Result, RowHeader, SqlState};
@@ -221,14 +221,20 @@ impl Txn {
         self.engine.row_marks().lock_version(key, v.slot, v.xmax, xid, &own, mode);
     }
 
-    /// Command `cid` deletes or replaces the row version `v`. Returns the `xmax` a replacement is
+    /// Command `cid` deletes or replaces the row version `v`, which takes the row lock `mode`
+    /// (`ForNoKeyUpdate` if the replacement has the same key). Returns the `xmax` a replacement is
     /// written with.
-    pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
+    pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
         let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
         self.versions.note_ended(xid, key, v.slot);
-        self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid)
+        self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid, mode)
+    }
+
+    /// How the row version `v` was replaced, `None` if it was not ([`crate::rowmarks::RowMarks::replaced`]).
+    pub fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.engine.row_marks().replaced(&self.storage_key(relid), v.slot)
     }
 
     /// `xmax` and `cmin`/`cmax` of the row version `v` as of now. PostgreSQL stores one command id per

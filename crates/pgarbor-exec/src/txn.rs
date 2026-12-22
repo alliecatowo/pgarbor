@@ -29,7 +29,7 @@ use pgarbor_core::sequence::store as seqstore;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::versions::NewRows;
-use pgarbor_core::{IsolationLevel, LockOutcome, TxnKv, WaitPolicy};
+use pgarbor_core::{IsolationLevel, LockOutcome, Replaced, TxnKv, WaitPolicy};
 
 /// Answer of [`ExecTxn::lock_and_read_latest`].
 // CONTRACT
@@ -40,7 +40,8 @@ pub enum LatestRead {
     /// `changed` = the latest committed value differs from what this statement's snapshot sees (a
     /// concurrent transaction committed a change to this key): READ COMMITTED callers re-evaluate
     /// against `value` (EvalPlanQual), REPEATABLE READ / SERIALIZABLE never get `changed = true`
-    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`).
+    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`),
+    /// except with `ForKeyShare`: whether the change matters depends on the row's key.
     Locked { value: Option<Vec<u8>>, changed: bool },
     /// `WaitPolicy::NoWait` / `SkipLocked` and another transaction holds the lock.
     NotAvailable,
@@ -158,9 +159,14 @@ pub trait ExecTxn: KvWrite {
     }
     /// This transaction locked the row version `v`.
     fn lock_version(&mut self, _relid: RelId, _v: &RowHeader, _mode: LockMode) {}
-    /// Command `cid` deletes or replaces the row version `v`: the `xmax` of a replacement.
-    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32) -> u64 {
+    /// Command `cid` deletes or replaces the row version `v` under the row lock `mode`: the `xmax` of a
+    /// replacement.
+    fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32, _mode: LockMode) -> u64 {
         0
+    }
+    /// How the row version `v` was replaced, `None` if no transaction did.
+    fn version_replaced(&self, _relid: RelId, _v: &RowHeader) -> Option<Replaced> {
+        None
     }
     /// `xmax` and `cmin`/`cmax` of the row version `v` as of now.
     fn version_state(&self, _relid: RelId, v: &RowHeader) -> (u64, u32) {
@@ -526,8 +532,11 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
         self.txn_mut().lock_version(relid, v, mode);
     }
-    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
-        self.txn_mut().end_version(relid, v, cid)
+    fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
+        self.txn_mut().end_version(relid, v, cid, mode)
+    }
+    fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.txn().version_replaced(relid, v)
     }
     fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
         self.txn().version_state(relid, v)
@@ -626,7 +635,7 @@ impl ExecTxn for TxnKv<'_> {
                 Ok(LatestRead::Locked { value, changed: false })
             }
             LockOutcome::Changed(latest) => {
-                if !self.txn().isolation().uses_statement_snapshot() {
+                if mode != LockMode::ForKeyShare && !self.txn().isolation().uses_statement_snapshot() {
                     return Err(if latest.is_some() {
                         pgarbor_core::error::serialization_concurrent_update()
                     } else {

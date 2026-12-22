@@ -697,7 +697,7 @@ fn run_merge(
                         // PG `GetTupleForTrigger` always says "updated".
                         let change = if crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
                         rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
-                        let mode = dml_update::update_lock_mode(ex, td, u);
+                        let mode = dml_update::update_lock_mode(ex, td, target, u, None)?;
                         let old = match lock_merge_target(ex, td, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
                             TargetLock::Current(img) => img,
                             TargetLock::Restart(next) => {

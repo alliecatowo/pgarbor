@@ -4,6 +4,7 @@
 mod support;
 
 mod after_trigger_role;
+mod key_share_locks;
 mod function_scan_rescan;
 mod agg_distinct_order;
 mod amvalidate;
