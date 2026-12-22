@@ -548,3 +548,13 @@ fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
         1
     );
 }
+
+#[test]
+fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE VIEW c AS SELECT coalesce(CASE WHEN 1 > 0 THEN 1 END, 2) AS x");
+    let def = rows(&mut s, "SELECT pg_get_viewdef('c', true)");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("CASE\n") && def.contains("END, 2) AS x"), "{def}");
+}

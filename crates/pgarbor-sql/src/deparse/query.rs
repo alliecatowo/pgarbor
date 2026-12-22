@@ -144,7 +144,7 @@ use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{XmlOp,
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, SearchCycle, DistinctSpec,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
@@ -451,6 +451,64 @@ pub(super) fn layout() -> Option<i32> {
     INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
 }
 
+/// The line break of `appendContextKeyword`: a new line indented for `level`.
+fn break_line(out: &mut String, level: i32, plus: i32) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\n');
+    let amount = if level < PRETTYINDENT_LIMIT {
+        level.max(0) + plus
+    } else {
+        let wrapped = PRETTYINDENT_LIMIT + (level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
+        wrapped % PRETTYINDENT_LIMIT + plus
+    };
+    for _ in 0..amount.max(0) {
+        out.push(' ');
+    }
+}
+
+/// `CASE` in pretty output: each of its keywords starts a line, and what stands between them is
+/// indented one step further. In single-line output it appends the keywords verbatim.
+pub(super) struct CaseLayout {
+    level: Option<i32>,
+    _pop: Option<InlinePop>,
+}
+
+impl CaseLayout {
+    pub(super) fn open(out: &mut String) -> CaseLayout {
+        let frame = INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).cloned());
+        let Some(mut frame) = frame else {
+            out.push_str("CASE");
+            return CaseLayout { level: None, _pop: None };
+        };
+        let level = frame.level;
+        break_line(out, level, 0);
+        out.push_str("CASE");
+        frame.level += PRETTYINDENT_VAR;
+        INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
+        CaseLayout { level: Some(level), _pop: Some(InlinePop) }
+    }
+
+    /// `WHEN` or `ELSE`.
+    pub(super) fn branch(&self, out: &mut String, word: &str) {
+        match self.level {
+            Some(level) => break_line(out, level + PRETTYINDENT_VAR, 0),
+            None => out.push(' '),
+        }
+        out.push_str(word);
+        out.push(' ');
+    }
+
+    pub(super) fn end(self, out: &mut String) {
+        match self.level {
+            Some(level) => break_line(out, level, 0),
+            None => out.push(' '),
+        }
+        out.push_str("END");
+    }
+}
+
 /// Pretty-printer state for one deparse (PG `deparse_context` + the `StringInfo` buffer).
 struct Printer<'e> {
     env: &'e pgarbor_catalog::CatalogEnv,
@@ -501,18 +559,7 @@ impl<'e> Printer<'e> {
             return;
         }
         self.level += before;
-        self.strip_trailing_spaces();
-        self.buf.push('\n');
-        let amount = if self.level < PRETTYINDENT_LIMIT {
-            self.level.max(0) + plus
-        } else {
-            let wrapped =
-                PRETTYINDENT_LIMIT + (self.level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
-            wrapped % PRETTYINDENT_LIMIT + plus
-        };
-        for _ in 0..amount.max(0) {
-            self.buf.push(' ');
-        }
+        break_line(&mut self.buf, self.level, plus);
         self.buf.push_str(s);
         self.level += after;
         if self.level < 0 {
@@ -543,52 +590,6 @@ impl<'e> Printer<'e> {
             opts: self.opts,
         };
         f(&ctx)
-    }
-
-    /// `CASE` in a target list (PG `get_rule_expr`, `T_CaseExpr`, pretty mode): one keyword per line.
-    /// Rendered here because the expression deparser has no indent level.
-    fn case_text(&mut self, c: &CaseExpr, ty: TypeId, scope: &ScopeNamer<'_>) -> Result<String> {
-        let saved_buf = std::mem::take(&mut self.buf);
-        let saved_level = self.level;
-        let result = self.case_body(c, ty, scope);
-        let text = std::mem::replace(&mut self.buf, saved_buf);
-        self.level = saved_level;
-        result.map(|()| text)
-    }
-
-    fn case_body(&mut self, c: &CaseExpr, ty: TypeId, scope: &ScopeNamer<'_>) -> Result<()> {
-        self.keyword("CASE", 0, PRETTYINDENT_VAR, 0);
-        if let Some(arg) = &c.arg {
-            self.buf.push(' ');
-            let t = self.expr(scope, arg)?;
-            self.buf.push_str(&t);
-        }
-        for arm in &c.arms {
-            // Simple form: the condition is `CaseTestValue = value`; only the value is printed.
-            let cond_text = match &arm.cond.kind {
-                ExprKind::Op(o)
-                    if c.arg.is_some()
-                        && o.args.len() == 2
-                        && matches!(o.args[0].kind, ExprKind::CaseTestValue) =>
-                {
-                    self.expr(scope, &o.args[1])?
-                }
-                _ => self.expr(scope, &arm.cond)?,
-            };
-            self.keyword("WHEN ", 0, 0, 0);
-            self.buf.push_str(&cond_text);
-            self.buf.push_str(" THEN ");
-            let r = self.expr(scope, &arm.result)?;
-            self.buf.push_str(&r);
-        }
-        self.keyword("ELSE ", 0, 0, 0);
-        let default_text = match &c.default {
-            Some(d) => self.expr(scope, d)?,
-            None => self.expr(scope, &BoundExpr::null(ty))?,
-        };
-        self.buf.push_str(&default_text);
-        self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
-        Ok(())
     }
 
     fn push_alias(&mut self, refname: &str) -> Result<()> {
@@ -979,10 +980,6 @@ impl<'e> Printer<'e> {
         } else {
             Some("?column?".to_string())
         };
-        if let (true, ExprKind::Case(c)) = (self.pretty, &e.kind) {
-            let text = self.case_text(c, e.ty, scope)?;
-            return Ok((text, non_var_attname));
-        }
         let text = self.expr(scope, e)?;
         Ok((text, non_var_attname))
     }
