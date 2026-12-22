@@ -128,6 +128,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
             let op_pos = binary_op_pos(b.src, left);
+            check_nonassoc_comparison(b, left, op, op_pos)?;
             expr_ops::bind_binary_op(b, left, op, right, op_pos, ec)
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {
@@ -416,8 +417,55 @@ fn skip_blank(text: &str, mut i: usize) -> usize {
     i
 }
 
+/// Comparison operators are `%nonassoc` in the grammar, so an unparenthesized comparison may not
+/// take another comparison as its left operand (`1 < 2 < 3`): the second operator is a syntax error.
+fn check_nonassoc_comparison(
+    b: &Binder,
+    left: &Expr,
+    op: &BinaryOperator,
+    op_pos: Option<u32>,
+) -> Result<()> {
+    fn is_comparison(op: &BinaryOperator) -> bool {
+        matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+        )
+    }
+    let Expr::BinaryOp { op: inner, .. } = left else {
+        return Ok(());
+    };
+    if !is_comparison(op) || !is_comparison(inner) {
+        return Ok(());
+    }
+    // The operator's own spelling: `<>` and `!=` both bind as `NotEq`, so read the source.
+    let spelled = binary_op_byte(b.src, left).map(|i| {
+        let rest = &b.src.text()[i..];
+        &rest[..rest.bytes().take_while(|c| matches!(c, b'<' | b'>' | b'=' | b'!')).count()]
+    });
+    let token = match (spelled, op) {
+        (Some(t), _) if !t.is_empty() => t,
+        (_, BinaryOperator::Eq) => "=",
+        (_, BinaryOperator::Lt) => "<",
+        (_, BinaryOperator::LtEq) => "<=",
+        (_, BinaryOperator::Gt) => ">",
+        (_, BinaryOperator::GtEq) => ">=",
+        _ => "<>",
+    };
+    Err(diag::syntax_error_near(token, op_pos))
+}
+
 /// Position of a binary operator token: the first token after the left operand's text.
 fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
+    binary_op_byte(src, left).map(|i| src.pos_of_byte(i))
+}
+
+/// Byte index of the binary operator token that follows the left operand `left`.
+fn binary_op_byte(src: &SourceMap, left: &Expr) -> Option<usize> {
     let text = src.text();
     let bytes = text.as_bytes();
     let mut i = skip_blank(text, byte_after_end(src, left)?);
@@ -448,7 +496,7 @@ fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
             i += 1;
         }
     }
-    Some(src.pos_of_byte(i))
+    Some(i)
 }
 
 /// Position of a prefix operator token: the run of non-blank text that ends just before the
