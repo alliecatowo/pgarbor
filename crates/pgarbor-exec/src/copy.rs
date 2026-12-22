@@ -32,7 +32,7 @@
 //! escaped as `\\`, `\<delim>`... (`\n`, `\r`, `\t`, `\b`, `\f`, `\v`) and control characters < 0x20
 //! as `\ooo`? (PG escapes `\b \f \n \r \t \v` and backslash/delimiter only). A field equal to the null
 //! string is NULL (input, unquoted); NULL is written as the null string. End-of-data marker `\.` on a
-//! line by itself ends input early. Column count errors: 22P04 `missing data for column "b"` / `extra
+//! line by itself ends the data (the rest of a client's stream is read and ignored); in CSV it is data. Column count errors: 22P04 `missing data for column "b"` / `extra
 //! data after last expected column`. Invalid values: the type input error (22P02 `invalid input syntax
 //! for type integer: "x"`). Errors about a row carry the context `COPY t, line 3, column a: "x"` or
 //! `COPY t, line 3: "the line"`.
@@ -69,7 +69,7 @@ use pgarbor_types::io;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::open_plan;
-use crate::context::ExecContext;
+use crate::context::{reaches_client, ExecContext, SessionEnv};
 use crate::dml_insert;
 use crate::eval;
 use crate::after;
@@ -94,6 +94,22 @@ pub trait CopyChannel {
     /// Send COPY data to the client: one data row per call (the text/CSV header line is a row of its own; the
     /// binary header travels with the first row or the trailer).
     fn write_chunk(&mut self, data: &[u8]) -> Result<()>;
+    /// Take the notices raised so far, to send them in order with the data. A channel that cannot carry
+    /// notices leaves them in `queue`, and they are reported with the statement's result.
+    fn notices(&mut self, _queue: &mut Vec<PgError>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Offer the notices raised so far to a client's channel ([`CopyChannel::notices`]).
+fn pass_notices(se: &SessionEnv<'_>, chan: &mut dyn CopyChannel) -> Result<()> {
+    let mut queue = se.notices.borrow_mut();
+    if queue.is_empty() {
+        return Ok(());
+    }
+    let min = se.guc.get("client_min_messages").unwrap_or_default();
+    queue.retain(|n| reaches_client(n.severity, &min));
+    chan.notices(&mut queue)
 }
 
 /// An in-memory channel: `input` is consumed by `read_chunk` (single chunk), `output` collects writes.
@@ -134,7 +150,7 @@ pub fn execute_copy(
 const FLUSH_AT: usize = 64 * 1024;
 /// Read size for file endpoints.
 const FILE_CHUNK: usize = 64 * 1024;
-/// Rows fetched per step when COPY TO reads a query.
+/// Rows fetched per step when COPY TO a file reads a query.
 const FETCH_BATCH: usize = 256;
 /// Binary header: signature (11) + flags (4) + extension length (4).
 const BIN_FIXED: usize = 19;
@@ -339,6 +355,8 @@ struct Reader {
     pos: usize,
     eof: bool,
     eol: Option<Eol>,
+    /// The input is a client's COPY stream, not a server file.
+    client: bool,
     /// Lines read so far, the current record included.
     line: u64,
     /// Text of the current record without its terminator (text and CSV; for error contexts).
@@ -346,8 +364,8 @@ struct Reader {
 }
 
 impl Reader {
-    fn new() -> Reader {
-        Reader { buf: Vec::new(), pos: 0, eof: false, eol: None, line: 0, record: None }
+    fn new(client: bool) -> Reader {
+        Reader { buf: Vec::new(), pos: 0, eof: false, eol: None, client, line: 0, record: None }
     }
 
     fn fill(&mut self, chan: &mut dyn CopyChannel) -> Result<()> {
@@ -383,6 +401,11 @@ impl Reader {
                 if let Some(t) = term {
                     self.note_eol(t)?;
                 }
+                if matches!(parsed, Parsed::Eod) {
+                    self.pos += used;
+                    self.after_end_marker(chan, fmt.format == CopyFormat::Binary)?;
+                    return Ok(Some(parsed));
+                }
                 if fmt.format != CopyFormat::Binary {
                     let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
                     let text = self.buf[self.pos..self.pos + used - ending].to_vec();
@@ -396,6 +419,25 @@ impl Reader {
             if self.eof {
                 return Ok(None);
             }
+            self.fill(chan)?;
+        }
+    }
+
+    /// The data ended with its own marker (a `\.` line, the binary trailer). A client's text is still
+    /// read to the end of its COPY stream and ignored, so a CopyFail after the marker fails the COPY
+    /// and no data is left for the command loop. Nothing may follow the binary trailer.
+    fn after_end_marker(&mut self, chan: &mut dyn CopyChannel, binary: bool) -> Result<()> {
+        if !binary && !self.client {
+            return Ok(());
+        }
+        loop {
+            if binary && self.pos < self.buf.len() {
+                return Err(bad_format("received copy data after EOF marker"));
+            }
+            if self.eof {
+                return Ok(());
+            }
+            self.pos = self.buf.len();
             self.fill(chan)?;
         }
     }
@@ -543,9 +585,6 @@ fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
 }
 
 fn finish_csv(mut fields: Vec<RawField>, cur: Vec<u8>, quoted: bool, used: usize, term: Option<Eol>, fmt: &Fmt) -> (Parsed, usize, Option<Eol>) {
-    if fields.is_empty() && !quoted && cur.as_slice() == &b"\\."[..] {
-        return (Parsed::Eod, used, term);
-    }
     fields.push(csv_field(cur, quoted, fmt));
     (Parsed::Row(fields), used, term)
 }
@@ -638,13 +677,12 @@ fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
     }
 }
 
-/// Binary tuple: field count, then length-prefixed fields. `-1` count is the trailer.
+/// Binary tuple: field count, then length-prefixed fields. `-1` count is the trailer; input without one
+/// simply ends.
 fn parse_binary_row(buf: &[u8], eof: bool, ncols: usize) -> Result<Parse> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
+    // Too short for a field count: more input is needed, or the input ends here.
     if buf.len() < 2 {
-        return need_more(eof);
+        return Ok(None);
     }
     let cnt = i16::from_be_bytes([buf[0], buf[1]]);
     if cnt == -1 {
@@ -876,7 +914,10 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     /// `buf` ends at a row boundary: send it if this sink is due.
-    fn row_done(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+    fn row_done(&mut self, se: &SessionEnv<'_>, buf: &mut Vec<u8>) -> Result<()> {
+        if self.per_row {
+            pass_notices(se, self.out)?;
+        }
         if !buf.is_empty() && (self.per_row || buf.len() >= FLUSH_AT) {
             self.out.write_chunk(&buf[..])?;
             buf.clear();
@@ -885,7 +926,10 @@ impl Sink<'_> {
     }
 
     /// Send what is left.
-    fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+    fn finish(&mut self, se: &SessionEnv<'_>, buf: &mut Vec<u8>) -> Result<()> {
+        if self.per_row {
+            pass_notices(se, self.out)?;
+        }
         if !buf.is_empty() {
             self.out.write_chunk(&buf[..])?;
             buf.clear();
@@ -924,12 +968,12 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
     let binary = fmt.format == CopyFormat::Binary;
     let count = match table_info {
         Some((td, attnums)) => {
-            let mut sink = open_sink(&mut file_out, chan, binary, attnums.len())?;
+            let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, attnums.len())?;
             copy_to_table_rows(cx, &td, &attnums, &fmt, &mut sink)?
         }
         None => {
             let plan = plan.ok_or_else(|| PgError::internal("COPY (query) TO requires a planned query"))?;
-            let mut sink = open_sink(&mut file_out, chan, binary, plan.output.len())?;
+            let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, plan.output.len())?;
             copy_to_query_rows(cx, plan, &fmt, &mut sink)?
         }
     };
@@ -937,6 +981,7 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
 }
 
 fn open_sink<'a>(
+    se: &SessionEnv<'_>,
     file: &'a mut Option<FileChannel>,
     chan: &'a mut dyn CopyChannel,
     binary: bool,
@@ -945,6 +990,7 @@ fn open_sink<'a>(
     match file {
         Some(f) => Ok(Sink { out: f, per_row: false }),
         None => {
+            pass_notices(se, chan)?;
             chan.start(CopyDirection::To, binary, columns)?;
             Ok(Sink { out: chan, per_row: true })
         }
@@ -964,7 +1010,7 @@ fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt
     let mut buf: Vec<u8> = Vec::new();
     write_header(&mut buf, fmt, &names);
     if fmt.format != CopyFormat::Binary {
-        out.row_done(&mut buf)?;
+        out.row_done(&cx.se, &mut buf)?;
     }
 
     let mut rt = Runtime::default();
@@ -984,10 +1030,10 @@ fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt
             format_row(&ctx, fmt, &outcols, &row, &mut buf)?;
         }
         count += 1;
-        out.row_done(&mut buf)?;
+        out.row_done(ex.se(), &mut buf)?;
     }
     write_trailer(&mut buf, fmt);
-    out.finish(&mut buf)?;
+    out.finish(ex.se(), &mut buf)?;
     Ok(count)
 }
 
@@ -1006,13 +1052,15 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
     let mut buf: Vec<u8> = Vec::new();
     write_header(&mut buf, fmt, &names);
     if fmt.format != CopyFormat::Binary {
-        out.row_done(&mut buf)?;
+        out.row_done(&cx.se, &mut buf)?;
     }
 
     let mut stream = open_plan(plan, cx)?;
     let mut count = 0u64;
+    // The client gets each row before the next one is computed: what that one raises comes after it.
+    let batch = if out.per_row { 1 } else { FETCH_BATCH };
     loop {
-        let rows = stream.fetch(cx, Some(FETCH_BATCH))?;
+        let rows = stream.fetch(cx, Some(batch))?;
         if rows.is_empty() {
             break;
         }
@@ -1022,11 +1070,11 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
                 format_row(&ctx, fmt, &outcols, row, &mut buf)?;
             }
             count += 1;
-            out.row_done(&mut buf)?;
+            out.row_done(&cx.se, &mut buf)?;
         }
     }
     write_trailer(&mut buf, fmt);
-    out.finish(&mut buf)?;
+    out.finish(&cx.se, &mut buf)?;
     Ok(count)
 }
 
@@ -1070,6 +1118,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     let input: &mut dyn CopyChannel = match file_in.as_mut() {
         Some(f) => f,
         None => {
+            pass_notices(&cx.se, chan)?;
             chan.start(CopyDirection::From, fmt.format == CopyFormat::Binary, attnums.len())?;
             &mut *chan
         }
@@ -1091,7 +1140,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         fmt: &fmt,
         skipped: 0,
     };
-    let count = copy.run(cx, input)?;
+    let count = copy.run(cx, input, !matches!(c.endpoint, CopyEndpoint::File(_)))?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }
 
@@ -1162,6 +1211,8 @@ struct Place {
     line: u64,
     record: Option<Vec<u8>>,
     column: Option<(String, Option<Vec<u8>>)>,
+    /// Queued notices that already have their context.
+    noted: usize,
 }
 
 impl Place {
@@ -1174,6 +1225,15 @@ impl Place {
             (None, Some(record)) if !binary => format!("{at}: \"{}\"", printable(record)),
             _ => at,
         }
+    }
+
+    /// Add this place to the context of the notices raised since the last call.
+    fn note_notices(&mut self, se: &SessionEnv<'_>, relation: &str, binary: bool) {
+        let mut queue = se.notices.borrow_mut();
+        for notice in queue.iter_mut().skip(self.noted) {
+            *notice = notice.clone().with_context_line(self.describe(relation, binary));
+        }
+        self.noted = queue.len();
     }
 }
 
@@ -1246,6 +1306,7 @@ impl CopyFrom<'_> {
                 Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
                 Err(e) => Err(e),
             };
+            place.note_notices(ex.se(), &self.td.name, self.fmt.format == CopyFormat::Binary);
             match converted {
                 Ok(v) => values.push(v),
                 Err(e) if opts.on_error_ignore && is_soft_input_error(&e) => {
@@ -1255,7 +1316,8 @@ impl CopyFrom<'_> {
                         ex.cx.notice(PgError::notice(format!(
                             "skipping row due to data type incompatibility at line {} for column \"{}\": {value}",
                             place.line, col.name
-                        )));
+                        )).with_context_line(format!("COPY {}", self.td.name)));
+                        place.noted += 1;
                     }
                     if let Some(limit) = opts.reject_limit {
                         if self.skipped > limit.unsigned_abs() {
@@ -1289,9 +1351,9 @@ impl CopyFrom<'_> {
         Ok(true)
     }
 
-    fn run(&mut self, cx: &mut ExecContext, input: &mut dyn CopyChannel) -> Result<u64> {
+    fn run(&mut self, cx: &mut ExecContext, input: &mut dyn CopyChannel, client: bool) -> Result<u64> {
         let binary = self.fmt.format == CopyFormat::Binary;
-        let mut reader = Reader::new();
+        let mut reader = Reader::new(client);
         if binary {
             reader.read_binary_header(input)?;
         }
@@ -1303,7 +1365,12 @@ impl CopyFrom<'_> {
         let mut header = self.fmt.opts.header && !binary;
         loop {
             let next = reader.next_record(input, self.fmt, self.attnums.len());
-            let mut place = Place { line: reader.line, record: reader.record.take(), column: None };
+            let mut place = Place {
+                line: reader.line,
+                record: reader.record.take(),
+                column: None,
+                noted: ex.se().notices.borrow().len(),
+            };
             let done = match next {
                 Ok(None | Some(Parsed::Eod)) if header && self.fmt.opts.header_match => {
                     // An empty input has an empty header line.
@@ -1321,7 +1388,9 @@ impl CopyFrom<'_> {
                 }
                 Ok(Some(Parsed::Row(fields))) => {
                     ex.tick(&mut ticks)?;
-                    self.copy_row(&mut ex, &fields, &mut place).map(|inserted| {
+                    let copied = self.copy_row(&mut ex, &fields, &mut place);
+                    place.note_notices(ex.se(), &self.td.name, binary);
+                    copied.map(|inserted| {
                         count += u64::from(inserted);
                         false
                     })
@@ -1399,7 +1468,7 @@ mod tests {
     fn read_all(data: &[u8], chunk: usize, o: &CopyOptions, ncols: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
         let fmt = Fmt::new(o)?;
         let mut chan = Chunks::split(data, chunk);
-        let mut reader = Reader::new();
+        let mut reader = Reader::new(true);
         if fmt.format == CopyFormat::Binary {
             reader.read_binary_header(&mut chan)?;
         }
@@ -1477,6 +1546,13 @@ mod tests {
         assert_eq!(err.message, "literal carriage return found in data");
         let err = read_all(b"a\r\nb\n", 100, &o, 1).unwrap_err();
         assert_eq!(err.message, "literal newline found in data");
+    }
+
+    #[test]
+    fn end_marker_is_data_in_csv() {
+        let o = opts(CopyFormat::Csv);
+        let rows = read_all(b"a\n\\.\nb\n", 3, &o, 1).unwrap();
+        assert_eq!(rows, vec![vec![s("a")], vec![s("\\.")], vec![s("b")]]);
     }
 
     #[test]

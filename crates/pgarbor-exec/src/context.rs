@@ -28,7 +28,7 @@ use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
 
@@ -242,6 +242,30 @@ pub struct SessionEnv<'a> {
     /// Notices raised during execution, in order.
     pub notices: RefCell<Vec<PgError>>,
     pub options: ExecOptions,
+}
+
+/// Whether a message of `severity` is sent to a client whose `client_min_messages` is `min`. INFO always
+/// is.
+pub fn reaches_client(severity: Severity, min: &str) -> bool {
+    let level = match severity {
+        Severity::Info => return true,
+        Severity::Debug => 5,
+        Severity::Log => 6,
+        Severity::Notice => 7,
+        _ => 8,
+    };
+    let min = match min {
+        "debug5" => 1,
+        "debug4" => 2,
+        "debug3" => 3,
+        "debug2" => 4,
+        "debug1" => 5,
+        "log" => 6,
+        "notice" => 7,
+        "warning" => 8,
+        _ => 9,
+    };
+    level >= min
 }
 
 impl<'a> SessionEnv<'a> {
