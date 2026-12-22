@@ -1012,7 +1012,7 @@ impl<'a> CatalogTxn<'a> {
 }
 
 /// Whether a column is a partition key column of `rel`, directly or inside a key expression.
-fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
+pub fn in_partition_key(rel: &Relation, attnum: i16) -> bool {
     let addr = ObjectAddress::column(rel.oid, attnum);
     rel.partition_key
         .as_ref()

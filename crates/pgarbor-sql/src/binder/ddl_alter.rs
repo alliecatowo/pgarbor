@@ -1358,6 +1358,16 @@ fn cmd_alter_column(
                     b.pos_span(column.span),
                 ));
             }
+            // A partition key column is refused before its new type or USING clause is looked at.
+            if let Some(rel) = b.env.snapshot().relation(ev.oid) {
+                let key = rel.column_by_name(&col).is_some_and(|c| pgarbor_catalog::ddl::alter_table::in_partition_key(rel, c.attnum));
+                if key {
+                    return Err(diag::with_position(
+                        pgarbor_catalog::errors::column_in_partition_key("alter", &col, &ev.rel_name),
+                        b.pos_span(column.span),
+                    ));
+                }
+            }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
         }
@@ -1495,6 +1505,14 @@ fn cmd_alter_expression(
             Ok(())
         }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
+            // Only a generated column has an expression to replace; say so before binding the new one.
+            let plain = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.column_by_name(col).is_some_and(|c| c.generated.is_none()));
+            if plain {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{col}\" of relation \"{}\" is not a generated column", ev.rel_name),
+                ));
+            }
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
             let scope = ev.scope_cols();

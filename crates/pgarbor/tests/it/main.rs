@@ -101,6 +101,7 @@ mod sql_text_search_config;
 mod sql_trigger_indirect;
 mod sql_trigger_rows;
 mod sql_where_current_of;
+mod sql_ddl_c;
 mod sql_typed_tables;
 mod sql_user_casts;
 mod column_size_compressed;
