@@ -182,6 +182,7 @@ pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
     TableRef {
         check_as: target.check_as,
         select_cols: Vec::new(),
+        reads: true,
         oid: target.oid,
         schema: target.schema.clone(),
         name: target.name.clone(),

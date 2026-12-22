@@ -1030,6 +1030,7 @@ mod tests {
                 table: TableRef {
                     check_as: None,
                     select_cols: Vec::new(),
+                    reads: true,
                     oid: tbl,
                     schema: "public".to_string(),
                     name: "t".to_string(),

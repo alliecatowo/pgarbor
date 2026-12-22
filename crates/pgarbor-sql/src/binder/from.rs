@@ -427,6 +427,16 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             return register_entry(b, entry);
         }
     }
+    // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
+    // was checked when it was defined.
+    if let Some(schema) = qn.schema.as_deref() {
+        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema") {
+            match env.namespace_for_use(schema) {
+                Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
+                _ => {}
+            }
+        }
+    }
     let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
         Ok(rel) => rel,
         Err(e) if qn.schema.is_none() && qn.catalog.is_none() && cte::is_future_cte(b, &qn.name) => {
@@ -509,7 +519,15 @@ fn expand_view(
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
+    // The view's own relations are checked against its owner, unless it is `security_invoker`.
+    let invoker = rel.options.iter().any(|o| {
+        o.strip_prefix("security_invoker=")
+            .is_some_and(|v| !["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"].contains(&v.to_ascii_lowercase().as_str()))
+    });
+    let check_as = (!invoker).then_some(rel.owner);
+    let outer = std::mem::replace(&mut b.check_as, check_as);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation

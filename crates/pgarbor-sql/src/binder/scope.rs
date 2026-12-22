@@ -520,6 +520,14 @@ fn mark_refs(scope: &mut QueryScope, refs: &[ColumnRef]) {
     for c in refs {
         if let Some(entry) = (c.rt_index as usize).checked_sub(1).and_then(|i| scope.range_table.get_mut(i)) {
             mark_access(&mut entry.access, AccessKind::Select, c.attnum);
+            // A whole-row reference reads every column.
+            if c.attnum == 0 {
+                for (i, col) in entry.columns.iter().enumerate() {
+                    if let (false, Ok(n)) = (col.dropped, i16::try_from(i + 1)) {
+                        mark_access(&mut entry.access, AccessKind::Select, n);
+                    }
+                }
+            }
         }
     }
 }

@@ -21,9 +21,8 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (security-definer semantics of plain views) - v1 checks the view itself
-//! only because the binder expands views inline (known gap).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
+//! `check_as` = the view owner, unless the view is `security_invoker`.
 use pgarbor_catalog::acl::{
     catalog_initial_select, catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -92,6 +91,9 @@ pub(crate) fn require_relation_privilege_as(
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
+    if graph.predefined_data_privileges(user) & mode != 0 {
+        return Ok(());
+    }
 
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
     if privilege_mask(&graph, user, owner, &acl, mode, false)? != 0 {
@@ -117,6 +119,26 @@ pub(crate) fn require_relation_privilege_as(
     }
 
     Err(permission_denied_for(relation_word(r.kind), &r.name))
+}
+
+/// The `SELECT` check of a table scan (PG `ExecCheckOneRelPerms`): table-level SELECT, else SELECT
+/// on every column the statement reads, else (none read, as in `count(*)`) on any column. A
+/// relation the statement only writes is not checked.
+pub(crate) fn require_scan_select(se: &SessionEnv, t: &pgarbor_plan::plan::TableRef) -> Result<()> {
+    if !t.reads {
+        return Ok(());
+    }
+    let res = require_relation_privilege_as(se, t.oid, acl_mode::SELECT, &t.select_cols, t.check_as);
+    if !t.select_cols.is_empty() || !matches!(&res, Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE) {
+        return res;
+    }
+    let Some(r) = se.env.snapshot().relation(t.oid) else { return res };
+    for c in r.columns.iter().filter(|c| !c.dropped) {
+        if require_relation_privilege_as(se, t.oid, acl_mode::SELECT, &[c.attnum], t.check_as).is_ok() {
+            return Ok(());
+        }
+    }
+    res
 }
 
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
@@ -193,6 +215,9 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
         return Ok(());
     }
     let s = snap.sequence(seq).ok_or_else(|| missing_relation(seq))?;
+    if graph.predefined_data_privileges(user) & mode != 0 {
+        return Ok(());
+    }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;
     if privilege_mask(&graph, user, s.owner, &acl, mode, false)? != 0 {
         return Ok(());

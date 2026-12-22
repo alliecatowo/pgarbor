@@ -217,7 +217,8 @@ impl CatalogEnv {
         };
         let eff = crate::acl::effective_acl(crate::acl::AclObject::Schema, schema.owner, schema.acl.as_ref())?;
         let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        if crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
+        let predefined_usage = mode == crate::model::acl_mode::USAGE && graph.predefined_data_privileges(cur) != 0;
+        if predefined_usage || crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
             Ok(())
         } else {
             Err(crate::errors::permission_denied_for("schema", &schema.name))
