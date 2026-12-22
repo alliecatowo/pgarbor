@@ -176,8 +176,8 @@ impl Interp {
     }
 
     /// Bind a static statement of the body. PG analyses it once per session and keeps the plan, so
-    /// `transform_null_equals` stays as it was then, until `search_path` changes or the plans are
-    /// discarded. `site` tells equal texts at different places of the body apart.
+    /// `transform_null_equals` stays as it was then, until the resolved search path changes or the
+    /// plans are discarded. `site` tells equal texts at different places of the body apart.
     fn bind_cached(
         &self,
         cx: &ExecContext,
@@ -194,7 +194,8 @@ impl Interp {
             let mut body = DefaultHasher::new();
             crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
             let key = PlStatementKey { function: self.fn_oid, body: body.finish(), site, text: text.to_string() };
-            let search_path = cx.se.guc.get("search_path").unwrap_or_default();
+            let path = cx.se.env.path();
+            let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
             match cx.se.services.plpgsql_analysis(&key, &search_path) {
                 Some(analyzed) => transform = analyzed,
                 None => first = Some((key, search_path)),

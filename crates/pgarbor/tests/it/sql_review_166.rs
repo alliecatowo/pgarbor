@@ -882,3 +882,35 @@ fn pg_temp_names_no_schema_of_its_own() {
     }
     assert!(wrong.is_empty(),"{wrong:#?}");
 }
+
+/// PostgreSQL reanalyses when the path's schemas or its creation schema change, not when the
+/// `search_path` text does (`SearchPathMatchesCurrentEnvironment`).
+#[test]
+fn plpgsql_analysis_follows_the_resolved_search_path() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "CREATE ROLE a", "CREATE ROLE b",
+        "CREATE SCHEMA a AUTHORIZATION a", "CREATE SCHEMA b AUTHORIZATION b",
+        "CREATE SCHEMA x", "GRANT USAGE ON SCHEMA x TO public",
+        "CREATE FUNCTION x.f() RETURNS boolean LANGUAGE plpgsql AS 'BEGIN RETURN 1 = NULL; END'",
+        "SET search_path = \"$user\", public",
+        "SET transform_null_equals = off",
+        "SET ROLE a",
+    ] {
+        execute(&mut s,sql);
+    }
+    let unknown=vec![vec![Datum::Null]];
+    let no=vec![vec![Datum::Bool(false)]];
+    assert_eq!(rows(&mut s,"SELECT x.f()"),unknown);
+    execute(&mut s,"SET transform_null_equals = on");
+    execute(&mut s,"SET ROLE b");
+    assert_eq!(rows(&mut s,"SELECT x.f()"),no,"$user names another schema");
+    execute(&mut s,"SET transform_null_equals = off");
+    for path in ["b, public", "b, public, nothing", "nothing, b, public"] {
+        execute(&mut s,&format!("SET search_path = {path}"));
+        assert_eq!(rows(&mut s,"SELECT x.f()"),no,"{path}");
+    }
+    // Naming pg_catalog first makes it the creation schema.
+    execute(&mut s,"SET search_path = pg_catalog, b, public");
+    assert_eq!(rows(&mut s,"SELECT x.f()"),unknown);
+}
