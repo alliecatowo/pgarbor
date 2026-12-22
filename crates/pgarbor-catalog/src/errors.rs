@@ -807,6 +807,15 @@ pub fn too_many_index_columns() -> PgError {
     PgError::new(SqlState(*b"54011"), "cannot use more than 32 columns in an index")
 }
 
+/// 42P16 `cannot drop column "a" because it is part of the partition key of relation "t"` (`verb` is
+/// `drop` or `alter`).
+pub fn column_in_partition_key(verb: &str, col: &str, rel: &str) -> PgError {
+    PgError::new(
+        SqlState::INVALID_TABLE_DEFINITION,
+        format!("cannot {verb} column \"{col}\" because it is part of the partition key of relation \"{rel}\""),
+    )
+}
+
 /// 0A000 `cannot drop system column "ctid"`.
 pub fn cannot_drop_system_column(col: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot drop system column \"{col}\""))
