@@ -508,7 +508,13 @@ impl Rewriter<'_> {
             return Ok(());
         }
         let is_option = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("PATH" | "DEFAULT" | "NOT" | "NULL"));
-        let candidates = top_level(rest, is_option);
+        let mut candidates = top_level(rest, is_option);
+        // The grammar is `name type options`, so a leading `path`, which is not reserved, names the
+        // built-in type rather than the option. So does any word qualified by a preceding period.
+        candidates.retain(|&n| match n.checked_sub(1) {
+            Some(before) => rest[before].token != Token::Period,
+            None => word(&rest[n]).as_deref() != Some("PATH"),
+        });
         // The type ends at the first option. Each expression option consumes a complete expression,
         // including a NULL literal or a CASE expression, before the next option starts.
         let mut starts = Vec::new();
