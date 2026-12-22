@@ -1404,7 +1404,8 @@ mod tests {
             env: &env,
             param_types: Vec::new(),
             param_values: None,
-            options: PlanOptions::default(),
+            // PostgreSQL prefers a merge join for these sizes.
+            options: PlanOptions { enable_mergejoin: false, ..PlanOptions::default() },
             rows_written: Some(Box::new(written)),
             notices: Default::default(),
             functions: Default::default(),

@@ -3278,7 +3278,7 @@ mod tests {
         );
         assert_eq!(
             ok("ALTER INDEX ALL IN TABLESPACE a SET TABLESPACE b NOWAIT"),
-            ExtraStatement::AlterAllInTablespace { kind: MovedKind::Index, from: ident("a"), owners: Vec::new(), to: ident("b"), nowait: false }
+            ExtraStatement::AlterAllInTablespace { kind: MovedKind::Index, from: ident("a"), owners: Vec::new(), to: ident("b"), nowait: true }
         );
         assert_eq!(
             ok("ALTER VIEW v SET (check_option = LOCAL)"),

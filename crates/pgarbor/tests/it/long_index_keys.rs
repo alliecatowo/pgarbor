@@ -50,7 +50,7 @@ fn long_keys_are_found_ordered_and_unique() {
         assert_eq!(text(s, "SELECT string_agg(a::text, ',') FROM t WHERE b = repeat('q', 3003) || 'C'"), "17");
     };
     {
-        let db = Database::open(&path, Default::default()).expect("create");
+        let db = Database::create(&path, Default::default()).expect("create");
         let mut s = db.session("main", SessionOptions::default()).expect("session");
         s.simple_query("CREATE TABLE t(a int, b text PRIMARY KEY); INSERT INTO t SELECT g, repeat('q', 3000 + g % 7) || chr(65 + g % 5) FROM generate_series(1, 35) g").expect("setup");
         check(&mut s);
