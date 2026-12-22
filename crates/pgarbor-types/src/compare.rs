@@ -419,14 +419,32 @@ fn anonymous_column_type(value: &Datum) -> &'static str {
     }
 }
 
+/// PG `record_cmp` / `record_eq`: the two values of a column must have the same type.
+fn check_similar_columns(a: &Datum, b: &Datum, column: usize) -> Result<()> {
+    if a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b) {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {}",
+            anonymous_column_type(a),
+            anonymous_column_type(b),
+            column + 1
+        ),
+    ))
+}
+
 fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
-        for ((toid, a), (_, b)) in px.iter().zip(py.iter()) {
+        for (column, ((toid, a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
             if a.is_null() && b.is_null() {
                 continue;
             }
+            // The other side can be an anonymous row kept as it is, with its own column types.
+            check_similar_columns(a, b, column)?;
             let k = classify(env, *toid)?;
             let o = cmp_nullable(env, &k, a, b, eq)?;
             if o != Ordering::Equal {
@@ -445,17 +463,7 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         if a.is_null() && b.is_null() {
             continue;
         }
-        if !a.is_null() && !b.is_null() && std::mem::discriminant(a) != std::mem::discriminant(b) {
-            return Err(PgError::new(
-                SqlState::DATATYPE_MISMATCH,
-                format!(
-                    "cannot compare dissimilar column types {} and {} at record column {}",
-                    anonymous_column_type(a),
-                    anonymous_column_type(b),
-                    column + 1
-                ),
-            ));
-        }
+        check_similar_columns(a, b, column)?;
         let k = infer_kind(env, if a.is_null() { b } else { a })?;
         let o = cmp_nullable(env, &k, a, b, eq)?;
         if o != Ordering::Equal {
