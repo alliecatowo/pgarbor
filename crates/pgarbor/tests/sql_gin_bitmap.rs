@@ -356,7 +356,7 @@ fn joins_look_outer_rows_up_in_a_gin_index() {
 #[test]
 fn explain_analyze_counts_heap_blocks() {
     let db = Database::in_memory().expect("database");
-    let mut s = db.session(SessionOptions::default()).expect("session");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
     for sql in [
         "CREATE TABLE h(a int[])",
         "INSERT INTO h SELECT ARRAY[g] FROM generate_series(1, 10) g",
