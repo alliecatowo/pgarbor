@@ -92,15 +92,17 @@ fn op_signature(env: &dyn TypeEnv, name: &str, left: Option<Oid>, right: Oid) ->
 }
 
 fn not_found(env: &dyn TypeEnv, name: &str, left: Option<Oid>, right: Oid) -> PgError {
+    // PostgreSQL words the hint for one operand ("type", "type cast") when the operator is prefix.
+    let hint = if left.is_some() {
+        "No operator matches the given name and argument types. You might need to add explicit type casts."
+    } else {
+        "No operator matches the given name and argument type. You might need to add an explicit type cast."
+    };
     PgError::new(
         SqlState::UNDEFINED_FUNCTION,
         format!("operator does not exist: {}", op_signature(env, name, left, right)),
     )
-    .with_hint(match left {
-        // PG `op_error`: a prefix operator has one argument type, so the hint is singular.
-        None => "No operator matches the given name and argument type. You might need to add an explicit type cast.",
-        Some(_) => "No operator matches the given name and argument types. You might need to add explicit type casts.",
-    })
+    .with_hint(hint)
 }
 
 fn ambiguous(env: &dyn TypeEnv, name: &str, left: Option<Oid>, right: Oid) -> PgError {
@@ -183,6 +185,33 @@ pub fn resolve_operator(
     right: Oid,
     candidates: &[OperCandidate],
 ) -> Result<ResolvedOperator> {
+    resolve_operator_shown(env, name, name, left, right, candidates)
+}
+
+/// Resolve an operator whose written spelling differs from its bare name (`OPERATOR(schema.name)`).
+/// Matching uses the bare `name`; error messages show `spelled`, as PostgreSQL's
+/// `op_signature_string` shows the name list the user wrote.
+pub fn resolve_operator_spelled(
+    env: &dyn TypeEnv,
+    spelled: &str,
+    name: &str,
+    left: Option<Oid>,
+    right: Oid,
+    candidates: &[OperCandidate],
+) -> Result<ResolvedOperator> {
+    resolve_operator_shown(env, spelled, name, left, right, candidates)
+}
+
+/// Shared resolver: `shown` is the operator name used in error messages, `name` the bare name that
+/// candidates must match.
+fn resolve_operator_shown(
+    env: &dyn TypeEnv,
+    shown: &str,
+    name: &str,
+    left: Option<Oid>,
+    right: Oid,
+    candidates: &[OperCandidate],
+) -> Result<ResolvedOperator> {
     // Arity filter, then drop duplicates of the same signature in favour of the lowest path_pos.
     let want = if left.is_some() { OprKind::Infix } else { OprKind::Prefix };
     let mut cands: Vec<&OperCandidate> = Vec::new();
@@ -208,20 +237,20 @@ pub fn resolve_operator(
                 b = a;
             }
             if let Some(c) = exact(&cands, Some(a), b) {
-                return finish(env, name, left, right, c);
+                return finish(env, shown, left, right, c);
             }
             if was_unknown {
                 let base = registry::base_type(env, a);
                 if base != a {
                     if let Some(c) = exact(&cands, Some(base), base) {
-                        return finish(env, name, left, right, c);
+                        return finish(env, shown, left, right, c);
                     }
                 }
             }
         }
         None => {
             if let Some(c) = exact(&cands, None, right) {
-                return finish(env, name, left, right, c);
+                return finish(env, shown, left, right, c);
             }
         }
     }
@@ -242,8 +271,8 @@ pub fn resolve_operator(
         }
     }
     match ok.len() {
-        0 => Err(not_found(env, name, left, right)),
-        1 => finish(env, name, left, right, ok[0]),
+        0 => Err(not_found(env, shown, left, right)),
+        1 => finish(env, shown, left, right, ok[0]),
         _ => {
             let arg_types: Vec<Vec<Oid>> = ok
                 .iter()
@@ -254,13 +283,13 @@ pub fn resolve_operator(
                 .collect();
             let picked = match func::select_candidate(env, &inputs, &arg_types) {
                 Ok(p) => p,
-                Err(e) if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION => return Err(ambiguous(env, name, left, right)),
+                Err(e) if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION => return Err(ambiguous(env, shown, left, right)),
                 Err(e) => return Err(e),
             };
             if picked.len() == 1 && picked[0] < ok.len() {
-                finish(env, name, left, right, ok[picked[0]])
+                finish(env, shown, left, right, ok[picked[0]])
             } else {
-                Err(ambiguous(env, name, left, right))
+                Err(ambiguous(env, shown, left, right))
             }
         }
     }

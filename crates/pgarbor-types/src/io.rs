@@ -71,7 +71,7 @@ pub fn family_of(info: &TypeInfo) -> IoFamily {
         | "regoperatorin" | "regclassin" | "regtypein" | "regrolein" | "regnamespacein"
         | "regcollationin" | "regconfigin" | "regdictionaryin" | "int2vectorin" | "oidvectorin"
         | "pg_lsn_in" => IoFamily::OidLike,
-        "textin" | "varcharin" | "bpcharin" | "namein" | "charin" | "unknownin" | "cstring_in"
+        "hstore_in" | "textin" | "varcharin" | "bpcharin" | "namein" | "charin" | "unknownin" | "cstring_in"
         | "pg_node_tree_in" => IoFamily::Text,
         "byteain" => IoFamily::Bytea,
         "uuid_in" => IoFamily::Uuid,
@@ -98,6 +98,10 @@ fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<(TypeInfo, TypeId)> {
     let info = registry::type_info(ctx.env, ty.oid)?;
     if ty.oid < FIRST_NORMAL_OID || info.typtype != b'b' || info.input == "array_in" {
         return Ok((info, ty));
+    }
+    // An extension type's values are held as text.
+    if crate::contrib::io_name(info.input).is_some() {
+        return Ok((info, TypeId::of(crate::oids::TEXT)));
     }
     let physical = builtin_with_input(info.input)
         .ok_or_else(|| PgError::internal(format!("type {} has unknown input function {}", ty.oid, info.input)))?;
@@ -126,6 +130,9 @@ fn null_error(what: &str) -> PgError {
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
+    if info.input == "hstore_in" {
+        return Ok(Datum::Text(crate::contrib::hstore::Hstore::parse(s)?.to_text()));
+    }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::input(ctx, ty, s),
         IoFamily::Int => scalar::int::input(ctx, ty, s),
@@ -187,6 +194,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// Binary input (PG `typreceive`), applying `ty.typmod`.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
+    if info.input == "hstore_in" {
+        return Err(PgError::unimplemented("CAT-EXT-05", "binary format of type hstore"));
+    }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::recv(ctx, ty, buf),
         IoFamily::Int => scalar::int::recv(ctx, ty, buf),
@@ -219,6 +229,9 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         return Err(null_error("type send"));
     }
     let (info, ty) = info_for(ctx, ty)?;
+    if info.input == "hstore_in" {
+        return Err(PgError::unimplemented("CAT-EXT-05", "binary format of type hstore"));
+    }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::send(ctx, ty, d),
         IoFamily::Int => scalar::int::send(ctx, ty, d),

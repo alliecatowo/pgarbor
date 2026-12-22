@@ -235,7 +235,7 @@ fn next_item<'a>(a: &'a Array, idx: &mut usize) -> Result<&'a Datum> {
 }
 
 /// JSON number grammar (PG `IsValidJsonNumber`): decides whether a numeric text is emitted raw.
-fn is_valid_json_number(s: &str) -> bool {
+pub(crate) fn is_valid_json_number(s: &str) -> bool {
     let b = s.as_bytes();
     let len = b.len();
     let mut i = 0usize;

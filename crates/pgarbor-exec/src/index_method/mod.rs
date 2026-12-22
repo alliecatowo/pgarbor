@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | `hash` | [`entries`] | one entry (hash of the key), none for NULL |
 //! | `gin` | [`entries`] | one entry per distinct item of each key column |
+//! | `gist`, `spgist` | [`entries`] | one entry per row and key column (NULL or not) |
 //! | `brin` | [`brin`] | nothing, or one entry when the summary of its range does not cover it |
 //!
 //! `index_maint` calls [`insert`] / [`delete`] / [`update`] / [`build`] for every index that is not a
@@ -64,7 +65,7 @@ fn not_here(idx: &IndexDesc) -> PgError {
 pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     let Some(keys) = keys_of(ex, idx, row)? else { return Ok(()) };
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist => entries::insert(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, &keys),
         IndexMethod::Brin => brin::put_row(ex, idx, rowid, &keys, true),
         _ => Err(not_here(idx)),
     }
@@ -74,7 +75,7 @@ pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> 
 pub fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
     let Some(keys) = keys_of(ex, idx, old_row)? else { return Ok(()) };
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist => entries::delete(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::delete(ex, idx, rowid, &keys),
         IndexMethod::Brin => brin::remove_row(ex, idx, rowid),
         _ => Err(not_here(idx)),
     }
@@ -85,7 +86,7 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
     let old = keys_of(ex, idx, old_row)?;
     let new = keys_of(ex, idx, new_row)?;
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist => entries::update(ex, idx, rowid, old.as_deref(), new.as_deref()),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::update(ex, idx, rowid, old.as_deref(), new.as_deref()),
         IndexMethod::Brin => match new {
             Some(keys) => brin::put_row(ex, idx, rowid, &keys, false),
             None => brin::remove_row(ex, idx, rowid),
@@ -97,7 +98,7 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
 /// Fill an index that has no data from the rows of the table. Returns the number of rows indexed.
 pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist => entries::build(ex, td, idx),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::build(ex, td, idx),
         IndexMethod::Brin => brin::build(ex, td, idx),
         _ => Err(not_here(idx)),
     }
@@ -113,7 +114,7 @@ pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bi
         return Ok(Bitmap::default());
     }
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist => entries::search(ex, idx, conds),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::search(ex, idx, conds),
         IndexMethod::Brin => brin::search(ex, idx, conds),
         _ => Err(not_here(idx)),
     }

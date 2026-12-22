@@ -159,7 +159,17 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
+            if b.ctx.transform_null_equals && matches!(op, BinaryOperator::Eq) {
+                // Parentheses are transparent to the grammar, so `(NULL)` counts as a literal too.
+                if is_null_literal(left) {
+                    return expr_ops::bind_is_test(b, right, "null", false, ec);
+                }
+                if is_null_literal(right) {
+                    return expr_ops::bind_is_test(b, left, "null", false, ec);
+                }
+            }
             let op_pos = binary_op_pos(b.src, left);
+            check_nonassoc_comparison(b, left, op, op_pos)?;
             expr_ops::bind_binary_op(b, left, op, right, op_pos, ec)
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {
@@ -268,6 +278,20 @@ pub fn bind_boolean(b: &mut Binder, e: &Expr, ec: ExprCtx, what: &str) -> Result
 /// nothing matches, the same lookup is repeated with `want_error = true` so that the error is the
 /// one of the whole-name interpretation (42703 / 42P01 / 42702 as produced by `scope`).
 pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    // `current_catalog` and `current_schema` are keywords in PostgreSQL: unquoted, they are the
+    // SQL value functions (no parentheses), never a column reference.
+    if let [part] = parts {
+        if part.quote_style.is_none() {
+            let op = match part.value.to_ascii_lowercase().as_str() {
+                "current_catalog" => Some(SqlValueOp::CurrentCatalog),
+                "current_schema" => Some(SqlValueOp::CurrentSchema),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return expr_func::bind_sql_value_function(b, op, None, pos);
+            }
+        }
+    }
     if !ec.columns_ok && ec.clause == ExprClause::ColumnDefault {
         return Err(diag::with_position(
             PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use column reference in DEFAULT expression"),
@@ -451,8 +475,64 @@ fn skip_blank(text: &str, mut i: usize) -> usize {
     i
 }
 
+/// A bare `NULL` literal, looking through parentheses.
+fn is_null_literal(e: &Expr) -> bool {
+    let mut inner = e;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    matches!(inner, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null))
+}
+
+/// Comparison operators are `%nonassoc` in the grammar, so an unparenthesized comparison may not
+/// take another comparison as its left operand (`1 < 2 < 3`): the second operator is a syntax error.
+fn check_nonassoc_comparison(
+    b: &Binder,
+    left: &Expr,
+    op: &BinaryOperator,
+    op_pos: Option<u32>,
+) -> Result<()> {
+    fn is_comparison(op: &BinaryOperator) -> bool {
+        matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+        )
+    }
+    let Expr::BinaryOp { op: inner, .. } = left else {
+        return Ok(());
+    };
+    if !is_comparison(op) || !is_comparison(inner) {
+        return Ok(());
+    }
+    // The operator's own spelling: `<>` and `!=` both bind as `NotEq`, so read the source.
+    let spelled = binary_op_byte(b.src, left).map(|i| {
+        let rest = &b.src.text()[i..];
+        &rest[..rest.bytes().take_while(|c| matches!(c, b'<' | b'>' | b'=' | b'!')).count()]
+    });
+    let token = match (spelled, op) {
+        (Some(t), _) if !t.is_empty() => t,
+        (_, BinaryOperator::Eq) => "=",
+        (_, BinaryOperator::Lt) => "<",
+        (_, BinaryOperator::LtEq) => "<=",
+        (_, BinaryOperator::Gt) => ">",
+        (_, BinaryOperator::GtEq) => ">=",
+        _ => "<>",
+    };
+    Err(diag::syntax_error_near(token, op_pos))
+}
+
 /// Position of a binary operator token: the first token after the left operand's text.
 pub(super) fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
+    binary_op_byte(src, left).map(|i| src.pos_of_byte(i))
+}
+
+/// Byte index of the binary operator token that follows the left operand `left`.
+fn binary_op_byte(src: &SourceMap, left: &Expr) -> Option<usize> {
     let text = src.text();
     let bytes = text.as_bytes();
     let mut i = skip_blank(text, byte_after_end(src, left)?);
@@ -486,7 +566,7 @@ pub(super) fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
             i += 1;
         }
     }
-    Some(src.pos_of_byte(i))
+    Some(i)
 }
 
 /// Does a word that can only be an operator (never part of a type name) start at byte `i`?
@@ -690,9 +770,13 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             _ => 0,
         }
     }
+    // A typed literal (`point '(1,2)'`) has a span that starts at its string, so the type name written
+    // before that string (one or two words, e.g. `double precision`) is stepped over as well.
+    let typed = matches!(operand, Expr::TypedString { .. });
     let bytes = src.text().as_bytes();
     let mut own = leading_casts(operand);
     let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut type_words = if typed { 2 } else { 0 };
     loop {
         while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
             i -= 1;
@@ -702,12 +786,20 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             i -= 1;
         }
         let word = src.text().get(i..end)?;
+        if word.is_empty() {
+            return None;
+        }
         if word.eq_ignore_ascii_case("CAST") {
             if own == 0 {
                 return Some(src.pos_of_byte(i));
             }
             own -= 1;
-        } else if !word.eq_ignore_ascii_case("ROW") {
+            type_words = 0;
+        } else if word.eq_ignore_ascii_case("ROW") {
+            type_words = 0;
+        } else if type_words > 0 {
+            type_words -= 1;
+        } else {
             return None;
         }
     }
@@ -768,6 +860,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(sql);
         let expr = parse(sql);
@@ -911,6 +1004,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let statement = crate::parser::parse_one("select a.b.c").expect("parses");
         let err = crate::binder::dispatch::bind_statement(&statement, &ctx).err().expect("rejected");

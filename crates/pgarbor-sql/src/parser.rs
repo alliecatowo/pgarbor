@@ -470,8 +470,8 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
 /// parameter list in sqlparser 0.63, and `DEFAULT` is not an operator class name (syntax error at it).
 /// For the GiST `tsvector_ops` class the parameter list is validated here like PG's reloption parser
-/// (`parse_one_reloption`: 22023) and then removed from the tokens, so the statement reaches the binder
-/// (which rejects the GiST method with 0A000). Other operator classes keep their tokens.
+/// (`parse_one_reloption`: 22023) and then removed from the tokens: the index builds no signature, so the
+/// length changes no result. Known gap: it is not recorded, so `pg_get_indexdef` omits it.
 fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -4268,7 +4268,8 @@ fn table_statement_as_select(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan
     Some(out)
 }
 
-/// `ANY`, `ALL` or `SOME` followed by `( VALUES ...`: sqlparser 0.63 reads the parenthesized right operand as a
+/// `( VALUES ...` in expression position (after `ANY`, `ALL`, `SOME` or an operator, see
+/// [`opens_expression`]): sqlparser 0.63 reads the parenthesized right operand as a
 /// sub-query only when `SELECT` or `WITH` follows the `(` (`peek_sub_query`). A bare `VALUES` list is then parsed
 /// as one expression, and the operand fails at the comma after its first row. Each such list is rewritten to
 /// `( SELECT * FROM ( VALUES ... ) )`, the `select_with_parens` form PostgreSQL's gram.y reads.
@@ -4278,10 +4279,14 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut open: Vec<bool> = Vec::new();
     // Bare word (upper case) of the previous significant token.
     let mut prev: Option<String> = None;
+    // True when the previous significant token leaves the parenthesis in expression position
+    // (`SELECT (VALUES ..)`, `1 + (VALUES ..)`, `IN (VALUES ..)`) rather than in a FROM/JOIN/AS query slot.
+    let mut prev_opens_expression = false;
     for (i, t) in toks.iter().enumerate() {
         match t.token {
             Token::LParen => {
-                let wrap = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"))
+                let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
+                let wrap = (quantified || prev_opens_expression)
                     && next_significant(toks, i + 1).is_some_and(|j| bare_word(&toks[j].token).as_deref() == Some("VALUES"));
                 out.push(t.clone());
                 if wrap {
@@ -4301,10 +4306,28 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             _ => out.push(t.clone()),
         }
         if !matches!(t.token, Token::Whitespace(_)) {
+            prev_opens_expression = opens_expression(&t.token);
             prev = bare_word(&t.token);
         }
     }
     out
+}
+
+/// Whether a `(` after `tok` starts an expression operand: after an operator, or after
+/// one of the keywords that introduce an expression. Identifiers and other words (`FROM`, `JOIN`, `AS`,
+/// table names) do not: sqlparser parses those query slots itself.
+fn opens_expression(tok: &Token) -> bool {
+    match tok {
+        Token::Word(w) if w.quote_style.is_none() => matches!(
+            w.value.to_ascii_uppercase().as_str(),
+            "SELECT" | "WHERE" | "AND" | "OR" | "NOT" | "ON" | "WHEN" | "THEN" | "ELSE" | "IN" | "EXISTS" | "HAVING"
+                | "RETURNING" | "BY" | "SET" | "IS"
+        ),
+        // `,`, `(`, `)` and `;` can also precede a query slot (`FROM a, (VALUES ..)`, `((VALUES ..) x)`,
+        // `INSERT INTO t (a) (VALUES ..)`), so they say nothing about the parenthesis that follows.
+        Token::Word(_) | Token::EOF | Token::Comma | Token::LParen | Token::RParen | Token::SemiColon => false,
+        _ => true,
+    }
 }
 
 pub(crate) const QUANTIFIED_MULTIPLY_MARKER: &str = "\0pgarbor quantified multiply";
@@ -5076,7 +5099,7 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     words.push("NULL");
                     for (n, word) in words.into_iter().enumerate() {
                         if n > 0 {
-                            out.push(TokenWithSpan::new(Token::Whitespace(Whitespace::Space), span));
+                            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
                         }
                         out.push(TokenWithSpan::new(Token::make_word(word, None), span));
                     }
@@ -6217,6 +6240,12 @@ mod tests {
     fn quantified_values_operand_parses() {
         let stmts = parse("SELECT (1, 2) < ANY (VALUES (1, 3), (0, 9)) AS ra, (1, 2) = ALL (VALUES (1, NULL::int)) AS rd")
             .expect("parse");
+        assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn values_in_expression_parens_parse_as_subqueries() {
+        let stmts = parse("SELECT (VALUES (7)) AS v, 1 + (VALUES (10)) AS w, 2 IN (VALUES (1), (2))").expect("parse");
         assert_eq!(stmts.len(), 1);
     }
 

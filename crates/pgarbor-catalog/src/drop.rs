@@ -104,6 +104,8 @@ pub struct DropItem {
     pub address: ObjectAddress,
     /// True for the statement's explicit targets.
     pub explicit: bool,
+    /// True when a normal (or reverse) dependency reached the object (PG `DEPFLAG_NORMAL`).
+    pub normal: bool,
 }
 
 /// The ordered deletion set plus the NOTICEs CASCADE produces.
@@ -412,7 +414,15 @@ fn plan_with_graph(
     if let Some(n) = errors::drop_cascades_notice(&descs) {
         plan.notices.push(n);
     }
-    plan.items = p.list.iter().map(|(a, _)| DropItem { address: *a, explicit: targets.contains(a) }).collect();
+    plan.items = p
+        .list
+        .iter()
+        .map(|(a, ex)| DropItem {
+            address: *a,
+            explicit: targets.contains(a),
+            normal: ex.flags & (F_NORMAL | F_REVERSE) != 0,
+        })
+        .collect();
     Ok(plan)
 }
 
@@ -597,6 +607,12 @@ impl<'a> CatalogTxn<'a> {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;
                     self.forget_extension_member(a)?;
+                    let holders: Vec<Extension> =
+                        self.snapshot()?.user_extensions().filter(|e| e.auto_dependents.contains(&a)).cloned().collect();
+                    for mut e in holders {
+                        e.auto_dependents.retain(|m| *m != a);
+                        self.put_ext(ExtObject::Extension(e))?;
+                    }
                     true
                 }
                 ObjClass::AccessMethod => self.drop_ext_object(a)?,
@@ -605,7 +621,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             };
             if recorded {
-                self.record_dropped(a);
+                self.record_dropped_as(a, it.explicit, it.normal);
             }
         }
         self.refresh()
@@ -786,6 +802,7 @@ mod tests {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,
@@ -1056,6 +1073,9 @@ mod tests {
         assert!(res.outcome.follow_ups.contains(&FollowUp::DropRelationData { relation: IDX }));
         assert!(!res.outcome.follow_ups.contains(&FollowUp::DropRelationData { relation: V }));
         assert_eq!(res.outcome.dropped.len(), 6);
+        assert_eq!(res.outcome.dropped_original, vec![ObjectAddress::relation(T)]);
+        assert!(res.outcome.dropped_normal.contains(&ObjectAddress::relation(V)));
+        assert!(!res.outcome.dropped_normal.contains(&ObjectAddress::relation(IDX)));
         assert_eq!(res.outcome.notices.len(), 1);
         Ok(())
     }
@@ -1083,8 +1103,8 @@ mod tests {
         let (mut kv, env) = world()?;
         let plan = DropPlan {
             items: vec![
-                DropItem { address: ObjectAddress::relation(IDX), explicit: false },
-                DropItem { address: ObjectAddress::constraint(UQ), explicit: true },
+                DropItem { address: ObjectAddress::relation(IDX), explicit: false, normal: false },
+                DropItem { address: ObjectAddress::constraint(UQ), explicit: true, normal: false },
             ],
             notices: Vec::new(),
         };

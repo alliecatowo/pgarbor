@@ -113,6 +113,7 @@ pub fn resolve_pending_groupings(
     having: Option<&mut BoundExpr>,
 ) -> Result<()> {
     let pending: Vec<BoundExpr> = b.scope()?.pending_grouping.clone();
+    let positions: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
     if pending.is_empty() {
         return Ok(());
     }
@@ -125,11 +126,12 @@ pub fn resolve_pending_groupings(
         }
         pending.iter().map(|p| grouped.iter().position(|g| *g == p)).collect()
     };
+    let arg_pos: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
     for entry in target_list.iter_mut() {
-        resolve_grouping_node(&mut entry.expr, &map)?;
+        resolve_grouping_node(&mut entry.expr, &map, &positions)?;
     }
     if let Some(having) = having {
-        resolve_grouping_node(having, &map)?;
+        resolve_grouping_node(having, &map, &positions)?;
     }
     Ok(())
 }
@@ -458,7 +460,7 @@ fn too_many_sets() -> PgError {
 // GROUPING() resolution
 // ------------------------------------------------------------------------------------------------
 
-fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()> {
+fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>], positions: &[Option<u32>]) -> Result<()> {
     if let ExprKind::Grouping(grouping) = &mut e.kind {
         for arg in grouping.args.iter_mut() {
             let mapped = match map.get(*arg) {
@@ -467,7 +469,7 @@ fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()>
             };
             match mapped {
                 Some(k) => *arg = k,
-                None => return Err(grouping_argument_error()),
+                None => return Err(grouping_argument_error(positions.get(*arg).copied().flatten())),
             }
         }
         return Ok(());
@@ -475,7 +477,7 @@ fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()>
     let mut failure: Option<PgError> = None;
     e.for_each_child_mut(&mut |child| {
         if failure.is_none() {
-            if let Err(err) = resolve_grouping_node(child, map) {
+            if let Err(err) = resolve_grouping_node(child, map, positions) {
                 failure = Some(err);
             }
         }
@@ -487,11 +489,15 @@ fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>]) -> Result<()>
 }
 
 /// PG `finalize_grouping_exprs` raises this with ERRCODE_GROUPING_ERROR (42803), see the module docs.
-fn grouping_argument_error() -> PgError {
-    PgError::new(
+fn grouping_argument_error(pos: Option<u32>) -> PgError {
+    let err = PgError::new(
         SqlState::GROUPING_ERROR,
         "arguments to GROUPING must be grouping expressions of the associated query level",
-    )
+    );
+    match pos {
+        Some(p) => err.with_position(p),
+        None => err,
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -819,6 +825,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         match bind(stmt, &ctx)?.statement {
             BoundStatement::Query(q) => Ok(*q),

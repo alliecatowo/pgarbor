@@ -62,6 +62,7 @@ pub fn run_ddl<T>(
     if !res.outcome.dropped.is_empty() {
         crate::event_trigger::note_drop();
     }
+    crate::event_trigger::record_ddl(&env, &cx.se.env, &res.outcome)?;
     for n in &res.outcome.notices {
         cx.notice(n.clone());
     }

@@ -137,6 +137,11 @@ fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
     guc_value::parse_int(def, &text)
 }
 
+/// `transform_null_equals`: whether `expr = NULL` means `expr IS NULL` (binder).
+pub fn transform_null_equals(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "transform_null_equals")
+}
+
 /// Boolean parameter; the stored form is `on` / `off`.
 fn bool_setting(g: &GucTable, name: &str) -> Result<bool> {
     let text = g.show(name)?;

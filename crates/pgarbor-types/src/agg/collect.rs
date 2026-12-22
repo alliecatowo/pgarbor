@@ -540,7 +540,7 @@ mod tests {
             result_type: TypeId::UNKNOWN,
             collation: 0,
         };
-        let spec = AggSpec { agg_oid, arg_types: arg_types.clone(), result_type: TypeId::UNKNOWN, direct_args: vec![] };
+        let spec = AggSpec { agg_oid, arg_types: arg_types.clone(), result_type: TypeId::UNKNOWN, direct_args: vec![], sort_orders: Vec::new() };
         let mut st = crate::agg::make_aggregate(&spec, &ctx)?;
         for row in &rows {
             st.transition(row, &ctx)?;

@@ -235,7 +235,7 @@ impl<'a> CatalogTxn<'a> {
             self.data().sequences.values().filter(|s| old_roles.contains(&s.owner)).map(|s| s.oid).collect();
         for oid in rels.into_iter().chain(seqs) {
             if self.relation_like_owner(oid).is_some_and(|o| old_roles.contains(&o)) {
-                self.alter_relation_owner(oid, new_owner)?;
+                self.change_relation_owner(oid, new_owner, false)?;
             }
         }
 
@@ -254,7 +254,7 @@ impl<'a> CatalogTxn<'a> {
         // 4. types, functions, databases.
         let types: Vec<Oid> = self.data().types.values().filter(|t| old_roles.contains(&t.owner)).map(|t| t.oid).collect();
         for oid in types {
-            self.alter_type_owner(oid, new_owner)?;
+            self.change_type_owner(oid, new_owner, false)?;
         }
         let funcs: Vec<Oid> =
             self.data().functions.values().filter(|f| old_roles.contains(&f.owner)).map(|f| f.oid).collect();

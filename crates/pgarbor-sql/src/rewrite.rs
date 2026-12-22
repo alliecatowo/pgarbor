@@ -532,6 +532,7 @@ fn with_binder<T>(env: &CatalogEnv, sql: &str, f: impl FnOnce(&mut Binder) -> Re
         io_config: IoConfig::default(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     f(&mut Binder::new(&ctx, &src))
@@ -990,6 +991,7 @@ fn bind_view_with(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, nam
         io_config: IoConfig::default(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);

@@ -355,8 +355,10 @@ fn resolve_pct_type(b: &mut Binder, parts: &[String], pos: Option<u32>) -> Resul
         Some(pgarbor_catalog::snapshot::ClassRef::Relation(oid)) => b.env.snapshot().relation(oid),
         _ => None,
     };
+    // PG raises the missing-relation error from the catalog lookup, which carries no location; the
+    // missing-column error is raised by the type resolver and points at the type name.
     let Some(rel) = found else {
-        return Err(diag::with_position(catalog_errors::relation_does_not_exist(schema, table), pos));
+        return Err(catalog_errors::relation_does_not_exist(schema, table));
     };
     let Some(col) = rel.column_by_name(column) else {
         return Err(diag::with_position(
@@ -444,6 +446,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new("x");
         let mut b = Binder::new(&ctx, &src);

@@ -155,6 +155,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
             io_config: cx.se.io.clone(),
             statement_timestamp: cx.se.txn_ts,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         pgarbor_sql::bind(&raw, &bctx)?
     };
@@ -352,6 +353,7 @@ mod tests {
                 io_config: cx.se.io.clone(),
                 statement_timestamp: cx.se.txn_ts,
                 declared_params: Vec::new(),
+                transform_null_equals: false,
             };
             pgarbor_sql::bind(&raw, &bctx)?
         };

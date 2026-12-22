@@ -200,8 +200,10 @@ fn tuple_items(e: &Expr) -> Option<&[Expr]> {
     }
 }
 
+/// A `ROW(..)` operand compared field by field. A row coerced to a composite type (`ROW(..)::t`)
+/// is a composite value instead: PG compares it with the record operators, not row-wise.
 fn is_row(e: &BoundExpr) -> bool {
-    matches!(e.kind, ExprKind::Row(_))
+    matches!(e.kind, ExprKind::Row(_)) && e.ty.oid == oids::RECORD
 }
 
 /// `AND`/`OR` flattening: a flattenable left operand contributes its arguments.
@@ -296,11 +298,10 @@ fn resolve_coerce(
     right: BoundArg,
     pos: Option<u32>,
 ) -> Result<(ResolvedOperator, Vec<BoundExpr>)> {
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
+    let (bare, cands) = operator_candidates(b, name, pos)?;
     let env: &dyn TypeEnv = b.env;
     let lt = left.as_ref().map(|l| l.ty().oid);
-    let resolved = ops::resolve_operator(env, name, lt, right.ty().oid, &cands)
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, lt, right.ty().oid, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     let mut args = Vec::with_capacity(2);
     if let Some(l) = left {
@@ -321,10 +322,9 @@ fn resolve_full(
     right: Oid,
     pos: Option<u32>,
 ) -> Result<(ResolvedOperator, OpRef)> {
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
+    let (bare, cands) = operator_candidates(b, name, pos)?;
     let env: &dyn TypeEnv = b.env;
-    let resolved = ops::resolve_operator(env, name, left, right, &cands)
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, left, right, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     let op = op_ref(b, resolved.oid)?;
     Ok((resolved, op))
@@ -1018,9 +1018,8 @@ pub fn bind_any_all_array(
         Some(e) => e,
         None => return Err(diag::any_all_needs_array(pos)),
     };
-    let (name, cands) = operator_candidates(b, name, pos)?;
-    let name = name.as_str();
-    let resolved = ops::resolve_operator(env, name, Some(l.ty().oid), elem, &cands)
+    let (bare, cands) = operator_candidates(b, name, pos)?;
+    let resolved = ops::resolve_operator_spelled(env, name, &bare, Some(l.ty().oid), elem, &cands)
         .map_err(|e| diag::with_position(e, pos))?;
     if resolved.result.oid != oids::BOOL {
         return Err(diag::with_position(
@@ -1196,6 +1195,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for (sql, message) in [
             ("SELECT 33 * ANY ('{1,2,3}')", "op ANY/ALL (array) requires operator to yield boolean"),
@@ -1223,6 +1223,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for sql in [
             "SELECT 'a_c'::bytea LIKE 'a$__'::bytea ESCAPE '$'::bytea",

@@ -54,7 +54,7 @@ use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
+use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, ProcKind};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, registry};
@@ -169,7 +169,7 @@ impl SupportFunction {
     fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId) -> Result<Datum> {
         if let Some(function) = &self.user_function {
             return crate::plfunc::call_checked_function(
-                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false,
+                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false, false,
             )
             .map(|output| output.into_scalar());
         }
@@ -396,6 +396,12 @@ fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Resul
                 arg_types: c.call.arg_types.clone(),
                 result_type: c.call.result_type,
                 direct_args: eval_exprs(ex, &c.call.direct_args, row)?,
+                sort_orders: c
+                    .call
+                    .order_by
+                    .iter()
+                    .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first })
+                    .collect(),
             };
             GroupState::Builtin(with_func_ctx(&*ex.cx, &c.call.arg_types, c.call.result_type, |fc| {
                 make_aggregate(&spec, fc)

@@ -222,6 +222,7 @@ impl Session {
             io_config: guc_derive::io_config(&self.guc)?,
             statement_timestamp: self.txn_timestamp(),
             declared_params: declared,
+            transform_null_equals: guc_derive::transform_null_equals(&self.guc)?,
         })
     }
 
@@ -274,7 +275,7 @@ impl Session {
         let in_block = self.prevent_in_transaction_block(command).is_err();
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, portals, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -290,6 +291,7 @@ impl Session {
                 database_name,
                 in_block,
                 read_only,
+                cursors: portals.cursor_rows(),
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
             se.params = params;

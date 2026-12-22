@@ -70,6 +70,7 @@ fn condition_holds(
             io_config: cx.se.io.clone(),
             statement_timestamp: cx.se.txn_ts,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(&stored.sql);
         let mut binder = Binder::new(&ctx, &src);
@@ -85,6 +86,60 @@ fn condition_holds(
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
     crate::eval::eval_qual(&mut ex, &condition, &input)
+}
+
+/// `suppress_redundant_updates_trigger` (oid 1291), the builtin C trigger that skips an UPDATE
+/// which changes nothing. PG: `commands/trigger.c`.
+pub(crate) const SUPPRESS_REDUNDANT_UPDATES_TRIGGER: Oid = 1291;
+
+/// Fire one trigger. Builtin C trigger functions run natively; every other trigger is plpgsql.
+fn run_trigger(
+    cx: &mut ExecContext,
+    trigger: &Trigger,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Option<Vec<Datum>>> {
+    if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
+        return suppress_redundant_updates(trigger, td, event, old, new);
+    }
+    crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
+}
+
+/// `suppress_redundant_updates_trigger`: only a row-level BEFORE UPDATE trigger may call it. It
+/// returns NULL (skip the row) when the NEW image equals the OLD image column by column, and
+/// otherwise passes the NEW row on unchanged.
+fn suppress_redundant_updates(
+    trigger: &Trigger,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Option<Vec<Datum>>> {
+    const NAME: &str = "suppress_redundant_updates_trigger";
+    let protocol = |msg: &str| PgError::new(SqlState(*b"39P01"), format!("{NAME}: {msg}"));
+    if trigger.timing != TriggerTiming::Before {
+        return Err(protocol("must be called before update"));
+    }
+    if !trigger.row {
+        return Err(protocol("must be called for each row"));
+    }
+    if event != TriggerEvent::Update {
+        return Err(protocol("must be called on update"));
+    }
+    let (Some(old), Some(new)) = (old, new) else {
+        return Err(protocol("must be called on update"));
+    };
+    let live = |row: &[Datum]| -> Vec<Datum> {
+        td.cols.iter().zip(row).filter(|(col, _)| !col.dropped).map(|(_, v)| v.clone()).collect()
+    };
+    let (old_live, new_live) = (live(old), live(new));
+    if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
+        return Ok(None);
+    }
+    // The row keeps its dropped-column slots: the caller addresses it by attribute number.
+    Ok(Some(new.to_vec()))
 }
 
 /// Apply BEFORE ROW triggers, carrying the current NEW image from one to the next. `None`: a trigger
@@ -109,7 +164,7 @@ pub(crate) fn before_row(
         if !condition_holds(cx, trigger, td.ncols(), old, new)? {
             continue;
         }
-        match crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)? {
+        match run_trigger(cx, trigger, td, event, old, new)? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let live_slots =
@@ -135,7 +190,7 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None)? {
             continue;
         }
-        if crate::plpgsql::call_trigger(cx, trigger, &td, event, None, None)?.is_some() {
+        if run_trigger(cx, trigger, &td, event, None, None)?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
@@ -202,6 +257,6 @@ pub(crate) fn fire_after(
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
-    crate::plpgsql::call_trigger(cx, &trigger, &td, event, old, new)?;
+    run_trigger(cx, &trigger, &td, event, old, new)?;
     Ok(())
 }
