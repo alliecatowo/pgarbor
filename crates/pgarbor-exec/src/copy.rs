@@ -121,7 +121,7 @@ pub fn execute_copy(
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
     for need in &c.requires {
-        perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)?;
+        perm::require(&cx.se, need)?;
     }
     match c.direction {
         CopyDirection::To => exec_copy_to(cx, c, plan, chan),
@@ -1129,8 +1129,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         fmt: &fmt,
         skipped: 0,
     };
-    let count = copy.run(cx, input)?;
-    Ok(ExecResult::command(format!("COPY {count}")))
+    cx.stmt.written.push((td.oid, attnums.clone()));
+    let count = copy.run(cx, input);
+    cx.stmt.written.pop();
+    Ok(ExecResult::command(format!("COPY {}", count?)))
 }
 
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.

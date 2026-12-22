@@ -40,7 +40,7 @@ use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
 use super::expr::bind_arg;
 use super::from::relation_range_entry;
-use super::scope::{add_namespace_for_range, add_range_entry};
+use super::scope::{add_namespace_for_range, add_range_entry, mark_access, AccessKind};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
@@ -374,6 +374,36 @@ fn bind_excluded(b: &mut Binder, target: &TargetTable) -> Result<u32> {
     let rt = add_range_entry(b, entry)?;
     add_namespace_for_range(b, rt, true, true)?;
     Ok(rt)
+}
+
+/// `SELECT` on the target that ON CONFLICT needs besides what its expressions read: the arbiter's columns
+/// (PG `transformOnConflictArbiter`) and those read of `excluded`, which has no privileges of its own.
+pub(super) fn mark_reads(b: &mut Binder, on_conflict: &BoundOnConflict, target_rt: u32) -> Result<()> {
+    let mut read: Vec<i16> = Vec::new();
+    match &on_conflict.arbiter.spec {
+        ArbiterSpec::Any => {}
+        ArbiterSpec::Constraint { oid, .. } => {
+            read.extend(b.env.snapshot().constraint(*oid).into_iter().flat_map(|c| c.columns.iter().copied()));
+        }
+        ArbiterSpec::Inferred { elements, predicate } => {
+            let mut refs = Vec::new();
+            for e in elements.iter().chain(predicate) {
+                e.collect_columns(0, &mut refs);
+            }
+            read.extend(refs.iter().map(|c| c.attnum));
+        }
+    }
+    let scope = b.scope_mut()?;
+    let index = |rt: u32| (rt as usize).wrapping_sub(1);
+    if let Some(excluded) = scope.range_table.get_mut(index(on_conflict.excluded_rt)) {
+        read.extend(std::mem::take(&mut excluded.access.select_cols));
+    }
+    if let Some(target) = scope.range_table.get_mut(index(target_rt)) {
+        for attnum in read {
+            mark_access(&mut target.access, AccessKind::Select, attnum);
+        }
+    }
+    Ok(())
 }
 
 /// Make sure the target (rt 1) is visible in the namespace for the SET and WHERE expressions.

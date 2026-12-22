@@ -4,6 +4,9 @@
 mod support;
 
 mod agg_distinct_order;
+mod view_privileges;
+mod sql_stored_scope;
+mod sql_view_writes;
 mod atomic_body;
 mod branch_fork_point;
 mod branch_live_contract;

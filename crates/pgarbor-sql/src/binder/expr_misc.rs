@@ -317,6 +317,10 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
             rest = &rest[1..];
         }
         let expr = bind_column_ref(b, &parts, pos, ec)?;
+        if matches!(&**root, Expr::Nested(_)) {
+            let table = b.ident(id);
+            super::scope::mark_whole_row(b, &table)?;
+        }
         BoundArg::new(expr, pos)
     } else {
         match &**root {

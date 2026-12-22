@@ -8,7 +8,7 @@
 //!    nextval('s'), CHECK (a > 0))`) deparse it with `deparse::expr::deparse_expr` (canonical PG text,
 //!    e.g. `nextval('s'::regclass)`, `(a > 0)`) and collect dependencies with [`collect_dependencies`].
 //! 2. **Use time** ([`bind_stored_expr`]): re-parse `StoredExpr::sql` (`parser::parse_expr_text`) and bind it
-//!    again in the scope of its table (DML defaults/checks/generated columns, ALTER COLUMN TYPE USING
+//!    again in the scope of its table alone (`Binder::in_stored_text`: DML defaults/checks/generated columns, ALTER COLUMN TYPE USING
 //!    fallback, partial index predicate matching). Stored text came out of our own deparser, so
 //!    bind errors there are internal (XX000 `could not bind stored expression`).
 //!
@@ -60,7 +60,7 @@ use crate::parser::parse_expr_text;
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
-    with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
+    b.in_stored_text(|b| with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec)))
 }
 
 /// [`bind_stored_expr`] for a column or domain DEFAULT, then the assignment coercion to the column type

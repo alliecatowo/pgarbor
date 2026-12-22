@@ -71,6 +71,7 @@ use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, LatestRead};
+use crate::visible;
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
 // CONTRACT
@@ -98,7 +99,9 @@ pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Resu
 /// The 23505 for a key another row of `idx` holds.
 fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
     let desc = key_desc(ex, idx, values)?;
-    Ok(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
+    let e = error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc);
+    let shown = visible::stored_key(ex, td, idx.keys.iter().map(|k| k.column))?;
+    Ok(if shown { e } else { visible::with_detail(e, None) })
 }
 
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
@@ -184,8 +187,7 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
     if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
-        let desc = key_desc(ex, idx, &e.values)?;
-        return Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc));
+        return Err(taken_key(ex, &td, idx, &e.values)?);
     }
     ex.txn().delete(&own)?;
     ex.txn().put(&e.key, &index_key::entry_value(rowid))

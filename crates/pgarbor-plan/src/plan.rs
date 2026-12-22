@@ -135,6 +135,16 @@ pub struct Prop {
     pub value: PropValue,
 }
 
+/// One view a statement reads: who needs `SELECT` on which of its columns.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewAccess {
+    pub view: Oid,
+    /// Referenced attnums (empty: any one column will do).
+    pub select_cols: Vec<i16>,
+    pub check_as: Option<Oid>,
+}
+
 /// A complete plan.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +161,8 @@ pub struct Plan {
     pub output: Vec<ColumnDesc>,
     /// Parameter types `$1..$n` (final), same as `BindOutput::param_types`.
     pub param_types: Vec<TypeId>,
+    /// `SELECT` checks on the views the statement reads, made before the plan runs.
+    pub view_access: Vec<ViewAccess>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
     /// Catalog snapshot version the plan was made against.
@@ -324,6 +336,12 @@ pub struct TableRef {
     pub col_types: Vec<TypeId>,
     /// The role whose privileges the scan or write checks instead of the current user's (rule actions).
     pub check_as: Option<Oid>,
+    /// Attnums the statement reads, for the column privileges of built-in catalogs.
+    pub select_cols: Vec<i16>,
+    /// The relation whose ACL the scan checks `SELECT` on, for `select_cols` (empty: any one column
+    /// will do). `None`: the statement does not read the relation. An inheritance child names its
+    /// parent here.
+    pub select_acl: Option<pgarbor_common::Oid>,
 }
 
 /// `Result`: evaluates `exprs` once (over no input row; `OuterRef`/`Param` allowed). If
