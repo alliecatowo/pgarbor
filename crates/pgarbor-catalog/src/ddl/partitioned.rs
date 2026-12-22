@@ -378,6 +378,31 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// Take the parent's identity off `column` throughout a departing subtree. PG
+    /// `ATExecDropIdentity` recurses depth first and fails on a table that does not have it, as one
+    /// does that already existed below `top` when `top` was attached.
+    fn drop_partition_identity(&mut self, top: Oid, column: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        let mut pending = vec![top];
+        while let Some(oid) = pending.pop() {
+            let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            if rel.column_by_name(column).is_none_or(|c| c.identity.is_none()) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{column}\" of relation \"{}\" is not an identity column", rel.name),
+                ));
+            }
+            self.update_relation(oid, |r| {
+                for c in r.columns.iter_mut().filter(|c| !c.dropped && c.name == column) {
+                    c.identity = None;
+                }
+                Ok(())
+            })?;
+            pending.extend(partition::partitions_of(&snap, oid)?.into_iter().rev().map(|(c, _)| c));
+        }
+        Ok(())
+    }
+
     /// `ALTER TABLE parent DETACH PARTITION child` (PG `ATExecDetachPartition`).
     pub fn detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
         let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
@@ -414,13 +439,13 @@ impl<'a> CatalogTxn<'a> {
         self.drop_cloned_triggers(child)?;
         let shared: Vec<String> =
             par.columns.iter().filter(|c| !c.dropped && c.identity.is_some()).map(|c| c.name.clone()).collect();
+        for column in &shared {
+            self.drop_partition_identity(child, column)?;
+        }
         self.update_relation(child, |r| {
             for c in r.columns.iter_mut().filter(|c| !c.dropped) {
                 c.inh_count = 0;
                 c.is_local = true;
-                if shared.contains(&c.name) {
-                    c.identity = None;
-                }
             }
             r.inherits.retain(|p| *p != parent);
             r.partition_of = None;
