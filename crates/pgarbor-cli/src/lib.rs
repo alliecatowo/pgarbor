@@ -29,6 +29,7 @@ pub mod ctx;
 pub mod dispatch;
 pub mod exit;
 pub mod humanize;
+pub mod line_edit;
 pub mod open;
 pub mod paths;
 pub mod render;
