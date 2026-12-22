@@ -79,6 +79,33 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         }
     }
+    // gram.y `into_clause` / `insert_target`: the relation name after `INTO` (for `SELECT INTO`, after
+    // `[TEMP] [TABLE]`) is a qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
+    for i in 0..sig.len() {
+        // After AS or a period, `into` is a label.
+        let label = i > 0 && (word(i - 1) == "AS" || matches!(sig[i - 1].token, Token::Period));
+        if word(i) != "INTO" || label {
+            continue;
+        }
+        // `INSERT INTO` and `MERGE INTO` take no persistence words: `temp` there is the relation name.
+        let target = i > 0 && matches!(word(i - 1).as_str(), "INSERT" | "MERGE");
+        let mut k = i + 1;
+        while !target && matches!(word(k).as_str(), "TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED" | "TABLE") {
+            k += 1;
+        }
+        let name = word(k);
+        if !name.is_empty() && name != "ONLY" && is_reserved(&name.to_ascii_lowercase()) {
+            return Err(at_token(sig[k], src));
+        }
+    }
+    // gram.y `CreateMatViewStmt` is `CREATE OptNoLog MATERIALIZED VIEW`: no TEMP, no OR REPLACE.
+    if word(0) == "CREATE" {
+        if let Some(m) = (1..5).find(|&i| word(i) == "MATERIALIZED" && word(i + 1) == "VIEW") {
+            if (1..m).any(|i| matches!(word(i).as_str(), "TEMP" | "TEMPORARY")) {
+                return Err(at_token(sig[m], src));
+            }
+        }
+    }
     // PostgreSQL gram.y does not have the SQL-standard window null-treatment clause.
     for i in 0..sig.len().saturating_sub(1) {
         // `SELECT select`, `SELECT where`, ...: a reserved word that cannot begin a target list.
@@ -249,11 +276,9 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// prefix (`0b`, `0b_`, `0o`, `0x`), where the earlier prefix rule wins.
 fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     for (k, t) in toks.iter().enumerate() {
-        let word = match toks.get(k + 1) {
-            Some(next) if next.span.start == t.span.end => match &next.token {
-                Token::Word(w) if w.quote_style.is_none() && w.value.starts_with(is_ident_start) => Some(w),
-                _ => None,
-            },
+        // Junk touches the number; callers may pass tokens with the whitespace already removed.
+        let word = match toks.get(k + 1).filter(|n| n.span.start == t.span.end).map(|n| &n.token) {
+            Some(Token::Word(w)) if w.quote_style.is_none() && w.value.starts_with(is_ident_start) => Some(w),
             _ => None,
         };
         let junk = |end: Location| -> pgarbor_common::PgError {
@@ -487,6 +512,13 @@ mod tests {
 
     #[test]
     fn reserved_keyword_channel_is_syntax_error() {
+        assert_eq!(reject("SELECT 1 AS x INTO UNION SELECT 2"), ("syntax error at or near \"UNION\"".into(), Some(20)));
+        assert!(crate::parser::parse("SELECT 1 AS into INTO t").is_ok());
+        for sql in ["INSERT INTO temp SELECT 1", "INSERT INTO unlogged SELECT 1", "INSERT INTO temporary DEFAULT VALUES"] {
+            assert!(crate::parser::parse(sql).is_ok(), "{sql}");
+        }
+        assert_eq!(reject("INSERT INTO table t SELECT 1"), ("syntax error at or near \"table\"".into(), Some(13)));
+        assert_eq!(reject("CREATE TEMP MATERIALIZED VIEW m AS SELECT 1"), ("syntax error at or near \"MATERIALIZED\"".into(), Some(13)));
         assert_eq!(reject("LISTEN select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("NOTIFY select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("UNLISTEN select"), ("syntax error at or near \"select\"".into(), Some(10)));

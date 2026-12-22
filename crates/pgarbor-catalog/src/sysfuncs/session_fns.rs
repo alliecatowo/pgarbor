@@ -24,7 +24,10 @@
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use super::CatalogCallCtx;
 use crate::acl::RoleGraph;
-use crate::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use crate::session::{
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo,
+    SettingRow,
+};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Array, Datum};
@@ -41,6 +44,13 @@ pub const NAMES: &[&str] = &[
     "pg_backend_pid",
     "pg_blocking_pids",
     "pg_is_in_recovery",
+    "pg_last_wal_receive_lsn",
+    "pg_last_wal_replay_lsn",
+    "pg_last_xact_replay_timestamp",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "pg_is_wal_replay_paused",
+    "pg_promote",
     "pg_jit_available",
     "pg_postmaster_start_time",
     "pg_conf_load_time",
@@ -131,9 +141,15 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_is_in_recovery" | "pg_jit_available" => Ok(Datum::Bool(false)),
         "pg_postmaster_start_time" => Ok(Datum::TimestampTz(ctx.session.server_start_time())),
         "pg_conf_load_time" => Ok(Datum::TimestampTz(ctx.session.config_load_time())),
-        "pg_get_wal_replay_pause_state" | "pg_get_wal_summarizer_state" => {
-            Err(PgError::unimplemented("CAT-48", proc.name))
-        }
+        // PGArbor is never a standby: there is no replay position, and recovery control is refused.
+        "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" | "pg_last_xact_replay_timestamp" => Ok(Datum::Null),
+        "pg_wal_replay_pause" | "pg_wal_replay_resume" | "pg_is_wal_replay_paused"
+        | "pg_get_wal_replay_pause_state" | "pg_promote" => Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "recovery is not in progress",
+        )
+        .with_hint("Recovery control functions can only be executed during recovery.")),
+        "pg_get_wal_summarizer_state" => Err(PgError::unimplemented("CAT-48", proc.name)),
         other => Err(PgError::internal(format!("function {other} is not a scalar session function"))),
     }
 }

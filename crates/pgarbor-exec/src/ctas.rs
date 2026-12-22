@@ -20,11 +20,12 @@
 //! never by the caller's search_path (`pgarbor_catalog::stored_names`), then planned
 //! (`pgarbor_plan::plan` with `PlanOptions::default()`) and run with search_path restricted to
 //! `pg_catalog, pg_temp` (PG `RestrictSearchPath`). The matview's existing rows and index entries
-//! are deleted (`rowstore::delete_relation_data` for the relation and each index), the plan's rows are
+//! are deleted as of the latest commit (`rowstore::delete_relation_data_latest` for the relation and each
+//! index, so rows committed while a refresh waited for its lock go too), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -36,7 +37,7 @@ use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::build::open_plan;
 use crate::context::ExecContext;
@@ -81,7 +82,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
-    let (n, _) = insert_query_rows(&mut *cx, plan, &td)?;
+    let (n, _) = insert_query_rows(&mut *cx, plan, &td, None)?;
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
@@ -105,7 +106,7 @@ pub fn analyze_create_table_as(
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
-    match insert_query_rows(&mut *cx, plan, &td)? {
+    match insert_query_rows(&mut *cx, plan, &td, None)? {
         (_, Some(actuals)) => Ok(Some(actuals)),
         (_, None) => Err(PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")),
     }
@@ -114,6 +115,16 @@ pub fn analyze_create_table_as(
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
+    populate(cx, relation, false)
+}
+
+/// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
+/// rows without null columns (PG `refresh_by_match_merge`).
+pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
+    populate(cx, relation, true)
+}
+
+fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u64> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -181,13 +192,14 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
         {
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
-            rowstore::delete_relation_data(&mut ex, relation)?;
+            rowstore::delete_relation_data_latest(&mut ex, relation)?;
             for idx in &td.indexes {
-                rowstore::delete_relation_data(&mut ex, idx.oid)?;
+                rowstore::delete_relation_data_latest(&mut ex, idx.oid)?;
             }
         }
 
-        let (n, _) = insert_query_rows(cx, &plan, &td)?;
+        let distinct = concurrently.then(HashSet::new);
+        let (n, _) = insert_query_rows(cx, &plan, &td, distinct)?;
         // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
         for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
             let mut rt = Runtime::default();
@@ -261,27 +273,67 @@ impl Drop for RestrictedPath<'_, '_> {
 
 /// Run `plan` in batches and insert every output row into `td` (through `dml_insert::insert_row`, so
 /// constraints, indexes and foreign keys are all applied). Returns the number of rows inserted.
-fn insert_query_rows(cx: &mut ExecContext, plan: &Plan, td: &TableDesc) -> Result<(u64, Option<Vec<NodeActual>>)> {
+fn insert_query_rows(
+    cx: &mut ExecContext,
+    plan: &Plan,
+    td: &TableDesc,
+    mut distinct: Option<HashSet<Vec<u8>>>,
+) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
     let mut inserted: u64 = 0;
+    // With a duplicate check, every row is checked before any reaches an index, as PG does.
+    let mut staged = Vec::new();
     loop {
         let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
         if batch.is_empty() {
             break;
         }
         for row in batch {
-            if inserted % INTERRUPT_EVERY == 0 {
-                cx.check_interrupts()?;
+            // The stored encoding tells apart values that are equal but differ in image, as PG's `*=` does.
+            if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
+                if !seen.insert(pgarbor_types::tuple::encode_row(&row)?) {
+                    // Only the error shows the row, in its output form.
+                    let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
+                    let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
+                    return Err(PgError::new(
+                        SqlState::CARDINALITY_VIOLATION,
+                        format!("new data for materialized view \"{}\" contains duplicate rows without any null columns", td.name),
+                    )
+                    .with_detail(format!("Row: {text}")));
+                }
             }
-            let full = expand_row(&dropped, &td.name, row)?;
-            let mut ex = Executor::new(&mut rt, &mut *cx);
-            dml_insert::insert_row(&mut ex, td, full)?;
+            if distinct.is_some() {
+                staged.push(row);
+                continue;
+            }
+            insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
             inserted += 1;
         }
     }
+    for row in staged {
+        insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+        inserted += 1;
+    }
     Ok((inserted, stream.actuals()))
+}
+
+fn insert_output_row(
+    cx: &mut ExecContext,
+    rt: &mut Runtime,
+    td: &TableDesc,
+    dropped: &[bool],
+    inserted: u64,
+    row: Vec<Datum>,
+) -> Result<()> {
+    if inserted % INTERRUPT_EVERY == 0 {
+        cx.check_interrupts()?;
+    }
+    let full = expand_row(dropped, &td.name, row)?;
+    let mut ex = Executor::new(rt, cx);
+    dml_insert::insert_row(&mut ex, td, full)?;
+    Ok(())
 }
 
 /// `dropped[i]` for every stored column slot of `td` (attnum order).
@@ -376,7 +428,7 @@ mod tests {
     fn with_session<T>(f: impl FnOnce(&mut ExecContext) -> Result<T>) -> Result<T> {
         let guc = crate::context::NoGuc;
         let services = crate::context::NoServices;
-        let rng = std::cell::Cell::new(12345u64);
+        let rng = std::cell::Cell::new(12345u128);
         let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut txn = crate::memtxn::MemTxn::new();
         txn.kv = kv;
@@ -428,6 +480,19 @@ mod tests {
             let tag = run_sql(cx, "REFRESH MATERIALIZED VIEW mv_t")?.tag().to_string();
             assert_eq!(tag, "REFRESH MATERIALIZED VIEW");
             assert_eq!(run_sql(cx, "SELECT a FROM mv_t")?.row_count(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn concurrent_refresh_checks_all_rows_for_duplicates_before_indexing() -> Result<()> {
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE t_base (id int, v int)")?;
+            run_sql(cx, "CREATE MATERIALIZED VIEW mv_t AS SELECT id, v FROM t_base")?;
+            run_sql(cx, "CREATE UNIQUE INDEX ON mv_t (id)")?;
+            run_sql(cx, "INSERT INTO t_base VALUES (1, 1), (1, 2), (1, 1)")?;
+            let err = run_sql(cx, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_t").err().expect("duplicate rows");
+            assert_eq!(err.sqlstate, SqlState::CARDINALITY_VIOLATION);
             Ok(())
         })
     }

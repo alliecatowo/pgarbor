@@ -12,7 +12,7 @@ use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart};
 
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr_misc::bind_subscripts;
+use super::expr_misc::{bind_jsonb_assign_subscripts, bind_subscripts};
 use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
@@ -152,6 +152,8 @@ fn bind_path(
     }
     let mut path: Vec<Step> = Vec::new();
     let mut cur = col.ty;
+    // PG names the innermost field reached so far as the "column" of the next field step.
+    let mut target_name = col.name.to_string();
     let mut i = 0usize;
     while i < pieces.len() {
         match &pieces[i] {
@@ -213,17 +215,19 @@ fn field_step(b: &mut Binder, cur: TypeId, id: &Ident, column: &str, pos: Option
     }
 }
 
-/// A run of subscripts on a value of type `cur`. The subscripts bind as in a read (`bind_subscripts`),
-/// so a slice anywhere makes every subscript a slice and an index then reads `[1:idx]`.
+/// A run of subscripts on a value of type `cur`. Jsonb subscripts keep their key types; the others bind
+/// as in a read (`bind_subscripts`), so a slice anywhere makes every subscript a slice and an index then reads `[1:idx]`.
 fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u32>) -> Result<Step> {
     let base = registry::base_type(b.env, cur.oid);
     if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
         return Err(PgError::unimplemented("SQL-28", "subscript assignment into a fixed-length geometric column in INSERT"));
     }
-    let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
     if base == oids::JSONB {
-        return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in INSERT"));
+        // Each subscript is one key or index of the path; the assigned value is jsonb.
+        let items = bind_jsonb_assign_subscripts(b, run, ExprCtx::update_set())?;
+        return Ok(Step::Subscript { items, is_slice: false, ty: TypeId::of(oids::JSONB) });
     }
+    let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
     let bound = bind_subscripts(b, arg, run, ExprCtx::update_set())?;
     let ty = bound.expr.ty;
     match bound.expr.kind {
@@ -245,7 +249,7 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
 /// Nested assignments receive the old selected value from their parent, so both the outer
 /// container and each subscript expression are evaluated once.
-fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
+pub(super) fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
     let Some((step, rest)) = path.split_first() else { return Ok(value) };
     let container_ty = container.ty;
     let nested = !rest.is_empty();

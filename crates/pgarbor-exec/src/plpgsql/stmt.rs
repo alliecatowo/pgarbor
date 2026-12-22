@@ -1,4 +1,5 @@
 //! Statement execution (PG `exec_stmt_*`).
+use std::cell::Cell;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::Function;
@@ -34,6 +35,14 @@ fn condition_matches(c: &PlCondition, e: &PgError) -> bool {
     }
 }
 
+/// Whether `stmt` is anything but a query without data-changing `WITH` parts.
+pub(super) fn modifies(stmt: &BoundStatement) -> bool {
+    match stmt {
+        BoundStatement::Query(q) => q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_))),
+        _ => true,
+    }
+}
+
 impl Interp {
     /// Run the outermost block of a call; errors leaving the frame get this frame's CONTEXT line.
     pub fn run_block_top(&mut self, cx: &mut ExecContext, block: &PlBlock) -> Result<()> {
@@ -42,6 +51,8 @@ impl Interp {
         self.flush_notices(cx);
         match r {
             Ok(_) => Ok(()),
+            // A re-thrown error keeps the context it was caught with.
+            Err(e) if e.context.is_some() && e.context == self.rethrown_context => Err(e),
             Err(e) => Err(e.with_context_line(self.site_line())),
         }
     }
@@ -80,7 +91,9 @@ impl Interp {
         let level = cx.stmt.deferred.begin_level();
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
+        cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
+        cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
         match body {
             Ok(flow) => {
@@ -152,7 +165,7 @@ impl Interp {
                 Ok(())
             }
             PlDecl::Alias { name, target, .. } => {
-                let r = if target.len() == 1 && target[0].starts_with('$') {
+                let r = if target.len() == 1 && target[0].starts_with('$') && target[0] != "$0" {
                     let n: usize = target[0][1..].parse().unwrap_or(0);
                     self.param_slots.get(n.wrapping_sub(1)).map(|i| VarRef::Var(*i))
                 } else {
@@ -297,9 +310,12 @@ impl Interp {
                 self.exec_fori(cx, label, var, *reverse, lower, upper, step.as_ref(), body)
             }
             PlStmtKind::ForQuery { label, targets, query, body } => {
-                let rows = self.open_query(cx, query)?;
+                // The loop's portal cannot be carried across a commit unless it is a SELECT that
+                // changes nothing (PG `PORTAL_ONE_SELECT`).
+                let writes = Cell::new(false);
+                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
                 self.flush_notices(cx);
-                self.loop_over_rows(cx, label, targets, rows, body)
+                self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -500,6 +516,14 @@ impl Interp {
         Ok(r)
     }
 
+    /// [`Self::loop_over_rows`] over a loop's portal. One that `writes` refuses COMMIT and ROLLBACK.
+    pub(super) fn loop_over_portal(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, writes: bool, body: &[PlStmt]) -> Result<Flow> {
+        cx.stmt.writable_loops += u32::from(writes);
+        let flow = self.loop_over_rows(cx, label, targets, rows, body);
+        cx.stmt.writable_loops -= u32::from(writes);
+        flow
+    }
+
     /// Run a loop body over materialized rows (FOR over query).
     pub fn loop_over_rows(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, body: &[PlStmt]) -> Result<Flow> {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
@@ -627,8 +651,19 @@ impl Interp {
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
     pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<SpiResult> {
+        self.open_query_observed(cx, q, &|_| {})
+    }
+
+    /// [`Self::open_query`], showing the bound statement to `observe` before it runs.
+    fn open_query_observed(
+        &mut self,
+        cx: &mut ExecContext,
+        q: &PlQuery,
+        observe: &dyn Fn(&BoundStatement),
+    ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
+                observe(stmt);
                 if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
                 }
@@ -637,7 +672,10 @@ impl Interp {
             PlQuery::Execute { query, using } => {
                 let text = self.eval_query_string(cx, query)?;
                 let args = self.eval_using(cx, using)?;
-                self.run_dynamic(cx, &text, &args, &|_| Ok(()))
+                self.run_dynamic(cx, &text, &args, &|stmt| {
+                    observe(stmt);
+                    Ok(())
+                })
             }
         }
     }
@@ -796,6 +834,8 @@ impl Interp {
         if first_word == "call" {
             return self.exec_call_stmt(cx, sql);
         }
+        // A nested DO may control transactions when this frame may.
+        cx.stmt.nonatomic = first_word == "do" && !self.atomic;
         let r = self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
             if let BoundStatement::Copy(c) = stmt {
                 if matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
@@ -868,6 +908,14 @@ impl Interp {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
         let (v, t) = self.eval_expr(cx, e, None)?;
+        let returns_row = matches!(self.ret_type.oid, oids::TRIGGER | oids::RECORD)
+            || plfunc::composite_fields(cx, self.ret_type.oid).is_some();
+        if returns_row && !matches!(v, Datum::Null | Datum::Record(_)) {
+            return Err(PgError::new(
+                SqlState::DATATYPE_MISMATCH,
+                "cannot return non-composite value from function returning composite type",
+            ));
+        }
         self.retval = Some((v, t));
         self.returned = true;
         Ok(Flow::Return)
@@ -986,9 +1034,8 @@ impl Interp {
         if matches!(what, RaiseWhat::Nothing) && options.is_empty() {
             return match self.handling.last() {
                 Some(e) => {
-                    let mut e = e.clone();
-                    // The re-thrown error keeps its original context.
-                    e.context = None;
+                    let e = e.clone();
+                    self.rethrown_context = e.context.clone();
                     Err(e)
                 }
                 None => Err(PgError::new(
@@ -1184,6 +1231,7 @@ impl Interp {
     /// CALL inside PL/pgSQL: INOUT / OUT arguments that are variables receive the results.
     fn exec_call_stmt(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Flow> {
         let targets = self.call_targets(cx, sql)?;
+        cx.stmt.nonatomic = !self.atomic;
         let r = self.run_sql(cx, &sql.text, sql.offset, &|_| Ok(()))?;
         if r.returns_rows {
             // The output row holds the OUT / INOUT arguments in declared order.

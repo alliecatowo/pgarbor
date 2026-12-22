@@ -37,13 +37,16 @@
 //!      recompute the frame from scratch. `star` aggregates (`count(*) OVER`) take no args.
 //! 5. Emit `input_row ++ results`; rows are emitted in input order, one per `next` call.
 //! `rescan(params)` clears buffers and rescans the input.
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{FrameSpec, PlanNode, WindowAggNode, WindowCall};
-use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, OpRef};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpRef};
+use crate::node_agg::user_window_aggregate;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
+use pgarbor_types::catalog_data::builtin_aggregate;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{cmp_sort, not_distinct};
 use pgarbor_types::context::{FuncCtx, TypeEnv};
@@ -412,32 +415,114 @@ fn compute_peers(env: &dyn TypeEnv, types: &[TypeId], vals: &[Vec<Datum>]) -> Re
     Ok(Peers { group_of, groups })
 }
 
-/// Evaluate the filter and the arguments of one window aggregate for every row of the partition.
+/// Evaluate the filter and the arguments of one window aggregate for one row.
 /// `None` = the FILTER rejected the row; `Some(vec![])` for `count(*)`.
+fn row_args(ex: &mut Executor, call: &WindowCall, row: &Row) -> Result<Option<Vec<Datum>>> {
+    if !eval_opt_qual(ex, &call.filter, row)? {
+        return Ok(None);
+    }
+    Ok(Some(if call.star { Vec::new() } else { eval_exprs(ex, &call.args, row)? }))
+}
+
 fn call_arg_values(ex: &mut Executor, call: &WindowCall, rows: &[Row]) -> Result<Vec<Option<Vec<Datum>>>> {
     let mut out = Vec::with_capacity(rows.len());
     let mut counter = 0u32;
     for row in rows {
         ex.tick(&mut counter)?;
-        if !eval_opt_qual(ex, &call.filter, row)? {
-            out.push(None);
-            continue;
+        out.push(row_args(ex, call, row)?);
+    }
+    Ok(out)
+}
+
+/// PG `contain_volatile_functions || contain_subplans` over the arguments and FILTER of a window
+/// aggregate. Such input is evaluated again each time a row enters a frame state, and no inverse
+/// function is used (nodeWindowAgg.c `initialize_peragg`). An init plan is a parameter to PG.
+fn volatile_input(ex: &Executor, call: &WindowCall) -> Result<bool> {
+    for e in call.args.iter().chain(&call.filter) {
+        let e = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            Ok(match &x.kind {
+                ExprKind::SubPlan(s) if ex.rt.subplans.get(s.plan_id as usize).is_some_and(|p| p.is_initplan) => {
+                    BoundExpr::null(x.ty)
+                }
+                _ => x,
+            })
+        })?;
+        if e.volatility() == Volatility::Volatile {
+            return Ok(true);
         }
-        let args = if call.star { Vec::new() } else { eval_exprs(ex, &call.args, row)? };
-        out.push(Some(args));
+    }
+    Ok(false)
+}
+
+/// The arguments of the rows of a partition, as one window aggregate reads them.
+pub(crate) struct WindowInput<'a> {
+    call: &'a WindowCall,
+    rows: &'a [Row],
+    /// Evaluated once per row. `None` for volatile input, which is evaluated on each read.
+    values: Option<Vec<Option<Vec<Datum>>>>,
+}
+
+impl WindowInput<'_> {
+    /// Arguments of `row`; `None` when the FILTER rejects it.
+    pub(crate) fn args(&self, ex: &mut Executor, row: usize) -> Result<Option<Cow<'_, [Datum]>>> {
+        match &self.values {
+            Some(values) => Ok(values[row].as_deref().map(Cow::Borrowed)),
+            None => Ok(row_args(ex, self.call, &self.rows[row])?.map(Cow::Owned)),
+        }
+    }
+}
+
+fn agg_spec(call: &WindowCall) -> AggSpec {
+    AggSpec {
+        agg_oid: call.func,
+        arg_types: call.arg_types.clone(),
+        result_type: call.result_type,
+        direct_args: Vec::new(),
+        sort_orders: Vec::new(),
+    }
+}
+
+/// A built-in aggregate over volatile input: no `retract`, so a frame whose head moved (and every
+/// frame of a clause with EXCLUDE) is read again from its rows.
+fn volatile_agg_column(
+    ex: &mut Executor,
+    input: &WindowInput,
+    excludes: bool,
+    frames: &[WinFrame],
+) -> Result<Vec<Datum>> {
+    let call = input.call;
+    let spec = agg_spec(call);
+    let mut out = Vec::with_capacity(frames.len());
+    let mut st: Option<Box<dyn AggState>> = None;
+    // The state covers `[lo, hi)`.
+    let (mut lo, mut hi) = (0usize, 0usize);
+    let mut counter = 0u32;
+    for f in frames {
+        if excludes || f.start != lo || f.end < hi {
+            st = None;
+        }
+        if st.is_none() {
+            st = Some(with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| make_aggregate(&spec, ctx))?);
+            (lo, hi) = (f.start, f.start);
+        }
+        let state = st.as_mut().ok_or_else(|| PgError::internal("window aggregate state missing"))?;
+        for row in hi..f.end {
+            ex.tick(&mut counter)?;
+            if f.excluded.binary_search(&row).is_err() {
+                if let Some(a) = input.args(ex, row)? {
+                    with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| state.transition(&a, ctx))?;
+                }
+            }
+        }
+        hi = hi.max(f.end);
+        out.push(with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| state.finalize(ctx))?);
     }
     Ok(out)
 }
 
 /// Result of an aggregate window function for every row (inside the call's `FuncCtx`).
 fn agg_column(ex: &Executor, call: &WindowCall, vals: &[Option<Vec<Datum>>], frames: &[WinFrame]) -> Result<Vec<Datum>> {
-    let spec = AggSpec {
-        agg_oid: call.func,
-        arg_types: call.arg_types.clone(),
-        result_type: call.result_type,
-        direct_args: Vec::new(),
-        sort_orders: Vec::new(),
-    };
+    let spec = agg_spec(call);
     with_func_ctx(&*ex.cx, &call.arg_types, call.result_type, |ctx| agg_inner(ctx, &spec, vals, frames))
 }
 
@@ -556,8 +641,22 @@ fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Resul
     let mut cols: Vec<Vec<Datum>> = Vec::with_capacity(spec.funcs.len());
     for call in &spec.funcs {
         if call.is_agg {
-            let vals = call_arg_values(ex, call, &part.rows)?;
-            cols.push(agg_column(ex, call, &vals, &frames)?);
+            let volatile = volatile_input(ex, call)?;
+            let values = if volatile { None } else { Some(call_arg_values(ex, call, &part.rows)?) };
+            let input = WindowInput { call, rows: &part.rows, values };
+            let excludes = spec.frame.exclusion != FrameExclusion::NoOthers;
+            cols.push(if builtin_aggregate(call.func).is_some() {
+                match &input.values {
+                    Some(values) => agg_column(ex, call, values, &frames)?,
+                    None => volatile_agg_column(ex, &input, excludes, &frames)?,
+                }
+            } else {
+                let head_moves = !volatile && !matches!(spec.frame.start, FrameBound::UnboundedPreceding);
+                let peers_share_result =
+                    matches!(spec.frame.end, FrameBound::CurrentRow | FrameBound::UnboundedFollowing) && !excludes;
+                let restarts = volatile && excludes;
+                user_window_aggregate(ex, call, head_moves, peers_share_result, restarts, &input, &frames)?
+            });
         } else if is_pure_window_function(&call.name) {
             let mut col = Vec::with_capacity(n);
             for i in 0..n {

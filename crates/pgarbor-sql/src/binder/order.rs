@@ -52,7 +52,7 @@
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
-    Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, UnaryOperator, Value,
+    Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
 };
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -102,6 +102,7 @@ pub fn bind_order_by(
 pub fn bind_distinct(
     b: &mut Binder,
     distinct: Option<&Distinct>,
+    projection: &[SelectItem],
     target_list: &mut Vec<TargetEntry>,
     sort_keys: &[SortKey],
 ) -> Result<DistinctSpec> {
@@ -115,8 +116,17 @@ pub fn bind_distinct(
                 if target_list[i].junk {
                     continue;
                 }
-                let ty = sort_type_of(b, target_list, i, None)?;
-                check_equality_op(b, ty, None)?;
+                // Without a `*`, output columns map one to one onto the written expressions.
+                let exprs: Option<Vec<&Expr>> = projection
+                    .iter()
+                    .map(|item| match item {
+                        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                        _ => None,
+                    })
+                    .collect();
+                let pos = exprs.and_then(|es| es.get(i).and_then(|e| b.pos(*e)));
+                let ty = sort_type_of(b, target_list, i, pos)?;
+                check_equality_op(b, ty, pos)?;
             }
             Ok(DistinctSpec::All)
         }
@@ -253,6 +263,77 @@ fn query_column_collation(b: &Binder, q: &BoundQuery, i: usize) -> CollState {
 /// Collation state of output column `i` of a set operation: the merge over both arms.
 fn setop_column_collation(b: &Binder, s: &SetOpBody, i: usize) -> CollState {
     merge_collation(query_column_collation(b, &s.left, i), query_column_collation(b, &s.right, i))
+}
+
+/// PG `assign_collations` over the arguments of a case-mapping call: the collation the function
+/// runs under, 0 when nothing decides one and [`oids::INDETERMINATE_COLLATION`] when implicit
+/// collations conflict.
+pub(super) fn call_input_collation(b: &Binder, args: &[BoundExpr]) -> Oid {
+    let state = args.iter().fold(CollState::Nothing, |s, a| merge_collation(s, input_collation_state(b, a)));
+    match state {
+        CollState::Explicit(c) | CollState::Implicit(c) => c,
+        CollState::Conflict => oids::INDETERMINATE_COLLATION,
+        CollState::Nothing | CollState::Unsure => 0,
+    }
+}
+
+/// Collation flowing out of one expression: a `COLLATE` clause, a column's declared collation, or
+/// else the merge of its collatable inputs, falling back to the collation of its type (`name` is
+/// `C`). A type that is not collatable passes none on.
+fn input_collation_state(b: &Binder, e: &BoundExpr) -> CollState {
+    if let ExprKind::Collate(c) = &e.kind {
+        return CollState::Explicit(c.collation);
+    }
+    let type_collation = TypeEnv::type_info(b.env, e.ty.oid).map_or(0, |t| t.collation);
+    if type_collation == 0 {
+        return CollState::Nothing;
+    }
+    // A field carries the collation it was declared with, whatever its row was made of.
+    if let ExprKind::FieldSelect(f) = &e.kind {
+        let declared = TypeEnv::type_info(b.env, f.arg.ty.oid)
+            .and_then(|t| b.env.snapshot().relation(t.relid))
+            .and_then(|r| r.columns.get(usize::try_from(f.field).ok()?.checked_sub(1)?))
+            .map(|c| c.collation);
+        if let Some(c) = declared.filter(|c| *c != 0) {
+            return CollState::Implicit(c);
+        }
+    }
+    if let ExprKind::Column(cr) = &e.kind {
+        let entry = (b.scopes.len().checked_sub(1 + cr.levels_up as usize))
+            .and_then(|level| b.scopes.get(level))
+            .zip((cr.rt_index as usize).checked_sub(1))
+            .and_then(|(scope, k)| scope.range_table.get(k));
+        let column = usize::try_from(cr.attnum - 1).ok();
+        let declared = match (entry.map(|e| &e.kind), column) {
+            (Some(RangeKind::Relation { oid, .. }), Some(col)) => {
+                b.env.snapshot().relation(*oid).and_then(|r| r.columns.get(col)).map(|c| c.collation)
+            }
+            (Some(RangeKind::Subquery { query }), Some(col)) => match query_column_collation(b, query, col) {
+                CollState::Nothing | CollState::Unsure => None,
+                state => return state,
+            },
+            _ => None,
+        };
+        return CollState::Implicit(declared.filter(|c| *c != 0).unwrap_or(type_collation));
+    }
+    let mut state = CollState::Nothing;
+    // Only the inputs that reach the result count, so not a CASE condition or an array subscript.
+    let mut merge = |child: &BoundExpr| state = merge_collation(state, input_collation_state(b, child));
+    match &e.kind {
+        ExprKind::Case(case) => case.arms.iter().map(|arm| &arm.result).chain(case.default.as_deref()).for_each(merge),
+        ExprKind::Subscript(subscript) => merge(&subscript.array),
+        _ => e.for_each_child(&mut merge),
+    }
+    match (&e.kind, state) {
+        // A domain declared with a collation of its own imposes it on all but a COLLATE clause.
+        (ExprKind::CoerceToDomain(_), CollState::Nothing | CollState::Implicit(_) | CollState::Conflict)
+            if type_collation != oids::DEFAULT_COLLATION =>
+        {
+            CollState::Implicit(type_collation)
+        }
+        (_, CollState::Nothing) => CollState::Implicit(type_collation),
+        (_, state) => state,
+    }
 }
 
 /// PG `select_common_collation` for set-operation columns: a sort key on a column whose arms have

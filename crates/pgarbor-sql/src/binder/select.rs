@@ -674,7 +674,7 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
     let distinct_hint = if matches!(sel.distinct, Some(Distinct::Distinct)) { DistinctSpec::All } else { DistinctSpec::None };
     let sort_keys = order::bind_order_by(b, order_items, &mut target_list, &distinct_hint)?;
     let group_by = group::bind_group_by(b, &sel.group_by, &mut target_list)?;
-    let distinct = order::bind_distinct(b, sel.distinct.as_ref(), &mut target_list, &sort_keys)?;
+    let distinct = order::bind_distinct(b, sel.distinct.as_ref(), &sel.projection, &mut target_list, &sort_keys)?;
     b.scope_mut()?.aggs_allowed_here = false;
     group::resolve_pending_groupings(b, &group_by, &mut target_list, having.as_mut())?;
     let windows = std::mem::take(&mut b.scope_mut()?.windows);

@@ -596,6 +596,38 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Record every function any expression of `plan` calls in its dependencies, wherever the planner put it.
+/// Invalidation needs them, and so does the executor to know that a statement may write while it runs.
+pub(crate) fn note_function_deps(plan: &mut Plan) {
+    let mut nodes: Vec<&PlanNode> = vec![&plan.root];
+    nodes.extend(plan.subplans.iter().map(|sp| &sp.plan));
+    for cte in &plan.ctes {
+        match &cte.body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => nodes.push(n),
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => nodes.extend([non_recursive, recursive]),
+        }
+    }
+    let mut called = Vec::new();
+    while let Some(node) = nodes.pop() {
+        let mut exprs = Vec::new();
+        collect_exprs(&node.kind, &mut exprs);
+        for e in exprs {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::FuncCall(f) = &x.kind {
+                    called.push(f.func);
+                }
+                true
+            });
+        }
+        nodes.extend(node.children());
+    }
+    for f in called {
+        if !plan.deps.functions.contains(&f) {
+            plan.deps.functions.push(f);
+        }
+    }
+}
+
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {

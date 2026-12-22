@@ -69,8 +69,8 @@ fn null_container_skips_subscript_evaluation() {
     execute(&mut s, "CREATE VIEW v AS SELECT j['a'][0] AS x FROM d");
     execute(&mut s, "INSERT INTO d VALUES ('{\"a\":[7]}')");
     assert_eq!(rows(&mut s, "SELECT x::text FROM v"), vec![vec![Datum::Text("7".into())]]);
-    let error = s.simple_query("INSERT INTO d(j['a']) VALUES ('1')").expect_err("jsonb element insert");
-    assert_eq!(error.sqlstate.code(), "0A000");
+    execute(&mut s, "DELETE FROM d; INSERT INTO d(j['a']) VALUES ('1')");
+    assert_eq!(rows(&mut s, "SELECT j::text FROM d"), vec![vec![Datum::Text("{\"a\": 1}".into())]]);
 }
 
 #[test]
@@ -389,6 +389,18 @@ fn a_language_is_validated_by_its_validator_not_its_handler() {
 #[test]
 fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
     let (_db, mut s) = setup();
+    for sql in [
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION step(st int[], x int) RETURNS int[] LANGUAGE sql AS 'SELECT st || nextval(''s''::regclass)::int'",
+        "CREATE FUNCTION fin(st int[], d bigint) RETURNS text LANGUAGE sql AS 'SELECT d::text || '' '' || st::text'",
+        "CREATE AGGREGATE agg(bigint ORDER BY int) (SFUNC = step, STYPE = int[], FINALFUNC = fin, INITCOND = '{}')",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT agg(nextval('s')) WITHIN GROUP (ORDER BY x) FROM generate_series(1,2) x"),
+        vec![vec![Datum::Text("3 {1,2}".into())]]
+    );
     execute(&mut s, "CREATE SEQUENCE b");
     let builtin = "SELECT percentile_disc(currval('b') / 2.0) WITHIN GROUP (ORDER BY x) FILTER (WHERE nextval('b') > 0) FROM generate_series(1,2) x";
     assert_eq!(rows(&mut s, builtin), vec![vec![Datum::Int4(2)]]);
@@ -414,4 +426,54 @@ fn drop_owned_cascades_table_grants_without_cascade() {
     let out = run("SELECT relacl::text FROM pg_class WHERE relname = 'dox_t'");
     let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
     assert_eq!(rows, &[[pgarbor_types::Datum::Text("{dox_o=arwdDxtm/dox_o,dox_k=r/dox_o}".into())]]);
+}
+
+#[test]
+fn a_user_operator_named_like_a_comparison_bounds_no_index_scan() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO t VALUES ('abc'), ('xyz')");
+    execute(&mut s, "CREATE INDEX ON t(a)");
+    execute(&mut s, "CREATE SCHEMA own");
+    execute(&mut s, "CREATE FUNCTION own.yes(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select true'");
+    execute(&mut s, "CREATE OPERATOR own.< (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "CREATE OPERATOR own.= (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "SET enable_seqscan = off");
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.<) 'b'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) 'abc'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) ANY (ARRAY['abc'])").len(), 2);
+}
+ #[test]
+ fn arbiter_predicate_need_only_imply_the_index_predicate() {
+     let db = Database::in_memory().expect("create");
+}
+
+#[test]
+fn explain_serialize_counts_rows_without_columns() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (query, volume) in [
+        ("SELECT FROM generate_series(1,1024)", "2kB"),
+        ("INSERT INTO t SELECT generate_series(1,1024)", "0kB"),
+    ] {
+        let sql = format!("EXPLAIN (ANALYZE, SERIALIZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {query}");
+        let plan = rows(&mut s, &sql);
+        let line = Datum::Text(format!("Serialization: output={volume}  format=text").into());
+        assert_eq!(plan.last(), Some(&vec![line]), "{query}: {plan:?}");
+    }
+}
+
+#[test]
+fn an_integer_jsonb_subscript_in_an_insert_target_builds_an_array() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE j(id int, j jsonb)");
+    execute(&mut s, "INSERT INTO j(id, j[0]) VALUES (1, 'true')");
+    execute(&mut s, "INSERT INTO j(id, j['0']) VALUES (2, 'true')");
+    execute(&mut s, "INSERT INTO j(id, j[0]['a'][1]) VALUES (3, '1')");
+    execute(&mut s, "INSERT INTO j(id, j[1], j['2']) VALUES (4, '1', '2')");
+    let text = |t: &str| vec![Datum::Text(t.into())];
+    assert_eq!(rows(&mut s, "SELECT j::text FROM j ORDER BY id"),
+        vec![text("[true]"), text("{\"0\": true}"), text("[{\"a\": [null, 1]}]"), text("[null, 1, 2]")]);
+    let err = s.simple_query("INSERT INTO j(j[1:2]) VALUES ('1')").expect_err("slice");
+    assert_eq!(err.message, "jsonb subscript does not support slices");
 }

@@ -252,8 +252,7 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             None => {}
         }
     }
-    let collation = f.args.iter().find_map(BoundExpr::explicit_result_collation).unwrap_or(0);
-    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, collation)
+    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, f.input_collation)
 }
 
 /// Evaluate an `Op` expression node over `row`.
@@ -354,21 +353,18 @@ fn row_compare_with(
         let op = &r.ops[i];
         if i + 1 == n {
             // The last pair decides with its own comparison operator (NULL allowed).
-            let h = resolve_handle(ex, op.proc, &op.name)?;
-            return invoke(ex, &h, op.strict, &[lv, rv], &types, TypeId::BOOL);
+            return call_operator(ex, op, &[lv, rv], &types, TypeId::BOOL);
         }
         let eq = r
             .eq_ops
             .get(i)
             .ok_or_else(|| PgError::internal("row comparison is missing an equality operator"))?;
-        let eq_h = resolve_handle(ex, eq.proc, &eq.name)?;
-        match invoke(ex, &eq_h, eq.strict, &[lv.clone(), rv.clone()], &types, TypeId::BOOL)? {
+        match call_operator(ex, eq, &[lv.clone(), rv.clone()], &types, TypeId::BOOL)? {
             // Equal so far: continue with the next column pair.
             Datum::Bool(true) => {}
             // First unequal pair decides with the column's ordering operator.
             Datum::Bool(false) => {
-                let h = resolve_handle(ex, op.proc, &op.name)?;
-                return invoke(ex, &h, op.strict, &[lv, rv], &types, TypeId::BOOL);
+                return call_operator(ex, op, &[lv, rv], &types, TypeId::BOOL);
             }
             // Undecided at this column: the whole comparison is NULL.
             Datum::Null => return Ok(Datum::Null),
@@ -441,7 +437,7 @@ mod tests {
         let mut txn = MemTxn::new();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         let mut rt = Runtime::default();

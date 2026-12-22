@@ -198,13 +198,15 @@ pub fn scalar_subquery_multiple_rows() -> PgError {
 }
 
 /// 27000 `tuple to be updated was already modified by an operation triggered by the current
-/// command` (an FK cascade action tries to change a row the same command already changed).
+/// command`: a nested command, run by a trigger or a volatile function, wrote the row the running
+/// command is about to write. `change` is what the running command does: `updated`, `deleted`, or
+/// `updated or deleted` for MERGE.
 /// NOTE: UPDATE/DELETE ... FROM matching a target row several times is NOT an error in PG (first
 /// match wins), so nothing raises this for it.
-pub fn tuple_already_modified() -> PgError {
+pub fn tuple_already_modified(change: &str) -> PgError {
     PgError::new(
         SqlState(*b"27000"),
-        "tuple to be updated was already modified by an operation triggered by the current command",
+        format!("tuple to be {change} was already modified by an operation triggered by the current command"),
     )
     .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
 }

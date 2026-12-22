@@ -154,5 +154,6 @@ Every other consumer:
 - **OIDs**: no wraparound reuse; exhaustion → 54000.
 - **Diagnostics privileges**: `pg_stat_activity` shows the query text of all sessions on the
   branch, with no privilege filtering.
-- **One tree per txn**: CREATE DATABASE stays 0A000.
+- **CREATE DATABASE** stays 0A000. A transaction spans its database's tree and the shared-catalog
+  tree (amendment pgarbor-core-05).
 - **Not persisted**: `TxnId`s are not persisted, so `txid_current()` restarts after reopen.

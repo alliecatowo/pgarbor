@@ -12,15 +12,14 @@ use pgarbor_catalog::model::ObjClass;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::deparse::query::statement_dependencies;
-use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
+use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransactionStmt};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
-use pgarbor_sql::RawStatement;
+use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
 use crate::context::{ExecContext, PlAnalysis, PlStatementKey};
 use crate::spi::{self, SpiResult};
-use pgarbor_sql::BindOutput;
 
 thread_local! {
     static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
@@ -149,6 +148,21 @@ fn is_simple(stmt: &BoundStatement) -> bool {
         && s.group_by == Default::default()
 }
 
+/// What a catalog change must touch to have the statement analysed again.
+fn plan_deps(cx: &ExecContext, bound: &BindOutput) -> Result<PlanDeps> {
+    // The views are gone from the bound tree, so they are listed apart.
+    let mut deps = PlanDeps { relations: bound.views.clone(), uses_search_path: true, ..PlanDeps::default() };
+    for object in statement_dependencies(&cx.se.env, &bound.statement)? {
+        match object.class {
+            ObjClass::Relation => deps.relations.push(object.oid),
+            ObjClass::Type => deps.types.push(object.oid),
+            ObjClass::Proc => deps.functions.push(object.oid),
+            _ => {}
+        }
+    }
+    Ok(deps)
+}
+
 impl Interp {
     pub fn make_hook(&self) -> Rc<VarHook> {
         let conflict = match self.conflict() {
@@ -176,6 +190,23 @@ impl Interp {
             v.push(vars[i].value.clone());
         }
         (t, v)
+    }
+
+    /// A STABLE or IMMUTABLE function may only run read-only statements (PG `CommandIsReadOnly`).
+    fn check_read_only(&self, stmt: &BoundStatement) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let read_only = match stmt {
+            BoundStatement::Query(q) => {
+                q.locking.is_empty() && !q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_)))
+            }
+            _ => false,
+        };
+        if read_only {
+            return Ok(());
+        }
+        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
     /// Bind a static statement of the body. PG analyses it once per session and keeps the plan, so
@@ -256,6 +287,7 @@ impl Interp {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
+        self.check_read_only(&bound.statement).map_err(|e| decorate(e, true))?;
         self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
         let mut types = spi::merged_types(&ptypes, &bound.param_types);
@@ -390,23 +422,26 @@ impl Interp {
         let [raw] = raws.as_slice() else {
             return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
         };
-        let hook = self.make_hook();
         let (ptypes, _) = self.param_values();
+        let hook = self.make_hook();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let bound = self.bind_cached(cx, raw, text, sql.offset, &ptypes, dynhook).map_err(&decorate)?;
         let BoundStatement::Call(call) = &bound.statement else {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };
         let proc_args = crate::plfunc::lookup(cx, call.procedure)?;
-        let names: Vec<String> = proc_args
+        // Each OUT / INOUT parameter as the errors name it: by name, else by its 1-based position.
+        let labels: Vec<String> = proc_args
             .args
             .iter()
-            .filter(|a| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
-            .map(|a| a.name.clone())
+            .enumerate()
+            .filter(|(_, a)| matches!(a.mode, pgarbor_catalog::model::ArgMode::Out | pgarbor_catalog::model::ArgMode::InOut))
+            .map(|(i, a)| if a.name.is_empty() { (i + 1).to_string() } else { format!("\"{}\"", a.name) })
             .collect();
         let refs = hook.refs.borrow();
+        let vars = self.vars.borrow();
         let mut targets = Vec::with_capacity(call.outputs.len());
-        for (name, arg) in names.iter().zip(call.outputs.iter()) {
+        for (label, arg) in labels.iter().zip(call.outputs.iter()) {
             // `$1..$base` name the routine's own parameters; higher slots are the hook's variables.
             let var = match arg.kind {
                 pgarbor_sql::ir::ExprKind::Param(p) => match p.checked_sub(hook.base + 1) {
@@ -415,15 +450,21 @@ impl Interp {
                 },
                 _ => None,
             };
-            match var {
-                Some(v) => targets.push(v),
-                None => {
-                    return Err(PgError::new(
-                        SqlState::SYNTAX_ERROR,
-                        format!("procedure parameter \"{name}\" is an output parameter but corresponding argument is not writable"),
-                    ))
-                }
+            let Some(v) = var else {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("procedure parameter {label} is an output parameter but corresponding argument is not writable"),
+                ));
+            };
+            // PG `exec_check_assignable`: a CONSTANT variable, or a field of one, is not a target.
+            let (VarRef::Var(idx) | VarRef::Field(idx, _)) = &v;
+            if let Some(var) = vars.get(*idx).filter(|var| var.constant) {
+                return Err(PgError::new(
+                    SqlState::from_code("22005").unwrap_or(SqlState::SYNTAX_ERROR),
+                    format!("variable \"{}\" is declared CONSTANT", var.name),
+                ));
             }
+            targets.push(v);
         }
         Ok(targets)
     }
@@ -438,6 +479,8 @@ impl Interp {
             }
             err.with_context_line(format!("SQL statement \"{}\"", text))
         };
+        // PG runs dynamic SQL atomically: a CALL or DO in it may not end the transaction.
+        cx.stmt.nonatomic = false;
         let mark = cx.se.notices.borrow().len();
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
@@ -457,12 +500,10 @@ impl Interp {
                     BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
                 )
             {
-                bound = spi::bind(cx, raw, &[], None).map_err(decorate)?;
-                if !bound.param_types.is_empty() {
-                    return Err(decorate(PgError::new(SqlState::UNDEFINED_PARAMETER, "there is no parameter $1")));
-                }
+                bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
             check(&bound.statement).map_err(decorate)?;
+            self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
@@ -500,5 +541,20 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     for item in n.iter_mut().take(len).skip(from) {
         let old = std::mem::replace(item, PgError::notice(""));
         *item = old.with_context_line(line.to_string());
+    }
+}
+
+/// Binds a statement that may not refer to any `$n`: each one is 42P02 at its position.
+struct NoParams;
+
+impl PlVarHook for NoParams {
+    fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        Ok(None)
+    }
+    fn conflict(&self) -> PlConflict {
+        PlConflict::Error
+    }
+    fn param_count(&self) -> Option<u32> {
+        Some(0)
     }
 }

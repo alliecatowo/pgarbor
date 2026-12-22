@@ -21,8 +21,9 @@
 //!
 //! ## Dependencies ([`collect_dependencies`])
 //! Walk the bound expression (`BoundExpr::walk`): `Column{rt_index: 1}` -> `ObjectAddress::column(table,
-//! attnum)` (when the table OID is known; for CREATE TABLE the catalog adds the self-column deps itself:
-//! pass `table: None`), `FuncCall`/`Op`/`Aggref` of user functions (OID >= 16384) -> `ObjClass::Proc`,
+//! attnum)` (callers binding for a relation that does not exist yet, as CREATE TABLE does, pass
+//! `Some(SELF_REL)`; the catalog remaps it to the new OID, and records nothing itself),
+//! `FuncCall`/`Op`/`Aggref` of user functions (OID >= 16384) -> `ObjClass::Proc`,
 //! user types in casts/consts/arrays (`ty.oid >= 16384`, enum/domain/composite) -> `ObjClass::Type`, a
 //! `regclass` constant (`'s'::regclass`, created by `nextval('s')`) -> the sequence/relation, `SubLink`
 //! bodies are rejected before this point. Builtin objects (OID < 16384) are never dependencies. Order:
@@ -219,7 +220,7 @@ pub(crate) fn store_expr_as(
         }
         true
     });
-    Ok(StoredExpr { sql, bound: None, depends_on, casts })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a
@@ -402,7 +403,8 @@ fn bind_ddl_expr_impl(
             columns_ref.push(r.attnum);
         }
     }
-    let stored = store_expr(b, &bound, table, column_names)?;
+    let mut stored = store_expr(b, &bound, table, column_names)?;
+    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null));
     Ok((bound, stored))
 }
 
@@ -612,6 +614,8 @@ mod tests {
                 strict: true,
                 is_cast_call: false,
                 sql_extract: false,
+                sql_normalize: false,
+                input_collation: 0,
                 packed_arg: false,
             })),
             TypeId::INT4,

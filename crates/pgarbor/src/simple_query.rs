@@ -161,7 +161,11 @@ impl Session {
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.
             Ok(statements) if statements.is_empty() => {
-                let output = StatementOutput { result: StatementResult::Empty, notices: self.take_notices(), param_status: self.guc.take_reported_changes() };
+                let output = StatementOutput {
+                    result: StatementResult::Empty,
+                    notices: self.take_notices(),
+                    param_status: self.guc.take_reported_changes(),
+                };
                 if let Err(error) = check_output(self, &output) {
                     self.fail_query(&mut out, StepFailure { error, notices: output.notices });
                 } else if let Err(error) = emit(self, output) {
@@ -219,7 +223,7 @@ impl Session {
         }
         // 4d.
         let result = match raw {
-            SimpleStatement::Ordinary(stmt) => self.run_statement(stmt, &ParamValues::default()),
+            SimpleStatement::Ordinary(stmt) => self.run_statement_started(stmt, &ParamValues::default(), started),
             _ => self.run_cursor(raw),
         };
         let mut output = match result {

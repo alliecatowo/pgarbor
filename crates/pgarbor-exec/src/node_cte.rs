@@ -20,8 +20,8 @@
 //!   (de-duplicate against `result` and itself when `!union_all`), append to `result`,
 //!   `worktable = new_rows`. Check `ex.check_interrupts()` per iteration and per 1024 rows. Finally
 //!   `rows = result`.
-//! * `CteBodyRt::Modify(op)`: data-modifying CTE; executed to completion, buffering its RETURNING
-//!   rows, by the first reader or else by [`run_modify_ctes`].
+//! * `CteBodyRt::Modify(op)`: data-modifying CTE; its readers pull it one RETURNING row at a time
+//!   (the row is changed when it is pulled), and [`run_modify_ctes`] runs whatever is left.
 //!
 //! ## [`run_modify_ctes`]
 //! Called once, after the main query has run to its end: every data-modifying CTE still pending
@@ -64,6 +64,7 @@ impl RowSource for CteScanOp {
                 }
                 match ex.rt.ctes[idx].state {
                     CteState::Done => return Ok(None),
+                    _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Modify(_)) => advance_modify(ex, idx)?,
                     CteState::Streaming => advance_recursive(ex, idx)?,
                     _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Recursive { .. }) => advance_recursive(ex, idx)?,
                     _ => ensure_cte(ex, self.cte_id)?,
@@ -187,7 +188,11 @@ pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
             let rec = b.child(recursive)?;
             CteBodyRt::Recursive { non_recursive: nr, recursive: rec, union_all: *union_all }
         }
-        CteBodyPlan::Modify(node) => CteBodyRt::Modify(b.child(node)?),
+        CteBodyPlan::Modify(node) => {
+            let mut op = b.child(node)?;
+            op.stream_rows();
+            CteBodyRt::Modify(op)
+        }
     };
     Ok(CteRt {
         id: def.id,
@@ -222,6 +227,23 @@ fn admit(ex: &Executor, stream: &mut RecStream, columns: &[OutCol], union_all: b
     let slots: Vec<usize> = (0..columns.len()).collect();
     let key = row_key_bytes(ex, &types, &slots, row)?;
     Ok(stream.seen.insert(key))
+}
+
+/// Pull one RETURNING row of a data-modifying CTE into `rows`; the CTE is `Done` when none is left.
+fn advance_modify(ex: &mut Executor, idx: usize) -> Result<()> {
+    let mut body = std::mem::replace(&mut ex.rt.ctes[idx].body, CteBodyRt::Taken);
+    ex.rt.ctes[idx].state = CteState::Running;
+    let result = match &mut body {
+        CteBodyRt::Modify(op) => op.next(ex),
+        _ => Err(PgError::internal("CTE body is already being evaluated")),
+    };
+    ex.rt.ctes[idx].body = body;
+    ex.rt.ctes[idx].state = CteState::Streaming;
+    match result? {
+        Some(row) => Rc::make_mut(&mut ex.rt.ctes[idx].rows).push(row),
+        None => ex.rt.ctes[idx].state = CteState::Done,
+    }
+    Ok(())
 }
 
 /// Run one step of a recursive CTE: the non-recursive term first, then one iteration of the
@@ -300,7 +322,8 @@ fn step_recursive(
 /// Run one CTE body to completion (the body is owned by the caller while it runs).
 fn run_body(ex: &mut Executor, _idx: usize, body: &mut CteBodyRt) -> Result<Vec<Row>> {
     match body {
-        CteBodyRt::Query(op) | CteBodyRt::Modify(op) => drain_rows(ex, &mut **op),
+        CteBodyRt::Query(op) => drain_rows(ex, &mut **op),
+        CteBodyRt::Modify(_) => Err(PgError::internal("data-modifying CTE bodies are advanced row by row")),
         CteBodyRt::Recursive { .. } => Err(PgError::internal("recursive CTE bodies are advanced step by step")),
         CteBodyRt::Taken => Err(PgError::internal("CTE body is already being evaluated")),
     }
@@ -355,7 +378,12 @@ pub fn run_modify_ctes(ex: &mut Executor) -> Result<()> {
         .collect();
     ids.sort_unstable_by(|a, b| b.cmp(a));
     for id in ids {
-        ensure_cte(ex, id)?;
+        let idx = cte_index(ex, id)?;
+        let mut ticks = 0;
+        while ex.rt.ctes[idx].state != CteState::Done {
+            advance_modify(ex, idx)?;
+            ex.tick(&mut ticks)?;
+        }
     }
     Ok(())
 }

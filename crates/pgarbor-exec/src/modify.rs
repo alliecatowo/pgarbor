@@ -34,6 +34,7 @@
 //! `InputRef` slots in those quals index the scan's output = the table row, so they can be evaluated
 //! directly over a `latest` image.
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 
 use pgarbor_catalog::model::{acl_mode, TriggerEvent};
 use pgarbor_common::{PgError, Result};
@@ -56,7 +57,7 @@ use crate::error;
 use crate::eval;
 use crate::perm;
 use crate::runtime::{Executor, Row, RowSource};
-use crate::tabledesc::table_desc;
+use crate::tabledesc::{table_desc, TableDesc};
 
 /// Runtime state of one `ModifyTable` operator (module docs). Owns copies of everything it needs.
 struct ModifyTableOp {
@@ -71,8 +72,12 @@ struct ModifyTableOp {
     returning_versions: bool,
     merge: Option<MergeSpec>,
     policy: EpqPolicy,
-    /// The first `next` call has run the whole statement.
+    /// The first `next` call has started the statement.
     started: bool,
+    /// Change one row per `next` call (a data-modifying CTE), not all of them in the first.
+    streaming: bool,
+    /// Input rows still to be applied; `None` before the start and once the statement is finished.
+    progress: Option<Progress>,
     /// Rows inserted / updated / deleted.
     affected: u64,
     /// RETURNING rows not yet handed out.
@@ -82,6 +87,17 @@ struct ModifyTableOp {
 /// What the statement needs besides writing its target table: reading it, and the views it came through.
 pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
     n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
+}
+
+/// A statement between its first and its last input row.
+struct Progress {
+    td: Rc<TableDesc>,
+    events: Vec<(TriggerEvent, Vec<i16>)>,
+    input_rows: std::vec::IntoIter<Row>,
+    count: u64,
+    seen: HashSet<(pgarbor_common::Oid, u64)>,
+    conflict: ConflictState,
+    ticks: u32,
 }
 
 /// Build the ModifyTable operator (module docs). Privilege, read-only and ON CONFLICT UPDATE privilege
@@ -147,7 +163,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
         // The MERGE input is a join: a concurrently changed target row is a serialization failure.
-        ModifyOp::Merge => EpqPolicy { quals: None },
+        ModifyOp::Merge => EpqPolicy { quals: None, merge: true },
     };
     Ok(Box::new(ModifyTableOp {
         op: n.op,
@@ -162,6 +178,8 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         merge: n.merge.clone(),
         policy,
         started: false,
+        streaming: false,
+        progress: None,
         affected: 0,
         queue: VecDeque::new(),
     }))
@@ -170,7 +188,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 impl ModifyTableOp {
     /// The events whose statement triggers this command fires, in BEFORE order (AFTER is reversed),
     /// with the columns each UPDATE assigns.
-    fn statement_events(&self, ex: &Executor, oid: pgarbor_common::Oid) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
+    fn statement_events(&self) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
         Ok(match self.op {
             ModifyOp::Insert => {
                 let mut events = vec![(TriggerEvent::Insert, Vec::new())];
@@ -181,7 +199,7 @@ impl ModifyTableOp {
                 events
             }
             ModifyOp::Update => {
-                let updated = self.update.as_ref().map(dml_update::trigger_columns).transpose()?.unwrap_or_default();
+                let updated = self.update.as_ref().map(dml_update::trigger_columns).unwrap_or_default();
                 vec![(TriggerEvent::Update, updated)]
             }
             ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
@@ -197,7 +215,7 @@ impl ModifyTableOp {
                         MergePlanActionKind::Delete => has_delete = true,
                         MergePlanActionKind::Update(u) => {
                             has_update = true;
-                            for attnum in dml_update::trigger_columns(u)? {
+                            for attnum in dml_update::trigger_columns(u) {
                                 if !updated.contains(&attnum) {
                                     updated.push(attnum);
                                 }
@@ -222,7 +240,8 @@ impl ModifyTableOp {
     }
 
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
-    fn run(&mut self, ex: &mut Executor) -> Result<()> {
+    /// Lock, fire the BEFORE STATEMENT triggers and read the input. MERGE also runs here.
+    fn start(&mut self, ex: &mut Executor) -> Result<()> {
         let oid = self.target.table.oid;
         let locked = ex.txn().lock_relation(oid, LockMode::RowExclusive, WaitPolicy::Block)?;
         if !locked {
@@ -230,7 +249,7 @@ impl ModifyTableOp {
         }
         let td = table_desc(&*ex.cx, oid)?;
 
-        let events = self.statement_events(ex, oid)?;
+        let events = self.statement_events()?;
         for (event, updated) in &events {
             crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
@@ -243,126 +262,161 @@ impl ModifyTableOp {
             input_rows.push(row);
         }
 
+        let mut p = Progress {
+            td,
+            events,
+            input_rows: Vec::new().into_iter(),
+            count: 0,
+            seen: HashSet::new(),
+            conflict: ConflictState::default(),
+            ticks,
+        };
+        if self.op == ModifyOp::Merge {
+            let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
+            let want_returning = !self.returning.is_empty();
+            let mut kept: Vec<Row> = Vec::new();
+            p.count = run_merge(ex, &p.td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            self.finish(ex, &p)?;
+            for row in &kept {
+                ex.tick(&mut p.ticks)?;
+                let out = eval::eval_exprs(ex, &self.returning, row)?;
+                self.queue.push_back(out);
+            }
+        } else {
+            p.input_rows = input_rows.into_iter();
+            self.progress = Some(p);
+        }
+        Ok(())
+    }
+
+    /// Apply one input row; `Some` is the input of its RETURNING row.
+    fn apply(&self, ex: &mut Executor, p: &mut Progress, input_row: &Row) -> Result<Option<Row>> {
+        let oid = self.target.table.oid;
         let want_returning = !self.returning.is_empty();
         let extra_from = self.returning_extra_from.map(|v| v as usize);
-        let mut kept: Vec<Row> = Vec::new();
-        let mut count: u64 = 0;
-        let mut seen: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
-        let mut conflict = ConflictState::default();
-
         match self.op {
-            ModifyOp::Merge => {}
+            ModifyOp::Merge => Err(PgError::internal("MERGE runs as a whole")),
             ModifyOp::Insert => {
                 let spec = self
                     .insert
                     .as_ref()
                     .ok_or_else(|| PgError::internal("INSERT ModifyTable without an insert spec"))?;
-                for input_row in &input_rows {
-                    ex.tick(&mut ticks)?;
                     if let Some(inserted) =
-                        dml_insert::insert_input_row(ex, &td, spec, input_row, &mut conflict)?
+                        dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
                     {
-                        count += 1;
+                        p.count += 1;
+                        if inserted.old.is_some() {
+                            // Another part of the statement must not write the updated row again.
+                            ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
+                        }
                         if want_returning {
                             let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
                             let mut r = returning_input(inserted.row, input_row, extra_from);
                             r.push(Datum::Oid(inserted.table));
                             if self.returning_versions {
                                 let old = inserted.old.as_deref().map(|row| (row, inserted.table));
-                                push_version(&mut r, old, td.ncols());
-                                push_version(&mut r, Some((&image, inserted.table)), td.ncols());
+                                push_version(&mut r, old, p.td.ncols());
+                                push_version(&mut r, Some((&image, inserted.table)), p.td.ncols());
                             }
-                            kept.push(r);
+                            return Ok(Some(r));
                         }
                     }
-                }
+                Ok(None)
             }
             ModifyOp::Update => {
                 let spec = self
                     .update
                     .as_ref()
                     .ok_or_else(|| PgError::internal("UPDATE ModifyTable without an update spec"))?;
-                for input_row in &input_rows {
-                    ex.tick(&mut ticks)?;
                     let (member, rowid) = match crate::dml_inherit::row_identity(input_row, self.rowid_slot, oid)? {
                         Some(id) => id,
-                        None => continue,
+                        None => return Ok(None),
                     };
                     // First match wins: a target row matched by several input rows is updated once.
-                    if !seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
-                        continue;
+                    if !p.seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                        return Ok(None);
                     }
                     let updated = if member == oid {
-                        dml_update::update_one(ex, &td, &self.target, spec, &self.policy, input_row, rowid)?
+                        dml_update::update_one(ex, &p.td, &self.target, spec, &self.policy, input_row, rowid)?
                             .map(|(old, new)| (oid, old, oid, new))
                     } else {
-                        crate::dml_inherit::update_member(ex, &td, &self.target, spec, input_row, member, rowid)?
+                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid)?
                     };
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
-                        count += 1;
+                        p.count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
                             let mut r = returning_input(new_row, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
                             if self.returning_versions {
-                                push_version(&mut r, Some((&old_row, was_in)), td.ncols());
-                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
+                                push_version(&mut r, Some((&old_row, was_in)), p.td.ncols());
+                                push_version(&mut r, Some((&image, stored_in)), p.td.ncols());
                             }
-                            kept.push(r);
+                            return Ok(Some(r));
                         }
                     }
-                }
+                Ok(None)
             }
             ModifyOp::Delete => {
-                for input_row in &input_rows {
-                    ex.tick(&mut ticks)?;
                     let (member, rowid) = match crate::dml_inherit::row_identity(input_row, self.rowid_slot, oid)? {
                         Some(id) => id,
-                        None => continue,
+                        None => return Ok(None),
                     };
-                    if !seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
-                        continue;
+                    if !p.seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                        return Ok(None);
                     }
                     let deleted = if member == oid {
-                        dml_delete::delete_one(ex, &td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
+                        dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
                     } else {
-                        crate::dml_inherit::delete_member(ex, &td, member, rowid)?
+                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid)?
                     };
                     if let Some((stored_in, deleted)) = deleted {
-                        count += 1;
+                        p.count += 1;
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
                             let mut r = returning_input(deleted, input_row, extra_from);
                             r.push(Datum::Oid(stored_in));
                             if self.returning_versions {
-                                push_version(&mut r, Some((&image, stored_in)), td.ncols());
-                                push_version(&mut r, None, td.ncols());
+                                push_version(&mut r, Some((&image, stored_in)), p.td.ncols());
+                                push_version(&mut r, None, p.td.ncols());
                             }
-                            kept.push(r);
+                            return Ok(Some(r));
                         }
                     }
-                }
+                Ok(None)
             }
         }
+    }
 
-        if self.op == ModifyOp::Merge {
-            let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
-            count = run_merge(ex, &td, &self.target, spec, &self.policy, self.rowid_slot, &input_rows, want_returning, &mut kept, &mut ticks)?;
+    fn finish(&mut self, ex: &mut Executor, p: &Progress) -> Result<()> {
+        for (event, updated) in p.events.iter().rev() {
+            crate::triggers::queue_after_statement(ex.cx, self.target.table.oid, *event, updated)?;
         }
+        self.affected = p.count;
+        Ok(())
+    }
 
-        for (event, updated) in events.iter().rev() {
-            crate::triggers::queue_after_statement(ex.cx, oid, *event, updated)?;
+    /// Apply input rows: all of them, or when streaming up to the next RETURNING row.
+    fn advance(&mut self, ex: &mut Executor) -> Result<()> {
+        if !self.started {
+            self.started = true;
+            self.start(ex)?;
         }
-
-        for row in &kept {
-            ex.tick(&mut ticks)?;
-            let out = eval::eval_exprs(ex, &self.returning, row)?;
-            self.queue.push_back(out);
+        let Some(mut p) = self.progress.take() else { return Ok(()) };
+        while !(self.streaming && !self.queue.is_empty()) {
+            let Some(input_row) = p.input_rows.next() else {
+                return self.finish(ex, &p);
+            };
+            ex.tick(&mut p.ticks)?;
+            if let Some(row) = self.apply(ex, &mut p, &input_row)? {
+                let out = eval::eval_exprs(ex, &self.returning, &row)?;
+                self.queue.push_back(out);
+            }
         }
-        self.affected = count;
+        self.progress = Some(p);
         Ok(())
     }
 }
@@ -396,14 +450,13 @@ impl ModifyTableOp {
 
 impl RowSource for ModifyTableOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if !self.started {
-            self.started = true;
+        if !self.started || (self.queue.is_empty() && self.progress.is_some()) {
             let pushed = !self.target.wco.is_empty();
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             }
             ex.cx.stmt.written.push((self.target.table.oid, self.written_columns()));
-            let result = self.run(ex);
+            let result = self.advance(ex);
             ex.cx.stmt.written.pop();
             if pushed {
                 ex.cx.stmt.wco.pop();
@@ -411,6 +464,10 @@ impl RowSource for ModifyTableOp {
             result?;
         }
         Ok(self.queue.pop_front())
+    }
+
+    fn stream_rows(&mut self) {
+        self.streaming = true;
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -586,35 +643,35 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
             }
             NodeKind::SeqScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = Vec::new();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::BitmapHeapScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.recheck.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
             NodeKind::IndexScan(s) => {
                 if !s.with_rowid {
-                    return Ok(EpqPolicy { quals: None });
+                    return Ok(EpqPolicy { quals: None, merge: false });
                 }
                 let mut quals: Vec<BoundExpr> = s.index_cond.clone();
                 if let Some(q) = &s.filter {
                     quals.push(q.clone());
                 }
-                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)) });
+                return Ok(EpqPolicy { quals: Some(finish_quals(quals, &filters)), merge: false });
             }
-            _ => return Ok(EpqPolicy { quals: None }),
+            _ => return Ok(EpqPolicy { quals: None, merge: false }),
         }
     }
 }

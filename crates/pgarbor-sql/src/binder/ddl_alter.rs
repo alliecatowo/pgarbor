@@ -1031,9 +1031,14 @@ fn cmd_alter_column_type(
     let (using_bound, plain): (Option<BoundExpr>, bool) = match using {
         None => (None, true),
         Some(e) => {
+            if b.env.snapshot().inheritance_tree(ev.oid).len() > 1 {
+                b.scratch.insert(super::scope::INHERITED_USING, String::new());
+            }
             let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
                 bind_expr(b, e, transform_ctx())
-            })?;
+            });
+            b.scratch.remove(super::scope::INHERITED_USING);
+            let bound = bound?;
             let plain = matches!(&bound.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == attnum);
             (Some(bound), plain)
         }
@@ -1085,25 +1090,23 @@ fn cmd_alter_column_type(
     };
     let needs_rewrite = rewrite_needed(old_ty, new_ty, binary, plain);
 
-    // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`).
-    let new_default: Option<Option<StoredExpr>> = if ev.cols[idx].has_default && old_ty != new_ty {
-        let stored = match b
-            .env
-            .snapshot()
-            .relation(ev.oid)
-            .and_then(|r| r.columns.get(idx))
-            .and_then(|c| c.default.as_ref())
-        {
-            Some(d) => Some(d.expr.clone()),
-            None => None,
-        };
-        match stored {
-            None => None,
-            Some(stored) => Some(Some(rebind_alter_column_default(b, &stored, ev.oid, col, new_ty)?)),
+    // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`), in the
+    // table and in every inheritor: an inheritor may have a default of its own.
+    let mut new_default: Option<Option<StoredExpr>> = None;
+    let mut inheritor_defaults: Vec<(Oid, StoredExpr)> = Vec::new();
+    if old_ty != new_ty {
+        let snap = b.env.snapshot().clone();
+        let own = snap.relation(ev.oid).and_then(|r| r.columns.get(idx)).and_then(|c| c.default.as_ref());
+        if let Some(d) = own.filter(|_| ev.cols[idx].has_default) {
+            new_default = Some(Some(retyped_default(b, &d.expr, ev.oid, col, new_ty)?));
         }
-    } else {
-        None
-    };
+        for child in snap.inheritance_tree(ev.oid).into_iter().skip(1) {
+            let default = snap.relation(child).and_then(|r| r.column_by_name(col)).and_then(|c| c.default.as_ref());
+            if let Some(d) = default {
+                inheritor_defaults.push((child, retyped_default(b, &d.expr, child, col, new_ty)?));
+            }
+        }
+    }
 
     out.push(AlterTableCmd::AlterColumnType {
         column: col.to_string(),
@@ -1112,26 +1115,24 @@ fn cmd_alter_column_type(
         new_ndims: rt.ndims,
         using: Some(coerced),
         new_default,
+        inheritor_defaults,
         needs_rewrite,
     });
     Ok(new_ty)
 }
 
-/// Rebind a relation's own default when ALTER COLUMN TYPE changes the column type.
-pub fn rebind_alter_column_default(
-    b: &mut Binder, stored: &StoredExpr, relation: Oid, column: &str, new_ty: TypeId,
-) -> Result<StoredExpr> {
-    let bound_default = bind_stored_expr(b, stored, relation, ExprCtx::column_default())?;
-    let darg = BoundArg::new(bound_default, None);
-    match try_coerce(b, &darg, new_ty, CastContext::Assignment, CoercionForm::Implicit)? {
-        Some(expr) => store_expr(b, &expr, Some(relation), &no_names),
+/// The stored default `stored` of `table`, coerced to the new type of its column.
+fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, new_ty: TypeId) -> Result<StoredExpr> {
+    let bound = bind_stored_expr(b, stored, table, ExprCtx::column_default())?;
+    let arg = BoundArg::new(bound, None);
+    match try_coerce(b, &arg, new_ty, CastContext::Assignment, CoercionForm::Implicit)? {
+        Some(e) => store_expr(b, &e, Some(table), &no_names),
         None => Err(PgError::new(
             SqlState::DATATYPE_MISMATCH,
-            format!("default for column \"{column}\" cannot be cast automatically to type {}", b.type_name(new_ty)),
+            format!("default for column \"{col}\" cannot be cast automatically to type {}", b.type_name(new_ty)),
         )),
     }
 }
-
 
 /// Whether the ALTER TYPE rewrites the table (PG `ATColumnChangeRequiresRewrite`, simplified).
 /// `plain`: no USING, or USING is the bare column itself.
@@ -1660,7 +1661,8 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     let mut ev = Evolving::load(b.env, oid, &qn.name);
     // PG prepares the actions in the order written. A type change looks up its column and type
     // before the typed tables are checked; a drop or an addition does not.
-    if !b.env.snapshot().typed_tables_of(oid).is_empty() {
+    let typed_tables = b.env.snapshot().typed_tables_of(oid);
+    if !typed_tables.is_empty() {
         for action in actions {
             if let AttributeChange::AlterType { name, data_type, .. } = &action.kind {
                 let column = b.ident(name);
@@ -1692,14 +1694,28 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
             None => None,
         };
         retypes.push(AlterTableCmd::AlterColumnType {
-            column,
+            column: column.clone(),
             new_type: rt.id,
             new_collation,
             new_ndims: rt.ndims,
             using: None,
             new_default: None,
+            inheritor_defaults: Vec::new(),
             needs_rewrite: false,
         });
+        // A typed table converts its rows and default like ALTER TABLE does.
+        for &table in &typed_tables {
+            let typed = Evolving::load(b.env, table, b.env.snapshot().relation(table).map_or("", |r| r.name.as_str()));
+            let Some(idx) = typed.find(&column) else { continue };
+            let mut own = Vec::new();
+            cmd_alter_column_type(b, &typed, idx, &column, data_type, None, &mut own)?;
+            for mut cmd in own {
+                if let AlterTableCmd::AlterColumnType { new_collation: collation, .. } = &mut cmd {
+                    *collation = new_collation;
+                }
+                retypes.push(AlterTableCmd::OnTypedTable { table, cmd: Box::new(cmd) });
+            }
+        }
     }
 
     let mut cmds: Vec<AlterTableCmd> = Vec::new();

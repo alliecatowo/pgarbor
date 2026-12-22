@@ -7,6 +7,7 @@
 //! A WHEN condition is stored as text over two rows named `old` and `new`, and bound again as a
 //! [`TableExpr`](super::scope::ScopeKind::TableExpr) scope with `old` as range entry 1 and `new` as 2.
 use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+use pgarbor_catalog::ddl::ext_spec::{ExtDdl, ExtObjRef, QName};
 use pgarbor_catalog::ddl::trigger::{trigger_missing, TriggerSpec};
 use pgarbor_catalog::model::{acl_mode, RelKind, Relation, Trigger, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::snapshot::ClassRef;
@@ -41,18 +42,15 @@ pub fn bind_trigger_statement(b: &mut Binder, stmt: &TriggerStmt) -> Result<Boun
             let relation = relation_for_rename(b, table)?;
             TriggerCommand::Rename { relation, name: b.ident(name), new_name: b.ident(new_name) }
         }
-        TriggerStmt::DependsOnExtension { name, table, extension, .. } => {
+        TriggerStmt::DependsOnExtension { name, table, extension, remove } => {
             let relation = found(b, table)?;
             existing_trigger(b, relation, name)?;
             require_relation_owner(b, relation)?;
+            let q = b.qual(table)?;
+            let object = ExtObjRef::Trigger { name: b.ident(name), table: QName { schema: q.schema, name: q.name } };
             let extension = b.ident(extension);
-            if b.env.extension_oid(&extension).is_none() {
-                return Err(PgError::new(
-                    SqlState::UNDEFINED_OBJECT,
-                    format!("extension \"{extension}\" does not exist"),
-                ));
-            }
-            return Err(PgError::unimplemented("SQL-04", "ALTER TRIGGER ... DEPENDS ON EXTENSION"));
+            let ddl = ExtDdl::DependsOnExtension { object, no: *remove, extension, tag: "ALTER TRIGGER" };
+            return Ok(BoundStatement::Ext(Box::new(ddl)));
         }
         TriggerStmt::Drop { if_exists, name, table, cascade } => {
             let Some(relation) = named_relation(b, table, *if_exists)? else {

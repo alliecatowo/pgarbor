@@ -144,9 +144,7 @@ use crate::binder::stored::record_casts;
 use crate::ir::{XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
-    LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
-InsertSource,
-TargetEntry,
+    LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
 
 #[path = "dml.rs"]
@@ -957,22 +955,9 @@ impl<'e> Printer<'e> {
     /// The view `query` is the expansion of: a view owns every output column of its expansion
     /// (`from::expand_view`), while no range entry of its own definition can show the same view.
     fn expanded_view(&self, query: &BoundQuery) -> Option<&'e pgarbor_catalog::model::Relation> {
-        let owner = |columns: &[crate::ir::OutputColumn]| {
-            let first = columns.first()?.origin.as_ref()?.table;
-            columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
-        };
-        let view = owner(&query.output)?;
+        let view = expansion_owner(query)?;
         let env: &'e pgarbor_catalog::CatalogEnv = self.env;
         let relation = env.snapshot().relation(view).filter(|r| r.view.is_some() && r.kind == pgarbor_catalog::model::RelKind::View)?;
-        if let crate::ir::QueryBody::Select(sel) = &query.body {
-            let inner = sel.range_table.iter().any(|e| match &e.kind {
-                RangeKind::Subquery { query } => owner(&query.output) == Some(view),
-                _ => false,
-            });
-            if inner {
-                return None;
-            }
-        }
         Some(relation)
     }
 
@@ -995,11 +980,11 @@ impl<'e> Printer<'e> {
             .get(i)
             .cloned()
             .ok_or_else(|| PgError::internal("FROM item has no range table name"))?;
-        // `JSON_TABLE` and `XMLTABLE` are implicitly lateral; PG prints the keyword only when they
-        // read an earlier item.
-        let uncorrelated_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
-            if funcs.first().is_some_and(|f| table_syntax(&f.expr).is_some() && !reads_columns(&f.expr)));
-        if entry.lateral && !uncorrelated_table {
+        // Function scans, `JSON_TABLE` and `XMLTABLE` among them, are implicitly lateral; PG prints the
+        // keyword only when one reads an earlier item.
+        let uncorrelated_function = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if !funcs.iter().any(|f| reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_function {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
@@ -1612,12 +1597,17 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 /// Accumulates dependency addresses in first-occurrence order without duplicates.
 struct DepCollector<'a> {
     env: &'a pgarbor_catalog::CatalogEnv,
+    /// Views expanded while the query was bound. A reference to one depends on the view, not on
+    /// what its definition reads.
+    views: Vec<Oid>,
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
     /// The relation of the expression a sub-select sits in ([`sublink_dependencies`]).
     outer_table: Option<Oid>,
+    /// The references are recorded for a stored object, which cannot name a transition table.
+    stored: bool,
 }
 
 impl DepCollector<'_> {
@@ -1634,62 +1624,74 @@ impl DepCollector<'_> {
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
 pub fn query_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
-    Ok(collect_references(env, q)?.out)
+    Ok(collect_references(env, q, &[])?.out)
 }
 
-/// [`query_dependencies`] of a query or a data-changing statement; nothing for other statements.
+/// [`query_dependencies`] of a view definition; `views` are the views expanded while binding it.
+pub fn view_dependencies(
+    env: &pgarbor_catalog::CatalogEnv,
+    q: &BoundQuery,
+    views: &[Oid],
+) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(env, q, views)?.out)
+}
+
+/// The view (or relation) owning every output column of `query`, unless one of its own range entries
+/// shows the same one: the mark `from::expand_view` leaves on an expansion.
+fn expansion_owner(query: &BoundQuery) -> Option<Oid> {
+    let owner = |columns: &[crate::ir::OutputColumn]| {
+        let first = columns.first()?.origin.as_ref()?.table;
+        columns.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
+    };
+    let view = owner(&query.output)?;
+    if let crate::ir::QueryBody::Select(sel) = &query.body {
+        let inner = sel.range_table.iter().any(|e| match &e.kind {
+            RangeKind::Subquery { query } => owner(&query.output) == Some(view),
+            _ => false,
+        });
+        if inner {
+            return None;
+        }
+    }
+    Some(view)
+}
+
+/// What a statement kept by a session depends on (PG `extract_query_dependencies`): the references of a
+/// query or a data change, the relation it writes and the table behind a transition table. Nothing
+/// for other statements.
 pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundStatement) -> Result<Vec<ObjAddr>> {
-    let mut sel = BoundSelect::empty();
-    let target = |expr: &BoundExpr| TargetEntry { expr: expr.clone(), name: String::new(), junk: false, origin: None };
-    let mut out = Vec::new();
+    let mut d = DepCollector {
+        env,
+        views: Vec::new(),
+        outer_table: None,
+        out: Vec::new(),
+        seen: HashSet::new(),
+        casts: Vec::new(),
+        stored: false,
+    };
     let written = match stmt {
-        BoundStatement::Query(q) => return query_dependencies(env, q),
-        BoundStatement::Insert(i) => {
-            sel.range_table = i.range_table.clone();
-            match &i.source {
-                InsertSource::Values(values) => sel.target_list.extend(values.iter().flatten().map(target)),
-                InsertSource::Query(q) => out = query_dependencies(env, q)?,
-                InsertSource::DefaultValues => {}
-            }
-            sel.target_list.extend(i.returning.iter().map(|t| target(&t.expr)));
-            i.target.oid
+        BoundStatement::Query(_) => None,
+        BoundStatement::Insert(i) => Some(i.target.oid),
+        BoundStatement::Update(u) => Some(u.target.oid),
+        BoundStatement::Delete(x) => Some(x.target.oid),
+        BoundStatement::Merge(m) => Some(m.target.oid),
+        BoundStatement::CreateTableAs(c) => {
+            collect_query(&c.query, &mut Vec::new(), &mut d)?;
+            return Ok(d.out);
         }
-        BoundStatement::Update(u) => {
-            sel.range_table = u.range_table.clone();
-            sel.from = u.from.clone();
-            sel.where_ = u.where_.clone();
-            sel.target_list.extend(u.assignments.iter().map(|a| target(&a.value)));
-            sel.target_list.extend(u.returning.iter().map(|t| target(&t.expr)));
-            u.target.oid
-        }
-        BoundStatement::Delete(d) => {
-            sel.range_table = d.range_table.clone();
-            sel.from = d.using.clone();
-            sel.where_ = d.where_.clone();
-            sel.target_list.extend(d.returning.iter().map(|t| target(&t.expr)));
-            d.target.oid
-        }
-        _ => return Ok(out),
+        _ => return Ok(d.out),
     };
-    out.push(ObjAddr::relation(written));
-    let query = BoundQuery {
-        ctes: Vec::new(),
-        body: QueryBody::Select(Box::new(sel)),
-        output: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_with_ties: false,
-        locking: Vec::new(),
-    };
-    out.extend(query_dependencies(env, &query)?);
-    Ok(out)
+    if let Some(oid) = written {
+        d.add(ObjAddr::relation(oid));
+    }
+    dml::collect_statement(stmt, &mut Vec::new(), &mut d)?;
+    Ok(d.out)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).
 pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
     let mut out = Vec::new();
-    for plan in &collect_references(env, q)?.casts {
+    for plan in &collect_references(env, q, &[])?.casts {
         record_casts(env, plan, &mut out);
     }
     Ok(out)
@@ -1707,6 +1709,8 @@ pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oi
         oids::REGPROC | oids::REGPROCEDURE if env.snapshot().function(value).is_some() => ObjClass::Proc,
         oids::REGOPER | oids::REGOPERATOR if env.operator_info(value).is_some() => ObjClass::Operator,
         oids::REGCOLLATION if env.collation_info(value).is_some() => ObjClass::Collation,
+        oids::REGCONFIG if env.ts_config_by_oid(value).is_some() => ObjClass::TsConfig,
+        oids::REGDICTIONARY if env.ts_dict_by_oid(value).is_some() => ObjClass::TsDictionary,
         _ => return None,
     };
     Some(ObjAddr::new(class, value))
@@ -1721,18 +1725,26 @@ pub(crate) fn sublink_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQ
         seen: HashSet::new(),
         casts: Vec::new(),
         outer_table: table,
+        views: Vec::new(),
+        stored: true,
     };
     collect_query(q, &mut vec![&[]], &mut d)?;
     Ok(d.out)
 }
 
-fn collect_references<'a>(env: &'a pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<DepCollector<'a>> {
+fn collect_references<'a>(
+    env: &'a pgarbor_catalog::CatalogEnv,
+    q: &BoundQuery,
+    views: &[Oid],
+) -> Result<DepCollector<'a>> {
     let mut d = DepCollector {
         env,
+        views: views.to_vec(),
         outer_table: None,
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        stored: true,
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
@@ -1803,7 +1815,13 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             Ok(())
         }
-        RangeKind::Subquery { query } => collect_query(query, stack, d),
+        RangeKind::Subquery { query } => match expansion_owner(query).filter(|v| d.views.contains(v)) {
+            Some(view) => {
+                d.add(ObjAddr::new(ObjClass::Relation, view));
+                Ok(())
+            }
+            None => collect_query(query, stack, d),
+        },
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
@@ -1928,6 +1946,11 @@ fn collect_expr<'q>(
             ExprKind::Op(o) => {
                 if o.op.op >= FIRST_NORMAL_OBJECT_ID {
                     d.add(ObjAddr::new(ObjClass::Operator, o.op.op));
+                }
+            }
+            ExprKind::FieldSelect(f) => {
+                if let Some(dep) = crate::binder::expr_misc::field_dependency(d.env, f.arg.ty.oid, f.field) {
+                    d.add(dep);
                 }
             }
             ExprKind::SubLink(sl) => {
@@ -2132,6 +2155,8 @@ mod tests {
                 strict: false,
                 is_cast_call: false,
                 sql_extract: false,
+                sql_normalize: false,
+                input_collation: 0,
                 packed_arg: false,
             })),
             TypeId::TEXT,

@@ -98,7 +98,7 @@ impl VirtualRelation for PgProc {
             if name.map_or(false, |n| f.name != n) || nsp.map_or(false, |n| f.namespace != n) {
                 continue;
             }
-            rows.push(user_proc_row(schema, f, snap)?);
+            rows.push(user_proc_row(schema, f)?);
         }
         Ok(rows)
     }
@@ -370,7 +370,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
 }
 
 /// One `pg_proc` row for a user-defined function (module docs, `pg_proc`).
-fn user_proc_row(schema: &'static SystemRel, f: &Function, snap: &CatalogSnapshot) -> Result<Row> {
+fn user_proc_row(schema: &'static SystemRel, f: &Function) -> Result<Row> {
     let in_types = f.in_arg_types();
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
     let modes: Vec<u8> = f.args.iter().map(|a| a.mode.as_char()).collect();

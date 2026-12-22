@@ -61,6 +61,9 @@ pub trait RowSource {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>>;
     /// Restart for a new pass with parameter vector `params` (module docs).
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()>;
+    /// Called once on the body of a data-modifying CTE, before its first row: a `ModifyTable` then
+    /// changes one row per `next` (PG pulls it that way). Wrappers pass it on.
+    fn stream_rows(&mut self) {}
     /// Rows affected, for `ModifyTable` operators only (command tag counts). `None` otherwise.
     fn affected_rows(&self) -> Option<u64> {
         None
@@ -287,6 +290,10 @@ impl Instrumented {
 }
 
 impl RowSource for Instrumented {
+    fn stream_rows(&mut self) {
+        self.inner.stream_rows();
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let t0 = pgarbor_common::time::Instant::now();
         let r = self.inner.next(ex)?;
@@ -374,11 +381,15 @@ impl PlanStream {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);
+        // Taken before the fetch drops the finished stream's view.
+        let view = self.view.clone();
         let mut out = self.fetch_from_view(cx, max_rows);
         if (self.done || self.ran) && out.is_ok() {
+            let outer_view = std::mem::replace(&mut cx.stmt.trigger_view, view);
             if let Err(e) = crate::after::finish_query(cx) {
                 out = Err(e);
             }
+            cx.stmt.trigger_view = outer_view;
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
         std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);

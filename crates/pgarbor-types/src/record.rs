@@ -734,7 +734,10 @@ fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u
         let unhashable = || {
             PgError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                format!("could not identify a hash function for type {}[]", names::display_name(ctx.env, a.elem)),
+                crate::array::funcs::missing_hash_function(
+                    &format!("{}[]", names::display_name(ctx.env, a.elem)),
+                    seed.is_some(),
+                ),
             )
         };
         if a.elem == oids::RECORD {
@@ -774,7 +777,7 @@ fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u
         (oids::UUID, Datum::Uuid(u)) => hash_bytes_s(&u[..], seed),
         (_, _) if crate::array::funcs::lacks_hash_opclass(oid) => Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
-            format!("could not identify a hash function for type {}", names::display_name(ctx.env, oid)),
+            crate::array::funcs::missing_hash_function(&names::display_name(ctx.env, oid), seed.is_some()),
         )),
         _ => Err(PgError::unimplemented(
             "TYP-40",
@@ -795,7 +798,7 @@ fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &[Datum], seed: Option<u64
                 None if v.is_null() => {
                     return Err(PgError::new(
                         SqlState::UNDEFINED_FUNCTION,
-                        "could not identify a hash function for type unknown",
+                        crate::array::funcs::missing_hash_function("unknown", seed.is_some()),
                     ))
                 }
                 None => {

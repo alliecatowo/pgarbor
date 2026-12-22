@@ -6,7 +6,7 @@
 //! that listing so `pg_event_trigger_dropped_objects()` and `pg_event_trigger_ddl_commands()` can
 //! return it (`listing_rows`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use pgarbor_catalog::ddl::event_trigger::tag_fires_event_triggers;
 use pgarbor_catalog::ddl::ext_spec::{ExtDdl, ExtObjRef};
@@ -23,7 +23,7 @@ use crate::context::ExecContext;
 use crate::result::ExecResult;
 
 /// The set-returning event trigger helpers (PG `pg_event_trigger_dropped_objects`, `pg_event_trigger_ddl_commands`).
-pub(crate) const LISTING_FNS: &[&str] = &["pg_event_trigger_dropped_objects", "pg_event_trigger_ddl_commands"];
+pub(crate) const LISTING_FNS: &[&str] = pgarbor_types::func::EVENT_TRIGGER_LISTING_PROCS;
 
 /// SQLSTATE `event_trigger_protocol_violated` (39P03), used by PG for misplaced listing calls.
 const PROTOCOL_VIOLATED: SqlState = SqlState(*b"39P03");
@@ -53,20 +53,25 @@ struct Listing {
 /// A command running under event triggers: its tag and the listing gathered so far.
 struct Frame {
     tag: String,
+    /// Whether the command itself dropped something (nested commands have their own frame).
+    dropped_any: bool,
     listing: Listing,
 }
 
 thread_local! {
-    /// Commands that dropped something so far on this thread; `sql_drop` fires when it advances.
-    static DROPS: Cell<u64> = const { Cell::new(0) };
     /// The innermost command running under event triggers (its tag feeds `table_rewrite`).
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
     /// The event being fired, and its listing, for the listing functions.
     static FIRING: RefCell<Option<(String, Listing)>> = const { RefCell::new(None) };
 }
 
+/// The running command dropped something, so `sql_drop` fires after it.
 pub(crate) fn note_drop() {
-    DROPS.with(|d| d.set(d.get().wrapping_add(1)));
+    FRAME.with(|f| {
+        if let Some(frame) = f.borrow_mut().as_mut() {
+            frame.dropped_any = true;
+        }
+    });
 }
 
 /// Roles, databases, tablespaces and event triggers themselves never fire event triggers.
@@ -139,9 +144,14 @@ fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident:
 
 /// The identity of `addr` as a listing reports it, and whether it is the session's temporary object.
 /// PG names the session's temporary schema by its `pg_temp` alias in `schema_name`.
-fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<(ObjectIdentity, bool)>> {
+fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Result<Option<(ObjectIdentity, bool)>> {
     let Some(mut ident) = object_identity(env, addr)? else { return Ok(None) };
-    let temporary = dropped_object_is_temporary(env, addr, &ident);
+    // PG `EventTriggerSQLDropAddObject`: a dropped trigger, policy or column default reports the schema
+    // of its table, which leads its address names.
+    if dropped && matches!(addr.class, ObjClass::Trigger | ObjClass::Policy | ObjClass::AttrDefault) {
+        ident.schema = ident.names.first().cloned();
+    }
+    let temporary = ident.schema.as_deref() == Some("pg_temp") || dropped_object_is_temporary(env, addr, &ident);
     if temporary && ident.schema.is_some() {
         ident.schema = Some("pg_temp".to_string());
     }
@@ -158,7 +168,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     let mut dropped = Vec::new();
     for addr in &outcome.dropped {
         // Objects without a PG identity in this catalog are not listed.
-        if let Some((ident, temporary)) = listed_identity(before, addr)? {
+        if let Some((ident, temporary)) = listed_identity(before, addr, true)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
             dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
@@ -166,7 +176,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     }
     let mut created = Vec::new();
     for addr in outcome.created.iter().filter(|a| is_command(a)) {
-        if let Some((ident, _)) = listed_identity(after, addr)? {
+        if let Some((ident, _)) = listed_identity(after, addr, false)? {
             created.push((*addr, ident));
         }
     }
@@ -241,14 +251,16 @@ pub(crate) fn around(
     }
     let Some(tag) = event_tag(stmt) else { return command(cx) };
     fire(cx, "ddl_command_start", &tag, Listing::default())?;
-    let drops = DROPS.with(Cell::get);
-    let outer = FRAME.with(|f| f.replace(Some(Frame { tag: tag.clone(), listing: Listing::default() })));
+    let frame = Frame { tag: tag.clone(), dropped_any: false, listing: Listing::default() };
+    let outer = FRAME.with(|f| f.replace(Some(frame)));
     let result = command(cx);
-    let listing = FRAME.with(|f| f.replace(outer)).map_or_else(Listing::default, |frame| frame.listing);
+    let (dropped_any, listing) = FRAME
+        .with(|f| f.replace(outer))
+        .map_or_else(|| (false, Listing::default()), |frame| (frame.dropped_any, frame.listing));
     let result = result?;
     let commands_unsupported = !commands_listable(&tag, listing.commands.is_empty());
     let Listing { commands, dropped, .. } = listing;
-    if DROPS.with(Cell::get) != drops {
+    if dropped_any {
         fire(cx, "sql_drop", &tag, Listing { dropped, ..Listing::default() })?;
     }
     fire(cx, "ddl_command_end", &tag, Listing { commands, commands_unsupported, dropped: Vec::new() })?;
@@ -375,7 +387,7 @@ mod tests {
             let addr = ObjectAddress::relation(oid);
             let ident = object_identity(&env, &addr)?.expect("identity");
             assert_eq!(dropped_object_is_temporary(&env, &addr, &ident), expected);
-            let (listed, temporary) = listed_identity(&env, &addr)?.expect("identity");
+            let (listed, temporary) = listed_identity(&env, &addr, true)?.expect("identity");
             assert_eq!(temporary, expected);
             let (schema, qualified) =
                 if expected { ("pg_temp", "pg_temp.temporary") } else { ("pg_template", "pg_template.ordinary") };

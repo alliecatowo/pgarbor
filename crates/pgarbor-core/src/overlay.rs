@@ -37,9 +37,16 @@ pub struct UndoRecord {
     pub prev: Option<Option<Vec<u8>>>,
 }
 
-/// Previous overlay entry of every key written since a [`ReadView`] was opened (same encoding as
-/// [`UndoRecord::prev`]).
-type BeforeImages = BTreeMap<Vec<u8>, Option<Option<Vec<u8>>>>;
+/// What a [`ReadView`] remembers about one key written since it was opened.
+#[derive(Clone, Debug, Default)]
+struct Before {
+    /// Previous overlay entry (same encoding as [`UndoRecord::prev`]).
+    entry: Option<Option<Vec<u8>>>,
+    /// Writes since the view was opened that have not been rolled back.
+    writes: u64,
+}
+
+type BeforeImages = BTreeMap<Vec<u8>, Before>;
 
 /// The overlay as it was when the view was opened: a statement's snapshot of its own transaction's
 /// writes (PostgreSQL's command id). The overlay holds views weakly, so dropping the last clone
@@ -51,6 +58,12 @@ impl ReadView {
     fn before(&self) -> MutexGuard<'_, BeforeImages> {
         // A panic while the lock is held cannot leave the map half updated.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the transaction wrote `key` after this view was opened, rolled-back writes aside. A
+    /// write counts even when it stored the value the key already had.
+    pub fn written(&self, key: &[u8]) -> bool {
+        self.before().get(key).is_some_and(|b| b.writes > 0)
     }
 }
 
@@ -102,12 +115,18 @@ impl Overlay {
         view
     }
 
-    /// Remember the current entry of `key` in every open view, before it is overwritten.
-    fn preserve(&mut self, key: &[u8]) {
+    /// Remember the current entry of `key` in every open view, before it is overwritten by a new
+    /// write or, for `undo`, by the rollback of its last one.
+    fn preserve(&mut self, key: &[u8], undo: bool) {
         let map = &self.map;
         self.views.retain(|weak| {
             let Some(view) = weak.upgrade().map(ReadView) else { return false };
-            view.before().entry(key.to_vec()).or_insert_with(|| map.get(key).cloned());
+            let mut images = view.before();
+            let before = images
+                .entry(key.to_vec())
+                .or_insert_with(|| Before { entry: map.get(key).cloned(), writes: 0 });
+            // Undoing a write older than the view leaves nothing to take back.
+            before.writes = if undo { before.writes.saturating_sub(1) } else { before.writes + 1 };
             true
         });
     }
@@ -141,7 +160,7 @@ impl Overlay {
                 _ => None,
             };
             let current = over.next_if(|(k, _)| **k == key).map(|(_, v)| v);
-            let previous = old.next_if(|(k, _)| **k == key).map(|(_, v)| v);
+            let previous = old.next_if(|(k, _)| **k == key).map(|(_, v)| &v.entry);
             let value = match (previous, current) {
                 (Some(Some(entry)), _) => entry.clone(),
                 (Some(None), _) | (None, None) => stored,
@@ -157,7 +176,7 @@ impl Overlay {
     /// The entry of `key` as `view` saw it; same encoding as [`Overlay::get`].
     pub fn view_get(&self, view: &ReadView, key: &[u8]) -> Option<Option<Vec<u8>>> {
         match view.before().get(key) {
-            Some(entry) => entry.clone(),
+            Some(before) => before.entry.clone(),
             None => self.map.get(key).cloned(),
         }
     }
@@ -185,7 +204,7 @@ impl Overlay {
 
     /// Insert/replace (`Some(value)` entry), logging the previous entry when `logging`; keep `bytes`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.preserve(key);
+        self.preserve(key, false);
         let prev = self.write_entry(key, Some(value.to_vec()));
         if self.logging {
             self.undo.push(UndoRecord { key: key.to_vec(), prev });
@@ -196,7 +215,7 @@ impl Overlay {
     /// Record a tombstone (`None` entry), logging as `put`. Always records the tombstone, even if
     /// the key is not in the snapshot (applying a delete of an absent key is harmless).
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.preserve(key);
+        self.preserve(key, false);
         let prev = self.write_entry(key, None);
         if self.logging {
             self.undo.push(UndoRecord { key: key.to_vec(), prev });
@@ -223,7 +242,7 @@ impl Overlay {
         }
         while self.undo.len() > mark {
             let Some(rec) = self.undo.pop() else { break };
-            self.preserve(&rec.key);
+            self.preserve(&rec.key, true);
             match rec.prev {
                 None => self.remove_entry(&rec.key),
                 Some(prev) => {
@@ -271,7 +290,7 @@ impl Overlay {
         if !self.views.is_empty() {
             let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
             for key in keys {
-                self.preserve(&key);
+                self.preserve(&key, true);
             }
         }
         self.map.clear();
@@ -624,6 +643,26 @@ mod tests {
         let view = o.open_view();
         o.put_unlogged(b"seq", b"2").unwrap();
         assert_eq!(o.view_get(&view, b"seq"), Some(Some(b"2".to_vec())));
+    }
+
+    #[test]
+    fn views_know_which_keys_were_written_and_not_rolled_back() {
+        let mut o = Overlay::new();
+        o.set_logging(true).unwrap();
+        o.put(b"old", b"1").unwrap();
+        let view = o.open_view();
+        assert!(!view.written(b"old"));
+        let mark = o.mark();
+        o.put(b"old", b"1").unwrap();
+        o.delete(b"gone").unwrap();
+        assert!(view.written(b"old") && view.written(b"gone"));
+        o.rollback_to(mark).unwrap();
+        assert!(!view.written(b"old") && !view.written(b"gone"));
+        o.put(b"old", b"2").unwrap();
+        let mark = o.mark();
+        o.put(b"old", b"3").unwrap();
+        o.rollback_to(mark).unwrap();
+        assert!(view.written(b"old"));
     }
 
     #[test]

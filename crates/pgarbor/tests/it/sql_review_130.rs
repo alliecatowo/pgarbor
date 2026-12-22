@@ -20,7 +20,14 @@ fn composite_changes_see_nested_storage() {
     let uses = "cannot alter type \"inn\" because column \"t.o\" uses it";
     fails(&mut s, "ALTER TYPE inn ALTER ATTRIBUTE a TYPE text", "0A000", uses);
     execute(&mut s, "INSERT INTO t VALUES (ARRAY[row(row(1,'x'),9)::outt]::d[])");
-    fails(&mut s, "ALTER TYPE inn DROP ATTRIBUTE a", "0A000", uses);
+    // Stored rows do not block ADD or DROP ATTRIBUTE, and keep their surviving fields.
+    let text = |s: &mut Session| rows(s, "SELECT o::text FROM t");
+    execute(&mut s, "ALTER TYPE inn DROP ATTRIBUTE a");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"(x)\",9)"}"#)]]);
+    execute(&mut s, "ALTER TYPE inn ADD ATTRIBUTE c int");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"(x,)\",9)"}"#)]]);
+    execute(&mut s, "ALTER TYPE inn DROP ATTRIBUTE b");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"()\",9)"}"#)]]);
 }
 
 #[test]
@@ -411,4 +418,76 @@ fn lock_security_invoker_view_checks_source_privileges() {
     execute(&mut s, "BEGIN");
     fails(&mut s, "LOCK TABLE vi IN ACCESS SHARE MODE", "42501", "permission denied for table t");
     execute(&mut s, "ROLLBACK; BEGIN; LOCK TABLE vo IN ACCESS SHARE MODE; COMMIT");
+}
+
+#[test]
+fn a_rule_keeps_its_returning_row_alias() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(id int, a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 1)");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM t");
+    execute(
+        &mut s,
+        "CREATE RULE r AS ON UPDATE TO v DO INSTEAD UPDATE t SET a = NEW.a WHERE id = OLD.id \
+         RETURNING WITH (NEW AS after_row) after_row.id, after_row.a",
+    );
+    let got = rows(&mut s, "UPDATE v SET a = 5 WHERE id = 1 RETURNING *");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(5)]]);
+}
+
+#[test]
+fn every_role_reads_pg_subscription_but_its_connection_string() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE reader");
+    execute(&mut s, "SET ROLE reader");
+    execute(&mut s, "SELECT count(*) FROM pg_subscription");
+    execute(&mut s, "SELECT subname, subenabled FROM pg_subscription WHERE subowner = 10");
+    for sql in ["SELECT subconninfo FROM pg_subscription", "SELECT * FROM pg_subscription"] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(
+            (error.sqlstate.code(), error.message),
+            ("42501", "permission denied for table pg_subscription".to_string())
+        );
+    }
+    let got = rows(
+        &mut s,
+        "SELECT has_table_privilege('pg_class', 'SELECT'), has_table_privilege('pg_authid', 'SELECT'), \
+         has_table_privilege('pg_subscription', 'SELECT'), \
+         has_any_column_privilege('pg_subscription', 'SELECT'), \
+         has_column_privilege('pg_subscription', 'subname', 'SELECT'), \
+         has_column_privilege('pg_subscription', 'subconninfo', 'SELECT')",
+    );
+    let want = [true, false, false, true, true, false].map(Datum::Bool).to_vec();
+    assert_eq!(got, vec![want]);
+}
+
+#[test]
+fn sql_drop_fires_only_for_the_command_that_dropped() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE victim(a int)");
+    execute(&mut s, "CREATE TABLE ev(tag text, schema_name text)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION etf() RETURNS event_trigger LANGUAGE plpgsql AS $$BEGIN \
+         INSERT INTO ev SELECT tg_tag, schema_name FROM pg_event_trigger_dropped_objects() \
+         WHERE original; END$$",
+    );
+    execute(&mut s, "CREATE EVENT TRIGGER et ON sql_drop EXECUTE FUNCTION etf()");
+    execute(
+        &mut s,
+        "CREATE FUNCTION dropper() RETURNS int LANGUAGE plpgsql AS $$BEGIN DROP TABLE victim; \
+         RETURN 1; END$$",
+    );
+    execute(&mut s, "CREATE TABLE z AS SELECT dropper()");
+    execute(&mut s, "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'");
+    execute(&mut s, "CREATE TRIGGER tr BEFORE INSERT ON z FOR EACH ROW EXECUTE FUNCTION tf()");
+    execute(&mut s, "DROP TRIGGER tr ON z");
+    let text = |v: &str| Datum::Text(v.into());
+    assert_eq!(
+        rows(&mut s, "SELECT tag, schema_name FROM ev ORDER BY tag"),
+        vec![vec![text("DROP TABLE"), text("public")], vec![text("DROP TRIGGER"), text("public")]]
+    );
 }

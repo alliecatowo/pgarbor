@@ -93,6 +93,38 @@ fn dump_import_restores_serial_identity_and_generated_columns() {
     assert_eq!(rows("SELECT nextval('untouched'), nextval('repositioned')"),json!([[7,40]]));
 }
 
+/// As in pg_dump, sequence positions are data: `--schema-only` leaves them out and `--data-only`
+/// restores them, so loading the two halves in turn equals loading one full dump.
+#[test]
+fn schema_only_and_data_only_dumps_split_sequence_definitions_from_positions() {
+    let c=Cli::new();c.init();
+    json_ok(c.sql("main",concat!(
+        "CREATE TABLE items(id serial PRIMARY KEY, n int GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5), label text,",
+        " upper_label text GENERATED ALWAYS AS (upper(label)) STORED);",
+        "CREATE SEQUENCE repositioned; SELECT setval('repositioned', 40, false);",
+        "INSERT INTO items(label) VALUES ('a'), ('b');"
+    )));
+    let query="SELECT id, n, label, upper_label FROM items ORDER BY id";
+    let before=c.rows("main",query);
+    let schema=c.dir.path().join("schema.sql");let data=c.dir.path().join("data.sql");
+    ok(c.run(&["dump",path(&c.db),"--schema-only","--output",path(&schema)]));
+    ok(c.run(&["dump",path(&c.db),"--data-only","--output",path(&data)]));
+    let schema_text=std::fs::read_to_string(&schema).unwrap();
+    assert!(!schema_text.contains("setval") && !schema_text.contains("INSERT INTO"),"{schema_text}");
+    let data_text=std::fs::read_to_string(&data).unwrap();
+    assert!(!data_text.contains("CREATE ") && !data_text.contains("ALTER "),"{data_text}");
+
+    let dest=c.dir.path().join("restored.pga");
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    ok(c.run(&["import",path(&schema),"--db",path(&dest),"--create","--single-transaction"]));
+    assert_eq!(rows(query),json!([]));
+    assert_eq!(rows("SELECT nextval('items_id_seq'), nextval('items_n_seq'), nextval('repositioned')"),json!([[1,10,1]]));
+    ok(c.run(&["import",path(&data),"--db",path(&dest),"--single-transaction"]));
+    assert_eq!(rows(query),before);
+    assert_eq!(rows("INSERT INTO items(label) VALUES ('c') RETURNING id, n, upper_label"),json!([[3,20,"C"]]));
+    assert_eq!(rows("SELECT nextval('repositioned')"),json!([[40]]));
+}
+
 #[test]
 fn dump_import_restores_rows_naming_indexes() {
     let c=Cli::new();c.init();

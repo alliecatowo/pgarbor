@@ -4,10 +4,10 @@
 //!
 //! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
 //! 1. `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
-//!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
-//! 2. No conflict: `dml_insert::insert_row`; success -> `Inserted`. Record the new rowid in
-//!    `state.touched`. The probe holds the arbiters' locks, so an error here is about another
-//!    constraint and ends the statement, with the row partly written.
+//!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`. It locks the arbiter probe keys.
+//! 2. No conflict: `dml_insert::insert_row`; a 23505 from it propagates (no retry: the partial write of
+//!    a failed attempt would stay in the heap); success -> `Inserted`. Record the new rowid in
+//!    `state.touched`.
 //! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row).
 //! 4. Conflict + `DoUpdate{assignments, where_}`:
 //!    * the conflicting row was already inserted/updated by THIS statement (`rowid` in
@@ -25,7 +25,7 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::Datum;
 use std::collections::HashSet;
 
 use crate::dml_insert;
@@ -41,8 +41,9 @@ use crate::tabledesc::TableDesc;
 // CONTRACT
 #[derive(Debug, Default)]
 pub struct ConflictState {
-    /// Row ids inserted or updated by the statement so far.
-    pub touched: HashSet<u64>,
+    /// Rows inserted or updated by the statement so far. Row ids are per table, and a partitioned
+    /// target stores into several.
+    pub touched: HashSet<(Oid, u64)>,
 }
 
 /// What happened to the proposed row.
@@ -64,11 +65,16 @@ pub fn insert_or_resolve(
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
+    // One probe, then one insert. The probe locks each arbiter key (`index_maint::find_conflict`), so a
+    // concurrent inserter cannot claim it between probe and write. Any 23505 raised by the insert comes
+    // from a non-arbiter index, or from a row that was not visible to the probe. It is a real violation,
+    // so it propagates and the statement aborts. Retrying would find the entries this attempt already
+    // wrote to the heap and to the other indexes, and would turn them into phantom rows.
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
         return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
     }
     let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
-    state.touched.insert(rowid);
+    state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Inserted { rowid, row: full_row })
 }
 
@@ -88,7 +94,8 @@ fn resolve_conflict(
         ConflictPlanAction::DoUpdate { assignments, where_ } => (assignments, where_),
     };
     let ConflictRow { rowid, row: existing, .. } = found;
-    if state.touched.contains(&rowid) {
+    // A BEFORE INSERT trigger may have written the row too.
+    if state.touched.contains(&(td.oid, rowid)) || crate::rowstore::written_since_query_start(ex, td.oid, rowid) {
         return Err(error::on_conflict_affects_row_twice());
     }
     let ncols = td.ncols();
@@ -125,7 +132,7 @@ fn resolve_conflict(
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };
-    state.touched.insert(rowid);
+    state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
 }
 
@@ -166,6 +173,7 @@ mod tests {
         assert!(slot_index(3, -1).is_err());
         assert!(slot_index(3, 4).is_err());
     }
+
 
     #[test]
     fn touched_state_starts_empty() {

@@ -9,8 +9,7 @@
 //! ```
 use super::Row;
 use crate::builtin::SystemRel;
-use crate::model::{Acl, AclItem};
-use crate::snapshot::CatalogSnapshot;
+use crate::model::Acl;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
 use pgarbor_types::extra_types::ACL_ROLE_OID;

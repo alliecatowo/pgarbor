@@ -24,7 +24,9 @@
 //! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
 //! apply to the underlying tables (`check_as`), and the view itself is checked against the caller
 //! (`Plan::view_access`, `TargetTable::requires`).
-use pgarbor_catalog::acl::{effective_acl, privilege_mask, AclObject, RoleGraph};
+use pgarbor_catalog::acl::{
+    catalog_initial_select, catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
+};
 use pgarbor_catalog::errors::permission_denied_for;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::RelKind;
@@ -33,6 +35,8 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
 use pgarbor_sql::ir::RulePrivilege;
+
+const PG_READ_ALL_DATA: Oid = 6181;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -73,16 +77,14 @@ pub(crate) fn require_relation_privilege_as(
     if mode == 0 {
         return Ok(());
     }
-    let snap = se.env.snapshot();
-    let restricted = if rel < FIRST_NORMAL_OID {
-        snap.relation(rel).and_then(|r| RESTRICTED_CATALOGS.iter().find(|(name, ..)| *name == r.name))
-    } else {
-        None
-    };
-    // PostgreSQL grants PUBLIC SELECT on ordinary catalog relations.
-    if rel < FIRST_NORMAL_OID && restricted.is_none() && mode & !acl_mode::SELECT == 0 {
-        return Ok(());
+    // pg_catalog-style relations are readable by everyone (PG grants PUBLIC SELECT on them).
+    if rel < FIRST_NORMAL_OID && mode & !acl_mode::SELECT == 0 {
+        return match se.env.snapshot().relation(rel) {
+            Some(r) => require_catalog_select(se, rel, &r.name, columns, check_as),
+            None => Ok(()),
+        };
     }
+    let snap = se.env.snapshot();
     let user = check_as.unwrap_or_else(|| se.env.current_user());
     let graph = RoleGraph::build(snap, se.env.database())?;
     if graph.is_superuser(user) {
@@ -95,10 +97,8 @@ pub(crate) fn require_relation_privilege_as(
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
 
-    // pg_read_all_data grants SELECT on every relation independently of its ACL. The
-    // predefined stats role separately receives SELECT on the restricted statistics views.
-    if mode & acl_mode::SELECT != 0 && (graph.has_privs_of_role(user, PG_READ_ALL_DATA)?
-        || (restricted.is_some_and(|(_, stats)| *stats) && graph.has_privs_of_role(user, PG_READ_ALL_STATS)?)) {
+    // pg_read_all_data grants SELECT on every relation independently of its ACL.
+    if mode & acl_mode::SELECT != 0 && graph.has_privs_of_role(user, PG_READ_ALL_DATA)? {
         return Ok(());
     }
     let acl = effective_acl(AclObject::Table, owner, r.acl.as_ref())?;
@@ -164,36 +164,63 @@ pub(crate) fn require_columns(se: &SessionEnv, rel: Oid, mode: u32, columns: &[i
     }
 }
 
-/// The `pg_catalog` relations PUBLIC may not read (PG revokes it in `system_views.sql`), with
-/// whether `pg_read_all_stats` is granted SELECT. `pg_subscription` is absent:
-/// PUBLIC may read every column of it but `subconninfo`.
-const RESTRICTED_CATALOGS: &[(&str, bool)] = &[
-    ("pg_authid", false),
-    ("pg_largeobject", false),
-    ("pg_statistic", false),
-    ("pg_statistic_ext_data", false),
-    ("pg_user_mapping", false),
-    ("pg_aios", true),
-    ("pg_backend_memory_contexts", true),
-    ("pg_config", false),
-    ("pg_file_settings", false),
-    ("pg_hba_file_rules", false),
-    ("pg_ident_file_mappings", false),
-    ("pg_replication_origin_status", false),
-    ("pg_shadow", false),
-    ("pg_shmem_allocations", true),
-    ("pg_shmem_allocations_numa", true),
-];
-
-const PG_READ_ALL_DATA: Oid = 6181;
-const PG_READ_ALL_STATS: Oid = 3375;
-
-/// Catalog scans share the ordinary relation privilege check, including inherited role grants.
-pub(crate) fn require_catalog_select(se: &SessionEnv, rel: Oid, check_as: Option<Oid>) -> Result<()> {
+/// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
+/// do); readable by everyone unless restricted.
+pub(crate) fn require_catalog_select(
+    se: &SessionEnv,
+    rel: Oid,
+    name: &str,
+    columns: &[i16],
+    check_as: Option<Oid>,
+) -> Result<()> {
     if rel >= FIRST_NORMAL_OID {
         return Ok(());
     }
-    require_relation_privilege_as(se, rel, acl_mode::SELECT, &[], check_as)
+    let snap = se.env.snapshot();
+    let Some(r) = snap.relation(rel) else { return Ok(()) };
+    let user = check_as.unwrap_or_else(|| se.env.current_user());
+    let graph = RoleGraph::build(snap, se.env.database())?;
+    if graph.is_superuser(user)
+        || graph.has_privs_of_role(user, PG_READ_ALL_DATA)?
+        || catalog_initial_select(&graph, user, name, None)?
+    {
+        return Ok(());
+    }
+    // An explicit GRANT on the catalog is stored in its ACL.
+    if r.acl.is_some() {
+        let acl = effective_acl(AclObject::Table, r.owner, r.acl.as_ref())?;
+        if privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0 {
+            return Ok(());
+        }
+    }
+    let readable = |c: &pgarbor_catalog::model::Column| -> Result<bool> {
+        if catalog_initial_select(&graph, user, name, Some(&c.name))? {
+            return Ok(true);
+        }
+        let acl = effective_acl(AclObject::Column, r.owner, c.acl.as_ref())?;
+        Ok(c.acl.is_some() && privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
+    };
+    let allowed = if columns.is_empty() {
+        let mut any = false;
+        for c in r.columns.iter().filter(|c| !c.dropped) {
+            any = any || readable(c)?;
+        }
+        any
+    } else {
+        let mut all = true;
+        for attnum in columns {
+            all = all
+                && match r.columns.iter().find(|c| c.attnum == *attnum) {
+                    Some(c) => readable(c)?,
+                    None => false,
+                };
+        }
+        all
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(permission_denied_for(catalog_object_word(name), name))
 }
 
 /// Require ANY of the privilege bits `mode` on sequence `seq` (`USAGE | UPDATE` for nextval ...).
@@ -329,7 +356,7 @@ mod tests {
     fn check_rel(env: &CatalogEnv, rel: Oid, mode: u32, columns: &[i16]) -> Result<()> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
         require_relation_privilege(&se, rel, mode, columns)
     }
@@ -337,7 +364,7 @@ mod tests {
     fn check_seq(env: &CatalogEnv, seq: Oid, mode: u32) -> Result<()> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
         require_sequence_privilege(&se, seq, mode)
     }

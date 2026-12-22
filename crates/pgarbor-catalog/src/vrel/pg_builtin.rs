@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_catalogs_show_plpgsql_only() {
+    fn only_plpgsql_is_installed_of_the_bundled_extensions() {
         with_ctx(|ctx| {
             let ext = PgExtension.scan(ctx, &ScanRequest::all()).expect("extension");
             assert_eq!(ext.len(), 1);
@@ -409,6 +409,7 @@ mod tests {
             assert!(matches!(ext[0][7], Datum::Null));
 
             let avail = PgAvailableExtensions.scan(ctx, &ScanRequest::all()).expect("available");
+            let avail: Vec<_> = avail.into_iter().filter(|r| text_of(&r[0]) == Some("plpgsql")).collect();
             assert_eq!(avail.len(), 1);
             assert_eq!(text_of(&avail[0][0]), Some("plpgsql"));
             assert_eq!(text_of(&avail[0][1]), Some("1.0"));
@@ -416,6 +417,7 @@ mod tests {
             assert_eq!(text_of(&avail[0][3]), Some("PL/pgSQL procedural language"));
 
             let versions = PgAvailableExtensionVersions.scan(ctx, &ScanRequest::all()).expect("versions");
+            let versions: Vec<_> = versions.into_iter().filter(|r| text_of(&r[0]) == Some("plpgsql")).collect();
             assert_eq!(versions.len(), 1);
             assert!(matches!(versions[0][2], Datum::Bool(true)));
             assert!(matches!(versions[0][5], Datum::Bool(false)));

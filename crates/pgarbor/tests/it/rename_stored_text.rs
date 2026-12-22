@@ -105,6 +105,38 @@ fn column_rename_keeps_create_table_check_usable() {
 }
 
 #[test]
+fn column_rename_keeps_create_table_partition_key_usable() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int) PARTITION BY RANGE ((a + 1))");
+    execute(&mut s, "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10)");
+    execute(&mut s, "ALTER TABLE t RENAME a TO x");
+    assert_eq!(rows(&mut s, "SELECT pg_get_partkeydef('t'::regclass)"), [[Datum::Text("RANGE (((x + 1)))".into())]]);
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT x FROM t1"), [[Datum::Int4(1)]]);
+}
+
+#[test]
+fn partition_key_columns_cannot_be_dropped_or_retyped() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int, c int) PARTITION BY RANGE (c, (a + 1))");
+    for column in ["a", "c"] {
+        for (verb, action) in [("drop", "DROP COLUMN"), ("alter", "ALTER COLUMN")] {
+            let tail = if verb == "drop" { "CASCADE" } else { "TYPE bigint" };
+            let sql = format!("ALTER TABLE t {action} {column} {tail}");
+            let error = s.simple_query(&sql).expect_err("partition key column");
+            assert_eq!(error.sqlstate.code(), "42P16");
+            assert_eq!(
+                error.message,
+                format!("cannot {verb} column \"{column}\" because it is part of the partition key of relation \"t\"")
+            );
+        }
+    }
+    execute(&mut s, "ALTER TABLE t DROP COLUMN b");
+}
+
+#[test]
 fn column_rename_respects_parents_outside_the_renamed_tree() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
@@ -126,4 +158,29 @@ fn column_rename_respects_parents_outside_the_renamed_tree() {
     execute(&mut s, "CREATE TABLE j() INHERITS (h, i)");
     execute(&mut s, "ALTER TABLE g RENAME a TO b");
     execute(&mut s, "SELECT b FROM h UNION ALL SELECT b FROM i UNION ALL SELECT b FROM j");
+}
+
+#[test]
+fn indexdef_qualifies_an_operator_class_hidden_by_an_earlier_schema() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for schema in ["s1", "s2"] {
+        execute(&mut s, &format!("CREATE SCHEMA {schema}"));
+        execute(
+            &mut s,
+            &format!(
+                "CREATE OPERATOR CLASS {schema}.my_ops FOR TYPE int4 USING btree AS OPERATOR 1 <, OPERATOR 2 <=, \
+                 OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4)"
+            ),
+        );
+    }
+    execute(&mut s, "SET search_path = s1, s2");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (index, schema, printed) in [("i1", "s1", "my_ops"), ("i2", "s2", "s2.my_ops")] {
+        execute(&mut s, &format!("CREATE INDEX {index} ON t(a {schema}.my_ops)"));
+        assert_eq!(
+            rows(&mut s, &format!("SELECT pg_get_indexdef('{index}'::regclass)")),
+            [[Datum::Text(format!("CREATE INDEX {index} ON s1.t USING btree (a {printed})"))]]
+        );
+    }
 }

@@ -288,6 +288,21 @@ fn anonymous_records_order_enum_fields_by_enum_order() {
 }
 
 #[test]
+fn arrays_of_anonymous_records_compare_enum_fields_by_sort_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE e AS ENUM ('z','a')");
+    assert_eq!(
+        rows(&mut s, "SELECT array[row('z'::e)] < array[row('a'::e)]"),
+        vec![vec![Datum::Bool(true)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT x::text AS s FROM (VALUES (array[row('a'::e)]), (array[row('z'::e)])) t(x) ORDER BY x"),
+        vec![vec![Datum::Text("{(z)}".into())], vec![Datum::Text("{(a)}".into())]]
+    );
+}
+
+#[test]
 fn a_parenthesized_empty_array_takes_the_type_of_its_cast() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");

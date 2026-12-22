@@ -303,7 +303,7 @@ mod tests {
 
     /// Run `f` with a real executor over an in-memory transaction and bootstrapped catalog.
     fn run_ex<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let g = NoGuc;
         let s = NoServices;

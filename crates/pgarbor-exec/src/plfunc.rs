@@ -190,12 +190,21 @@ pub(crate) fn with_function_context<T>(
     if !f.security_definer {
         return with_proconfig(cx, f, body);
     }
+    // A definer function may not change the role, by its SET clause either.
+    as_user(cx, f.owner, |cx| with_proconfig(cx, f, body))
+}
+
+/// Run `body` as `user`, who may not change the role meanwhile (PG `SECURITY_LOCAL_USERID_CHANGE`).
+pub(crate) fn as_user<T>(
+    cx: &mut ExecContext,
+    user: Oid,
+    body: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
     let caller = cx.se.env.clone();
     let caller_path = cx.se.guc.get("search_path");
-    act_as(cx, f.owner)?;
-    // A definer function may not change the role, by its SET clause either.
+    act_as(cx, user)?;
     cx.stmt.security_definer_depth += 1;
-    let out = with_proconfig(cx, f, body);
+    let out = body(cx);
     cx.stmt.security_definer_depth -= 1;
     // Restore the caller before propagating any setup, body, or settings cleanup error.
     let snapshot = cx.se.env.snapshot().clone();

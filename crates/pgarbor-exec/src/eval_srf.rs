@@ -217,6 +217,8 @@ mod tests {
             strict: true,
             is_cast_call: false,
             sql_extract: false,
+            sql_normalize: false,
+            input_collation: 0,
             packed_arg: false,
         }
     }
@@ -228,7 +230,7 @@ mod tests {
     /// Run `f` with an executor over an empty in-memory transaction and a bootstrapped catalog.
     fn with_executor<T>(f: impl FnOnce(&mut Executor) -> T) -> T {
         let (_kv, env) = testing::bootstrapped().unwrap();
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let mut txn = MemTxn::new();
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);

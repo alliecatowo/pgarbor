@@ -1,8 +1,10 @@
 //! ALTER TABLE recursion into inheritance children and partitions (tablecmds.c `ATExecAddColumn`,
 //! `ATExecDropColumn`, `ATExecSetNotNull`, `ATAddCheckNNConstraint`, `dropconstraint_internal`,
-//! `rename_constraint_internal`, `ATExecValidateConstraint`). Each operation applies the
+//! `rename_constraint_internal`, `ATExecValidateConstraint`, `ATExecSetExpression`,
+//! `ATPrepDropExpression`, `ATExecAddIdentity`, `renameatt_internal`). Each operation applies the
 //! single-table change to the named relation and then maintains `inh_count` / `is_local` below it.
 
+use super::alter_column::ColumnAttribute;
 use super::inherit::remap_expr;
 use super::spec::*;
 use crate::model::*;
@@ -312,6 +314,39 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// The NOT NULL constraints a primary key gives a partitioned table, which its partitions
+    /// inherit (PG `ATPrepAddPrimaryKey`). With ONLY the partitions must have theirs already.
+    fn primary_key_not_null(&mut self, rel: &Relation, columns: &[String], only: bool) -> Result<()> {
+        if only {
+            for child in self.rec_children(rel.oid)? {
+                let crel = self.rec_rel(child)?;
+                for column in columns {
+                    let Some(attnum) = crel.column_by_name(column).map(|c| c.attnum) else { continue };
+                    match self.rec_not_null(child, attnum)? {
+                        None => {
+                            return Err(PgError::internal(format!(
+                                "column \"{column}\" of table \"{}\" is not marked NOT NULL",
+                                crel.name
+                            )))
+                        }
+                        Some(con) if con.no_inherit => return Err(self.no_inherit_conflict(&con)?),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        // A second primary key is refused when the constraint itself is added.
+        let has_key =
+            self.data().constraints.values().any(|c| c.table == rel.oid && c.kind == ConstraintKind::PrimaryKey);
+        for column in columns.iter().filter(|_| !has_key) {
+            let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
+            if self.rec_not_null(rel.oid, attnum)?.is_none() {
+                self.alter_set_not_null(rel.oid, column, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// DROP CONSTRAINT with recursion for CHECK and NOT NULL constraints.
     pub fn alter_drop_constraint(
         &mut self,
@@ -387,6 +422,9 @@ impl<'a> CatalogTxn<'a> {
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
         let rel = self.rec_rel(table)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
+            self.not_null_for_only_primary_key(&rel, columns)?;
+        }
         match &spec.kind {
             ConstraintSpecKind::NotNull { column } => self.not_null_recursing(table, column, only, |ddl| {
                 ddl.add_constraint(table, spec).map(|_| ())
@@ -432,9 +470,6 @@ impl<'a> CatalogTxn<'a> {
                 for (column, had) in columns.iter().zip(had) {
                     let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
                     if let (false, Some(con)) = (had, self.rec_not_null(table, attnum)?) {
-                        if only {
-                            return Err(table_definition("constraint must be added to child tables too".into()));
-                        }
                         for &child in &children {
                             self.propagate_not_null(child, column, &con.name)?;
                         }
@@ -442,8 +477,54 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             }
+            ConstraintSpecKind::PrimaryKey { .. }
+            | ConstraintSpecKind::Unique { .. }
+            | ConstraintSpecKind::Exclusion { .. }
+                if partitioned =>
+            {
+                if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind {
+                    self.primary_key_not_null(&rel, columns, only)?;
+                }
+                if only {
+                    return self.add_index_constraint_only(table, spec);
+                }
+                self.add_constraint(table, spec).map(|_| ())
+            }
             _ => self.add_constraint(table, spec).map(|_| ()),
         }
+    }
+
+    /// `ONLY` with a primary key (`ATPrepAddPrimaryKey`): a column that is not yet NOT NULL needs every
+    /// child to have the constraint already; the parent's then becomes one more source of theirs.
+    fn not_null_for_only_primary_key(&mut self, rel: &Relation, columns: &[String]) -> Result<()> {
+        let children = self.rec_children(rel.oid)?;
+        if children.is_empty() {
+            return Ok(());
+        }
+        self.require_owner(&ObjectAddress::relation(rel.oid))?;
+        for column in columns {
+            let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
+            if self.rec_not_null(rel.oid, attnum)?.is_some() {
+                continue;
+            }
+            for &child in &children {
+                let crel = self.rec_rel(child)?;
+                let found = match crel.column_by_name(column).map(|c| c.attnum) {
+                    Some(a) => self.rec_not_null(child, a)?.is_some(),
+                    None => false,
+                };
+                if !found {
+                    return Err(PgError::new(
+                        SqlState::INTERNAL_ERROR,
+                        format!("column \"{column}\" of table \"{}\" is not marked NOT NULL", crel.name),
+                    ));
+                }
+            }
+            self.not_null_recursing(rel.oid, column, false, |ddl| {
+                ddl.ensure_not_null(rel.oid, attnum, None, true).map(|_| ())
+            })?;
+        }
+        Ok(())
     }
 
     fn add_check_below(&mut self, children: &[Oid], con: &Constraint) -> Result<()> {
@@ -503,37 +584,6 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// RENAME COLUMN, under the same new name in every inheritor (PG `renameatt_internal`). An
-    /// inheritor that also gets the column from a parent outside the renamed tree blocks the whole
-    /// rename.
-    pub fn alter_rename_column(
-        &mut self,
-        table: Oid,
-        old: &str,
-        new: &str,
-        only: bool,
-        rewriter: &dyn ExprRewriter,
-    ) -> Result<()> {
-        let snap = self.snapshot()?;
-        let tree = snap.inheritance_tree(table);
-        let below = tree.get(1..).unwrap_or_default();
-        if only && !below.is_empty() {
-            return Err(table_definition(format!("inherited column \"{old}\" must be renamed in child tables too")));
-        }
-        for child in below {
-            let Some(rel) = snap.relation(*child) else { continue };
-            let in_tree = rel.inherits.iter().filter(|p| tree.contains(p)).count();
-            let inherited = rel.column_by_name(old).map_or(0, |c| c.inh_count);
-            if usize::try_from(inherited).is_ok_and(|n| n > in_tree) {
-                return Err(table_definition(format!("cannot rename inherited column \"{old}\"")));
-            }
-        }
-        for relation in tree {
-            self.rename_column(relation, old, new, rewriter)?;
-        }
-        Ok(())
-    }
-
     /// RENAME CONSTRAINT, under the same new name in every inheritor (PG
     /// `rename_constraint_internal`). As for columns, an inheritor that also gets the constraint
     /// from a parent outside the renamed tree blocks the whole rename.
@@ -588,5 +638,206 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Every inheritor of `table` (without `table`), each with the number of its direct parents that
+    /// belong to the tree (pg_inherits.c `find_all_inheritors`, `numparents`).
+    pub fn inheritors_with_parents(&mut self, table: Oid) -> Result<Vec<(Oid, usize)>> {
+        let snap = self.snapshot()?;
+        let tree = snap.inheritance_tree(table);
+        Ok(tree
+            .iter()
+            .skip(1)
+            .map(|&oid| {
+                let parents = snap.relation(oid).map_or(0, |r| r.inherits.iter().filter(|p| tree.contains(p)).count());
+                (oid, parents)
+            })
+            .collect())
+    }
+
+    /// RENAME COLUMN, under the same new name in every inheritor. An inheritor whose column also
+    /// comes from a parent outside the tree refuses the rename.
+    pub fn alter_rename_column(
+        &mut self,
+        table: Oid,
+        old: &str,
+        new: &str,
+        only: bool,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let below = self.inheritors_with_parents(table)?;
+        if !below.is_empty() {
+            self.require_owner(&ObjectAddress::relation(table))?;
+        }
+        if only && !below.is_empty() {
+            return Err(table_definition(format!("inherited column \"{old}\" must be renamed in child tables too")));
+        }
+        for (oid, parents) in below.into_iter().chain([(table, 0)]) {
+            let sources = self
+                .snapshot()?
+                .relation(oid)
+                .and_then(|r| r.column_by_name(old))
+                .map_or(0, |c| usize::try_from(c.inh_count).unwrap_or(0));
+            if sources > parents {
+                return Err(table_definition(format!("cannot rename inherited column \"{old}\"")));
+            }
+            self.rename_column(oid, old, new, rewriter)?;
+        }
+        Ok(())
+    }
+
+    /// SET EXPRESSION on `table` and, without `ONLY`, on every inheritor. Returns the
+    /// `(relation, attnum)` of each changed column.
+    pub fn alter_set_expression(
+        &mut self,
+        table: Oid,
+        column: &str,
+        expr: StoredExpr,
+        only: bool,
+    ) -> Result<Vec<(Oid, i16)>> {
+        self.set_generation_expression(table, column, expr)?;
+        let parent = self.rec_rel(table)?;
+        let missing = || PgError::internal(format!("column \"{column}\" lost its generation expression"));
+        let pcol = parent.column_by_name(column).ok_or_else(missing)?;
+        let stored = pcol.default.as_ref().map(|d| d.expr.clone()).ok_or_else(missing)?;
+        let mut changed = vec![(table, pcol.attnum)];
+        if only {
+            return Ok(changed);
+        }
+        for (child, _) in self.inheritors_with_parents(table)? {
+            let rel = self.rec_rel(child)?;
+            let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
+            self.set_generation_expression(child, column, remap_expr(&stored, table, child, &names))?;
+            changed.push((child, names(pcol.attnum).ok_or_else(missing)?));
+        }
+        Ok(changed)
+    }
+
+    /// DROP EXPRESSION on `table` and every inheritor: a child column may not stay generated when
+    /// its parent column no longer is, so `ONLY` and inherited columns are refused.
+    pub fn alter_drop_expression(&mut self, table: Oid, column: &str, missing_ok: bool, only: bool) -> Result<()> {
+        let below = self.inheritors_with_parents(table)?;
+        if only && !below.is_empty() {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / DROP EXPRESSION must be applied to child tables too",
+            ));
+        }
+        let snap = self.snapshot()?;
+        if snap.relation(table).and_then(|r| r.column_by_name(column)).is_some_and(|c| c.inh_count > 0) {
+            return Err(table_definition("cannot drop generation expression from inherited column".into()));
+        }
+        self.drop_expression(table, column, missing_ok)?;
+        for (child, _) in below {
+            self.drop_expression(child, column, missing_ok)?;
+        }
+        Ok(())
+    }
+
+    /// SET STATISTICS / STORAGE recurse (`ATSimpleRecursion`); COMPRESSION and the attribute options
+    /// change the named table only.
+    pub fn alter_column_attribute(&mut self, table: Oid, column: &str, attr: &ColumnAttribute, only: bool) -> Result<()> {
+        self.set_column_attribute(table, column, attr)?;
+        if only || !matches!(attr, ColumnAttribute::Statistics(_) | ColumnAttribute::Storage(_)) {
+            return Ok(());
+        }
+        for (child, _) in self.inheritors_with_parents(table)? {
+            self.set_column_attribute(child, column, attr)?;
+        }
+        Ok(())
+    }
+
+    /// ADD GENERATED AS IDENTITY: partitions take the property and share the sequence; plain
+    /// inheritance children do not.
+    pub fn alter_add_identity(&mut self, table: Oid, column: &str, identity: &IdentitySpec, only: bool) -> Result<()> {
+        let integer = |c: &Column| matches!(c.type_id.oid, 20 | 21 | 23);
+        self.identity_needs_partitions(table, only, "cannot add identity to a column of only the partitioned table", |r| {
+            r.column_by_name(column).is_some_and(integer)
+        })?;
+        self.add_identity(table, column, identity)?;
+        for child in self.identity_partitions(table)? {
+            let rel = self.rec_rel(child)?;
+            let Some(col) = rel.column_by_name(column) else { continue };
+            if col.identity.is_some() {
+                return Err(crate::errors::column_already_identity(column, &rel.name));
+            }
+            if col.default.is_some() || col.generated.is_some() {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{column}\" of relation \"{}\" already has a default value", rel.name),
+                ));
+            }
+        }
+        self.copy_identity_below(table, column)
+    }
+
+    /// SET GENERATED / sequence options of an identity column, on the partitions too.
+    pub fn alter_set_identity(
+        &mut self,
+        table: Oid,
+        column: &str,
+        kind: Option<IdentityKind>,
+        options: &SequenceOptions,
+        only: bool,
+    ) -> Result<()> {
+        self.identity_needs_partitions(table, only, "cannot change identity column of only the partitioned table", |r| {
+            r.column_by_name(column).is_some()
+        })?;
+        self.set_identity(table, column, kind, options)?;
+        self.copy_identity_below(table, column)
+    }
+
+    /// DROP IDENTITY, on the partitions too.
+    pub fn alter_drop_identity(&mut self, table: Oid, column: &str, missing_ok: bool, only: bool) -> Result<()> {
+        self.identity_needs_partitions(table, only, "cannot drop identity from a column of only the partitioned table", |_| true)?;
+        self.drop_identity(table, column, missing_ok)?;
+        self.copy_identity_below(table, column)
+    }
+
+    /// `ONLY` on a partitioned table would leave its partitions with another identity property.
+    fn identity_needs_partitions(
+        &mut self,
+        table: Oid,
+        only: bool,
+        msg: &str,
+        applies: impl Fn(&Relation) -> bool,
+    ) -> Result<()> {
+        let snap = self.snapshot()?;
+        match snap.relation(table) {
+            Some(r) if only && r.kind == RelKind::PartitionedTable && applies(r) => {
+                self.require_owner(&ObjectAddress::relation(table))?;
+                Err(table_definition(msg.into()).with_hint(NO_ONLY_HINT))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The partitions below `table`; empty unless it is partitioned.
+    fn identity_partitions(&mut self, table: Oid) -> Result<Vec<Oid>> {
+        let snap = self.snapshot()?;
+        let partitioned = snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
+        Ok(if partitioned { snap.inheritance_tree(table).into_iter().skip(1).collect() } else { Vec::new() })
+    }
+
+    /// Give `column` of every partition the identity property (or its absence) of `table`.
+    fn copy_identity_below(&mut self, table: Oid, column: &str) -> Result<()> {
+        let below = self.identity_partitions(table)?;
+        let identity = self.rec_column_identity(table, column)?;
+        for child in below {
+            if self.rec_column_identity(child, column)? == identity {
+                continue;
+            }
+            self.update_relation(child, |r| {
+                if let Some(c) = r.columns.iter_mut().find(|c| !c.dropped && c.name == column) {
+                    c.identity = identity;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn rec_column_identity(&mut self, table: Oid, column: &str) -> Result<Option<Identity>> {
+        Ok(self.snapshot()?.relation(table).and_then(|r| r.column_by_name(column)).and_then(|c| c.identity))
     }
 }

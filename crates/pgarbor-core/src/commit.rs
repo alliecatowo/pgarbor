@@ -29,8 +29,8 @@
 use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
 use std::collections::BTreeMap;
 use crate::error;
-use crate::sequence::{self, SequenceMerge};
 use crate::sequence::store::SeqCacheKey;
+use crate::sequence::{self, SequenceMerge, SequenceStore};
 use crate::txn::Txn;
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;

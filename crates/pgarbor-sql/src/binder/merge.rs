@@ -54,7 +54,7 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
     merge.range_table = scope.range_table;
     if merge.target.kind == RelKind::View {
         // Checked here because the rewrite below retargets the statement at the base table.
-        super::rule_rewrite::reject_merge(b, &merge)?;
+        super::rule_rewrite::reject_merge(b, merge.target.oid)?;
         super::view_dml::rewrite_merge(b, &mut merge)?;
     }
     apply_rls(b, &mut merge)?;

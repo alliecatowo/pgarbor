@@ -47,7 +47,8 @@ pub struct Role {
     /// Per-role GUC settings (`ALTER ROLE r SET x = y`), as `name=value` strings (pg_db_role_setting).
     #[serde(default)]
     pub config: Vec<String>,
-    /// Exact configuration entries written by a superuser after setter validation was introduced.
+    /// Exact configuration entries whose setter was a superuser or held SET on the parameter, written
+    /// after setter validation was introduced.
     /// Older persisted rows have no provenance and cannot grant elevated settings at startup.
     #[serde(default)]
     pub superuser_config: Vec<String>,
@@ -91,7 +92,8 @@ pub struct Database {
     /// Per-database GUC settings (`ALTER DATABASE d SET x = y`).
     #[serde(default)]
     pub config: Vec<String>,
-    /// Exact configuration entries written by a superuser after setter validation was introduced.
+    /// Exact configuration entries whose setter was a superuser or held SET on the parameter, written
+    /// after setter validation was introduced.
     /// Older persisted rows have no provenance and cannot grant elevated settings at startup.
     #[serde(default)]
     pub superuser_config: Vec<String>,

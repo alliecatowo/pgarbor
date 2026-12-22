@@ -24,13 +24,7 @@ fn select(
     updated: &[i16],
 ) -> Vec<Trigger> {
     let replica = cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
-    let expanded;
-    let updated = if event == TriggerEvent::Update {
-        expanded = expanded_update_columns(cx, relation, updated);
-        expanded.as_slice()
-    } else {
-        updated
-    };
+    let written = std::cell::OnceCell::new();
     let mut found: Vec<Trigger> = cx
         .se
         .env
@@ -38,7 +32,10 @@ fn select(
         .triggers_of(relation)
         .filter(|t| t.timing == timing && t.row == row && t.events.contains(&event) && t.enabled.fires(replica))
         .filter(|t| {
-            event != TriggerEvent::Update || t.columns.is_empty() || t.columns.iter().any(|c| updated.contains(c))
+            event != TriggerEvent::Update || t.columns.is_empty() || {
+                let written = written.get_or_init(|| expanded_update_columns(cx, relation, updated));
+                t.columns.iter().any(|c| written.contains(c))
+            }
         })
         .cloned()
         .collect();
@@ -55,7 +52,8 @@ pub(crate) fn has_row_before(cx: &ExecContext, relation: Oid, event: TriggerEven
         .any(|t| t.row && t.timing == TriggerTiming::Before && t.events.contains(&event))
 }
 
-/// Include generated columns that depend on directly assigned columns.
+/// The columns an UPDATE that assigns `updated` writes: those and the generated columns computed from
+/// them (PG `ExecGetAllUpdatedCols`).
 fn expanded_update_columns(cx: &ExecContext, relation: Oid, updated: &[i16]) -> Vec<i16> {
     let mut all = updated.to_vec();
     // PG `ExecInitGenerated`: a BEFORE UPDATE row trigger, even a disabled one, may change any column,
@@ -75,12 +73,6 @@ fn expanded_update_columns(cx: &ExecContext, relation: Oid, updated: &[i16]) -> 
         }
     }
     all
-}
-
-/// Whether an enabled statement-level trigger can fire for an event and its updated columns.
-pub(crate) fn has_statement_triggers(cx: &ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> bool {
-    [TriggerTiming::Before, TriggerTiming::After].into_iter()
-        .any(|timing| !select(cx, relation, timing, false, event, updated).is_empty())
 }
 
 /// Evaluate the WHEN condition over the OLD row followed by the NEW row.
@@ -130,9 +122,13 @@ fn run_trigger(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
+    }
+    if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
+        return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
     crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
 }
@@ -161,40 +157,94 @@ fn suppress_redundant_updates(
     let (Some(old), Some(new)) = (old, new) else {
         return Err(protocol("must be called on update"));
     };
-    let live = |row: &[Datum]| -> Vec<Datum> {
-        td.cols.iter().zip(row).filter(|(col, _)| !col.dropped).map(|(_, v)| v.clone()).collect()
+    let live = |row: &[Datum], generated: bool| -> Vec<Datum> {
+        let kept = td.cols.iter().zip(row).filter(|(col, _)| !col.dropped && (generated || col.generated.is_none()));
+        kept.map(|(_, v)| v.clone()).collect()
     };
-    let (old_live, new_live) = (live(old), live(new));
-    if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
+    // The generated columns follow the others and are not computed yet in NEW.
+    if pgarbor_types::record::values_image_eq(&live(old, false), &live(new, false))? {
         return Ok(None);
     }
-    // Like any trigger function, return the live columns only: `before_row` puts them back in place.
-    Ok(Some(new_live))
+    // Like every trigger result, the row has the live columns only.
+    Ok(Some(live(new, true)))
 }
 
-/// Apply BEFORE ROW triggers, carrying the current NEW image from one to the next. `None`: a trigger
-/// returned NULL, so the row is skipped.
+/// NEW has no generated values while BEFORE triggers run.
+fn clear_generated(td: &TableDesc, row: &mut [Datum]) {
+    for (slot, col) in row.iter_mut().zip(&td.cols) {
+        if col.generated.is_some() {
+            *slot = Datum::Null;
+        }
+    }
+}
+
+/// Compute the stored generated columns of a row image with the expressions of `td`, the relation that
+/// stores it (PG `ExecComputeStoredGenerated`).
+pub(crate) fn recompute_stored(cx: &mut ExecContext, td: &TableDesc, row: &mut Vec<Datum>) -> Result<()> {
+    if td.stored_generated.is_empty() {
+        return Ok(());
+    }
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    crate::dml_update::recompute_generated(&mut ex, &td.stored_generated, row)
+}
+
+/// Apply BEFORE ROW triggers to a row whose stored generated columns are computed, carrying the current
+/// NEW image from one to the next; they are computed again from what the triggers leave. `None`: a
+/// trigger returned NULL, so the row is skipped.
 pub(crate) fn before_row(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    row: Vec<Datum>,
+    updated: &[i16],
+) -> Result<Option<Vec<Datum>>> {
+    let Some((mut row, ran)) = run_before_row(cx, td, event, old, row, updated)? else { return Ok(None) };
+    if ran && event != TriggerEvent::Delete {
+        recompute_stored(cx, td, &mut row)?;
+    }
+    Ok(Some(row))
+}
+
+/// [`before_row`] for a row whose stored generated columns are not computed yet: that happens once,
+/// after the triggers, even when none of them fires.
+pub(crate) fn before_row_computing(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    row: Vec<Datum>,
+    updated: &[i16],
+) -> Result<Option<Vec<Datum>>> {
+    let Some((mut row, _)) = run_before_row(cx, td, event, old, row, updated)? else { return Ok(None) };
+    recompute_stored(cx, td, &mut row)?;
+    Ok(Some(row))
+}
+
+/// The row the BEFORE ROW triggers leave, and whether there are any: then it has no generated values.
+fn run_before_row(
     cx: &mut ExecContext,
     td: &TableDesc,
     event: TriggerEvent,
     old: Option<&[Datum]>,
     mut row: Vec<Datum>,
     updated: &[i16],
-) -> Result<Option<Vec<Datum>>> {
+) -> Result<Option<(Vec<Datum>, bool)>> {
     let triggers = select(cx, td.oid, TriggerTiming::Before, true, event, updated);
     if triggers.is_empty() {
-        return Ok(Some(row));
+        return Ok(Some((row, false)));
     }
-    if event == TriggerEvent::Update && td.cols.iter().any(|c| c.generated.is_some()) {
-        return Err(crate::ddl_objects::unsupported_trigger("BEFORE UPDATE row triggers with generated columns"));
+    let updated = &expanded_update_columns(cx, td.oid, updated);
+    if event != TriggerEvent::Delete {
+        clear_generated(td, &mut row);
     }
     for trigger in &triggers {
         let new = (event != TriggerEvent::Delete).then_some(row.as_slice());
         if !condition_holds(cx, trigger, td.ncols(), old, new)? {
             continue;
         }
-        match run_trigger(cx, trigger, td, event, old, new)? {
+        match run_trigger(cx, trigger, td, event, old, new, updated)? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let live_slots =
@@ -202,8 +252,35 @@ pub(crate) fn before_row(
                 for (slot, value) in live_slots.zip(values) {
                     *slot = value;
                 }
+                // PL/pgSQL hands each BEFORE UPDATE trigger a NEW without generated values
+                // (`plpgsql_exec_trigger`); an INSERT carries over what the previous one assigned.
+                if event == TriggerEvent::Update {
+                    clear_generated(td, &mut row);
+                }
             }
             Some(_) => {}
+        }
+    }
+    if event != TriggerEvent::Delete {
+        // A value a trigger assigned to a generated column does not survive.
+        clear_generated(td, &mut row);
+    }
+    Ok(Some((row, true)))
+}
+
+/// Fire the INSTEAD OF INSERT triggers of a view, each receiving the row the previous one returned.
+/// `None`: a trigger returned NULL, so the row does not count.
+pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    let event = TriggerEvent::Insert;
+    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
+    for trigger in &triggers {
+        match run_trigger(cx, trigger, td, event, None, Some(&row), &[])? {
+            None => return Ok(None),
+            Some(values) => {
+                for (slot, value) in row.iter_mut().zip(values) {
+                    *slot = value;
+                }
+            }
         }
     }
     Ok(Some(row))
@@ -220,14 +297,15 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None)? {
             continue;
         }
-        if run_trigger(cx, trigger, &td, event, None, None)?.is_some() {
+        if run_trigger(cx, trigger, &td, event, None, None, &[])?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
     Ok(())
 }
 
-/// [`before_statement`], unless this query level has fired it for the table and event already.
+/// [`before_statement`] unless this query has already fired them: a CTE, the main plan and referential
+/// actions writing the same table fire them once (PG `before_stmt_triggers_fired`).
 pub(crate) fn before_statement_once(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
     if cx.stmt.statement_triggers.fired_before.contains(&(relation, event)) {
         return Ok(());
@@ -297,6 +375,6 @@ pub(crate) fn fire_after(
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
-    run_trigger(cx, &trigger, &td, event, old, new)?;
+    run_trigger(cx, &trigger, &td, event, old, new, &[])?;
     Ok(())
 }

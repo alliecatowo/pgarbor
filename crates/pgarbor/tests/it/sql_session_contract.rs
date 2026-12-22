@@ -359,7 +359,7 @@ fn update_default_uses_column_expressions_for_each_selected_row() {
 }
 
 #[test]
-fn update_tuple_default_prefers_view_default_over_base_default() {
+fn update_tuple_default_takes_the_view_default_or_null() {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query(
@@ -370,7 +370,7 @@ fn update_tuple_default_prefers_view_default_over_base_default() {
     ).expect("seed");
     s.simple_query("UPDATE v SET (b, a) = (DEFAULT, DEFAULT)").expect("update");
     match &s.simple_query("SELECT a, b FROM d").expect("rows")[0].result {
-        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Int4(1), Datum::Int4(30)]]),
+        StatementResult::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Datum::Null, Datum::Int4(30)]]),
         other => panic!("expected rows: {other:?}"),
     }
 }
@@ -431,4 +431,29 @@ fn each_extended_or_query_transaction_starts_when_its_own_statement_does() {
     let output = s.simple_query("SELECT bool_and(c - n < interval '500 ms') FROM stamps").unwrap();
     let pgarbor::StatementResult::Rows { rows, .. } = &output[0].result else { panic!("expected rows") };
     assert_eq!(rows[0][0], pgarbor_types::Datum::Bool(true));
+}
+
+#[test]
+fn startup_options_outrank_stored_database_settings() {
+    let db = Database::in_memory().expect("create");
+    let mut admin = db.session("main", SessionOptions::default()).expect("session");
+    admin.simple_query("ALTER DATABASE postgres SET extra_float_digits = 2").expect("database setting");
+    let startup_gucs = vec![("extra_float_digits".to_string(), "0".to_string())];
+    let mut s = db.session("main", SessionOptions { startup_gucs, ..SessionOptions::default() }).expect("session");
+    s.simple_query("SET extra_float_digits = 3; RESET extra_float_digits").expect("reset");
+    let out = s.simple_query("SHOW extra_float_digits").expect("show");
+    assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Text("0".into())]]));
+}
+
+#[test]
+fn explain_generic_plan_keeps_parameters_in_the_plan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE generic_t(a int)").expect("setup");
+    let out = s.simple_query("EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM generic_t WHERE a > $1").expect("explain");
+    assert!(
+        matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows.iter().any(|r| matches!(&r[0], Datum::Text(t) if t.contains("$1")))),
+        "{:?}",
+        out[0].result
+    );
 }

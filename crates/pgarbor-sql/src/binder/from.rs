@@ -156,6 +156,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     bind_function_factor(b, name, fa.args.clone(), *with_ordinality, alias.as_ref())
                 }
                 None => {
+                    // Reserved SQL value functions are function calls even without parentheses.
+                    if is_sql_value_function(name) {
+                        return bind_function_factor(b, name, Vec::new(), *with_ordinality, alias.as_ref());
+                    }
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));
                     }
@@ -591,6 +595,18 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument
 /// list). Function calls here are implicitly LATERAL. Column naming follows PG
 /// `addRangeTableEntryForFunction` / `chooseScalarFunctionAlias`.
+fn is_sql_value_function(name: &ObjectName) -> bool {
+    let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
+        return false;
+    };
+    id.quote_style.is_none()
+        && matches!(
+            id.value.to_ascii_lowercase().as_str(),
+            "current_catalog" | "current_date" | "current_role" | "current_schema" | "current_time"
+                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "user"
+        )
+}
+
 fn bind_function_factor(
     b: &mut Binder,
     name: &ObjectName,
@@ -666,6 +682,7 @@ fn bind_function_factor(
             let ty = types::resolve_data_type(b, dt, None)?.id;
             cols.push(RangeColumn { name: col_name, ty, dropped: false });
         }
+        describe_json_record(b, &qn.name, &mut call, &cols)?;
         cols
     } else if composite {
         if any_typed {
@@ -1016,7 +1033,10 @@ fn rows_from_member(arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)
     let mut defs = Vec::new();
     for a in it {
         match a {
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. } => {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. }
+            | FunctionArg::ExprNamed {
+                name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), ..
+            } => {
                 defs.push((name, data_type));
             }
             _ => return Err(bad()),
@@ -1052,7 +1072,7 @@ fn bind_rows_from(
         if first_name.is_none() {
             first_name = Some(qn.name.clone());
         }
-        let call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+        let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
         let func_oid = match &call.kind {
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
@@ -1078,6 +1098,7 @@ fn bind_rows_from(
                 let ty = types::resolve_data_type(b, dt, None)?.id;
                 cols.push(RangeColumn { name: col_name, ty, dropped: false });
             }
+            describe_json_record(b, &qn.name, &mut call, &cols)?;
             cols
         } else if composite {
             if !defs.is_empty() {
@@ -1133,7 +1154,7 @@ fn bind_rows_from(
 /// OUT / INOUT / TABLE parameters; PG `build_function_result_tupdesc_t`). Empty when the function has
 /// fewer than two output parameters (a single OUT parameter is a scalar result). Polymorphic output
 /// types are resolved from the call's actual argument types; unnamed outputs are `columnN`.
-fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
+pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
     let Some(oid) = func_oid else { return Vec::new() };
     if oid < 16384 {
         return builtin_proc(oid)
@@ -1204,6 +1225,17 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     }
     let columns = rel.columns.iter().filter(|c| !c.dropped);
     Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
+}
+
+/// The JSON record functions read the wanted columns from their result type, so a column definition
+/// list becomes the call's record shape.
+fn describe_json_record(b: &Binder, name: &str, call: &mut BoundExpr, columns: &[RangeColumn]) -> Result<()> {
+    let suffixes = ["_to_record", "_to_recordset", "_populate_record", "_populate_recordset"];
+    if call.ty.oid == oids::RECORD && suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+        let columns = columns.iter().map(|c| (c.name.clone(), c.ty));
+        call.ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+    }
+    Ok(())
 }
 
 fn only_record_error(pos: Option<u32>) -> PgError {
