@@ -1,6 +1,6 @@
 //! Type casts, input errors and column names found by comparing with PostgreSQL 18.6.
 use crate::support::{seen, session};
-use pgarbor::{Database, StatementResult};
+use pgarbor::{Database, FormatCode, StatementResult};
 
 fn check(cases: &[(&str, &str)]) {
     let db = Database::in_memory().expect("create");
@@ -38,4 +38,48 @@ fn cast_columns_take_the_written_type_name() {
     let StatementResult::Rows { columns, .. } = &output[0].result else { panic!("expected rows") };
     let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["_int4", "int2vector", "oidvector", "int4", "int4"]);
+}
+
+#[test]
+fn binary_parameters_that_are_short_or_long() {
+    use pgarbor_types::oids;
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let mut bind = |sql: &str, ty: u32, bytes: Vec<u8>| {
+        s.parse("", sql, &[ty]).expect("parse");
+        let bound = s.bind("", "", &[FormatCode::Binary], &[Some(bytes)], &[]);
+        let error = bound.expect_err("rejected");
+        s.sync().expect("sync");
+        format!("{} {}", error.sqlstate.code(), error.message)
+    };
+    let short = "08P01 insufficient data left in message";
+    let long = "22P03 incorrect binary data format in bind parameter 1";
+    assert_eq!(bind("SELECT $1", oids::INT4, vec![0; 3]), short);
+    assert_eq!(bind("SELECT $1", oids::INT4, vec![0; 5]), long);
+    assert_eq!(bind("SELECT $1", oids::BOOL, vec![]), "08P01 no data left in message");
+}
+
+#[test]
+fn binary_parameters_of_structured_types() {
+    use pgarbor_types::oids;
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let ints = |values: &[i32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+    let mut bind = |ty: u32, bytes: Vec<u8>| {
+        s.parse("", "SELECT $1", &[ty]).expect("parse");
+        let bound = s.bind("", "", &[FormatCode::Binary], &[Some(bytes)], &[]);
+        let seen = bound.err().map(|e| format!("{} {}", e.sqlstate.code(), e.message));
+        s.sync().expect("sync");
+        seen.unwrap_or_default()
+    };
+    // int4[] whose one element has five bytes.
+    let mut array = ints(&[1, 0, 23, 1, 1, 5]);
+    array.extend([0; 5]);
+    assert_eq!(bind(oids::INT4_ARRAY, array), "22P03 improper binary format in array element 1");
+    // An empty int2vector is an array with no dimensions, which PG refuses.
+    assert_eq!(bind(oids::INT2VECTOR, ints(&[1, 0, 21, 0, 0])), "22P03 invalid int2vector data");
+    assert_eq!(bind(2970, ints(&[1])), "08P01 insufficient data left in message");
+    let mut snapshot = ints(&[1]);
+    snapshot.extend([5u64, 1, 5].iter().flat_map(|v| v.to_be_bytes()));
+    assert_eq!(bind(5038, snapshot), "22P03 invalid external pg_snapshot data");
 }

@@ -185,10 +185,15 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.receive {
+        "pg_snapshot_recv" | "txid_snapshot_recv" => crate::txid_snapshot::recv(buf),
         "jsonpath_recv" => crate::jsonpath::funcs::recv(ctx.codec(), buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "tidrecv" => crate::tid::recv(buf),
         "cash_recv" => money_recv(buf),
+        // Both start with a four-byte count.
+        "tsvectorrecv" | "tsqueryrecv" if buf.len() < 4 => {
+            Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"))
+        }
         "tsvectorrecv" => {
             let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
             // No text form has one, so the value could not be read back.
@@ -226,6 +231,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         "jsonpath_send" => crate::jsonpath::funcs::send(ctx.codec(), d),
         "bit_send" | "varbit_send" => bit_send(d),
         "tidsend" => crate::tid::send(d),
+        "pg_snapshot_send" | "txid_snapshot_send" => crate::txid_snapshot::send(d),
         "cash_send" => money_send(d),
         "tsvectorsend" => match d {
             Datum::TsVector(v) => Ok(v.send()),
@@ -372,7 +378,14 @@ fn bit_recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (header, packed) = buf.split_first_chunk::<4>().ok_or_else(|| {
         PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message")
     })?;
-    let len = u32::try_from(i32::from_be_bytes(*header)).map_err(|_| pg_io::invalid_binary(""))?;
+    // PG's VARBITMAXLEN is the last multiple of 8 an int32 holds.
+    let len = u32::try_from(i32::from_be_bytes(*header))
+        .ok()
+        .filter(|len| *len <= (i32::MAX as u32) / 8 * 8)
+        .ok_or_else(|| {
+            let message = "invalid length in external bit string";
+            PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, message)
+        })?;
     let expected = (len as usize).div_ceil(8);
     if packed.len() < expected {
         return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));

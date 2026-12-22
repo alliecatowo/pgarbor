@@ -169,7 +169,10 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|error| {
+            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|mut error| {
+                if pgarbor_types::io::is_unread_binary(&error) {
+                    error.message = format!("incorrect binary data format in bind parameter {}", index + 1);
+                }
                 let text = bytes.as_deref().filter(|_| format == FormatCode::Text);
                 self.parameter_context(error, portal, index, text)
             })?;

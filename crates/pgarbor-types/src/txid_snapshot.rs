@@ -15,7 +15,7 @@ use crate::context::FuncCtx;
 use crate::datum::{Datum, type_mismatch};
 use crate::func::{FuncImpl, ScalarFn, SetIter};
 use crate::io;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 
 /// 2^63 as an `xid8`: rejected for `xmin` and `xmax` by PG 18.6.
 const REJECTED_BOUND: u64 = 1 << 63;
@@ -107,6 +107,53 @@ pub(crate) fn render(snap: &Snapshot) -> String {
 /// Text input (`txid_snapshot_in`).
 pub(crate) fn input(s: &str) -> Result<Datum> {
     Ok(Datum::Text(render(&parse(s)?)))
+}
+
+/// Binary input (`pg_snapshot_recv`): the `xip` count, `xmin`, `xmax`, then the `xip` members.
+/// Bytes past the last member are reported by the caller.
+pub(crate) fn recv(buf: &[u8]) -> Result<Datum> {
+    let bad = || PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, "invalid external pg_snapshot data");
+    let short = || PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message");
+    let (count, mut rest) = buf.split_first_chunk::<4>().ok_or_else(short)?;
+    // PG's PG_SNAPSHOT_MAX_NXIP: what fits in one allocation.
+    let count = u32::try_from(i32::from_be_bytes(*count)).ok().filter(|n| *n <= 134_217_724).ok_or_else(bad)?;
+    let mut next = || {
+        let (head, tail) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+        rest = tail;
+        Ok::<u64, PgError>(u64::from_be_bytes(*head))
+    };
+    let (xmin, xmax) = (next()?, next()?);
+    if xmin == 0 || xmin == REJECTED_BOUND || xmax == REJECTED_BOUND || xmax < xmin {
+        return Err(bad());
+    }
+    let mut xip: Vec<u64> = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let x = next()?;
+        if x < xmin || x > xmax || xip.last().is_some_and(|&last| x < last) {
+            return Err(bad());
+        }
+        // A repeated member is dropped, and counts one member fewer.
+        if xip.last() != Some(&x) {
+            xip.push(x);
+        }
+        left -= 1;
+    }
+    if !rest.is_empty() {
+        return Err(io::invalid_binary(""));
+    }
+    Ok(Datum::Text(render(&Snapshot { xmin, xmax, xip })))
+}
+
+/// Binary output (`pg_snapshot_send`).
+pub(crate) fn send(d: &Datum) -> Result<Vec<u8>> {
+    let snap = snapshot_of(Some(d))?;
+    let count = i32::try_from(snap.xip.len()).map_err(|_| PgError::internal("snapshot is too large"))?;
+    let mut out = count.to_be_bytes().to_vec();
+    for x in [snap.xmin, snap.xmax].into_iter().chain(snap.xip) {
+        out.extend_from_slice(&x.to_be_bytes());
+    }
+    Ok(out)
 }
 
 /// Text output (`txid_snapshot_out`): the stored value is already canonical.

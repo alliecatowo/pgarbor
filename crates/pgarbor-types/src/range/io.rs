@@ -205,7 +205,7 @@ impl<'a> Message<'a> {
     }
 
     fn finish(&self) -> Result<()> {
-        if self.0.is_empty() { Ok(()) } else { Err(tio::invalid_binary("")) }
+        if self.0.is_empty() { Ok(()) } else { Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format")) }
     }
 }
 
@@ -214,8 +214,10 @@ pub(crate) fn range_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let subtype = TypeId::new(range_info(ctx.env, ty.oid)?.subtype, ty.typmod);
     let mut msg = Message(buf);
     // PostgreSQL ignores flag bits it does not know.
-    let flags = msg.take(1)?[0];
-    let range = Range::from_flags(ty.oid, flags, || tio::recv(ctx, subtype, msg.field()?))?;
+    let Ok(&[flags]) = msg.take(1) else {
+        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message"));
+    };
+    let range = Range::from_flags(ty.oid, flags, || tio::recv_leading(ctx, subtype, msg.field()?))?;
     msg.finish()?;
     let range = match range.bounds {
         None => Range::empty(ty.oid),
