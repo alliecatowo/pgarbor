@@ -145,3 +145,32 @@ fn records_and_arrays_of_records_compare_by_their_declared_column_types() {
         assert_eq!(s.simple_query(query).expect_err(query).message, message, "{query}");
     }
 }
+
+#[test]
+fn a_grouping_key_without_columns_is_null_only_as_the_grouping_target() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    for (query, expected) in [
+        ("SELECT now() IS NULL, count(*) FROM t GROUP BY GROUPING SETS ((now()), ())", "(f,4) (f,4)"),
+        (
+            "SELECT (SELECT 1), (SELECT 1), (SELECT 1) + 1, count(*) FROM t GROUP BY GROUPING SETS ((1), ()) ORDER BY 1",
+            "(1,1,2,4) (,1,2,4)",
+        ),
+        ("SELECT 1 + 1, 2, count(*) FROM t GROUP BY GROUPING SETS ((1 + 1), ()) ORDER BY 1", "(2,2,4) (,2,4)"),
+        ("SELECT count(*) FROM t GROUP BY CUBE ((SELECT 1)) HAVING count(*) > (SELECT 1)", "(4) (4)"),
+        ("SELECT (SELECT t.a) IS NULL, count(*) FROM t WHERE a = 1 GROUP BY ROLLUP ((SELECT t.a)) ORDER BY 1", "(f,1) (t,1)"),
+    ] {
+        assert_eq!(texts(&mut s, query), expected, "{query}");
+    }
+}
+
+#[test]
+fn grouping_in_a_window_key_names_its_own_argument() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    let query = "SELECT grouping(b), grouping(a), count(*) OVER (PARTITION BY grouping(a)), count(*) OVER (PARTITION BY grouping(b)) \
+                 FROM t GROUP BY GROUPING SETS ((a), (a, b), ()) ORDER BY 2, 1";
+    assert_eq!(texts(&mut s, query), "(0,0,7,4) (0,0,7,4) (0,0,7,4) (0,0,7,4) (1,0,7,4) (1,0,7,4) (1,0,7,4) (1,1,1,4)");
+}

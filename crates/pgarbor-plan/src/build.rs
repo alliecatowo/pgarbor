@@ -142,9 +142,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         // against the final projection, so both must see the same (simplified) expressions.
         let mut simplified = simplify_select_exprs(st, sel)?;
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
+        if grouped {
+            plan = compute_group_keys(plan, &simplified);
+            agg::name_fixed_keys(st, &mut simplified)?;
+        }
         let sel = &simplified;
         if grouped {
-            plan = compute_group_keys(plan, sel);
             plan = agg::build_aggregate(st, plan, sel, lifted)?;
         }
         if !sel.windows.is_empty() {

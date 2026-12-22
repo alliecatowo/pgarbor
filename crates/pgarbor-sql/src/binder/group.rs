@@ -105,13 +105,14 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
     Ok(GroupBy { exprs, sets })
 }
 
-/// Rewrite `Grouping` nodes (module docs). Operates on the target list, HAVING and ORDER BY
-/// expressions of the block (the caller passes mutable references to all of them).
+/// Rewrite `Grouping` nodes (module docs). Operates on the target list (with the ORDER BY expressions),
+/// HAVING and the window keys of the block (the caller passes mutable references to all of them).
 pub fn resolve_pending_groupings(
     b: &mut Binder,
     group: &GroupBy,
     target_list: &mut [TargetEntry],
     having: Option<&mut BoundExpr>,
+    windows: &mut [WindowDef],
 ) -> Result<()> {
     let pending: Vec<BoundExpr> = b.scope()?.pending_grouping.clone();
     let positions: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
@@ -127,12 +128,16 @@ pub fn resolve_pending_groupings(
         }
         pending.iter().map(|p| grouped.iter().position(|g| *g == p)).collect()
     };
-    let arg_pos: Vec<Option<u32>> = b.scope()?.pending_grouping_pos.clone();
     for entry in target_list.iter_mut() {
         resolve_grouping_node(&mut entry.expr, &map, &positions)?;
     }
     if let Some(having) = having {
         resolve_grouping_node(having, &map, &positions)?;
+    }
+    for w in windows {
+        for e in w.partition_by.iter_mut().chain(w.order_by.iter_mut().map(|k| &mut k.expr)) {
+            resolve_grouping_node(e, &map, &positions)?;
+        }
     }
     Ok(())
 }

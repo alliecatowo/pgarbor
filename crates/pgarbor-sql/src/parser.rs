@@ -2139,7 +2139,8 @@ fn in_parens(toks: Vec<TokenWithSpan>, groups: &[(usize, usize)]) -> Vec<TokenWi
 }
 
 /// An element of `CUBE`, `ROLLUP` or `GROUPING SETS` that begins with a parenthesis but goes on after it,
-/// `ROLLUP ((a) + 1)`, goes in parentheses: sqlparser reads the first ones as the whole element.
+/// `ROLLUP ((a) + 1)`, or that is a sub-select goes in parentheses: sqlparser reads the first ones as the
+/// list of the element's expressions.
 fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut groups = Vec::new();
     for (i, t) in toks.iter().enumerate() {
@@ -2152,7 +2153,9 @@ fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             let Some(first) = next_significant(&toks, from).filter(|&k| k < to) else { continue };
             let last = (first..to).rfind(|&k| !matches!(toks[k].token, Token::Whitespace(_)));
             if let (Token::LParen, Some(last)) = (&toks[first].token, last) {
-                if closing_paren(&toks, first).is_some_and(|end| end != last) {
+                let select = next_significant(&toks, first + 1).and_then(|k| bare_word(&toks[k].token));
+                let select = matches!(select.as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                if select || closing_paren(&toks, first).is_some_and(|end| end != last) {
                     groups.push((first, last));
                 }
             }

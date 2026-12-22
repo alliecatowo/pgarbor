@@ -119,6 +119,7 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
 
 use crate::context::PlannerState;
+use crate::agg::key_expr;
 use crate::plan::{
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection, SeqScan,
@@ -385,6 +386,10 @@ fn window_texts(
 
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
+    if !st.fixed_keys.is_empty() {
+        let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
+        return render_with_windows(st, &shown, sc, Vec::new());
+    }
     render_with_windows(st, e, sc, Vec::new())
 }
 
@@ -417,7 +422,7 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
 /// parenthesized, because PG reaches it through a child output that is not a `Var`.
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     let text = render_one(st, e, sc)?;
-    Ok(match &e.kind {
+    Ok(match &key_expr(st, e).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_) => text,
         _ => format!("({text})"),
     })

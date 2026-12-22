@@ -40,8 +40,8 @@ use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr,
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
-use crate::context::{PlannerState, OUTER_AGG_RT};
-use crate::cte::declares_ctes;
+use crate::context::{PlannerState, FIXED_KEY_RT, OUTER_AGG_RT};
+use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
 use crate::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
@@ -141,6 +141,55 @@ fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr
     Ok(call)
 }
 
+/// Grouping sets leave a key NULL in the groups that do not have it. PG does that to the columns inside
+/// the key, so a key without any, such as `now()` or `(SELECT 1)`, is NULL only where it is the grouping
+/// target itself; the same expression anywhere else keeps its value (but not a bare column of an
+/// enclosing query, nor a volatile or set-returning key). Such a target, and the window keys equal to
+/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]).
+pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<()> {
+    if sel.group_by.sets.is_none() {
+        return Ok(());
+    }
+    for &idx in &sel.group_by.exprs {
+        let Some(entry) = sel.target_list.get_mut(idx) else { continue };
+        let e = &entry.expr;
+        if matches!(e.kind, ExprKind::Column(_)) || e.contains_srf() || calls_volatile(e) || reads_row(e)? {
+            continue;
+        }
+        let index = u32::try_from(st.fixed_keys.len()).map_err(|_| PgError::internal("too many grouping keys"))?;
+        let named = BoundExpr::column(0, FIXED_KEY_RT + index, 1, entry.expr.ty);
+        let key = std::mem::replace(&mut entry.expr, named.clone());
+        for w in &mut sel.windows {
+            for e in w.partition_by.iter_mut().chain(w.order_by.iter_mut().map(|k| &mut k.expr)) {
+                if *e == key {
+                    *e = named.clone();
+                }
+            }
+        }
+        st.fixed_keys.push(key);
+    }
+    Ok(())
+}
+
+/// Whether `e` reads a column of its own query level, in a sub-select too.
+fn reads_row(e: &BoundExpr) -> Result<bool> {
+    let mut found = false;
+    walk_expr(&mut e.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
+        found |= matches!(&n.kind, ExprKind::Column(c) if c.levels_up == depth);
+        Ok(found)
+    })?;
+    Ok(found)
+}
+
+/// What the grouping key `e` computes from an input row.
+pub fn key_expr<'e>(st: &'e PlannerState, e: &'e BoundExpr) -> &'e BoundExpr {
+    let index = match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index < OUTER_AGG_RT => c.rt_index.checked_sub(FIXED_KEY_RT),
+        _ => None,
+    };
+    index.and_then(|i| st.fixed_keys.get(i as usize)).unwrap_or(e)
+}
+
 /// Wrap `input` in a `LogicalAggregate` for `sel` (module docs "Logical build"). `lifted` are the
 /// level's aggregates found by [`lift_outer_aggregates`].
 pub fn build_aggregate(
@@ -223,7 +272,7 @@ pub fn build_aggregate(
             // Sub-selects read them too.
             walk_expr(&mut root.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
                 if let ExprKind::Column(c) = &n.kind {
-                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < OUTER_AGG_RT {
+                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < FIXED_KEY_RT {
                         let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
                         if !group_exprs.contains(&own) && !extra.contains(&own) {
                             extra.push(own);
@@ -285,7 +334,7 @@ pub fn build_aggregate(
     let mut rels: Vec<u32> = Vec::new();
     for g in &group_exprs {
         if let ExprKind::Column(c) = &g.kind {
-            if c.levels_up == 0 {
+            if c.levels_up == 0 && c.rt_index < FIXED_KEY_RT {
                 rels.push(c.rt_index);
             }
         }
@@ -397,7 +446,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let kind = NodeKind::Aggregate(Box::new(AggregateNode {
         strategy,
         input,
-        group_keys: a.group_exprs.clone(),
+        group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
         aggs,
         grouping_sets: a.grouping_sets.clone(),
         having,
