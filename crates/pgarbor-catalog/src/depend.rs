@@ -955,6 +955,7 @@ mod derive_tests {
             fk: None,
             check: None,
             parent: 0,
+            triggers: Vec::new(),
         }
     }
 

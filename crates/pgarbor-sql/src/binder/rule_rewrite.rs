@@ -760,7 +760,7 @@ impl Source {
             BoundStatement::Update(upd) => {
                 sel.range_table = dml_range_table(b, &upd.range_table, upd.target_rt, rel)?;
                 sel.from = std::iter::once(FromItem::Range(upd.target_rt)).chain(upd.from.clone()).collect();
-                sel.where_ = upd.where_.clone();
+                sel.where_ = with_policies(&upd.policies, &upd.where_);
                 sel.target_list = old_columns(rel, upd.target_rt);
                 for c in &rel.columns {
                     let assigned = upd
@@ -787,7 +787,7 @@ impl Source {
             BoundStatement::Delete(del) => {
                 sel.range_table = dml_range_table(b, &del.range_table, del.target_rt, rel)?;
                 sel.from = std::iter::once(FromItem::Range(del.target_rt)).chain(del.using.clone()).collect();
-                sel.where_ = del.where_.clone();
+                sel.where_ = with_policies(&del.policies, &del.where_);
                 sel.target_list = old_columns(rel, del.target_rt);
                 sel.target_list.extend(nulls("new"));
             }
@@ -940,6 +940,11 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
         sel.target_list.push(output(expr, format!("new.{}", c.name)));
     }
     Ok(())
+}
+
+/// The condition of the rows a rewritten UPDATE or DELETE changes: `where_` behind the row security conditions.
+fn with_policies(policies: &[BoundExpr], where_: &Option<BoundExpr>) -> Option<BoundExpr> {
+    policies.iter().chain(where_).cloned().fold(None, |all, q| Some(conjoin(all, q)))
 }
 
 fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {

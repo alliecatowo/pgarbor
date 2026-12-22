@@ -20,10 +20,13 @@ use std::rc::Rc;
 
 use pgarbor_common::Result;
 use pgarbor_plan::explain_fmt::NodeActual;
-use pgarbor_plan::plan::{CteBodyPlan, NodeKind, Plan, PlanKind, PlanNode};
+use pgarbor_plan::plan::{CteBodyPlan, CteDef, NodeKind, Plan, PlanKind, PlanNode};
+use pgarbor_types::TypeId;
 
+use crate::trigger_stats::TriggerStats;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
+use crate::store_space::{NodeStores, SharedStore, StoreSpace};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::{
     modify, node_agg, node_basic, node_bitmap, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
@@ -38,19 +41,77 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
     /// Next pre-order node index.
     pub counter: usize,
+    /// The row stores nodes keep, by the index of the node (see [`crate::store_space`]).
+    pub(crate) stores: NodeStores,
+    cte_stores: Vec<(u32, SharedStore)>,
     /// A `LockRows` node was built.
     pub locks_rows: bool,
+    /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
+    rewinds: bool,
+    /// Operators built so far that change a table.
+    pub(crate) changes: usize,
 }
 
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, locks_rows: false }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
     pub fn table_desc(&self, oid: pgarbor_common::Oid) -> Result<Rc<TableDesc>> {
         table_desc(self.cx, oid)
+    }
+
+    /// [`BuildCtx::child`] for a node whose rows are read again and again.
+    pub fn rewound_child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+        self.rewinds = true;
+        self.child(node)
+    }
+
+    pub fn take_rewinds(&mut self) -> bool {
+        std::mem::take(&mut self.rewinds)
+    }
+
+    /// Index in the actuals of the node being built, before its children are.
+    pub(crate) fn node(&self) -> usize {
+        self.counter.saturating_sub(1)
+    }
+
+    /// Give a node of the plan that has no operator of its own its place in the actuals.
+    pub(crate) fn add_node(&mut self) -> usize {
+        if let Some(s) = &self.stats {
+            s.borrow_mut().push(NodeActual::default());
+        }
+        self.counter += 1;
+        self.node()
+    }
+
+    /// A store for rows of these types that the node being built reports, if statistics are collected.
+    pub(crate) fn store(&mut self, types: Vec<TypeId>) -> Option<SharedStore> {
+        self.stats.as_ref()?;
+        let store = Rc::new(RefCell::new(StoreSpace::new(self.cx, types)));
+        self.stores.push((self.node(), vec![Rc::clone(&store)]));
+        Some(store)
+    }
+
+    /// A store that is there before the node runs. The caller registers it.
+    pub(crate) fn open_store(&self, types: Vec<TypeId>) -> Option<SharedStore> {
+        self.stats.as_ref()?;
+        let mut store = StoreSpace::new(self.cx, types);
+        store.open();
+        Some(Rc::new(RefCell::new(store)))
+    }
+
+    /// The store of a CTE, which all its scans share.
+    pub(crate) fn cte_store(&mut self, cte: &CteDef) -> Option<SharedStore> {
+        self.stats.as_ref()?;
+        if let Some((_, store)) = self.cte_stores.iter().find(|(id, _)| *id == cte.id) {
+            return Some(Rc::clone(store));
+        }
+        let store = self.open_store(cte.columns.iter().map(|c| c.ty).collect())?;
+        self.cte_stores.push((cte.id, Rc::clone(&store)));
+        Some(store)
     }
 
     /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
@@ -61,7 +122,11 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
         if let Some(s) = &self.stats {
             s.borrow_mut().push(NodeActual::default());
         }
+        if !matches!(node.kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Limit(_) | NodeKind::Sort(_)) {
+            self.rewinds = false;
+        }
         let op = build_node(self, node)?;
+        self.rewinds = false;
         Ok(match &self.stats {
             Some(s) => Box::new(Instrumented::new(op, idx, Rc::clone(s))),
             None => op,
@@ -154,6 +219,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
             rt.ctes.push(node_cte::build_cte_rt(def, &mut b)?);
         }
         rt.stats = b.stats.clone();
+        rt.stores = std::mem::take(&mut b.stores);
         (root, rt, b.locks_rows)
     };
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
@@ -177,6 +243,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     };
     let view = if reads_after_writes || stable_triggers { cx.txn.open_read_view() } else { None };
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
+    stream.trigger_stats = stream.rt.stats.is_some().then(|| TriggerStats::new(cx.se.env.snapshot(), plan));
     stream.view = view;
     stream.locks_rows = locks_rows;
     stream.writes = modify_ctes

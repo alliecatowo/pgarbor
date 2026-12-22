@@ -27,6 +27,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{JoinType, NestedLoopNode, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
@@ -41,7 +42,7 @@ pub fn build_nested_loop(node: &PlanNode, n: &NestedLoopNode, b: &mut BuildCtx) 
     let _ = node;
     check_join_type(n.join_type)?;
     let outer = b.child(&n.outer)?;
-    let inner = b.child(&n.inner)?;
+    let inner = b.rewound_child(&n.inner)?;
     Ok(Box::new(NestLoop::new(
         n.join_type,
         outer,
@@ -104,12 +105,16 @@ struct NestLoop {
     outer_row: Option<Row>,
     /// Parameters the inner side currently sees as `OuterRef{0, i}`.
     params: Rc<Vec<Datum>>,
+    /// The epoch of that frame.
+    epoch: u64,
     /// The current outer row has matched at least one inner row.
     matched: bool,
     /// The outer side is exhausted.
     done: bool,
     /// Counter for interrupt polling (`Executor::tick`).
     ticks: u32,
+    /// Pairs the qualification rejected.
+    removed: u64,
 }
 
 impl NestLoop {
@@ -130,9 +135,11 @@ impl NestLoop {
             inner_width,
             outer_row: None,
             params: Rc::new(Vec::new()),
+            epoch: 0,
             matched: false,
             done: false,
             ticks: 0,
+            removed: 0,
         }
     }
 
@@ -154,7 +161,9 @@ impl NestLoop {
         let params = Rc::new(params);
         let inner = &mut self.inner;
         let frame = Rc::clone(&params);
-        ex.with_outer(Rc::clone(&params), |ex| inner.rescan(ex, frame.as_slice()))?;
+        // Without parameters the inner side is the same for every outer row, and can keep what it has buffered.
+        self.epoch = if self.inner_params.is_empty() { ex.epoch() } else { ex.new_epoch() };
+        ex.with_frame(Rc::clone(&params), self.epoch, |ex| inner.rescan(ex, frame.as_slice()))?;
         self.params = params;
         self.outer_row = Some(o);
         self.matched = false;
@@ -165,7 +174,7 @@ impl NestLoop {
     fn pull_inner(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let inner = &mut self.inner;
         let frame = Rc::clone(&self.params);
-        ex.with_outer(frame, |ex| inner.next(ex))
+        ex.with_frame(frame, self.epoch, |ex| inner.next(ex))
     }
 
     /// The join loop (module docs). Each call returns the next output row or `None` when the outer
@@ -192,6 +201,7 @@ impl NestLoop {
                         None => true,
                     };
                     if !pass {
+                        self.removed += 1;
                         continue;
                     }
                     self.matched = true;
@@ -241,6 +251,10 @@ impl NestLoop {
 impl RowSource for NestLoop {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         self.next_row(ex)
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { removed_by_join_filter: self.qual.as_ref().map(|_| self.removed), ..ScanCounters::default() }
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {

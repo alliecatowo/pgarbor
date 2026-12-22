@@ -127,7 +127,9 @@ impl RowSource for DistinctOp {
                 if self.seen.insert(key) {
                     if let Some(memory) = &mut self.memory {
                         let keys: Vec<Datum> = self.key.slots.iter().filter_map(|s| row.get(*s).cloned()).collect();
-                        memory.add_group(ex.cx, &self.key.types, &keys)?;
+                        if memory.add_group(ex.cx, 0, &self.key.types, &keys).is_none() {
+                            self.memory = None;
+                        }
                     }
                     return Ok(Some(row));
                 }
@@ -261,7 +263,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
     let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
     // The table is sized for the groups expected, not for the input rows the node shows.
     let expected = pgarbor_plan::cost::estimate_distinct(node.est.rows, types.len())?;
-    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, expected, &[]) } else { None };
+    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, &[(types.len(), expected)], &[], &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
         hashed,

@@ -444,6 +444,7 @@ impl<'a> CatalogTxn<'a> {
                 derived.parent = key.oid;
                 derived.is_local = false;
                 derived.inh_count = 1;
+                derived.triggers = self.trigger_oids(&derived)?;
                 self.put(CatalogObject::Constraint(derived))?;
                 self.record_created(ObjectAddress::constraint(oid));
                 if validate && key.validated {

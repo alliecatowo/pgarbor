@@ -96,6 +96,14 @@ impl ScanSource {
     }
 }
 
+/// A row security condition of a scan and its security level. The conditions of the statement itself come after all of
+/// them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Policy {
+    pub level: u32,
+    pub qual: BoundExpr,
+}
+
 /// A leaf scan with its pushed-down quals.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +114,9 @@ pub struct LogicalScan {
     /// AND-ed conjuncts evaluated by the scan (bind-time terms, only this rt_index's columns plus outer
     /// references).
     pub quals: Vec<BoundExpr>,
+    /// Row security conditions, which come first: no function that could tell of a row they hide sees it.
+    /// `planner::scan_conditions` puts them in front of `quals`, too.
+    pub policies: Vec<Policy>,
     /// The scan needs the rowid slot (UPDATE/DELETE target, FOR UPDATE).
     pub with_rowid: bool,
     /// System columns the statement reads (`attnum` -1..-5), appended after the row identity slot.

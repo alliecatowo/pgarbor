@@ -583,7 +583,7 @@ fn mark_refs(scope: &mut QueryScope, refs: &[ColumnRef]) {
 }
 
 /// Make every level-0 column reference of `expr` refer `by` scopes further out.
-fn shift_levels(expr: BoundExpr, by: u32) -> Result<BoundExpr> {
+pub(super) fn shift_levels(expr: BoundExpr, by: u32) -> Result<BoundExpr> {
     if by == 0 {
         return Ok(expr);
     }

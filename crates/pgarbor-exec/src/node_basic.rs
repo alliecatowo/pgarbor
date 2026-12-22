@@ -27,6 +27,7 @@ use pgarbor_types::Datum;
 use crate::build::BuildCtx;
 use crate::eval::{eval_exprs, eval_qual};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use crate::store_space::SharedStore;
 
 /// Filter operator: passes the input rows for which the predicate is TRUE.
 struct FilterOp {
@@ -89,6 +90,10 @@ impl RowSource for ProjectOp {
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.input.rescan(ex, params)
     }
+
+    fn set_tuple_bound(&mut self, ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        self.input.set_tuple_bound(ex, bound)
+    }
 }
 
 /// Append operator (UNION ALL): drains the children in order.
@@ -120,6 +125,10 @@ impl RowSource for AppendOp {
         self.idx = 0;
         Ok(())
     }
+
+    fn set_tuple_bound(&mut self, ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        self.children.iter_mut().try_for_each(|child| child.set_tuple_bound(ex, bound))
+    }
 }
 
 /// Materialize operator: buffers the child's rows and replays them on rescans whose epoch is
@@ -137,11 +146,13 @@ struct MaterializeOp {
     epoch: Option<u64>,
     /// The child reads no outer parameters, so the buffer stays valid across parameter frames.
     param_free: bool,
+    /// With statistics: what it takes.
+    store: Option<SharedStore>,
 }
 
 /// A `MaterializeOp` over `child`; see the fields for `param_free`.
-pub(crate) fn materialize(child: Box<dyn RowSource>, param_free: bool) -> Box<dyn RowSource> {
-    Box::new(MaterializeOp { child, buf: Vec::new(), pos: 0, child_done: false, epoch: None, param_free })
+pub(crate) fn materialize(child: Box<dyn RowSource>, param_free: bool, store: Option<SharedStore>) -> Box<dyn RowSource> {
+    Box::new(MaterializeOp { child, buf: Vec::new(), pos: 0, child_done: false, epoch: None, param_free, store })
 }
 
 impl RowSource for MaterializeOp {
@@ -156,9 +167,15 @@ impl RowSource for MaterializeOp {
         }
         if self.epoch.is_none() {
             self.epoch = Some(ex.epoch());
+            if let Some(store) = &self.store {
+                store.borrow_mut().open();
+            }
         }
         match self.child.next(ex)? {
             Some(row) => {
+                if let Some(store) = &self.store {
+                    store.borrow_mut().add(ex.cx, &row);
+                }
                 self.buf.push(row.clone());
                 self.pos += 1;
                 Ok(Some(row))
@@ -175,7 +192,14 @@ impl RowSource for MaterializeOp {
             // Same parameter frame as when the buffer was filled: replay from memory. The child is
             // not touched; if it was only partially consumed, the next pull continues it.
             self.pos = 0;
+            if let Some(store) = &self.store {
+                store.borrow_mut().rewind();
+            }
             return Ok(());
+        }
+        // PostgreSQL starts over with a new store.
+        if let Some(store) = &self.store {
+            store.borrow_mut().renew();
         }
         self.buf.clear();
         self.pos = 0;
@@ -211,9 +235,10 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
 }
 
 /// Builds a Materialize operator (module docs).
-pub fn build_materialize(_node: &PlanNode, n: &MaterializeNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_materialize(node: &PlanNode, n: &MaterializeNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let store = b.store(node.out_types());
     let child = b.child(&n.input)?;
-    Ok(materialize(child, false))
+    Ok(materialize(child, false, store))
 }
 
 #[cfg(test)]
@@ -333,6 +358,7 @@ mod tests {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
             let mut op = MaterializeOp {
+                store: None,
                 child: VecSource::boxed(vec![int_row(1), int_row(2), int_row(3)], &pulls, &rescans),
                 buf: Vec::new(),
                 pos: 0,
@@ -359,6 +385,7 @@ mod tests {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
             let mut op = MaterializeOp {
+                store: None,
                 child: VecSource::boxed(vec![int_row(1), int_row(2), int_row(3)], &pulls, &rescans),
                 buf: Vec::new(),
                 pos: 0,
@@ -384,6 +411,7 @@ mod tests {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
             let mut op = MaterializeOp {
+                store: None,
                 child: VecSource::boxed(vec![int_row(7)], &pulls, &rescans),
                 buf: Vec::new(),
                 pos: 0,
@@ -408,6 +436,7 @@ mod tests {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
             let mut op = MaterializeOp {
+                store: None,
                 child: VecSource::boxed(Vec::new(), &pulls, &rescans),
                 buf: Vec::new(),
                 pos: 0,

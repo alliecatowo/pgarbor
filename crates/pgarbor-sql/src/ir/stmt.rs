@@ -303,6 +303,9 @@ pub struct BoundUpdate {
     /// `UPDATE .. FROM a, b` items (join tree over the range table).
     pub from: Vec<FromItem>,
     pub assignments: Vec<Assignment>,
+    /// Row security conditions on the target, the first at the lowest security level: no function that could
+    /// tell of a row they hide may see it. `where_` comes after them.
+    pub policies: Vec<BoundExpr>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
     /// As in [`BoundInsert`].
@@ -320,6 +323,9 @@ pub struct BoundDelete {
     pub ctes: Vec<BoundCte>,
     /// `DELETE .. USING a, b`.
     pub using: Vec<FromItem>,
+    /// Row security conditions on the target, the first at the lowest security level: no function that could
+    /// tell of a row they hide may see it. `where_` comes after them.
+    pub policies: Vec<BoundExpr>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
     /// As in [`BoundInsert`].

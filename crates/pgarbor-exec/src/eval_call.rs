@@ -287,8 +287,11 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     if f.func >= FIRST_USER_OID {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;
         let const_args = f.args.iter().all(is_constant_arg);
-        return crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args)
-            .map(|o| o.into_scalar());
+        ex.cx.stmt.call_collation = f.input_collation;
+        let out = crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args);
+        // Nothing took it if the call was refused.
+        ex.cx.stmt.call_collation = 0;
+        return out.map(|o| o.into_scalar());
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
