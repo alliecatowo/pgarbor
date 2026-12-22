@@ -777,7 +777,14 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    let mut table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    // An INSERT has no scan of its target: RETURNING and ON CONFLICT reads are checked by the write.
+    if let Some(entry) = ins.range_table.first() {
+        if entry.access.select || !entry.access.select_cols.is_empty() {
+            table.select_cols = entry.access.select_cols.clone();
+            table.select_acl = Some(target.oid);
+        }
+    }
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },

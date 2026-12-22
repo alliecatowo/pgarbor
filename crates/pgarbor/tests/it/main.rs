@@ -15,6 +15,7 @@ mod branch_reset_recovery;
 mod branch_since_fork;
 mod create_table_like;
 mod cte_scope_contract;
+mod dml_privileges;
 mod enum_array_hash;
 mod enum_rename_persistence;
 mod enum_uncommitted_label;
