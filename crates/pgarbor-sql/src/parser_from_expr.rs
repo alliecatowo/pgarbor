@@ -1,0 +1,130 @@
+//! `func_expr_common_subexpr` as a FROM item (gram.y `func_table` takes any `func_expr_windowless`).
+//!
+//! sqlparser reads a FROM item as `name(args)`, so `CAST(x AS t)`, `SUBSTRING(x FROM n)` and the like
+//! are wrapped as `"\0fromexpr"(CAST(x AS t))`; the binder binds the single argument as the item.
+use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Word};
+
+/// Function name standing for an expression written as a FROM item.
+pub const FROM_EXPR_MARKER: &str = "\0fromexpr";
+
+const FORMS: &[&str] = &[
+    "CAST", "COALESCE", "EXTRACT", "GREATEST", "JSON", "JSON_ARRAY", "JSON_EXISTS", "JSON_OBJECT", "JSON_QUERY",
+    "JSON_SCALAR", "JSON_SERIALIZE", "JSON_VALUE", "LEAST", "NORMALIZE", "NULLIF", "OVERLAY", "POSITION", "SUBSTRING",
+    "TREAT", "TRIM", "XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT",
+    "XMLSERIALIZE",
+];
+
+/// One level of parentheses.
+#[derive(Clone, Copy, Default)]
+struct Level {
+    /// Arguments of a call in which `FROM` is part of the syntax, not a clause.
+    from_is_argument: bool,
+    in_from_list: bool,
+}
+
+fn bare(t: &TokenWithSpan) -> Option<String> {
+    match &t.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn close_of(sig: &[usize], toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for &i in &sig[open..] {
+        match toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn synth(token: Token, span: Span) -> TokenWithSpan {
+    TokenWithSpan { token, span }
+}
+
+/// Wrap every such FROM item; the tokens are otherwise unchanged.
+pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word_at = |k: usize| sig.get(k).and_then(|&i| bare(&toks[i]));
+    // Token indexes before which a wrapper opens, and after which one closes.
+    let mut opens: Vec<usize> = Vec::new();
+    let mut closes: Vec<usize> = Vec::new();
+    let mut levels = vec![Level::default()];
+    let mut at_item = false;
+    for (k, &i) in sig.iter().enumerate() {
+        let was_at_item = std::mem::take(&mut at_item);
+        let Some(level) = levels.last_mut() else { break };
+        let previous = k.checked_sub(1).and_then(word_at);
+        match &toks[i].token {
+            Token::LParen => {
+                let from_is_argument = matches!(previous.as_deref(), Some("EXTRACT" | "OVERLAY" | "SUBSTRING" | "TRIM"));
+                levels.push(Level { from_is_argument, in_from_list: was_at_item });
+                at_item = was_at_item;
+            }
+            Token::RParen => {
+                if levels.len() > 1 {
+                    levels.pop();
+                }
+            }
+            Token::Comma => at_item = level.in_from_list,
+            Token::SemiColon => level.in_from_list = false,
+            Token::Word(w) if w.quote_style.is_none() => {
+                let word = w.value.to_ascii_uppercase();
+                let next_is_paren = sig.get(k + 1).is_some_and(|&j| matches!(toks[j].token, Token::LParen));
+                let collation_for = word == "COLLATION" && word_at(k + 1).as_deref() == Some("FOR");
+                let open = if collation_for { k + 2 } else { k + 1 };
+                if was_at_item && ((next_is_paren && FORMS.contains(&word.as_str())) || collation_for) {
+                    if let Some(end) = sig.get(open).and_then(|_| close_of(&sig, toks, open)) {
+                        opens.push(i);
+                        closes.push(end);
+                    }
+                    continue;
+                }
+                match word.as_str() {
+                    // `IS DISTINCT FROM x`, and the partition bound `FOR VALUES FROM (..)`.
+                    "FROM" if !level.from_is_argument && !matches!(previous.as_deref(), Some("DISTINCT" | "VALUES")) => {
+                        level.in_from_list = true;
+                        at_item = true;
+                    }
+                    "JOIN" | "USING" => {
+                        level.in_from_list = true;
+                        at_item = true;
+                    }
+                    "LATERAL" => at_item = was_at_item,
+                    "SELECT" | "VALUES" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET"
+                    | "UNION" | "INTERSECT" | "EXCEPT" | "RETURNING" | "SET" | "FOR" => level.in_from_list = false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if opens.is_empty() {
+        return toks.to_vec();
+    }
+    let mut out = Vec::with_capacity(toks.len() + 3 * opens.len());
+    for (i, t) in toks.iter().enumerate() {
+        if opens.contains(&i) {
+            let marker = Word {
+                value: FROM_EXPR_MARKER.to_string(),
+                quote_style: Some('"'),
+                keyword: sqlparser::keywords::Keyword::NoKeyword,
+            };
+            out.push(synth(Token::Word(marker), t.span));
+            out.push(synth(Token::LParen, t.span));
+        }
+        out.push(t.clone());
+        for _ in closes.iter().filter(|&&end| end == i) {
+            out.push(synth(Token::RParen, t.span));
+        }
+    }
+    out
+}
