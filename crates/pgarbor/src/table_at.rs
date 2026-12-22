@@ -34,9 +34,10 @@ pub(crate) fn read(
     db: &Database,
     settings: Vec<(String, String)>,
     current: &str,
-    check_interrupts: &dyn Fn() -> Result<()>,
+    caller: &Arc<pgarbor_core::SessionShared>,
     request: BranchTable,
 ) -> Result<Vec<Datum>> {
+    caller.interrupts.check()?;
     let branch = request.branch;
     // A second session on this branch could wait forever on locks this one holds.
     if branch == current {
@@ -58,7 +59,8 @@ pub(crate) fn read(
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
     let opts = SessionOptions { user: request.role_name.to_string(), startup_gucs, ..SessionOptions::default() };
     let mut reader = crate::bootstrap::connect_internal(db, branch, opts)?;
-    rows(&mut reader, check_interrupts, request)
+    reader.handle.shared().interrupts.set_parent(caller);
+    rows(&mut reader, &|| caller.interrupts.check(), request)
 }
 
 fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request: BranchTable) -> Result<Vec<Datum>> {

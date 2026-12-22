@@ -101,3 +101,15 @@ fn conflict_updates_views_and_clause_boundaries() {
     );
     assert_eq!(changed, vec![vec![Datum::Text("(7,1)".into())]]);
 }
+
+#[test]
+fn nested_insert_assignments_evaluate_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE review_nested AS (x int, y int[])");
+    execute(&mut s, "CREATE TABLE review_nested_table(c review_nested, a review_nested[])");
+    execute(&mut s, "CREATE SEQUENCE review_seq");
+    execute(&mut s, "INSERT INTO review_nested_table (c.x, c.y[1], a[1].x, a[1].y[1]) VALUES (nextval('review_seq')::int, 5, nextval('review_seq')::int, 6)");
+    assert_eq!(rows(&mut s, "SELECT (c).x,(c).y[1],(a[1]).x,(a[1]).y[1],currval('review_seq') FROM review_nested_table"),
+        vec![vec![Datum::Int4(1), Datum::Int4(5), Datum::Int4(2), Datum::Int4(6), Datum::Int8(2)]]);
+}

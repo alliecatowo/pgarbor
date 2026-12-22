@@ -58,7 +58,7 @@ use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::ir::{
-    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, ExprKind, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
     SubscriptExpr, SubscriptItem,
 };
 use pgarbor_sql::{parse_expr_text, SourceMap};
@@ -360,11 +360,24 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
 /// subscript is an error.
 pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &s.container, row)?;
+    assign_subscript(ex, s, row, container)
+}
+
+fn assign_subscript(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
     for item in &s.subscripts {
         subs.push(Some(eval_assign_subscript(ex, item, s.is_slice, row)?));
     }
-    let value = eval(ex, &s.value, row)?;
+    let value = if s.nested {
+        let old = match &container {
+            Datum::Array(a) => subscript::fetch(a, &subs)?,
+            Datum::Null => Datum::Null,
+            other => return Err(type_mismatch("array", other)),
+        };
+        assign_nested(ex, &s.value, row, old)?
+    } else {
+        eval(ex, &s.value, row)?
+    };
     let env: &dyn TypeEnv = &ex.se().env;
     let base = registry::base_type(env, s.container.ty.oid);
     if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
@@ -430,7 +443,10 @@ fn assign_geometric(container: Datum, value: Datum, subs: &[Option<Subscript>]) 
 /// fields, so the result is never NULL.
 pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &f.container, row)?;
-    let value = eval(ex, &f.value, row)?;
+    assign_field(ex, f, row, container)
+}
+
+fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
     let index = usize::try_from(i64::from(f.field) - 1).map_err(|_| PgError::internal("invalid composite field number"))?;
     let mut fields = match container {
         Datum::Record(fields) => fields,
@@ -445,8 +461,22 @@ pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) 
     if fields.len() <= index {
         fields.resize(index + 1, Datum::Null);
     }
-    fields[index] = value;
+    fields[index] = if f.nested {
+        let old = std::mem::replace(&mut fields[index], Datum::Null);
+        assign_nested(ex, &f.value, row, old)?
+    } else {
+        eval(ex, &f.value, row)?
+    };
     Ok(Datum::Record(fields))
+}
+
+/// Evaluate the next step of an assignment using the selected field or element of the parent.
+fn assign_nested(ex: &mut Executor, expr: &BoundExpr, row: &[Datum], old: Datum) -> Result<Datum> {
+    match &expr.kind {
+        ExprKind::FieldAssign(f) => assign_field(ex, f, row, old),
+        ExprKind::SubscriptAssign(s) => assign_subscript(ex, s, row, old),
+        _ => Err(PgError::internal("invalid nested assignment expression")),
+    }
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to

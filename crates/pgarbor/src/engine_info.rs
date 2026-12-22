@@ -222,7 +222,7 @@ impl EngineServices for SessionServices<'_> {
     }
     fn table_at(&self, read: BranchTable, settings: Vec<(String, String)>) -> Result<Vec<Datum>> {
         let current = self.current_branch()?.unwrap_or_default();
-        crate::table_at::read(self.db, settings, &current, &|| self.shared.interrupts.check(), read)
+        crate::table_at::read(self.db, settings, &current, self.shared, read)
     }
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         let what = match &op {

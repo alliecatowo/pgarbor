@@ -167,15 +167,27 @@ fn sum(s: &mut Session) -> i64 {
 
 /// A session is not `Send`: the reader opens its own on its thread.
 fn deferred_sum(db: &Arc<Database>) -> Receiver<i64> {
+    let (ready, started) = channel();
     let (tx, rx) = channel();
-    let db = Arc::clone(db);
+    let thread_db = Arc::clone(db);
     std::thread::spawn(move || {
-        let mut s = db.session("main", SessionOptions::default()).expect("reader");
+        let mut s = thread_db.session("main", SessionOptions::default()).expect("reader");
         run(&mut s, DEFERRED);
+        ready.send(s.pid()).expect("reader pid");
         let v = sum(&mut s);
         run(&mut s, "COMMIT");
         tx.send(v).expect("send");
     });
+    let pid = started.recv_timeout(Duration::from_secs(30)).expect("reader started");
+    let reader = db.engine().sessions().all().into_iter().find(|s| s.id.0 == pid).expect("reader session");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if reader.activity().wait.is_some_and(|w| w.event == "SafeSnapshot") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "reader did not wait for a safe snapshot");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     rx
 }
 
@@ -188,7 +200,7 @@ fn deferrable_waits_for_concurrent_writers() {
     run(&mut a, BEGIN);
     run(&mut a, "UPDATE t SET v=10 WHERE id=1");
     let rx = deferred_sum(&db);
-    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "must wait");
+    assert!(rx.try_recv().is_err(), "must wait");
     run(&mut a, "COMMIT");
     // The first snapshot was safe, so the writer's later commit stays invisible.
     assert_eq!(rx.recv_timeout(Duration::from_secs(30)).expect("woken"), 3);
@@ -204,7 +216,7 @@ fn deferrable_retries_an_unsafe_snapshot() {
     run(&mut first, "UPDATE t SET v=10 WHERE id=1");
     run(&mut first, "COMMIT");
     let rx = deferred_sum(&db);
-    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "must wait");
+    assert!(rx.try_recv().is_err(), "must wait");
     run(&mut pivot, "UPDATE t SET v=20 WHERE id=2");
     run(&mut pivot, "COMMIT");
     assert_eq!(rx.recv_timeout(Duration::from_secs(30)).expect("woken"), 30);

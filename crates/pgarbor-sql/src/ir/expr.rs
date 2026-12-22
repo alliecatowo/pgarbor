@@ -469,6 +469,8 @@ pub struct SubscriptAssignExpr {
     pub container: BoundExpr,
     pub subscripts: Vec<SubscriptItem>,
     pub is_slice: bool,
+    /// The value is another assignment whose container is the old selected element.
+    pub nested: bool,
     pub value: BoundExpr,
 }
 
@@ -480,6 +482,8 @@ pub struct FieldAssignExpr {
     pub container: BoundExpr,
     pub field: i16,
     pub field_name: String,
+    /// The value is another assignment whose container is the old selected field.
+    pub nested: bool,
     pub value: BoundExpr,
 }
 

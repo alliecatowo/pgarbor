@@ -17,7 +17,7 @@ use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
 use crate::ir::{
-    BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, FieldSelect, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
+    BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
     TargetColumn, TargetTable,
 };
 use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
@@ -231,60 +231,34 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 }
 
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
-/// Each step's old part is read back with `FieldSelect` / `SubscriptExpr` only when more steps follow.
+/// Nested assignments receive the old selected value from their parent, so both the outer
+/// container and each subscript expression are evaluated once.
 fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
     let Some((step, rest)) = path.split_first() else { return value };
     let container_ty = container.ty;
-    match step {
-        Step::Field { number, name, ty } => {
-            let inner = if rest.is_empty() {
-                value
-            } else {
-                let old = BoundExpr::new(
-                    ExprKind::FieldSelect(Box::new(FieldSelect {
-                        arg: container.clone(),
-                        field: *number,
-                        field_name: name.clone(),
-                    })),
-                    *ty,
-                );
-                compose(old, rest, value)
-            };
-            BoundExpr::new(
-                ExprKind::FieldAssign(Box::new(FieldAssignExpr {
-                    container,
-                    field: *number,
-                    field_name: name.clone(),
-                    value: inner,
-                })),
-                container_ty,
-            )
-        }
-        Step::Subscript { items, is_slice, ty } => {
-            let inner = if rest.is_empty() {
-                value
-            } else {
-                let old = BoundExpr::new(
-                    ExprKind::Subscript(Box::new(SubscriptExpr {
-                        array: container.clone(),
-                        subscripts: items.clone(),
-                        is_slice: *is_slice,
-                    })),
-                    *ty,
-                );
-                compose(old, rest, value)
-            };
-            BoundExpr::new(
-                ExprKind::SubscriptAssign(Box::new(SubscriptAssignExpr {
-                    container,
-                    subscripts: items.clone(),
-                    is_slice: *is_slice,
-                    value: inner,
-                })),
-                container_ty,
-            )
-        }
-    }
+    let nested = !rest.is_empty();
+    let inner = if nested {
+        compose(BoundExpr::null(step.ty()), rest, value)
+    } else {
+        value
+    };
+    let kind = match step {
+        Step::Field { number, name, .. } => ExprKind::FieldAssign(Box::new(FieldAssignExpr {
+            container,
+            field: *number,
+            field_name: name.clone(),
+            nested,
+            value: inner,
+        })),
+        Step::Subscript { items, is_slice, .. } => ExprKind::SubscriptAssign(Box::new(SubscriptAssignExpr {
+            container,
+            subscripts: items.clone(),
+            is_slice: *is_slice,
+            nested,
+            value: inner,
+        })),
+    };
+    BoundExpr::new(kind, container_ty)
 }
 
 /// The value of target column `column` from its source entries (all for the same column, in source
@@ -425,7 +399,9 @@ mod tests {
         };
         assert!(!elem.is_slice);
         assert_eq!(elem.subscripts.len(), 1);
-        assert!(matches!(elem.container.kind, ExprKind::FieldSelect(_)));
+        assert!(field.nested);
+        assert!(!elem.nested);
+        assert!(matches!(elem.container.kind, ExprKind::Const(Datum::Null)));
         assert!(matches!(elem.value.kind, ExprKind::Const(_)));
     }
 }

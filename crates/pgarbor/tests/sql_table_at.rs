@@ -101,3 +101,37 @@ fn a_table_changed_after_planning_is_refused() {
     assert!(main.simple_query("EXECUTE q").is_err());
     assert!(main.simple_query("SELECT * FROM v").is_err());
 }
+
+#[test]
+fn cancel_interrupts_a_blocked_branch_reader() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    execute(&mut dev, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+    let dev_pid = dev.pid();
+    let (send_token, receive_token) = channel();
+    let (send_result, receive_result) = channel();
+    let thread_db = db.clone();
+    let worker = std::thread::spawn(move || {
+        let mut caller = session(&thread_db, "main");
+        send_token.send(caller.cancel_token()).expect("send token");
+        let e = caller.simple_query("SELECT * FROM pgarbor_table_at('dev', 't')").expect_err("cancelled read");
+        send_result.send(e.sqlstate.code().to_string()).expect("send result");
+    });
+    let token = receive_token.recv_timeout(Duration::from_secs(30)).expect("reader started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !db.engine().sessions().all().iter().any(|s| {
+        s.id.0 != dev_pid && s.branch_name() == "dev" && s.activity().wait.is_some_and(|w| w.event_type == "Lock")
+    }) {
+        assert!(Instant::now() < deadline, "internal reader must block on the table lock");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    token.cancel();
+    let result = receive_result.recv_timeout(Duration::from_secs(5));
+    execute(&mut dev, "ROLLBACK");
+    assert_eq!(result.expect("cancel must unblock the read"), "57014");
+    worker.join().expect("reader finished");
+    assert_eq!(rows(&mut main, "SELECT id FROM pgarbor_table_at('dev', 't') ORDER BY id"), vec![vec![int(1)], vec![int(2)]]);
+}

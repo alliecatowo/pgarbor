@@ -109,7 +109,7 @@ pub(super) fn bind(
             container_column(b, &col, base, target_rt, pos)?
         }
     };
-    let node = SubscriptAssignExpr { container, subscripts, is_slice, value };
+    let node = SubscriptAssignExpr { container, subscripts, is_slice, nested: false, value };
     let value = BoundExpr::new(ExprKind::SubscriptAssign(Box::new(node)), TypeId::of(base));
     match previous.and_then(|at| out.get_mut(at)) {
         Some(assignment) => assignment.value = value,

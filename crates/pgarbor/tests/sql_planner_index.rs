@@ -67,3 +67,19 @@ fn btree_serves_partial_expression_and_array_conditions() {
     assert!(rows(&mut s, "EXECUTE p(NULL)").is_empty());
     assert!(rows(&mut s, "EXECUTE p('{}')").is_empty());
 }
+
+#[test]
+fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE FUNCTION reversed(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 < $2';
+         CREATE OPERATOR public.> (FUNCTION = reversed, LEFTARG = int, RIGHTARG = int);
+         CREATE TABLE t(id int, x int);
+         INSERT INTO t VALUES (1, -1), (1, 9);
+         CREATE INDEX t_part ON t(id) WHERE x > 0;
+         SET enable_seqscan = off; SET enable_bitmapscan = off",
+    ).expect("setup");
+    let query = "SELECT x FROM t WHERE id = 1 AND x OPERATOR(public.>) 0";
+    assert_eq!(ints(&mut s, query), [-1]);
+}

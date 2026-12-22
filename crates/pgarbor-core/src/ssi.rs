@@ -591,10 +591,15 @@ impl SsiTracker {
             g.waiters.insert(id, Waiter { snap_seq, pending, safe: true });
             loop {
                 match g.waiters.get(&id) {
-                    Some(w) if w.safe && !w.pending.is_empty() => {}
+                    Some(w) if w.safe && !w.pending.is_empty() => {
+                        txn.session().update_activity(|a| {
+                            a.wait = Some(crate::session::WaitEvent { event_type: "IPC", event: "SafeSnapshot" });
+                        });
+                    }
                     w => {
                         let safe = w.is_some_and(|w| w.safe);
                         g.waiters.remove(&id);
+                        txn.session().update_activity(|a| a.wait = None);
                         if safe {
                             return Ok(snapshot);
                         }
@@ -603,6 +608,7 @@ impl SsiTracker {
                 }
                 if let Err(e) = txn.check_interrupts() {
                     g.waiters.remove(&id);
+                    txn.session().update_activity(|a| a.wait = None);
                     return Err(e);
                 }
                 // Timed, to notice cancellation.
