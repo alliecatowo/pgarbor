@@ -142,6 +142,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::CommentConstraint => parse_comment_constraint(&mut cx),
             Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
             Known::LargeObject => parse_large_object(&mut cx),
         },
@@ -209,6 +210,8 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    /// `COMMENT ON CONSTRAINT`: sqlparser does not parse the object kind.
+    CommentConstraint,
     Rule,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
@@ -238,6 +241,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["COMMENT", "ON", "CONSTRAINT"], Known::CommentConstraint),
     (&["CREATE", "RULE"], Known::Rule),
     (&["ALTER", "RULE"], Known::Rule),
     (&["DROP", "RULE"], Known::Rule),
@@ -293,7 +297,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
     (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
@@ -939,6 +942,28 @@ fn maintenance_option(cx: &mut Cx<'_>) -> Result<MaintenanceOption> {
 
 /// PG `CommentStmt` for routines (gram.y): `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} function_with_argtypes
 /// IS {Sconst|NULL}`, where the name may be followed by `( [arg, ...] )`.
+/// `COMMENT ON CONSTRAINT name ON [DOMAIN] any_name IS {'text' | NULL}`.
+fn parse_comment_constraint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("COMMENT")?;
+    cx.expect_word("ON")?;
+    cx.expect_word("CONSTRAINT")?;
+    let name = cx.ident()?;
+    cx.expect_word("ON")?;
+    let domain = cx.word("DOMAIN");
+    let table = cx.object_name()?;
+    cx.expect_word("IS")?;
+    let comment = if cx.word("NULL") {
+        None
+    } else {
+        match cx.string_const() {
+            Some(s) => Some(s),
+            None => return Err(cx.fail_here()),
+        }
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::CommentConstraint { name, table, domain, comment })
+}
+
 fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("COMMENT")?;
     cx.expect_word("ON")?;

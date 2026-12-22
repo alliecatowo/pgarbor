@@ -212,6 +212,8 @@ pub enum ExtraStatement {
     /// `None` when the argument list was omitted; argument modes and names are kept (the binder ignores
     /// them for identity).
     CommentRoutine { kind: RoutineKind, name: ObjectName, args: Option<Vec<OperateFunctionArg>>, comment: Option<String> },
+    /// `COMMENT ON CONSTRAINT name ON table IS ...` (`domain` for `ON DOMAIN`, which is not supported).
+    CommentConstraint { name: Ident, table: ObjectName, domain: bool, comment: Option<String> },
     /// `ALTER LARGE OBJECT oid OWNER TO role` / `COMMENT ON LARGE OBJECT oid IS ...`. `oid` is the
     /// numeric constant as written.
     LargeObject { oid: String, action: LargeObjectAction },

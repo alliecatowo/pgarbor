@@ -653,6 +653,42 @@ pub fn bind_comment_routine(
     })
 }
 
+/// `ExtraStatement::CommentConstraint`: COMMENT ON CONSTRAINT name ON table (PG
+/// `get_object_address_relobject`). The table must exist (42P01), and the constraint must be one of its
+/// constraints (42704 `constraint "c" for table "t" does not exist`). Domain constraints are not supported.
+pub fn bind_comment_constraint(
+    b: &mut Binder,
+    name: &Ident,
+    table: &ObjectName,
+    domain: bool,
+    comment: Option<&str>,
+) -> Result<BoundStatement> {
+    if domain {
+        return Err(diag::unsupported_construct("COMMENT ON CONSTRAINT ... ON DOMAIN", None));
+    }
+    // PG treats an empty string like NULL: both remove the comment.
+    let text = match comment {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    };
+    let q = name_of(b, table).map_err(drop_comment_position)?;
+    let env = b.env;
+    let rel_oid = match env.lookup_class(q.schema.as_deref(), &q.name).map_err(|e| at(e, q.pos))? {
+        Some(ClassRef::Relation(oid)) => oid,
+        _ => return Err(errors::relation_does_not_exist(q.schema.as_deref(), &q.name)),
+    };
+    let snap = env.snapshot();
+    let con = snap.constraints_of(rel_oid).into_iter().find(|c| c.name == name.value);
+    let Some(con) = con else {
+        let rel_name = snap.relation(rel_oid).map(|r| r.name.clone()).unwrap_or_else(|| q.name.clone());
+        return Err(PgError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("constraint \"{}\" for table \"{rel_name}\" does not exist", name.value),
+        ));
+    };
+    Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con.oid), text })
+}
+
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
 fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
