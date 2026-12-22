@@ -54,6 +54,7 @@ use super::context::Binder;
 use super::dispatch::{DROP_DOMAIN_KEY, DROP_ROUTINE_KEY};
 use super::types::{data_type_to_type_name, resolve_data_type};
 use crate::diag;
+use crate::ext_stmt::ObjectRef;
 use crate::extra_stmt::{ExtraStatement, RoutineKind};
 use crate::ir::{BoundDrop, BoundStatement, BoundTruncate};
 use crate::names::QualName;
@@ -653,6 +654,41 @@ fn bind_comment_inner(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement
         Resolved::Addr(addr) => BoundStatement::Comment { addr, text },
         Resolved::Skip(n) => BoundStatement::Noop { tag: "COMMENT".to_string(), notices: vec![n] },
     })
+}
+
+/// The member object of ALTER EXTENSION ADD|DROP for the kinds the catalog does not look up itself
+/// (relations, routines, schemas): the same lookups COMMENT ON uses. `None` for other kinds.
+pub(super) fn extension_member_address(b: &mut Binder, object: &ObjectRef) -> Result<Option<ObjectAddress>> {
+    let resolved = match object {
+        ObjectRef::Relation { keyword, name } => {
+            let want = match keyword.as_str() {
+                "TABLE" => RelWant::Table,
+                "VIEW" => RelWant::View,
+                "MATERIALIZED VIEW" => RelWant::MatView,
+                "INDEX" => RelWant::Index,
+                "SEQUENCE" => RelWant::Sequence,
+                _ => return Ok(None),
+            };
+            comment_relation(b, name, want, false)?
+        }
+        ObjectRef::Routine { keyword, name, args } => {
+            let kind = match keyword.as_str() {
+                "PROCEDURE" => RoutineKind::Procedure,
+                "FUNCTION" => RoutineKind::Function,
+                _ => RoutineKind::Routine,
+            };
+            comment_routine(b, name, args.as_deref(), kind, false)?
+        }
+        ObjectRef::Schema(name) => {
+            let name = ObjectName(vec![ObjectNamePart::Identifier(name.clone())]);
+            comment_schema(b, &name, false)?
+        }
+        _ => return Ok(None),
+    };
+    match resolved {
+        Resolved::Addr(addr) => Ok(Some(addr)),
+        Resolved::Skip(_) => Err(PgError::internal("extension member lookup skipped without IF EXISTS")),
+    }
 }
 
 /// `ExtraStatement::CommentRoutine`: COMMENT ON FUNCTION / PROCEDURE / ROUTINE with an optional argument list.
