@@ -39,7 +39,9 @@ use super::select::{bind_query, QueryCtx};
 use super::stored::{bind_ddl_expr, store_expr, table_expr_scope};
 use super::types::resolve_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
-use crate::ir::{BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm};
+use super::expr_func::{is_variadic_marker, variadic_call};
+use crate::diag;
+use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -1137,16 +1139,34 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         sublinks_ok: true,
         columns_ok: true,
     };
+    // `CALL p(VARIADIC arr)`: the keyword is only allowed on the last argument (PG grammar).
+    let variadic_kw = variadic_call(func, name_pos)?;
     let mut args: Vec<BoundArg> = Vec::with_capacity(list.len());
     let mut names: Vec<Option<String>> = Vec::with_capacity(list.len());
+    let mut seen_named = false;
     for a in list {
+        if is_variadic_marker(a) {
+            // The VARIADIC marker is a positional argument that also sets the keyword flag.
+            let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
+            | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(e), .. }) = a
+            else {
+                return Err(unsupported("this CALL argument form"));
+            };
+            args.push(bind_arg(b, e, ctx)?);
+            names.push(None);
+            continue;
+        }
         match a {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                if seen_named {
+                    return Err(diag::syntax("positional argument cannot follow named argument", b.pos(e)));
+                }
                 args.push(bind_arg(b, e, ctx)?);
                 names.push(None);
             }
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. }
             | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
+                seen_named = true;
                 let n = b.ident(name);
                 args.push(bind_arg(b, e, ctx)?);
                 names.push(Some(n));
@@ -1178,7 +1198,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         name: qn.name.clone(),
         arg_types: arg_oids.clone(),
         arg_names: names.clone(),
-        variadic_keyword: false,
+        variadic_keyword: variadic_kw,
     };
     let all = env.function_candidates(qn.schema.as_deref(), &qn.name)?;
     let all_procs: Vec<FuncCandidate> = all.iter().filter(|c| matches!(c.kind, ProcKind::Procedure)).cloned().collect();
@@ -1532,5 +1552,37 @@ mod tests {
         ] {
             assert_eq!(plpgsql_nested_end_label(ok).map(|(i, _)| i), None, "{ok}");
         }
+    }
+}
+
+#[cfg(test)]
+mod call_argument_tests {
+    use super::super::context::{BindContext, BindSession};
+    use super::*;
+    use crate::parser::{parse, Parsed};
+    use crate::source::SourceMap;
+    use pgarbor_catalog::testing;
+    use pgarbor_types::context::IoConfig;
+
+    #[test]
+    fn call_positional_after_named_is_42601_at_the_positional_argument() {
+        let sql = "CALL p_def(a => 1, 2)";
+        let mut stmts = parse(sql).expect("test SQL parses");
+        let parsed = stmts.remove(0).parsed;
+        let Parsed::Ast(stmt) = &parsed else { panic!("CALL is a plain statement") };
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+        };
+        let src = SourceMap::new(sql);
+        let mut b = Binder::new(&ctx, &src);
+        let err = bind_call(&mut b, &**stmt).expect_err("a positional argument after a named one must fail");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "positional argument cannot follow named argument");
+        assert_eq!(err.position, Some(20));
     }
 }

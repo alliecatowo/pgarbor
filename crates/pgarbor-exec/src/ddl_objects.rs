@@ -412,7 +412,7 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
                     {
                         return Err(unsupported_trigger("non-volatile trigger functions"));
                     }
-                } else {
+                } else if t.function != crate::triggers::SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
                     return Err(unsupported_trigger("built-in trigger functions"));
                 }
                 ddl.create_trigger(spec).map(drop)

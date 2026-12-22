@@ -605,6 +605,13 @@ fn image_ord_value(a: &Datum, b: &Datum) -> Result<Ordering> {
 
 fn image_eq_value(a: &Datum, b: &Datum) -> Result<bool> {
     let (x, y) = record_pair(a, b)?;
+    values_image_eq(x, y)
+}
+
+/// Bitwise comparison of two lists of column values (`record_image_eq`): NULL matches only NULL,
+/// and non-NULL values must encode to identical bytes. Shared with the executor's builtin
+/// `suppress_redundant_updates_trigger`.
+pub fn values_image_eq(x: &[Datum], y: &[Datum]) -> Result<bool> {
     if x.len() != y.len() {
         return Err(column_count_error());
     }
@@ -928,5 +935,14 @@ mod tests {
         assert!(record_eq_value(&fctx, &a, &a).is_err());
         let b = Datum::Record(vec![Datum::Int4(2), Datum::Null]);
         assert_eq!(record_eq_value(&fctx, &a, &b).unwrap(), false);
+    }
+
+    #[test]
+    fn values_image_eq_treats_null_as_equal_only_to_null() {
+        let zero = Datum::Int4(0);
+        assert!(values_image_eq(&[Datum::Null, zero.clone()], &[Datum::Null, Datum::Int4(0)]).unwrap());
+        assert!(!values_image_eq(&[Datum::Null], &[zero.clone()]).unwrap());
+        assert!(!values_image_eq(&[zero.clone()], &[Datum::Int4(1)]).unwrap());
+        assert!(values_image_eq(&[], &[]).unwrap());
     }
 }

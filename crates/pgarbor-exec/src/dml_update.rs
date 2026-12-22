@@ -106,7 +106,7 @@ pub fn update_one(
     };
     let new_row = build_new_row(ex, td, target, spec, &old_row, eval_row)?;
     let updated = trigger_columns(spec)?;
-    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(&old_row), new_row, &updated)? else {
+    let Some(new_row) = before_row_stored(ex, td, event, Some(&old_row), new_row, &updated, &spec.generated)? else {
         return Ok(None);
     };
     let modified = if has_trigger { None } else { Some(assigned.as_slice()) };
@@ -152,6 +152,32 @@ pub fn recompute_generated(ex: &mut Executor, generated: &[(i16, BoundExpr)], ro
         row[idx] = value;
     }
     Ok(())
+}
+
+/// BEFORE ROW triggers for a row whose stored generated columns `generated` the caller computes. PG
+/// hands the triggers a NEW row whose stored generated columns are NULL, then computes them again from
+/// the row the triggers return, so a value a trigger assigns to one of them never survives.
+pub(crate) fn before_row_stored(
+    ex: &mut Executor,
+    td: &TableDesc,
+    event: pgarbor_catalog::model::object::TriggerEvent,
+    old: Option<&[Datum]>,
+    mut row: Vec<Datum>,
+    updated: &[i16],
+    generated: &[(i16, BoundExpr)],
+) -> Result<Option<Vec<Datum>>> {
+    if generated.is_empty() || !crate::triggers::has_row_before(ex.cx, td.oid, event) {
+        return crate::triggers::before_row(ex.cx, td, event, old, row, updated);
+    }
+    for (attnum, _) in generated.iter() {
+        let idx = slot(*attnum, row.len())?;
+        row[idx] = Datum::Null;
+    }
+    let Some(mut row) = crate::triggers::before_row(ex.cx, td, event, old, row, updated)? else {
+        return Ok(None);
+    };
+    recompute_generated(ex, generated, &mut row)?;
+    Ok(Some(row))
 }
 
 /// Low-level in-place update used by ON CONFLICT DO UPDATE and foreign-key actions (`None`: a BEFORE
