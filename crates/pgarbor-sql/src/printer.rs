@@ -12,7 +12,7 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::stored::{
-    bind_relation_expr, deparse_domain_check, print_relation_expr, table_expr_scope,
+    bind_relation_expr, deparse_domain_check, print_converted_expr, print_relation_expr, table_expr_scope,
 };
 use crate::deparse::DeparseOptions;
 use crate::parser::parse_expr_text;
@@ -86,7 +86,17 @@ fn print_as(
         match owner {
             TextOwner::Relation(oid) => {
                 let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
-                print_relation_expr(env, &bound, Some(relation(env, oid)?), opts)
+                let rel = relation(env, oid)?;
+                // `pg_get_expr` gets the text alone: a default is one that a column lists this way.
+                let converted = opts.pretty_paren
+                    && rel.columns.iter().any(|c| {
+                        c.type_id.oid != bound.ty.oid
+                            && c.default.as_ref().is_some_and(|d| env.list_stored(owner, &d.expr) == sql)
+                    });
+                match converted {
+                    true => print_converted_expr(env, &bound, rel, opts),
+                    false => print_relation_expr(env, &bound, Some(rel), opts),
+                }
             }
             TextOwner::Constant => {
                 let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;

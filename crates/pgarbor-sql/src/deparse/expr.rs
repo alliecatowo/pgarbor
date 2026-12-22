@@ -275,6 +275,11 @@ fn casts_length(c: &CastExpr, target: TypeId) -> bool {
     target.typmod >= 0 && (c.arg.ty.oid != target.oid || c.arg.ty.typmod != target.typmod)
 }
 
+/// Whether `PRETTY_PAREN` parenthesizes `e` below a conversion that is not written out.
+pub(crate) fn wrapped_under_conversion(ctx: &DeparseCtx, e: &BoundExpr) -> bool {
+    ctx.opts.pretty_paren && !is_simple(ctx, e, Parent::Other)
+}
+
 /// `e` reads unambiguously under `parent` without parentheses (PG `isSimpleNode`).
 fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
     let under_bool = matches!(parent, Parent::Bool(_));

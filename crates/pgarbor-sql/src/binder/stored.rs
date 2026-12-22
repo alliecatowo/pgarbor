@@ -47,7 +47,7 @@ use super::coerce::{coerce_assignment, coerce_column_default};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
-use crate::deparse::expr::deparse_expr;
+use crate::deparse::expr::{deparse_expr, wrapped_under_conversion};
 use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies, xml_name_list, xml_name_record};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind, RowExpr};
@@ -549,6 +549,16 @@ pub(crate) fn print_relation_expr(
     let namer = StoredColumnNamer { table, names: &names, row: table.map(quote_identifier).transpose()? };
     let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts };
     nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
+}
+
+/// [`print_relation_expr`] for an expression whose result a column takes through an implicit conversion (a default):
+/// PG stores the conversion and, without showing it, parenthesizes what it converts.
+pub(crate) fn print_converted_expr(env: &CatalogEnv, bound: &BoundExpr, rel: &Relation, opts: DeparseOptions) -> Result<String> {
+    let text = print_relation_expr(env, bound, Some(rel), opts)?;
+    let names = |attnum: i16| rel.column(attnum).map(|c| c.name.clone());
+    let namer = StoredColumnNamer { table: Some(&rel.name), names: &names, row: Some(quote_identifier(&rel.name)?) };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts };
+    Ok(if wrapped_under_conversion(&ctx, bound) { format!("({text})") } else { text })
 }
 
 /// Renders `Column{levels_up 0, rt 1, attnum}` as the quoted name the caller provides. Anything else
