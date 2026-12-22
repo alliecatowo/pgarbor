@@ -39,6 +39,22 @@ pub fn deep<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f`, whose result is a tree for the current stack: with more stack if there is little left, but
+/// with the limits of [`scaled`] that suit the current one, or the lowest that ordinary statements need.
+pub fn borrowed<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_family = "wasm"))]
+    return native::borrowed(f);
+    #[cfg(target_family = "wasm")]
+    f()
+}
+
+/// Say that much of the stack may get used where no [`check`] sees it, so that the thread does not keep
+/// that memory for its next statement.
+pub fn heavy_use() {
+    #[cfg(not(target_family = "wasm"))]
+    native::heavy_use();
+}
+
 /// `limit` on the levels of a recursion that cannot call [`check`], for the stack that is left: all of
 /// it on a stack from [`deep`], in proportion on a smaller one or deep inside a statement.
 pub fn scaled(limit: usize) -> usize {
@@ -79,11 +95,13 @@ mod native {
         reserve: usize,
         /// Less room than this was left at some [`has_room`].
         deepest: usize,
+        /// The most room [`scaled`] may count on.
+        budget: usize,
     }
 
     thread_local! {
         static CURRENT: Cell<Current> =
-            const { Cell::new(Current { low: 0, reserve: SMALL_RESERVE, deepest: usize::MAX }) };
+            const { Cell::new(Current { low: 0, reserve: SMALL_RESERVE, deepest: usize::MAX, budget: FULL }) };
     }
 
     fn remaining() -> usize {
@@ -106,12 +124,34 @@ mod native {
         left >= current.reserve
     }
 
+    pub(super) fn heavy_use() {
+        CURRENT.set(Current { deepest: 0, ..CURRENT.get() });
+    }
+
+    /// Room that allows the whole of a limit. Less than [`has_room`] does, so that what is in use when
+    /// a statement starts makes no difference.
+    const FULL: usize = STACK_SIZE / 8 * 5;
+    /// Room for a limit of 50 levels, where `sqlparser` stops by default, out of 10000.
+    const LEAST: usize = FULL / 200;
+
+    fn room() -> usize {
+        let current = CURRENT.get();
+        remaining().saturating_sub(current.reserve).min(current.budget)
+    }
+
     pub(super) fn scaled(limit: usize) -> usize {
-        // Less than `check` allows, so that what is in use when a statement starts makes no difference.
-        const FULL: usize = STACK_SIZE / 8 * 5;
-        let room = remaining().saturating_sub(CURRENT.get().reserve).min(FULL);
         // In KB: the product fits in 64 bits, and in 32 for the limits in use.
-        limit.saturating_mul(room >> 10) / (FULL >> 10)
+        limit.saturating_mul(room() >> 10) / (FULL >> 10)
+    }
+
+    pub(super) fn borrowed<R>(f: impl FnOnce() -> R) -> R {
+        if room() >= LEAST {
+            return f();
+        }
+        deep(|| {
+            let _restore = Restore::after(Current { budget: LEAST, ..CURRENT.get() });
+            f()
+        })
     }
 
     /// Puts the previous state back, also when the work panics.
@@ -125,6 +165,10 @@ mod native {
 
     impl Drop for Restore {
         fn drop(&mut self) {
+            let done = CURRENT.get();
+            if done.low == self.0.low {
+                self.0.deepest = self.0.deepest.min(done.deepest);
+            }
             CURRENT.set(self.0);
         }
     }
@@ -135,7 +179,7 @@ mod native {
     use switching::stack_pointer;
 
     #[cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))]
-    mod switching {
+    pub(super) mod switching {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         use std::ptr::{null_mut, NonNull};
 
@@ -201,6 +245,14 @@ mod native {
             static SPARE: Cell<Option<Stack>> = const { Cell::new(None) };
         }
 
+        #[cfg(test)]
+        pub(in super::super) fn keeps_stack() -> bool {
+            let spare = SPARE.take();
+            let keeps = spare.is_some();
+            SPARE.set(spare);
+            keeps
+        }
+
         pub(in super::super) fn deep<R>(f: impl FnOnce() -> R) -> R {
             // Already on a large stack with little of it used, as when one entry point calls another.
             if remaining() >= STACK_SIZE / 8 * 7 {
@@ -211,7 +263,7 @@ mod native {
             let Some(stack) = SPARE.try_with(Cell::take).ok().flatten().or_else(Stack::new) else {
                 return f();
             };
-            let restore = Restore::after(Current { low: stack.low(), reserve: RESERVE, deepest: usize::MAX });
+            let restore = Restore::after(Current { low: stack.low(), reserve: RESERVE, deepest: usize::MAX, budget: FULL });
             let result = stack.run(f);
             let untouched = CURRENT.get().deepest;
             drop(restore);
@@ -275,6 +327,30 @@ mod tests {
         assert_eq!(deep(|| scaled(10_000)), 10_000);
         let small = std::thread::Builder::new().stack_size(2 << 20).spawn(|| scaled(10_000)).expect("thread");
         assert!((1..200).contains(&small.join().expect("no error")));
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn a_heavily_used_stack_is_not_kept() {
+        use super::native::switching::keeps_stack;
+        deep(|| check().is_ok());
+        assert!(keeps_stack());
+        deep(heavy_use);
+        assert!(!keeps_stack());
+        // Also when a nested entry point used it.
+        deep(|| deep(heavy_use));
+        assert!(!keeps_stack());
+        deep(|| check().is_ok());
+        assert!(keeps_stack());
+    }
+
+    #[test]
+    fn a_small_stack_borrows_what_ordinary_statements_need() {
+        for size in [192 << 10, 512 << 10, 2 << 20] {
+            let limit = std::thread::Builder::new().stack_size(size).spawn(|| borrowed(|| scaled(10_000))).expect("thread");
+            assert!((49..200).contains(&limit.join().expect("no error")), "{size}");
+        }
+        assert_eq!(deep(|| borrowed(|| scaled(10_000))), 10_000);
     }
 
     /// Address of a local of the caller's frame, more or less.

@@ -11,10 +11,14 @@ so statements PG accepts ended the process. Stored expressions were read back wi
 1. `stack::deep(f)` runs `f` with `STACK_SIZE` bytes of stack: 256MB, or 1GB in builds with debug
    assertions. Public entry points of `Session` and `Database` go through it. New ones that can bind,
    run or drop a statement, or load a catalog, must too. A thread keeps its stack for the next call.
+   It gives the stack back after a statement that used more than 1MB, which `check` sees and
+   `stack::heavy_use` reports for passes that do not call it (the parser).
 2. `stack::check()` returns 54001 when three quarters of that are used. A pass that recurses over a
    statement, plan or routine body and can return an error calls it. The rest is for `Clone` and `Drop`.
 3. Everything that parses SQL gets its parser from `nesting::parser` and passes the result to
    `nesting::limit`. Long AND/OR chains come out regrouped, as right operands without parentheses.
+   The limits are for a stack from `deep`, and in proportion lower on a smaller one. `parse`,
+   `parse_routine_body` and `parse_expr_text` borrow a stack when there is not enough for 50 levels.
 4. `Binder::enter(bytes)` and `DepthGuard::enter(bytes)` add up the stack PG would use, with frame
    sizes measured on 18.6, and return 54001 above `stack::PG_STACK_BYTES`.
 5. A definition whose text nests too deeply to be parsed again is refused with 54001 when it is created.
