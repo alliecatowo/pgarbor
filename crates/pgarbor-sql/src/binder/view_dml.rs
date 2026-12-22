@@ -829,7 +829,11 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     check_updatable(&info, &kinds, false, &modified)?;
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);
-    require_levels(&info, &mut tt, ins.range_table.first_mut(), vec![(acl_mode::INSERT, ins.columns.clone())])?;
+    let mut writes = vec![(acl_mode::INSERT, ins.columns.clone())];
+    if let Some(Arbitration { assigned }) = arbitration(ins) {
+        writes.push((acl_mode::UPDATE, assigned));
+    }
+    require_levels(&info, &mut tt, ins.range_table.first_mut(), writes)?;
     rewrite_on_conflict(b, &info, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
