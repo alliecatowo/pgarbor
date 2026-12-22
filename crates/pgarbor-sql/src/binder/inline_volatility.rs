@@ -9,7 +9,7 @@ use pgarbor_types::{oids, TypeId};
 use super::coerce;
 use super::context::{Binder, BoundArg};
 use super::routine::bind_body_statement;
-use crate::ir::{BoundExpr, BoundStatement, CoercionForm, ExprKind, FuncCallExpr, QueryBody};
+use crate::ir::{BoundExpr, BoundStatement, CoercionForm, DistinctSpec, ExprKind, FuncCallExpr, QueryBody};
 use crate::parser::{parse, parse_routine_body};
 
 const LANG_SQL: Oid = 14;
@@ -88,7 +88,11 @@ fn body_volatility(
         && query.offset.is_none()
         && select.from.is_empty()
         && select.where_.is_none()
+        && select.group_by.exprs.is_empty()
+        && select.group_by.sets.is_none()
         && select.having.is_none()
+        && matches!(select.distinct, DistinctSpec::None)
+        && select.windows.is_empty()
         && !select.has_aggs
         && !select.has_windows
         && !select.has_target_srfs
