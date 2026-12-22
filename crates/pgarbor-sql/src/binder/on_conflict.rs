@@ -45,7 +45,7 @@ use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
 use crate::ir::{Arbiter, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_WHERE_MARKER};
+use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
 /// target first, so it is always entry 1).
@@ -65,10 +65,19 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
         OnConflictAction::DoUpdate(du) => {
             // PG transformOnConflictArbiter (parse_clause.c): DO UPDATE needs an inference
             // specification or a constraint name. The clause position is not carried by sqlparser 0.63.
-            if oc.conflict_target.is_none() {
+            // The parser marks a missing inference list with CONFLICT_NO_TARGET_MARKER, whose span is
+            // the ON keyword.
+            let marker = match &oc.conflict_target {
+                None => None,
+                Some(ConflictTarget::Columns(cols)) if cols.len() == 1 && cols[0].value.starts_with(CONFLICT_NO_TARGET_MARKER) => {
+                    Some(b.pos_span(cols[0].span))
+                }
+                Some(_) => None,
+            };
+            if oc.conflict_target.is_none() || marker.is_some() {
                 return Err(PgError::syntax(
                     "ON CONFLICT DO UPDATE requires inference specification or constraint name",
-                    None,
+                    marker.flatten(),
                 )
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }

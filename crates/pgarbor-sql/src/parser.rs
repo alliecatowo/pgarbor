@@ -3321,6 +3321,54 @@ type IndirectedTarget = (usize, usize, usize, bool);
 /// `binder::on_conflict` parses and binds. Like the other markers it holds a NUL.
 pub const CONFLICT_EXPR_MARKER: &str = "\0pgarbor conflict expr\0";
 
+/// Marker identifier standing for the missing inference specification of `ON CONFLICT DO UPDATE`
+/// (PG `transformOnConflictArbiter`). Its span is the `ON` keyword, so the binder can position the
+/// 42601 error there. Like the other markers it holds a NUL.
+pub const CONFLICT_NO_TARGET_MARKER: &str = "\0pgarbor conflict no-target\0";
+
+/// Insert a [`CONFLICT_NO_TARGET_MARKER`] inference list into every `ON CONFLICT DO UPDATE` of an INSERT
+/// that has none, so that `ON CONFLICT (marker) DO UPDATE` parses and the binder can report the error at
+/// the `ON` keyword. `ON CONFLICT DO NOTHING` and other statements are unchanged.
+fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    if !is_insert {
+        return toks.to_vec();
+    }
+    // (conflict token index, ON token span) for each bare `ON CONFLICT DO UPDATE`.
+    let mut sites: Vec<(usize, Span)> = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+            continue;
+        }
+        let Some(do_kw) = next_significant(toks, conflict + 1) else { continue };
+        if bare_word(&toks[do_kw].token).as_deref() != Some("DO") {
+            continue;
+        }
+        let Some(update) = next_significant(toks, do_kw + 1) else { continue };
+        if bare_word(&toks[update].token).as_deref() == Some("UPDATE") {
+            sites.push((conflict, toks[on].span));
+        }
+    }
+    if sites.is_empty() {
+        return toks.to_vec();
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 3 * sites.len());
+    let mut at = 0usize;
+    for (conflict, on_span) in sites {
+        out.extend_from_slice(&toks[at..=conflict]);
+        out.push(TokenWithSpan::new(Token::LParen, on_span));
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_NO_TARGET_MARKER, Some('"')), on_span));
+        out.push(TokenWithSpan::new(Token::RParen, on_span));
+        at = conflict + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
 /// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
@@ -5630,6 +5678,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks);
     let toks = mark_conflict_expressions(&toks, src)?;
+    let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
     let toks = mark_xml_constructs(&toks);
