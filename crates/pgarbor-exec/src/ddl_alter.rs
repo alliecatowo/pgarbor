@@ -235,19 +235,12 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                 } else if let Some(v) = &value {
                     cx.se.guc.check_setting(guc, v)?;
                     cx.se.guc.define_placeholder(guc)?;
-                } else {
-                    // PG validates a RESET only when the role has stored settings (`AlterSetting`).
-                    let snapshot = cx.se.env.snapshot();
-                    let stored = snapshot.role_name(role).and_then(|n| snapshot.role_by_name(n));
-                    if stored.is_some_and(|r| !r.config.is_empty()) {
-                        cx.se.guc.check_reset(guc)?;
-                    }
                 }
             }
             let settings = cx.se.guc;
             run_plain(cx, |d| {
                 d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref(), |setting| {
-                    settings.check_reset(setting).is_ok()
+                    settings.check_reset(setting)
                 })
             })?;
         }

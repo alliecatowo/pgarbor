@@ -576,3 +576,25 @@ fn role_settings_forms_are_stored_per_database() {
     execute(&mut s, "ALTER ROLE r RESET ALL");
     assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(0)]]);
 }
+
+#[test]
+fn role_reset_validates_the_name_only_when_the_targeted_settings_row_exists() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    let resets = |role: &str| format!("ALTER ROLE {role} RESET nonexistent_parameter");
+    execute(&mut s, "ALTER ROLE r SET work_mem = '1MB'");
+    for role in ["r IN DATABASE postgres", "ALL", "ALL IN DATABASE postgres"] {
+        execute(&mut s, &resets(role));
+    }
+    for (stored, target) in [
+        ("r", "r"),
+        ("r IN DATABASE postgres", "r IN DATABASE postgres"),
+        ("ALL", "ALL"),
+        ("ALL IN DATABASE postgres", "ALL IN DATABASE postgres"),
+    ] {
+        execute(&mut s, &format!("ALTER ROLE {stored} SET work_mem = '1MB'"));
+        let error = s.simple_query(&resets(target)).expect_err(target);
+        assert_eq!(error.sqlstate.code(), "42704", "{target}");
+    }
+}
