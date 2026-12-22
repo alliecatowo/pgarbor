@@ -55,6 +55,10 @@ pub trait ExecTxn: KvWrite {
     }
     /// Assign the transaction id now without a write (`txid_current()`).
     fn request_xid(&mut self) {}
+    /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
+    fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
+        (self.txn_id(), self.txn_id(), Vec::new())
+    }
     /// The next id the engine would allocate: every id below it is assigned to some transaction.
     fn next_txn_id(&self) -> u64 {
         self.txn_id() + 1
@@ -237,6 +241,10 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn request_xid(&mut self) {
         self.txn_mut().request_xid();
+    }
+    fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
+        let s = self.txn().xid_snapshot();
+        (s.xmin, s.xmax, s.running)
     }
     fn next_txn_id(&self) -> u64 {
         self.txn().engine().peek_next_txn_id()
