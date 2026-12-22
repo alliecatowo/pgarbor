@@ -909,7 +909,8 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
     let skip: usize = if n < 0 {
-        (-n) as usize
+        // PostgreSQL negates in int4: the smallest value stays negative and skips nothing.
+        (n as i32).wrapping_neg().max(0) as usize
     } else {
         let len = s.chars().count() as i64;
         if n >= len {
@@ -1180,6 +1181,15 @@ mod tests {
         assert_eq!(call(3061, &[t("abcd"), i(2)], &[]).unwrap(), t("cd"));
         assert_eq!(call(3061, &[t("abcd"), i(-1)], &[]).unwrap(), t("bcd"));
         assert_eq!(call(3061, &[t("abc"), i(5)], &[]).unwrap(), t("abc"));
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t("abc"));
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN + 1)], &[]).unwrap(), t(""));
+    }
+
+    #[test]
+    fn byte_comparisons_return_what_glibc_memcmp_does() {
+        for (a, b, expected) in [("a", "e", -4), ("aa", "ae", -1), ("aaa", "aae", -4), ("aaa", "aea", -1), ("aaaa", "aaae", -1), ("ab", "e", -4)] {
+            assert_eq!(str_cmp(a.as_bytes(), b.as_bytes()), expected, "{a} {b}");
+        }
     }
 
     #[test]
