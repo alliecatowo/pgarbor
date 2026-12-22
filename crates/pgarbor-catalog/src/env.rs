@@ -24,6 +24,8 @@ pub struct CatalogEnv {
     pub(crate) stored_casts: crate::stored_names::CastFrames,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
     committed: Option<CatalogSnapshot>,
+    /// Catalogs of other branches; `None` without a database behind the environment.
+    branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
 }
 
 impl CatalogEnv {
@@ -33,6 +35,15 @@ impl CatalogEnv {
         let user_name = snapshot.role_name(current_user).unwrap_or("").to_string();
         let resolved = resolve_search_path(&snapshot, search_path, &user_name, None)?;
         Ok(CatalogEnv::with_resolved(snapshot, resolved, current_user))
+    }
+
+    pub fn with_branch_catalogs(mut self, catalogs: crate::branch_read::BranchCatalogsRef) -> CatalogEnv {
+        self.branch_catalogs = Some(catalogs);
+        self
+    }
+
+    pub fn branch_catalogs(&self) -> Option<&crate::branch_read::BranchCatalogsRef> {
+        self.branch_catalogs.as_ref()
     }
 
     /// Build from an already resolved path (session_user = current_user, database = 5).
@@ -47,6 +58,7 @@ impl CatalogEnv {
             stored: None,
             stored_casts: Default::default(),
             committed: None,
+            branch_catalogs: None,
         }
     }
 

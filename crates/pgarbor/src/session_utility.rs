@@ -212,7 +212,8 @@ impl Session {
         let path = SearchPath::parse(&self.guc.show("search_path")?)?;
         let env = CatalogEnv::new(base.snapshot().clone(), &path, current)?
             .with_session(session, self.database_oid)
-            .with_row_security(crate::guc_derive::row_security(&self.guc)?);
+            .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current));
         self.env = Some(env);
         Ok(())
     }
