@@ -162,3 +162,14 @@ fn exclusion_operators_compare_under_the_key_collation() {
     let e = s.simple_query("INSERT INTO t VALUES ('A')").expect_err("equal under the key's collation");
     assert_eq!(e.sqlstate.code(), "23P01");
 }
+
+#[test]
+fn a_composite_field_keeps_its_declared_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TYPE ct AS (x text COLLATE ci); CREATE DOMAIN dct AS ct");
+    execute(&mut s, "CREATE TABLE p(payload ct, d dct); INSERT INTO p VALUES (ROW('a'), ROW('a'))");
+    let sql = "SELECT concat_ws('|', (payload).x = 'A', (d).x = 'A', (ROW('a')::ct).x = 'A', pg_collation_for((payload).x)) FROM p";
+    assert_eq!(lines(&mut s, sql), ["t|t|t|ci"]);
+}
