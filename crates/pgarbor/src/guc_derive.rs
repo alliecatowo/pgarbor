@@ -53,6 +53,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         time_zone,
         xml_option_document,
         xml_binary_hex,
+        client_encoding: g.text_codec()?.client,
     })
 }
 

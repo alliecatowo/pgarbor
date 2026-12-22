@@ -732,7 +732,8 @@ impl Session {
     pub fn prepare(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
         let declared: Vec<TypeId> = param_types.iter().map(|oid| TypeId::of(*oid)).collect();
         self.run_in_implicit_txn(|s| {
-            s.prepare_statement(name, sql, &declared, false)?;
+            let sql = s.database_text(sql)?;
+            s.prepare_statement(name, &sql, &declared, false)?;
             let ps = s.prepared.get(name).ok_or_else(|| missing_statement(name))?;
             Ok(StatementDescription {
                 param_oids: ps.param_types.iter().map(|t| t.oid).collect(),

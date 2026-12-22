@@ -444,7 +444,7 @@ fn char_to_encoding_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 /// Encoding id for a name or alias, normalized as PG `clean_encoding_name` does (ASCII
 /// alphanumerics only, lower-cased).
-pub(crate) fn encoding_id(name: &str) -> Option<i32> {
+pub fn encoding_id(name: &str) -> Option<i32> {
     if name.is_empty() || name.len() >= 64 {
         return None;
     }

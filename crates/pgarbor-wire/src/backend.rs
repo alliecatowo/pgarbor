@@ -42,6 +42,7 @@
 //! * On any error the buffer is left exactly as it was on entry (truncate back).
 use pgarbor::{FormatCode, TxnStatus};
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::text::encoding::TextCodec;
 
 use crate::buf::MsgWriter;
 use crate::consts::*;
@@ -207,7 +208,7 @@ pub fn format_for_column(formats: &[FormatCode], column: usize) -> FormatCode {
 /// `43 0000000d 53454c4543542031 00`; `DataRow([Some(b"1"), None])` -> `44 0000000f 0002
 /// 00000001 31 ffffffff`; `ParameterStatus{"a","b"}` -> `53 00000008 6100 6200`;
 /// `AuthenticationSasl{["SCRAM-SHA-256"]}` -> `52 len 0000000a "SCRAM-SHA-256\0" 00`.
-pub fn encode_backend(msg: &Backend, out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Result<()> {
     fn limit(message: &'static str) -> PgError {
         PgError::new(pgarbor_common::SqlState::PROGRAM_LIMIT_EXCEEDED, message)
     }
@@ -281,14 +282,14 @@ pub fn encode_backend(msg: &Backend, out: &mut Vec<u8>) -> Result<()> {
                 w.put_bytes(secret);
             }
             Backend::ParameterStatus { name, value } => {
-                w.put_cstr(name);
-                w.put_cstr(value);
+                w.put_text(codec, name)?;
+                w.put_text(codec, value)?;
             }
             Backend::ReadyForQuery(status) => w.put_u8(status.byte()),
             Backend::RowDescription(fields) => {
                 w.put_i16(fields.len() as i16);
                 for field in fields {
-                    w.put_cstr(&field.name);
+                    w.put_text(codec, &field.name)?;
                     w.put_u32(field.table_oid);
                     w.put_i16(field.column_attnum);
                     w.put_u32(field.type_oid);
@@ -309,7 +310,7 @@ pub fn encode_backend(msg: &Backend, out: &mut Vec<u8>) -> Result<()> {
                     }
                 }
             }
-            Backend::CommandComplete { tag } => w.put_cstr(tag),
+            Backend::CommandComplete { tag } => w.put_text(codec, tag)?,
             Backend::EmptyQueryResponse
             | Backend::ParseComplete
             | Backend::BindComplete
@@ -320,14 +321,14 @@ pub fn encode_backend(msg: &Backend, out: &mut Vec<u8>) -> Result<()> {
             Backend::ErrorResponse(fields) | Backend::NoticeResponse(fields) => {
                 for (code, value) in &fields.fields {
                     w.put_u8(*code);
-                    w.put_cstr(value);
+                    w.put_message_text(codec, value);
                 }
                 w.put_u8(0);
             }
             Backend::NotificationResponse { pid, channel, payload } => {
                 w.put_i32(*pid);
-                w.put_cstr(channel);
-                w.put_cstr(payload);
+                w.put_text(codec, channel)?;
+                w.put_text(codec, payload)?;
             }
             Backend::ParameterDescription(params) => {
                 w.put_i16(params.len() as i16);
@@ -368,7 +369,7 @@ mod tests {
 
     fn encoded(msg: Backend) -> Vec<u8> {
         let mut out = Vec::new();
-        assert!(encode_backend(&msg, &mut out).is_ok());
+        assert!(encode_backend(&msg, TextCodec::default(), &mut out).is_ok());
         out
     }
 
@@ -422,11 +423,11 @@ mod tests {
     #[test]
     fn count_limit_preserves_existing_buffer() {
         let mut out = vec![7, 8, 9];
-        let err = encode_backend(&Backend::DataRow(vec![None; i16::MAX as usize + 1]), &mut out)
+        let err = encode_backend(&Backend::DataRow(vec![None; i16::MAX as usize + 1]), TextCodec::default(), &mut out)
             .err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
         assert_eq!(out, vec![7, 8, 9]);
-        let err = encode_backend(&Backend::ParameterDescription(vec![0; i16::MAX as usize + 1]), &mut out)
+        let err = encode_backend(&Backend::ParameterDescription(vec![0; i16::MAX as usize + 1]), TextCodec::default(), &mut out)
             .err();
         assert_eq!(err.map(|e| e.message), Some("too many parameters".into()));
         assert_eq!(out, vec![7, 8, 9]);

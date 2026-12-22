@@ -37,6 +37,7 @@
 //! reservation at `remaining()` of the body (each element takes at least 2 bytes).
 use crate::buf::MsgReader;
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::text::encoding::TextCodec;
 
 fn invalid_format<T>() -> Result<T> {
     Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format"))
@@ -125,13 +126,13 @@ impl Frontend {
 /// `decode_frontend(b'S', b"")` -> `Sync`; `decode_frontend(b'E', b"\0\0\0\0\0")` ->
 /// `Execute{portal:"", max_rows:0}`; `decode_frontend(b'Z', b"")` -> error `invalid frontend
 /// message type 90`.
-pub fn decode_frontend(tag: u8, body: &[u8]) -> Result<Frontend> {
+pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Frontend> {
     let mut r = MsgReader::new(body);
     let message = match tag {
-        b'Q' => Frontend::Query(r.read_cstr()?.to_owned()),
+        b'Q' => Frontend::Query(r.read_text(codec)?),
         b'P' => {
-            let name = r.read_cstr()?.to_owned();
-            let query = r.read_cstr()?.to_owned();
+            let name = r.read_text(codec)?;
+            let query = r.read_text(codec)?;
             let n = r.read_i16()?;
             if n < 0 { return invalid_format(); }
             let n = n as usize;
@@ -141,8 +142,8 @@ pub fn decode_frontend(tag: u8, body: &[u8]) -> Result<Frontend> {
             Frontend::Parse { name, query, param_oids }
         }
         b'B' => {
-            let portal = r.read_cstr()?.to_owned();
-            let statement = r.read_cstr()?.to_owned();
+            let portal = r.read_text(codec)?;
+            let statement = r.read_text(codec)?;
             let param_formats = read_codes(&mut r)?;
             let n = r.read_i16()?;
             if n < 0 { return invalid_format(); }
@@ -158,7 +159,7 @@ pub fn decode_frontend(tag: u8, body: &[u8]) -> Result<Frontend> {
             let result_formats = read_codes(&mut r)?;
             Frontend::Bind { portal, statement, param_formats, params, result_formats }
         }
-        b'E' => Frontend::Execute { portal: r.read_cstr()?.to_owned(), max_rows: r.read_i32()? },
+        b'E' => Frontend::Execute { portal: r.read_text(codec)?, max_rows: r.read_i32()? },
         b'D' | b'C' => {
             let subtype = r.read_u8()?;
             let kind = match subtype {
@@ -166,7 +167,7 @@ pub fn decode_frontend(tag: u8, body: &[u8]) -> Result<Frontend> {
                 b'P' => TargetKind::Portal,
                 other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid {} message subtype {}", if tag == b'D' { "DESCRIBE" } else { "CLOSE" }, other))),
             };
-            let name = r.read_cstr()?.to_owned();
+            let name = r.read_text(codec)?;
             if tag == b'D' { Frontend::Describe { kind, name } } else { Frontend::Close { kind, name } }
         }
         b'S' => Frontend::Sync,
@@ -174,7 +175,7 @@ pub fn decode_frontend(tag: u8, body: &[u8]) -> Result<Frontend> {
         b'X' => Frontend::Terminate,
         b'd' => Frontend::CopyData(r.read_rest().to_vec()),
         b'c' => Frontend::CopyDone,
-        b'f' => Frontend::CopyFail(r.read_cstr()?.to_owned()),
+        b'f' => Frontend::CopyFail(r.read_text(codec)?),
         b'p' => Frontend::Password(r.read_rest().to_vec()),
         b'F' => Frontend::FunctionCall(r.read_rest().to_vec()),
         other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid frontend message type {other}"))),
@@ -213,10 +214,10 @@ mod tests {
 
     #[test]
     fn decodes_frontend_message_shapes() {
-        assert_eq!(decode_frontend(b'Q', b"select 1\0").unwrap(), Frontend::Query("select 1".into()));
-        assert_eq!(decode_frontend(b'S', b"").unwrap(), Frontend::Sync);
-        assert_eq!(decode_frontend(b'E', b"\0\0\0\0\0").unwrap(), Frontend::Execute { portal: String::new(), max_rows: 0 });
-        assert_eq!(decode_frontend(b'p', b"raw").unwrap(), Frontend::Password(b"raw".to_vec()));
+        assert_eq!(decode_frontend(b'Q', b"select 1\0", TextCodec::default()).unwrap(), Frontend::Query("select 1".into()));
+        assert_eq!(decode_frontend(b'S', b"", TextCodec::default()).unwrap(), Frontend::Sync);
+        assert_eq!(decode_frontend(b'E', b"\0\0\0\0\0", TextCodec::default()).unwrap(), Frontend::Execute { portal: String::new(), max_rows: 0 });
+        assert_eq!(decode_frontend(b'p', b"raw", TextCodec::default()).unwrap(), Frontend::Password(b"raw".to_vec()));
         assert_eq!(parse_password(b"pw\0").unwrap(), "pw");
         assert_eq!(parse_sasl_initial(b"SCRAM-SHA-256\0\0\0\0\x03abc").unwrap(), ("SCRAM-SHA-256".into(), Some(b"abc".to_vec())));
     }
@@ -225,9 +226,9 @@ mod tests {
     fn bind_prefixes_and_bad_tags_are_protocol_errors() {
         let body = b"\0\0\0\0\0\0\0\0"; // empty portal/statement and three zero counts
         for end in 0..body.len() {
-            assert_eq!(decode_frontend(b'B', &body[..end]).unwrap_err().sqlstate.code(), "08P01");
+            assert_eq!(decode_frontend(b'B', &body[..end], TextCodec::default()).unwrap_err().sqlstate.code(), "08P01");
         }
-        let err = decode_frontend(b'Z', b"").unwrap_err();
+        let err = decode_frontend(b'Z', b"", TextCodec::default()).unwrap_err();
         assert_eq!(err.message, "invalid frontend message type 90");
         assert_eq!(err.sqlstate.code(), "08P01");
     }

@@ -24,7 +24,8 @@ use crate::context::{FuncCtx, TypeEnv};
 use crate::datum::Datum;
 use crate::func::{FuncImpl, ScalarFn};
 use crate::json::Jsonb;
-use crate::system_funcs::{ENCODINGS, encoding_id};
+use crate::system_funcs::ENCODINGS;
+pub use crate::system_funcs::encoding_id;
 
 const LEASE: &str = "TYP-14";
 pub const SQL_ASCII: i32 = 0;
@@ -229,6 +230,28 @@ pub fn to_client(text: &str, server: i32, client: i32) -> Result<Cow<'_, [u8]>> 
         return Ok(bytes);
     }
     transcode(&bytes, server, client).map(Cow::Owned)
+}
+
+/// Converts between what a client sends and receives and the strings of its database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCodec {
+    pub client: i32,
+    pub server: i32,
+}
+
+impl Default for TextCodec {
+    fn default() -> TextCodec {
+        TextCodec { client: UTF8, server: UTF8 }
+    }
+}
+
+impl TextCodec {
+    pub fn decode<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, str>> {
+        from_client(bytes, self.client, self.server)
+    }
+    pub fn encode<'t>(&self, text: &'t str) -> Result<Cow<'t, [u8]>> {
+        to_client(text, self.server, self.client)
+    }
 }
 
 /// Check that `bytes` is valid in `encoding` and return its length in characters.

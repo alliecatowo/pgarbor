@@ -109,7 +109,7 @@ impl Session {
     /// Run one extended-protocol message body: `ensure_txn()` first, and on any error roll back per the
     /// transaction state (`abort_after_error`) and mark `error_since_sync` (module docs). A failure of the
     /// cleanup itself does not replace the original error, as in PG where the first error is reported.
-    fn message<T>(&mut self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    pub(crate) fn message<T>(&mut self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let outcome = match self.ensure_txn() {
             Ok(()) => f(self),
             Err(e) => Err(e),
@@ -214,7 +214,8 @@ impl Session {
                 ));
             }
             let declared: Vec<TypeId> = param_oids.iter().map(|&oid| TypeId::of(oid)).collect();
-            s.prepare_statement(name, query, &declared, false)
+            let (name, query) = (s.database_text(name)?, s.database_text(query)?);
+            s.prepare_statement(&name, &query, &declared, false)
         })
     }
 
