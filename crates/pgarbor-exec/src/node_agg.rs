@@ -360,23 +360,32 @@ impl CatalogCall {
 
 /// Result of a user-defined aggregate window call for every row of a partition. `vals` holds the
 /// arguments of each row (`None` when FILTER rejects it). A frame whose head moves uses the
-/// moving-aggregate functions, as nodeWindowAgg.c does.
+/// moving-aggregate functions, as nodeWindowAgg.c does. With `peers_share_result` (the frame ends at
+/// CURRENT ROW or UNBOUNDED FOLLOWING and excludes nothing) a row whose frame has the same head as
+/// the previous one and already covers it takes that result without another final-function call.
 pub(crate) fn user_window_aggregate(
     ex: &mut Executor,
     agg: Oid,
     arg_types: &[TypeId],
     result_type: TypeId,
     head_moves: bool,
+    peers_share_result: bool,
     vals: &[Option<Vec<Datum>>],
     frames: &[WinFrame],
 ) -> Result<Vec<Datum>> {
     let catalog = CatalogCall::lookup(ex.cx, agg, &[], arg_types, result_type, head_moves)?;
-    let mut out = Vec::with_capacity(frames.len());
+    let mut out: Vec<Datum> = Vec::with_capacity(frames.len());
     let mut state = catalog.start();
     // The state covers `[lo, hi)`.
     let (mut lo, mut hi) = (0usize, 0usize);
     let mut counter = 0u32;
-    for f in frames {
+    for (current, f) in frames.iter().enumerate() {
+        if peers_share_result && f.start == lo && current < hi {
+            if let Some(previous) = out.last().cloned() {
+                out.push(previous);
+                continue;
+            }
+        }
         let mut reuse = f.excluded.is_empty() && f.start >= lo && f.start <= hi && f.end >= hi;
         if reuse {
             for args in vals[lo..f.start].iter().flatten() {

@@ -563,7 +563,9 @@ fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Resul
                 agg_column(ex, call, &vals, &frames)?
             } else {
                 let head_moves = !matches!(spec.frame.start, FrameBound::UnboundedPreceding);
-                user_window_aggregate(ex, call.func, &call.arg_types, call.result_type, head_moves, &vals, &frames)?
+                let peers_share_result = matches!(spec.frame.end, FrameBound::CurrentRow | FrameBound::UnboundedFollowing)
+                    && spec.frame.exclusion == FrameExclusion::NoOthers;
+                user_window_aggregate(ex, call.func, &call.arg_types, call.result_type, head_moves, peers_share_result, &vals, &frames)?
             });
         } else if is_pure_window_function(&call.name) {
             let mut col = Vec::with_capacity(n);
