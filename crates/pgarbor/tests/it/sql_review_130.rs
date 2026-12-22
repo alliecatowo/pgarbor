@@ -320,3 +320,24 @@ fn saved_aclitem_keeps_role_oids() {
     let Datum::Text(oid) = &dropped[0][0] else { panic!("grantee text: {dropped:?}") };
     assert_eq!(rows(&mut s, "SELECT a::text FROM typed"), text(&format!("{oid}=r/postgres")));
 }
+
+/// An anonymous record has no field types: text that looks like an `aclitem` is written as it is.
+#[test]
+fn anonymous_record_keeps_text_that_looks_like_an_aclitem() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT row(E'x=r/\\x0110'::text)::text, row('=r/postgres'::aclitem)::text"),
+        vec![vec![Datum::text("(x=r/\u{1}10)"), Datum::text("(=r/postgres)")]]
+    );
+}
+
+/// The byte that marks a role OID inside an `aclitem` value cannot be written in SQL text.
+#[test]
+fn sql_text_cannot_hold_a_nul_byte() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in ["SELECT E'a\\x00'", "SELECT E'\\000'", "SELECT U&'\\0000'", "SELECT chr(0)", "SELECT convert_from('\\x00', 'UTF8')"] {
+        s.simple_query(sql).expect_err(sql);
+    }
+}

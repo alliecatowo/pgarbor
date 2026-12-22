@@ -802,17 +802,22 @@ fn bytes_to_name(v: Vec<u8>) -> Result<String> {
 }
 
 /// Starts the role OID that an `aclitem` value holds in place of a role name. PostgreSQL's value
-/// holds OIDs, so it follows a rename and never denotes a later role that reuses the name.
-pub const ACL_ROLE_OID: char = '\u{1}';
+/// holds OIDs, so it follows a rename and never denotes a later role that reuses the name. It is
+/// NUL, which no SQL text can contain, so a value of unknown type is never mistaken for text.
+pub const ACL_ROLE_OID: char = '\0';
+
+/// How [`ACL_ROLE_OID`] is written by output that must be read back (`TypeEnv::reg_as_oid`).
+const ACL_ROLE_OID_WRITTEN: char = '\u{1}';
 
 /// The value's form of a role: its OID, or the name itself where no role of that name is known.
 fn acl_role_value(ctx: &IoCtx, b: &[u8], i: usize) -> Result<(String, usize)> {
     // An OID form being read back (`TypeEnv::reg_as_oid`).
     let start = skip_space(b, i);
-    if b.get(start) == Some(&(ACL_ROLE_OID as u8)) {
+    if b.get(start) == Some(&(ACL_ROLE_OID_WRITTEN as u8)) {
         let digits = b[start + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
         let end = start + 1 + digits;
-        return Ok((bytes_to_name(b[start..end].to_vec())?, skip_space(b, end)));
+        let oid = bytes_to_name(b[start + 1..end].to_vec())?;
+        return Ok((format!("{ACL_ROLE_OID}{oid}"), skip_space(b, end)));
     }
     let (name, j) = acl_getid(b, i)?;
     let name = bytes_to_name(name)?;
@@ -974,7 +979,7 @@ fn aclitem_out(ctx: &IoCtx, d: &Datum) -> Result<String> {
         return Err(type_mismatch("Text", d));
     };
     if ctx.env.reg_as_oid() {
-        return Ok(value.clone());
+        return Ok(value.replace(ACL_ROLE_OID, &ACL_ROLE_OID_WRITTEN.to_string()));
     }
     let Some((grantee, privs, grantor)) = acl_value_parts(value) else {
         return Err(PgError::internal("malformed aclitem value"));
