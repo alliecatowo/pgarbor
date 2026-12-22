@@ -160,3 +160,32 @@ fn a_locking_read_through_a_view_applies_the_view_owners_update_policies() {
         assert_eq!(locked(s, from), Datum::text(ids), "{from}");
     }
 }
+
+/// A row locked at two query levels has each UPDATE policy condition once (PG `list_append_unique`).
+#[test]
+fn nested_row_locks_apply_the_update_policy_once() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(a int)",
+        "INSERT INTO t VALUES (1), (2)",
+        "CREATE FUNCTION f(int) RETURNS bool LANGUAGE plpgsql VOLATILE AS $$BEGIN RAISE NOTICE 'f %', $1; RETURN true; END$$",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON t FOR SELECT USING (true)",
+        "CREATE POLICY w ON t FOR UPDATE USING (f(a))",
+        "GRANT SELECT, UPDATE ON t TO u",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    for sql in [
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM (SELECT * FROM t FOR UPDATE) x FOR UPDATE",
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM t FOR SHARE) y FOR UPDATE) x FOR UPDATE",
+    ] {
+        let output = s.simple_query(sql).expect(sql);
+        let notices: Vec<_> = output.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect();
+        assert_eq!(notices, ["f 1", "f 2"], "{sql}");
+    }
+}
