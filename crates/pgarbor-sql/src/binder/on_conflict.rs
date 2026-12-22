@@ -44,7 +44,7 @@ use super::scope::{add_namespace_for_range, add_range_entry};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{Arbiter, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
+use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
@@ -109,7 +109,7 @@ fn no_arbiter_error() -> PgError {
 /// check of the named-constraint form.
 fn infer_arbiter(b: &mut Binder, spec: Option<&ConflictTarget>, target: &TargetTable, do_update: bool) -> Result<Arbiter> {
     match spec {
-        None => Ok(Arbiter { indexes: Vec::new(), any_unique: true, index_predicate: None }),
+        None => Ok(Arbiter { indexes: Vec::new(), any_unique: true, index_predicate: None, spec: ArbiterSpec::Any }),
         Some(ConflictTarget::Columns(idents)) => infer_by_columns(b, idents, target),
         Some(ConflictTarget::OnConstraint(name)) => infer_by_constraint(b, name, target, do_update),
     }
@@ -122,6 +122,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut attnums: Vec<i16> = Vec::with_capacity(idents.len());
     let mut exprs: Vec<BoundExpr> = Vec::new();
     let mut predicate: Option<BoundExpr> = None;
+    let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
             predicate = Some(bind_inference_expr(b, text, id, target)?);
@@ -129,6 +130,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
         if let Some(text) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
             let bound = bind_inference_expr(b, text, id, target)?;
+            elements.push(bound.clone());
             // A parenthesized column (`((c))`) is the plain column, as in PG's parse tree.
             let plain = match &bound.kind {
                 ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => Some(c.attnum),
@@ -151,7 +153,10 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         let name = b.ident(id);
         let pos = conflict_target_paren(b, b.pos_span(id.span));
         let attnum = match target.live_columns().find(|c| c.name == name) {
-            Some(c) => c.attnum,
+            Some(c) => {
+                elements.push(BoundExpr::column(0, TARGET_RT, c.attnum, c.ty));
+                c.attnum
+            }
             None => return Err(diag::undefined_column(None, &name, pos)),
         };
         if !attnums.contains(&attnum) {
@@ -159,6 +164,11 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
     }
     attnums.sort_unstable();
+    let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
+    if b.storing_definition {
+        // PG picks the arbiter indexes when the statement is planned.
+        return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
 
     let env = b.env;
     let mut matched: Vec<&Index> = Vec::new();
@@ -182,7 +192,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
-    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None })
+    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None, spec })
 }
 
 /// `ON CONSTRAINT name`: the index backing the named constraint of the target (PG
@@ -223,7 +233,8 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         ));
     }
     check_arbiters_immediate(&[idx], target)?;
-    Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None })
+    let spec = ArbiterSpec::Constraint(constraint.name.clone());
+    Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
 }
 
 /// Deferrable unique/exclusion indexes cannot arbitrate: PG raises this from the executor

@@ -553,6 +553,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

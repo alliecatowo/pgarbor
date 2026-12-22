@@ -430,7 +430,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, pos))?;
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
-    if rel.kind == RelKind::View && !rel.is_virtual() {
+    if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {
@@ -444,7 +444,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    let entry = super::rls::wrap_select(b, rel, entry)?;
+    let entry = if b.storing_definition { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }
 

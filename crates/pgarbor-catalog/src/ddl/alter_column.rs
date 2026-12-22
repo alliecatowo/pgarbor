@@ -917,21 +917,9 @@ impl<'a> CatalogTxn<'a> {
 
         match attr {
             ColumnAttribute::Statistics(n) => {
-                let mut target = *n;
-                if target != -1 {
-                    if target < 0 {
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("statistics target {target} is too low"),
-                        ));
-                    }
-                    if target > 10000 {
-                        target = 10000;
-                        self.notice(warning(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("lowering statistics target to {target}"),
-                        ));
-                    }
+                let (stored, clamped) = crate::ddl::statistics::check_statistics_target(*n)?;
+                if let Some(w) = clamped {
+                    self.notice(w);
                 }
                 let idx = find_column(&rel, column)?;
                 if rel.columns[idx].generated == Some(GeneratedKind::Virtual) {
@@ -940,7 +928,6 @@ impl<'a> CatalogTxn<'a> {
                         format!("cannot alter statistics on virtual generated column \"{column}\""),
                     ));
                 }
-                let stored = if *n == -1 { None } else { Some(target as i16) };
                 self.update_relation(table, |r| {
                     r.columns[idx].stat_target = stored;
                     Ok(())

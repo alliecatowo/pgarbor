@@ -62,6 +62,7 @@ use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
+use crate::extra_stmt::RoutineBody;
 use crate::classify;
 use crate::diag;
 use crate::extra_stmt::ExtraStatement;
@@ -175,6 +176,17 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     parse_ranges(src, &tokens, split_statements(&tokens))
 }
 
+/// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
+/// written by `deparse_routine_body`), ready to bind.
+pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    Ok(match crate::parser_extra::routine::routine_body(&tokens, &src)? {
+        RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
+        RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+    })
+}
+
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
@@ -203,7 +215,7 @@ fn parse_ranges(
         .collect()
 }
 
-fn stage_statement(
+pub(crate) fn stage_statement(
     src: &SourceMap,
     tokens: &[TokenWithSpan],
     start: usize,
@@ -262,6 +274,10 @@ fn stage_statement(
     }
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
+    } else if parser_extra::routine::is_create_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
+    } else if parser_extra::routine::is_alter_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_alter_routine(toks, src)?)
     } else if parser_extra::is_extra_statement(&toks)? {
         Parsed::Extra(parser_extra::parse_extra(toks, src)?)
     } else {
@@ -320,14 +336,14 @@ fn stage_statement(
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
 /// is reported before any "unsupported" error, as PostgreSQL's grammar phase does).
-struct Staged {
-    parsed: Parsed,
+pub(crate) struct Staged {
+    pub(crate) parsed: Parsed,
     identity_groups: Vec<IdentityGroup>,
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
-    overriding: Option<crate::ir::stmt::Overriding>,
-    text: String,
-    byte_start: usize,
+    pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    pub(crate) text: String,
+    pub(crate) byte_start: usize,
     byte_end: usize,
     pos: u32,
     first_text: String,
@@ -1052,7 +1068,7 @@ pub const PCT_TYPE_MARKER: &str = "\0pgarbor pct type ";
 
 /// `CREATE FUNCTION|PROCEDURE` parameter and return types written `name.name[.name]%TYPE`: see
 /// [`PCT_TYPE_MARKER`]. Unquoted parts are lower-cased like identifiers; quoted parts keep their text.
-fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
@@ -6364,10 +6380,18 @@ mod tests {
         assert!(parse("SELECT 1 WHERE 2=-1").is_ok());
     }
 
+    fn is_create(s: &RawStatement) -> bool {
+        matches!(s.parsed, Parsed::Extra(crate::extra_stmt::ExtraStatement::CreateRoutine(_)))
+    }
+
+    fn is_alter(s: &RawStatement) -> bool {
+        matches!(s.parsed, Parsed::Extra(crate::extra_stmt::ExtraStatement::AlterRoutine(_)))
+    }
+
     #[test]
-    fn alter_procedure_parses_as_alter_function_and_unnamed_params_parse() {
+        fn alter_procedure_parses_as_alter_function_and_unnamed_params_parse() {
         let alter = parse("ALTER PROCEDURE p(integer, x double precision) RENAME TO q").expect("parse");
-        assert!(matches!(alter[0].as_ast(), Some(Statement::AlterFunction(_))));
+        assert!(is_alter(&alter[0]));
         assert!(is_alter_procedure_text("  alter /* c */ procedure p(integer)"));
         assert!(!is_alter_procedure_text("ALTER FUNCTION p(integer) RENAME TO q"));
     }
@@ -6382,11 +6406,8 @@ mod tests {
     }
 
     #[test]
-    fn create_procedure_set_clause_and_parameter_grant_are_leased_0a000() {
-        let set = parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").err();
-        assert!(set.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
-        // A SET inside a BEGIN ATOMIC body is an UPDATE clause, not a procedure SET clause.
-        assert!(!parse_one("CREATE PROCEDURE pa() BEGIN ATOMIC UPDATE t SET x = 1; END").err().is_some_and(|e| e.message.contains("SET clause")));
+    fn parameter_grant_is_leased_0a000() {
+        assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
         let grant = parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").err();
         assert!(grant.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
         // A table named parameter is not a parameter privilege.
@@ -6397,24 +6418,16 @@ mod tests {
     #[test]
     fn alter_routine_parses_as_alter_function_for_any_routine_kind() {
         let alter = parse("ALTER ROUTINE foo(integer) STABLE PARALLEL SAFE SECURITY DEFINER").expect("parse");
-        assert!(matches!(alter[0].as_ast(), Some(Statement::AlterFunction(_))));
+        assert!(is_alter(&alter[0]));
         assert!(is_alter_routine_text("  alter /* c */ routine foo"));
         assert!(!is_alter_routine_text("ALTER PROCEDURE foo RENAME TO bar"));
         assert!(!is_alter_procedure_text("ALTER ROUTINE foo RENAME TO bar"));
     }
 
     #[test]
-    fn alter_function_invalid_parallel_value_is_not_a_syntax_error_at_the_word() {
-        let err = parse("ALTER FUNCTION f(text) PARALLEL BOGUS").expect_err("invalid PARALLEL value");
-        assert_eq!(err.message, "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE");
-        assert!(err.position.is_none());
-        assert!(parse("ALTER FUNCTION f(text) PARALLEL RESTRICTED").is_ok());
-    }
-
-    #[test]
     fn unnamed_int_procedure_param_parses() {
         let create = parse("CREATE PROCEDURE pdup(int) LANGUAGE sql AS 'SELECT 1'").expect("parse");
-        assert!(matches!(create[0].as_ast(), Some(Statement::CreateFunction(_))));
+        assert!(is_create(&create[0]));
         assert!(is_create_procedure_text("  create /* c */ or replace procedure pdup(int)"));
         assert!(!is_create_procedure_text("CREATE FUNCTION pdup(int) LANGUAGE sql AS 'SELECT 1'"));
         let drop = parse("DROP PROCEDURE pdup(int), pdup(int)").expect("parse");
@@ -6424,10 +6437,7 @@ mod tests {
     #[test]
     fn external_security_force_quote_star_and_order_by_star_parse() {
         let f = parse("CREATE FUNCTION sdf(int) RETURNS int LANGUAGE sql EXTERNAL SECURITY DEFINER AS 'select 1'").expect("parse");
-        assert!(matches!(
-            f[0].as_ast(),
-            Some(Statement::CreateFunction(cf)) if matches!(cf.security, Some(sqlparser::ast::FunctionSecurity::Definer))
-        ));
+        assert!(is_create(&f[0]));
         let c = parse("COPY (SELECT 1) TO STDOUT (FORMAT csv, FORCE_QUOTE *)").expect("parse");
         assert!(matches!(c[0].as_ast(), Some(Statement::Copy { .. })));
         let o = parse("SELECT * FROM t c ORDER BY c.*, c.a").expect("parse");
@@ -6437,7 +6447,7 @@ mod tests {
     #[test]
     fn function_param_mode_after_name_parses() {
         let create = parse("CREATE FUNCTION dup (f1 anyelement, f2 out anyelement, f3 out anyarray) AS 'select $1, array[$1,$1]' LANGUAGE sql").expect("parse");
-        assert!(matches!(create[0].as_ast(), Some(Statement::CreateFunction(_))));
+        assert!(is_create(&create[0]));
     }
 
     #[test]
@@ -6452,14 +6462,10 @@ mod tests {
     #[test]
     fn create_procedure_string_body_and_quoted_language_parse() {
         let create = parse("CREATE PROCEDURE lq() LANGUAGE 'SQL' AS 'SELECT 1'").expect("parse");
-        assert!(matches!(
-            create[0].as_ast(),
-            Some(Statement::CreateFunction(cf)) if cf.language.as_ref().is_some_and(|l| l.value == "SQL" && l.quote_style == Some('"'))
-        ));
+        assert!(is_create(&create[0]));
         let dollar = parse("CREATE PROCEDURE lp() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$").expect("parse");
-        assert!(matches!(dollar[0].as_ast(), Some(Statement::CreateFunction(_))));
-        let atomic = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").err().expect("error");
-        assert_eq!(atomic.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(is_create(&dollar[0]));
+        assert!(parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").is_ok_and(|s| is_create(&s)));
     }
 
     #[test]

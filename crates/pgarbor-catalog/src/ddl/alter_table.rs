@@ -865,6 +865,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
         if rel.kind == RelKind::CompositeType {
             self.queue_composite_followups(&rel)?;

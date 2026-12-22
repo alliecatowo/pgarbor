@@ -184,7 +184,11 @@ impl CatalogSnapshot {
     pub fn class_identity(&self, oid: Oid) -> Option<(Oid, &str, RelKind)> {
         match self.class(oid)? {
             ClassRef::Relation(o) => self.relation(o).map(|r| (r.namespace, r.name.as_str(), r.kind)),
-            ClassRef::Index(o) => self.index(o).map(|i| (i.namespace, i.name.as_str(), RelKind::Index)),
+            ClassRef::Index(o) => self.index(o).map(|i| {
+                let partitioned = self.relation(i.table).is_some_and(|t| t.kind == RelKind::PartitionedTable);
+                let kind = if partitioned { RelKind::PartitionedIndex } else { RelKind::Index };
+                (i.namespace, i.name.as_str(), kind)
+            }),
             ClassRef::Sequence(o) => self.sequence(o).map(|s| (s.namespace, s.name.as_str(), RelKind::Sequence)),
             ClassRef::SystemIndex(o) => builtin::system_rel(o).map(|r| (r.namespace, r.name, RelKind::Index)),
         }
