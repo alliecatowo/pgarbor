@@ -163,10 +163,9 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
     if only || !commands.iter().any(|cmd| recurses(env.snapshot(), table, cmd)) {
         return Ok(());
     }
-    let mut pending = env.snapshot().inheritance_children(table);
-    while let Some(child) = pending.pop() {
+    // PG `find_all_inheritors`: a descendant reached by several inheritance paths is locked once.
+    for child in env.snapshot().inheritance_tree(table).into_iter().skip(1) {
         lock_relation(cx, child, mode)?;
-        pending.extend(env.snapshot().inheritance_children(child));
     }
     Ok(())
 }
