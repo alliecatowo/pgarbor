@@ -107,3 +107,15 @@ fn routine_bodies_defer_named_arbiter_checks_until_execution() {
     let missing="CREATE PROCEDURE r() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT nope DO NOTHING'";
     assert_eq!(s.simple_query(missing).unwrap_err().sqlstate.code(), "42704");
 }
+
+#[test]
+fn replacing_a_function_compares_effective_output_names() {
+    let db=Database::in_memory().unwrap();
+    let mut s=session(&db,"main");
+    let create=|names: &str| format!("CREATE OR REPLACE FUNCTION f({names}) LANGUAGE sql AS $$SELECT 1, 'a'$$");
+    execute(&mut s,&create("OUT integer, OUT label text"));
+    execute(&mut s,&create("OUT column1 integer, OUT label text"));
+    execute(&mut s,&create("OUT integer, OUT label text"));
+    let e=s.simple_query(&create("OUT column2 integer, OUT label text")).unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42P13");
+}

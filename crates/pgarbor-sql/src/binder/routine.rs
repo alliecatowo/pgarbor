@@ -18,6 +18,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::{self, BuiltinLanguage};
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
@@ -484,14 +485,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
             "cannot change return type of existing function".to_string()
         });
     }
-    let outputs = |f: &Function| -> Vec<(String, Oid)> {
-        f.args
-            .iter()
-            .filter(|a| !matches!(a.mode, ArgMode::In | ArgMode::Variadic))
-            .map(|a| (a.name.clone(), a.type_oid))
-            .collect()
-    };
-    if new.ret == oids::RECORD && outputs(old) != outputs(new) {
+    if new.ret == oids::RECORD && output_row(&old.args) != output_row(&new.args) {
         let e = invalid_fn_def("cannot change return type of existing function")
             .with_detail("Row type defined by OUT parameters is different.");
         return Err(e.with_hint(hint));
