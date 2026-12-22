@@ -691,7 +691,7 @@ mod tests {
 
     fn peers_of(ints: &[i32]) -> Peers {
         let vals: Vec<Vec<Datum>> = ints.iter().map(|v| vec![Datum::Int4(*v)]).collect();
-        compute_peers(builtin_env(), &[TypeId::INT4], &vals).expect("peer groups")
+        compute_peers(builtin_env(), &[(TypeId::INT4, 0)], &vals).expect("peer groups")
     }
 
     fn rows_frame(i: usize, len: usize, s: Bd, e: Bd) -> (usize, usize) {

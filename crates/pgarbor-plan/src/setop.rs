@@ -277,7 +277,7 @@ mod tests {
     fn union_all_wraps_setop_with_left_names() -> Result<()> {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::TEXT]);
         let r = leaf_plan(&["x", "y"], &[TypeId::INT4, TypeId::TEXT]);
-        let p = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::TEXT], l, r)?;
+        let p = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::TEXT], &[0; 2], l, r)?;
         assert_eq!(setop_kind(&p), Some(LogicalSetKind::UnionAll));
         let names: Vec<&str> = p.out.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
@@ -290,7 +290,7 @@ mod tests {
     fn union_distinct_wraps_distinct_over_union_all() -> Result<()> {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::TEXT]);
         let r = leaf_plan(&["x", "y"], &[TypeId::INT4, TypeId::TEXT]);
-        let p = wrap_setop(SetOpKind::Union, false, &[TypeId::INT4, TypeId::TEXT], l, r)?;
+        let p = wrap_setop(SetOpKind::Union, false, &[TypeId::INT4, TypeId::TEXT], &[0; 2], l, r)?;
         match &p.node {
             LogicalNode::Distinct(d) => {
                 assert_eq!(d.key_slots, vec![0u32, 1u32]);
@@ -324,7 +324,7 @@ mod tests {
     fn mismatched_child_width_is_internal_error() {
         let l = leaf_plan(&["a", "b"], &[TypeId::INT4, TypeId::INT4]);
         let r = leaf_plan(&["a"], &[TypeId::INT4]);
-        let res = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::INT4], l, r);
+        let res = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4, TypeId::INT4], &[0; 2], l, r);
         assert!(res.is_err());
     }
 
@@ -386,8 +386,8 @@ mod tests {
         let a = leaf_plan(&["a"], &[TypeId::INT4]);
         let b = leaf_plan(&["b"], &[TypeId::INT4]);
         let c = leaf_plan(&["c"], &[TypeId::INT4]);
-        let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], a, b)?;
-        let outer = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], inner, c)?;
+        let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], a, b)?;
+        let outer = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], inner, c)?;
         match &outer.node {
             LogicalNode::SetOp(s) => {
                 let node = plan_setop(&mut st, s)?;

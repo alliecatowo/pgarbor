@@ -1335,7 +1335,6 @@ mod tests {
                     expr_type: None,
                     opclass: None,
                     collation: None,
-                    icu_collation: 0,
                     descending: false,
                     nulls_first: None,
                 })

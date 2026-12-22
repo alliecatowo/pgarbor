@@ -286,7 +286,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(Datum::Bool(if d.negated { !distinct } else { distinct })))
         }
         ExprKind::NullIf(n) => {
-            if n.eq.volatility != Volatility::Immutable {
+            if n.eq.volatility != Volatility::Immutable || n.eq.collation != 0 {
                 return Ok(None);
             }
             let (l, r) = match (n.left.as_const(), n.right.as_const()) {
@@ -370,7 +370,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 _ => Ok(None),
             }
         }
-        ExprKind::MinMax(m) => {
+        ExprKind::MinMax(m) if e.collation == 0 => {
             let vals = match const_values(&m.args) {
                 Some(v) => v,
                 None => return Ok(None),
@@ -437,7 +437,7 @@ fn fold_call(ctx: &PlanContext, proc: Oid, args: &[BoundExpr], result_ty: TypeId
 
 /// `x op ANY/ALL (array)` with constant operands (PG `ExecEvalScalarArrayOp` semantics).
 fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
-    if s.op.volatility != Volatility::Immutable {
+    if s.op.volatility != Volatility::Immutable || s.op.collation != 0 {
         return Ok(None);
     }
     let lv = match s.left.as_const() {
@@ -759,7 +759,7 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
         name: neg.name.to_string(),
         volatility: p.volatility,
         strict: p.strict,
-        collation: 0,
+        collation: op.collation,
     })
 }
 
