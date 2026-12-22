@@ -17,7 +17,7 @@
 //! `proargmodes` = `"char"[]` of `arg_modes` (NULL when empty), `proargnames` = `text[]` of
 //! `arg_names` (NULL when empty), `proargdefaults` = `arg_defaults` text or NULL when empty,
 //! `protrftypes` NULL, `prosrc` = `prosrc` (for SQL-language builtins with empty `prosrc`: the
-//! function name), `probin` NULL, `prosqlbody` NULL, `proconfig` NULL, `proacl` NULL.
+//! function name), `probin` NULL except for C functions, `prosqlbody` NULL, `proconfig` NULL, `proacl` NULL.
 //! User `Function` -> same columns from the model (`Function::in_arg_types`, `args` for
 //! allargtypes/modes/names when not `all_in()`, `n_defaults`, `body` as `prosrc`, `sql_body.sql`
 //! as `prosqlbody`, `config` as `proconfig`, `acl`, `security_definer`, `leakproof`, `parallel`,
@@ -85,7 +85,7 @@ impl VirtualRelation for PgProc {
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
-            if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) {
+            if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) || snap.builtin_dropped(p.oid) {
                 continue;
             }
             rows.push(builtin_proc_row(schema, p, snap)?);
@@ -362,7 +362,10 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         )
         .set("protrftypes", Datum::Null)
         .set("prosrc", d::text(prosrc))
-        .set("probin", Datum::Null)
+        .set(
+            "probin",
+            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { Datum::Null },
+        )
         .set("prosqlbody", Datum::Null)
         .set("proconfig", Datum::Null)
         .set("proacl", d::acl_array(acl.as_ref(), snap));
@@ -390,6 +393,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function, snap: &CatalogSnapsho
         Some(e) => d::text(&e.sql),
         None => Datum::Null,
     };
+    let module = (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten();
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(f.oid))
         .set("proname", d::name(&f.name))
@@ -420,7 +424,7 @@ fn user_proc_row(schema: &'static SystemRel, f: &Function, snap: &CatalogSnapsho
         )
         .set("protrftypes", Datum::Null)
         .set("prosrc", d::text(&f.body))
-        .set("probin", Datum::Null)
+        .set("probin", module.as_deref().map_or(Datum::Null, d::text))
         .set("prosqlbody", sqlbody)
         .set("proconfig", config)
         .set("proacl", d::acl_array(f.acl.as_ref(), snap));

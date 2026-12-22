@@ -1110,6 +1110,9 @@ fn choose(
     type Score = (u8, usize, bool, bool, bool);
     let mut best: Option<(Score, &Index, Vec<BoundExpr>, Option<IndexMatch>, Option<ScanDirection>)> = None;
     for idx in env.snapshot().indexes_of(table.oid) {
+        if idx.key_columns().iter().any(|k| pgarbor_catalog::index_am::is_extension_btree(env, k.opclass)) {
+            continue;
+        }
         let Some(usable) = index_usable(st, idx, table.oid, rt, quals)? else { continue };
         let keys = plain_key_columns(idx);
         let m = build_match(env, idx, &usable, quals, &infos, rt, false);
@@ -1251,6 +1254,9 @@ pub fn find_param_index(
         .collect();
     let mut best: Option<IndexMatch> = None;
     for idx in env.snapshot().indexes_of(table_oid) {
+        if idx.key_columns().iter().any(|k| pgarbor_catalog::index_am::is_extension_btree(env, k.opclass)) {
+            continue;
+        }
         let Some(usable) = index_usable(st, idx, table_oid, rt_index, equi_quals)? else { continue };
         let m = match build_match(env, idx, &usable, equi_quals, &infos, rt_index, true) {
             Some(m) if m.eq.iter().all(|e| matches!(e, KeyEq::Value(_))) && m.eq_cols > 0 => m,

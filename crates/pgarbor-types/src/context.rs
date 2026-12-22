@@ -82,6 +82,11 @@ pub trait TypeEnv {
     }
     /// Metadata for a type OID (base, array, enum, domain, composite, pseudo), or None if unknown.
     fn type_info(&self, oid: Oid) -> Option<TypeInfo>;
+    /// How values of an extension's base type compare (the comparison function of its default btree
+    /// operator class), or None when it has none or the type is not an extension's.
+    fn type_order(&self, _oid: Oid) -> Option<crate::contrib::Order> {
+        None
+    }
     /// Resolve a type by its catalog `typname` (NOT SQL aliases; see `crate::names` for those),
     /// optionally schema-qualified. Unqualified names follow the session search_path
     /// (pg_catalog implicitly first). Returns None if not found.

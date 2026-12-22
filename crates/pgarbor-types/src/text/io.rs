@@ -175,6 +175,11 @@ fn utf8_mblen(lead: u8) -> usize {
     }
 }
 
+/// The text in a binary payload of an extension type.
+pub(crate) fn text_from_wire(buf: &[u8]) -> Result<String> {
+    verify_utf8(buf).map(str::to_string)
+}
+
 /// Validate a binary text payload: UTF-8 and no NUL bytes. The first offending byte wins.
 fn verify_utf8(buf: &[u8]) -> Result<&str> {
     let nul = buf.iter().position(|&b| b == 0);

@@ -600,6 +600,34 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    /// How values of the extension base type `oid` compare: the comparison function of its default btree
+    /// operator class.
+    pub fn type_order(&self, oid: Oid) -> Option<pgarbor_types::contrib::Order> {
+        let build = || {
+            let classes = self.user_opclasses().filter(|c| c.is_default && c.method == crate::model::IndexMethod::Btree.am_oid());
+            let order = |c: &OpClass| {
+                let family = self.user_opfamily(c.family)?;
+                let mut procs = family.procs.iter();
+                let compare = procs.find(|p| p.procnum == 1 && p.lefttype == c.input_type && p.righttype == c.input_type)?;
+                pgarbor_types::contrib::Order::from_symbol(&self.function(compare.proc)?.body)
+            };
+            classes.filter_map(|c| Some((c.input_type, order(c)?))).collect()
+        };
+        self.inner.type_orders.get_or_init(build).get(&oid).copied()
+    }
+    /// Whether this database dropped the compiled-in object `oid`.
+    pub fn builtin_dropped(&self, oid: Oid) -> bool {
+        matches!(self.data().ext.get(&oid), Some(ExtObject::DroppedBuiltin(_)))
+    }
+    /// The compiled-in extensions this database still has.
+    pub fn builtin_extensions(&self) -> impl Iterator<Item = &'static builtin::BuiltinExtension> + '_ {
+        builtin::EXTENSIONS.iter().filter(|e| !self.builtin_dropped(e.oid))
+    }
+    /// The version of the installed extension `name`.
+    pub fn installed_extension_version(&self, name: &str) -> Option<&str> {
+        let made = self.user_extensions().find(|e| e.name == name).map(|e| e.version.as_str());
+        made.or_else(|| self.builtin_extensions().find(|e| e.name == name).map(|e| e.version))
+    }
     pub fn user_extensions(&self) -> impl Iterator<Item = &Extension> {
         self.ext_objects().filter_map(|e| match e {
             ExtObject::Extension(x) => Some(x),
@@ -617,7 +645,7 @@ impl CatalogSnapshot {
     pub fn languages(&self) -> Vec<Language> {
         let mut out: Vec<Language> = builtin::LANGUAGES
             .iter()
-            .filter(|l| !matches!(self.data().ext.get(&l.oid), Some(ExtObject::Language(_))))
+            .filter(|l| !matches!(self.data().ext.get(&l.oid), Some(ExtObject::Language(_) | ExtObject::DroppedBuiltin(_))))
             .map(builtin_language)
             .collect();
         out.extend(self.ext_objects().filter_map(|e| match e {
@@ -630,6 +658,7 @@ impl CatalogSnapshot {
     pub fn language(&self, oid: Oid) -> Option<Language> {
         match self.data().ext.get(&oid) {
             Some(ExtObject::Language(l)) => Some(l.clone()),
+            Some(ExtObject::DroppedBuiltin(_)) => None,
             _ => builtin::LANGUAGES.iter().find(|l| l.oid == oid).map(builtin_language),
         }
     }
@@ -1148,7 +1177,7 @@ impl CatalogEnv {
         if let Some(e) = self.snapshot().user_extensions().find(|e| e.name == name) {
             return Some(e.oid);
         }
-        builtin::EXTENSIONS.iter().find(|e| e.name == name).map(|e| e.oid)
+        self.snapshot().builtin_extensions().find(|e| e.name == name).map(|e| e.oid)
     }
 }
 
@@ -1291,7 +1320,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         },
         ObjClass::Extension => match env.snapshot().user_extension(oid) {
             Some(e) => Some(format!("extension {}", e.name)),
-            None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
+            None => env.snapshot().builtin_extensions().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
         },
         ObjClass::TsConfig => match env.ts_config_by_oid(oid) {
             Some(c) => Some(format!("text search configuration {}", env.ts_display_name(c.namespace, &c.name, env.ts_config_is_visible(oid)?)?)),
@@ -1345,7 +1374,7 @@ impl CatalogEnv {
         if let Some(e) = self.snapshot().user_extension(oid) {
             return Some(e.name.clone());
         }
-        builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| e.name.to_string())
+        self.snapshot().builtin_extensions().find(|e| e.oid == oid).map(|e| e.name.to_string())
     }
 
     /// `(owner, must-be-owner word, bare name)` of an extensibility object; `None` for other classes
@@ -1369,7 +1398,7 @@ impl CatalogEnv {
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),
             ObjClass::Extension => match self.snapshot().user_extension(oid) {
                 Some(e) => Some((e.owner, "extension", e.name.clone())),
-                None => builtin::EXTENSIONS.iter().find(|e| e.oid == oid).map(|e| (e.owner, "extension", e.name.to_string())),
+                None => self.snapshot().builtin_extensions().find(|e| e.oid == oid).map(|e| (e.owner, "extension", e.name.to_string())),
             },
             _ => None,
         }

@@ -345,6 +345,7 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
             Some(info) if info.is_composite() => env
                 .composite_fields(base)
                 .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
+            Some(_) => env.type_order(base).is_some(),
             _ => false,
         },
     }
@@ -523,6 +524,13 @@ fn encode_body(
                         out.push(0x01);
                     }
                     _ => return Err(type_mismatch("range", d)),
+                }
+            } else if let Some(order) = env.type_order(base) {
+                match d {
+                    Datum::Text(value) => {
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(value)?), declared_elems, out)?;
+                    }
+                    _ => return Err(type_mismatch("text", d)),
                 }
             } else {
                 return Err(PgError::unimplemented(
