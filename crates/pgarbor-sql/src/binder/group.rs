@@ -25,7 +25,8 @@
 //! nested/mixed items combine by cross product (`GROUP BY a, ROLLUP (b,c)`). Expand to explicit
 //! `sets: Some(Vec<Vec<usize>>)` (indexes into `GroupBy::exprs`), de-duplicated, preserving the
 //! order PG uses (`expand_grouping_sets`: ROLLUP descending prefixes, CUBE binary counting order).
-//! More than 4096 sets: 54001 `too many grouping sets present (maximum 4096)`. `GROUP BY ()` alone =
+//! A CUBE of more than 12 units: 54011 `CUBE is limited to 12 elements`. More than 4096 sets: 54001
+//! `too many grouping sets present (maximum 4096)`. `GROUP BY ()` alone =
 //! `exprs: [], sets: Some(vec![vec![]])`.
 //!
 //! ## `resolve_pending_groupings` (see `expr_agg`): rewrite `Grouping` nodes' `args` from indexes into
@@ -50,7 +51,9 @@
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{ops, TypeEnv, TypeId};
-use sqlparser::ast::{Expr, GroupByExpr, GroupByWithModifier, Value};
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, GroupByWithModifier, ObjectNamePart, Value,
+};
 use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
@@ -58,14 +61,15 @@ use super::expr::bind_expr;
 use super::order::sort_group_type;
 use super::scope::resolve_column;
 use crate::diag::{self, ExprClause};
+use crate::parser::GROUP_DISTINCT_MARKER;
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, ColumnRef, CteBody, ExprKind, FrameBound, FromItem, GroupBy, QueryBody,
+    BoundExpr, BoundQuery, BoundSelect, ColumnRef, CteBody, ExprKind, FrameBound, FromItem, GroupBy, GroupingItem, QueryBody,
     RangeEntry, RangeKind, TargetEntry, WindowDef,
 };
 
 /// PG `parseCheckAggregates` / `expand_grouping_sets` limit on the number of grouping sets.
 const MAX_GROUPING_SETS: usize = 4096;
-/// Largest CUBE argument count whose expansion stays within [`MAX_GROUPING_SETS`] (2^12 = 4096).
+/// Largest CUBE argument count (PG `transformGroupingSet`); its 2^12 sets are [`MAX_GROUPING_SETS`].
 const MAX_CUBE_UNITS: usize = 12;
 
 /// Bind the GROUP BY clause (module docs); may append junk entries to `target_list`.
@@ -87,22 +91,43 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
         }
     };
 
+    let is_distinct = |item: &Expr| matches!(item, Expr::Identifier(i) if i.value == GROUP_DISTINCT_MARKER);
+    let (distinct, items) = match items.split_first() {
+        Some((first, rest)) if is_distinct(first) => (true, rest),
+        _ => (false, items.as_slice()),
+    };
     let mut exprs: Vec<usize> = Vec::new();
     let mut has_sets = false;
     let mut alternatives: Vec<Vec<Vec<usize>>> = Vec::with_capacity(items.len());
+    let mut written = Vec::with_capacity(items.len());
     for item in items {
         has_sets |= match item {
             Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_) => true,
             Expr::Tuple(members) => members.is_empty(),
             _ => false,
         };
-        alternatives.push(grouping_item(b, target_list, &mut exprs, item)?);
+        alternatives.push(grouping_item(b, target_list, &mut exprs, item, &mut written)?);
     }
 
     // Plain `GROUP BY a, b` is one grouping set holding every item; any grouping-set construct (or
     // an empty `()` item) makes the clause a list of explicit sets.
-    let sets = if has_sets { Some(product(alternatives)?) } else { None };
-    Ok(GroupBy { exprs, sets })
+    if !has_sets {
+        return Ok(GroupBy { exprs, distinct, ..GroupBy::default() });
+    }
+    let mut sets = product(alternatives)?;
+    if distinct {
+        let mut seen = std::collections::HashSet::new();
+        sets.retain(|set| {
+            let mut members = set.clone();
+            members.sort_unstable();
+            seen.insert(members)
+        });
+    }
+    // One set that holds every key is a plain GROUP BY (PG `parseCheckAggregates`).
+    if sets.len() == 1 && !exprs.is_empty() {
+        return Ok(GroupBy { exprs, distinct, ..GroupBy::default() });
+    }
+    Ok(GroupBy { exprs, sets: Some(sets), written, distinct })
 }
 
 /// Rewrite `Grouping` nodes (module docs). Operates on the target list (with the ORDER BY expressions),
@@ -211,31 +236,52 @@ pub fn check_grouping(
 // ------------------------------------------------------------------------------------------------
 
 /// One top-level GROUP BY item as its list of alternative grouping sets (positions in `exprs`).
-/// A plain expression yields one set holding just that expression.
+/// A plain expression yields one set holding just that expression. `written` receives the item as it stands.
 fn grouping_item(
     b: &mut Binder,
     tl: &mut Vec<TargetEntry>,
     exprs: &mut Vec<usize>,
     item: &Expr,
+    written: &mut Vec<GroupingItem>,
 ) -> Result<Vec<Vec<usize>>> {
     match item {
         Expr::GroupingSets(sets) => {
             let mut alternatives: Vec<Vec<usize>> = Vec::new();
+            let mut elements = Vec::with_capacity(sets.len());
             for set in sets {
-                alternatives.extend(grouping_set_alternatives(b, tl, exprs, set)?);
+                alternatives.extend(grouping_set_alternatives(b, tl, exprs, set, &mut elements)?);
             }
+            written.push(GroupingItem::Sets(elements));
             Ok(alternatives)
         }
         Expr::Rollup(units) => {
             let units = unit_members(b, tl, exprs, units)?;
-            Ok(rollup_alternatives(&units))
+            let sets = rollup_alternatives(&units);
+            written.push(GroupingItem::Rollup(units));
+            Ok(sets)
         }
         Expr::Cube(units) => {
+            let first = units.iter().flatten().next().and_then(|e| b.pos(e));
             let units = unit_members(b, tl, exprs, units)?;
-            cube_alternatives(&units)
+            if units.len() > MAX_CUBE_UNITS {
+                let err = PgError::new(SqlState(*b"54011"), "CUBE is limited to 12 elements");
+                return Err(diag::with_position(err, cube_keyword(b, first)));
+            }
+            let sets = cube_alternatives(&units);
+            written.push(GroupingItem::Cube(units));
+            Ok(sets)
         }
         // `()` is the empty set, a parenthesized list several expressions.
-        other => Ok(vec![group_members(b, tl, exprs, std::slice::from_ref(other))?]),
+        other => {
+            let members = group_members(b, tl, exprs, std::slice::from_ref(other))?;
+            // A key that stands alone twice is written once.
+            let seen = |k: &usize| written.iter().any(|w| matches!(w, GroupingItem::Keys(keys) if keys.contains(k)));
+            let new: Vec<usize> = members.iter().copied().filter(|k| !seen(k)).collect();
+            if !new.is_empty() {
+                written.push(GroupingItem::Keys(new));
+            }
+            Ok(vec![members])
+        }
     }
 }
 
@@ -261,6 +307,26 @@ fn group_members(b: &mut Binder, tl: &mut Vec<TargetEntry>, exprs: &mut Vec<usiz
     Ok(members)
 }
 
+/// `CUBE (..)` or `ROLLUP (..)` as an element of GROUPING SETS, which the parser reads as a function call.
+fn nested_cube_or_rollup(f: &Function) -> Option<Expr> {
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else { return None };
+    let FunctionArguments::List(list) = &f.args else { return None };
+    let kind = match name.value.to_ascii_lowercase().as_str() {
+        "cube" => Expr::Cube,
+        "rollup" => Expr::Rollup,
+        _ => return None,
+    };
+    let plain = name.quote_style.is_none() && list.clauses.is_empty() && list.duplicate_treatment.is_none();
+    if !plain || f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
+        return None;
+    }
+    let unit = |arg: &FunctionArg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(vec![e.clone()]),
+        _ => None,
+    };
+    list.args.iter().map(unit).collect::<Option<Vec<_>>>().map(kind)
+}
+
 /// One element of a GROUPING SETS list: a nested construct contributes its own alternatives, anything
 /// else is a single set (`()` gives the empty set).
 fn grouping_set_alternatives(
@@ -268,13 +334,22 @@ fn grouping_set_alternatives(
     tl: &mut Vec<TargetEntry>,
     exprs: &mut Vec<usize>,
     set: &[Expr],
+    written: &mut Vec<GroupingItem>,
 ) -> Result<Vec<Vec<usize>>> {
-    if let [single] = set {
-        if matches!(single, Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_)) {
-            return grouping_item(b, tl, exprs, single);
+    if let [Expr::Function(f)] = set {
+        if let Some(nested) = nested_cube_or_rollup(f) {
+            if matches!(&nested, Expr::Cube(units) | Expr::Rollup(units) if units.is_empty()) {
+                let start = b.pos(f).unwrap_or(1);
+                let close = b.src.text().chars().skip((start as usize).saturating_sub(1)).position(|c| c == ')');
+                let pos = close.and_then(|n| u32::try_from(n).ok()).map(|n| start + n);
+                return Err(PgError::syntax("syntax error at or near \")\"", pos));
+            }
+            return grouping_item(b, tl, exprs, &nested, written);
         }
     }
-    Ok(vec![group_members(b, tl, exprs, set)?])
+    let members = group_members(b, tl, exprs, set)?;
+    written.push(GroupingItem::Keys(members.clone()));
+    Ok(vec![members])
 }
 
 /// The units of a ROLLUP / CUBE: each unit is one expression or a parenthesized list, as positions.
@@ -403,11 +478,15 @@ fn rollup_alternatives(units: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
+/// Position of the word `CUBE` before its first unit, which the parser does not keep.
+fn cube_keyword(b: &Binder, first_unit: Option<u32>) -> Option<u32> {
+    let before: String = b.src.text().chars().take((first_unit? as usize).saturating_sub(1)).collect();
+    let at = before.to_ascii_lowercase().rfind("cube")?;
+    u32::try_from(before[..at].chars().count() + 1).ok()
+}
+
 /// CUBE over `units`: all subsets in binary counting order (unit `j` is bit `j`).
-fn cube_alternatives(units: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
-    if units.len() > MAX_CUBE_UNITS {
-        return Err(too_many_sets());
-    }
+fn cube_alternatives(units: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = Vec::with_capacity(1usize << units.len());
     for mask in 0..(1usize << units.len()) {
         let mut set: Vec<usize> = Vec::new();
@@ -418,7 +497,7 @@ fn cube_alternatives(units: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
         }
         out.push(set);
     }
-    Ok(out)
+    out
 }
 
 /// Cartesian product of the items' alternatives: later items vary fastest, and each combined set keeps
@@ -757,16 +836,9 @@ mod tests {
     }
 
     #[test]
-    fn cube_is_binary_counting_order() -> Result<()> {
+    fn cube_is_binary_counting_order() {
         let units = vec![vec![0], vec![1]];
-        assert_eq!(cube_alternatives(&units)?, sets(&[&[], &[0], &[1], &[0, 1]]));
-        Ok(())
-    }
-
-    #[test]
-    fn cube_over_twelve_units_is_too_many_sets() {
-        let units = vec![vec![0usize]; 13];
-        assert!(cube_alternatives(&units).is_err());
+        assert_eq!(cube_alternatives(&units), sets(&[&[], &[0], &[1], &[0, 1]]));
     }
 
     #[test]

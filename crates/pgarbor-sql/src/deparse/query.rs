@@ -144,7 +144,7 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp,
+use crate::ir::{XmlOp, GroupingItem,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -410,6 +410,8 @@ struct InlineFrame {
     cte_stack: Vec<Vec<String>>,
     /// The OVER clause of each window of the SELECT being printed (`BoundSelect::windows` order).
     windows: Vec<String>,
+    /// Its grouping keys (`GroupBy::exprs` order), the arguments of `GROUPING`.
+    grouping_keys: Vec<String>,
 }
 
 thread_local! {
@@ -449,6 +451,11 @@ fn reads_columns(e: &BoundExpr) -> bool {
 /// The OVER clause of window `index` of the SELECT whose expression is being printed.
 pub(super) fn window_over(index: usize) -> Option<String> {
     INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.windows.get(index).cloned()))
+}
+
+/// Grouping key `index` of the SELECT whose expression is being printed.
+pub(super) fn grouping_key(index: usize) -> Option<String> {
+    INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.grouping_keys.get(index).cloned()))
 }
 
 /// The indent level of the query being printed, `None` for single-line output.
@@ -526,6 +533,7 @@ struct Printer<'e> {
     /// CTE names of every enclosing query level, innermost last (`RangeKind::Cte::levels_up`).
     cte_stack: Vec<Vec<String>>,
     cur_windows: Vec<String>,
+    cur_grouping_keys: Vec<String>,
     /// Enclosing refnames of the current query level (the `enclosing` list of `query_def`).
     cur_enc: Vec<String>,
     /// The next select list belongs to a routine's `RETURN expr` (PG `Query.isReturn`).
@@ -546,6 +554,7 @@ impl<'e> Printer<'e> {
             buf: String::new(),
             cte_stack: Vec::new(),
             cur_windows: Vec::new(),
+            cur_grouping_keys: Vec::new(),
             cur_enc: Vec::new(),
             is_return: false,
         }
@@ -585,6 +594,7 @@ impl<'e> Printer<'e> {
             enclosing: self.cur_enc.clone(),
             cte_stack: self.cte_stack.clone(),
             windows: self.cur_windows.clone(),
+            grouping_keys: self.cur_grouping_keys.clone(),
         };
         INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
         let _pop = InlinePop;
@@ -909,16 +919,18 @@ impl<'e> Printer<'e> {
         result_names: Option<&[String]>,
         col_names_visible: bool,
     ) -> Result<()> {
-        let mut windows = Vec::with_capacity(sel.windows.len());
-        for def in &sel.windows {
-            windows.push(match &def.name {
-                Some(n) => quote_identifier(n)?,
-                None => self.window_spec(def, scope)?,
-            });
-        }
+        let keys = sel.group_by.exprs.iter().filter_map(|&idx| sel.target_list.get(idx));
+        let keys = keys.map(|key| self.expr(scope, &key.expr)).collect::<Result<Vec<String>>>()?;
+        let saved_keys = std::mem::replace(&mut self.cur_grouping_keys, keys);
+        let windows = sel.windows.iter().map(|def| match &def.name {
+            Some(n) => quote_identifier(n),
+            None => self.window_spec(def, scope),
+        });
+        let windows = windows.collect::<Result<Vec<String>>>()?;
         let saved = std::mem::replace(&mut self.cur_windows, windows);
         let printed = self.basic_select_body(sel, scope, enc, result_names, col_names_visible);
         self.cur_windows = saved;
+        self.cur_grouping_keys = saved_keys;
         printed
     }
 
@@ -1585,6 +1597,9 @@ impl<'e> Printer<'e> {
             return Ok(());
         }
         self.keyword(" GROUP BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        if gb.distinct {
+            self.buf.push_str("DISTINCT ");
+        }
         match &gb.sets {
             None => {
                 for (i, idx) in gb.exprs.iter().enumerate() {
@@ -1595,33 +1610,51 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(&t);
                 }
             }
-            Some(sets) => {
-                if sets.len() == 1 && sets[0].is_empty() {
-                    self.buf.push_str("()");
-                } else {
-                    self.buf.push_str("GROUPING SETS (");
-                    for (i, set) in sets.iter().enumerate() {
-                        if i > 0 {
-                            self.buf.push_str(", ");
-                        }
-                        self.buf.push('(');
-                        for (j, idx) in set.iter().enumerate() {
-                            if j > 0 {
-                                self.buf.push_str(", ");
-                            }
-                            let key = *gb.exprs.get(*idx).ok_or_else(|| {
-                                PgError::internal("grouping set refers to a missing key")
-                            })?;
-                            let t = self.target_ref_text(sel, scope, key)?;
-                            self.buf.push_str(&t);
-                        }
-                        self.buf.push(')');
-                    }
-                    self.buf.push(')');
+            Some(_) if gb.written.is_empty() => self.buf.push_str("()"),
+            Some(_) => {
+                let mut parts = Vec::with_capacity(gb.written.len());
+                for item in &gb.written {
+                    parts.push(self.grouping_item_text(sel, scope, item)?);
                 }
+                self.buf.push_str(&parts.join(", "));
             }
         }
         Ok(())
+    }
+
+    /// One item of a GROUP BY with grouping sets.
+    fn grouping_item_text(&self, sel: &BoundSelect, scope: &ScopeNamer<'_>, item: &GroupingItem) -> Result<String> {
+        let units = |units: &[Vec<usize>]| {
+            let unit = |unit: &Vec<usize>| {
+                let text = self.grouping_set_text(sel, scope, unit)?;
+                Ok(if unit.len() == 1 { text } else { format!("({text})") })
+            };
+            units.iter().map(unit).collect::<Result<Vec<String>>>()
+        };
+        Ok(match item {
+            GroupingItem::Keys(keys) => self.grouping_set_text(sel, scope, keys)?,
+            GroupingItem::Rollup(list) => format!("ROLLUP({})", units(list)?.join(", ")),
+            GroupingItem::Cube(list) => format!("CUBE({})", units(list)?.join(", ")),
+            GroupingItem::Sets(sets) => {
+                let mut parts = Vec::with_capacity(sets.len());
+                for set in sets {
+                    let text = self.grouping_item_text(sel, scope, set)?;
+                    parts.push(if matches!(set, GroupingItem::Keys(_)) { format!("({text})") } else { text });
+                }
+                format!("GROUPING SETS ({})", parts.join(", "))
+            }
+        })
+    }
+
+    /// The keys of one grouping set.
+    fn grouping_set_text(&self, sel: &BoundSelect, scope: &ScopeNamer<'_>, set: &[usize]) -> Result<String> {
+        let mut keys = Vec::with_capacity(set.len());
+        for idx in set {
+            let key = sel.group_by.exprs.get(*idx);
+            let key = *key.ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
+            keys.push(self.target_ref_text(sel, scope, key)?);
+        }
+        Ok(keys.join(", "))
     }
 
     /// `WINDOW name AS (...)` clause for the named window definitions.

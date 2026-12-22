@@ -2,7 +2,7 @@
 //! 18.6's.
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows, seen, session};
 
 const TABLE: &str = "CREATE TABLE t(id int, a int, b text, v numeric);
     INSERT INTO t VALUES (1,1,'x',1.5),(2,2,'y',2),(3,2,'z',null),(4,null,'x',4)";
@@ -173,4 +173,35 @@ fn grouping_in_a_window_key_names_its_own_argument() {
     let query = "SELECT grouping(b), grouping(a), count(*) OVER (PARTITION BY grouping(a)), count(*) OVER (PARTITION BY grouping(b)) \
                  FROM t GROUP BY GROUPING SETS ((a), (a, b), ()) ORDER BY 2, 1";
     assert_eq!(texts(&mut s, query), "(0,0,7,4) (0,0,7,4) (0,0,7,4) (0,0,7,4) (1,0,7,4) (1,0,7,4) (1,0,7,4) (1,1,1,4)");
+}
+
+#[test]
+fn a_view_keeps_grouping_and_the_form_of_its_group_by() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLE);
+    for (query, group_by) in [
+        ("SELECT a, GROUPING(a, b) FROM t GROUP BY ROLLUP(a, b)", "ROLLUP(a, b)"),
+        ("SELECT GROUPING(b), count(*) FROM t GROUP BY a, CUBE((a, b), v), ()", "a, CUBE((a, b), v)"),
+        ("SELECT GROUPING(a) FROM t GROUP BY GROUPING SETS ((a, b), a, ())", "GROUPING SETS ((a, b), (a), ())"),
+        ("SELECT a FROM t GROUP BY DISTINCT ROLLUP(a, b), b", "DISTINCT ROLLUP(a, b), b"),
+        ("SELECT a FROM t GROUP BY DISTINCT ROLLUP(a), a", "DISTINCT a"),
+        (
+            "SELECT count(*) FROM t GROUP BY GROUPING SETS (a, GROUPING SETS (b, ()), CUBE(a, (a, b)))",
+            "GROUPING SETS ((a), (b), (), CUBE(a, (a, b)))",
+        ),
+        ("SELECT count(*) FROM t GROUP BY (), ()", "()"),
+    ] {
+        execute(&mut s, &format!("CREATE VIEW gv AS {query}"));
+        let text = seen(&mut s, "SELECT pg_get_viewdef('gv')");
+        assert!(text.ends_with(&format!("GROUP BY {group_by};")), "{text}");
+        assert_eq!(rows(&mut s, "TABLE gv").len(), rows(&mut s, query).len(), "{query}");
+        execute(&mut s, "DROP VIEW gv");
+    }
+    let query = "SELECT a, b, count(*) FROM t GROUP BY DISTINCT ROLLUP (a, b), ROLLUP (b, a) ORDER BY grouping(a, b), 1, 2";
+    let expected = "(1,x,1) (2,y,1) (2,z,1) (,x,1) (1,,1) (2,,2) (,,1) (,x,2) (,y,1) (,z,1) (,,4)";
+    assert_eq!(texts(&mut s, query), expected);
+    let units: Vec<String> = (1..=13).map(|n| format!("a + {n}")).collect();
+    let query = format!("SELECT count(*) FROM t GROUP BY GROUPING SETS (a, CUBE ({}))", units.join(", "));
+    assert_eq!(seen(&mut s, &query), "54011 CUBE is limited to 12 elements");
 }

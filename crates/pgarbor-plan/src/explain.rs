@@ -319,9 +319,13 @@ struct Scope<'x> {
 struct PropNamer {
     base: PlanColumnNamer,
     windows: Vec<(BoundExpr, String)>,
+    grouping_keys: Vec<String>,
 }
 
 impl ColumnNamer for PropNamer {
+    fn grouping_key(&self, index: usize) -> Option<String> {
+        self.grouping_keys.get(index).cloned()
+    }
     fn window_call(&self, call: &BoundExpr) -> Option<String> {
         self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
     }
@@ -386,10 +390,6 @@ fn window_texts(
 
 /// Deparse one bind-time expression for a property.
 fn render_one(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
-    if !st.fixed_keys.is_empty() {
-        let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
-        return render_with_windows(st, &shown, sc, Vec::new());
-    }
     render_with_windows(st, e, sc, Vec::new())
 }
 
@@ -399,8 +399,16 @@ fn render_with_windows(
     sc: Scope<'_>,
     windows: Vec<(BoundExpr, String)>,
 ) -> Result<String> {
+    if e.any(&mut |part| !std::ptr::eq(key_expr(st, part), part)) {
+        let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
+        return render_with_windows(st, &shown, sc, windows);
+    }
     let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
-    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() }, windows };
+    let grouping = e.any(&mut |part| matches!(part.kind, ExprKind::Grouping(_)));
+    let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
+    let grouping_keys = keys.iter().map(|key| render_one(st, key, sc)).collect::<Result<_>>()?;
+    let base = PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() };
+    let namer = PropNamer { base, windows, grouping_keys };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,
@@ -989,7 +997,9 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             let mut windows = Vec::new();
             window_texts(st, node, scope, true, &mut windows)?;
             let mut items = Vec::with_capacity(exprs.len());
-            for e in exprs.iter().filter(|e| !crate::index::is_unread(e)) {
+            // The mask column of grouping sets is no expression of the query.
+            let mask = crate::agg::grouping_mask();
+            for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                 items.push(render_with_windows(st, e, scope, windows.clone())?);
             }
             if !items.is_empty() {

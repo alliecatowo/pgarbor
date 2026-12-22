@@ -153,6 +153,8 @@ pub struct PlannerState<'a> {
     /// Keys of grouping sets that read no row, such as `now()` (`agg::name_fixed_keys`); a reference to the
     /// key as the groups have it is `Column{rt_index: FIXED_KEY_RT + index}`.
     pub fixed_keys: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
+    pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -188,6 +190,7 @@ impl<'a> PlannerState<'a> {
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
             fixed_keys: Vec::new(),
+            group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),

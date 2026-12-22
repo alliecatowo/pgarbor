@@ -324,6 +324,9 @@ pub fn build_aggregate(
     };
 
     let level = input.level;
+    if st.ctx.options.for_explain {
+        st.group_keys.insert(level, group_exprs.iter().map(|g| key_expr(st, g).clone()).collect());
+    }
     let mut vars: Vec<BoundExpr> = group_exprs.clone();
     vars.extend(aggrefs.iter().cloned());
     if grouping_sets.is_some() {
@@ -708,7 +711,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, e)| TargetEntry { expr: e, name: format!("c{i}"), junk: false, origin: None })
                 .collect(),
-            group_by: GroupBy { exprs: group, sets: None },
+            group_by: GroupBy { exprs: group, ..GroupBy::default() },
             having,
             distinct: DistinctSpec::None,
             windows: Vec::new(),
