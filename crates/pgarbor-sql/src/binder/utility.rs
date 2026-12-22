@@ -512,9 +512,6 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
     if serialize {
         return Err(diag::unsupported_construct("EXPLAIN option SERIALIZE", None));
     }
-    if generic_plan {
-        return Err(diag::unsupported_construct("EXPLAIN option GENERIC_PLAN", None));
-    }
     if memory {
         return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
     }
