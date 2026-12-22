@@ -147,6 +147,29 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
     Ok(out)
 }
 
+/// PG `RoleSpec` of `DROP ROLE`: `public` (any quoting) and unquoted `CURRENT_USER` / `SESSION_USER` /
+/// `CURRENT_ROLE` are special specifiers, not role names (`DropRole`: 22023, even with IF EXISTS).
+/// Names are checked left to right, as PG does: an earlier missing role (without IF EXISTS) wins.
+/// Lists without a specifier are left to execution, which checks permissions before existence.
+fn role_special_specifiers(b: &mut Binder, names: &[ObjectName], if_exists: bool) -> Result<()> {
+    let is_special = |name: &ObjectName| match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => {
+            id.value == "public"
+                || (id.quote_style.is_none()
+                    && matches!(id.value.to_ascii_lowercase().as_str(), "current_user" | "session_user" | "current_role"))
+        }
+        _ => false,
+    };
+    let Some(first) = names.iter().position(is_special) else { return Ok(()) };
+    if !if_exists {
+        for name in names.iter().take(first) {
+            let q = plain_name(b, name)?;
+            b.env.role_oid(&q.name)?;
+        }
+    }
+    Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"))
+}
+
 /// The IN-argument types of a routine's written argument list as PG `TypeNameToString` spells them,
 /// for the IF EXISTS NOTICE (`int4` stays `int4`, `integer` is `pg_catalog.int4`).
 fn arg_type_spellings(b: &mut Binder, list: &[OperateFunctionArg], pos: Option<u32>) -> Result<Vec<String>> {
@@ -238,6 +261,9 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             }
             // A multi-name `DROP DOMAIN` arrives as `DROP TYPE` (see `parser::drop_domain_list_as_type`).
             let kind = if b.scratch.contains_key(DROP_DOMAIN_KEY) { DropKind::Domain } else { drop_kind_of(object_type)? };
+            if kind == DropKind::Role {
+                role_special_specifiers(b, names, *if_exists)?;
+            }
             let targets = drop_targets(b, kind, names)?;
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
@@ -421,7 +447,8 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
             }
             (Some(s.as_str()), t.as_str(), c.as_str())
         }
-        [_] => return Err(at(PgError::syntax("column name must be qualified", None), pos)),
+        // Raised by the grammar without a location (PG `makeColumnRef`), so no position.
+        [_] => return Err(PgError::syntax("column name must be qualified", None)),
         _ => {
             let dotted = parts.join(".");
             return Err(at(
@@ -601,7 +628,9 @@ fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Resul
             if if_exists {
                 return Ok(Resolved::Skip(notice(format!("database \"{}\" does not exist, skipping", q.name))));
             }
-            Err(at(errors::database_does_not_exist(&q.name), q.pos))
+            // PG only warns for a missing database: the COMMENT itself succeeds without effect.
+            let warning = errors::database_does_not_exist(&q.name).with_severity(Severity::Warning);
+            Ok(Resolved::Skip(warning))
         }
     }
 }
@@ -713,7 +742,7 @@ pub fn bind_comment_routine(
 
 /// `ExtraStatement::CommentConstraint`: COMMENT ON CONSTRAINT name ON table (PG
 /// `get_object_address_relobject`). The table must exist (42P01), and the constraint must be one of its
-/// constraints (42704 `constraint "c" for table "t" does not exist`). Domain constraints are not supported.
+/// constraints (42704 `constraint "c" for table "t" does not exist`). `ON DOMAIN` looks up a domain constraint.
 pub fn bind_comment_constraint(
     b: &mut Binder,
     name: &Ident,
@@ -721,9 +750,6 @@ pub fn bind_comment_constraint(
     domain: bool,
     comment: Option<&str>,
 ) -> Result<BoundStatement> {
-    if domain {
-        return Err(diag::unsupported_construct("COMMENT ON CONSTRAINT ... ON DOMAIN", None));
-    }
     // PG treats an empty string like NULL: both remove the comment.
     let text = match comment {
         Some(s) if !s.is_empty() => Some(s.to_string()),
@@ -731,6 +757,19 @@ pub fn bind_comment_constraint(
     };
     let q = name_of(b, table).map_err(drop_comment_position)?;
     let env = b.env;
+    if domain {
+        let type_oid = env
+            .lookup_type(q.schema.as_deref(), &q.name)?
+            .ok_or_else(|| errors::type_does_not_exist(&q.display()))?;
+        if !env.snapshot().type_obj(type_oid).is_some_and(|t| t.is_domain()) {
+            return Err(errors::not_a_domain(&q.display()));
+        }
+        let con_name = b.ident(name);
+        let Some(con) = env.snapshot().domain_constraints(type_oid).into_iter().find(|c| c.name == con_name) else {
+            return Err(errors::constraint_for_domain_does_not_exist(&con_name, &format_type(env, type_oid, -1)?));
+        };
+        return Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con.oid), text });
+    }
     let rel_oid = match env.lookup_class(q.schema.as_deref(), &q.name).map_err(|e| at(e, q.pos))? {
         Some(ClassRef::Relation(oid)) => oid,
         _ => return Err(errors::relation_does_not_exist(q.schema.as_deref(), &q.name)),
@@ -750,7 +789,7 @@ pub fn bind_comment_constraint(
 
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
-fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
+pub(super) fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
     if id.quote_style.is_none() {
         match id.value.to_ascii_lowercase().as_str() {
             "current_user" | "current_role" => return Ok(b.env.current_user()),

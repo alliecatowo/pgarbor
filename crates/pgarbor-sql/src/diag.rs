@@ -120,6 +120,7 @@ pub enum ExprClause {
     IndexPredicate,
     StatisticsExpression,
     PolicyExpression,
+    TriggerWhen,
     CallArgument,
     CopyWhere,
     ConflictTarget,
@@ -156,6 +157,7 @@ impl ExprClause {
             ExprClause::IndexPredicate => "index predicates",
             ExprClause::StatisticsExpression => "statistics expressions",
             ExprClause::PolicyExpression => "policy expressions",
+            ExprClause::TriggerWhen => "trigger WHEN conditions",
             ExprClause::CallArgument => "CALL arguments",
             ExprClause::CopyWhere => "COPY FROM WHERE conditions",
             ExprClause::ConflictTarget => "ON CONFLICT",
@@ -329,6 +331,18 @@ pub fn values_length_mismatch(pos: Option<u32>) -> PgError {
     at(PgError::syntax("VALUES lists must all be the same length", None), pos)
 }
 
+/// 0A000 `could not determine interpretation of row comparison operator ~~` (no btree meaning).
+pub fn row_operator_uninterpretable(op: &str, pos: Option<u32>) -> PgError {
+    at(
+        PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("could not determine interpretation of row comparison operator {op}"),
+        )
+        .with_hint("Row comparison operators must be associated with btree operator families."),
+        pos,
+    )
+}
+
 /// 42601 `subquery must return only one column`.
 pub fn subquery_one_column(pos: Option<u32>) -> PgError {
     at(PgError::syntax("subquery must return only one column", None), pos)
@@ -480,6 +494,11 @@ pub fn syntax_error_near(token: &str, pos: Option<u32>) -> PgError {
 /// 42601 `syntax error at end of input` (position = one past the last character).
 pub fn syntax_error_eof(pos: u32) -> PgError {
     PgError::syntax("syntax error at end of input", Some(pos))
+}
+
+/// Is this the error of [`syntax_error_eof`]?
+pub fn is_syntax_error_eof(e: &PgError) -> bool {
+    e.sqlstate == SqlState::SYNTAX_ERROR && e.message == syntax_error_eof(0).message
 }
 
 /// 42601 `unterminated quoted string at or near "'abc"` (also `unterminated quoted identifier`,

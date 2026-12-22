@@ -25,12 +25,26 @@ fn column_rename_rewrites_view_text() {
 }
 
 #[test]
-#[ignore = "bug: RENAME COLUMN leaves CHECK text stale; every later read or write of the table fails"]
 fn column_rename_rewrites_check_constraint() {
     let (_db, mut s) = renamed();
     execute(&mut s, "INSERT INTO t VALUES (1, 'x')");
     assert_eq!(
         rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'b_set'"),
         [[Datum::Text("CHECK ((bb <> ''::text))".into())]]
+    );
+}
+
+#[test]
+fn column_rename_keeps_create_table_check_usable() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int CHECK (a > 0), b int, CHECK (a < b))");
+    execute(&mut s, "ALTER TABLE t RENAME a TO x");
+    execute(&mut s, "INSERT INTO t VALUES (1, 2)");
+    let error = s.simple_query("INSERT INTO t VALUES (-1, 2)").expect_err("check violation");
+    assert_eq!(error.sqlstate.code(), "23514");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"),
+        [[Datum::Text("CHECK ((x > 0))".into())], [Datum::Text("CHECK ((x < b))".into())]]
     );
 }

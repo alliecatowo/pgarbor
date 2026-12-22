@@ -209,7 +209,7 @@ EXTERNAL = [
     r'^pg_get_', r'^has_.*privilege', r'_is_visible$', r'^current_(database|schema|schemas|user|query)$',
     r'^session_user$', r'^system_user$', r'^(nextval|currval|setval3?|setval)_oid$', r'^lastval$',
     r'^(brin_summarize_new_values|brin_summarize_range|brin_desummarize_range|gin_clean_pending_list)$',
-    r'^pg_backend_pid$', r'^show_config_by_name', r'^set_config_by_name$', r'^show_all_settings$',
+    r'^pg_stats_ext_mcvlist_items$', r'^pg_backend_pid$', r'^show_config_by_name', r'^set_config_by_name$', r'^show_all_settings$',
     r'^pg_relation_size$', r'^pg_(table|indexes|total_relation)_size$', r'^pg_database_size',
     r'^pg_my_temp_schema$', r'^pg_is_other_temp_schema$', r'^row_security_active', r'^pg_has_role',
     r'^pg_postmaster_start_time$', r'^pg_conf_load_time$', r'^pg_current_xact_id', r'^pg_xact_status$',
@@ -220,7 +220,7 @@ EXTERNAL = [
     r'^pg_relation_is_updatable$', r'^pg_column_is_updatable$', r'^pg_partition_', r'^pg_describe_object$',
     r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_index_column_has_property$',
     r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_get_keywords$', r'^pg_timezone_',
-    r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
+    r'^pg_available_extension', r'^pg_options_to_table$', r'^aclexplode$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
 ]

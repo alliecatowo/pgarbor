@@ -1249,6 +1249,7 @@ mod tests {
                 kind: SubLinkKind::Exists,
                 test: None,
                 ops: Vec::new(),
+                eq_ops: Vec::new(),
                 args: vec![col(1, 1)],
                 use_hash: false,
             })),

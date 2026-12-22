@@ -200,7 +200,7 @@ const FIRST_MULTIXACT_ID: Oid = 1;
 /// Keeps a row whose `oid` column `idx` passes every equality filter on that column. Filters of
 /// another Datum type are ignored: the executor re-applies the WHERE clause, so a pre-filter may only
 /// drop rows that cannot match.
-fn keep_oid(req: &ScanRequest, idx: usize, value: Oid) -> bool {
+pub(super) fn keep_oid(req: &ScanRequest, idx: usize, value: Oid) -> bool {
     req.eq.iter().all(|(i, datum)| *i != idx || !matches!(datum, Datum::Oid(o) if *o != value))
 }
 
@@ -478,7 +478,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         r.inherits.contains(&rel.oid) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == rel.oid)
     });
     c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
-    c.relhastriggers = snap.data().triggers.values().any(|t| t.relation == rel.oid);
+    c.relhastriggers = snap.has_triggers(rel.oid);
     c.relrowsecurity = rel.row_security;
     c.relforcerowsecurity = rel.force_row_security;
     c.relispopulated = match (&rel.kind, &rel.view) {
@@ -502,49 +502,6 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         None => Datum::Null,
     };
     c
-}
-
-/// User triggers for ordinary heap relations.
-struct PgTrigger;
-
-impl VirtualRelation for PgTrigger {
-    fn oid(&self) -> Oid {
-        relid::PG_TRIGGER
-    }
-
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
-        let schema = self.schema()?;
-        ctx.env.snapshot().data().triggers.values()
-            .filter(|t| keep_oid(req, 0, t.oid) && keep_oid(req, 1, t.relation))
-            .map(|t| {
-                use crate::model::object::TriggerEvent::*;
-                // TRIGGER_TYPE_ROW | TRIGGER_TYPE_BEFORE, plus the event bits from pg_trigger.h.
-                let ty = t.events.iter().fold(3, |bits, event| bits | match event {
-                    Insert => 4,
-                    Delete => 8,
-                    Update => 16,
-                });
-                let mut row = RowBuilder::new(schema);
-                row.set("oid", d::oid(t.oid))
-                    .set("tgrelid", d::oid(t.relation))
-                    .set("tgname", d::name(&t.name))
-                    .set("tgfoid", d::oid(t.function))
-                    .set("tgtype", d::int2(ty))
-                    .set("tgenabled", d::char_(b'O'))
-                    .set("tgisinternal", d::bool_(false))
-                    .set("tgparentid", d::oid(0))
-                    .set("tgconstrrelid", d::oid(0))
-                    .set("tgconstrindid", d::oid(0))
-                    .set("tgconstraint", d::oid(0))
-                    .set("tgdeferrable", d::bool_(false))
-                    .set("tginitdeferred", d::bool_(false))
-                    .set("tgnargs", d::int2(0))
-                    .set("tgattr", d::int2vector(&[]))
-                    .set("tgargs", Datum::Bytea(Vec::new()));
-                row.finish()
-            })
-            .collect()
-    }
 }
 
 /// Columns of a user index (`relkind` 'i', relnatts = all index columns including INCLUDE).
@@ -701,7 +658,7 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
 }
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgNamespace, &PgClass, &PgTrigger, &PgInherits, &PgPartitionedTable, &PgSequence, &PgRewrite];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgNamespace, &PgClass, &PgInherits, &PgPartitionedTable, &PgSequence, &PgRewrite];
 
 /// Helper for tests/other producers: `pg_class.relisshared` set (module docs).
 pub const SHARED_CATALOGS: &[Oid] = &[

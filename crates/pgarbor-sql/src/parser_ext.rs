@@ -46,6 +46,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
+    if (at(0, "CREATE") || at(0, "DROP")) && at(1, "ACCESS") && at(2, "METHOD") {
+        return true;
+    }
     if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
         return true;
     }
@@ -143,6 +146,21 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
+    }
+    if at(0, "CREATE") && at(1, "ACCESS") && at(2, "METHOD") {
+        let stmt = parse_create_access_method(cx)?;
+        cx.finish()?;
+        return Ok(stmt);
+    }
+    if at(0, "DROP") && at(1, "ACCESS") && at(2, "METHOD") {
+        cx.expect_word("DROP")?;
+        cx.expect_word("ACCESS")?;
+        cx.expect_word("METHOD")?;
+        let if_exists = parse_if_exists(cx)?;
+        let name = cx.ident()?;
+        let cascade = parse_drop_behavior(cx);
+        cx.finish()?;
+        return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
     }
     if let Some(v) = drop_enum_value_at(&cx.tokens) {
         cx.expect_word("ALTER")?;
@@ -1424,6 +1442,26 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
         .collect()
 }
 
+/// `CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler` (gram.y `CreateAmStmt`): TYPE, then
+/// HANDLER, each required once. Any other type word is a syntax error.
+fn parse_create_access_method(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    cx.expect_word("CREATE")?;
+    cx.expect_word("ACCESS")?;
+    cx.expect_word("METHOD")?;
+    let name = cx.ident()?;
+    cx.expect_word("TYPE")?;
+    let index = if cx.word("TABLE") {
+        false
+    } else if cx.word("INDEX") {
+        true
+    } else {
+        return Err(cx.fail_here());
+    };
+    cx.expect_word("HANDLER")?;
+    let handler = cx.object_name()?;
+    Ok(ExtStmt::CreateAccessMethod { name, index, handler })
+}
+
 /// `CreateStatsStmt`, `AlterStatsStmt` and the STATISTICS forms of RENAME / OWNER / SET SCHEMA / DROP.
 fn parse_statistics(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
     cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
@@ -1554,6 +1592,7 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
 
 /// Words that continue a `table_ref` instead of naming its alias.
 const JOIN_WORDS: &[&str] = &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "TABLESAMPLE", "ON", "USING"];
+
 fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
     cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
     cx.expect_word("TEXT")?;

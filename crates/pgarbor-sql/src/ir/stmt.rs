@@ -23,9 +23,10 @@ use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::*;
+use pgarbor_catalog::ddl::trigger::{TriggerSelector, TriggerSpec};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{
-    Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr,
+    Function, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled,
 };
 use pgarbor_common::{Oid, PgError};
 use pgarbor_types::TypeId;
@@ -476,6 +477,8 @@ pub enum AlterTableCmd {
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.
     ClusterOn { index: Option<Oid> },
+    /// `ENABLE [REPLICA|ALWAYS] TRIGGER` / `DISABLE TRIGGER`: `set_trigger_enabled`.
+    EnableTrigger { which: TriggerSelector, mode: TriggerEnabled },
 }
 
 /// `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW`/`TYPE (composite)` with a command list.
@@ -488,6 +491,25 @@ pub struct BoundAlterTable {
     pub commands: Vec<AlterTableCmd>,
     /// `ALTER TABLE ONLY` (no recursion to inheritance children; amendment pgarbor-sql-06).
     pub only: bool,
+}
+
+/// One trigger statement over a resolved relation.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TriggerCommand {
+    Create(Box<TriggerSpec>),
+    Rename { relation: Oid, name: String, new_name: String },
+    Drop { relation: Oid, name: String, if_exists: bool, cascade: bool },
+}
+
+impl TriggerCommand {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            TriggerCommand::Create(_) => "CREATE TRIGGER",
+            TriggerCommand::Rename { .. } => "ALTER TRIGGER",
+            TriggerCommand::Drop { .. } => "DROP TRIGGER",
+        }
+    }
 }
 
 /// The object-kind word of an ALTER statement over a relation.
@@ -801,6 +823,8 @@ pub struct CopyOptions {
     pub delimiter: char,
     pub null_string: String,
     pub header: bool,
+    /// `HEADER MATCH`: COPY FROM checks the header line against the column names (`header` is set too).
+    pub header_match: bool,
     pub quote: char,
     pub escape: char,
     pub force_quote_all: bool,
@@ -810,14 +834,31 @@ pub struct CopyOptions {
     pub encoding: Option<String>,
     pub freeze: bool,
     pub default_string: Option<String>,
+    /// `ON_ERROR ignore`: COPY FROM skips rows whose input conversion fails.
+    pub on_error_ignore: bool,
+    pub log_verbosity: CopyLogVerbosity,
+    /// `REJECT_LIMIT n`: fail once more than `n` rows were skipped.
+    pub reject_limit: Option<i64>,
 }
 
-/// COPY target: a table (with column list) or a query.
+/// COPY `LOG_VERBOSITY`: which NOTICEs `ON_ERROR ignore` raises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyLogVerbosity {
+    /// None.
+    Silent,
+    /// A summary at the end.
+    Default,
+    /// One per skipped row, and the summary.
+    Verbose,
+}
+
+/// COPY target: a table (with column list) or a plannable statement that returns rows (a query, or DML with
+/// RETURNING).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum CopyTarget {
     Table { table: Box<TargetTable>, columns: Vec<i16> },
-    Query(Box<BoundQuery>),
+    Query(Box<BoundStatement>),
 }
 
 /// Bound COPY.
@@ -961,6 +1002,9 @@ pub struct BoundCall {
     pub procedure: Oid,
     pub name: String,
     pub args: Vec<BoundExpr>,
+    /// The argument supplied for each OUT / INOUT parameter, in declared order, before coercion.
+    /// PL/pgSQL assigns the results only to variables, so these are what it checks and targets.
+    pub outputs: Vec<BoundExpr>,
 }
 
 /// Maintenance commands PGArbor accepts without doing physical work.
@@ -1045,8 +1089,8 @@ pub enum BoundStatement {
     CreateDomain(Box<CreateDomainSpec>),
     CreateComposite(CreateCompositeSpec),
     CreateFunction(Box<BoundCreateFunction>),
-    CreateTrigger(pgarbor_catalog::model::object::Trigger),
-    DropTrigger { relation: Option<Oid>, table: String, name: String, if_exists: bool },
+    /// CREATE / ALTER / DROP TRIGGER and EVENT TRIGGER (amendment triggers-01).
+    Trigger(TriggerCommand),
     CreateRole(Box<CreateRoleSpec>),
     CreateDatabase(Box<BoundCreateDatabase>),
     AlterTable(Box<BoundAlterTable>),
@@ -1138,8 +1182,7 @@ impl BoundStatement {
             BoundStatement::CreateSequence(_) => "CREATE SEQUENCE".into(),
             BoundStatement::CreateEnum(_) | BoundStatement::CreateComposite(_) => "CREATE TYPE".into(),
             BoundStatement::CreateDomain(_) => "CREATE DOMAIN".into(),
-            BoundStatement::CreateTrigger(_) => "CREATE TRIGGER".into(),
-            BoundStatement::DropTrigger { .. } => "DROP TRIGGER".into(),
+            BoundStatement::Trigger(t) => t.tag().into(),
             BoundStatement::CreateFunction(f) => {
                 if matches!(f.function.kind, pgarbor_catalog::model::FuncKind::Procedure) {
                     "CREATE PROCEDURE".into()

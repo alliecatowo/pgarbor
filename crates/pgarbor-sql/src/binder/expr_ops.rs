@@ -73,12 +73,13 @@
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
-use pgarbor_types::{oids, registry, TypeEnv, TypeId};
+use pgarbor_types::resolve::coerce::{select_common_type, verify_common_type};
+use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr::{bind_arg, collate_keyword_pos};
+use super::expr::{bind_arg, binary_op_pos, collate_keyword_pos};
 use super::expr_func;
 use super::expr_misc;
 use super::expr_sublink;
@@ -203,14 +204,6 @@ fn is_row(e: &BoundExpr) -> bool {
     matches!(e.kind, ExprKind::Row(_))
 }
 
-/// Field expressions of a bound row constructor.
-fn take_row(e: BoundExpr) -> Result<Vec<BoundExpr>> {
-    match e.kind {
-        ExprKind::Row(row) => Ok((*row).args),
-        _ => Err(PgError::internal("binder: row expression expected")),
-    }
-}
-
 /// `AND`/`OR` flattening: a flattenable left operand contributes its arguments.
 fn push_flat(args: &mut Vec<BoundExpr>, e: BoundExpr, op: BoolOp, flatten: bool) {
     let ty = e.ty;
@@ -267,31 +260,31 @@ fn bind_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundArg> {
     Ok(arg)
 }
 
-/// Operand of a comparison: a row constructor keeps its unknown-typed fields unresolved so that the
-/// row-wise forms resolve them against the other row's fields (`ROW(NULL) = ROW(1)`).
-fn bind_cmp_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundArg> {
-    if let Expr::Tuple(elems) = strip_nested(e) {
-        let pos = b.pos(strip_nested(e));
-        let expr = expr_misc::bind_row_keep_unknown(b, elems, ec)?;
-        return Ok(BoundArg::new(expr, pos));
-    }
-    bind_operand(b, e, ec)
+/// Operand of a comparison: a row constructor written in the statement is compared field by field.
+#[derive(Clone)]
+pub(super) enum CmpOperand {
+    /// Fields of `(a, b)` / `ROW(a, b)`. Unknown-typed fields stay unknown so that they resolve against
+    /// the other side's fields (`ROW(NULL) = ROW(1)`).
+    Row(Vec<BoundArg>, Option<u32>),
+    Scalar(BoundArg),
 }
 
-/// A row operand that is not compared row-wise: unknown fields resolve to text like a plain `ROW`.
-fn finish_row_operand(b: &mut Binder, arg: BoundArg) -> Result<BoundArg> {
-    let pos = arg.pos;
-    let needs = match &arg.expr.kind {
-        ExprKind::Row(row) => row.args.iter().any(|a| a.ty.oid == oids::UNKNOWN),
-        _ => false,
-    };
-    if !needs {
-        return Ok(arg);
+impl CmpOperand {
+    /// The operand as one value (unknown fields of a row resolve to text like a plain `ROW`).
+    fn into_arg(self, b: &mut Binder) -> Result<BoundArg> {
+        match self {
+            CmpOperand::Row(fields, pos) => Ok(BoundArg::new(expr_misc::row_from_args(b, fields)?, pos)),
+            CmpOperand::Scalar(arg) => Ok(arg),
+        }
     }
-    let fields = take_row(arg.expr)?;
-    let fields: Vec<BoundArg> = fields.into_iter().map(|f| BoundArg::new(f, pos)).collect();
-    let expr = expr_misc::row_from_args(b, fields)?;
-    Ok(BoundArg::new(expr, pos))
+}
+
+pub(super) fn bind_cmp_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<CmpOperand> {
+    let inner = strip_nested(e);
+    match expr_func::bind_row_fields(b, inner, ec)? {
+        Some(fields) => Ok(CmpOperand::Row(fields, b.pos(inner))),
+        None => Ok(CmpOperand::Scalar(bind_operand(b, e, ec)?)),
+    }
 }
 
 /// Resolve `name` for the given operand types (`left` `None` for prefix operators) and coerce both
@@ -481,30 +474,19 @@ fn bind_plain_binary(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let row_cmp = matches!(name, "=" | "<>" | "<" | "<=" | ">" | ">=");
-    let (l, r) = match (strip_nested(left), strip_nested(right)) {
-        (Expr::Tuple(_), Expr::Subquery(q)) if row_cmp => {
-            let l = bind_operand(b, left, ec)?;
-            let pos = b.pos(right);
-            (l, BoundArg::new(expr_sublink::bind_row_operand_subquery(b, q, ec)?, pos))
+    let l = bind_cmp_operand(b, left, ec)?;
+    let r = match (&l, strip_nested(right)) {
+        (CmpOperand::Row(fields, _), Expr::Subquery(q)) => {
+            // PG `transformAExprOp`: a row constructor beside a sub-select is `ROWCOMPARE_SUBLINK`.
+            let row = expr_sublink::bind_row_operand_subquery(b, q, fields.len(), op_pos, ec)?;
+            CmpOperand::Row(row.into_iter().map(|x| BoundArg::new(x, op_pos)).collect(), op_pos)
         }
-        (Expr::Subquery(q), Expr::Tuple(_)) if row_cmp => {
-            let pos = b.pos(left);
-            let l = BoundArg::new(expr_sublink::bind_row_operand_subquery(b, q, ec)?, pos);
-            (l, bind_operand(b, right, ec)?)
-        }
-        _ if row_cmp => (bind_cmp_operand(b, left, ec)?, bind_cmp_operand(b, right, ec)?),
-        _ => (bind_operand(b, left, ec)?, bind_operand(b, right, ec)?),
+        _ => bind_cmp_operand(b, right, ec)?,
     };
-    if is_row(&l.expr) && is_row(&r.expr) {
-        match name {
-            "=" | "<>" => return row_equality(b, name, l, r, op_pos),
-            "<" | "<=" | ">" | ">=" => return row_order(b, name, l, r, op_pos),
-            _ => {}
-        }
-    }
-    let l = finish_row_operand(b, l)?;
-    let r = finish_row_operand(b, r)?;
+    let (l, r) = match (l, r) {
+        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => return row_comparison(b, name, l, r, op_pos),
+        (l, r) => (l.into_arg(b)?, r.into_arg(b)?),
+    };
     check_operator_collations(b, &l, &r, right)?;
     check_implicit_collation_conflict(b, name, &l, &r)?;
     make_op(b, name, Some(l), r, op_pos)
@@ -581,99 +563,93 @@ fn check_operator_collations(b: &Binder, l: &BoundArg, r: &BoundArg, right: &Exp
     Err(diag::with_position(PgError::new(SqlState::COLLATION_MISMATCH, msg), pos))
 }
 
-/// `(a1,..,an) = (b1,..,bn)` is the AND of pairwise `=`; `<>` the OR of pairwise `<>`. Operands that
-/// are not both rows are a plain operator call.
-fn row_equality(
-    b: &mut Binder,
-    name: &str,
-    l: BoundArg,
-    r: BoundArg,
-    pos: Option<u32>,
-) -> Result<BoundExpr> {
-    if !(is_row(&l.expr) && is_row(&r.expr)) {
-        return make_op(b, name, Some(l), r, pos);
+/// A comparison operator applied to two bound operands; two row constructors compare field by field.
+fn compare(b: &mut Binder, name: &str, l: CmpOperand, r: CmpOperand, pos: Option<u32>) -> Result<BoundExpr> {
+    match (l, r) {
+        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => row_comparison(b, name, l, r, pos),
+        (l, r) => {
+            let (l, r) = (l.into_arg(b)?, r.into_arg(b)?);
+            make_op(b, name, Some(l), r, pos)
+        }
     }
-    let pos = pos.or(l.pos);
-    let la = take_row(l.expr)?;
-    let ra = take_row(r.expr)?;
-    if la.len() != ra.len() {
-        return Err(diag::unequal_row_entries(pos));
-    }
-    let mut parts = Vec::with_capacity(la.len());
-    for (x, y) in la.into_iter().zip(ra) {
-        parts.push(make_op(
-            b,
-            name,
-            Some(BoundArg::new(x, pos)),
-            BoundArg::new(y, pos),
-            pos,
-        )?);
-    }
-    Ok(if name == "=" {
-        BoundExpr::and_all(parts)
-    } else {
-        BoundExpr::or_all(parts)
-    })
 }
 
-/// `(a1,..,an) < (b1,..,bn)` and friends: `ExprKind::RowCompare` with the `<`-family operator per
-/// column pair and the `=` operator per column pair.
-fn row_order(
+/// `(a1,..,an) op (b1,..,bn)` (PG `make_row_comparison_op`): `=` is the AND of the pairwise operators,
+/// `<>` their OR, and the `<` family `ExprKind::RowCompare` with that operator and `=` per column pair.
+fn row_comparison(
     b: &mut Binder,
     name: &str,
-    l: BoundArg,
-    r: BoundArg,
+    l: Vec<BoundArg>,
+    r: Vec<BoundArg>,
     pos: Option<u32>,
 ) -> Result<BoundExpr> {
-    let pos = pos.or(l.pos);
-    let kind = match name {
+    let mut pairs = Vec::with_capacity(l.len());
+    check_row_widths(&l, &r, pos)?;
+    for (x, y) in l.into_iter().zip(r) {
+        pairs.push(row_pair_op(b, name, x, y, pos)?);
+    }
+    if pairs.len() == 1 {
+        if let Some(only) = pairs.pop() {
+            return Ok(only);
+        }
+    }
+    let Some(op) = pairs.first().and_then(pair_operator).map(|op| op.name.clone()) else {
+        return Err(PgError::internal("binder: row comparison without an operator"));
+    };
+    let kind = match op.as_str() {
+        "=" => return Ok(BoundExpr::and_all(pairs)),
+        "<>" => return Ok(BoundExpr::or_all(pairs)),
         "<" => RowCompareKind::Lt,
         "<=" => RowCompareKind::Le,
         ">" => RowCompareKind::Gt,
-        _ => RowCompareKind::Ge,
+        ">=" => RowCompareKind::Ge,
+        other => return Err(diag::row_operator_uninterpretable(other, pos)),
     };
-    let la = take_row(l.expr)?;
-    let ra = take_row(r.expr)?;
-    if la.len() != ra.len() {
+    let mut node = RowCompare { kind, left: Vec::new(), right: Vec::new(), ops: Vec::new(), eq_ops: Vec::new() };
+    for pair in pairs {
+        let ExprKind::Op(op) = pair.kind else {
+            return Err(PgError::internal("binder: row comparison without an operator"));
+        };
+        let OpExpr { op, args } = *op;
+        let mut it = args.into_iter();
+        let (Some(ll), Some(rr), None) = (it.next(), it.next(), it.next()) else {
+            return Err(PgError::internal("binder: row comparison operand missing"));
+        };
+        node.eq_ops.push(resolve_named_op(b, "=", ll.ty, rr.ty, pos)?);
+        node.ops.push(op);
+        node.left.push(ll);
+        node.right.push(rr);
+    }
+    Ok(BoundExpr::new(ExprKind::RowCompare(Box::new(node)), TypeId::BOOL))
+}
+
+fn pair_operator(e: &BoundExpr) -> Option<&OpRef> {
+    match &e.kind {
+        ExprKind::Op(op) => Some(&op.op),
+        _ => None,
+    }
+}
+
+/// Two row constructors must have the same, non-zero number of fields.
+fn check_row_widths(l: &[BoundArg], r: &[BoundArg], pos: Option<u32>) -> Result<()> {
+    if l.len() != r.len() {
         return Err(diag::unequal_row_entries(pos));
     }
-    let mut lefts = Vec::with_capacity(la.len());
-    let mut rights = Vec::with_capacity(la.len());
-    let mut ops_v = Vec::with_capacity(la.len());
-    let mut eq_ops = Vec::with_capacity(la.len());
-    for (x, y) in la.into_iter().zip(ra) {
-        let (resolved, args) = resolve_coerce(
-            b,
-            name,
-            Some(BoundArg::new(x, pos)),
-            BoundArg::new(y, pos),
-            pos,
-        )?;
-        let mut it = args.into_iter();
-        let ll = it
-            .next()
-            .ok_or_else(|| PgError::internal("binder: row comparison operand missing"))?;
-        let rr = it
-            .next()
-            .ok_or_else(|| PgError::internal("binder: row comparison operand missing"))?;
-        let (lt, rt) = (ll.ty.oid, rr.ty.oid);
-        let op = op_ref(b, resolved.oid)?;
-        let (_, eq) = resolve_full(b, "=", Some(lt), rt, pos)?;
-        lefts.push(ll);
-        rights.push(rr);
-        ops_v.push(op);
-        eq_ops.push(eq);
+    if l.is_empty() {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot compare rows of zero length");
+        return Err(diag::with_position(e, pos));
     }
-    Ok(BoundExpr::new(
-        ExprKind::RowCompare(Box::new(RowCompare {
-            kind,
-            left: lefts,
-            right: rights,
-            ops: ops_v,
-            eq_ops,
-        })),
-        TypeId::BOOL,
-    ))
+    Ok(())
+}
+
+/// The operator of one column of a row comparison; it must yield boolean.
+pub(super) fn row_pair_op(b: &mut Binder, name: &str, l: BoundArg, r: BoundArg, pos: Option<u32>) -> Result<BoundExpr> {
+    let e = make_op(b, name, Some(l), r, pos)?;
+    if e.ty.oid != oids::BOOL {
+        let msg = format!("row comparison operator must yield type boolean, not type {}", b.type_name(e.ty));
+        return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
+    }
+    Ok(e)
 }
 
 /// `(a, b) OVERLAPS (c, d)` is the function call `overlaps(a, b, c, d)`.
@@ -797,38 +773,30 @@ pub fn bind_between(
     high: &Expr,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let pos = b.pos(e);
+    let pos = infix_pos(b, e);
     let symmetric = symmetric_low(low);
-    let x = bind_operand(b, e, ec)?;
-    let lo = bind_operand(b, symmetric.unwrap_or(low), ec)?;
-    let hi = bind_operand(b, high, ec)?;
-    let x2 = x.clone();
-    if symmetric.is_some() {
-        // PG `transformAExprBetween`: `x BETWEEN SYMMETRIC a AND b` is
-        // `(x >= a AND x <= b) OR (x >= b AND x <= a)`; the negation is
-        // `(x < a OR x > b) AND (x < b OR x > a)`. Each operand is bound once and cloned.
-        let (x3, x4) = (x.clone(), x.clone());
-        let (lo2, hi2) = (lo.clone(), hi.clone());
-        let (lo_op, hi_op, join_inner) = if negated { ("<", ">", false) } else { (">=", "<=", true) };
-        let first_a = make_op(b, lo_op, Some(x), lo, pos)?;
-        let first_b = make_op(b, hi_op, Some(x2), hi, pos)?;
-        let second_a = make_op(b, lo_op, Some(x3), hi2, pos)?;
-        let second_b = make_op(b, hi_op, Some(x4), lo2, pos)?;
-        return Ok(if join_inner {
-            BoundExpr::or_all(vec![BoundExpr::and_all(vec![first_a, first_b]), BoundExpr::and_all(vec![second_a, second_b])])
-        } else {
-            BoundExpr::and_all(vec![BoundExpr::or_all(vec![first_a, first_b]), BoundExpr::or_all(vec![second_a, second_b])])
-        });
+    let x = bind_cmp_operand(b, e, ec)?;
+    let lo = bind_cmp_operand(b, symmetric.unwrap_or(low), ec)?;
+    let hi = bind_cmp_operand(b, high, ec)?;
+    // `x BETWEEN a AND b` is `x >= a AND x <= b`, its negation `x < a OR x > b`.
+    let (lo_op, hi_op) = if negated { ("<", ">") } else { (">=", "<=") };
+    let within = |parts| if negated { BoundExpr::or_all(parts) } else { BoundExpr::and_all(parts) };
+    let first = vec![
+        compare(b, lo_op, x.clone(), lo.clone(), pos)?,
+        compare(b, hi_op, x.clone(), hi.clone(), pos)?,
+    ];
+    if symmetric.is_none() {
+        return Ok(within(first));
     }
-    if negated {
-        let lt = make_op(b, "<", Some(x), lo, pos)?;
-        let gt = make_op(b, ">", Some(x2), hi, pos)?;
-        Ok(BoundExpr::or_all(vec![lt, gt]))
-    } else {
-        let ge = make_op(b, ">=", Some(x), lo, pos)?;
-        let le = make_op(b, "<=", Some(x2), hi, pos)?;
-        Ok(BoundExpr::and_all(vec![ge, le]))
-    }
+    // PG `transformAExprBetween`: SYMMETRIC also accepts the bounds the other way round.
+    let second = vec![compare(b, lo_op, x.clone(), hi, pos)?, compare(b, hi_op, x, lo, pos)?];
+    let both = vec![within(first), within(second)];
+    Ok(if negated { BoundExpr::and_all(both) } else { BoundExpr::or_all(both) })
+}
+
+/// Position of the operator or keyword written after the operand `left` (PG locates an `A_Expr` there).
+fn infix_pos(b: &Binder, left: &Expr) -> Option<u32> {
+    binary_op_pos(b.src, left).or_else(|| b.pos(left))
 }
 
 /// `InList { expr, list, negated }`.
@@ -839,123 +807,106 @@ pub fn bind_in_list(
     negated: bool,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let pos = b.pos(e);
-    let x = bind_operand(b, e, ec)?;
+    let pos = infix_pos(b, e);
+    let x = bind_cmp_operand(b, e, ec)?;
     if list.is_empty() {
         return Err(diag::syntax_error_near(")", pos));
     }
     let mut items = Vec::with_capacity(list.len());
     for it in list {
-        items.push(bind_operand(b, it, ec)?);
+        items.push(bind_cmp_operand(b, it, ec)?);
     }
     bind_in_items(b, x, items, negated, pos)
 }
 
 /// `x IN (items)` (`negated`: `x NOT IN (items)`, operator `<>` combined with AND).
 ///
-/// Mirrors PG `transformAExprIn`: a row-valued left side is an OR (AND) of row comparisons; a single
-/// item is a plain comparison; otherwise the non-column items become a `ScalarArrayOp` over an
-/// `ArrayExpr` of the common type (`x = ANY (ARRAY[..])`) and column items stay separate terms. When
-/// no array type exists, every item is its own comparison.
+/// Mirrors PG `transformAExprIn`: two or more items without columns of this query become a
+/// `ScalarArrayOp` over an `ArrayExpr` of the common type (`x = ANY (ARRAY[..])`) when the left side and
+/// those items have a common type with an array type. Every other item is its own comparison.
 fn bind_in_items(
     b: &mut Binder,
-    x: BoundArg,
-    items: Vec<BoundArg>,
+    x: CmpOperand,
+    items: Vec<CmpOperand>,
     negated: bool,
     pos: Option<u32>,
 ) -> Result<BoundExpr> {
     let name = if negated { "<>" } else { "=" };
-    if is_row(&x.expr) {
-        let mut parts = Vec::with_capacity(items.len());
-        for it in items {
-            parts.push(row_equality(b, name, x.clone(), it, pos)?);
-        }
-        return Ok(if negated {
-            BoundExpr::and_all(parts)
-        } else {
-            BoundExpr::or_all(parts)
-        });
-    }
-    let mut items = items;
-    if items.len() == 1 {
-        let it = items
-            .pop()
-            .ok_or_else(|| PgError::internal("binder: IN list item missing"))?;
-        return row_equality(b, name, x, it, pos);
-    }
-    let is_var = |it: &BoundArg| matches!(it.expr.kind, ExprKind::Column(_));
-    let n_var = items.iter().filter(|it| is_var(it)).count();
-    let n_non = items.len() - n_var;
-    // As in PG, the common type is chosen over the left side and the non-column items, and those
-    // items are coerced to it first: `varchar_col IN ($1, $2)` types the parameters as varchar even
-    // though the operator that compares them takes text.
-    let mut all = Vec::with_capacity(n_non + 1);
-    all.push(x.clone());
-    all.extend(items.iter().filter(|it| !is_var(it)).cloned());
-    let (mut coerced, common) = coerce::coerce_to_common(b, all, "IN")?;
-    let env: &dyn TypeEnv = b.env;
-    if n_non >= 2
-        && common.oid != oids::RECORD
-        && registry::array_type_of(env, common.oid).is_some()
-    {
-        let (name, cands) = operator_candidates(b, name, pos)?;
-        let name = name.as_str();
-        let resolved = ops::resolve_operator(env, name, Some(x.ty().oid), common.oid, &cands)
-            .map_err(|e| diag::with_position(e, pos))?;
-        if let Some(arr) = registry::array_type_of(env, resolved.right) {
-            let lt = resolved.left.unwrap_or(x.ty().oid);
-            let op = op_ref(b, resolved.oid)?;
-            let left_expr = coerce_operand(b, x.clone(), lt)?;
-            let mut elements = Vec::with_capacity(n_non);
-            let mut vars = Vec::with_capacity(n_var);
-            let mut coerced = coerced.drain(1..);
-            for it in items {
-                if is_var(&it) {
-                    vars.push(it);
-                } else {
-                    let expr = coerced
-                        .next()
-                        .ok_or_else(|| PgError::internal("binder: IN list item missing"))?;
-                    elements.push(coerce_operand(b, BoundArg { expr, ..it }, resolved.right)?);
-                }
-            }
-            let array = BoundExpr::new(
-                ExprKind::Array(Box::new(ArrayExpr {
-                    elements,
-                    elem_type: resolved.right,
-                    multidims: false,
-                })),
-                TypeId::of(arr),
-            );
-            let sao = BoundExpr::new(
-                ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
-                    op,
-                    use_or: !negated,
-                    left: left_expr,
-                    right: array,
-                })),
-                TypeId::BOOL,
-            );
-            let mut parts = vec![sao];
-            for v in vars {
-                parts.push(make_op(b, name, Some(x.clone()), v, pos)?);
-            }
-            return Ok(if negated {
-                BoundExpr::and_all(parts)
-            } else {
-                BoundExpr::or_all(parts)
-            });
-        }
-    }
     let mut parts = Vec::with_capacity(items.len());
-    for it in items {
-        parts.push(make_op(b, name, Some(x.clone()), it, pos)?);
+    let mut separate = items;
+    if let CmpOperand::Scalar(left) = &x {
+        let mut elements: Vec<BoundArg> = Vec::with_capacity(separate.len());
+        let mut others: Vec<CmpOperand> = Vec::new();
+        for item in &separate {
+            match item {
+                CmpOperand::Scalar(arg) if !has_local_column(&arg.expr) => elements.push(arg.clone()),
+                other => others.push(other.clone()),
+            }
+        }
+        if elements.len() > 1 {
+            if let Some(test) = in_array_test(b, name, left, elements, negated, pos)? {
+                parts.push(test);
+                separate = others;
+            }
+        }
+    }
+    for item in separate {
+        parts.push(compare(b, name, x.clone(), item, pos)?);
     }
     Ok(if negated {
         BoundExpr::and_all(parts)
     } else {
         BoundExpr::or_all(parts)
     })
+}
+
+/// Does the expression use a column of the query being bound (PG `contain_vars_of_level(.., 0)`)?
+fn has_local_column(e: &BoundExpr) -> bool {
+    let mut cols = Vec::new();
+    e.collect_columns(0, &mut cols);
+    !cols.is_empty()
+}
+
+/// `left = ANY (ARRAY[elements])` (`<> ALL` when negated); `None` when the operands have no common type
+/// or that type has no array type.
+fn in_array_test(
+    b: &mut Binder,
+    name: &str,
+    left: &BoundArg,
+    elements: Vec<BoundArg>,
+    negated: bool,
+    pos: Option<u32>,
+) -> Result<Option<BoundExpr>> {
+    let env: &dyn TypeEnv = b.env;
+    let mut types: Vec<Oid> = vec![left.ty().oid];
+    types.extend(elements.iter().map(|a| a.ty().oid));
+    let Ok(common) = select_common_type(env, &types, "IN") else { return Ok(None) };
+    if common == oids::RECORD
+        || verify_common_type(env, &types, common, "IN").is_err()
+        || registry::array_type_of(env, common).is_none()
+    {
+        return Ok(None);
+    }
+    let (name, cands) = operator_candidates(b, name, pos)?;
+    let resolved = ops::resolve_operator(env, &name, Some(left.ty().oid), common, &cands)
+        .map_err(|e| diag::with_position(e, pos))?;
+    let Some(array_type) = registry::array_type_of(env, resolved.right) else { return Ok(None) };
+    let op = op_ref(b, resolved.oid)?;
+    let left_expr = coerce_operand(b, left.clone(), resolved.left.unwrap_or(left.ty().oid))?;
+    let mut coerced = Vec::with_capacity(elements.len());
+    // As in PG, the items take the common type before the operator's input type: `varchar_col IN ($1, $2)`
+    // types the parameters as varchar even though the operator that compares them takes text.
+    for element in elements {
+        let pos = element.pos;
+        let expr = coerce_operand(b, element, common)?;
+        coerced.push(coerce_operand(b, BoundArg::new(expr, pos), resolved.right)?);
+    }
+    let array = BoundExpr::new(
+        ExprKind::Array(Box::new(ArrayExpr { elements: coerced, elem_type: resolved.right, multidims: false })),
+        TypeId::of(array_type),
+    );
+    let test = ScalarArrayOp { op, use_or: !negated, left: left_expr, right: array };
+    Ok(Some(BoundExpr::new(ExprKind::ScalarArrayOp(Box::new(test)), TypeId::BOOL)))
 }
 
 /// `Like`/`ILike`/`SimilarTo` (module docs). `kind`: 0 = LIKE, 1 = ILIKE, 2 = SIMILAR TO.
@@ -970,7 +921,7 @@ pub fn bind_like(
     escape: Option<&Expr>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let pos = b.pos(e);
+    let pos = infix_pos(b, e);
     let subject = bind_operand(b, e, ec)?;
     let pat = bind_operand(b, pattern, ec)?;
     let esc = if let Some(e) = escape {
@@ -1110,31 +1061,26 @@ pub fn bind_distinct_from(
     let r = bind_cmp_operand(b, right, ec)?;
     // PG locates the A_Expr at the `IS` token.
     let pos = op_pos.or_else(|| b.pos(left));
-    if is_row(&l.expr) && is_row(&r.expr) {
-        let la = take_row(l.expr)?;
-        let ra = take_row(r.expr)?;
-        if la.len() != ra.len() {
-            return Err(diag::unequal_row_entries(pos));
+    match (l, r) {
+        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => {
+            // PG `make_row_distinct_op`: zero-length rows are not distinct.
+            if l.len() != r.len() {
+                return Err(diag::unequal_row_entries(pos));
+            }
+            if l.is_empty() {
+                return Ok(BoundExpr::constant(Datum::Bool(negated), TypeId::BOOL));
+            }
+            let mut parts = Vec::with_capacity(l.len());
+            for (x, y) in l.into_iter().zip(r) {
+                parts.push(distinct_pair(b, x, y, negated, pos)?);
+            }
+            Ok(if negated { BoundExpr::and_all(parts) } else { BoundExpr::or_all(parts) })
         }
-        let mut parts = Vec::with_capacity(la.len());
-        for (x, y) in la.into_iter().zip(ra) {
-            parts.push(distinct_pair(
-                b,
-                BoundArg::new(x, pos),
-                BoundArg::new(y, pos),
-                negated,
-                pos,
-            )?);
+        (l, r) => {
+            let (l, r) = (l.into_arg(b)?, r.into_arg(b)?);
+            distinct_pair(b, l, r, negated, pos)
         }
-        return Ok(if negated {
-            BoundExpr::and_all(parts)
-        } else {
-            BoundExpr::or_all(parts)
-        });
     }
-    let l = finish_row_operand(b, l)?;
-    let r = finish_row_operand(b, r)?;
-    distinct_pair(b, l, r, negated, pos)
 }
 
 fn distinct_pair(

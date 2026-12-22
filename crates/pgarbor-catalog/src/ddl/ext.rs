@@ -239,6 +239,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.owner = new_owner,
             ExtObject::Extension(e) => e.owner = new_owner,
             ExtObject::TsConfig(c) => c.owner = new_owner,
+            ExtObject::EventTrigger(t) => t.owner = new_owner,
             ExtObject::Statistic(s) => s.owner = new_owner,
             ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),
@@ -375,7 +376,12 @@ impl<'a> CatalogTxn<'a> {
         }
         self.remove(ObjKind::Ext, a.oid)?;
         self.clear_descriptions(a.class.classid(), a.oid)?;
-        // Membership rows of extensions that listed it.
+        self.forget_extension_member(a)?;
+        Ok(true)
+    }
+
+    /// Drop the membership rows of extensions that listed `a`.
+    pub(crate) fn forget_extension_member(&mut self, a: ObjectAddress) -> Result<()> {
         let exts: Vec<Extension> =
             self.snapshot()?.user_extensions().filter(|e| e.members.contains(&a) || e.auto_dependents.contains(&a)).cloned().collect();
         for mut e in exts {
@@ -383,6 +389,6 @@ impl<'a> CatalogTxn<'a> {
             e.auto_dependents.retain(|m| *m != a);
             self.put_ext(ExtObject::Extension(e))?;
         }
-        Ok(true)
+        Ok(())
     }
 }

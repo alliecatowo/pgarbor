@@ -48,7 +48,7 @@ use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 /// PG `privilege_to_string` names, indexed by bit position (`acl_mode` bit i).
-const PRIV_NAMES: [&str; 15] = [
+pub(crate) const PRIV_NAMES: [&str; 15] = [
     "INSERT",
     "SELECT",
     "UPDATE",

@@ -122,6 +122,35 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// DROP OWNED cleanup of policy role lists (PG `RemoveRoleFromObjectPolicy`): the dropped roles leave
+    /// every policy's TO list, and a policy left with no roles is dropped. Permission was checked by the caller.
+    pub(crate) fn remove_roles_from_policies(&mut self, roles: &[Oid]) -> Result<()> {
+        let snap = self.snapshot()?;
+        let mut touched: Vec<(Oid, Vec<String>)> = Vec::new();
+        for rel in snap.user_relations() {
+            let names: Vec<String> = rel
+                .policies
+                .iter()
+                .filter(|p| p.roles.iter().any(|r| roles.contains(r)))
+                .map(|p| p.name.clone())
+                .collect();
+            if !names.is_empty() {
+                touched.push((rel.oid, names));
+            }
+        }
+        for (table, names) in touched {
+            let roles = roles.to_vec();
+            self.update_relation(table, move |r| {
+                for p in r.policies.iter_mut().filter(|p| names.contains(&p.name)) {
+                    p.roles.retain(|role| !roles.contains(role));
+                }
+                r.policies.retain(|p| !(names.contains(&p.name) && p.roles.is_empty()));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// DROP POLICY [IF EXISTS].
     pub fn drop_policy(&mut self, table: Oid, name: &str, missing_ok: bool) -> Result<()> {
         // PG `RemoveObjects`: the policy is looked up first (any relation kind), then ownership is checked

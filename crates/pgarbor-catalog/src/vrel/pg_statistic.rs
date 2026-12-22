@@ -2,7 +2,7 @@
 //! `pg_stats_ext`, `pg_stats_ext_exprs`, produced from the statistics ANALYZE recorded.
 //!
 //! `pg_mcv_list` has no readable form in PG either; `stxdmcv` holds opaque bytes of our own.
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
 use pgarbor_types::{Datum, TypeId};
 
@@ -230,6 +230,25 @@ fn pg_statistic_ext(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<
     Ok(out)
 }
 
+/// The type of each dimension of `data`'s MCV list: the key columns of `s`, then its expressions. A
+/// key column missing from `table` counts as text.
+fn mcv_dimension_types(table: Option<&Relation>, s: &StatisticExt, data: &ExtendedStats) -> Vec<TypeId> {
+    let mut types: Vec<TypeId> = s
+        .keys
+        .iter()
+        .map(|k| {
+            table
+                .and_then(|t| t.columns.iter().find(|c| c.attnum == *k))
+                .map_or(TypeId::TEXT, |c| c.type_id)
+        })
+        .collect();
+    for c in data.exprs.iter().flatten() {
+        let slot = c.as_ref().and_then(|c| c.slots.first());
+        types.push(TypeId::of(slot.map_or(TypeId::TEXT.oid, |s| s.value_type)));
+    }
+    types
+}
+
 /// The data ANALYZE stored for a statistics object, own rows before the inheritance tree.
 fn data_of<'a>(snap: &'a CatalogSnapshot, s: &StatisticExt) -> Vec<&'a ExtendedStats> {
     let Some(stats) = snap.relation_stats(s.relation) else { return Vec::new() };
@@ -251,7 +270,10 @@ fn pg_statistic_ext_data(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result
                 b.set("stxddependencies", d::text(&dependencies_text(items)));
             }
             if let Some(items) = &data.mcv {
-                b.set("stxdmcv", Datum::Bytea(format!("{items:?}").into_bytes()));
+                let oids: Vec<Oid> = mcv_dimension_types(snap.relation(s.relation), s, data).iter().map(|t| t.oid).collect();
+                let bytes = encode_mcv_list(&oids, items)
+                    .map_err(|e| PgError::internal(format!("cannot encode the MCV list of statistics {}: {e}", s.oid)))?;
+                b.set("stxdmcv", Datum::Bytea(bytes));
             }
             if let (Some(exprs), Some(pg_statistic)) = (&data.exprs, statistic) {
                 let mut rows = Vec::with_capacity(exprs.len());
@@ -305,12 +327,6 @@ fn pg_stats_ext(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>
             .filter_map(|k| table.columns.iter().find(|c| c.attnum == *k).map(|c| c.name.clone()))
             .collect();
         let exprs = statistics_expressions(ctx.env, s.oid).unwrap_or_default();
-        // The type of each dimension: the key columns, then the expressions.
-        let key_types: Vec<TypeId> = s
-            .keys
-            .iter()
-            .filter_map(|k| table.columns.iter().find(|c| c.attnum == *k).map(|c| c.type_id))
-            .collect();
         for data in data_of(snap, s) {
             let mut b = RowBuilder::new(rel.schema()?);
             identify(&mut b, snap, s, table);
@@ -328,11 +344,8 @@ fn pg_stats_ext(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>
             }
             if let Some(items) = data.mcv.as_ref().filter(|items| !items.is_empty()) {
                 let width = items[0].values.len();
-                let mut types = key_types.clone();
-                for c in data.exprs.iter().flatten().take(width.saturating_sub(types.len())) {
-                    let slot = c.as_ref().and_then(|c| c.slots.first());
-                    types.push(TypeId::of(slot.map_or(TypeId::TEXT.oid, |s| s.value_type)));
-                }
+                let mut types = mcv_dimension_types(Some(table), s, data);
+                types.truncate(width);
                 let mut values = Vec::new();
                 let mut nulls = Vec::new();
                 for item in items {

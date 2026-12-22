@@ -35,7 +35,7 @@ use pgarbor_catalog::model::FuncKind;
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
-use pgarbor_sql::ir::{ConfigChange, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
+use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
 use pgarbor_sql::RawStatement;
 
 use crate::context::ExecContext;
@@ -368,76 +368,46 @@ fn lock_trigger_table(cx: &mut ExecContext, relation: Oid, mode: pgarbor_core::l
     Ok(())
 }
 
-pub(crate) fn exec_create_trigger(cx: &mut ExecContext, spec: &pgarbor_catalog::model::object::Trigger) -> Result<ExecResult> {
-    use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
-    use pgarbor_catalog::model::{acl_mode, CatalogObject, RelKind};
+pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Result<ExecResult> {
+    use pgarbor_catalog::model::{DropBehavior, TriggerTiming};
+    use pgarbor_core::locks::LockMode;
 
-    lock_trigger_table(cx, spec.relation, pgarbor_core::locks::LockMode::ShareRowExclusive)?;
-    ddl_command(cx, "CREATE TRIGGER", |ddl| {
-        let env = ddl.env()?;
-        let snap = env.snapshot();
-        let rel = snap.relation(spec.relation).ok_or_else(|| PgError::internal("trigger relation disappeared"))?;
-        if rel.kind != RelKind::Table || rel.partition_of.is_some() || !rel.inherits.is_empty()
-            || snap.user_relations().any(|r| r.inherits.contains(&rel.oid))
-            || !snap.data().relations.contains_key(&rel.oid)
-            || rel.columns.iter().any(|c| c.generated.is_some())
-        {
-            return Err(PgError::unimplemented("EXE-35", "CREATE TRIGGER target relation"));
-        }
-        let f = snap.function(spec.function).ok_or_else(|| PgError::unimplemented("EXE-35", "built-in trigger function"))?;
-        validate_trigger_function(f)?;
-        let graph = RoleGraph::build(snap, env.database())?;
-        let user = env.current_user();
-        let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
-        if !has_privilege(&graph, user, rel.owner, &acl, acl_mode::TRIGGER)? {
-            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for table {}", rel.name)));
-        }
-        let acl = effective_acl(AclObject::Function, f.owner, f.acl.as_ref())?;
-        if !has_privilege(&graph, user, f.owner, &acl, acl_mode::EXECUTE)? {
-            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for function {}", f.name)));
-        }
-        if snap.data().triggers.values().any(|t| t.relation == spec.relation && t.name == spec.name) {
-            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
-                "trigger \"{}\" for relation \"{}\" already exists", spec.name, rel.name
-            )));
-        }
-        let mut trigger = spec.clone();
-        trigger.oid = ddl.new_oid()?;
-        ddl.put(CatalogObject::Trigger(trigger))
-    })
-}
-
-pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, table: &str, name: &str, if_exists: bool) -> Result<ExecResult> {
-    use pgarbor_catalog::model::{ObjClass, ObjKind};
-    if let Some(oid) = relation {
-        lock_trigger_table(cx, oid, pgarbor_core::locks::LockMode::AccessExclusive)?;
-    }
-    ddl_command(cx, "DROP TRIGGER", |ddl| {
-        let Some(relation) = relation else {
-            ddl.notice(PgError::notice(format!("relation \"{table}\" does not exist, skipping")));
-            return Ok(());
-        };
-        ddl.require_owner(&ObjectAddress::new(ObjClass::Relation, relation))?;
-        let rel = ddl.data().relations.get(&relation)
-            .ok_or_else(|| PgError::unimplemented("EXE-35", "DROP TRIGGER target relation"))?;
-        let trigger = ddl.data().triggers.values().find(|t| t.relation == relation && t.name == name);
-        match trigger {
-            Some(t) => {
-                let oid = t.oid;
-                ddl.remove(ObjKind::Trigger, oid)?;
-                ddl.record_dropped(ObjectAddress::new(ObjClass::Trigger, oid));
-                Ok(())
+    let tag = command.tag();
+    match command {
+        TriggerCommand::Create(spec) => {
+            let t = &spec.trigger;
+            // Accepted by the catalog, but the executor cannot fire these yet.
+            if t.timing == TriggerTiming::InsteadOf {
+                return Err(unsupported_trigger("INSTEAD OF triggers"));
             }
-            None => {
-                if if_exists {
-                    let msg = format!("trigger \"{name}\" for relation \"{}\" does not exist, skipping", rel.name);
-                    ddl.notice(PgError::notice(msg));
-                    Ok(())
+            if t.old_table.is_some() || t.new_table.is_some() {
+                return Err(unsupported_trigger("trigger transition tables"));
+            }
+            lock_trigger_table(cx, t.relation, LockMode::ShareRowExclusive)?;
+            ddl_command(cx, tag, |ddl| {
+                if let Some(f) = ddl.env()?.snapshot().function(t.function) {
+                    validate_trigger_function(f)?;
+                    // They must see the pre-statement snapshot and may not write, which plpgsql does
+                    // not enforce yet.
+                    if f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile
+                        && !(t.row && t.timing == TriggerTiming::Before)
+                    {
+                        return Err(unsupported_trigger("non-volatile trigger functions"));
+                    }
                 } else {
-                    let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
-                    Err(PgError::new(SqlState::UNDEFINED_OBJECT, msg))
+                    return Err(unsupported_trigger("built-in trigger functions"));
                 }
-            }
+                ddl.create_trigger(spec).map(drop)
+            })
         }
-    })
+        TriggerCommand::Rename { relation, name, new_name } => {
+            lock_trigger_table(cx, *relation, LockMode::AccessExclusive)?;
+            ddl_command(cx, tag, |ddl| ddl.rename_trigger(*relation, name, new_name).map(drop))
+        }
+        TriggerCommand::Drop { relation, name, if_exists, cascade } => {
+            lock_trigger_table(cx, *relation, LockMode::AccessExclusive)?;
+            let behavior = if *cascade { DropBehavior::Cascade } else { DropBehavior::Restrict };
+            ddl_command(cx, tag, |ddl| ddl.drop_trigger(*relation, name, *if_exists, behavior))
+        }
+    }
 }
