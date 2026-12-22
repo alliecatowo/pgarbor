@@ -85,6 +85,7 @@ use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
 const LANG_SQL: Oid = 14;
+const LANG_INTERNAL: Oid = 12;
 
 /// SQLSTATE 42P13 `invalid_function_definition`.
 const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
