@@ -514,7 +514,12 @@ fn expand_view(
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
+    // PG `setRuleCheckAsUser`: the view's relations are checked as its owner, unless it is
+    // `security_invoker`, which checks them as the current user even below another view.
+    let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
+    let outer = std::mem::replace(&mut b.check_as, check_as);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation
@@ -531,7 +536,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
-        access: select_access(),
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;

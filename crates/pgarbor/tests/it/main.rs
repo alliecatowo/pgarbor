@@ -5,6 +5,7 @@ mod support;
 
 mod agg_distinct_order;
 mod agg_user_moving;
+mod view_privileges;
 mod atomic_body;
 mod branch_apply;
 mod branch_fork_point;
