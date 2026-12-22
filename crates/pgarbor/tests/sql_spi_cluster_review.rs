@@ -14,3 +14,18 @@ fn stored_geometric_values_report_their_short_varlena_size() {
         vec![vec![Datum::Int4(45), Datum::Int4(69)]]
     );
 }
+
+#[test]
+fn replacing_a_function_with_the_same_body_analyses_it_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let create = "CREATE OR REPLACE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS \
+        'BEGIN RETURN (SELECT NULL::int = NULL); END'";
+    execute(&mut s, create);
+    execute(&mut s, "SET transform_null_equals = on");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
+    execute(&mut s, "SET transform_null_equals = off");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
+    execute(&mut s, create);
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Null]]);
+}

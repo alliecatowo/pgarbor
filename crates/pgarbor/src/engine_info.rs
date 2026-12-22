@@ -216,6 +216,9 @@ impl EngineServices for SessionServices<'_> {
     fn plpgsql_analyzed(&self, key: PlStatementKey, analysis: PlAnalysis) {
         self.prepared.plpgsql.borrow_mut().insert(key, analysis);
     }
+    fn forget_plpgsql_analyses(&self, function: Oid) {
+        self.prepared.plpgsql.borrow_mut().retain(|key, _| key.function != function);
+    }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
     }

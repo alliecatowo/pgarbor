@@ -252,6 +252,9 @@ pub trait EngineServices {
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
     fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
+    /// `CREATE OR REPLACE FUNCTION` rewrote this routine: PG compiles it again even when nothing
+    /// in it changed, so its analyses are forgotten.
+    fn forget_plpgsql_analyses(&self, _function: Oid) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
