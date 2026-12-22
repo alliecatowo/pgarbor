@@ -1508,6 +1508,34 @@ pub(crate) fn name_positional_params(sql: &str, names: &[String], function: &str
     Ok(out)
 }
 
+/// Both `AS 'text'` and, after it, a `RETURN` or `BEGIN ATOMIC` body in one CREATE FUNCTION|PROCEDURE.
+fn has_two_function_bodies(toks: &[TokenWithSpan]) -> bool {
+    let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
+    if !is_function_header(&head.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut after_as = false;
+    let mut string_body = false;
+    let mut previous = None;
+    for t in toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let word = bare_word(&t.token);
+        string_body |= after_as && matches!(t.token, Token::SingleQuotedString(_) | Token::DollarQuotedString(_));
+        after_as = depth == 0 && word.as_deref() == Some("AS");
+        let second = word.as_deref() == Some("RETURN") || (previous.as_deref() == Some("BEGIN") && word.as_deref() == Some("ATOMIC"));
+        if depth == 0 && string_body && second {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
 /// `DROP ROUTINE` is parsed as `DROP FUNCTION` (sqlparser has no ROUTINE form for DROP): the keyword is
 /// rewritten here, and the binder recognizes the form from the statement text ([`is_drop_routine_text`]).
 fn drop_routine_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
@@ -5759,6 +5787,9 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
             Some(pos) => err.with_position(pos),
             None => err,
         });
+    }
+    if has_two_function_bodies(&toks) {
+        return Err(PgError::new(pgarbor_common::SqlState(*b"42P13"), "duplicate function body specified"));
     }
     let toks = match begin_atomic_body(&toks) {
         Some(at) => atomic_body_as_string(&toks, at, src)?,

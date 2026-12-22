@@ -54,6 +54,7 @@
 //!   by the caller as placeholders (positional calls): they are dropped for matching and re-inserted as
 //!   NULL in the bound argument list.
 use super::dispatch::bind_inner_statement;
+use pgarbor_catalog::ObjectAddress;
 use super::rule_ddl::dependencies as rule_dependencies;
 use crate::deparse::query::{deparse_body_statement, qualifies_params};
 use crate::parser::{name_positional_params, parse_atomic_body};
@@ -1401,7 +1402,7 @@ enum BodyTail {
     Other,
 }
 
-/// Bind each query statement of a SQL function body and report the shape of the last statement.
+/// Bind each query and DML statement of a SQL function body and report the shape of the last statement.
 /// Other statement kinds are not bound yet.
 fn bind_body_statements(b: &mut Binder<'_>, stmts: &[RawStatement]) -> Result<BodyTail> {
     let mut tail = BodyTail::Empty;
@@ -1412,6 +1413,10 @@ fn bind_body_statements(b: &mut Binder<'_>, stmts: &[RawStatement]) -> Result<Bo
                 let ctx = QueryCtx { column_aliases: Vec::new(), top_level: true, keep_unknown_outputs: false };
                 let bound = bind_query(b, q, &ctx)?;
                 tail = BodyTail::Query(bound.output.iter().map(|c| c.ty.oid).collect());
+            } else if matches!(&**stmt, Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)) {
+                b.identity_groups = raw.identity_groups.iter().cloned().collect();
+                b.overriding = raw.overriding;
+                bind_inner_statement(b, stmt, false)?;
             } else if matches!(&**stmt, Statement::Call(_)) {
                 // PG `init_execution_state`: a nested CALL of a procedure with OUT/INOUT arguments is
                 // rejected while the SQL body is validated.
@@ -1483,6 +1488,7 @@ fn sql_return_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], e: 
     let in_types: Vec<TypeId> = specs.iter().filter(|p| p.is_input()).map(|p| TypeId::of(p.type_oid)).collect();
     table_expr_scope(b, fname, &cols)?;
     let saved_params = std::mem::replace(&mut b.params, ParamTable::new(&in_types));
+    let deps_mark = b.deps.len();
     // The parameters are the scope's columns (attnum = 1-based position), so the stored text names them
     // by their declared names (PG `deparse` of the body shows parameter names).
     let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
@@ -1490,14 +1496,29 @@ fn sql_return_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], e: 
         let idx = usize::try_from(attnum).ok()?.checked_sub(1)?;
         names.get(idx).cloned()
     };
-    let r = bind_ddl_expr(b, e, ExprCtx::check(), Some(TypeId::of(ret)), None, &mut Vec::new(), &column_names)
+    // The body is a query's target list: unlike a CHECK it may hold sublinks.
+    let context = ExprCtx { sublinks_ok: true, ..ExprCtx::check() };
+    let r = bind_ddl_expr(b, e, context, Some(TypeId::of(ret)), None, &mut Vec::new(), &column_names)
         .map(|(_, mut stored)| {
             stored.sql = format!("RETURN {}", stored.sql);
             stored
         });
     b.scopes.pop();
     b.params = saved_params;
-    r
+    let views = b.deps.split_off(deps_mark);
+    r.map(|mut stored| {
+        add_dependencies(&mut stored, views);
+        stored
+    })
+}
+
+/// Views are expanded as they bind, so the binder lists the ones a body names apart from the bound tree.
+fn add_dependencies(stored: &mut StoredExpr, found: Vec<ObjectAddress>) {
+    for dep in found {
+        if !stored.depends_on.contains(&dep) {
+            stored.depends_on.push(dep);
+        }
+    }
 }
 
 fn polymorphic_sql_body() -> PgError {
@@ -1530,8 +1551,9 @@ fn atomic_body(b: &mut Binder<'_>, fname: &str, specs: &[ParamSpec<'_>], text: &
         Err(e) => Err(e),
     };
     b.params = saved_params;
-    b.deps.truncate(deps_mark);
-    let (stored, tail) = r?;
+    let views = b.deps.split_off(deps_mark);
+    let (mut stored, tail) = r?;
+    add_dependencies(&mut stored, views);
     check_sql_result(b, ret, &tail)?;
     Ok(stored)
 }
