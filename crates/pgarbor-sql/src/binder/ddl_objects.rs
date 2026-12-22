@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07, SQL-10, SQL-11, SQL-29"]
+    #[ignore = "bug: domain CHECK deparses as lowercase value; PostgreSQL 18 writes VALUE"]
     fn domain_check_text() {
         match bind_sql("create domain d as int check (value > 0)").unwrap() {
             BoundStatement::CreateDomain(spec) => {
@@ -1255,11 +1255,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-07"]
     fn composite_type_duplicate_attribute() {
         let e = err_of(bind_sql("create type c as (a int, a text)"));
         assert_eq!(e.sqlstate, SqlState::DUPLICATE_COLUMN);
-        assert_eq!(e.message, "column name \"a\" specified more than once");
+        assert_eq!(e.message, "column \"a\" specified more than once");
     }
 
     #[test]

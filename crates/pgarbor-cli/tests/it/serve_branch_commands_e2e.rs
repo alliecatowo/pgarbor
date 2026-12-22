@@ -1,8 +1,7 @@
 //! Branch commands run while `pgarbor serve` holds the database file.
 #![cfg(unix)]
 
-#[path = "process_support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};

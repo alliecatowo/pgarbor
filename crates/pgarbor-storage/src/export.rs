@@ -301,7 +301,7 @@ impl ExportBuilder {
         if sync {
             file.sync_data().map_err(|e| error::fsync_failed(&tmp, &e))?;
         }
-        let mut sb = self.sb.clone();
+        let mut sb = self.sb;
         sb.directory_root = directory_root;
         sb.page_count = page_count;
         let slot0 = sb.encode()?;

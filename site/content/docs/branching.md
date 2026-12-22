@@ -14,6 +14,13 @@ pgarbor branch list --db dev.pga
 pgarbor branch compare main feature --db dev.pga
 ```
 
+`branch diff` lists the schema changes a branch made since its fork point. Use `--against BRANCH` or
+`--snapshot LABEL` to compare with something else. Table rows, policies, triggers and rules are not compared.
+
+```sh
+pgarbor branch diff feature --db dev.pga
+```
+
 `compare` reports which relations and pages differ. There is no branch merge command.
 
 ## Snapshots and reset

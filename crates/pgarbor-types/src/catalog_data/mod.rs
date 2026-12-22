@@ -24,7 +24,7 @@ pub mod types;
 pub use aggregates::AGGREGATES;
 pub use casts::CASTS;
 pub use operators::OPERATORS;
-pub use pgarbor_procs::PGARBOR_PROCS;
+pub use pgarbor_procs::{PGARBOR_PROCS, TABLE_AT_OID, TABLE_AT_SHAPED_OID};
 pub use procs::PROCS;
 pub use types::TYPES;
 
@@ -388,6 +388,12 @@ pub fn builtin_cast(source: Oid, target: Oid) -> Option<&'static BuiltinCast> {
 /// All builtin procs with the given name (any namespace), PostgreSQL's (in OID order) then PGArbor's.
 pub fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
     PROCS.iter().chain(PGARBOR_PROCS).filter(move |p| p.name == name)
+}
+
+/// Builtin internal-language (`prolang` 12) procs with the C symbol `prosrc`, in OID order: PG's
+/// `fmgr_builtins` table, which `LANGUAGE internal` functions name.
+pub fn procs_with_prosrc(prosrc: &str) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
+    PROCS.iter().filter(move |p| p.lang == 12 && p.prosrc == prosrc)
 }
 
 /// All builtin operators with the given name, in OID order.

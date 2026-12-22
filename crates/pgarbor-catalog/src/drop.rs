@@ -566,7 +566,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::AmProc
                 | ObjClass::Language
                 | ObjClass::Transform
-                | ObjClass::Conversion => self.drop_ext_object(a)?,
+                | ObjClass::Conversion
+                | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     true
@@ -792,6 +793,7 @@ mod tests {
             constraint: Some(UQ),
             options: Vec::new(),
             persistence: Persistence::Permanent,
+            parent: 0,
         }
     }
 

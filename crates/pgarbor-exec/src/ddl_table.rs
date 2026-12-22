@@ -34,8 +34,10 @@
 //! Tag: `alter.keyword` -> `ALTER TABLE` / `ALTER VIEW` / `ALTER MATERIALIZED VIEW` / `ALTER INDEX` /
 //! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
-use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
-use pgarbor_catalog::model::relation::{GeneratedKind, Persistence};
+use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::constraint::ConstraintKind;
+use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
@@ -138,7 +140,21 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
             | AlterTableCmd::DropExpression { .. }
             | AlterTableCmd::SetExpression { .. }
     );
-    if recursing && !only && !snap.inheritance_children(table).is_empty() {
+    // PRIMARY KEY / UNIQUE of a partitioned table: the catalog recurses into the partitions.
+    let index_constraint = rel.kind == RelKind::PartitionedTable
+        && match cmd {
+            AlterTableCmd::AddConstraint(spec) => {
+                matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. })
+            }
+            AlterTableCmd::DropConstraint { name, .. } => snap.constraints_of(table).iter().any(|c| {
+                c.name == *name && matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique)
+            }),
+            _ => false,
+        };
+    if index_constraint && only {
+        return Err(PgError::unimplemented("EXE-33", "ALTER TABLE ONLY constraints on a partitioned table"));
+    }
+    if recursing && !index_constraint && !only && !snap.inheritance_children(table).is_empty() {
         return Err(PgError::unimplemented("EXE-33", "ALTER TABLE recursion into inheritance children or partitions"));
     }
     Ok(())
@@ -484,7 +500,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-34"]
     fn alter_column_type_using_rewrites_rows() {
         let (mut txn, env) = setup();
         let rng = Cell::new(1u64);

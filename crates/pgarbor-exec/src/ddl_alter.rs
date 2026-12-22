@@ -39,7 +39,7 @@ use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
-use crate::context::{EngineServices, ExecContext};
+use crate::context::{ExecContext};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::eval;
@@ -163,14 +163,15 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             }
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }
-        AlterAction::FunctionAttrs { func, changes } => {
+        AlterAction::FunctionAttrs { func, changes, config } => {
             let func = *func;
-            for item in &changes.set_config {
-                if let Some((guc, value)) = item.split_once('=') {
-                    cx.se.guc.check_setting(guc, value)?;
-                }
+            let mut changes = changes.clone();
+            if !config.is_empty() {
+                let current = cx.se.env.snapshot().function(func).map(|f| f.config.clone()).unwrap_or_default();
+                changes.set_config = crate::ddl_objects::routine_config(cx, current, config)?;
+                changes.reset_all = true;
             }
-            run_plain(cx, |d| d.alter_function_attrs(func, changes))?;
+            run_plain(cx, |d| d.alter_function_attrs(func, &changes))?;
         }
         AlterAction::RenameFunction { func, new_name } => {
             let func = *func;
@@ -179,6 +180,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::SetFunctionSchema { func, new_schema } => {
             let (func, new_schema) = (*func, *new_schema);
             run_plain(cx, |d| d.set_function_schema(func, new_schema, &rw))?;
+        }
+        AlterAction::FunctionExtension { func, extension, remove } => {
+            let (func, extension, remove) = (*func, *extension, *remove);
+            run_plain(cx, |d| d.function_depends_on_extension(func, extension, remove))?;
         }
         AlterAction::FunctionOwner { func, new_owner } => {
             let (func, new_owner) = (*func, *new_owner);
@@ -314,6 +319,7 @@ fn is_null_at(row: &[Datum], slot: usize) -> bool {
 fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
     let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored.casts);
     let bctx = BindContext {
         env: &env,

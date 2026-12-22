@@ -107,16 +107,19 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(ruledef(env, oid, pretty_arg(args, 1))?))
         }
-        // PG 18 `pg_get_triggerdef_worker` returns NULL for an unknown trigger OID (missing_ok);
-        // PGArbor has no triggers, so every OID is unknown.
-        "pg_get_triggerdef" => Ok(Datum::Null),
+        // PG 18 `pg_get_triggerdef_worker` returns NULL for an unknown trigger OID (missing_ok).
+        "pg_get_triggerdef" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(opt_text(deparse::triggerdef(env, oid)?))
+        }
         "pg_get_function_arguments" => func_text(args, |o| deparse::function_arguments(env, o)),
         "pg_get_function_identity_arguments" => func_text(args, |o| deparse::function_identity_arguments(env, o)),
         "pg_get_function_result" => func_text(args, |o| deparse::function_result(env, o)),
         "pg_get_functiondef" => func_text(args, |o| deparse::functiondef(env, o)),
         "pg_get_function_sqlbody" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(opt_text(env.snapshot().function(oid).and_then(|f| f.sql_body.as_ref()).map(|b| b.sql.clone())))
+            let body = env.snapshot().function(oid).and_then(|f| f.sql_body.as_ref().map(|b| (f, b)));
+            Ok(opt_text(body.map(|(f, b)| deparse::routine_body_display(f, &b.sql)).transpose()?))
         }
         "pg_get_function_arg_default" => {
             let (Some(oid), Some(nth)) = (arg_oid(args, 0), arg_int(args, 1)) else { return Ok(Datum::Null) };
@@ -293,6 +296,7 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_collation" => class_oid::PG_COLLATION,
         "pg_constraint" => class_oid::PG_CONSTRAINT,
         "pg_conversion" => ObjClass::Conversion.classid(),
+        "pg_event_trigger" => ObjClass::EventTrigger.classid(),
         "pg_database" => class_oid::PG_DATABASE,
         "pg_extension" => class_oid::PG_EXTENSION,
         "pg_language" => class_oid::PG_LANGUAGE,
@@ -658,6 +662,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::TsConfig => "text search configuration",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
+        ObjClass::EventTrigger => "event trigger",
     }
 }
 
@@ -721,6 +726,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 name: Some(info.name.to_string()),
                 identity: ident.clone(),
                 names: vec![ident],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::EventTrigger => {
+            let Some(name) = snap.event_triggers().find(|t| t.oid == addr.oid).map(|t| t.name.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(Ident {
+                schema: None,
+                name: Some(name.clone()),
+                identity: quote_identifier(&name)?,
+                names: vec![name],
                 args: Vec::new(),
             }))
         }

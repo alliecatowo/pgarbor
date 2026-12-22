@@ -19,13 +19,16 @@ use super::context::{Binder, ExprCtx};
 use super::expr::bind_boolean;
 use super::from::bind_from_clause;
 use super::insert;
+use super::rls::{self, RlsCmd};
 use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
+use super::insert_target::InsertCol;
 use super::returning::{bind_returning, BoundReturning};
-use super::update_delete::{bind_assignments, plain_table_target};
+use super::update_delete::{bind_assignments, over_target, plain_table_target};
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
+    WcoKind,
     AccessNeeded, BoundExpr, BoundMerge, BoundMergeWhen, BoundStatement, FromItem, MergeActionKind, MergeMatchKind,
     RangeColumn, RangeEntry, RangeKind, TargetTable,
 };
@@ -205,6 +208,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         set_visibility(b, *rt, true, true)?;
     }
 
+    let mut target = target;
+    let target_quals = apply_rls(b, &mut target, target_rt, &whens, !returning.items.is_empty())?;
+
     Ok(BoundMerge {
         target,
         target_rt,
@@ -212,13 +218,51 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         ctes: Vec::new(),
         source,
         join_condition,
-        target_quals: Vec::new(),
+        target_quals,
         whens,
         returning: returning.items,
         action_rt,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
     })
+}
+
+/// Row-level security for a MERGE table target (PG `get_row_security_policies`, CMD_MERGE): the SELECT
+/// quals filter the target rows that can match (returned); UPDATE/DELETE USING quals are error checks
+/// on the matched row; INSERT/UPDATE get WITH CHECKs. An inserted row must pass the SELECT policies
+/// only when RETURNING shows it.
+fn apply_rls(
+    b: &mut Binder,
+    target: &mut TargetTable,
+    target_rt: u32,
+    whens: &[BoundMergeWhen],
+    returns: bool,
+) -> Result<Vec<BoundExpr>> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(target.oid) else { return Ok(Vec::new()) };
+    if !rls::rls_active(b, rel)? {
+        return Ok(Vec::new());
+    }
+    let access = &entry_mut(b, target_rt)?.access;
+    let reads = access.select || !access.select_cols.is_empty();
+    let has = |f: fn(&MergeActionKind) -> bool| whens.iter().any(|w| f(&w.action));
+    if has(|a| matches!(a, MergeActionKind::Update { .. })) {
+        target.wco.extend(rls::existing_row_checks(b, rel, RlsCmd::Update, WcoKind::RlsMergeUpdate, false)?);
+        target.wco.extend(rls::target_wcos(b, rel, RlsCmd::Update, reads)?);
+    }
+    if has(|a| matches!(a, MergeActionKind::Delete)) {
+        target.wco.extend(rls::existing_row_checks(b, rel, RlsCmd::Delete, WcoKind::RlsMergeDelete, false)?);
+    }
+    if has(|a| matches!(a, MergeActionKind::Insert { .. })) {
+        target.wco.extend(rls::target_wcos(b, rel, RlsCmd::Insert, returns)?);
+    }
+    let mut quals = Vec::new();
+    if reads {
+        for q in rls::target_quals(b, rel, RlsCmd::Select, false)? {
+            quals.push(over_target(q, target_rt)?);
+        }
+    }
+    Ok(quals)
 }
 
 fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, target_rt: u32) -> Result<MergeActionKind> {
@@ -253,18 +297,22 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
             }
             let overriding = b.overriding;
             let explicit = !ins.columns.is_empty();
-            let cols: Vec<(i16, Option<u32>)> = if explicit {
+            let entries: Vec<InsertCol> = if explicit {
                 insert::resolve_column_list(b, &ins.columns, target)?
             } else {
-                insert::implicit_column_list(target).into_iter().map(|a| (a, None)).collect()
+                insert::implicit_column_list(target).into_iter().map(InsertCol::whole).collect()
             };
+            if let Some(part) = entries.iter().find(|e| !e.path.is_empty()) {
+                return Err(diag::unsupported_construct("assignment to a field or subscript of a column in MERGE INSERT", part.pos));
+            }
+            let cols: Vec<(i16, Option<u32>)> = entries.iter().map(|e| (e.attnum, e.pos)).collect();
             let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(0);
             let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { &cols };
             let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
             let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
             for &attnum in &attnums {
                 let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty });
+                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();

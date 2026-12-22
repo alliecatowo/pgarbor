@@ -18,7 +18,11 @@
 //! `SECURITY LABEL`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `LOAD`,
 //! `START`-less `DECLARE`...) become [`ExtraStatement::Unsupported`] so the binder reports 0A000
 //! instead of a bogus 42601.
-use sqlparser::ast::{Ident, ObjectName, OperateFunctionArg};
+use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg};
+use sqlparser::tokenizer::Span;
+
+use crate::ir::stmt::Overriding;
+use crate::parser::Parsed;
 
 /// Which command an [`ExtraStatement::TransactionModes`] was written as.
 // CONTRACT
@@ -40,6 +44,17 @@ pub struct MaintenanceOption {
     pub value: Option<String>,
     /// 1-based character position of the option name (for 42601 errors).
     pub pos: Option<u32>,
+}
+
+/// One entry of a `VACUUM` / `ANALYZE` table list (PG `relation_expr` plus `opt_name_list`):
+/// `[ONLY] name [*] [(column, ...)]` or `ONLY (name)`. `*` (include inheritance children) is the default
+/// and is not recorded; `only` is kept because it decides which relations PG reports.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintenanceTable {
+    pub name: ObjectName,
+    pub only: bool,
+    pub columns: Vec<Ident>,
 }
 
 /// Object kind named by `COMMENT ON FUNCTION`, `PROCEDURE` or `ROUTINE`.
@@ -204,10 +219,11 @@ pub enum ExtraStatement {
     Cluster { table: Option<ObjectName>, index: Option<Ident> },
     /// `CHECKPOINT`.
     Checkpoint,
-    /// `VACUUM` (`vacuum` true) or `ANALYZE` written with an option list `(...)` or a legacy option
-    /// keyword (`VACUUM FULL|FREEZE|VERBOSE|ANALYZE`, `ANALYZE VERBOSE`), then `[table [(column, ...)]]`.
-    /// Legacy keywords become options without a value, as PG's grammar does.
-    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, table: Option<ObjectName>, columns: Vec<Ident> },
+    /// `VACUUM` (`vacuum` true) or `ANALYZE` written with an option list `(...)`, a legacy option
+    /// keyword (`VACUUM FULL|FREEZE|VERBOSE|ANALYZE`, `ANALYZE VERBOSE`), or a table list (commas, `ONLY`
+    /// or `*`), then `[table_and_columns [, ...]]`. Legacy keywords become options without a value, as PG's
+    /// grammar does.
+    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, tables: Vec<MaintenanceTable> },
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS {'text' | NULL}`. `args` is
     /// `None` when the argument list was omitted; argument modes and names are kept (the binder ignores
     /// them for identity).
@@ -284,6 +300,11 @@ pub enum ExtraStatement {
     AlterTypeRenameAttribute { name: ObjectName, old: Ident, new: Ident, cascade: bool },
     /// `ALTER VIEW [IF EXISTS] name OWNER TO role`.
     AlterViewOwner { if_exists: bool, name: ObjectName, role: Ident },
+    /// `CREATE [OR REPLACE] FUNCTION | PROCEDURE` (gram.y `CreateFunctionStmt`).
+    CreateRoutine(Box<CreateRoutine>),
+    /// `ALTER FUNCTION | PROCEDURE | ROUTINE` (gram.y `AlterFunctionStmt` and the rename, owner, schema and
+    /// extension-dependency forms for these object types).
+    AlterRoutine(Box<AlterRoutine>),
     /// A PostgreSQL command PGArbor recognizes but does not implement: reported as 0A000
     /// `<feature> is not supported by PGArbor yet`. Examples of `feature`: `CREATE RULE`,
     /// `CREATE CAST`, `ALTER SYSTEM`, `ALTER DEFAULT PRIVILEGES`, `SECURITY LABEL`.
@@ -313,4 +334,140 @@ pub enum RelOptionAction {
     ResetOptions(Vec<String>),
     /// `SET TABLESPACE name` (indexes only).
     SetTablespace(Ident),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routines (amendment pgarbor-sql-routine-statements)
+// ---------------------------------------------------------------------------------------------
+
+/// Written parameter mode (gram.y `arg_class`). `Default` is no mode at all, which reads as `IN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutineParamMode {
+    Default,
+    In,
+    Out,
+    InOut,
+    Variadic,
+}
+
+/// One `func_arg_with_default`, or one column of `RETURNS TABLE (..)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutineParam {
+    pub name: Option<Ident>,
+    pub mode: RoutineParamMode,
+    pub data_type: DataType,
+    /// Written `SETOF type` (accepted by the grammar, rejected by the binder).
+    pub setof: bool,
+    pub default: Option<Expr>,
+    /// Position of the first token of the parameter.
+    pub pos: Option<u32>,
+    pub type_pos: Option<u32>,
+}
+
+/// `RETURNS ..` of `CREATE FUNCTION`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoutineReturns {
+    Type { data_type: DataType, setof: bool },
+    Table(Vec<RoutineParam>),
+}
+
+/// A string constant of `AS`, with the source span of the literal (positions inside the body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutineString {
+    pub value: String,
+    pub span: Span,
+}
+
+/// One item of the attribute list (gram.y `createfunc_opt_item`), in source order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutineOption {
+    pub kind: RoutineOptionKind,
+    pub pos: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoutineOptionKind {
+    /// `AS 'definition'` or `AS 'obj_file', 'link_symbol'`.
+    As(RoutineString, Option<RoutineString>),
+    Language(Ident),
+    /// `TRANSFORM FOR TYPE t, ...`.
+    Transform(Vec<DataType>),
+    Window,
+    /// `IMMUTABLE`, `STABLE` or `VOLATILE`.
+    Volatility(pgarbor_catalog::model::FuncVolatility),
+    /// `STRICT` / `RETURNS NULL ON NULL INPUT` (true), `CALLED ON NULL INPUT` (false).
+    Strict(bool),
+    SecurityDefiner(bool),
+    Leakproof(bool),
+    /// The number as written, sign included.
+    Cost(String),
+    Rows(String),
+    Support(ObjectName),
+    /// The word as an identifier; only SAFE, RESTRICTED and UNSAFE are valid.
+    Parallel(Ident),
+    Set(RoutineSetting),
+}
+
+/// `SET ..` / `RESET ..` in a routine's attribute list (gram.y `FunctionSetResetClause`). Names are
+/// folded; values are the texts of the value list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoutineSetting {
+    Set { name: String, values: Vec<String> },
+    FromCurrent { name: String },
+    /// `RESET name` and `SET name TO DEFAULT`.
+    Reset { name: String },
+    ResetAll,
+}
+
+/// One statement of a SQL-standard routine body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutineStmt {
+    /// `RETURN expr`, parsed as `SELECT expr`.
+    pub is_return: bool,
+    pub parsed: Parsed,
+    pub overriding: Option<Overriding>,
+    /// Source text, and where it starts in the submitted string (bytes).
+    pub text: String,
+    pub byte_start: usize,
+}
+
+/// gram.y `opt_routine_body`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoutineBody {
+    /// `RETURN expr`.
+    Return(RoutineStmt),
+    /// `BEGIN ATOMIC stmt; ... END` (empty statements dropped).
+    Atomic(Vec<RoutineStmt>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRoutine {
+    pub or_replace: bool,
+    pub is_procedure: bool,
+    pub name: ObjectName,
+    pub params: Vec<RoutineParam>,
+    pub returns: Option<RoutineReturns>,
+    pub options: Vec<RoutineOption>,
+    pub body: Option<RoutineBody>,
+}
+
+/// `ALTER FUNCTION | PROCEDURE | ROUTINE name [(args)] action`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlterRoutine {
+    pub kind: RoutineKind,
+    pub name: ObjectName,
+    /// `None` when no argument list was written.
+    pub args: Option<Vec<RoutineParam>>,
+    pub action: AlterRoutineAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterRoutineAction {
+    /// One or more attributes, with an optional meaningless `RESTRICT`.
+    Options(Vec<RoutineOption>),
+    RenameTo(Ident),
+    OwnerTo(Ident),
+    SetSchema(Ident),
+    /// `[NO] DEPENDS ON EXTENSION name`.
+    DependsOnExtension { extension: Ident, remove: bool },
 }

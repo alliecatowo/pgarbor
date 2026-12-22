@@ -20,7 +20,6 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
     EmptyRelation(relid::IS_USER_MAPPINGS),
     EmptyRelation(relid::IS_USER_MAPPING_OPTIONS),
     EmptyRelation(relid::PG_DEFAULT_ACL),
-    EmptyRelation(relid::PG_EVENT_TRIGGER),
     EmptyRelation(relid::PG_FILE_SETTINGS),
     EmptyRelation(relid::PG_FOREIGN_DATA_WRAPPER),
     EmptyRelation(relid::PG_FOREIGN_SERVER),
@@ -64,7 +63,6 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
     EmptyRelation(relid::PG_STAT_XACT_USER_FUNCTIONS),
     EmptyRelation(relid::PG_SUBSCRIPTION),
     EmptyRelation(relid::PG_SUBSCRIPTION_REL),
-    EmptyRelation(relid::PG_TRANSFORM),
     EmptyRelation(relid::PG_USER_MAPPING),
     EmptyRelation(relid::PG_USER_MAPPINGS),
 ];
@@ -89,7 +87,6 @@ pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
     (relid::IS_USER_MAPPINGS, "information_schema.user_mappings", "user mappings are unsupported"),
     (relid::IS_USER_MAPPING_OPTIONS, "information_schema.user_mapping_options", "user mappings are unsupported"),
     (relid::PG_DEFAULT_ACL, "pg_catalog.pg_default_acl", "ALTER DEFAULT PRIVILEGES is unsupported (binder 0A000), so no default ACL rows can exist"),
-    (relid::PG_EVENT_TRIGGER, "pg_catalog.pg_event_trigger", "event triggers are unsupported"),
     (relid::PG_FILE_SETTINGS, "pg_catalog.pg_file_settings", "there is no configuration file"),
     (relid::PG_FOREIGN_DATA_WRAPPER, "pg_catalog.pg_foreign_data_wrapper", "foreign data wrappers are unsupported"),
     (relid::PG_FOREIGN_SERVER, "pg_catalog.pg_foreign_server", "foreign servers are unsupported"),
@@ -133,7 +130,6 @@ pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_STAT_XACT_USER_FUNCTIONS, "pg_catalog.pg_stat_xact_user_functions", "function call statistics are not collected"),
     (relid::PG_SUBSCRIPTION, "pg_catalog.pg_subscription", "logical replication is unsupported"),
     (relid::PG_SUBSCRIPTION_REL, "pg_catalog.pg_subscription_rel", "logical replication is unsupported"),
-    (relid::PG_TRANSFORM, "pg_catalog.pg_transform", "transforms are unsupported"),
     (relid::PG_USER_MAPPING, "pg_catalog.pg_user_mapping", "user mappings are unsupported"),
     (relid::PG_USER_MAPPINGS, "pg_catalog.pg_user_mappings", "user mappings are unsupported"),
 ];

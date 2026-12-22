@@ -1,0 +1,93 @@
+//! Row-level security on MERGE, ON CONFLICT DO UPDATE and COPY (expectations taken from PG 18.6).
+
+mod support;
+
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(id int PRIMARY KEY, owner text, v int)",
+        "INSERT INTO t VALUES (1,'u',10),(2,'other',20),(3,'u',30),(4,'u',500)",
+        "GRANT ALL ON t TO u",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON t FOR SELECT USING (v < 100)",
+        "CREATE POLICY w ON t FOR UPDATE USING (owner = current_user) WITH CHECK (v < 50)",
+        "CREATE POLICY d ON t FOR DELETE USING (owner = current_user)",
+        "CREATE POLICY i ON t FOR INSERT WITH CHECK (owner = current_user)",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    (db, s)
+}
+
+fn error(s: &mut Session, sql: &str) -> (String, String) {
+    let e = s.simple_query(sql).expect_err(sql);
+    (String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message)
+}
+
+fn count(s: &mut Session, sql: &str) -> Datum {
+    rows(s, sql)[0][0].clone()
+}
+
+const NEW_ROW: &str = "new row violates row-level security policy for table \"t\"";
+const OLD_ROW: &str = "target row violates row-level security policy (USING expression) for table \"t\"";
+
+#[test]
+fn merge_applies_policies() {
+    let (_db, mut s) = setup();
+    let merge = |id: i32, action: &str| format!("MERGE INTO t USING (VALUES ({id})) x(id) ON t.id = x.id {action}");
+    for action in ["WHEN MATCHED THEN UPDATE SET v = 1", "WHEN MATCHED THEN DELETE"] {
+        assert_eq!(error(&mut s, &merge(2, action)), ("42501".into(), OLD_ROW.into()));
+    }
+    for sql in [
+        merge(1, "WHEN MATCHED THEN UPDATE SET v = 60"),
+        merge(9, "WHEN NOT MATCHED THEN INSERT VALUES (9, 'other', 1)"),
+        merge(9, "WHEN NOT MATCHED THEN INSERT VALUES (9, 'u', 200) RETURNING *"),
+    ] {
+        assert_eq!(error(&mut s, &sql), ("42501".into(), NEW_ROW.into()), "{sql}");
+    }
+    // A row the SELECT policy hides never matches.
+    execute(&mut s, &merge(4, "WHEN MATCHED THEN DELETE"));
+    execute(&mut s, &merge(1, "WHEN MATCHED THEN UPDATE SET v = 11"));
+    execute(&mut s, &merge(9, "WHEN NOT MATCHED THEN INSERT VALUES (9, 'u', 1)"));
+    execute(&mut s, "RESET ROLE");
+    assert_eq!(count(&mut s, "SELECT count(*) FROM t"), Datum::Int8(5));
+    assert_eq!(count(&mut s, "SELECT v FROM t WHERE id = 1"), Datum::Int4(11));
+}
+
+#[test]
+fn upsert_checks_the_existing_and_updated_rows() {
+    let (_db, mut s) = setup();
+    let upsert = |id: i32, v: i32, set: &str| {
+        format!("INSERT INTO t VALUES ({id}, 'u', {v}) ON CONFLICT (id) DO UPDATE SET {set}")
+    };
+    let existing = "new row violates row-level security policy (USING expression) for table \"t\"";
+    assert_eq!(error(&mut s, &upsert(2, 5, "v = 1")), ("42501".into(), existing.into()));
+    for sql in [upsert(3, 5, "v = 70"), upsert(3, 200, "v = 1")] {
+        assert_eq!(error(&mut s, &sql), ("42501".into(), NEW_ROW.into()), "{sql}");
+    }
+    execute(&mut s, &upsert(2, 5, "v = 1 WHERE false"));
+    execute(&mut s, &upsert(3, 5, "v = excluded.v"));
+    execute(&mut s, &upsert(8, 8, "v = 1"));
+    assert_eq!(count(&mut s, "SELECT v FROM t WHERE id = 3"), Datum::Int4(5));
+}
+
+#[test]
+fn copy_respects_policies() {
+    let (_db, mut s) = setup();
+    assert_eq!(
+        error(&mut s, "COPY t FROM STDIN"),
+        ("0A000".into(), "COPY FROM not supported with row-level security".into())
+    );
+    execute(&mut s, "SET row_security = off");
+    assert_eq!(
+        error(&mut s, "COPY t TO STDOUT"),
+        ("42501".into(), "query would be affected by row-level security policy for table \"t\"".into())
+    );
+}

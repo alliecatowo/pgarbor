@@ -79,7 +79,18 @@ impl BoundExpr {
             }
             ExprKind::SubscriptAssign(e) => {
                 f(&e.container);
-                e.subscripts.iter().for_each(&mut *f);
+                for s in &e.subscripts {
+                    if let Some(l) = &s.lower {
+                        f(l);
+                    }
+                    if let Some(u) = &s.upper {
+                        f(u);
+                    }
+                }
+                f(&e.value);
+            }
+            ExprKind::FieldAssign(e) => {
+                f(&e.container);
                 f(&e.value);
             }
             ExprKind::ScalarArrayOp(e) => {
@@ -182,7 +193,18 @@ impl BoundExpr {
             }
             ExprKind::SubscriptAssign(e) => {
                 f(&mut e.container);
-                e.subscripts.iter_mut().for_each(&mut *f);
+                for s in &mut e.subscripts {
+                    if let Some(l) = &mut s.lower {
+                        f(l);
+                    }
+                    if let Some(u) = &mut s.upper {
+                        f(u);
+                    }
+                }
+                f(&mut e.value);
+            }
+            ExprKind::FieldAssign(e) => {
+                f(&mut e.container);
                 f(&mut e.value);
             }
             ExprKind::ScalarArrayOp(e) => {
@@ -371,9 +393,27 @@ impl BoundExpr {
             }
             ExprKind::SubscriptAssign(mut e) => {
                 e.container = map_one(std::mem::replace(&mut e.container, placeholder()), f)?;
-                e.subscripts = map_vec(std::mem::take(&mut e.subscripts), f)?;
+                let subs = std::mem::take(&mut e.subscripts);
+                let mut out = Vec::with_capacity(subs.len());
+                for s in subs {
+                    let lower = match s.lower {
+                        Some(l) => Some(f(l)?),
+                        None => None,
+                    };
+                    let upper = match s.upper {
+                        Some(u) => Some(f(u)?),
+                        None => None,
+                    };
+                    out.push(SubscriptItem { lower, upper });
+                }
+                e.subscripts = out;
                 e.value = map_one(std::mem::replace(&mut e.value, placeholder()), f)?;
                 ExprKind::SubscriptAssign(e)
+            }
+            ExprKind::FieldAssign(mut e) => {
+                e.container = map_one(std::mem::replace(&mut e.container, placeholder()), f)?;
+                e.value = map_one(std::mem::replace(&mut e.value, placeholder()), f)?;
+                ExprKind::FieldAssign(e)
             }
             ExprKind::ScalarArrayOp(mut e) => {
                 e.left = map_one(std::mem::replace(&mut e.left, placeholder()), f)?;

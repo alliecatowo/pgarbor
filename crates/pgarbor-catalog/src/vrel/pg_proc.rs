@@ -202,8 +202,33 @@ impl VirtualRelation for PgLanguage {
     }
 }
 
+/// Producer for `pg_transform` (only user rows: PGArbor has no builtin transforms).
+#[derive(Clone, Copy, Debug)]
+pub struct PgTransform;
+
+impl VirtualRelation for PgTransform {
+    fn oid(&self) -> Oid {
+        relid::PG_TRANSFORM
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let oid = req.oid_eq_on(0);
+        let mut rows = Vec::new();
+        for t in ctx.env.snapshot().transforms().filter(|t| oid.map_or(true, |o| t.oid == o)) {
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(t.oid))
+                .set("trftype", d::oid(t.type_oid))
+                .set("trflang", d::oid(t.language))
+                .set("trffromsql", d::oid(t.from_sql))
+                .set("trftosql", d::oid(t.to_sql));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgProc, &PgAggregate, &PgOperator, &PgCast, &PgLanguage];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgProc, &PgAggregate, &PgOperator, &PgCast, &PgLanguage, &PgTransform];
 
 // ---------------------------------------------------------------- helpers
 
@@ -529,6 +554,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

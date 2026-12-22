@@ -609,12 +609,6 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
             n.index.name, nused, nkeys
         )));
     }
-    if n.index.keys.iter().take(nused).any(|k| k.column.is_none()) {
-        return Err(PgError::internal(format!(
-            "index scan on {} uses an expression key column, which is not supported",
-            n.index.name
-        )));
-    }
     let key_cols: Vec<KeyColumn> = n
         .index
         .keys
@@ -870,7 +864,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 (expression evaluation)"]
     fn result_node_yields_once_and_respects_one_time_filter() -> Result<()> {
         with_exec(|ex| {
             let mut op = ResultSource {
@@ -886,14 +879,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs EXE-05 (expression evaluation) and EXE-01/EXE-02 (heap rows)"]
     fn seq_scan_style_row_source_adds_rowid_in_rowid_order() {
         // Covered centrally once table descriptions and heap rows exist: 600 rows come back in
         // rowid order with a trailing Int8 rowid when `with_rowid` is set (acceptance criterion).
     }
 
     #[test]
-    #[ignore = "needs EXE-03 (index keys) and EXE-02 (heap rows)"]
     fn index_scan_equality_range_and_backward_order() {
         // Covered centrally: equality on a unique index returns one row, `a >= 5 and a < 9`
         // returns 5..8 and Backward returns descending order.

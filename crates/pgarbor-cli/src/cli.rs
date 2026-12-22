@@ -349,6 +349,8 @@ pub enum BranchCommand {
     Reset(BranchResetArgs),
     /// Compare two branches and report what differs.
     Compare(BranchCompareArgs),
+    /// Show the schema changes of a branch since its fork point (table rows are not compared).
+    Diff(BranchDiffArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     ReleaseFork(BranchReleaseForkArgs),
     /// Produce an independent standalone `.pga` for a branch (reflink when possible).
@@ -515,6 +517,19 @@ pub struct BranchResetArgs {
     pub force: bool,
     #[arg(short = 'y', long)]
     pub yes: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+#[derive(Args, Debug)]
+pub struct BranchDiffArgs {
+    pub name: String,
+    /// Compare with the head of this branch instead of the fork point.
+    #[arg(long, value_name = "BRANCH", conflicts_with = "snapshot")]
+    pub against: Option<String>,
+    /// Compare with this named snapshot of the branch instead of the fork point.
+    #[arg(long, value_name = "LABEL")]
+    pub snapshot: Option<String>,
     #[command(flatten)]
     pub db: DbFlag,
 }

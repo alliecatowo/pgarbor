@@ -6,16 +6,15 @@
 //! `read_chunk` / `write_chunk` (trait `pgarbor_exec::copy::CopyChannel`, installed with
 //! `Session::set_copy_channel`). [`WireCopyChannel`] is that channel for a network connection.
 //!
-//! **Blocked on amendment `pgarbor-wire-01`**: the trait is not nameable from this crate until
-//! `pgarbor` re-exports `CopyChannel`; until then [`install`] returns
-//! `PgError::unimplemented("WIR-13", ..)` and the inherent methods below hold the complete logic. After
-//! the amendment, `impl CopyChannel for WireCopyChannel` simply forwards to them and `install` boxes it.
+//! [`WireCopyChannel`] implements `pgarbor::CopyChannel`; [`install`] boxes it into the session. The
+//! executor calls `start` once per COPY (amendment `pgarbor-wire-05`), which sends the COPY response
+//! with the real overall format and column count before any data moves.
+//! Multi-statement strings containing COPY are refused before they run (`simple_query.rs`), because
+//! COPY data cannot yet be ordered against earlier statements' results (amendment `pgarbor-wire-01`).
 //!
 //! ## COPY FROM STDIN (client -> server)
-//! First `read_chunk` call: queue `CopyInResponse{overall_format: 0 (text and CSV) , column_formats: []}`
-//! (the executor cannot tell us the column list yet - amendment adds `start(direction, binary,
-//! ncols)`: then use `overall_format = binary as u8` and `ncols` zero entries), **flush**, then loop
-//! reading raw frames (`ConnIo::poll_raw(None)`):
+//! `start` queues `CopyInResponse{overall_format: binary as u8, column_formats: [binary; ncols]}` and
+//! flushes. Then each `read_chunk` loops reading raw frames (`ConnIo::poll_raw(None)`):
 //! * `d` CopyData -> return `Some(body)`;
 //! * `c` CopyDone -> mark finished, return `None` (and on later calls keep returning `None`);
 //! * `f` CopyFail(message) -> `Err(57014 "COPY from stdin failed: <message>")` (the colon and space
@@ -26,7 +25,7 @@
 //!   as two UPPERCASE hex digits.
 //!
 //! ## COPY TO STDOUT (server -> client)
-//! First `write_chunk`: queue `CopyOutResponse{0, []}`; every call queues one `CopyData(chunk)`
+//! `start` queues `CopyOutResponse` as above; every `write_chunk` queues one `CopyData(chunk)`
 //! (auto-flush handles volume). [`CopyHandle::finish_statement`]`(true)` queues `CopyDone` when output
 //! had started and flushes; `finish_statement(false)` queues nothing.
 //! An error while the channel is in COPY OUT mode is delivered as the normal ErrorResponse; the
@@ -38,7 +37,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pgarbor::Session;
+use pgarbor::{CopyChannel, CopyDirection, Session};
 use pgarbor_common::{PgError, Result, SqlState, Severity};
 
 use crate::backend::{Backend, CopyResponse};
@@ -108,12 +107,7 @@ impl WireCopyChannel {
                 return Ok(None);
             }
             if !state.started {
-                let response = Backend::CopyInResponse(CopyResponse { overall_format: 0, column_formats: Vec::new() });
-                let mut conn = self.io.borrow_mut();
-                conn.send(&response).map_err(wire_to_pg)?;
-                conn.flush().map_err(wire_to_pg)?;
-                state.started = true;
-                state.direction_out = false;
+                return Err(not_started());
             }
         }
         loop {
@@ -149,13 +143,51 @@ impl WireCopyChannel {
         }
         let mut conn = self.io.borrow_mut();
         if !state.started {
-            conn.send(&Backend::CopyOutResponse(CopyResponse { overall_format: 0, column_formats: Vec::new() }))
-                .map_err(wire_to_pg)?;
-            state.started = true;
-            state.direction_out = true;
+            return Err(not_started());
         }
         conn.send(&Backend::CopyData(data.to_vec())).map_err(wire_to_pg)
     }
+}
+
+impl WireCopyChannel {
+    /// `CopyChannel::start`: send CopyInResponse / CopyOutResponse with the real overall format and one
+    /// format code per column (binary = 1 everywhere, text and CSV = 0), then flush so the client can
+    /// start sending data.
+    pub fn start_copy(&mut self, direction: CopyDirection, binary: bool, column_count: usize) -> Result<()> {
+        let outbound = matches!(direction, CopyDirection::To);
+        let response = CopyResponse {
+            overall_format: u8::from(binary),
+            column_formats: vec![i16::from(binary); column_count],
+        };
+        let message = if outbound { Backend::CopyOutResponse(response) } else { Backend::CopyInResponse(response) };
+        {
+            let mut state = self.shared.borrow_mut();
+            state.started = true;
+            state.direction_out = outbound;
+        }
+        let mut conn = self.io.borrow_mut();
+        conn.send(&message).map_err(wire_to_pg)?;
+        conn.flush().map_err(wire_to_pg)
+    }
+}
+
+impl CopyChannel for WireCopyChannel {
+    fn start(&mut self, direction: CopyDirection, binary: bool, column_count: usize) -> Result<()> {
+        self.start_copy(direction, binary, column_count)
+    }
+
+    fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        WireCopyChannel::read_chunk(self)
+    }
+
+    fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        WireCopyChannel::write_chunk(self, data)
+    }
+}
+
+/// The executor sends COPY data only after `start`; reaching the channel earlier is an engine bug.
+fn not_started() -> PgError {
+    PgError::internal("COPY data moved before the COPY response was sent")
 }
 
 fn wire_to_pg(error: WireError) -> PgError {
@@ -167,9 +199,10 @@ fn wire_to_pg(error: WireError) -> PgError {
     }
 }
 
-/// Create the channel, install it into `session` and return the handle. Blocked on the amendment
-/// (module docs): returns `unimplemented` until `pgarbor` re-exports `CopyChannel`.
-#[allow(unused_variables)]
-pub fn install(session: &mut Session, io: &SharedIo) -> Result<CopyHandle> {
-    Err(PgError::unimplemented("WIR-13", "install the COPY channel (copy::install; needs amendment pgarbor-wire-01)"))
+/// Create the channel, install it into `session` and return the handle the wire loop keeps in
+/// `SessionCtx::copy`. Module docs.
+pub fn install(session: &mut Session, io: &SharedIo) -> CopyHandle {
+    let (channel, handle) = WireCopyChannel::new(io.clone());
+    session.set_copy_channel(Some(Box::new(channel)));
+    handle
 }

@@ -233,6 +233,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) => continue,
         };
@@ -362,6 +363,11 @@ fn derive_sequence(s: &Sequence, out: &mut Vec<DepEntry>) {
 
 fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::relation(i.oid);
+    // A partition of a partitioned index goes and stays with its parent index and its table.
+    if i.parent != 0 {
+        push(out, me, ObjectAddress::relation(i.parent), DepType::PartitionPri);
+        push(out, me, ObjectAddress::relation(i.table), DepType::PartitionSec);
+    }
     if let Some(c) = i.constraint {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
         return;
@@ -409,6 +415,10 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
 
 fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::constraint(c.oid);
+    if c.parent != 0 && !c.is_domain_constraint() && c.index != 0 && c.fk.is_none() {
+        push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
+        push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
+    }
     if c.is_domain_constraint() {
         push(out, me, ObjectAddress::type_(c.domain), DepType::Auto);
         if let Some(e) = &c.check {
@@ -503,6 +513,11 @@ fn push_constructors(out: &mut Vec<DepEntry>, of: ObjectAddress, constructors: &
 fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::proc(f.oid);
     push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
+    for e in &f.extensions {
+        // Not `push`: the built-in `plpgsql` extension has a low OID but is not pinned.
+        let referenced = ObjectAddress::new(ObjClass::Extension, *e);
+        out.push(DepEntry { dependent: me, referenced, deptype: DepType::AutoExtension });
+    }
     for a in &f.args {
         push(out, me, type_addr(snapshot, a.type_oid), DepType::Normal);
         if let Some(d) = &a.default {
@@ -618,6 +633,10 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             if c.func != 0 {
                 push(out, me, proc(c.func), DepType::Normal);
             }
+        }
+        ExtObject::EventTrigger(t) => {
+            let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
+            push(out, me, proc(t.func), DepType::Normal);
         }
         ExtObject::Conversion(c) => {
             let me = ObjectAddress::new(ObjClass::Conversion, c.oid);
@@ -853,6 +872,7 @@ mod derive_tests {
                 constraint: Some(CON),
                 options: vec![],
                 persistence: Persistence::Permanent,
+                parent: 0,
             },
         );
         data

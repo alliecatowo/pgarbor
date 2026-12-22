@@ -1,0 +1,103 @@
+//! `pgarbor_table_at(branch, table)`: reading a table of another branch from plain SQL.
+
+mod support;
+
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
+    let error = s.simple_query(sql).expect_err(sql);
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
+}
+
+fn int(v: i32) -> Datum {
+    Datum::Int4(v)
+}
+
+fn setup() -> (Database, Session) {
+    let db = Database::in_memory().expect("database");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TYPE mood AS ENUM ('ok', 'bad')");
+    execute(&mut main, "CREATE TABLE t(id int PRIMARY KEY, m mood)");
+    execute(&mut main, "INSERT INTO t VALUES (1, 'ok'), (2, 'bad')");
+    execute(&mut main, "SELECT pgarbor_create_branch('dev')");
+    (db, main)
+}
+
+#[test]
+fn reads_the_other_branch_with_its_columns() {
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    execute(&mut dev, "DELETE FROM t WHERE id = 2");
+    execute(&mut dev, "ALTER TABLE t ADD COLUMN extra int DEFAULT 7");
+    let got = rows(&mut main, "SELECT id, extra FROM pgarbor_table_at('dev', 't')");
+    assert_eq!(got, vec![vec![int(1), int(7)]]);
+    let joined = rows(&mut main, "SELECT t.id FROM t LEFT JOIN pgarbor_table_at('dev', 'public.t') d USING (id) WHERE d.id IS NULL");
+    assert_eq!(joined, vec![vec![int(2)]]);
+    assert_eq!(rows(&mut main, "SELECT count(m) FROM pgarbor_table_at('dev', 't')"), vec![vec![Datum::Int8(1)]]);
+    // Uncommitted work on the other branch is not visible, and more rows than one batch arrive.
+    execute(&mut dev, "BEGIN");
+    execute(&mut dev, "INSERT INTO t SELECT g, 'ok' FROM generate_series(10, 2500) g");
+    assert_eq!(rows(&mut main, "SELECT count(*) FROM pgarbor_table_at('dev', 't')"), vec![vec![Datum::Int8(1)]]);
+    execute(&mut dev, "COMMIT");
+    assert_eq!(rows(&mut main, "SELECT count(*) FROM pgarbor_table_at('dev', 't')"), vec![vec![Datum::Int8(2492)]]);
+}
+
+#[test]
+fn refusals() {
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    execute(&mut dev, "DROP TABLE t");
+    fails(&mut main, "SELECT * FROM pgarbor_table_at('dev', 't')", "42P01", "relation \"t\" does not exist on branch \"dev\"");
+    fails(
+        &mut main,
+        "SELECT * FROM pgarbor_table_at('main', 't')",
+        "22023",
+        "pgarbor_table_at cannot read the current branch \"main\"",
+    );
+    assert!(main.simple_query("SELECT * FROM pgarbor_table_at('nope', 't')").is_err());
+    assert!(main.simple_query("SELECT * FROM pgarbor_table_at('dev', 't; DROP TABLE t')").is_err());
+    assert!(main.simple_query("SELECT pgarbor_table_at('dev', 't')").is_err());
+}
+
+#[test]
+fn privileges_and_row_security_of_that_branch() {
+    let (db, mut main) = setup();
+    execute(&mut main, "CREATE ROLE reader");
+    execute(&mut main, "SELECT pgarbor_create_branch('guarded')");
+    let mut guarded = session(&db, "guarded");
+    execute(&mut main, "GRANT SELECT ON t TO reader");
+    execute(&mut main, "SET ROLE reader");
+    fails(&mut main, "SELECT * FROM pgarbor_table_at('guarded', 't')", "42501", "permission denied for table t");
+    execute(&mut guarded, "GRANT SELECT ON t TO reader");
+    execute(&mut guarded, "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    execute(&mut guarded, "CREATE POLICY p ON t USING (id = 2)");
+    assert_eq!(rows(&mut main, "SELECT id FROM pgarbor_table_at('guarded', 't')"), vec![vec![int(2)]]);
+}
+
+#[test]
+fn session_settings_reach_the_row_policy() {
+    let (_db, mut main) = setup();
+    execute(&mut main, "CREATE ROLE tenant");
+    execute(&mut main, "GRANT SELECT ON t TO tenant");
+    execute(&mut main, "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    execute(&mut main, "CREATE POLICY p ON t USING (id = current_setting('app.tenant')::int)");
+    execute(&mut main, "SELECT pgarbor_create_branch('copy')");
+    execute(&mut main, "SET ROLE tenant");
+    execute(&mut main, "SET app.tenant = '2'");
+    assert_eq!(rows(&mut main, "SELECT id FROM pgarbor_table_at('copy', 't')"), vec![vec![int(2)]]);
+}
+
+#[test]
+fn a_table_changed_after_planning_is_refused() {
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    execute(&mut main, "PREPARE q AS SELECT * FROM pgarbor_table_at('dev', 't')");
+    execute(&mut main, "CREATE VIEW v AS SELECT id FROM pgarbor_table_at('dev', 't')");
+    assert_eq!(rows(&mut main, "SELECT * FROM v ORDER BY id"), vec![vec![int(1)], vec![int(2)]]);
+    execute(&mut dev, "ALTER TABLE t RENAME COLUMN id TO key");
+    execute(&mut dev, "ALTER TABLE t ADD COLUMN id int DEFAULT 9");
+    assert!(main.simple_query("EXECUTE q").is_err());
+    assert!(main.simple_query("SELECT * FROM v").is_err());
+}

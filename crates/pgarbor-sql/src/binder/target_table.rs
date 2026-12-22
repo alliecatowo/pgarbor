@@ -118,6 +118,7 @@ pub fn open_target_table(
 
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::View if b.storing_definition => {}
         RelKind::View => {
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
@@ -389,7 +390,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-05, SQL-17 and SQL-29"]
     fn plain_default_and_checks_are_bound() {
         use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
         use pgarbor_catalog::model::{Persistence, StoredExpr};

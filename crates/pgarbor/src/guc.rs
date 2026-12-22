@@ -523,9 +523,33 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         self.set_text(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
+    fn session_overrides(&self) -> Vec<(String, String)> {
+        let inner = self.inner.borrow();
+        let own = |name: &str| name == "role" || name.starts_with("transaction_") || name.starts_with("default_transaction_");
+        let changed = inner.slots.iter().filter(|s| {
+            !matches!(s.source, GucSource::Default) && matches!(s.def.context, GucContext::User) && !own(s.def.name)
+        });
+        let mut out: Vec<(String, String)> = changed.map(|s| (s.def.name.to_string(), s.value.clone())).collect();
+        out.extend(inner.placeholders.iter().map(|(name, p)| (name.clone(), p.value.clone())));
+        out
+    }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.setting_rows()
     }
+    fn routine_setting(&self, name: &str, values: &[String]) -> Result<String> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            return Ok(format!("{name}={}", values.join(", ")));
+        }
+        let idx = lookup(inner, name)?;
+        let def = inner.slots[idx].def;
+        let text = guc_value::join_set_values(def, values)?;
+        validate_value(def, &inner.slots[idx].value, &text)?;
+        Ok(format!("{}={text}", def.name))
+    }
+
     fn check_setting(&self, name: &str, value: &str) -> Result<()> {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;

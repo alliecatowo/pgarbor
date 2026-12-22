@@ -125,6 +125,7 @@ pub enum ObjectRef {
     OpFamily { name: ObjectName, method: Ident },
     Cast { source: DataType, target: DataType },
     Conversion(ObjectName),
+    EventTrigger(Ident),
     Collation(ObjectName),
     Extension(Ident),
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
@@ -169,17 +170,6 @@ pub enum ExtStmt {
     CreateCast { source: DataType, target: DataType, method: CastMethodAst, context: u8 },
     DropCast { if_exists: bool, source: DataType, target: DataType, cascade: bool },
 
-    /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
-    CreateLanguage {
-        or_replace: bool,
-        trusted: bool,
-        name: Ident,
-        handler: Option<ObjectName>,
-        inline: Option<ObjectName>,
-        validator: Option<ObjectName>,
-    },
-    AlterLanguage { name: Ident, action: AlterAct },
-    DropLanguages { if_exists: bool, names: Vec<Ident>, cascade: bool },
     CreateConversion { is_default: bool, name: ObjectName, for_encoding: String, to_encoding: String, func: ObjectName },
     AlterConversion { name: ObjectName, action: AlterAct },
     DropConversion { if_exists: bool, names: Vec<ObjectName>, cascade: bool },
@@ -193,6 +183,31 @@ pub enum ExtStmt {
     AlterExtensionSchema { name: Ident, schema: Ident },
     AlterExtensionMember { name: Ident, add: bool, object: ObjectRef },
     DropExtension { if_exists: bool, names: Vec<Ident>, cascade: bool },
+
+    /// `CREATE [OR REPLACE] [TRUSTED] LANGUAGE name HANDLER h [INLINE i] [VALIDATOR v | NO VALIDATOR]`.
+    /// The form without `HANDLER` is [`ExtStmt::CreateExtension`], as in PG's grammar.
+    CreateLanguage {
+        or_replace: bool,
+        trusted: bool,
+        name: Ident,
+        handler: ObjectName,
+        inline: Option<ObjectName>,
+        validator: Option<ObjectName>,
+    },
+    AlterLanguage { name: Ident, action: AlterAct },
+    DropLanguage { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    CreateTransform {
+        or_replace: bool,
+        for_type: DataType,
+        language: Ident,
+        from_sql: Option<FunctionSig>,
+        to_sql: Option<FunctionSig>,
+    },
+    DropTransform { if_exists: bool, for_type: DataType, language: Ident, cascade: bool },
+    CreateEventTrigger { name: Ident, event: Ident, filters: Vec<(Ident, Vec<String>)>, function: ObjectName },
+    /// `enabled` is the new `evtenabled` letter; otherwise `action` is RENAME or OWNER.
+    AlterEventTrigger { name: Ident, enabled: Option<u8>, action: Option<AlterAct> },
+    DropEventTrigger { if_exists: bool, names: Vec<Ident>, cascade: bool },
 
     Comment { object: ObjectRef, text: Option<String> },
 
@@ -232,6 +247,13 @@ pub enum AttributeChange {
     Add { name: Ident, data_type: DataType, collation: Option<ObjectName> },
     Drop { if_exists: bool, name: Ident },
     AlterType { name: Ident, data_type: DataType, collation: Option<ObjectName> },
+}
+
+/// `function_with_argtypes`: a function name with its argument list, `None` when none is written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionSig {
+    pub name: ObjectName,
+    pub args: Option<Vec<OperateFunctionArg>>,
 }
 
 /// ALTER OPERATOR actions.

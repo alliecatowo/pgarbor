@@ -49,7 +49,7 @@
 //! constraint-owned? PG allows renaming a constraint index and ALSO renames the constraint
 //! (`index_rename` -> `RenameConstraintById` when `indisunique`... the constraint is renamed too).
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
-use super::common::{system_column_attnum, SYSTEM_COLUMNS};
+use super::common::system_column_attnum;
 use super::spec::*;
 use crate::builtin;
 use crate::env::CatalogEnv;
@@ -98,9 +98,13 @@ impl<'a> CatalogTxn<'a> {
         let rel = relation_of(&env, spec.table)?;
         match rel.kind {
             RelKind::Table | RelKind::MatView => {}
-            RelKind::PartitionedTable => {
-                return Err(PgError::unimplemented("CAT-13", "CREATE INDEX on a partitioned table"));
+            RelKind::PartitionedTable if spec.concurrently => {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot create index on partitioned table \"{}\" concurrently", rel.name),
+                ));
             }
+            RelKind::PartitionedTable => {}
             other => {
                 return Err(errors::operation_not_supported_for(
                     &format!("cannot create index on relation \"{}\"", rel.name),
@@ -138,8 +142,12 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
-        self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
         self.record_created(ObjectAddress::relation(oid));
+        if rel.kind == RelKind::PartitionedTable {
+            self.propagate_index(oid)?;
+        } else {
+            self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
+        }
         Ok(Some(oid))
     }
 
@@ -227,39 +235,6 @@ impl<'a> CatalogTxn<'a> {
         Ok(index_am::default_opclass(&env, type_oid, IndexMethod::Btree))
     }
 
-    /// Re-derive the `IndexKey` list entry for plain column `attnum` of `table` (type, collation,
-    /// default opclass, name = column name).
-    pub(crate) fn plain_index_key(&mut self, table: Oid, attnum: i16) -> Result<IndexKey> {
-        let env = self.env()?;
-        let rel = relation_of(&env, table)?;
-        let (name, type_id, collation) = if attnum < 0 {
-            let name = SYSTEM_COLUMNS
-                .iter()
-                .find(|(_, a)| *a == attnum)
-                .map(|(n, _)| (*n).to_string())
-                .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum}")))?;
-            let ty = TypeId::of(system_column_type_oid(&name));
-            (name, ty, 0)
-        } else {
-            let c = rel
-                .column(attnum)
-                .filter(|c| c.is_visible())
-                .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {table}")))?;
-            (c.name.clone(), c.type_id, c.collation)
-        };
-        let opclass = opclass_for(&env, type_id, IndexMethod::Btree)?;
-        Ok(IndexKey {
-            column: Some(attnum),
-            expr: None,
-            name,
-            type_id,
-            collation,
-            opclass,
-            descending: false,
-            nulls_first: false,
-        })
-    }
-
     /// Writes the `Index` object (`pg_class` relkind 'i' + `pg_index`) and returns its OID.
     #[allow(clippy::too_many_arguments)]
     fn write_index(
@@ -296,6 +271,7 @@ impl<'a> CatalogTxn<'a> {
             constraint,
             options,
             persistence: rel.persistence,
+            parent: 0,
         };
         self.put(CatalogObject::Index(index))?;
         Ok(oid)

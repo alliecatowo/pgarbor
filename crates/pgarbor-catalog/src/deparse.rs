@@ -942,7 +942,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
 
     match (&f.sql_body, f.language == builtin::LANG_SQL) {
-        (Some(b), true) => buf.push_str(&b.sql),
+        (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
         _ => {
             buf.push_str("AS ");
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
@@ -959,7 +959,101 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     Ok(Some(buf))
 }
 
+/// A stored SQL-standard routine body with parameter names put back: the body keeps parameter `n` as `$n`
+/// where PostgreSQL prints the bare name and `$0n` where it prints `routine.name`, so renaming the routine
+/// does not touch it. A parameter without a name stays `$n`.
+pub fn routine_body_display(f: &Function, sql: &str) -> Result<String> {
+    let params: Vec<&str> = f
+        .args
+        .iter()
+        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+        .map(|a| a.name.as_str())
+        .collect();
+    restore_param_names(&f.name, &params, sql)
+}
+
+fn restore_param_names(routine: &str, params: &[&str], sql: &str) -> Result<String> {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    // Inside a literal or quoted identifier: the quote, and whether backslash escapes (E'...').
+    let mut quoted: Option<(char, bool)> = None;
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        if let Some((quote, escapes)) = quoted {
+            out.push(c);
+            if escapes && c == '\\' {
+                out.extend(chars.next());
+            } else if c == quote {
+                // A doubled quote reopens the string at once.
+                quoted = None;
+                if chars.peek() == Some(&quote) {
+                    out.extend(chars.next());
+                    quoted = Some((quote, escapes));
+                }
+            }
+        } else if c == '\'' || c == '"' {
+            quoted = Some((c, c == '\'' && previous == 'E'));
+            out.push(c);
+        } else if c == '$' && !(previous.is_alphanumeric() || previous == '_') {
+            let mut digits = String::new();
+            while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                digits.push(d);
+            }
+            let name = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| params.get(i));
+            match name {
+                Some(name) if !name.is_empty() => {
+                    if digits.starts_with('0') {
+                        out.push_str(&quote_identifier(routine)?);
+                        out.push('.');
+                    }
+                    out.push_str(&quote_identifier(name)?);
+                }
+                _ => {
+                    out.push('$');
+                    out.push_str(digits.trim_start_matches('0'));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+        previous = c;
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- misc
+
+/// PG `pg_get_triggerdef_worker`. The binder only creates `BEFORE ... FOR EACH ROW EXECUTE FUNCTION f()`
+/// triggers with no arguments, so that is the one shape rendered here. Events are listed in PostgreSQL's
+/// fixed order (INSERT, DELETE, UPDATE). `pretty` has no effect on this text, as in PostgreSQL.
+pub fn triggerdef(env: &CatalogEnv, trigger: Oid) -> Result<Option<String>> {
+    let snap = env.snapshot();
+    let Some(t) = snap.data().triggers.get(&trigger) else { return Ok(None) };
+    let (ns, func_name) = if let Some(f) = snap.function(t.function) {
+        (f.namespace, f.name.clone())
+    } else if let Some(p) = builtin_proc(t.function) {
+        (p.namespace, p.name.to_string())
+    } else {
+        return Err(errors::cache_lookup_failed("function", t.function));
+    };
+    let func = if env.function_is_visible(t.function)? {
+        quote_identifier(&func_name)?
+    } else {
+        quote_qualified(&namespace_name(env, ns)?, &func_name)?
+    };
+    use crate::model::object::TriggerEvent;
+    let events: Vec<&str> = [(TriggerEvent::Insert, "INSERT"), (TriggerEvent::Delete, "DELETE"), (TriggerEvent::Update, "UPDATE")]
+        .into_iter()
+        .filter(|(event, _)| t.events.contains(event))
+        .map(|(_, word)| word)
+        .collect();
+    Ok(Some(format!(
+        "CREATE TRIGGER {} BEFORE {} ON {} FOR EACH ROW EXECUTE FUNCTION {func}()",
+        quote_identifier(&t.name)?,
+        events.join(" OR "),
+        env.qualified_class_name(t.relation)?
+    )))
+}
 
 /// `pg_get_serial_sequence`: the sequence owned by `table.column`.
 // CONTRACT
@@ -986,6 +1080,13 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_body_parameter_names() -> Result<()> {
+        let shown = restore_param_names("fn", &["a", ""], "SELECT $1, $01, $2, '$1''$1', E'\\'$1', \"$1\"")?;
+        assert_eq!(shown, "SELECT a, fn.a, $2, '$1''$1', E'\\'$1', \"$1\"");
+        Ok(())
+    }
 
     #[test]
     fn function_detection() {
@@ -1065,6 +1166,7 @@ mod tests {
             rows: 0.0,
             body: "select a".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
@@ -1088,6 +1190,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".into(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),
@@ -1106,5 +1209,84 @@ mod tests {
         assert_eq!(function_result(&env, 50001).unwrap().as_deref(), Some("integer"));
         assert_eq!(function_arguments(&env, 50001).unwrap().as_deref(), Some("a integer"));
         assert_eq!(functiondef(&env, 99999999).unwrap(), None);
+    }
+
+    #[test]
+    fn triggerdef_orders_events_and_qualifies_names_like_postgres() {
+        use crate::model::object::{Trigger, TriggerEvent};
+        let mut data = crate::data::CatalogData::default();
+        data.insert(CatalogObject::Namespace(Namespace { oid: 2200, name: "public".into(), owner: 6171, acl: None }));
+        data.insert(CatalogObject::Namespace(Namespace { oid: 50000, name: "zz_cat".into(), owner: 10, acl: None }));
+        // Table `zz_cat.t` is outside the search path, so its name is qualified; trigger function `public.f`.
+        data.insert(CatalogObject::Relation(relation_fixture(50010, "t", 50000)));
+        data.insert(CatalogObject::Function(trigger_fn_fixture(50020)));
+        data.insert(CatalogObject::Trigger(Trigger {
+            oid: 50030,
+            relation: 50010,
+            function: 50020,
+            name: "Tg 2".into(),
+            events: vec![TriggerEvent::Update, TriggerEvent::Insert],
+        }));
+        let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
+        let env = CatalogEnv::with_default_path(snap);
+        assert_eq!(
+            triggerdef(&env, 50030).unwrap().as_deref(),
+            Some("CREATE TRIGGER \"Tg 2\" BEFORE INSERT OR UPDATE ON zz_cat.t FOR EACH ROW EXECUTE FUNCTION f()")
+        );
+        assert_eq!(triggerdef(&env, 99999999).unwrap(), None);
+    }
+
+    fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
+        Relation {
+            oid,
+            name: name.into(),
+            namespace,
+            kind: RelKind::Table,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            columns: Vec::new(),
+            rowtype: oid + 1,
+            array_type: 0,
+            array_type_name: None,
+            options: vec![],
+            acl: None,
+            replica_identity: ReplicaIdentity::Default,
+            of_type: None,
+            row_security: false,
+            force_row_security: false,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            view: None,
+            partition_key: None,
+            partition_of: None,
+            inherits: vec![],
+        }
+    }
+
+    fn trigger_fn_fixture(oid: Oid) -> Function {
+        Function {
+            oid,
+            name: "f".into(),
+            namespace: 2200,
+            owner: 10,
+            kind: FuncKind::Function,
+            language: builtin::LANG_SQL,
+            args: Vec::new(),
+            ret: pgarbor_types::oids::TRIGGER,
+            retset: false,
+            volatility: FuncVolatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel: b'u',
+            cost: 100.0,
+            rows: 0.0,
+            body: "begin return new; end".into(),
+            sql_body: None,
+            config: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+            extensions: Vec::new(),
+        }
     }
 }

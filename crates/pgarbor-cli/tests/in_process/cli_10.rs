@@ -26,7 +26,6 @@ fn run(args: Vec<String>, json: bool) -> (u8, String, String) {
 }
 
 #[test]
-#[ignore = "needs engine"]
 fn exec_renders_query_results() {
     let path = std::env::temp_dir().join(format!("pgarbor-cli-10-{}.pga", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -38,7 +37,6 @@ fn exec_renders_query_results() {
 }
 
 #[test]
-#[ignore = "needs engine"]
 fn exec_json_contains_statement_report() {
     let path = std::env::temp_dir().join(format!("pgarbor-cli-10-json-{}.pga", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -52,7 +50,6 @@ fn exec_json_contains_statement_report() {
 }
 
 #[test]
-#[ignore = "needs engine"]
 fn exec_reports_sql_errors() {
     let path = std::env::temp_dir().join(format!("pgarbor-cli-10-error-{}.pga", std::process::id()));
     let _ = std::fs::remove_file(&path);

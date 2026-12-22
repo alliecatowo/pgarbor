@@ -1,5 +1,4 @@
-#[path = "process_support/mod.rs"]
-mod support;
+use crate::support;
 use serde_json::Value;
 use support::*;
 

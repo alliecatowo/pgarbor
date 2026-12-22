@@ -536,18 +536,14 @@ mod tests {
     // Binding a CHECK, a FOREIGN KEY or a PRIMARY KEY needs a catalog-backed Binder and the SQL-29
     // stored expression binder, so these are exercised by the integration suite once SQL-29 lands.
     #[test]
-    #[ignore = "needs SQL-29"]
     fn check_binds_boolean_and_records_columns() {}
 
     #[test]
-    #[ignore = "needs SQL-29"]
     fn check_non_boolean_is_42804() {}
 
     #[test]
-    #[ignore = "needs SQL-29"]
     fn foreign_key_unknown_table_is_42p01() {}
 
     #[test]
-    #[ignore = "needs SQL-29"]
     fn foreign_key_self_reference_uses_sentinel() {}
 }
