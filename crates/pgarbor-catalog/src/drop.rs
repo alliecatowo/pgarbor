@@ -573,6 +573,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::EventTrigger
                 | ObjClass::Statistic
                 | ObjClass::TsDictionary
                 | ObjClass::OpClass
@@ -585,9 +586,12 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::EventTrigger => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
+                    self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;
+                    self.forget_extension_member(a)?;
                     true
                 }
-                ObjClass::AccessMethod | ObjClass::Tablespace | ObjClass::Policy => {
+                ObjClass::AccessMethod => self.drop_ext_object(a)?,
+                ObjClass::Tablespace | ObjClass::Policy => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };
@@ -992,6 +996,10 @@ mod tests {
                 pf_eq_ops: vec![96],
                 pp_eq_ops: vec![96],
                 ff_eq_ops: vec![96],
+                check_triggers: TriggerEnabled::Origin,
+                action_triggers: TriggerEnabled::Origin,
+                partition_check_triggers: Default::default(),
+                partition_action_triggers: Default::default(),
             });
             t.put(CatalogObject::Relation(parent))?;
             t.put(CatalogObject::Relation(rel(T2, "child", RelKind::Table, 1)))?;

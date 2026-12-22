@@ -3,6 +3,7 @@
 mod support;
 
 use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
 fn setup(fk_options: &str) -> (Database, Session) {
@@ -65,4 +66,21 @@ fn catching_an_error_keeps_the_calling_statements_checks() {
     execute(&mut s, "CREATE TRIGGER g BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION guard()");
     assert_eq!(sqlstate(&mut s, "INSERT INTO c VALUES (1), (2)"), "23503");
     assert_eq!(count(&mut s, "c"), 0);
+}
+
+#[test]
+fn referential_actions_recompute_stored_generated_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE k (id int4 PRIMARY KEY)");
+    execute(s, "CREATE TABLE t (r int4 REFERENCES k ON UPDATE CASCADE ON DELETE SET NULL, g int4 GENERATED ALWAYS AS (r * 10) STORED UNIQUE)");
+    execute(s, "INSERT INTO k VALUES (1)");
+    execute(s, "INSERT INTO t VALUES (1)");
+    execute(s, "UPDATE k SET id = 2");
+    assert_eq!(rows(s, "SELECT r, g FROM t"), [[Datum::Int4(2), Datum::Int4(20)]]);
+    execute(s, "SET enable_seqscan = off");
+    assert_eq!(rows(s, "SELECT r FROM t WHERE g = 20"), [[Datum::Int4(2)]]);
+    execute(s, "DELETE FROM k");
+    assert_eq!(rows(s, "SELECT r, g FROM t"), [[Datum::Null, Datum::Null]]);
 }

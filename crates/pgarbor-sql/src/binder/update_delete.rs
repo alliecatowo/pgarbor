@@ -201,7 +201,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
+        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)) {
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
     } else {
@@ -229,7 +229,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
+        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)) {
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
     } else {
@@ -364,6 +364,8 @@ pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt
     if !has_indirection {
         return match target.live_columns().find(|c| c.name == col) {
             Some(c) => Ok(SetCol::from_target(c)),
+            // A system column is a real attribute of the relation, so PG reports it as unassignable
+            // (`transformAssignedExpr`) rather than as a missing column.
             None if pgarbor_catalog::ddl::common::is_system_column_name(&col) => Err(diag::with_position(
                 PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot assign to system column \"{col}\"")),
                 pos,
@@ -449,11 +451,7 @@ fn bind_multi_source(b: &mut Binder, a: &Assignment, cols: &[SetCol]) -> Result<
 
 /// `ROW(e1, e2, ..)` arguments when `f` is the unquoted function `row`.
 fn row_function_args(f: &Function) -> Option<Vec<&Expr>> {
-    let is_row = match f.name.0.as_slice() {
-        [ObjectNamePart::Identifier(id)] => id.quote_style.is_none() && id.value.eq_ignore_ascii_case("row"),
-        _ => false,
-    };
-    if !is_row {
+    if !super::expr_func::is_row_keyword(f) {
         return None;
     }
     match &f.args {
@@ -514,6 +512,7 @@ fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<
             kind: SubLinkKind::Row,
             test: None,
             ops: Vec::new(),
+            eq_ops: Vec::new(),
             subquery: Box::new(bq),
         })),
         TypeId::of(oids::RECORD),

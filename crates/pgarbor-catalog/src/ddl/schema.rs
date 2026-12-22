@@ -267,8 +267,11 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_database_config(&mut self, name: &str, guc: &str, value: Option<&str>) -> Result<()> {
         let oid = self.database_config_target(name, "ALTER DATABASE SET")?;
+        let current = self.current_user();
+        let superuser = self.snapshot()?.role(current).is_some_and(|r| r.superuser);
         self.update_database(oid, |d| {
             apply_guc(&mut d.config, guc, value);
+            apply_guc(&mut d.superuser_config, guc, if superuser { value } else { None });
             Ok(())
         })
     }
@@ -279,7 +282,9 @@ impl<'a> CatalogTxn<'a> {
         let oid = self.database_config_target(name, "ALTER DATABASE RESET ALL")?;
         let superuser = self.snapshot()?.role(self.current_user()).is_some_and(|r| r.superuser);
         self.update_database(oid, |d| {
-            d.config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc)));
+            let kept = |e: &String| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc));
+            d.config.retain(kept);
+            d.superuser_config.retain(kept);
             Ok(())
         })
     }

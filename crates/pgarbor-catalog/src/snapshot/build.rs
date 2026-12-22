@@ -154,6 +154,7 @@ impl CatalogSnapshot {
                     password: None,
                     valid_until: None,
                     config: Vec::new(),
+                    superuser_config: Vec::new(),
                 },
             );
         }
@@ -183,6 +184,7 @@ impl CatalogSnapshot {
                     locale: d.locale.map(|s| s.to_string()),
                     acl,
                     config: Vec::new(),
+                    superuser_config: Vec::new(),
                 },
             );
         }
@@ -240,6 +242,12 @@ impl CatalogSnapshot {
             if let Some(fk) = &c.fk {
                 idx.fks_referencing.entry(fk.ref_table).or_default().push(c.oid);
             }
+        }
+        for t in data.triggers.values() {
+            idx.triggers_by_table.entry(t.relation).or_default().push(t.oid);
+        }
+        for list in idx.triggers_by_table.values_mut() {
+            list.sort_by(|a, b| data.triggers[a].name.cmp(&data.triggers[b].name));
         }
         for s in data.sequences.values() {
             if let Some(owner) = s.owned_by {
@@ -301,6 +309,11 @@ impl CatalogSnapshot {
         for f in data.functions.values() {
             if !idx.namespaces.contains_key(&f.namespace) {
                 return Err(corrupt("function", f.oid, "namespace", f.namespace));
+            }
+        }
+        for t in data.triggers.values() {
+            if !data.relations.contains_key(&t.relation) {
+                return Err(corrupt("trigger", t.oid, "table", t.relation));
             }
         }
         for c in data.constraints.values() {
@@ -445,7 +458,7 @@ fn read_role_name(s: &str, stop: Option<char>) -> Option<(String, &str)> {
     }
 }
 
-fn parse_acl_item(item: &str, whole: &str, role_oid: &dyn Fn(&str) -> Option<Oid>) -> Result<AclItem> {
+pub(crate) fn parse_acl_item(item: &str, whole: &str, role_oid: &dyn Fn(&str) -> Option<Oid>) -> Result<AclItem> {
     let lookup = |name: &str| -> Result<Oid> {
         role_oid(name)
             .ok_or_else(|| PgError::new(SqlState::INTERNAL_ERROR, format!("unknown role \"{name}\" in builtin acl")))

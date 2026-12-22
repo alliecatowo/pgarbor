@@ -470,7 +470,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 if skip {
                     continue;
                 }
-                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
+                targets.push(DropTarget { schema: r.name.schema, name: r.name.name, special_role: false, args: Some(types), all_args_lookup: false, arg_spellings: Some(spellings) });
             }
             for n in notices {
                 b.notice(n);
@@ -596,6 +596,15 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 v.push(qname(b, n)?);
             }
             Ok(ext(ExtDdl::DropConversions { if_exists: *if_exists, names: v, cascade: *cascade }))
+        }
+        ExtStmt::DropAccessMethod { if_exists, names, cascade } => {
+            let names = names.iter().map(|name| b.ident(name)).collect();
+            Ok(ext(ExtDdl::DropAccessMethod { if_exists: *if_exists, names, cascade: *cascade }))
+        }
+        ExtStmt::CreateAccessMethod { name, index, handler } => {
+            let name = b.ident(name);
+            let handler = qname(b, handler)?;
+            Ok(ext(ExtDdl::CreateAccessMethod { name, index: *index, handler }))
         }
         ExtStmt::CreateCollation { if_not_exists, name, from, defs } => {
             let name = qname(b, name)?;

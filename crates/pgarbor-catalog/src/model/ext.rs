@@ -269,6 +269,17 @@ pub struct Transform {
     pub to_sql: Oid,
 }
 
+/// A user-defined access method (`CREATE ACCESS METHOD`). PostgreSQL keeps no owner for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccessMethod {
+    pub oid: Oid,
+    pub name: String,
+    /// true for an index access method (`TYPE INDEX`), false for a table one (`TYPE TABLE`).
+    pub index: bool,
+    /// `pg_proc` OID of the handler function.
+    pub handler: Oid,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -288,6 +299,8 @@ pub enum ExtObject {
     Transform(Transform),
     // Appended last: the persisted encoding numbers the variants.
     EventTrigger(EventTrigger),
+    // Appended after EventTrigger (persisted encoding).
+    AccessMethod(AccessMethod),
 }
 
 impl ExtObject {
@@ -303,11 +316,12 @@ impl ExtObject {
             ExtObject::Collation(c) => c.oid,
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
+            ExtObject::EventTrigger(t) => t.oid,
             ExtObject::Statistic(s) => s.oid,
             ExtObject::TsDict(d) => d.oid,
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
-            ExtObject::EventTrigger(t) => t.oid,
+            ExtObject::AccessMethod(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

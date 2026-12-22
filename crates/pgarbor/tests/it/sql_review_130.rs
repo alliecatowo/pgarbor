@@ -138,3 +138,220 @@ fn explain_shows_the_subplan_of_a_sampling_argument() {
     let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t TABLESAMPLE bernoulli((SELECT 50))");
     assert!(plan.iter().flatten().any(|d| matches!(d, Datum::Text(t) if t.contains("InitPlan 1"))), "{plan:?}");
 }
+
+#[test]
+fn recursive_alter_column_type_retains_child_defaults() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int DEFAULT 1);
+        CREATE TABLE c(a int DEFAULT 2) INHERITS (p);
+        CREATE TABLE d() INHERITS (p);
+        ALTER TABLE d ALTER COLUMN a DROP DEFAULT;
+        ALTER TABLE p ALTER COLUMN a TYPE bigint");
+    execute(&mut s, "INSERT INTO p DEFAULT VALUES; INSERT INTO c DEFAULT VALUES; INSERT INTO d DEFAULT VALUES");
+    assert_eq!(rows(&mut s, "SELECT a FROM p ORDER BY a NULLS LAST"),
+        vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)], vec![Datum::Null]]);
+}
+
+#[test]
+fn validated_check_cannot_merge_with_child_not_valid_check() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
+        INSERT INTO c VALUES (-1); ALTER TABLE c ADD CONSTRAINT chk CHECK(a>0) NOT VALID");
+    fails(&mut s, "ALTER TABLE p ADD CONSTRAINT chk CHECK(a>0)", "42P17",
+        "constraint \"chk\" conflicts with NOT VALID constraint on relation \"c\"");
+}
+
+#[test]
+fn routed_insert_generates_tableoid_of_storage_partition() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int, generated oid GENERATED ALWAYS AS (tableoid) STORED) PARTITION BY RANGE(a);
+        CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    execute(&mut s, "INSERT INTO p(a) VALUES (1),(11)");
+    assert_eq!(rows(&mut s, "SELECT generated = tableoid FROM p ORDER BY a"),
+        vec![vec![Datum::Bool(true)], vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn inherited_generation_dependencies_refer_to_immediate_storage_relation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p); CREATE TABLE g() INHERITS (c);
+        ALTER TABLE p ADD COLUMN gen int GENERATED ALWAYS AS (a+1) STORED");
+    assert_eq!(rows(&mut s, "SELECT ad.adrelid = d.refobjid FROM pg_depend d JOIN pg_attrdef ad ON d.objid=ad.oid
+        WHERE d.classid='pg_attrdef'::regclass AND d.refclassid='pg_class'::regclass AND d.refobjsubid=1
+        AND ad.adrelid IN ('p'::regclass,'c'::regclass,'g'::regclass)"),
+        vec![vec![Datum::Bool(true)],vec![Datum::Bool(true)],vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn recursive_alter_rejects_pending_child_trigger_events() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
+        CREATE TABLE referenced(id int PRIMARY KEY);
+        ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES referenced(id) DEFERRABLE INITIALLY DEFERRED");
+    execute(&mut s, "BEGIN; INSERT INTO c VALUES (1)");
+    fails(&mut s, "ALTER TABLE p ALTER COLUMN a TYPE bigint", "55006",
+        "cannot ALTER TABLE \"c\" because it has pending trigger events");
+    execute(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn drop_role_checks_permission_before_special_specifiers_or_name_lookup() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE caller; CREATE ROLE existing; SET ROLE caller");
+    for name in ["existing", "missing"] {
+        let sql = format!("DROP ROLE {name}, CURRENT_USER");
+        fails(&mut s, &sql, "42501", "permission denied to drop role");
+    }
+    execute(&mut s, "RESET ROLE");
+    fails(&mut s, "DROP ROLE missing, CURRENT_USER", "42704", "role \"missing\" does not exist");
+    fails(&mut s, "DROP ROLE existing, CURRENT_USER", "22023", "cannot use special role specifier in DROP ROLE");
+}
+
+#[test]
+fn routine_replacement_hint_quotes_schema_and_name() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA private; CREATE FUNCTION private.\"has space\"(int, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    let error = s.simple_query("CREATE OR REPLACE FUNCTION private.\"has space\"(int,text) RETURNS text LANGUAGE sql AS 'SELECT ''x'''").expect_err("return type");
+    assert_eq!(error.hint.as_deref(), Some("Use DROP FUNCTION private.\"has space\"(integer,text) first."));
+}
+
+#[test]
+fn drop_access_method_list_requires_superuser() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ACCESS METHOD am1 TYPE TABLE HANDLER heap_tableam_handler;
+        CREATE ACCESS METHOD am2 TYPE TABLE HANDLER heap_tableam_handler;
+        CREATE ROLE caller; SET ROLE caller");
+    fails(&mut s, "DROP ACCESS METHOD am1", "42501", "must be superuser");
+    execute(&mut s, "RESET ROLE; DROP ACCESS METHOD am1, am2");
+    assert_eq!(rows(&mut s, "SELECT amname FROM pg_am WHERE amname IN ('am1','am2')"), Vec::<Vec<Datum>>::new());
+}
+
+#[test]
+fn aclexplode_rejects_null_elements() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    fails(&mut s, "SELECT aclexplode(ARRAY[NULL::aclitem])", "22004", "ACL arrays must not contain null values");
+    assert_eq!(rows(&mut s, "SELECT aclexplode(NULL::aclitem[])"), Vec::<Vec<Datum>>::new());
+}
+
+#[test]
+fn qualified_whole_row_preserves_visible_relation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int); INSERT INTO t VALUES (NULL),(1)");
+    assert_eq!(rows(&mut s, "SELECT (public.t.*) IS NULL FROM public.t ORDER BY a NULLS FIRST"),
+        vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]]);
+    assert!(s.simple_query("SELECT (public.t.*) IS NULL FROM public.t AS alias").is_err());
+}
+
+#[test]
+fn aclexplode_requires_one_dimensional_acl_array() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    fails(&mut s, "SELECT aclexplode(ARRAY[ARRAY['postgres=r/postgres'::aclitem]])", "22023",
+        "ACL arrays must be one-dimensional");
+    assert!(rows(&mut s, "SELECT aclexplode(ARRAY[]::aclitem[])").is_empty());
+}
+
+#[test]
+fn parenthesized_role_name_is_not_an_unrelated_range_alias() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let err = s.simple_query("SELECT (CURRENT_ROLE).a FROM (VALUES (1)) AS \"current_role\"(a)").expect_err("scalar role name");
+    assert_eq!(err.sqlstate.code(), "42809");
+}
+
+#[test]
+fn unicode_role_names_are_accepted_in_set() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE readers; SET ROLE U&'read\\0065rs'");
+    assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
+    execute(&mut s, "RESET ROLE; SET SESSION AUTHORIZATION U&'read\\0065rs'");
+    assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
+}
+
+/// An `aclitem` holds role OIDs: a saved value follows a rename, not a reused name.
+#[test]
+fn saved_aclitem_keeps_role_oids() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let text = |v: &str| vec![vec![Datum::text(v)]];
+    execute(&mut s, "CREATE ROLE \"old role\"; CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; \
+        GRANT EXECUTE ON FUNCTION f() TO \"old role\"");
+    execute(&mut s, "CREATE TABLE saved AS SELECT proacl a FROM pg_proc WHERE proname = 'f'");
+    execute(&mut s, "CREATE TABLE typed (a aclitem); INSERT INTO typed VALUES ('\"old role\"=r/postgres')");
+    execute(&mut s, "ALTER ROLE \"old role\" RENAME TO renamed; CREATE ROLE \"old role\"");
+    assert_eq!(rows(&mut s, "SELECT a::text FROM saved"), text("{=X/postgres,postgres=X/postgres,renamed=X/postgres}"));
+    assert_eq!(rows(&mut s, "SELECT a::text FROM typed"), text("renamed=r/postgres"));
+    assert_eq!(
+        rows(&mut s, "SELECT array_to_string(a, ' '), concat(a[3]) FROM saved"),
+        vec![vec![Datum::text("=X/postgres postgres=X/postgres renamed=X/postgres"), Datum::text("renamed=X/postgres")]]
+    );
+    let written = "renamed=r/postgres";
+    assert_eq!(
+        rows(&mut s, "SELECT format('%s', a), quote_literal(a), concat_ws(',', a), row(a)::text FROM typed"),
+        vec![vec![
+            Datum::text(written),
+            Datum::text(&format!("'{written}'")),
+            Datum::text(written),
+            Datum::text(&format!("({written})")),
+        ]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT grantee::regrole::text FROM typed, aclexplode(ARRAY[a])"),
+        text("renamed")
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT grantee = 'renamed'::regrole FROM saved, aclexplode(a) WHERE grantee <> 0 AND grantee <> 10"),
+        vec![vec![Datum::Bool(true)]]
+    );
+    execute(&mut s, "DROP FUNCTION f(); DROP ROLE renamed");
+    let dropped = rows(&mut s, "SELECT grantee::text FROM typed, aclexplode(ARRAY[a])");
+    let Datum::Text(oid) = &dropped[0][0] else { panic!("grantee text: {dropped:?}") };
+    assert_eq!(rows(&mut s, "SELECT a::text FROM typed"), text(&format!("{oid}=r/postgres")));
+}
+
+/// An anonymous record has no field types: text that looks like an `aclitem` is written as it is.
+#[test]
+fn anonymous_record_keeps_text_that_looks_like_an_aclitem() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT row(E'x=r/\\x0110'::text)::text, row('=r/postgres'::aclitem)::text"),
+        vec![vec![Datum::text("(x=r/\u{1}10)"), Datum::text("(=r/postgres)")]]
+    );
+}
+
+/// The byte that marks a role OID inside an `aclitem` value cannot be written in SQL text.
+#[test]
+fn sql_text_cannot_hold_a_nul_byte() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in ["SELECT E'a\\x00'", "SELECT E'\\000'", "SELECT U&'\\0000'", "SELECT chr(0)", "SELECT convert_from('\\x00', 'UTF8')"] {
+        s.simple_query(sql).expect_err(sql);
+    }
+}
+
+/// SQL names the roles of an `aclitem`; the OID form that branch apply reads is not SQL input.
+#[test]
+fn sql_cannot_write_an_aclitem_role_oid() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for (input, message) in [
+        ("=r/\\x0110", "a name must follow the \"/\" sign"),
+        ("postgres=r/\\x0110", "a name must follow the \"/\" sign"),
+        ("\\x0110=r/postgres", "unrecognized key word: \"\""),
+    ] {
+        fails(&mut s, &format!("SELECT E'{input}'::aclitem"), "22P02", message);
+    }
+}

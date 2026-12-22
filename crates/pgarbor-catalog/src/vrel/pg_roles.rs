@@ -261,7 +261,7 @@ impl VirtualRelation for PgDatabase {
                 .set("datlocale", d::opt_text(db.locale.as_deref()))
                 .set("daticurules", d::opt_text(icu_rules))
                 .set("datcollversion", d::opt_text(coll_version))
-                .set("datacl", d::acl_array(db.acl.as_ref(), snap));
+                .set("datacl", d::acl_array(db.acl.as_ref()));
             rows.push(b.finish()?);
         }
         Ok(rows)

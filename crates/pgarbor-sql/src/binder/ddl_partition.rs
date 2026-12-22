@@ -21,7 +21,7 @@ use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{io, oids, Datum, IoCtx, TypeEnv, TypeId};
 use sqlparser::ast::{
-    CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, OnCommit,
+    CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, OnCommit,
     PartitionBoundValue,
 };
 
@@ -584,7 +584,6 @@ fn range_values(b: &mut Binder, vals: &[PartitionBoundValue], types: &[TypeId], 
 
 /// Byte offset just after the `PARTITION OF` parent name (start of the bound scan).
 pub(super) fn after_parent_name(b: &Binder, name: &ObjectName) -> Option<usize> {
-    use sqlparser::ast::ObjectNamePart;
     match name.0.last() {
         Some(ObjectNamePart::Identifier(id)) => b.src.byte_offset(id.span.end),
         _ => None,
@@ -654,6 +653,9 @@ fn bound_positions(src: &crate::source::SourceMap, start: usize) -> BoundPositio
     // PartitionBoundSpec.location: the word after `FOR VALUES`, or `DEFAULT`.
     let spec = if toks[k].0 == "FOR" { toks.get(k + 2).unwrap_or(&toks[k]) } else { &toks[k] };
     out.spec = pos(spec.1);
+    if toks[k].0 == "FOR" && toks.get(k + 1).is_some_and(|t| t.0 == "VALUES") {
+        out.bound_keyword = toks.get(k + 2).and_then(|t| pos(t.1));
+    }
     // Items of the parenthesized list starting at token index `open`.
     let items = |open: usize| -> Vec<Option<u32>> {
         let mut v = Vec::new();

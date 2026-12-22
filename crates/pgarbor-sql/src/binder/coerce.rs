@@ -40,7 +40,7 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::io;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{base_type_and_typmod, contains_domain, is_polymorphic};
-use pgarbor_types::resolve::coerce::{select_common_type, select_common_typmod, verify_common_type};
+use pgarbor_types::resolve::coerce::{select_common_type_at, select_common_typmod, verify_common_type};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use super::context::{Binder, BoundArg};
@@ -70,6 +70,15 @@ pub fn try_coerce(
     }
     if arg.is_unknown() {
         return coerce_unknown(b, arg, target, cctx, form);
+    }
+    // PG `coerce_type`: a composite value (or a domain over one) already is a `record`; the node is
+    // returned as it is, keeping the descriptor that functions such as `record_eq` read.
+    if target.oid == oids::RECORD {
+        let env: &dyn TypeEnv = b.env;
+        let base = if is_domain(env, arg.ty().oid) { domain_base(env, arg.ty()) } else { arg.ty() };
+        if env.type_info(base.oid).is_some_and(|t| t.typtype == b'c') {
+            return Ok(Some(arg.expr.clone()));
+        }
     }
     check_row_arity(b, arg, target)?;
     if arg.ty().oid == oids::RECORD {
@@ -193,18 +202,24 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    let common = select_common_type_at(env, &oids_in, context)
+        .map_err(|(at, e)| diag::with_position(e, args.get(at).and_then(|a| a.pos)))?;
     let typmod = select_common_typmod(&types_in, common)?;
-    verify_common_type(env, &oids_in, common, context)?;
+    for arg in &args {
+        verify_common_type(env, &[arg.ty().oid], common, context).map_err(|e| diag::with_position(e, arg.pos))?;
+    }
     let target = TypeId::new(common, typmod);
     let mut out = Vec::with_capacity(args.len());
     for arg in &args {
         match try_coerce(b, arg, target, CastContext::Implicit, CoercionForm::Implicit)? {
             Some(e) => out.push(e),
             None => {
-                return Err(PgError::new(
-                    SqlState::CANNOT_COERCE,
-                    format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::CANNOT_COERCE,
+                        format!("{context} could not convert type {} to {}", b.type_name(arg.ty()), b.type_name(target)),
+                    ),
+                    arg.pos,
                 ))
             }
         }

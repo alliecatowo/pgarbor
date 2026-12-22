@@ -56,6 +56,8 @@ pub struct Session {
     pub(crate) env: Option<CatalogEnv>,
     /// Anonymous record descriptors named by the typmods of this session's plans.
     pub(crate) record_shapes: std::sync::Arc<pgarbor_types::anon_record::RecordShapes>,
+    /// Set on the session that replays a branch's rows (`TypeEnv::reads_role_oids`).
+    pub(crate) reads_role_oids: bool,
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).

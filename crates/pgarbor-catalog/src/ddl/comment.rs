@@ -96,6 +96,7 @@ fn ensure_exists(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
         }
         ObjClass::Constraint => (snap.constraint(addr.oid).is_some(), "constraint"),
         ObjClass::Proc => (snap.function(addr.oid).is_some() || addr.is_pinned(), "function"),
+        ObjClass::Trigger => (snap.trigger(addr.oid).is_some(), "trigger"),
         ObjClass::Role => (snap.role(addr.oid).is_some() || builtin::builtin_role(addr.oid).is_some(), "role"),
         ObjClass::Database => {
             (snap.database(addr.oid).is_some() || builtin::builtin_database(addr.oid).is_some(), "database")
@@ -164,8 +165,8 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database | ObjClass::Conversion | ObjClass::Rewrite
-            | ObjClass::EventTrigger => addr.class.classid(),
+            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
+            | ObjClass::Conversion | ObjClass::Rewrite => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -291,6 +292,7 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
+                    | ExtObject::AccessMethod(_)
                     | ExtObject::Transform(_) => return false,
                 };
                 old_roles.contains(&owner)
@@ -372,6 +374,9 @@ impl<'a> CatalogTxn<'a> {
             self.drop_objects(&list, behavior)?;
         }
 
+        // 1b. Policies whose TO list names the roles lose them; a policy left without roles is dropped.
+        self.remove_roles_from_policies(roles)?;
+
         // 2. Privileges granted to or by the roles, on the objects that survived step 1.
         let env = self.env()?;
         let mut acl_addrs: BTreeSet<ObjectAddress> = BTreeSet::new();
@@ -441,12 +446,13 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        // 3. Role memberships the roles hold or granted (the roles themselves stay).
+        // 3. Memberships the roles granted (as grantor) are revoked. Memberships they hold are kept,
+        // as PG `shdepDropOwned` only removes ACL-style grants made by the role.
         let memberships: Vec<Oid> = self
             .data()
             .memberships
             .values()
-            .filter(|m| roles.contains(&m.member) || roles.contains(&m.grantor))
+            .filter(|m| roles.contains(&m.grantor))
             .map(|m| m.oid)
             .collect();
         for oid in memberships {

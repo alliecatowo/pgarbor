@@ -6,7 +6,8 @@
 //! - whitespace around items is ignored; unquoted items are DOWN-CASED (ASCII only, like PG's
 //!   `downcase_identifier` for single-byte chars) and truncated to 63 bytes;
 //! - `"Quoted"` items keep case; `""` inside quotes is a literal `"`; an empty quoted item `""`
-//!   is invalid;
+//!   is a valid name that no schema has (it is skipped on resolution). `SET search_path TO ''`
+//!   stores `""`, so this is what makes the empty path work;
 //! - the item `$user` (unquoted or quoted `"$user"`) means the current user's same-named schema;
 //! - empty string → empty list (valid: nothing in path, CREATE fails with 3F000
 //!   `no schema has been selected to create in`);
@@ -144,8 +145,8 @@ fn split_identifiers(value: &str) -> Option<Vec<SearchPathItem>> {
 }
 
 /// Parse a double-quoted identifier whose opening quote is at byte `start`. Returns the name (case
-/// kept, `""` collapsed to `"`) and the byte index just past the closing quote. The name may be empty (it
-/// names no schema: `SET search_path TO ''`); an unterminated quote is invalid.
+/// kept, `""` collapsed to `"`) and the byte index just past the closing quote. An empty name is
+/// allowed (PG `SplitIdentifierString`); an unterminated quote is invalid.
 fn quoted_identifier(value: &str, start: usize) -> Option<(String, usize)> {
     let bytes = value.as_bytes();
     let n = bytes.len();
@@ -319,6 +320,12 @@ mod tests {
     fn empty_and_blank_values_are_empty_lists() {
         assert!(items("").is_empty());
         assert!(items("   \t ").is_empty());
+    }
+
+    #[test]
+    fn empty_quoted_item_is_a_name_no_schema_has() {
+        assert_eq!(items("\"\""), vec![name("")]);
+        assert_eq!(items("public, \"\""), vec![name("public"), name("")]);
     }
 
     #[test]

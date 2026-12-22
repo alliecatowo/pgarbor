@@ -5,10 +5,11 @@
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
+use crate::ddl::inherit::remap_expr;
 use crate::ddl::spec::FollowUp;
 use crate::errors;
 use crate::index_am::{builtin_opclass, default_opclass, search_strategy};
-use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, IndexMethod, ObjClass, ObjectAddress, RelKind, Relation};
+use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, IndexMethod, ObjectAddress, RelKind, Relation, StoredExpr};
 use crate::naming;
 use crate::partition;
 use crate::txn::CatalogTxn;
@@ -105,32 +106,25 @@ impl<'a> CatalogTxn<'a> {
         };
         let mut wanted = pidx.clone();
         wanted.table = child;
-        let same_layout = prel
-            .columns
-            .iter()
-            .filter(|c| !c.dropped)
-            .all(|c| attnum_of(c.attnum).is_ok_and(|a| a == c.attnum));
-        let retarget = |deps: &mut Vec<ObjectAddress>| {
-            for d in deps.iter_mut().filter(|d| d.class == ObjClass::Relation && d.oid == pidx.table) {
-                d.oid = child;
+        // Expressions name their columns; only the recorded dependencies carry attribute numbers.
+        let remap = |e: &StoredExpr| -> StoredExpr {
+            let mut out = remap_expr(e, pidx.table, child, &|a| attnum_of(a).ok());
+            // A bound payload may hold attribute numbers: keep it only if none moved.
+            if e.depends_on.iter().zip(&out.depends_on).all(|(a, b)| a.sub_id == b.sub_id) {
+                out.bound = e.bound.clone();
             }
+            out
         };
         for key in &mut wanted.keys {
             if let Some(a) = key.column {
                 key.column = Some(attnum_of(a)?);
             }
             if let Some(e) = &mut key.expr {
-                if !same_layout {
-                    return Err(PgError::unimplemented("CAT-13", "expression index on a partition with reordered columns"));
-                }
-                retarget(&mut e.depends_on);
+                *e = remap(e);
             }
         }
         if let Some(p) = &mut wanted.predicate {
-            if !same_layout {
-                return Err(PgError::unimplemented("CAT-13", "partial index on a partition with reordered columns"));
-            }
-            retarget(&mut p.depends_on);
+            *p = remap(p);
         }
 
         let existing = self

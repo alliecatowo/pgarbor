@@ -479,7 +479,7 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
     }
     // Index and statistics expressions are the owner's code: run them as the owner, restricted
     // (PG `vacuum_rel`, `do_analyze_rel`).
-    with_restricted_search_path(cx, rel.owner, |cx| process_as_owner(cx, v, work, &snap, rel))
+    with_restricted_search_path(cx, rel.owner, true, |cx| process_as_owner(cx, v, work, &snap, rel))
 }
 
 fn process_as_owner(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork, snap: &CatalogSnapshot, rel: &Relation) -> Result<()> {

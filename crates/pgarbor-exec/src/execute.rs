@@ -55,6 +55,9 @@ fn no_channel() -> PgError {
 }
 
 impl CopyChannel for NoCopyChannel {
+    fn start(&mut self, _direction: pgarbor_sql::ir::CopyDirection, _binary: bool, _columns: usize) -> Result<()> {
+        Err(no_channel())
+    }
     fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         Err(no_channel())
     }
@@ -112,8 +115,7 @@ fn dispatch(
         S::CreateEnum(spec) => ddl_objects::exec_create_enum(cx, spec),
         S::CreateDomain(spec) => ddl_objects::exec_create_domain(cx, spec),
         S::CreateComposite(spec) => ddl_objects::exec_create_composite(cx, spec),
-        S::CreateTrigger(t) => ddl_objects::exec_create_trigger(cx, t),
-        S::DropTrigger { relation, table, name, if_exists } => ddl_objects::exec_drop_trigger(cx, *relation, table, name, *if_exists),
+        S::Trigger(t) => ddl_objects::exec_trigger(cx, t),
         S::CreateFunction(f) => ddl_objects::exec_create_function(cx, f),
         S::CreateRole(spec) => ddl_objects::exec_create_role(cx, spec),
         S::CreateDatabase(d) => ddl_objects::exec_create_database(cx, d),

@@ -230,6 +230,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     Ok(())
 }
 
+/// Whether the bare `name` is a column of some visible range entry (at any query level), as opposed to
+/// a relation name (whole-row reference) or nothing.
+pub fn names_column(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<bool> {
+    Ok(search_unqualified(b, name, pos)?.is_some())
+}
+
 /// Resolve `qualifier.name` (qualifier empty for a bare identifier; at most `[schema, table]`) at
 /// `pos`. Implements the rules in the module docs including outer scopes, whole-row references,
 /// system columns, ambiguity and all PG error texts. Returns `Ok(None)` ONLY when nothing matches
@@ -400,7 +406,7 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 /// PG `MaxTupleAttributeNumber`: 54011 `tables can have at most 1600 columns`.
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
-const TABLEOID_ATTNUM: i16 = -6;
+pub(super) const TABLEOID_ATTNUM: i16 = -6;
 
 /// Attach a position when one is known.
 fn at(e: PgError, pos: Option<u32>) -> PgError {
@@ -482,7 +488,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
 }
 
 /// System column attnum for the names PG resolves through `specialAttNum`.
-fn system_attnum(name: &str) -> Option<i16> {
+pub(super) fn system_attnum(name: &str) -> Option<i16> {
     match name {
         "ctid" => Some(-1),
         "xmin" => Some(-2),
@@ -714,7 +720,11 @@ fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
 
 /// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
 pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<ResolvedColumn>> {
-    let Some((level, ii)) = find_rel_item(b, None, name, pos)? else {
+    whole_row_qualified(b, None, name, pos)
+}
+
+pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<ResolvedColumn>> {
+    let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
     let (rt, alias, expr, origin) = {

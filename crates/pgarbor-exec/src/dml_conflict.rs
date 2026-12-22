@@ -2,7 +2,7 @@
 //! `ExecCheckIndexConstraints`), `execIndexing.c` (`ExecCheckIndexConstraints`). Spec: plan.rs
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
-//! ## `insert_or_resolve(ex, td, root, conflict, full_row, generated, state)`
+//! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
 //! 1. Loop (at most 8 attempts; a concurrent inserter can win the race between probe and write):
 //!    `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
@@ -18,8 +18,9 @@
 //!      = the row proposed for insertion (`full_row`);
 //!    * `where_` (if any) FALSE/NULL -> `Skipped` (row neither inserted nor updated, locks kept);
 //!    * new row = existing row with `assignments` (`(attnum, expr)` evaluated over the evaluation row)
-//!      applied, then stored generated columns recomputed (`dml_update::recompute_generated`);
-//!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
+//!      applied;
+//!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (BEFORE UPDATE
+//!      triggers, then stored generated columns, constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -64,14 +65,13 @@ pub fn insert_or_resolve(
     root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
-    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
     let mut last_violation: Option<PgError> = None;
     for _ in 0..MAX_ATTEMPTS {
         if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, root, conflict, &full_row, found, generated, state);
+            return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
@@ -95,7 +95,6 @@ fn resolve_conflict(
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
-    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let (assignments, where_) = match &conflict.action {
@@ -130,29 +129,18 @@ fn resolve_conflict(
         let slot = slot_index(root.ncols(), *attnum)?;
         new_row[slot] = value;
     }
-    // SET expressions use the target layout. Stored generated columns belong to the leaf layout.
-    let mut new_row = partition::convert_row(root, td, &new_row);
-    dml_update::recompute_generated(ex, generated, &mut new_row)?;
-    let mut modified: Vec<i16> = assignments.iter()
+    // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
+    // leaf, once, after its BEFORE UPDATE triggers.
+    let new_row = partition::convert_row(root, td, &new_row);
+    let modified: Vec<i16> = assignments.iter()
         .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
         .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
         .collect();
-    modified.extend(generated.iter().map(|(attnum, _)| *attnum));
-    let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+        return Ok(ConflictOutcome::Skipped);
+    };
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
-}
-
-/// Bind the stored generation expressions in the physical destination table's row layout.
-pub(crate) fn partition_generated(ex: &Executor, td: &TableDesc) -> Result<Vec<(i16, BoundExpr)>> {
-    use pgarbor_catalog::model::GeneratedKind;
-    let relation = ex.se().env.snapshot().relation(td.oid).ok_or_else(|| error::relation_vanished(td.oid))?;
-    relation.columns.iter().filter(|c| !c.dropped && c.generated == Some(GeneratedKind::Stored))
-        .map(|c| {
-            let stored = c.default.as_ref().ok_or_else(|| PgError::internal("stored generated column lacks expression"))?;
-            let e = crate::tabledesc::bind_column_default_text(ex.se(), &stored.expr, td.oid, &c.name, c.type_id)?;
-            Ok((c.attnum, crate::tabledesc::columns_to_input_refs(e)?))
-        }).collect()
 }
 
 /// Evaluation row for DO UPDATE: `existing ++ excluded` (planner layout, plan.rs `ConflictPlanAction`).

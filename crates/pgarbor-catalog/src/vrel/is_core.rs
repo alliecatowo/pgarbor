@@ -81,7 +81,7 @@ use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin::{self, relid, BuiltinCollation, SystemRel, PG_DATABASE_OWNER};
 use crate::deparse;
 use crate::env::CatalogEnv;
-use crate::model::{acl_mode, Acl, AclItem, RelKind, Relation, TypeDef};
+use crate::model::{acl_mode, Acl, AclItem, RelKind, Relation, TriggerEvent, TriggerTiming, TypeDef};
 use crate::naming;
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result};
@@ -98,6 +98,8 @@ const TABLE_ANY: u32 = acl_mode::SELECT
     | acl_mode::TRUNCATE
     | acl_mode::REFERENCES
     | acl_mode::TRIGGER;
+/// `has_column_privilege(.., 'INSERT, UPDATE, REFERENCES')`.
+const COLUMN_WRITE: u32 = acl_mode::INSERT | acl_mode::UPDATE | acl_mode::REFERENCES;
 /// `has_sequence_privilege(oid, 'SELECT, UPDATE, USAGE')`.
 const SEQUENCE_ANY: u32 = acl_mode::SELECT | acl_mode::UPDATE | acl_mode::USAGE;
 /// `has_schema_privilege(oid, 'CREATE, USAGE')`.
@@ -387,6 +389,9 @@ impl<'a> Session<'a> {
                 Some("local") => "LOCAL",
                 _ => "NONE",
             };
+            let instead_of = |event| {
+                self.snap.triggers_of(rel.oid).any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
+            };
             let mut b = RowBuilder::new(s);
             b.set("table_catalog", d::text(&self.db_name))
                 .set("table_schema", d::text(self.ns_name(rel.namespace)?))
@@ -395,10 +400,96 @@ impl<'a> Session<'a> {
                 .set("check_option", d::text(check_option))
                 .set("is_updatable", yes_no(false))
                 .set("is_insertable_into", yes_no(false))
-                .set("is_trigger_updatable", yes_no(false))
-                .set("is_trigger_deletable", yes_no(false))
-                .set("is_trigger_insertable_into", yes_no(false));
+                .set("is_trigger_updatable", yes_no(instead_of(TriggerEvent::Update)))
+                .set("is_trigger_deletable", yes_no(instead_of(TriggerEvent::Delete)))
+                .set("is_trigger_insertable_into", yes_no(instead_of(TriggerEvent::Insert)));
             rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+
+    /// Whether the user may see what happens on writes to `rel`: its owner's role, or any of `table` on
+    /// the table, or INSERT, UPDATE or REFERENCES on a column `column` accepts.
+    fn writes_visible(&self, rel: &Relation, table: u32, column: &dyn Fn(i16) -> bool) -> Result<bool> {
+        if self.has_role_usage(rel.owner)? || self.any_privilege(rel.owner, &relation_acl(rel)?, table)? {
+            return Ok(true);
+        }
+        for col in rel.columns.iter().filter(|c| !c.dropped && column(c.attnum)) {
+            let acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
+            if self.any_privilege(rel.owner, &acl, COLUMN_WRITE)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `triggers`: one row per INSERT, DELETE or UPDATE event of each trigger (TRUNCATE is not in the
+    /// standard), in the order the view's window function leaves them.
+    fn triggers(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+        let mut found = Vec::new();
+        for t in self.snap.data().triggers.values() {
+            let Some(rel) = self.snap.relation(t.relation) else { continue };
+            if !self.writes_visible(rel, TABLE_ANY & !acl_mode::SELECT, &|_| true)? {
+                continue;
+            }
+            for e in t.events.iter().filter(|e| **e != TriggerEvent::Truncate) {
+                let group = (self.ns_name(rel.namespace)?, rel.name.as_str(), e.type_bit(), t.row, t.type_bits() & 66);
+                found.push((group, t.name.as_str(), t, rel, *e));
+            }
+        }
+        found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut rows = Vec::with_capacity(found.len());
+        let mut order = 0;
+        let mut previous = None;
+        for (group, name, t, rel, event) in found {
+            order = if previous == Some(group) { order + 1 } else { 1 };
+            previous = Some(group);
+            let statement = deparse::trigger_action_statement(self.env, t)?;
+            let condition = match &t.when {
+                Some(w) if self.has_role_usage(rel.owner)? => Some(w.sql.as_str()),
+                _ => None,
+            };
+            let mut b = RowBuilder::new(s);
+            b.set("trigger_catalog", d::text(&self.db_name))
+                .set("trigger_schema", d::text(group.0))
+                .set("trigger_name", d::text(name))
+                .set("event_manipulation", d::text(event.sql()))
+                .set("event_object_catalog", d::text(&self.db_name))
+                .set("event_object_schema", d::text(group.0))
+                .set("event_object_table", d::text(&rel.name))
+                .set("action_order", d::int4(order))
+                .set("action_condition", d::opt_text(condition))
+                .set("action_statement", d::text(&statement))
+                .set("action_orientation", d::text(if t.row { "ROW" } else { "STATEMENT" }))
+                .set("action_timing", d::text(t.timing.sql()))
+                .set("action_reference_old_table", d::opt_text(t.old_table.as_deref()))
+                .set("action_reference_new_table", d::opt_text(t.new_table.as_deref()));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+
+    /// `triggered_update_columns`: the `UPDATE OF` columns.
+    fn triggered_update_columns(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        for t in self.snap.data().triggers.values() {
+            let Some(rel) = self.snap.relation(t.relation) else { continue };
+            for attnum in &t.columns {
+                let Some(col) = rel.column(*attnum) else { continue };
+                if !self.writes_visible(rel, COLUMN_WRITE, &|a| a == *attnum)? {
+                    continue;
+                }
+                let schema = self.ns_name(rel.namespace)?;
+                let mut b = RowBuilder::new(s);
+                b.set("trigger_catalog", d::text(&self.db_name))
+                    .set("trigger_schema", d::text(schema))
+                    .set("trigger_name", d::text(&t.name))
+                    .set("event_object_catalog", d::text(&self.db_name))
+                    .set("event_object_schema", d::text(schema))
+                    .set("event_object_table", d::text(&rel.name))
+                    .set("event_object_column", d::text(&col.name));
+                rows.push(b.finish()?);
+            }
         }
         Ok(rows)
     }
@@ -822,6 +913,33 @@ impl VirtualRelation for IsAttributes {
     }
 }
 
+/// Producer for `information_schema.triggers`.
+#[derive(Clone, Copy, Debug)]
+pub struct IsTriggers;
+
+impl VirtualRelation for IsTriggers {
+    fn oid(&self) -> Oid {
+        relid::IS_TRIGGERS
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        Session::new(ctx.env)?.triggers(schema)
+    }
+}
+
+/// Producer for `information_schema.triggered_update_columns`.
+#[derive(Clone, Copy, Debug)]
+pub struct IsTriggeredUpdateColumns;
+
+impl VirtualRelation for IsTriggeredUpdateColumns {
+    fn oid(&self) -> Oid {
+        relid::IS_TRIGGERED_UPDATE_COLUMNS
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        Session::new(ctx.env)?.triggered_update_columns(schema)
+    }
+}
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
@@ -838,6 +956,8 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &IsAdministrableRoleAuthorizations,
     &IsUserDefinedTypes,
     &IsAttributes,
+    &IsTriggers,
+    &IsTriggeredUpdateColumns,
 ];
 
 #[cfg(test)]

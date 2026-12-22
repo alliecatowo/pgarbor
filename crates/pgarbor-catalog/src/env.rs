@@ -35,6 +35,8 @@ pub struct CatalogEnv {
     pub(crate) record_shapes: Arc<RecordShapes>,
     /// `TypeEnv::reg_as_oid`.
     pub(crate) reg_as_oid: bool,
+    /// `TypeEnv::reads_role_oids`.
+    pub(crate) reads_role_oids: bool,
     /// The `reg*` values whose names have been looked up for output, when a caller asks.
     pub(crate) reg_seen: Option<RegSeen>,
 }
@@ -84,6 +86,7 @@ impl CatalogEnv {
             branch_catalogs: None,
             record_shapes: Arc::default(),
             reg_as_oid: false,
+            reads_role_oids: false,
             reg_seen: None,
         }
     }
@@ -129,6 +132,12 @@ impl CatalogEnv {
     /// Same env with the `row_security` setting.
     pub fn with_record_shapes(mut self, shapes: Arc<RecordShapes>) -> CatalogEnv {
         self.record_shapes = shapes;
+        self
+    }
+
+    /// Same env reading (or not) role OIDs in `aclitem` input (`TypeEnv::reads_role_oids`).
+    pub fn with_reads_role_oids(mut self, reads: bool) -> CatalogEnv {
+        self.reads_role_oids = reads;
         self
     }
 

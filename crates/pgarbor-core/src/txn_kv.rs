@@ -111,6 +111,14 @@ impl<'t> TxnKv<'t> {
         self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 
+    /// An explicitly non-key-changing row update. Restore the ordinary write mode on return.
+    pub fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let previous = std::mem::replace(&mut self.no_key_update, true);
+        let result = self.put(key, value);
+        self.no_key_update = previous;
+        result
+    }
+
     /// Unlocked insert of a freshly allocated row key (module docs).
     pub fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.prepare_write(key, false)?;

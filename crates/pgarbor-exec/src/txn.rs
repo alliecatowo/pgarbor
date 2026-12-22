@@ -80,6 +80,11 @@ pub trait ExecTxn: KvWrite {
     /// id just returned by [`ExecTxn::alloc_rowids`], or a brand-new index entry of such a row's
     /// non-unique index): no key lock, no outcome check (core `TxnKv::put_fresh`).
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    /// Write an existing heap row with an explicitly selected NO KEY UPDATE mode.
+    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put(key, value)
+    }
+
     /// Delete a key when the caller does not need to know whether it existed. Adapters may avoid
     /// reading/materializing the old value while preserving the write protocol.
     fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
@@ -204,6 +209,10 @@ pub fn kv_scan_vec(
 }
 
 impl ExecTxn for TxnKv<'_> {
+    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        TxnKv::put_no_key_update(self, key, value)
+    }
+
     fn txn_id(&self) -> u64 {
         self.txn().id().0
     }

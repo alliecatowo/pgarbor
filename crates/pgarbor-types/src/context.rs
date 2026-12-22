@@ -77,6 +77,11 @@ pub trait TypeEnv {
     /// optionally schema-qualified. Unqualified names follow the session search_path
     /// (pg_catalog implicitly first). Returns None if not found.
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid>;
+    /// [`type_by_name`](Self::type_by_name) that reports a broken lookup as an error, such as an
+    /// explicit schema that does not exist (PG `LookupExplicitNamespace`, 3F000). A plain miss is `Ok(None)`.
+    fn type_by_name_checked(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
+        Ok(self.type_by_name(schema, typname))
+    }
     /// Enum labels in `enumsortorder` order, or None if `oid` is not an enum type.
     fn enum_labels(&self, _oid: Oid) -> Option<Arc<[EnumLabel]>> {
         None
@@ -119,6 +124,11 @@ pub trait TypeEnv {
     /// Whether `reg*` output writes the OID rather than the object's name, so that a value read
     /// back as input still denotes the same object after a rename.
     fn reg_as_oid(&self) -> bool {
+        false
+    }
+    /// Whether `aclitem` input reads the role OIDs written under [`TypeEnv::reg_as_oid`]. SQL from
+    /// users names roles.
+    fn reads_role_oids(&self) -> bool {
         false
     }
     /// The text search configuration with this OID. The default knows the builtin ones.

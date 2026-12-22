@@ -20,33 +20,30 @@
 //!   from `SubPlanRt::out[0].ty`; NULL elements kept.
 //! * `Row`: the single row as `Datum::Record` (no rows -> NULL; more than one row -> 21000).
 //! * `Any` (`test op ANY (subquery)`, also `IN`): evaluate the left operand `sp.test` (a `Row` for
-//!   multi-column tests) over `row`; for every sub-plan row compute the AND over columns of
-//!   `ops[i](test_i, col_i)` (three-valued; column operators from `sp.ops`); result: TRUE on the
+//!   multi-column tests) over `row`; compare it with every sub-plan row (`row_matches`); result: TRUE on the
 //!   first TRUE row; else NULL if any row result or the test value produced NULL; else FALSE. No
-//!   rows -> FALSE regardless of the test value. With `sp.use_hash` (uncorrelated single-column
-//!   equality IN): build once a `HashSet` of `keycodec::encode_key` bytes of the non-NULL sub-plan
-//!   values (`SubPlanCache::Hashed`, remember "set contained NULL"); probe: NULL test value -> NULL if
-//!   the set is non-empty, FALSE if empty; found -> TRUE; not found -> NULL if the set contained a
-//!   NULL else FALSE. (The test value and set values are coerced to the same type by the binder, so
-//!   equal values have equal keys.)
+//!   rows -> FALSE regardless of the test value. With `sp.use_hash` (uncorrelated
+//!   equality IN): build once the sets of `keycodec::encode_key` rows of the sub-plan
+//!   (`SubPlanCache::Hashed`, rows with a NULL kept apart); probe: found -> TRUE; not found -> NULL if a
+//!   row differs from the test only by NULLs, else FALSE. (The test value and set values are coerced to
+//!   the same type by the binder, so equal values have equal keys.)
 //! * `All` (`test op ALL (subquery)`): TRUE for no rows; FALSE on the first FALSE row; NULL if no FALSE
 //!   but a NULL occurred; else TRUE.
 //! A sub-plan that errors aborts the statement; the frame stack and the taken-out operator are
 //! restored before returning the error.
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{OpRef, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
-use pgarbor_types::logic::and3;
+use pgarbor_types::logic::{and3, or3};
 use pgarbor_types::{Array, Datum, TypeId};
 
 use crate::error;
 use crate::eval;
 use crate::eval_call;
-use crate::runtime::{Executor, Row, SubPlanCache};
+use crate::runtime::{EncodedRow, Executor, HashedRows, Row, SubPlanCache};
 
 /// Evaluate a sub-plan reference (module docs).
 ///
@@ -278,30 +275,50 @@ fn to_tv(d: &Datum) -> Result<Option<bool>> {
     }
 }
 
-/// Compare the test values with one sub-plan row: AND over columns of `ops[i](test_i, row_i)`
-/// (three-valued). A NULL on either side of a column gives NULL for that column (the comparison
-/// operators are strict), and the operator is not called for it.
-fn row_matches(ex: &mut Executor, ops: &[OpRef], tys: &[TypeId], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
+/// Compare the test values with one sub-plan row (three-valued), as PG `make_row_comparison_op` builds
+/// the test: `=` holds when every column does (AND), `<>` when any column does (OR), and an ordering
+/// operator (`sp.eq_ops` given) is decided by the first unequal column.
+fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[TypeId], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
+    let ops: &[OpRef] = &sp.ops;
     let n = ops.len();
     if tys.len() < n || test.len() < n || r.len() < n {
         return Err(PgError::internal("ANY/ALL sub-plan row width does not match its comparison operators"));
     }
-    let mut acc = Some(true);
+    if !sp.eq_ops.is_empty() {
+        if sp.eq_ops.len() != n {
+            return Err(PgError::internal("ANY/ALL row comparison without one equality operator per column"));
+        }
+        for i in 0..n {
+            if i + 1 < n {
+                match column_matches(ex, &sp.eq_ops[i], tys[i], &test[i], &r[i])? {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return Ok(None),
+                }
+            }
+            return column_matches(ex, &ops[i], tys[i], &test[i], &r[i]);
+        }
+    }
+    let any_column = n > 1 && ops.iter().all(|o| o.name == "<>");
+    let mut acc = Some(!any_column);
     for i in 0..n {
-        let tv = if test[i].is_null() || r[i].is_null() {
-            None
-        } else {
-            let args = [test[i].clone(), r[i].clone()];
-            let arg_types = [tys[i], tys[i]];
-            let d = eval_call::call_operator(ex, &ops[i], &args, &arg_types, TypeId::BOOL)?;
-            to_tv(&d)?
-        };
-        acc = and3(acc, tv);
-        if acc == Some(false) {
+        let tv = column_matches(ex, &ops[i], tys[i], &test[i], &r[i])?;
+        acc = if any_column { or3(acc, tv) } else { and3(acc, tv) };
+        if acc == Some(any_column) {
             break;
         }
     }
     Ok(acc)
+}
+
+/// `l op r` for one column. A NULL on either side gives NULL (the comparison operators are strict) and
+/// the operator is not called for it.
+fn column_matches(ex: &mut Executor, op: &OpRef, ty: TypeId, l: &Datum, r: &Datum) -> Result<Option<bool>> {
+    if l.is_null() || r.is_null() {
+        return Ok(None);
+    }
+    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[ty, ty], TypeId::BOOL)?;
+    to_tv(&d)
 }
 
 /// Running state of an ANY/ALL probe.
@@ -324,7 +341,7 @@ fn quant_step(
     st: &mut QState,
 ) -> Result<bool> {
     st.any_row = true;
-    match row_matches(ex, &sp.ops, tys, test, r)? {
+    match row_matches(ex, sp, tys, test, r)? {
         Some(b) if b != is_all => {
             st.decided = Some(b);
             Ok(false)
@@ -367,43 +384,52 @@ fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec
     Ok(rc)
 }
 
-/// Hashed `x IN (subquery)` (module docs): the set of non-NULL encoded values and whether a NULL was
-/// seen, built once per execution.
+/// Hashed `x IN (subquery)` (module docs): the distinct encoded rows of the sub-plan, built once per
+/// execution.
 fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datum], tys: &[TypeId]) -> Result<Datum> {
-    let ty = *tys.first().ok_or_else(|| PgError::internal("hashed ANY sub-plan has no output column"))?;
-    let v = test.first().ok_or_else(|| PgError::internal("hashed ANY sub-plan without a test value"))?;
-
-    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed { .. })) {
-        let mut set: HashSet<Vec<u8>> = HashSet::new();
-        let mut has_null = false;
+    let n = test.len();
+    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(_))) {
+        let mut rows = HashedRows::default();
         drive_subplan(ex, idx, args, |ex, r| {
-            let x = first_column(&r)?;
-            if x.is_null() {
-                has_null = true;
+            let key = encode_row(ex, tys, r.get(..n).unwrap_or_default())?;
+            if key.iter().any(Option::is_none) {
+                rows.partial.insert(key);
             } else {
-                set.insert(encode_one(ex, ty, &x)?);
+                rows.full.insert(key);
             }
             Ok(true)
         })?;
-        set_cache(ex, idx, SubPlanCache::Hashed { keys: Rc::new(set), has_null });
+        set_cache(ex, idx, SubPlanCache::Hashed(Rc::new(rows)));
     }
-    let (keys, has_null) = match get_cache(ex, idx) {
-        Some(SubPlanCache::Hashed { keys, has_null }) => (Rc::clone(keys), *has_null),
+    let rows = match get_cache(ex, idx) {
+        Some(SubPlanCache::Hashed(rows)) => Rc::clone(rows),
         _ => return Err(PgError::internal("hashed ANY sub-plan cache missing")),
     };
 
-    if v.is_null() {
-        // No rows at all: FALSE even for a NULL test value; otherwise NULL.
-        return Ok(if keys.is_empty() && !has_null { Datum::Bool(false) } else { Datum::Null });
+    let key = encode_row(ex, tys, test)?;
+    let complete = key.iter().all(Option::is_some);
+    if complete && rows.full.contains(&key) {
+        return Ok(Datum::Bool(true));
     }
-    let key = encode_one(ex, ty, v)?;
-    Ok(if keys.contains(key.as_slice()) {
-        Datum::Bool(true)
-    } else if has_null {
-        Datum::Null
-    } else {
-        Datum::Bool(false)
-    })
+    // No row is equal; the result is NULL when a NULL is all that keeps some row from being equal. A
+    // complete row can only be such a row when the test value itself has a NULL (PG `findPartialMatch`).
+    let unknown = rows.partial.iter().any(|r| may_equal(&key, r))
+        || (!complete && rows.full.iter().any(|r| may_equal(&key, r)));
+    Ok(if unknown { Datum::Null } else { Datum::Bool(false) })
+}
+
+/// Encoded form of one row of a hashed ANY sub-plan (or of its test values).
+fn encode_row(ex: &Executor, tys: &[TypeId], vals: &[Datum]) -> Result<EncodedRow> {
+    if tys.len() < vals.len() || vals.is_empty() {
+        return Err(PgError::internal("hashed ANY sub-plan row width does not match its test"));
+    }
+    let encode = |(ty, v): (&TypeId, &Datum)| if v.is_null() { Ok(None) } else { encode_one(ex, *ty, v).map(Some) };
+    tys.iter().zip(vals).map(encode).collect()
+}
+
+/// Whether no column pair of the two rows is known to differ (a NULL never is).
+fn may_equal(a: &EncodedRow, b: &EncodedRow) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.is_none() || y.is_none() || x == y)
 }
 
 /// `test op ANY (subquery)` and `test op ALL (subquery)` (`is_all`).
@@ -510,7 +536,7 @@ mod tests {
     }
 
     fn sub_ref(kind: SubLinkKind) -> SubPlanRef {
-        SubPlanRef { plan_id: 0, kind, test: None, ops: Vec::new(), args: Vec::new(), use_hash: false }
+        SubPlanRef { plan_id: 0, kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false }
     }
 
     /// Run `f` with a fresh executor over an in-memory transaction and the bootstrapped catalog.
@@ -713,6 +739,7 @@ mod tests {
                 volatility: Volatility::Immutable,
                 strict: true,
             }],
+            eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
         };
@@ -753,6 +780,7 @@ mod tests {
                 volatility: Volatility::Immutable,
                 strict: true,
             }],
+            eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
         };
@@ -779,6 +807,7 @@ mod tests {
                 volatility: Volatility::Immutable,
                 strict: true,
             }],
+            eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
         };

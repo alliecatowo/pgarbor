@@ -59,7 +59,7 @@ use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm, ExprKind};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -70,16 +70,48 @@ pub fn bind_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     result
 }
 
+/// Unquoted reserved keywords (PG `c_expr` cannot start with them): a bare one is a syntax error at
+/// the keyword, not a column reference (`SELECT DEFAULT` -> 42601 `syntax error at or near "DEFAULT"`).
+const RESERVED_BARE_WORDS: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast", "check",
+    "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role", "current_time",
+    "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end", "except",
+    "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in", "initially", "intersect", "into",
+    "lateral", "leading", "limit", "localtime", "localtimestamp", "not", "null", "offset", "on", "only", "or",
+    "order", "placing", "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+    "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
+    "where", "window", "with",
+];
+
+/// Whether an identifier can name a column or relation rather than a bare SQL value keyword.
+pub(super) fn is_column_identifier(id: &Ident) -> bool {
+    if id.quote_style.is_some() {
+        return true;
+    }
+    let name = id.value.to_ascii_lowercase();
+    name != "current_schema" && !RESERVED_BARE_WORDS.contains(&name.as_str())
+}
+
 /// The dispatch table itself; `bind_expr` wraps it in `enter`/`leave`.
 fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(e);
     match e {
         Expr::Identifier(id) => {
             let p = b.pos_span(id.span);
-            // CURRENT_ROLE is a reserved keyword in PG's grammar (a SQLValueFunction, not a column),
-            // and sqlparser only recognizes CURRENT_USER / SESSION_USER / USER without parentheses.
-            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("current_role") {
-                return expr_func::bind_sql_value_function(b, crate::ir::SqlValueOp::CurrentRole, None, p);
+            // `CURRENT_ROLE` and `CURRENT_SCHEMA` are bare SQL value functions (the parser only knows the
+            // other value keywords), so an unquoted use is never a column reference.
+            if id.quote_style.is_none() {
+                let op = match id.value.to_ascii_lowercase().as_str() {
+                    "current_role" => Some(SqlValueOp::CurrentRole),
+                    "current_schema" => Some(SqlValueOp::CurrentSchema),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    return expr_func::bind_sql_value_function(b, op, None, p);
+                }
+            }
+            if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
+                return Err(diag::syntax_error_near(&id.value, p));
             }
             bind_column_ref(b, std::slice::from_ref(id), p, ec)
         }
@@ -127,8 +159,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::InList { expr, list, negated } => expr_ops::bind_in_list(b, expr, list, *negated, ec),
         Expr::InSubquery { expr, subquery, negated } => {
-            check_sublink(ec, pos)?;
-            expr_sublink::bind_in_subquery(b, expr, subquery, *negated, ec)
+            check_sublink(ec, in_keyword_pos(b.src, expr, *negated).or(pos))?;
+            let op_pos = binary_op_pos(b.src, expr);
+            expr_sublink::bind_in_subquery(b, expr, subquery, *negated, op_pos, ec)
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
         Expr::BinaryOp { left, op, right } => {
@@ -181,7 +214,8 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             expr_sublink::bind_exists(b, subquery, *negated, ec)
         }
         Expr::Subquery(q) => {
-            check_sublink(ec, pos)?;
+            // PG `SubLink.location` is the opening parenthesis of the sub-select.
+            check_sublink(ec, expr_sublink::open_paren_pos(b, b.pos(&**q)))?;
             expr_sublink::bind_scalar_subquery(b, q, ec)
         }
         Expr::Tuple(elems) => expr_misc::bind_row(b, elems, ec),
@@ -201,7 +235,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::GroupingSets(_) => Err(diag::syntax_error_near("GROUPING SETS", pos)),
         Expr::Cube(_) => Err(diag::syntax_error_near("CUBE", pos)),
         Expr::Rollup(_) => Err(diag::syntax_error_near("ROLLUP", pos)),
-        Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => Err(diag::syntax_error_near("*", pos)),
+        Expr::Wildcard(_) => Err(diag::syntax_error_near("*", pos)),
+        // `t.*` as an operand is the whole row, as `t` is.
+        Expr::QualifiedWildcard(name, _) => expr_func::whole_row_arg(b, name).map(|row| row.expr),
         Expr::Struct { .. } => Err(diag::syntax_error_near("STRUCT", pos)),
         Expr::Named { .. } => Err(diag::syntax_error_near("=>", pos)),
         Expr::Dictionary(_) => Err(diag::syntax_error_near("{", pos)),
@@ -277,16 +313,17 @@ fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: 
     if e.sqlstate != SqlState::FEATURE_NOT_SUPPORTED || e.message != format!("system column \"{name}\" is not supported by PGArbor yet") {
         return e;
     }
-    // The CHECK error carries the column position; the generation-expression error carries none
-    // (recorded from PostgreSQL 18.6).
+    // CHECK and CREATE TABLE generation-expression errors carry the column position (recorded from
+    // PostgreSQL 18.6); ALTER TABLE generation expressions carry none (see `bind_alter_generated_expr`).
     match ec.clause {
         ExprClause::CheckConstraint => diag::with_position(
             PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("system column \"{name}\" reference in check constraint is invalid")),
             pos,
         ),
-        ExprClause::GeneratedColumn => {
-            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression"))
-        }
+        ExprClause::GeneratedColumn => diag::with_position(
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression")),
+            pos,
+        ),
         _ => e,
     }
 }
@@ -382,7 +419,6 @@ fn bind_any_all(
 ) -> Result<BoundExpr> {
     let op_pos = binary_op_pos(b.src, left);
     if let Expr::Subquery(q) = right {
-        check_sublink(ec, b.pos(right))?;
         return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
@@ -422,7 +458,7 @@ fn skip_blank(text: &str, mut i: usize) -> usize {
 }
 
 /// Position of a binary operator token: the first token after the left operand's text.
-fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
+pub(super) fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
     let text = src.text();
     let bytes = text.as_bytes();
     let mut i = skip_blank(text, byte_after_end(src, left)?);
@@ -439,6 +475,9 @@ fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
         let mut depth = 0i32;
         while i < bytes.len() {
             let c = bytes[i];
+            if depth <= 0 && keyword_operator_at(text, i) {
+                break;
+            }
             match c {
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth -= 1,
@@ -454,6 +493,59 @@ fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
         }
     }
     Some(src.pos_of_byte(i))
+}
+
+/// Does a word that can only be an operator (never part of a type name) start at byte `i`?
+fn keyword_operator_at(text: &str, i: usize) -> bool {
+    const WORDS: [&str; 12] =
+        ["IN", "NOT", "LIKE", "ILIKE", "SIMILAR", "BETWEEN", "IS", "ISNULL", "NOTNULL", "AND", "OR", "OPERATOR"];
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'"' | b'.') || c >= 0x80;
+    let bytes = text.as_bytes();
+    if i == 0 || is_word(bytes[i - 1]) {
+        return false;
+    }
+    let len = bytes[i..].iter().take_while(|&&c| is_word(c)).count();
+    text.get(i..i + len).is_some_and(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
+}
+
+/// Position of the `IN` keyword of `left IN (subquery)` (PG `SubLink.location` for IN is the keyword;
+/// `NOT IN` reports the `NOT` token). Scans the text after the left operand, outside parentheses, for
+/// the first whole word `in`, so a cast suffix on the operand is stepped over. `None` when not found.
+fn in_keyword_pos(src: &SourceMap, left: &Expr, negated: bool) -> Option<u32> {
+    let bytes = src.text().as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = byte_after_end(src, left)?;
+    let mut depth = 0i32;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'i' | b'I'
+                if depth == 0
+                    && matches!(bytes[i + 1], b'n' | b'N')
+                    && (i == 0 || !is_word(bytes[i - 1]))
+                    && bytes.get(i + 2).is_none_or(|c| !is_word(*c)) =>
+            {
+                let mut at = i;
+                if negated {
+                    let mut j = i;
+                    while j > 0 && is_blank(bytes[j - 1]) {
+                        j -= 1;
+                    }
+                    if j >= 3
+                        && bytes[j - 3..j].eq_ignore_ascii_case(b"not")
+                        && (j == 3 || !is_word(bytes[j - 4]))
+                    {
+                        at = j - 3;
+                    }
+                }
+                return Some(src.pos_of_byte(at));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Position of a prefix operator token: the run of non-blank text that ends just before the
@@ -716,7 +808,7 @@ mod tests {
         let generated = clause_system_column_error(ExprCtx::generated(), Some("xmin"), unsupported(), Some(54));
         assert!(generated.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
         assert_eq!(generated.message, "cannot use system column \"xmin\" in column generation expression");
-        assert_eq!(generated.position, None);
+        assert_eq!(generated.position, Some(54));
         let select = clause_system_column_error(ExprCtx::where_(), Some("xmin"), unsupported(), Some(8));
         assert!(select.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
         assert_eq!(select.message, "system column \"xmin\" is not supported by PGArbor yet");
@@ -750,6 +842,19 @@ mod tests {
         match parse("NOT x") {
             Expr::UnaryOp { expr, .. } => assert_eq!(unary_op_pos(&src, &expr), Some(1)),
             _ => unreachable!("test input is a unary operation"),
+        }
+    }
+
+    #[test]
+    fn in_subquery_position_is_the_in_keyword() {
+        for (sql, want) in [("id IN (SELECT 1)", 4), ("id NOT IN (SELECT 1)", 4), ("id::int IN (SELECT 1)", 9)] {
+            let src = SourceMap::new(sql);
+            match parse(sql) {
+                Expr::InSubquery { expr, negated, .. } => {
+                    assert_eq!(in_keyword_pos(&src, &expr, negated), Some(want), "{sql}")
+                }
+                _ => unreachable!("test input is an IN subquery"),
+            }
         }
     }
 

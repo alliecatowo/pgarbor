@@ -85,9 +85,7 @@ pub fn delete_one(
 /// Returns `false` (and does nothing else) when the heap key does not exist in the transaction view.
 pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum]) -> Result<bool> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
-    if crate::plpgsql::has_before_trigger(ex.cx, td.oid, event)
-        && crate::plpgsql::before_row(ex.cx, td, event, Some(old_row), Vec::new())?.is_none()
-    {
+    if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[])?.is_none() {
         return Ok(false);
     }
     let existed = rowstore::delete_heap(ex, td.oid, rowid)?;
@@ -95,7 +93,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
         return Ok(false);
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
-    after::queue_row_events(ex, td, rowid, Some(old_row), None, &[])?;
+    after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)
 }
 

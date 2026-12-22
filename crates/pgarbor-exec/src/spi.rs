@@ -76,14 +76,14 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
 
 /// Plan `stmt` when it reads data (plannable statements and `COPY (query) TO`).
 pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> Result<Option<pgarbor_plan::Plan>> {
-    let copy_query: Option<BoundStatement> = match stmt {
+    let copy_query: Option<&BoundStatement> = match stmt {
         BoundStatement::Copy(copy) => match &copy.target {
-            CopyTarget::Query(q) => Some(BoundStatement::Query(q.clone())),
+            CopyTarget::Query(q) => Some(q),
             CopyTarget::Table { .. } => None,
         },
         _ => None,
     };
-    let to_plan: &BoundStatement = match &copy_query {
+    let to_plan: &BoundStatement = match copy_query {
         Some(q) => q,
         None if stmt.is_plannable() => stmt,
         None => return Ok(None),

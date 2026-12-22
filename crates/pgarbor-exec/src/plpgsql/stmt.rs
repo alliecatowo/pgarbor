@@ -1158,21 +1158,14 @@ impl Interp {
 
     /// CALL inside PL/pgSQL: INOUT / OUT arguments that are variables receive the results.
     fn exec_call_stmt(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Flow> {
-        let nonatomic = !self.atomic;
+        let targets = self.call_targets(cx, &sql.text)?;
         let r = self.run_sql(cx, &sql.text, &|_| Ok(()))?;
-        let _ = nonatomic;
         if r.returns_rows {
-            // Map the output row back to the variables named as OUT / INOUT arguments.
+            // The output row holds the OUT / INOUT arguments in declared order.
             if let Some(row) = r.rows.into_iter().next() {
-                let targets = call_output_targets(&sql.text);
                 let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
-                for (k, v) in row.into_iter().enumerate() {
-                    if let Some(Some(t)) = targets.get(k) {
-                        let target = PlTarget { name: t.clone(), subscripts: Vec::new(), text: t.join("."), offset: 0 };
-                        if self.resolve(&target.name).is_some() {
-                            self.assign_target(cx, &target, v, types[k])?;
-                        }
-                    }
+                for ((v, target), t) in row.into_iter().zip(targets.iter()).zip(types) {
+                    self.assign_ref(cx, target, v, t)?;
                 }
             }
         }
@@ -1224,59 +1217,6 @@ enum LoopCtl {
 
 fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
-}
-
-/// The plain variable names passed as arguments of `CALL p(a, b, ...)` (None for other expressions).
-fn call_output_targets(text: &str) -> Vec<Option<Vec<String>>> {
-    let Some(open) = text.find('(') else { return Vec::new() };
-    let Some(close) = text.rfind(')') else { return Vec::new() };
-    if close <= open {
-        return Vec::new();
-    }
-    let inner = &text[open + 1..close];
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    let mut in_str = false;
-    for c in inner.chars() {
-        match c {
-            '\'' => {
-                in_str = !in_str;
-                cur.push(c);
-            }
-            '(' | '[' if !in_str => {
-                depth += 1;
-                cur.push(c);
-            }
-            ')' | ']' if !in_str => {
-                depth -= 1;
-                cur.push(c);
-            }
-            ',' if depth == 0 && !in_str => {
-                out.push(cur.clone());
-                cur.clear();
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out.into_iter()
-        .map(|a| {
-            let a = a.trim();
-            let a = match a.find("=>") {
-                Some(p) => a[p + 2..].trim(),
-                None => a,
-            };
-            let ok = !a.is_empty() && a.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '"'));
-            if ok {
-                Some(a.split('.').map(|p| if p.starts_with('"') { p.trim_matches('"').to_string() } else { p.to_lowercase() }).collect())
-            } else {
-                None
-            }
-        })
-        .collect()
 }
 
 /// Resolve a SQL type name through the binder (`integer`, `varchar(10)`, `t%rowtype` handled elsewhere).

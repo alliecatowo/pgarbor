@@ -195,6 +195,9 @@ impl Database {
         }
 
         let mut target = open(self, &parent_ref)?;
+        // The rows it replays hold `aclitem` values written with role OIDs (`read`).
+        target.reads_role_oids = true;
+        target.env = None;
         // LOCK comes before anything that takes the transaction's snapshot.
         let locked = self::tables(&mut target, "'r'")?;
         target.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
@@ -1114,7 +1117,8 @@ fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::{open, scalar, BranchRef, CreateSource, Frozen, SqlState};
+    use super::{open, scalar, BranchRef, CreateSource, Frozen, SqlState, StatementResult};
+    use pgarbor_types::Datum;
     use crate::database::Database;
     use crate::types::OpenOptions;
 
@@ -1186,6 +1190,22 @@ mod tests {
         let again = db.apply_branch("feat", false).expect("apply again");
         assert!(!again.applied);
         assert!(!again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn applies_aclitem_values_by_their_role_oids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("acl.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run")
+        };
+        run("main", "CREATE ROLE reader; CREATE TABLE t (id int PRIMARY KEY, a aclitem, l aclitem[])");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO t VALUES (1, 'reader=r/postgres', '{reader=r/postgres,=r/reader}')");
+        assert!(db.apply_branch("feat", false).expect("apply").applied);
+        let mut result = run("main", "SELECT a::text, l::text FROM t");
+        let Some(StatementResult::Rows { rows, .. }) = result.pop().map(|o| o.result) else { panic!("rows") };
+        assert_eq!(rows, vec![vec![Datum::text("reader=r/postgres"), Datum::text("{reader=r/postgres,=r/reader}")]]);
     }
 
     #[test]

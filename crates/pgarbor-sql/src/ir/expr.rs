@@ -133,6 +133,9 @@ pub struct FuncCallExpr {
     pub strict: bool,
     /// Display form: `true` when the user wrote a cast-like call (`int4(x)`), printed `x::integer`.
     pub is_cast_call: bool,
+    /// PG `COERCE_SQL_SYNTAX` `EXTRACT(field FROM src)` (`date_part`/`extract` with a text field
+    /// constant as first arg): deparsed as `EXTRACT(field FROM src)`, not as a function call.
+    pub sql_extract: bool,
     /// For pg_column_size, the argument originates from a physically stored table column.
     pub packed_arg: bool,
 }
@@ -558,6 +561,9 @@ pub struct SubLink {
     pub test: Option<Box<BoundExpr>>,
     /// One comparison operator per tested column (`=` for IN). Empty for other kinds.
     pub ops: Vec<OpRef>,
+    /// Per-column `=` operators of an ordering comparison of rows (`(a, b) < ANY (select)`), which PG
+    /// decides at the first unequal column. Empty otherwise: `=` tests all columns, `<>` any column.
+    pub eq_ops: Vec<OpRef>,
     pub subquery: Box<BoundQuery>,
 }
 
@@ -571,6 +577,8 @@ pub struct SubPlanRef {
     /// ANY/ALL test expression, in terms of the evaluating node's input row.
     pub test: Option<Box<BoundExpr>>,
     pub ops: Vec<OpRef>,
+    /// See [`SubLink::eq_ops`].
+    pub eq_ops: Vec<OpRef>,
     /// Values for the subplan's `OuterRef{levels_up: 0, index: i}` parameters, evaluated in the
     /// evaluating node's input row for every probe (correlation). Empty for uncorrelated subplans
     /// (executed once and cached).

@@ -65,6 +65,11 @@ pub trait RowSource {
     fn affected_rows(&self) -> Option<u64> {
         None
     }
+    /// Tuples the scan's own qual rejected so far (EXPLAIN ANALYZE `Rows Removed by Filter`). `None`
+    /// for operators that do not report it, and for scans without a qual.
+    fn removed_by_filter(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Cached result of an uncorrelated (`is_initplan`) sub-plan, or of a hashed ANY sub-plan.
@@ -75,8 +80,20 @@ pub enum SubPlanCache {
     Value(Datum),
     /// Rows of an ANY/ALL sub-plan (first column(s)), for NULL-aware three-valued evaluation.
     Rows(Rc<Vec<Row>>),
-    /// Hash set of the encoded non-NULL test keys (`encode_key` bytes) plus "set contained a NULL".
-    Hashed { keys: Rc<std::collections::HashSet<Vec<u8>>>, has_null: bool },
+    /// The encoded sub-plan rows of a hashed ANY sub-plan (PG `hashtable` and `hashnulls`).
+    Hashed(Rc<HashedRows>),
+}
+
+/// One encoded sub-plan row: `encode_key` bytes per column, `None` for NULL.
+pub type EncodedRow = Vec<Option<Vec<u8>>>;
+
+/// Distinct rows of a hashed ANY sub-plan, encoded column by column.
+#[derive(Clone, Debug, Default)]
+pub struct HashedRows {
+    /// Rows without a NULL: the only ones that can make the test TRUE.
+    pub full: std::collections::HashSet<EncodedRow>,
+    /// Rows holding a NULL: they can only make the test NULL.
+    pub partial: std::collections::HashSet<EncodedRow>,
 }
 
 /// Runtime form of one `SubPlanDef`.
@@ -285,6 +302,7 @@ impl RowSource for Instrumented {
             if r.is_some() {
                 a.rows += 1.0;
             }
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
         }
         Ok(r)
     }
@@ -294,6 +312,9 @@ impl RowSource for Instrumented {
     }
     fn affected_rows(&self) -> Option<u64> {
         self.inner.affected_rows()
+    }
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.inner.removed_by_filter()
     }
 }
 
@@ -311,7 +332,8 @@ pub struct PlanStream {
     /// The statement's read view (`build::open_plan`), installed while this stream runs.
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
     /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
-    pub(crate) after: Vec<crate::after::AfterEvent>,
+    after: Vec<crate::after::AfterEvent>,
+    statement_triggers: crate::context::StatementTriggers,
     /// The plan writes (DML, or a data-modifying CTE) and has not run yet: the first fetch runs all of
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
@@ -340,7 +362,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, ran: false }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), statement_triggers: Default::default(), writes: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -351,6 +373,7 @@ impl PlanStream {
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
+        std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);
         let mut out = self.fetch_from_view(cx, max_rows);
         if (self.done || self.ran) && out.is_ok() {
             if let Err(e) = crate::after::finish_query(cx) {
@@ -358,6 +381,7 @@ impl PlanStream {
             }
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
+        std::mem::swap(&mut cx.stmt.statement_triggers, &mut self.statement_triggers);
         out
     }
 

@@ -60,7 +60,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use pgarbor_catalog::session::SettingRow;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::IsolationLevel;
 use pgarbor_types::datetime::tz::{parse_timezone_setting, setting_display};
 
@@ -236,24 +236,19 @@ impl GucTable {
     pub fn apply_startup(&self, name: &str, value: &str, source: GucSource) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
-        if is_placeholder_name(name) {
-            check_custom_name(name)?;
-            inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
-                value: value.to_string(),
-                reset: value.to_string(),
-            });
-            return Ok(());
-        }
-        let idx = lookup(inner, name)?;
-        let def = inner.slots[idx].def;
-        check_settable(inner, def, true)?;
-        let text = validate_value(def, &inner.slots[idx].value, value)?;
-        let slot = &mut inner.slots[idx];
-        slot.value = text.clone();
-        slot.reset_val = text;
-        slot.source = source;
-        slot.reset_source = source;
-        Ok(())
+        let superuser = inner.superuser;
+        apply_startup_as(inner, name, value, source, superuser)
+    }
+
+    /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
+    /// these as superuser with WARNING elevel (`ProcessGUCArray`). For PGArbor this requires
+    /// persisted proof of a superuser setter (legacy entries are treated as unprivileged). An entry that
+    /// cannot be applied is skipped. Returns the WARNING notice for a skipped entry.
+    pub fn apply_stored(&self, name: &str, value: &str, source: GucSource, authorized: bool) -> Option<PgError> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let superuser = inner.superuser || authorized;
+        apply_startup_as(inner, name, value, source, superuser).err().map(|e| e.with_severity(Severity::Warning))
     }
 
     /// Current value in SHOW form; unknown -> 42704.
@@ -511,6 +506,13 @@ impl pgarbor_exec::GucAccess for GucTable {
     fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
         self.set_internal(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }
+    fn set_outlives_local(&self, name: &str) -> bool {
+        // A plain SET entry at the current level (PG: a session value, not GUC_SET_LOCAL) replaced the
+        // local one, so it is what stays in force.
+        let inner = self.inner.borrow();
+        let level = inner.levels.len();
+        inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
+    }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
     }
@@ -670,6 +672,11 @@ fn name_cmp(a: &str, b: &str) -> Ordering {
 /// Context check of a write (PG `set_config_option` permission checks). `startup` allows the
 /// connection-start-only contexts.
 fn check_settable(inner: &GucInner, def: &GucDef, startup: bool) -> Result<()> {
+    check_settable_as(def, startup, inner.superuser)
+}
+
+/// [`check_settable`] for a writer whose superuser status is given (stored entries are checked as superuser).
+fn check_settable_as(def: &GucDef, startup: bool, superuser: bool) -> Result<()> {
     let name = def.name;
     match def.context {
         GucContext::Internal => {
@@ -687,15 +694,44 @@ fn check_settable(inner: &GucInner, def: &GucDef, startup: bool) -> Result<()> {
                 Err(PgError::new(CANT_CHANGE_PARAM, format!("parameter \"{name}\" cannot be set after connection start")))
             }
         }
-        GucContext::Superuser => {
-            if inner.superuser {
-                Ok(())
-            } else {
-                Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
-            }
-        }
+        GucContext::Superuser => check_superuser_context(def, superuser),
         GucContext::User => Ok(()),
     }
+}
+
+/// The `PGC_SUSET` permission check: only a superuser may set a superuser-context parameter.
+fn check_superuser_context(def: &GucDef, superuser: bool) -> Result<()> {
+    if superuser {
+        Ok(())
+    } else {
+        Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to set parameter \"{}\"", def.name),
+        ))
+    }
+}
+
+/// Startup assignment shared by [`GucTable::apply_startup`] and [`GucTable::apply_stored`]: the context
+/// check runs as `superuser`, then the value is validated and stored as the session's reset value.
+fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, superuser: bool) -> Result<()> {
+    if is_placeholder_name(name) {
+        check_custom_name(name)?;
+        inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
+            value: value.to_string(),
+            reset: value.to_string(),
+        });
+        return Ok(());
+    }
+    let idx = lookup(inner, name)?;
+    let def = inner.slots[idx].def;
+    check_settable_as(def, true, superuser)?;
+    let text = validate_value(def, &inner.slots[idx].value, value)?;
+    let slot = &mut inner.slots[idx];
+    slot.value = text.clone();
+    slot.reset_val = text;
+    slot.source = source;
+    slot.reset_source = source;
+    Ok(())
 }
 
 /// `default_text_search_config` hook (ts_cat.c `check_default_text_search_config`). Only the builtin
@@ -1418,6 +1454,50 @@ mod tests {
         assert_eq!(e.message, "parameter \"max_connections\" cannot be changed without restarting the server");
         let e = table.set("server_version", &["x".to_string()], GucScope::Session).expect_err("internal");
         assert_eq!(e.message, "parameter \"server_version\" cannot be changed");
+    }
+
+    #[test]
+    fn stored_superuser_setting_applies_to_non_superuser() {
+        let table = GucTable::new(false);
+        assert!(table.apply_stored("log_statement", "all", GucSource::User, true).is_none());
+        assert_eq!(table.show("log_statement").expect("known"), "all");
+    }
+
+    #[test]
+    fn legacy_stored_superuser_setting_is_skipped_with_warning() {
+        let table = GucTable::new(false);
+        let w = table.apply_stored("log_statement", "all", GucSource::User, false).expect("warning");
+        assert_eq!(w.sqlstate.code(), "42501");
+        assert_eq!(w.severity, Severity::Warning);
+        assert_eq!(table.show("log_statement").expect("known"), "none");
+        assert!(table.apply_stored("work_mem", "8MB", GucSource::User, false).is_none());
+        assert_eq!(table.show("work_mem").expect("known"), "8MB");
+    }
+
+    #[test]
+    fn legacy_stored_setting_applies_to_superuser_login() {
+        let table = GucTable::new(true);
+        assert!(table.apply_stored("log_statement", "all", GucSource::User, false).is_none());
+        assert_eq!(table.show("log_statement").expect("known"), "all");
+    }
+
+    #[test]
+    fn stored_unappliable_setting_is_skipped_with_warning() {
+        let table = GucTable::new(false);
+        let w = table.apply_stored("no_such_param", "1", GucSource::Database, false).expect("warning");
+        assert_eq!(w.sqlstate.code(), "42704");
+        assert_eq!(w.severity, Severity::Warning);
+        assert_eq!(table.show("is_superuser").expect("known"), "off");
+    }
+
+    #[test]
+    fn non_superuser_cannot_store_superuser_setting() {
+        use pgarbor_exec::GucAccess;
+        let table = GucTable::new(false);
+        let e = table.check_setting("log_statement", "all").expect_err("permission");
+        assert_eq!(e.sqlstate.code(), "42501");
+        assert_eq!(e.message, "permission denied to set parameter \"log_statement\"");
+        assert!(GucTable::new(true).check_setting("log_statement", "all").is_ok());
     }
 
     #[test]

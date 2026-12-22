@@ -13,7 +13,7 @@
 //! * `indexes_of(oid)` -> every `valid` btree `Index` as [`IndexDesc`], PRIMARY KEY first, then unique,
 //!   then others, each group by OID. Expression keys / predicates are bound with [`bind_stored_text`]
 //!   (+ [`columns_to_input_refs`]) so they evaluate over a full table row; `label` of an expression
-//!   key is its stored SQL text (what PG prints in `Key (lower(name))=(x)`), of a column key the
+//!   key is its SQL text as PG prints it (`Key (lower(name))=(x)`, `Key ((1))=(1)`), of a column key the
 //!   column name;
 //! * `constraints_of(oid)`: `Check` (enforced, `validated` flag kept) -> [`CheckDesc`] bound the same
 //!   way; `ForeignKey` where `table == oid` -> `fks_out`; `foreign_keys_referencing(oid)` -> `fks_in`
@@ -28,6 +28,7 @@ use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
 };
+use pgarbor_catalog::partition::partitions_of;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
@@ -167,6 +168,8 @@ pub struct TableDesc {
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
     pub virtual_not_null: Vec<(usize, BoundExpr)>,
+    /// Stored generation expressions of this storage relation, indexed by attribute number.
+    pub stored_generated: Vec<(i16, BoundExpr)>,
     /// FKs where this table is the referencing side.
     pub fks_out: Vec<FkDesc>,
     /// FKs where this table is the referenced side.
@@ -270,18 +273,27 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
-    let fks_out = snap
-        .constraints_of(oid)
-        .into_iter()
-        .filter(|c| c.kind == ConstraintKind::ForeignKey && c.enforced && !partitioned)
-        .map(|c| fk_desc(snap, c))
-        .collect::<Result<Vec<FkDesc>>>()?;
-    let fks_in = snap
-        .foreign_keys_referencing(oid)
-        .into_iter()
-        .filter(|c| c.kind == ConstraintKind::ForeignKey && c.enforced)
-        .map(|c| fk_desc(snap, c))
-        .collect::<Result<Vec<FkDesc>>>()?;
+    let mut stored_generated = Vec::new();
+    for c in &rel.columns {
+        if c.dropped || c.generated != Some(GeneratedKind::Stored) {
+            continue;
+        }
+        if let Some(d) = c.default.as_ref() {
+            let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
+            let g = expand_virtual_columns(se, snap, oid, g)?;
+            let g = g.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+                if matches!(&node.kind, ExprKind::Column(c)
+                    if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -6)
+                {
+                    return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(oid)), node.ty));
+                }
+                Ok(node)
+            })?;
+            stored_generated.push((c.attnum, columns_to_input_refs(g)?));
+        }
+    }
+    let fks_out = if partitioned { Vec::new() } else { outgoing_fks(snap, oid)? };
+    let fks_in = incoming_fks(snap, oid)?;
     Ok(TableDesc {
         oid,
         schema,
@@ -291,9 +303,148 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         indexes,
         checks,
         virtual_not_null,
+        stored_generated,
         fks_out,
         fks_in,
     })
+}
+
+/// The foreign keys rows of `oid` must satisfy: its own and, for a partition, those declared on
+/// the partitioned tables above it (same constraint name, columns matched by name).
+fn outgoing_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
+    let mut out = Vec::new();
+    let mut tables = vec![oid];
+    tables.extend(snap.partition_ancestors(oid));
+    for table in tables {
+        for c in snap.constraints_of(table) {
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+                continue;
+            }
+            let mut fk = fk_desc(snap, c)?;
+            if table != oid {
+                move_referencing_side(snap, &mut fk, table, oid)?;
+                (fk.fk_schema, fk.fk_table_name) = qualified_rel_name(snap, oid)?;
+            }
+            out.push(fk);
+        }
+    }
+    Ok(out)
+}
+
+/// The foreign keys that reference rows of `oid`, directly or through a partitioned table above
+/// it. A key declared on a partitioned referencing table yields one entry per leaf partition (where
+/// the rows are), keeping the partitioned table's name for messages. A partition of a referenced
+/// table is reported as PostgreSQL's per-partition clone, `<constraint>_<n>`.
+fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
+    let mut out = Vec::new();
+    let mut tables = vec![oid];
+    tables.extend(snap.partition_ancestors(oid));
+    for table in tables {
+        for c in snap.foreign_keys_referencing(table) {
+            if c.kind != ConstraintKind::ForeignKey || !c.enforced {
+                continue;
+            }
+            let mut fk = fk_desc(snap, c)?;
+            if table != oid {
+                let mut clones = partition_descendants(snap, table)?;
+                clones.sort_unstable();
+                let n = clones.iter().position(|t| *t == oid).map_or(1, |i| i + 1);
+                fk.name = format!("{}_{n}", fk.name);
+                move_referenced_side(snap, &mut fk, oid)?;
+            }
+            let leaves = if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                leaf_partitions(snap, c.table)?
+            } else {
+                Vec::new()
+            };
+            // With no partition to store rows, the declared entry still runs the action's statement.
+            if leaves.is_empty() {
+                out.push(fk);
+                continue;
+            }
+            for leaf in leaves {
+                let mut per_leaf = fk.clone();
+                move_referencing_side(snap, &mut per_leaf, c.table, leaf)?;
+                out.push(per_leaf);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// All partitions below `table`, at any depth.
+fn partition_descendants(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
+    let mut out: Vec<Oid> = partitions_of(snap, table)?.into_iter().map(|(c, _)| c).collect();
+    let mut next = 0;
+    while let Some(&child) = out.get(next) {
+        next += 1;
+        for (grandchild, _) in partitions_of(snap, child)? {
+            if !out.contains(&grandchild) {
+                out.push(grandchild);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The partitions below `table` that store rows.
+pub(crate) fn leaf_partitions(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
+    let mut all = partition_descendants(snap, table)?;
+    all.retain(|t| snap.relation(*t).is_some_and(|r| r.kind != RelKind::PartitionedTable));
+    Ok(all)
+}
+
+/// Attribute numbers of relation `from` translated to the same-named columns of `to`.
+fn remap_attnums(snap: &CatalogSnapshot, from: Oid, to: Oid, attnums: &[i16]) -> Result<Vec<i16>> {
+    let from_rel = snap.relation(from).ok_or_else(|| relation_vanished(from))?;
+    let to_rel = snap.relation(to).ok_or_else(|| relation_vanished(to))?;
+    attnums
+        .iter()
+        .map(|&a| {
+            from_rel
+                .column(a)
+                .and_then(|c| to_rel.column_by_name(&c.name))
+                .map(|c| c.attnum)
+                .ok_or_else(|| PgError::internal(format!("attribute {a} of relation {from} has no counterpart in {to}")))
+        })
+        .collect()
+}
+
+/// Re-express the referencing columns of `fk`, declared on `from`, on its partition `to`.
+fn move_referencing_side(snap: &CatalogSnapshot, fk: &mut FkDesc, from: Oid, to: Oid) -> Result<()> {
+    fk.cols = remap_attnums(snap, from, to, &fk.cols)?;
+    fk.delete_set_columns = remap_attnums(snap, from, to, &fk.delete_set_columns)?;
+    fk.fk_table = to;
+    Ok(())
+}
+
+/// Re-express the referenced side of `fk` on partition `to` of the referenced table: its columns
+/// and its partition of the referenced unique index.
+pub(crate) fn move_referenced_side(snap: &CatalogSnapshot, fk: &mut FkDesc, to: Oid) -> Result<()> {
+    let belongs = |mut index: Oid| {
+        // The chain is at most as deep as the partition tree.
+        for _ in 0..=snap.partition_ancestors(to).len() {
+            if index == fk.ref_index {
+                return true;
+            }
+            match snap.index(index) {
+                Some(i) => index = i.parent,
+                None => break,
+            }
+        }
+        false
+    };
+    let index = snap
+        .indexes_of(to)
+        .into_iter()
+        .find(|i| belongs(i.oid))
+        .map(|i| i.oid)
+        .ok_or_else(|| PgError::internal(format!("partition {to} has no partition of index {}", fk.ref_index)))?;
+    fk.ref_cols = remap_attnums(snap, fk.ref_table, to, &fk.ref_cols)?;
+    fk.ref_index = index;
+    fk.ref_table = to;
+    (fk.ref_schema, fk.ref_table_name) = qualified_rel_name(snap, to)?;
+    Ok(())
 }
 
 /// Schema name of a namespace OID (a missing namespace is catalog corruption: XX000).
@@ -390,7 +541,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), stored.sql.clone()),
+        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
         None => (None, k.name.clone()),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })

@@ -11,7 +11,7 @@
 //!   `ObjectType::Table|View|MaterializedView|Index|Sequence|Type|Schema|Role|User|Database|...` ->
 //!   `DropKind` (`User` -> `Role`; `Database` -> `BoundStatement::DropDatabase`; `Collation|Stage|Stream|
 //!   Warehouse|...` -> 42601/0A000 as appropriate; `PURGE`, `TEMPORARY` 42601). `CASCADE` + `RESTRICT`
-//!   together: 42601. Targets: `DropTarget { schema, name, args: None }` via `Binder::qual`
+//!   together: 42601. Targets: `DropTarget { schema, name, special_role: false, args: None }` via `Binder::qual`
 //!   (3-part names with the wrong database 0A000 `cross-database references are not implemented`).
 //!   `DROP INDEX CONCURRENTLY` flag ignored. `DROP TABLE a, b` -> two targets.
 //! * `DropFunction { if_exists, func_desc: Vec<FunctionDesc>, drop_behavior }`, `DropProcedure`,
@@ -108,7 +108,7 @@ fn plain_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
 /// The DROP target of a schema-qualifiable name without arguments (tables, types, domains, ...).
 fn plain_target(b: &mut Binder, name: &ObjectName) -> Result<DropTarget> {
     let q = name_of(b, name)?;
-    Ok(DropTarget { schema: q.schema, name: q.name, args: None, all_args_lookup: false, arg_spellings: None })
+    Ok(DropTarget { schema: q.schema, name: q.name, special_role: false, args: None, all_args_lookup: false, arg_spellings: None })
 }
 
 /// `ObjectType` -> `DropKind` for the object types that go through `drop_by_names`.
@@ -138,13 +138,28 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
         let target = match kind {
             DropKind::Schema | DropKind::Role => {
                 let q = plain_name(b, name)?;
-                DropTarget { schema: None, name: q.name, args: None, all_args_lookup: false, arg_spellings: None }
+                DropTarget {
+                    schema: None, name: q.name, args: None, all_args_lookup: false, arg_spellings: None,
+                    special_role: kind == DropKind::Role && is_special_role(name),
+                }
             }
             _ => plain_target(b, name)?,
         };
         out.push(target);
     }
     Ok(out)
+}
+
+/// PG RoleSpec spellings, preserved until execution checks statement authorization.
+fn is_special_role(name: &ObjectName) -> bool {
+    match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => {
+            id.value == "public"
+                || (id.quote_style.is_none()
+                    && matches!(id.value.to_ascii_lowercase().as_str(), "public" | "current_user" | "session_user" | "current_role"))
+        }
+        _ => false,
+    }
 }
 
 /// The IN-argument types of a routine's written argument list as PG `TypeNameToString` spells them,
@@ -186,7 +201,7 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
-        out.push(DropTarget { schema: q.schema, name: q.name, args, all_args_lookup, arg_spellings });
+        out.push(DropTarget { schema: q.schema, name: q.name, special_role: false, args, all_args_lookup, arg_spellings });
     }
     Ok(out)
 }
@@ -421,7 +436,8 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
             }
             (Some(s.as_str()), t.as_str(), c.as_str())
         }
-        [_] => return Err(at(PgError::syntax("column name must be qualified", None), pos)),
+        // Raised by the grammar without a location (PG `makeColumnRef`), so no position.
+        [_] => return Err(PgError::syntax("column name must be qualified", None)),
         _ => {
             let dotted = parts.join(".");
             return Err(at(
@@ -601,7 +617,9 @@ fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Resul
             if if_exists {
                 return Ok(Resolved::Skip(notice(format!("database \"{}\" does not exist, skipping", q.name))));
             }
-            Err(at(errors::database_does_not_exist(&q.name), q.pos))
+            // PG only warns for a missing database: the COMMENT itself succeeds without effect.
+            let warning = errors::database_does_not_exist(&q.name).with_severity(Severity::Warning);
+            Ok(Resolved::Skip(warning))
         }
     }
 }
@@ -713,7 +731,7 @@ pub fn bind_comment_routine(
 
 /// `ExtraStatement::CommentConstraint`: COMMENT ON CONSTRAINT name ON table (PG
 /// `get_object_address_relobject`). The table must exist (42P01), and the constraint must be one of its
-/// constraints (42704 `constraint "c" for table "t" does not exist`). Domain constraints are not supported.
+/// constraints (42704 `constraint "c" for table "t" does not exist`). `ON DOMAIN` looks up a domain constraint.
 pub fn bind_comment_constraint(
     b: &mut Binder,
     name: &Ident,
@@ -721,9 +739,6 @@ pub fn bind_comment_constraint(
     domain: bool,
     comment: Option<&str>,
 ) -> Result<BoundStatement> {
-    if domain {
-        return Err(diag::unsupported_construct("COMMENT ON CONSTRAINT ... ON DOMAIN", None));
-    }
     // PG treats an empty string like NULL: both remove the comment.
     let text = match comment {
         Some(s) if !s.is_empty() => Some(s.to_string()),
@@ -731,6 +746,19 @@ pub fn bind_comment_constraint(
     };
     let q = name_of(b, table).map_err(drop_comment_position)?;
     let env = b.env;
+    if domain {
+        let type_oid = env
+            .lookup_type(q.schema.as_deref(), &q.name)?
+            .ok_or_else(|| errors::type_does_not_exist(&q.display()))?;
+        if !env.snapshot().type_obj(type_oid).is_some_and(|t| t.is_domain()) {
+            return Err(errors::not_a_domain(&q.display()));
+        }
+        let con_name = b.ident(name);
+        let Some(con) = env.snapshot().domain_constraints(type_oid).into_iter().find(|c| c.name == con_name) else {
+            return Err(errors::constraint_for_domain_does_not_exist(&con_name, &format_type(env, type_oid, -1)?));
+        };
+        return Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con.oid), text });
+    }
     let rel_oid = match env.lookup_class(q.schema.as_deref(), &q.name).map_err(|e| at(e, q.pos))? {
         Some(ClassRef::Relation(oid)) => oid,
         _ => return Err(errors::relation_does_not_exist(q.schema.as_deref(), &q.name)),
@@ -750,7 +778,7 @@ pub fn bind_comment_constraint(
 
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
-fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
+pub(super) fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
     if id.quote_style.is_none() {
         match id.value.to_ascii_lowercase().as_str() {
             "current_user" | "current_role" => return Ok(b.env.current_user()),

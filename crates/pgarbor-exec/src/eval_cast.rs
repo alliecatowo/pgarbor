@@ -201,17 +201,44 @@ pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type:
     let _ = result_type;
     let value = eval(ex, &c.arg, row)?;
     // A literal of a container type reports the error at the literal, as PG's input function does.
-    check_value_domains(ex, c.domain, &value).map_err(|e| match c.pos {
+    check_value_domains(ex, c.domain, &value).map_err(PgError::from).map_err(|e| match c.pos {
         Some(p) => e.with_position(p),
         None => e,
     })?;
     Ok(value)
 }
 
+/// Input conversion may report a failed domain constraint softly; an error
+/// raised by an expression evaluating the constraint remains a hard error.
+pub(crate) enum DomainCheckError {
+    Soft(PgError),
+    Hard(PgError),
+}
+
+impl From<PgError> for DomainCheckError {
+    fn from(error: PgError) -> Self { Self::Hard(error) }
+}
+
+impl From<DomainCheckError> for PgError {
+    fn from(error: DomainCheckError) -> Self {
+        match error {
+            DomainCheckError::Soft(e) | DomainCheckError::Hard(e) => e,
+        }
+    }
+}
+
+type DomainCheckResult = std::result::Result<(), DomainCheckError>;
+
+/// The domain constraints an input function applies to its result (PG `domain_in`): `value` was read as
+/// type `ty`, which may be a domain or hold domains in array elements or composite fields.
+pub(crate) fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> DomainCheckResult {
+    check_value_domains(ex, ty.oid, value)
+}
+
 /// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
 /// constraints, then the base type's parts), and the elements and fields of arrays and composites at
 /// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
-fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
     let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
     if info.is_domain() {
         check_domain_value(ex, ty, value)?;
@@ -222,7 +249,7 @@ fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> 
 }
 
 /// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
-fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
     if value.is_null() {
         return Ok(());
     }
@@ -254,7 +281,7 @@ fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()
 }
 
 /// The bounds of a range are values of its subtype, which may be or hold a domain.
-fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> Result<()> {
+fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> DomainCheckResult {
     if let Some(subtype) = pgarbor_types::range::range_subtype_of(&ex.se().env, ty) {
         for bound in range.values() {
             check_value_domains(ex, subtype, bound)?;
@@ -265,7 +292,7 @@ fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> Result<()> {
 
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
 /// violations and CHECK results of FALSE are errors; a NULL check result passes.
-fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<()> {
+fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> DomainCheckResult {
     let rt = domain_rt(ex, domain)?;
     if rt.not_null && value.is_null() {
         let name = domain_name(ex, domain)?;
@@ -273,7 +300,7 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
         let msg = format!("domain {shown} does not allow null values");
         let mut err = PgError::new(SqlState::NOT_NULL_VIOLATION, msg).with_datatype(name);
         err.schema = domain_schema(ex, domain);
-        return Err(err);
+        return Err(DomainCheckError::Soft(err));
     }
     for check in &rt.checks {
         let result = eval(ex, &check.expr, std::slice::from_ref(value))?;
@@ -285,7 +312,7 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
                 .with_datatype(name)
                 .with_constraint(check.name.clone());
             err.schema = domain_schema(ex, domain);
-            return Err(err);
+            return Err(DomainCheckError::Soft(err));
         }
     }
     Ok(())

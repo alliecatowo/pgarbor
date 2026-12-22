@@ -23,13 +23,15 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 #[path = "parser_ext.rs"]
 mod ext;
+#[path = "parser_trigger.rs"]
+mod trigger;
 #[path = "parser_routine.rs"]
 pub mod routine;
 
 use crate::diag;
 use crate::extra_stmt::{
-    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ColumnAttrAction, ExtraStatement,
-    MaintenanceOption, MaintenanceTarget, MatViewCmd,
+    AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
+    ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -44,17 +46,17 @@ use crate::syntax_error::location_from_message;
 ///   `DO`, `DROP OWNED`, `REASSIGN OWNED`, `ALTER SEQUENCE`, `ALTER DOMAIN`, `ALTER DATABASE`,
 ///   `ALTER MATERIALIZED VIEW`, `ALTER OPERATOR` (not FAMILY/CLASS) -> true;
 /// * recognized-unsupported PostgreSQL commands (the list in `extra_stmt` docs; also
-///   `CREATE {RULE|CAST|TABLESPACE|EVENT TRIGGER|FOREIGN TABLE|FOREIGN DATA WRAPPER|PUBLICATION|
+///   `CREATE {RULE|CAST|TABLESPACE|FOREIGN TABLE|FOREIGN DATA WRAPPER|PUBLICATION|
 ///   SUBSCRIPTION|STATISTICS|LANGUAGE|ACCESS METHOD|TRANSFORM|AGGREGATE|CONVERSION|USER MAPPING|
 ///   [TRUSTED] [PROCEDURAL] LANGUAGE|TEMP...}`, `ALTER {SYSTEM|DEFAULT PRIVILEGES|RULE|PUBLICATION|
 ///   SUBSCRIPTION|EXTENSION|TABLESPACE|FOREIGN TABLE|...}`, `SECURITY LABEL`, `IMPORT FOREIGN
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
-///   TABLESPACE|EVENT TRIGGER|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
+///   TABLESPACE|FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
-/// `CREATE EXTENSION`, `CREATE TRIGGER`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
+/// `CREATE EXTENSION`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
 pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
-    if ext::is_ext_statement(tokens) {
+    if ext::is_ext_statement(tokens) || trigger::is_trigger_statement(tokens) {
         return Ok(true);
     }
     Ok(route(&head_words(tokens)).is_some()
@@ -77,15 +79,21 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
 /// `Parser::parse_literal_string` accepts, incl. `$$..$$`), optional `LANGUAGE ident` before or after.
 /// Numbers in `SequenceOptionAst` keep sign and digits as text (`- 5` with the unary minus folded in).
 pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
-    if ext::is_ext_statement(&tokens) {
-        // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`.
+    // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`; trigger
+    // statements (amendment triggers-01): `parser_trigger`.
+    let is_trigger = trigger::is_trigger_statement(&tokens);
+    if is_trigger || ext::is_ext_statement(&tokens) {
         let dialect = PostgreSqlDialect {};
         let mut cx = Cx {
             p: Parser::new(&dialect).with_recursion_limit(RECURSION_LIMIT).with_tokens_with_locations(tokens.clone()),
             tokens,
             src,
         };
-        return ext::parse(&mut cx).map(ExtraStatement::Ext);
+        return if is_trigger {
+            trigger::parse(&mut cx).map(ExtraStatement::Trigger)
+        } else {
+            ext::parse(&mut cx).map(ExtraStatement::Ext)
+        };
     }
     if ctas_execute(&tokens) {
         return Ok(unsupported("CREATE TABLE AS EXECUTE"));
@@ -126,6 +134,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::CreateRole => parse_create_role(&mut cx),
             Known::AlterRole => parse_alter_role(&mut cx),
             Known::AlterDomain => parse_alter_domain(&mut cx),
+            Known::AlterDefaultPrivileges => parse_alter_default_privileges(&mut cx),
             Known::AlterDatabase => parse_alter_database(&mut cx),
             Known::AlterMaterializedView => parse_alter_matview(&mut cx),
             Known::AlterIndex => parse_alter_index(&mut cx),
@@ -159,6 +168,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
 /// Statement kinds this module parses fully.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Known {
+    AlterDefaultPrivileges,
     Refresh,
     Reindex,
     Cluster,
@@ -239,6 +249,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
     (&["ALTER", "DOMAIN"], Known::AlterDomain),
+    (&["ALTER", "DEFAULT", "PRIVILEGES"], Known::AlterDefaultPrivileges),
     (&["ALTER", "DATABASE"], Known::AlterDatabase),
     (&["ALTER", "MATERIALIZED", "VIEW"], Known::AlterMaterializedView),
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
@@ -255,23 +266,19 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "CONSTRAINT", "TRIGGER"], "CREATE TRIGGER"),
     (&["CREATE", "CAST"], "CREATE CAST"),
     (&["CREATE", "TABLESPACE"], "CREATE TABLESPACE"),
-    (&["CREATE", "EVENT", "TRIGGER"], "CREATE EVENT TRIGGER"),
     (&["CREATE", "FOREIGN", "TABLE"], "CREATE FOREIGN TABLE"),
     (&["CREATE", "FOREIGN", "DATA", "WRAPPER"], "CREATE FOREIGN DATA WRAPPER"),
     (&["CREATE", "SERVER"], "CREATE SERVER"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
-    (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "USER", "MAPPING"], "CREATE USER MAPPING"),
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
     (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
-    (&["ALTER", "DEFAULT", "PRIVILEGES"], "ALTER DEFAULT PRIVILEGES"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -279,19 +286,16 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "FOREIGN", "TABLE"], "ALTER FOREIGN TABLE"),
     (&["ALTER", "FOREIGN", "DATA", "WRAPPER"], "ALTER FOREIGN DATA WRAPPER"),
     (&["ALTER", "SERVER"], "ALTER SERVER"),
-    (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
     (&["DROP", "CAST"], "DROP CAST"),
     (&["DROP", "TABLESPACE"], "DROP TABLESPACE"),
-    (&["DROP", "EVENT", "TRIGGER"], "DROP EVENT TRIGGER"),
     (&["DROP", "FOREIGN", "TABLE"], "DROP FOREIGN TABLE"),
     (&["DROP", "FOREIGN", "DATA", "WRAPPER"], "DROP FOREIGN DATA WRAPPER"),
     (&["DROP", "SERVER"], "DROP SERVER"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
-    (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
@@ -794,13 +798,14 @@ fn parse_refresh(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::RefreshMaterializedView { name, concurrently, with_data })
 }
 
-/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`.
-/// Option lists (`(VERBOSE, ...)`) are not representable in the AST, so they are reported as
-/// unsupported rather than silently ignored.
+/// PG `ReindexStmt`: `REINDEX opt_reindex_option_list reindex_target opt_concurrently name`. The option list
+/// is parsed like the VACUUM / ANALYZE one (`utility_option_elem`); its meaning is checked by the binder.
 fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("REINDEX")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("REINDEX with options"));
+    let mut options = Vec::new();
+    if cx.token(&Token::LParen) {
+        options = cx.comma_list(maintenance_option)?;
+        cx.expect_token(&Token::RParen)?;
     }
     let kind = if cx.word("INDEX") {
         ReindexKind::Index
@@ -833,16 +838,36 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     };
     cx.finish()?;
-    Ok(ExtraStatement::Reindex { kind, name, concurrently })
+    Ok(ExtraStatement::Reindex { kind, options, name, concurrently })
 }
 
 /// PG `ClusterStmt`: `CLUSTER [VERBOSE] [qualified_name [USING name]]` and the parenthesized
-/// option form. VERBOSE and options change the output, which the AST cannot carry, so they are
-/// reported as unsupported.
+/// option form. Option names are checked as PG's grammar and `cluster.c` do (unknown names are
+/// 42601 at the name). VERBOSE changes the output (INFO progress lines), which the AST cannot
+/// carry, so it is reported as unsupported.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    if matches!(cx.peek().token, Token::LParen) {
-        return Ok(unsupported("CLUSTER with options"));
+    if cx.token(&Token::LParen) {
+        loop {
+            let t = cx.peek();
+            let Token::Word(w) = &t.token else {
+                return Err(cx.fail_at(&t));
+            };
+            let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+            if name != "verbose" {
+                let e = PgError::syntax(format!("unrecognized CLUSTER option \"{name}\""), None);
+                return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
+            }
+            cx.p.next_token();
+            if !matches!(cx.peek().token, Token::Comma | Token::RParen) {
+                cx.bool_value("VERBOSE")?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        cx.expect_token(&Token::RParen)?;
+        return Ok(unsupported("CLUSTER VERBOSE"));
     }
     if cx.word("VERBOSE") {
         return Ok(unsupported("CLUSTER VERBOSE"));
@@ -1401,6 +1426,116 @@ fn language_name(cx: &mut Cx<'_>) -> Result<Ident> {
 }
 
 /// PG `DropOwnedStmt`: `DROP OWNED BY role_list opt_drop_behavior`.
+/// PG `AlterDefaultPrivilegesStmt` (gram.y): `ALTER DEFAULT PRIVILEGES [DefACLOption ...] DefACLAction`.
+/// `DefACLOption` is `FOR {ROLE|USER} role_list` or `IN SCHEMA name_list` (each at most once). `DefACLAction`
+/// is `GRANT privileges ON target TO grantees [WITH GRANT OPTION]` or `REVOKE [GRANT OPTION FOR]
+/// privileges ON target FROM grantees [CASCADE|RESTRICT]`; `privileges` is `ALL [PRIVILEGES]` or a
+/// name list with optional column lists; `target` is `TABLES | FUNCTIONS | ROUTINES | SEQUENCES |
+/// TYPES | SCHEMAS | LARGE OBJECTS`. Singular `TABLE` and any other word are syntax errors.
+fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("DEFAULT")?;
+    cx.expect_word("PRIVILEGES")?;
+    let mut for_roles = Vec::new();
+    let mut schemas = Vec::new();
+    loop {
+        if cx.word("FOR") {
+            if !(cx.word("ROLE") || cx.word("USER")) {
+                return Err(cx.fail_here());
+            }
+            if !for_roles.is_empty() {
+                return Err(conflicting(cx, &cx.peek()));
+            }
+            for_roles.extend(cx.comma_list(role_spec)?);
+        } else if cx.word("IN") {
+            cx.expect_word("SCHEMA")?;
+            if !schemas.is_empty() {
+                return Err(conflicting(cx, &cx.peek()));
+            }
+            schemas.extend(cx.comma_list(|c| c.ident())?);
+        } else {
+            break;
+        }
+    }
+    let (is_grant, grant_option_for) = if cx.word("GRANT") {
+        (true, false)
+    } else if cx.word("REVOKE") {
+        let option_for = cx.word("GRANT");
+        if option_for {
+            cx.expect_word("OPTION")?;
+            cx.expect_word("FOR")?;
+        }
+        (false, option_for)
+    } else {
+        return Err(cx.fail_here());
+    };
+    let mut has_column_list = false;
+    let privileges = if cx.word("ALL") {
+        cx.word("PRIVILEGES");
+        None
+    } else {
+        let mut names = Vec::new();
+        loop {
+            names.push(cx.ident()?);
+            if cx.token(&Token::LParen) {
+                has_column_list = true;
+                cx.comma_list(|c| c.ident())?;
+                cx.expect_token(&Token::RParen)?;
+            }
+            if !cx.token(&Token::Comma) {
+                break;
+            }
+        }
+        Some(names)
+    };
+    cx.expect_word("ON")?;
+    let object = if cx.word("TABLES") {
+        DefaultAclObject::Tables
+    } else if cx.word("FUNCTIONS") || cx.word("ROUTINES") {
+        DefaultAclObject::Functions
+    } else if cx.word("SEQUENCES") {
+        DefaultAclObject::Sequences
+    } else if cx.word("TYPES") {
+        DefaultAclObject::Types
+    } else if cx.word("SCHEMAS") {
+        DefaultAclObject::Schemas
+    } else if cx.word("LARGE") {
+        cx.expect_word("OBJECTS")?;
+        DefaultAclObject::LargeObjects
+    } else {
+        return Err(cx.fail_here());
+    };
+    let grantees;
+    let mut with_grant_option = false;
+    let mut cascade = false;
+    if is_grant {
+        cx.expect_word("TO")?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
+        if cx.word("WITH") {
+            cx.expect_word("GRANT")?;
+            cx.expect_word("OPTION")?;
+            with_grant_option = true;
+        }
+    } else {
+        cx.expect_word("FROM")?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
+        cascade = parse_drop_behavior(cx);
+    }
+    cx.finish()?;
+    Ok(ExtraStatement::AlterDefaultPrivileges(AlterDefaultPrivileges {
+        for_roles,
+        schemas,
+        is_grant,
+        grant_option_for,
+        privileges,
+        has_column_list,
+        object,
+        grantees,
+        with_grant_option,
+        cascade,
+    }))
+}
+
 fn parse_drop_owned(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("DROP")?;
     cx.expect_word("OWNED")?;
@@ -2933,22 +3068,37 @@ mod tests {
     }
 
     #[test]
+    fn reindex_option_list() {
+        let ExtraStatement::Reindex { kind, options, name: target, concurrently } =
+            ok("REINDEX (VERBOSE, tablespace pg_default) TABLE t")
+        else {
+            panic!("expected REINDEX");
+        };
+        assert_eq!(kind, ReindexKind::Table);
+        assert_eq!(target, Some(name(&["t"])));
+        assert!(!concurrently);
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["VERBOSE", "TABLESPACE"]);
+        assert_eq!(options[1].value.as_deref(), Some("pg_default"));
+    }
+
+    #[test]
     fn reindex_forms() {
         assert_eq!(
             ok("REINDEX DATABASE CONCURRENTLY"),
-            ExtraStatement::Reindex { kind: ReindexKind::Database, name: None, concurrently: true }
+            ExtraStatement::Reindex { kind: ReindexKind::Database, options: Vec::new(), name: None, concurrently: true }
         );
         assert_eq!(
             ok("REINDEX TABLE s.t"),
-            ExtraStatement::Reindex { kind: ReindexKind::Table, name: Some(name(&["s", "t"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Table, options: Vec::new(), name: Some(name(&["s", "t"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SCHEMA x"),
-            ExtraStatement::Reindex { kind: ReindexKind::Schema, name: Some(name(&["x"])), concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::Schema, options: Vec::new(), name: Some(name(&["x"])), concurrently: false }
         );
         assert_eq!(
             ok("REINDEX SYSTEM"),
-            ExtraStatement::Reindex { kind: ReindexKind::System, name: None, concurrently: false }
+            ExtraStatement::Reindex { kind: ReindexKind::System, options: Vec::new(), name: None, concurrently: false }
         );
         let e = err("REINDEX SCHEMA");
         assert_eq!(e.message, "syntax error at end of input");
@@ -2967,6 +3117,11 @@ mod tests {
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None });
         assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        let e = err("CLUSTER (Bogus) t");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
+        assert_eq!(e.position, Some(10));
     }
 
     #[test]
@@ -3032,6 +3187,22 @@ mod tests {
             ok("COMMENT ON FUNCTION f() IS 'x'"),
             ExtraStatement::CommentRoutine { args: Some(ref a), .. } if a.is_empty()
         ));
+    }
+
+    #[test]
+    fn comment_on_constraint_forms() {
+        let ExtraStatement::CommentConstraint { domain, comment, .. } = ok("COMMENT ON CONSTRAINT c ON t IS 'x'")
+        else {
+            panic!("COMMENT ON CONSTRAINT parses");
+        };
+        assert!(!domain);
+        assert_eq!(comment.as_deref(), Some("x"));
+        assert!(matches!(
+            ok("COMMENT ON CONSTRAINT c ON DOMAIN d IS NULL"),
+            ExtraStatement::CommentConstraint { domain: true, comment: None, .. }
+        ));
+        let e = err("COMMENT ON CONSTRAINT c t IS 'x'");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
     }
 
     #[test]
@@ -3291,10 +3462,47 @@ mod tests {
 
     #[test]
     fn unsupported_commands_keep_feature_text() {
-        assert_eq!(
-            ok("ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO r"),
-            ExtraStatement::Unsupported { feature: "ALTER DEFAULT PRIVILEGES".into() }
-        );
+        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+    }
+
+    #[test]
+    fn alter_default_privileges_parses_every_clause() {
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP readers",
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP readers",
+        ] {
+            assert!(matches!(ok(sql), ExtraStatement::AlterDefaultPrivileges(ref s)
+                if s.grantees == vec![ident("readers")]));
+        }
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES FOR ROLE a FOR USER b GRANT SELECT ON TABLES TO r",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA a IN SCHEMA b GRANT SELECT ON TABLES TO r",
+        ] {
+            assert_eq!(err(sql).message, "conflicting or redundant options");
+        }
+
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES FOR ROLE a, b IN SCHEMA s GRANT ALL ON TABLES TO r WITH GRANT OPTION"),
+            ExtraStatement::AlterDefaultPrivileges(ref s)
+                if s.is_grant && s.with_grant_option && !s.grant_option_for && s.privileges.is_none()
+                    && s.for_roles.len() == 2 && s.schemas.len() == 1
+                    && s.object == DefaultAclObject::Tables && s.grantees.len() == 1 && !s.cascade
+        ));
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES REVOKE GRANT OPTION FOR SELECT (a), usage ON ROUTINES FROM PUBLIC CASCADE"),
+            ExtraStatement::AlterDefaultPrivileges(ref s)
+                if !s.is_grant && s.grant_option_for && s.has_column_list && s.cascade
+                    && s.object == DefaultAclObject::Functions && s.privileges.as_ref().is_some_and(|p| p.len() == 2)
+                    && s.for_roles.is_empty() && s.schemas.is_empty()
+        ));
+        assert!(matches!(
+            ok("ALTER DEFAULT PRIVILEGES GRANT SELECT ON LARGE OBJECTS TO PUBLIC"),
+            ExtraStatement::AlterDefaultPrivileges(ref s) if s.object == DefaultAclObject::LargeObjects
+        ));
+        assert!(run("ALTER DEFAULT PRIVILEGES").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLE TO PUBLIC").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM PUBLIC CASCADE RESTRICT").is_err());
+        assert!(run("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC CASCADE").is_err());
     }
 
     #[test]

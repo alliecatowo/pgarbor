@@ -13,6 +13,7 @@ use crate::model::{Acl, AclItem};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
+use pgarbor_types::extra_types::ACL_ROLE_OID;
 use pgarbor_types::{oids, Datum};
 
 /// Builds one row addressed by column name.
@@ -137,31 +138,14 @@ pub mod d {
         Datum::Array(Box::new(a))
     }
     /// `aclitem[]`; `None` -> NULL (default privileges).
-    pub fn acl_array(acl: Option<&Acl>, snapshot: &CatalogSnapshot) -> Datum {
+    pub fn acl_array(acl: Option<&Acl>) -> Datum {
         match acl {
             None => Datum::Null,
             Some(items) => {
-                let texts: Vec<Datum> = items.iter().map(|i| Datum::Text(aclitem_text(i, snapshot))).collect();
+                let role = |oid: Oid| format!("{ACL_ROLE_OID}{oid}");
+                let texts: Vec<Datum> = items.iter().map(|i| Datum::Text(i.to_text(&role))).collect();
                 Datum::Array(Box::new(Array::from_vec(oids::ACLITEM, texts)))
             }
         }
     }
-}
-
-/// `aclitem` canonical text with role names quoted as PG `putid` does (quotes unless every byte is
-/// `[A-Za-z0-9_]`); unknown roles print their numeric OID.
-pub fn aclitem_text(item: &AclItem, snapshot: &CatalogSnapshot) -> String {
-    let name = |o: Oid| -> String {
-        match snapshot.role_name(o) {
-            Some(n) => {
-                if n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    n.to_string()
-                } else {
-                    format!("\"{}\"", n.replace('"', "\"\""))
-                }
-            }
-            None => o.to_string(),
-        }
-    };
-    item.to_text(&name)
 }

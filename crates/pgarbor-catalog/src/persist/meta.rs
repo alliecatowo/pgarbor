@@ -314,6 +314,7 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             password: None,
             valid_until: None,
             config: Vec::new(),
+            superuser_config: Vec::new(),
         }),
     )?;
 
@@ -338,6 +339,7 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             locale: db.locale.map(str::to_string),
             acl: None,
             config: Vec::new(),
+            superuser_config: Vec::new(),
         }),
     )?;
 

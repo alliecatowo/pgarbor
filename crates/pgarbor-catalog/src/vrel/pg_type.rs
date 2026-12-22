@@ -334,7 +334,7 @@ fn user_row(
         analyze = regproc_oid("array_typanalyze");
     }
     if let Some(obj) = own {
-        acl = d::acl_array(obj.acl.as_ref(), snapshot);
+        acl = d::acl_array(obj.acl.as_ref());
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());

@@ -31,6 +31,7 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
 use pgarbor_common::{Oid, PgError, Result};
@@ -72,6 +73,18 @@ pub fn run_followups(
     rewrite_table_oid: Option<Oid>,
     rewrites: &[ColumnRewrite],
 ) -> Result<()> {
+    let rewrites: Vec<(Oid, ColumnRewrite)> =
+        rewrite_table_oid.iter().flat_map(|t| rewrites.iter().map(move |r| (*t, r.clone()))).collect();
+    run_followups_by_table(cx, follow_ups, &rewrites)
+}
+
+/// [`run_followups`] for a statement that changes columns of several relations (ALTER TABLE
+/// recursion): each rewritten table gets the rewrites listed under its OID.
+pub(crate) fn run_followups_by_table(
+    cx: &mut ExecContext,
+    follow_ups: &[FollowUp],
+    rewrites: &[(Oid, ColumnRewrite)],
+) -> Result<()> {
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -87,9 +100,10 @@ pub fn run_followups(
                     continue;
                 }
                 rewritten.push(*table);
-                let rw: &[ColumnRewrite] = if rewrite_table_oid == Some(*table) { rewrites } else { &[] };
+                let rw: Vec<ColumnRewrite> =
+                    rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
                 crate::event_trigger::table_rewrite(&mut *cx)?;
-                rewrite_table(&mut *cx, *table, rw)?;
+                rewrite_table(&mut *cx, *table, &rw)?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,
         }
@@ -306,10 +320,22 @@ fn sequence_params(se: &SessionEnv, oid: Oid) -> Result<SequenceParams> {
 /// Bound expression of the default (or generation expression) of column `attnum` of `rel` in the
 /// session's catalog, executable over a table row. `None` when the column has no default.
 fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExpr>> {
-    let relation = se.env.snapshot().relation(rel).ok_or_else(|| error::relation_vanished(rel))?;
-    let stored = match relation.columns.iter().find(|c| c.attnum == attnum).and_then(|c| c.default.as_ref()) {
+    let snap = se.env.snapshot();
+    let relation = snap.relation(rel).ok_or_else(|| error::relation_vanished(rel))?;
+    let column = relation.columns.iter().find(|c| c.attnum == attnum);
+    let stored = match column.and_then(|c| c.default.as_ref()) {
         Some(d) => d.expr.clone(),
-        None => return Ok(None),
+        None => match column.and_then(|c| c.identity) {
+            // PG `build_column_default`: an identity column's per-row value is `nextval` of its sequence,
+            // which pg_attrdef never stores. Written as schema-qualified regclass text, like the catalog does.
+            Some(identity) => {
+                let seq = snap.sequence(identity.sequence).ok_or_else(|| error::relation_vanished(identity.sequence))?;
+                let schema = snap.namespace(seq.namespace).ok_or_else(|| error::relation_vanished(seq.namespace))?;
+                let qualified = format!("{}.{}", pgarbor_types::text::format::quote_identifier(&schema.name)?, pgarbor_types::text::format::quote_identifier(&seq.name)?);
+                StoredExpr { sql: format!("nextval('{}'::regclass)", qualified.replace('\'', "''")), ..StoredExpr::default() }
+            }
+            None => return Ok(None),
+        },
     };
     let (name, ty) = relation
         .columns

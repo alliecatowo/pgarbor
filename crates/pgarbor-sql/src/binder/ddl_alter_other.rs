@@ -155,11 +155,10 @@ pub fn bind_alter_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
 
 /// `Statement::AlterRole` / `AlterUser`.
 pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let env = b.env;
     match stmt {
         Statement::AlterRole { name, operation } => {
-            let role_name = b.ident(name);
-            let role = env.role_oid(&role_name)?;
+            // A RoleSpec: unquoted CURRENT_USER / CURRENT_ROLE / SESSION_USER name the session roles.
+            let role = super::ddl_drop::owned_role_oid(b, name)?;
             match operation {
                 AlterRoleOperation::RenameRole { role_name: new_id } => {
                     let new_name = b.ident(new_id);

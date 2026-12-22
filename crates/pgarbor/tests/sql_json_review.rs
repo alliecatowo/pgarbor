@@ -68,3 +68,13 @@ fn nested_json_array_query_is_bound_and_executed_once_per_level() {
         Datum::text("[[[1]]]"), Datum::text("[[1], \n [2,3]]"),
     ]]);
 }
+
+#[test]
+fn object_key_and_value_are_separate_comparison_operands() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT JSON_OBJECT(1 = 1 : 2 = 2)::text, JSON_OBJECTAGG(1 = 1 : 2 = 2)::text";
+    assert_eq!(rows(&mut s, sql), vec![vec![
+        Datum::text(r#"{"true" : true}"#), Datum::text(r#"{ "true" : true }"#),
+    ]]);
+}

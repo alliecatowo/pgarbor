@@ -396,7 +396,7 @@ mod tests {
     fn scan_of(oid: pgarbor_common::Oid, ncols: usize) -> LogicalPlan {
         let table = TableRef {
             check_as: None,
-            oid: 16384,
+            oid,
             schema: "public".to_string(),
             name: "t".to_string(),
             alias: "t".to_string(),

@@ -201,6 +201,31 @@ pub struct McvItem {
     pub base_frequency: f64,
 }
 
+/// The `stxdmcv` bytes of a multivariate MCV list: the type of each dimension (the values print through
+/// them in `pg_mcv_list_items`), then the items. Our own encoding, not PG's `pg_mcv_list` layout.
+#[derive(Serialize)]
+struct McvListOut<'a> {
+    types: &'a [Oid],
+    items: &'a [McvItem],
+}
+
+#[derive(Deserialize)]
+struct McvListIn {
+    types: Vec<Oid>,
+    items: Vec<McvItem>,
+}
+
+/// Encode an MCV list for `stxdmcv`.
+pub fn encode_mcv_list(types: &[Oid], items: &[McvItem]) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&McvListOut { types, items })
+}
+
+/// Decode `stxdmcv` bytes written by [`encode_mcv_list`]: `(dimension types, items)`.
+pub fn decode_mcv_list(bytes: &[u8]) -> serde_json::Result<(Vec<Oid>, Vec<McvItem>)> {
+    let list: McvListIn = serde_json::from_slice(bytes)?;
+    Ok((list.types, list.items))
+}
+
 /// PG `statext_ndistinct_out` (the type output of `pg_ndistinct`).
 pub fn ndistinct_text(items: &[NDistinctItem]) -> String {
     let parts: Vec<String> = items
@@ -343,5 +368,44 @@ mod tests {
             DependencyItem { attrs: vec![1, 2, 3], degree: 0.0005 },
         ];
         assert_eq!(dependencies_text(&deps), "{\"1 => 2\": 1.000000, \"1, 2 => 3\": 0.000500}");
+    }
+}
+
+#[cfg(test)]
+mod mcv_list_tests {
+    use super::*;
+
+    #[test]
+    fn mcv_list_round_trips_types_values_and_frequencies() {
+        let items = vec![McvItem {
+            values: vec![Datum::Int4(1), Datum::Null],
+            frequency: 0.25,
+            base_frequency: 0.5,
+        }];
+        let bytes = encode_mcv_list(&[23, 25], &items).expect("encode");
+        let (types, back) = decode_mcv_list(&bytes).expect("decode");
+        assert_eq!(types, vec![23, 25]);
+        assert_eq!(back, items);
+    }
+
+    #[test]
+    fn mcv_list_round_trips_nonfinite_floats() {
+        let items = vec![McvItem {
+            values: vec![Datum::Float8(f64::NAN), Datum::Float8(f64::INFINITY), Datum::Float8(f64::NEG_INFINITY)],
+            frequency: 0.25,
+            base_frequency: 0.5,
+        }];
+        let bytes = encode_mcv_list(&[701, 701, 701], &items).expect("encode");
+        let (types, back) = decode_mcv_list(&bytes).expect("decode");
+        assert_eq!(types, vec![701, 701, 701]);
+        for (a, b) in items[0].values.iter().zip(&back[0].values) {
+            let (Datum::Float8(a), Datum::Float8(b)) = (a, b) else { panic!("expected float8") };
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn corrupt_mcv_bytes_are_an_error_not_a_panic() {
+        assert!(decode_mcv_list(b"\x00not an mcv list").is_err());
     }
 }

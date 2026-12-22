@@ -815,6 +815,9 @@ impl TypeEnv for CatalogEnv {
     fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
         self.lookup_type(schema, typname).ok().flatten()
     }
+    fn type_by_name_checked(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
+        self.lookup_type(schema, typname)
+    }
     fn enum_labels(&self, oid: Oid) -> Option<Arc<[EnumLabel]>> {
         self.enum_labels_of(oid).ok().flatten()
     }
@@ -912,6 +915,9 @@ impl TypeEnv for CatalogEnv {
     }
     fn reg_as_oid(&self) -> bool {
         self.reg_as_oid
+    }
+    fn reads_role_oids(&self) -> bool {
+        self.reads_role_oids
     }
     fn reg_name(&self, kind: RegKind, oid: Oid) -> Option<String> {
         if let Some(mut seen) = self.reg_seen.as_ref().and_then(|seen| seen.lock().ok()) {

@@ -494,6 +494,7 @@ pub fn build_call(
                 volatility: info.volatility,
                 strict: info.strict,
                 is_cast_call,
+                sql_extract: false,
                 packed_arg: false,
             })),
             resolved.ret,
@@ -600,6 +601,7 @@ pub fn build_call(
             volatility: info.volatility,
             strict: info.strict,
             is_cast_call,
+            sql_extract: false,
             packed_arg,
         })),
         resolved.ret,
@@ -638,6 +640,14 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
 }
 
+/// Marks the `extract` call of `EXTRACT(field FROM src)` so the deparser keeps the SQL syntax.
+fn mark_sql_extract(mut e: BoundExpr) -> BoundExpr {
+    if let ExprKind::FuncCall(f) = &mut e.kind {
+        f.sql_extract = true;
+    }
+    e
+}
+
 /// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
 /// the word before the `(` and blanks that precede the operand's first token.
 fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
@@ -661,7 +671,8 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 pos,
             );
             let src = bind_arg(b, expr, ec)?;
-            pg_call(b, "extract", vec![field_arg, src], pos, ec)
+            let call = pg_call(b, "extract", vec![field_arg, src], pos, ec)?;
+            Ok(mark_sql_extract(call))
         }
         Expr::Substring { expr, substring_from, substring_for, shorthand, .. } => {
             let mut args = vec![bind_arg(b, expr, ec)?];
@@ -843,10 +854,10 @@ fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Expr>> {
 
 /// `t.*` as a call argument: the whole-row reference to `t` (PG `transformColumnRef`, `A_Star` after
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
-fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
+pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
-    if q.schema.is_none() {
-        if let Some(row) = scope::whole_row(b, &q.name, q.pos)? {
+    if q.catalog.is_none() {
+        if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
     }
@@ -857,8 +868,39 @@ fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
 /// `ROW(..)`: like [`plain_exprs`], but `t.*` arguments expand to the columns of `t`
 /// (PG `transformExpressionList` expands `A_Star` references for a row constructor).
 fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+    let fields = bind_row_call_fields(b, f, pos, ec)?;
+    expr_misc::row_from_args(b, fields)
+}
+
+/// Fields of a row constructor written as `(a, b)` or `ROW(...)`; `None` for any other expression.
+pub(super) fn bind_row_fields(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Option<Vec<BoundArg>>> {
+    match e {
+        Expr::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(bind_arg(b, item, ec)?);
+            }
+            Ok(Some(out))
+        }
+        Expr::Function(f) if is_row_keyword(f) => {
+            let pos = b.pos(e);
+            bind_row_call_fields(b, f, pos, ec).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Is `f` the `ROW(...)` constructor (the unquoted keyword, not a function named "row")?
+pub(super) fn is_row_keyword(f: &Function) -> bool {
+    match f.name.0.as_slice() {
+        [sqlparser::ast::ObjectNamePart::Identifier(id)] => id.quote_style.is_none() && id.value.eq_ignore_ascii_case("row"),
+        _ => false,
+    }
+}
+
+fn bind_row_call_fields(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -> Result<Vec<BoundArg>> {
     let list = match &f.args {
-        FunctionArguments::None => return expr_misc::row_from_args(b, Vec::new()),
+        FunctionArguments::None => return Ok(Vec::new()),
         FunctionArguments::Subquery(_) => return Err(diag::syntax("syntax error", pos)),
         FunctionArguments::List(list) => list,
     };
@@ -879,7 +921,7 @@ fn bind_row_call(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) ->
             _ => return Err(diag::syntax("syntax error", pos)),
         }
     }
-    expr_misc::row_from_args(b, out)
+    Ok(out)
 }
 
 /// Special names handled without function lookup (module docs step 2). `None` when `name` is an
@@ -942,7 +984,7 @@ fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u
         "merge_action" => super::merge::bind_merge_action(b, f, pos)?,
         "row" => bind_row_call(b, f, pos, ec)?,
         "array" => match &f.args {
-            FunctionArguments::Subquery(q) => expr_sublink::bind_array_subquery(b, q, ec)?,
+            FunctionArguments::Subquery(q) => expr_sublink::bind_array_subquery(b, q, pos, ec)?,
             _ => return Ok(None),
         },
         _ => return Ok(None),

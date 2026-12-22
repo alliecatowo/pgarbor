@@ -8,7 +8,8 @@ use sqlparser::ast::{AlterPolicy, AlterPolicyOperation, CreatePolicy, CreatePoli
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::stored::{bind_relation_expr, store_expr};
-use crate::diag::ExprClause;
+use crate::diag::{self, ExprClause};
+use crate::names::QualName;
 use crate::ir::{BoundStatement, PolicyStmt};
 
 fn policy_ctx() -> ExprCtx {
@@ -60,9 +61,23 @@ fn role_list(b: &mut Binder, roles: Option<&Vec<Owner>>) -> Result<Vec<Oid>> {
     Ok(out)
 }
 
-/// The policy's table (PG `RangeVarGetRelidExtended` with `RangeVarCallbackForPolicy` for CREATE/ALTER).
-fn policy_table(b: &mut Binder, name: &ObjectName, missing_ok: bool) -> Result<Option<Oid>> {
+/// Refuse a relation name in another database (PG `RangeVarGetRelidExtended`: quoted, no position).
+pub(super) fn check_relation_database(b: &Binder, qn: &QualName) -> Result<()> {
+    match &qn.catalog {
+        Some(c) if *c != b.ctx.session.database => {
+            let schema = qn.schema.as_deref().unwrap_or_default();
+            Err(diag::cross_database_relation(&format!("{c}.{schema}.{}", qn.name), None))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The relation a policy or trigger statement names (PG `RangeVarGetRelidExtended`). `None`, with a
+/// NOTICE, when it is missing and the statement said IF EXISTS.
+pub(super) fn named_relation(b: &mut Binder, name: &ObjectName, missing_ok: bool) -> Result<Option<Oid>> {
     let qn = b.qual(name)?;
+    // Before any lookup, so IF EXISTS cannot suppress it.
+    check_relation_database(b, &qn)?;
     let env = b.env;
     if let Some(schema) = qn.schema.as_deref() {
         if env.namespace_oid(schema).is_err() {
@@ -121,7 +136,7 @@ pub fn bind_create_policy(b: &mut Binder, p: &CreatePolicy) -> Result<BoundState
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "only WITH CHECK expression allowed for INSERT"));
     }
     let roles = role_list(b, p.to.as_ref())?;
-    let table = match policy_table(b, &p.table_name, false)? {
+    let table = match named_relation(b, &p.table_name, false)? {
         Some(t) => t,
         None => return Err(PgError::internal("policy table missing")),
     };
@@ -167,7 +182,7 @@ fn check_policy_table(b: &Binder, table: Oid) -> Result<()> {
 pub fn bind_alter_policy(b: &mut Binder, p: &AlterPolicy) -> Result<BoundStatement> {
     match &p.operation {
         AlterPolicyOperation::Rename { new_name } => {
-            let table = policy_table(b, &p.table_name, false)?.ok_or_else(|| PgError::internal("policy table missing"))?;
+            let table = named_relation(b, &p.table_name, false)?.ok_or_else(|| PgError::internal("policy table missing"))?;
             check_policy_table(b, table)?;
             let name = b.ident(&p.name);
             let new_name = b.ident(new_name);
@@ -178,7 +193,7 @@ pub fn bind_alter_policy(b: &mut Binder, p: &AlterPolicy) -> Result<BoundStateme
                 Some(list) => Some(role_list(b, Some(list))?),
                 None => None,
             };
-            let table = policy_table(b, &p.table_name, false)?.ok_or_else(|| PgError::internal("policy table missing"))?;
+            let table = named_relation(b, &p.table_name, false)?.ok_or_else(|| PgError::internal("policy table missing"))?;
             check_policy_table(b, table)?;
             let name = b.ident(&p.name);
             let using = match using {
@@ -201,7 +216,7 @@ pub fn bind_alter_policy(b: &mut Binder, p: &AlterPolicy) -> Result<BoundStateme
 /// DROP POLICY [IF EXISTS] name ON table [CASCADE | RESTRICT].
 pub fn bind_drop_policy(b: &mut Binder, p: &DropPolicy) -> Result<BoundStatement> {
     let name = b.ident(&p.name);
-    match policy_table(b, &p.table_name, p.if_exists)? {
+    match named_relation(b, &p.table_name, p.if_exists)? {
         Some(table) => Ok(BoundStatement::Policy(Box::new(PolicyStmt::Drop { table, name, missing_ok: p.if_exists }))),
         None => Ok(BoundStatement::Noop { tag: "DROP POLICY".into(), notices: std::mem::take(&mut b.notices) }),
     }

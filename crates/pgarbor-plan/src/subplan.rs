@@ -92,7 +92,7 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 
 /// Plan one sub-link (`sl`, already processed for its `test`) into a `SubPlan` expression of type `ty`.
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
-    let SubLink { kind, test, ops, subquery } = sl;
+    let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     let mut root = planner::plan_query_node(&mut *st, &subquery)?;
     let corr = correlate_body(&mut root)?;
@@ -109,7 +109,7 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
         is_initplan,
         volatility: corr.volatility,
     });
-    let sub = SubPlanRef { plan_id: id, kind, test, ops, args: corr.args, use_hash };
+    let sub = SubPlanRef { plan_id: id, kind, test, ops, eq_ops, args: corr.args, use_hash };
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
 }
 
@@ -473,6 +473,7 @@ mod tests {
                 kind: SubLinkKind::Exists,
                 test: None,
                 ops: Vec::new(),
+                eq_ops: Vec::new(),
                 args: vec![col(2, 5, 3)],
                 use_hash: false,
             })),

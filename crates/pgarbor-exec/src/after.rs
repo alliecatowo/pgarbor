@@ -16,9 +16,9 @@
 //! A savepoint level records the queue length, the modes and the firing counter. Rolling back to it
 //! drops newer events, restores the modes, and makes events that fired since then pending again, so an
 //! event stays in the queue, marked, until no level can bring it back.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
-use pgarbor_catalog::model::{Constraint, FkAction};
+use pgarbor_catalog::model::{Constraint, FkAction, TriggerEvent};
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::ConstraintsSet;
@@ -43,12 +43,15 @@ pub enum AfterEvent {
     /// Row `rowid` was stored in unique index `index` of deferrable `constraint` although another row
     /// may have the same key (`unique_key_recheck`).
     UniqueRecheck { constraint: Oid, index: Oid, table: Oid, rowid: u64 },
+    /// An AFTER trigger with the row images of the change that queued it.
+    Trigger { trigger: Oid, table: Oid, event: TriggerEvent, old: Option<Vec<Datum>>, new: Option<Vec<Datum>> },
 }
 
 impl AfterEvent {
-    /// The constraint the event enforces.
+    /// The constraint the event enforces; 0 for a trigger, whose constraint is found by `is_deferred`.
     fn constraint(&self) -> Oid {
         match self {
+            AfterEvent::Trigger { .. } => 0,
             AfterEvent::FkCheck { fk, .. } | AfterEvent::FkAction { fk, .. } => *fk,
             AfterEvent::UniqueRecheck { constraint, .. } => *constraint,
         }
@@ -57,7 +60,10 @@ impl AfterEvent {
     /// The table whose modification caused the event.
     fn table(&self) -> Oid {
         match self {
-            AfterEvent::FkCheck { table, .. } | AfterEvent::FkAction { table, .. } | AfterEvent::UniqueRecheck { table, .. } => *table,
+            AfterEvent::FkCheck { table, .. }
+            | AfterEvent::FkAction { table, .. }
+            | AfterEvent::UniqueRecheck { table, .. }
+            | AfterEvent::Trigger { table, .. } => *table,
         }
     }
 }
@@ -226,18 +232,31 @@ pub fn queue_row_events(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
     rechecks: &[Oid],
+    updated: &[i16],
 ) -> Result<()> {
-    queue_rechecks(ex, td, rowid, rechecks, true);
+    let start = ex.cx.stmt.after.len();
+    queue_rechecks(ex, td, rowid, rechecks);
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated)?;
     fk::queue_events(ex, td, rowid, old, new)?;
-    queue_rechecks(ex, td, rowid, rechecks, false);
+    let snap = ex.cx.se.env.snapshot();
+    // Only sort this row's events, leaving earlier rows and statements ordered.
+    ex.cx.stmt.after[start..].sort_by_cached_key(|event| match event {
+        AfterEvent::Trigger { trigger, .. } => snap.trigger(*trigger).map(|t| t.name.clone()).unwrap_or_default(),
+        AfterEvent::FkAction { fk, .. } => format!("RI_ConstraintTrigger_a_{fk}"),
+        AfterEvent::FkCheck { fk, .. } => format!("RI_ConstraintTrigger_c_{fk}"),
+        AfterEvent::UniqueRecheck { constraint, index, .. } => {
+            let prefix = if td.indexes.iter().any(|i| i.primary && i.oid == *index) { "PK" } else { "Unique" };
+            format!("{prefix}_ConstraintTrigger_{constraint}")
+        }
+    });
     Ok(())
 }
 
-fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid], primary: bool) {
+fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid]) {
     if rechecks.is_empty() {
         return;
     }
-    for idx in td.indexes.iter().filter(|i| i.primary == primary && rechecks.contains(&i.oid)) {
+    for idx in td.indexes.iter().filter(|i| rechecks.contains(&i.oid)) {
         if let Some((constraint, _)) = &idx.constraint {
             ex.cx.stmt.after.push(AfterEvent::UniqueRecheck {
                 constraint: *constraint,
@@ -252,7 +271,13 @@ fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid
 /// Is `event` deferred under `modes`? Only checks can be: a referential action that changes rows, and
 /// RESTRICT, always run with their statement.
 fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> bool {
-    let Some(c) = snap.constraint(event.constraint()) else { return false };
+    let constraint = match event {
+        AfterEvent::Trigger { trigger, table, .. } => {
+            snap.triggers_of(*table).find(|t| t.oid == *trigger).map_or(0, |t| t.constraint)
+        }
+        _ => event.constraint(),
+    };
+    let Some(c) = snap.constraint(constraint) else { return false };
     if let (AfterEvent::FkAction { new_key, .. }, Some(f)) = (event, &c.fk) {
         let action = if new_key.is_some() { f.on_update } else { f.on_delete };
         if action != FkAction::NoAction {
@@ -263,26 +288,30 @@ fn is_deferred(snap: &CatalogSnapshot, modes: &Modes, event: &AfterEvent) -> boo
 }
 
 fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
-    if ex.cx.se.env.snapshot().constraint(event.constraint()).is_none() {
+    if !matches!(event, AfterEvent::Trigger { .. }) && ex.cx.se.env.snapshot().constraint(event.constraint()).is_none() {
         // Dropped since (with the other table of a foreign key): there is nothing left to enforce.
         return Ok(());
     }
     match event {
-        AfterEvent::FkCheck { fk, rowid, .. } => fk::fire_check(ex, fk, rowid),
-        AfterEvent::FkAction { fk, old_key, new_key, .. } => fk::fire_action(ex, fk, &old_key, new_key.as_deref()),
+        AfterEvent::Trigger { trigger, table, event, old, new } => {
+            crate::triggers::fire_after(ex.cx, trigger, table, event, old.as_deref(), new.as_deref())
+        }
+        AfterEvent::FkCheck { fk, table, rowid } => fk::fire_check(ex, table, fk, rowid),
+        AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),
         AfterEvent::UniqueRecheck { index, table, rowid, .. } => index_maint::fire_unique_recheck(ex, table, index, rowid),
     }
 }
 
 /// End of a query (module docs): fire what is due and hand the rest to the transaction.
 pub fn finish_query(cx: &mut ExecContext) -> Result<()> {
-    if cx.stmt.after.is_empty() {
-        return Ok(());
+    let mut done = Ok(());
+    if !cx.stmt.after.is_empty() {
+        // The events read the latest rows, not the snapshot the query ran on.
+        let view = cx.stmt.view.take();
+        done = drain_query(cx);
+        cx.stmt.view = view;
     }
-    // The events read the latest rows, not the snapshot the query ran on.
-    let view = cx.stmt.view.take();
-    let done = drain_query(cx);
-    cx.stmt.view = view;
+    cx.stmt.statement_triggers = Default::default();
     done
 }
 
@@ -291,18 +320,24 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
     let mut ticks = 0;
     while !cx.stmt.after.is_empty() {
         let batch = std::mem::take(&mut cx.stmt.after);
-        let mut due = Vec::with_capacity(batch.len());
+        let mut due = VecDeque::with_capacity(batch.len());
         for event in batch {
             if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event) {
                 cx.stmt.deferred.defer(event);
             } else {
-                due.push(event);
+                due.push_back(event);
             }
         }
-        for event in due {
+        // What the query itself queued is all in `due`.
+        cx.stmt.statement_triggers.requeued_after.clear();
+        while let Some(event) = due.pop_front() {
             let mut ex = Executor::new(&mut rt, &mut *cx);
             ex.tick(&mut ticks)?;
             fire(&mut ex, event)?;
+            // A referential action writing the same table again cancels the calls not yet fired.
+            for (table, kind) in std::mem::take(&mut cx.stmt.statement_triggers.requeued_after) {
+                due.retain(|queued| !crate::triggers::is_after_statement(queued, table, kind));
+            }
         }
     }
     Ok(())

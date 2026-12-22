@@ -94,6 +94,12 @@ impl<'a> CatalogTxn<'a> {
                 .get(parent)
                 .cloned()
                 .ok_or_else(|| errors::cache_lookup_failed("relation", *parent))?;
+            if !is_partition && spec.extra.partition_key.is_some() {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    "cannot create partitioned table as inheritance child",
+                ));
+            }
             if seen_parents.contains(parent) {
                 return Err(PgError::new(
                     SqlState::DUPLICATE_TABLE,
@@ -478,11 +484,34 @@ impl<'a> CatalogTxn<'a> {
             }
             None => None,
         };
+        // A partition's identity columns share the parent's identity sequence (PG copies attidentity to the
+        // partition; the sequence is the parent's, so no new sequence is created for the partition).
+        let parent_identities: Vec<(String, Identity)> = match &partition_of {
+            Some(p) => self
+                .data()
+                .relations
+                .get(&p.parent)
+                .map(|parent| {
+                    parent
+                        .columns
+                        .iter()
+                        .filter(|c| !c.dropped)
+                        .filter_map(|c| c.identity.map(|idn| (c.name.clone(), idn)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         self.update_relation(table, |r| {
             for (i, c) in r.columns.iter_mut().enumerate() {
                 if let (Some(l), Some(n)) = (merged.is_local.get(i), merged.inh_count.get(i)) {
                     c.is_local = *l;
                     c.inh_count = *n;
+                }
+                if c.identity.is_none() && !c.dropped {
+                    if let Some((_, idn)) = parent_identities.iter().find(|(name, _)| *name == c.name) {
+                        c.identity = Some(*idn);
+                    }
                 }
             }
             r.inherits = parents.clone();
@@ -515,6 +544,16 @@ impl<'a> CatalogTxn<'a> {
                             SqlState::INVALID_OBJECT_DEFINITION,
                             format!(
                                 "constraint \"{}\" conflicts with inherited constraint on relation \"{}\"",
+                                k.name, rel.name
+                            ),
+                        ));
+                    }
+                    // PG `MergeWithExistingConstraint`: the local definition may not opt out of enforcement.
+                    if k.enforced && !c.enforced {
+                        return Err(PgError::new(
+                            SqlState::INVALID_OBJECT_DEFINITION,
+                            format!(
+                                "constraint \"{}\" conflicts with NOT ENFORCED constraint on relation \"{}\"",
                                 k.name, rel.name
                             ),
                         ));

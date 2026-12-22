@@ -316,7 +316,8 @@ fn int8_arg(args: &[Datum]) -> Result<i64> {
 /// non-NULL value goes through its type's output function. NULL must be handled by the caller.
 fn value_str<'a>(ioc: &IoCtx, ty: TypeId, d: &'a Datum) -> Result<Cow<'a, str>> {
     match d {
-        Datum::Text(s) => Ok(Cow::Borrowed(s.as_str())),
+        // An `aclitem` value holds role OIDs that its output function turns into names.
+        Datum::Text(s) if ty.oid != crate::oids::ACLITEM => Ok(Cow::Borrowed(s.as_str())),
         other => io::output(ioc, ty, other).map(Cow::Owned),
     }
 }
