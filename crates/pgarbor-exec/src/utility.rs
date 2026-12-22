@@ -109,6 +109,7 @@ pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
         return Err(PgError::unimplemented("EXE-39", format!("DO blocks in language {}", d.language)));
     }
     let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);
+    remember_boundary(cx, nonatomic);
     crate::plpgsql::run_inline(cx, &d.code, nonatomic)?;
     Ok(ExecResult::command("DO"))
 }
@@ -122,6 +123,7 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     crate::perm::require_function_privilege(&cx.se, &f)?;
     // PG `ExecuteCallStmt`: a SECURITY DEFINER procedure, or one with a SET clause, runs atomically.
     let nonatomic = nonatomic && !f.security_definer && f.config.is_empty();
+    remember_boundary(cx, nonatomic);
     let mut args = Vec::with_capacity(c.args.len());
     let mut arg_types = Vec::with_capacity(c.args.len());
     for a in &c.args {
@@ -188,10 +190,51 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
     Ok(ExecResult::Rows { desc, rows: vec![values], tag: "CALL".to_string() })
 }
 
-/// COMMIT / ROLLBACK inside a non-atomic procedure or DO block.
+/// Keep the catalog of the running transaction's start for a later `ROLLBACK`.
+fn remember_boundary(cx: &mut ExecContext, nonatomic: bool) {
+    if nonatomic && cx.stmt.boundary_env.is_none() {
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
+    }
+}
+
+/// COMMIT / ROLLBACK inside a non-atomic procedure or DO block (PG `_SPI_commit` /
+/// `_SPI_rollback`). `chain` keeps the characteristics of the ended transaction.
 pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) -> Result<()> {
-    let _ = (cx, commit, chain);
-    Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
+    if cx.stmt.subxact_depth > 0 {
+        let verb = if commit { "commit" } else { "roll back" };
+        return Err(PgError::new(
+            SqlState(*b"2D000"),
+            format!("cannot {verb} while a subtransaction is active"),
+        ));
+    }
+    if cx.stmt.writable_loops > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot perform transaction commands inside a cursor loop that is not read-only",
+        ));
+    }
+    if commit {
+        crate::after::fire_deferred(cx, true)?;
+        crate::temp::on_commit(cx)?;
+    }
+    cx.stmt.ended_transaction = true;
+    let guc = cx.se.guc;
+    let services = cx.se.services;
+    cx.txn.end_and_restart(commit, &mut |committed| {
+        services.transaction_ended(committed);
+        let defaults = guc.transaction_boundary(committed)?;
+        Ok((!chain).then_some(defaults))
+    })?;
+    if commit {
+        cx.se.env = cx.se.env.clone().with_committed(None);
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
+    } else if let Some(env) = &cx.stmt.boundary_env {
+        cx.se.env = env.clone();
+    }
+    cx.stmt.deferred.end_transaction();
+    cx.stmt.tables.borrow_mut().clear();
+    cx.stmt.view = None;
+    Ok(())
 }
 
 pub fn exec_maintenance(

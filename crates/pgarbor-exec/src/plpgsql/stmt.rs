@@ -80,7 +80,9 @@ impl Interp {
         let level = cx.stmt.deferred.begin_level();
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
+        cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
+        cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
         match body {
             Ok(flow) => {
@@ -298,7 +300,17 @@ impl Interp {
             PlStmtKind::ForQuery { label, targets, query, body } => {
                 let rows = self.open_query(cx, query)?;
                 self.flush_notices(cx);
-                self.loop_over_rows(cx, label, targets, rows, body)
+                // The loop's portal of a data-changing query cannot be carried across a commit.
+                let text = match query {
+                    PlQuery::Static(sql) => &sql.text,
+                    PlQuery::Execute { query, .. } => &query.text,
+                };
+                let first = text.split_whitespace().next().unwrap_or("");
+                let writes = ["insert", "update", "delete", "merge"].iter().any(|w| first.eq_ignore_ascii_case(w));
+                cx.stmt.writable_loops += u32::from(writes);
+                let flow = self.loop_over_rows(cx, label, targets, rows, body);
+                cx.stmt.writable_loops -= u32::from(writes);
+                flow
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -795,6 +807,8 @@ impl Interp {
         if first_word == "call" {
             return self.exec_call_stmt(cx, sql);
         }
+        // A nested DO may control transactions when this frame may.
+        cx.stmt.nonatomic = first_word == "do" && !self.atomic;
         let r = self.run_sql(cx, &sql.text, &|stmt| {
             if let BoundStatement::Copy(c) = stmt {
                 if matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
@@ -1189,6 +1203,7 @@ impl Interp {
     /// CALL inside PL/pgSQL: INOUT / OUT arguments that are variables receive the results.
     fn exec_call_stmt(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Flow> {
         let targets = self.call_targets(cx, &sql.text)?;
+        cx.stmt.nonatomic = !self.atomic;
         let r = self.run_sql(cx, &sql.text, &|_| Ok(()))?;
         if r.returns_rows {
             // The output row holds the OUT / INOUT arguments in declared order.
