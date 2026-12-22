@@ -3,6 +3,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod after_trigger_role;
 mod agg_distinct_order;
 mod agg_user_moving;
 mod view_privileges;

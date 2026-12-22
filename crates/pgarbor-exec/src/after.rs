@@ -44,7 +44,8 @@ pub enum AfterEvent {
     /// may have the same key (`unique_key_recheck`).
     UniqueRecheck { constraint: Oid, index: Oid, table: Oid, rowid: u64 },
     /// An AFTER trigger with the row images of the change that queued it.
-    Trigger { trigger: Oid, table: Oid, event: TriggerEvent, old: Option<Vec<Datum>>, new: Option<Vec<Datum>> },
+    /// `role` was current when the event was queued; the trigger runs as it.
+    Trigger { trigger: Oid, table: Oid, event: TriggerEvent, old: Option<Vec<Datum>>, new: Option<Vec<Datum>>, role: Oid },
 }
 
 impl AfterEvent {
@@ -295,8 +296,14 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
         return Ok(());
     }
     match event {
-        AfterEvent::Trigger { trigger, table, event, old, new } => {
-            crate::triggers::fire_after(ex.cx, trigger, table, event, old.as_deref(), new.as_deref())
+        AfterEvent::Trigger { trigger, table, event, old, new, role } => {
+            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref());
+            // PG `AfterTriggerExecute` switches roles only when the current one differs.
+            if ex.cx.se.env.current_user() == role {
+                run(ex.cx)
+            } else {
+                crate::plfunc::as_user(ex.cx, role, run)
+            }
         }
         AfterEvent::FkCheck { fk, table, rowid } => fk::fire_check(ex, table, fk, rowid),
         AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),
