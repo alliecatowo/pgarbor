@@ -2443,7 +2443,24 @@ fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<A
     let BoundStatement::AlterTable(bound) = bind_alter_table(b, &at)? else {
         return Err(PgError::internal("partition constraint did not bind"));
     };
-    Ok(bound.commands.into_iter().map(|cmd| AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) }).collect())
+    // A validated CHECK that already says the same thing makes a second one unnecessary.
+    let existing: Vec<String> = b
+        .env
+        .snapshot()
+        .constraints_of(child)
+        .into_iter()
+        .filter(|c| c.validated && c.enforced)
+        .filter_map(|c| c.check.as_ref().map(|e| e.sql.clone()))
+        .collect();
+    Ok(bound
+        .commands
+        .into_iter()
+        .filter(|cmd| {
+            !matches!(cmd, AlterTableCmd::AddConstraint(spec)
+                if matches!(&spec.kind, pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } if existing.contains(&expr.sql)))
+        })
+        .map(|cmd| AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) })
+        .collect())
 }
 
 /// `ExtraStatement::DetachPartition`.
