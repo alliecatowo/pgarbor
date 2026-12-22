@@ -42,20 +42,30 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: alliecatowo/approvabot@0bd2d49b016743c8845b8964cf10ee5feee8d8ed
+      - name: Require the live PR to match the checked head and base
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          CHECKED_HEAD: ${{ github.event.workflow_run.head_sha }}
+          CHECKED_BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+        run: |
+          set -euo pipefail
+          live="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.head.sha,.base.sha] | join(" ")')"
+          test "$live" = "$CHECKED_HEAD $CHECKED_BASE"
+      # The Action also checks workflow_run revisions before inference and before publishing.
+      - uses: alliecatowo/approvabot@176abdca53dedbd4ac5dc1fea9f510444d630eac
         with:
           # The installed App owns counted reviews. Dispatch tests the same order without publishing.
           dry-run: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
-          providers: ${{ vars.APPROVABOT_ORDER || 'claude:wif,codex' }}
+          providers: ${{ vars.APPROVABOT_ORDER || (vars.OPENAI_IDENTITY_PROVIDER_ID && 'claude:wif,codex:wif' || 'claude:wif,codex:api') }}
           pr: ${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
         env:
-          CLAUDE_AUTH: wif
           ANTHROPIC_AUDIENCE: https://api.anthropic.com
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
-          CODEX_AUTH: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID && 'wif' || 'api' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_AUDIENCE: ${{ vars.OPENAI_AUDIENCE }}
           OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
