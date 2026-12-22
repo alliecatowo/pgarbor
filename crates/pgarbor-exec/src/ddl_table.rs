@@ -625,6 +625,40 @@ mod tests {
     }
 
     #[test]
+    fn alter_table_locks_a_shared_descendant_once() {
+        let (mut txn, env) = setup();
+        let rng = Cell::new(1u64);
+        let guc = NoGuc;
+        let services = NoServices;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let create = |cx: &mut ExecContext, name: &str, inherits: Vec<Oid>| {
+            let mut spec = table_spec(&cx.se.env, name, Vec::new(), false);
+            spec.inherits = inherits;
+            exec_create_table(cx, &spec).expect("create table");
+            table_oid(&cx.se.env, name)
+        };
+        let root = create(&mut cx, "root", Vec::new());
+        // Stacked diamonds: two children of the previous table and one child of both.
+        let mut top = root;
+        for i in 0..3 {
+            let left = create(&mut cx, &format!("l{i}"), vec![top]);
+            let right = create(&mut cx, &format!("r{i}"), vec![top]);
+            top = create(&mut cx, &format!("j{i}"), vec![left, right]);
+        }
+
+        // A fresh context, so that only the ALTER's locks are counted.
+        let env = cx.se.env.clone();
+        txn.relation_locks = 0;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let add = AlterTableCmd::AddColumn { spec: ColumnSpec::new("b", TypeId::INT4), if_not_exists: false };
+        exec_alter_table(&mut cx, &alter(root, vec![add])).expect("recursive ALTER");
+        assert_eq!(txn.relation_locks, 10, "one lock per table");
+    }
+
+    #[test]
     fn create_table_then_if_not_exists_skips_with_notice() {
         let (mut txn, env) = setup();
         let rng = Cell::new(1u64);

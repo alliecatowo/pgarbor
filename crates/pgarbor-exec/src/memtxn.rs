@@ -36,6 +36,8 @@ pub struct MemTxn {
     advisory: HashMap<(AdvisoryKey, bool), u32>,
     /// Number of `lock_and_read_latest` calls (tests assert the hook is used).
     pub lock_reads: u64,
+    /// Number of `lock_relation` calls (tests assert how often a statement locks).
+    pub relation_locks: u64,
     /// Open internal subtransactions: the key/value state at their start.
     subxacts: Vec<MemKv>,
     /// `txid_current()` was called (MemTxn does not model writes assigning an id).
@@ -133,6 +135,7 @@ impl ExecTxn for MemTxn {
     }
 
     fn lock_relation(&mut self, _relid: RelId, _mode: LockMode, _policy: WaitPolicy) -> Result<bool> {
+        self.relation_locks += 1;
         Ok(true)
     }
     fn ensure_rewrite_snapshot(&self) -> Result<()> { Ok(()) }
