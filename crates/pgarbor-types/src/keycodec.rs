@@ -445,6 +445,9 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
         _ => match env.type_info(base) {
             Some(info) if info.is_enum() => true,
             Some(info) if info.is_array() => can_encode(env, info.elem),
+            Some(info) if info.is_range() || info.is_multirange() => {
+                crate::range::range_subtype_of(env, base).is_some_and(|subtype| can_encode(env, subtype))
+            }
             Some(info) if info.is_composite() => env
                 .composite_fields(base)
                 .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
