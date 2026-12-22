@@ -318,7 +318,7 @@ impl<'a> CatalogTxn<'a> {
     /// the NOTICE `schema "x" does not exist, skipping`. Returns `false` when the target is skipped.
     fn qualifier_exists(&mut self, env: &CatalogEnv, schema: Option<&str>, if_exists: bool) -> Result<bool> {
         match schema {
-            Some(s) if env.lookup_namespace(s).is_none() => {
+            Some(s) if env.explicit_namespace(s).is_none() => {
                 if if_exists {
                     self.notice(errors::schema_does_not_exist_skipping(s));
                     Ok(false)

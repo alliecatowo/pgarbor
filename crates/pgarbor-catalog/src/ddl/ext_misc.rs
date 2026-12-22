@@ -369,7 +369,7 @@ impl<'a> CatalogTxn<'a> {
         let mut targets = Vec::new();
         for n in names {
             if let Some(s) = &n.schema {
-                if env.lookup_namespace(s).is_none() {
+                if env.explicit_namespace(s).is_none() {
                     if if_exists {
                         self.notice(PgError::notice(format!("schema \"{s}\" does not exist, skipping")));
                         continue;

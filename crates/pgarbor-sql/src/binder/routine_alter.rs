@@ -165,7 +165,7 @@ pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<Bound
         }
         AlterRoutineAction::SetSchema(schema) => {
             let schema = b.ident(schema);
-            let new_schema = b.env.namespace_oid(&schema)?;
+            let new_schema = b.env.explicit_namespace_oid(&schema)?;
             AlterAction::SetFunctionSchema { func: user_routine(b, func)?, new_schema }
         }
         AlterRoutineAction::DependsOnExtension { extension, remove } => {

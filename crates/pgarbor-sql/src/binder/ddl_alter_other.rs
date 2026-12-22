@@ -259,7 +259,7 @@ pub fn bind_alter_sequence(
         }
         AlterSequenceAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel: oid, new_schema, keyword: AlterRelKeyword::Sequence }))
         }
     }
@@ -330,7 +330,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         }
         AlterDomainAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetDomainSchema { ty, new_schema }))
         }
     }
@@ -353,7 +353,7 @@ pub fn bind_alter_type_set_schema(b: &mut Binder, name: &ObjectName, schema: &Id
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     classify_alter_type(env, ty, &qn.display())?;
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetTypeSchema { ty, new_schema }))
 }
 
@@ -423,7 +423,7 @@ pub fn bind_alter_table_set_schema(
         None => return Err(env.missing_relation(rel_schema, &qn.name)),
     };
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword: AlterRelKeyword::Table }))
 }
 
@@ -494,7 +494,7 @@ pub fn bind_alter_view_rename(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(_) => Err(unsupported("ALTER VIEW action")),
@@ -615,7 +615,7 @@ pub fn bind_alter_matview(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(id) => {
