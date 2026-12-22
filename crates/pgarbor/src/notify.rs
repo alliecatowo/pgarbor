@@ -29,7 +29,8 @@ pub type NotifyScope = (BranchId, Oid);
 
 struct Mailbox {
     scope: NotifyScope,
-    channels: HashSet<String>,
+    /// In the order of the LISTEN commands.
+    channels: Vec<String>,
     queue: VecDeque<Notification>,
     waker: Option<Waker>,
 }
@@ -57,7 +58,7 @@ impl NotifyHub {
 
     /// Create the mailbox of session `pid`.
     pub fn register(&self, pid: i32, scope: NotifyScope, waker: Option<Waker>) {
-        self.lock().insert(pid, Mailbox { scope, channels: HashSet::new(), queue: VecDeque::new(), waker });
+        self.lock().insert(pid, Mailbox { scope, channels: Vec::new(), queue: VecDeque::new(), waker });
     }
 
     /// Install/replace the wake-up callback of `pid`.
@@ -73,7 +74,9 @@ impl NotifyHub {
 
     pub fn listen(&self, pid: i32, channel: &str) {
         if let Some(b) = self.lock().get_mut(&pid) {
-            b.channels.insert(channel.to_string());
+            if !b.channels.iter().any(|c| c == channel) {
+                b.channels.push(channel.to_string());
+            }
         }
     }
 
@@ -81,19 +84,15 @@ impl NotifyHub {
     pub fn unlisten(&self, pid: i32, channel: Option<&str>) {
         if let Some(b) = self.lock().get_mut(&pid) {
             match channel {
-                Some(c) => {
-                    b.channels.remove(c);
-                }
+                Some(c) => b.channels.retain(|listened| listened != c),
                 None => b.channels.clear(),
             }
         }
     }
 
-    /// Channels `pid` listens on, sorted (`pg_listening_channels()`).
+    /// Channels `pid` listens on, in the order of the LISTEN commands (`pg_listening_channels()`).
     pub fn listening(&self, pid: i32) -> Vec<String> {
-        let mut v: Vec<String> = self.lock().get(&pid).map(|b| b.channels.iter().cloned().collect()).unwrap_or_default();
-        v.sort();
-        v
+        self.lock().get(&pid).map(|b| b.channels.clone()).unwrap_or_default()
     }
 
     /// Deliver a committed notification to every listener of `channel` in the sender's scope.
@@ -103,7 +102,7 @@ impl NotifyHub {
             let mut g = self.lock();
             let Some(scope) = g.get(&from_pid).map(|b| b.scope) else { return };
             for b in g.values_mut() {
-                if b.scope == scope && b.channels.contains(channel) {
+                if b.scope == scope && b.channels.iter().any(|c| c == channel) {
                     b.queue.push_back(Notification {
                         channel: channel.to_string(),
                         payload: payload.to_string(),

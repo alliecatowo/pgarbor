@@ -58,7 +58,7 @@
 //!   no warning in `ImplicitBlock`/`InBlock`. Tag `SET`.
 //! * `SET SESSION CHARACTERISTICS AS TRANSACTION modes`: updates `default_transaction_isolation`,
 //!   `default_transaction_read_only`, `default_transaction_deferrable` (session scope). Tag `SET`.
-//! `SET LOCAL` warns (25P01) only in state `Started`. `LOCK`/`SAVEPOINT` use `require_transaction_block`,
+//! `SET LOCAL` warns (25P01) only in state `Started`. `SAVEPOINT` uses `require_transaction_block`, `LOCK` `require_any_block`,
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
@@ -718,6 +718,15 @@ impl Session {
         }
     }
 
+    /// [`Session::require_transaction_block`] for LOCK TABLE and DECLARE CURSOR, which several statements in one
+    /// Query string may also use; the savepoint commands may not.
+    pub(crate) fn require_any_block(&self, what: &str) -> Result<()> {
+        match self.block {
+            BlockState::ImplicitBlock => Ok(()),
+            _ => self.require_transaction_block(what),
+        }
+    }
+
     /// WARNING 25P01 `{what} can only be used in transaction blocks` for a statement whose effect ends
     /// with the transaction of its own it runs in (PG `WarnNoTransactionBlock`).
     pub(crate) fn warn_no_transaction_block(&mut self, what: &str) {
@@ -793,7 +802,8 @@ mod tests {
         assert!(s.require_transaction_block("SAVEPOINT").is_err());
         assert!(s.prevent_in_transaction_block("VACUUM").is_ok());
         s.block = BlockState::ImplicitBlock;
-        assert!(s.require_transaction_block("LOCK TABLE").is_err());
+        assert!(s.require_transaction_block("SAVEPOINT").is_err());
+        assert!(s.require_any_block("LOCK TABLE").is_ok());
         assert_eq!(s.prevent_in_transaction_block("VACUUM").err().map(|e| e.sqlstate.code().to_string()).as_deref(), Some("25001"));
         s.block = BlockState::InBlock;
         assert!(s.require_transaction_block("SAVEPOINT").is_ok());

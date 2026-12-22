@@ -73,3 +73,57 @@ fn a_transaction_cannot_be_prepared() {
     assert_eq!(rows(&mut s, "EXECUTE transaction"), [[Datum::Int4(7)]]);
     is_error(&mut s, "DO $$BEGIN COMMIT PREPARED 'x'; END$$", "42601", "syntax error at or near \"PREPARED\"");
 }
+
+/// LOCK TABLE looks for a transaction block before it looks at its names; several statements in one string are one.
+#[test]
+fn lock_table_needs_a_block_first() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY)");
+    execute(&mut s, "CREATE SEQUENCE q");
+    let outside = "LOCK TABLE can only be used in transaction blocks";
+    for name in ["t", "t_pkey", "q", "nosuch", "nosuch.t"] {
+        is_error(&mut s, &format!("LOCK TABLE {name}"), "25P01", outside);
+    }
+    let dots = "improper qualified name (too many dotted names): a.b.c.d";
+    is_error(&mut s, "LOCK TABLE a.b.c.d", "42601", dots);
+    execute(&mut s, "SELECT 1; LOCK TABLE t");
+    execute(&mut s, "BEGIN");
+    is_error(&mut s, "LOCK TABLE t_pkey", "42809", "cannot lock relation \"t_pkey\"");
+    execute(&mut s, "ROLLBACK");
+}
+
+/// DECLARE CURSOR is the other way round: the errors of its query come first.
+#[test]
+fn declare_cursor_analyses_its_query_first() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    is_error(&mut s, "DECLARE c CURSOR FOR SELECT nosuch", "42703", "column \"nosuch\" does not exist");
+    let outside = "DECLARE CURSOR can only be used in transaction blocks";
+    is_error(&mut s, "DECLARE c CURSOR FOR SELECT 1", "25P01", outside);
+    execute(&mut s, "SELECT 1; DECLARE c CURSOR FOR SELECT 5");
+}
+
+#[test]
+fn channels_keep_the_order_of_listen() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let mut channels = |sql: &str| {
+        execute(&mut s, sql);
+        let listed = rows(&mut s, "SELECT pg_listening_channels()");
+        listed.into_iter().flatten().map(|d| match d {
+            Datum::Text(name) => name.to_string(),
+            other => format!("{other:?}"),
+        }).collect::<Vec<_>>()
+    };
+    execute_all(&mut channels, &["LISTEN zz", "LISTEN b", "LISTEN a"]);
+    assert_eq!(channels("LISTEN zz"), ["zz", "b", "a"]);
+    execute_all(&mut channels, &["UNLISTEN b"]);
+    assert_eq!(channels("LISTEN b"), ["zz", "a", "b"]);
+}
+
+fn execute_all(run: &mut impl FnMut(&str) -> Vec<String>, statements: &[&str]) {
+    for sql in statements {
+        run(sql);
+    }
+}

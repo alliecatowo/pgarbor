@@ -155,6 +155,15 @@ impl RawStatement {
             _ => None,
         }
     }
+    /// Whether this is LOCK TABLE. A name with too many parts is an error of the grammar, so it comes first.
+    pub fn locks_tables(&self, encoding: i32) -> Result<bool> {
+        let Some(Statement::Lock(lock)) = self.as_ast() else { return Ok(false) };
+        for table in &lock.tables {
+            crate::names::qual_name(&table.name, &self.source, encoding, &mut Vec::new())?;
+        }
+        Ok(true)
+    }
+
     /// The sqlparser statement, if this is not an extra.
     pub fn as_ast(&self) -> Option<&Statement> {
         match &self.parsed {
