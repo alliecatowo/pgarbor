@@ -244,7 +244,7 @@ impl Node {
 }
 
 /// Legacy CRC-32 of an operand, which PostgreSQL's `tsquery` ordering compares first.
-fn operand_crc(word: &str) -> i32 {
+pub(super) fn operand_crc(word: &str) -> i32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in word.bytes() {
         let mut t = u32::from((crc >> 24) as u8 ^ byte);

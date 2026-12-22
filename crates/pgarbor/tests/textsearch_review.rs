@@ -118,3 +118,27 @@ fn deep_tsquery_trees_do_not_overflow_the_stack() {
         vec![vec![Datum::text("!!( 'a' | 'b' ) & !( !'c' <2> 'd' )"), Datum::text("( 'a' | 'b' ) <-> !'c'")]]
     );
 }
+
+#[test]
+fn ts_rewrite_output_order_and_matching_follow_postgresql() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let mut check = |call: &str, want: &str| {
+        assert_eq!(rows(&mut s, &format!("SELECT {call}::text")), vec![vec![Datum::text(want)]], "{call}");
+    };
+    // Every expected value is PostgreSQL 18.6 output.
+    let from = |query: &str, rules: &str| {
+        format!("ts_rewrite('{query}', $$SELECT t::tsquery, s::tsquery FROM (VALUES {rules}) v(i,t,s) ORDER BY i$$)")
+    };
+    // Rules read from a query leave a canonical tree; the three-argument form keeps the shape.
+    check(&from("a & x", "(1,'x','b & c')"), "'b' & 'c' & 'a'");
+    check("ts_rewrite('a & x','x','b & c')", "'a' & 'b' & 'c'");
+    check("ts_rewrite('a & b & c & d & e','z','w')", "'e' & 'c' & 'b' & 'a' & 'd'");
+    check("ts_rewrite('a | b | c | d | e','e | a','x & y')", "'c' | 'b' | 'd' | 'y' & 'x'");
+    check("ts_rewrite('a & b & c','a & c','z')", "'b' & 'z'");
+    // An operator does not see lexemes substituted below it, a set already holding them does.
+    check(&from("a & x", "(1,'x','b & c'),(2,'a & b','z')"), "'b' & 'c' & 'a'");
+    check(&from("a & x & (b | q)", "(1,'x','b'),(2,'a & b','z')"), "'z' & ( 'b' | 'q' )");
+    check(&from("!x", "(1,'x','b'),(2,'!b','z')"), "!'b'");
+    check(&from("a & b & c", "(1,'c',''),(2,'a & b','z')"), "'b' & 'a'");
+}
