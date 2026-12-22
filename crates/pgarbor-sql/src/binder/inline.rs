@@ -4,6 +4,7 @@ use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
 use pgarbor_catalog::model::{acl_mode, ArgMode, FuncKind, FuncVolatility, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, Volatility};
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
@@ -141,7 +142,11 @@ fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
     let mut seen = vec![false; params];
     body.walk(&mut |e| {
         strict &= match &e.kind {
-            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::Cast(_) => true,
+            ExprKind::Param(_) | ExprKind::Const(_) => true,
+            ExprKind::Cast(c) => c.plan.steps.iter().all(|step| match step {
+                CastStep::Func { proc, .. } => builtin_proc(*proc).is_some_and(|p| p.strict),
+                _ => true,
+            }),
             ExprKind::FuncCall(c) => c.strict,
             ExprKind::Op(o) => builtin_proc(o.op.proc).is_some_and(|p| p.strict),
             _ => false,
