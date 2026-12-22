@@ -463,7 +463,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
         let (base, not_null) = match snap.type_obj(cur) {
             Some(obj) => match &obj.def {
                 TypeDef::Domain { base, not_null, .. } => (*base, *not_null),
-                TypeDef::Enum { .. } => return Err(PgError::internal(format!("type {cur} is not a domain"))),
+                _ => return Err(PgError::internal(format!("type {cur} is not a domain"))),
             },
             // Builtin information_schema domains (sql_identifier, character_data, ...) live in the
             // static type table, not in the user-type catalog; they carry no enforced NOT NULL.

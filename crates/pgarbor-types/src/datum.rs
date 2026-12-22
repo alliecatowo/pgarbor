@@ -29,6 +29,8 @@
 //! | oid (26), regproc (24), regprocedure, regoper, regoperator, regclass, regtype, regrole, regnamespace, regcollation, regconfig, regdictionary, xid (28), cid (29) | `Oid` |
 //! | "char" (18)                                      | `Char` (one raw byte; 0 means the empty string) |
 //! | record (2249) and composite types                | `Record` (field values in attribute order) |
+//! | range types                                      | `Range` (see `crate::range`)        |
+//! | multirange types                                 | `Multirange` (see `crate::range`)   |
 //! | point, line, lseg, box, path, polygon, circle    | `Geo`                               |
 //!
 //! Equality: `#[derive(PartialEq)]` is STRUCTURAL equality for tests and caches only (for floats it
@@ -40,6 +42,7 @@ use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::range::{Multirange, Range};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -179,6 +182,8 @@ pub enum Datum {
     Oid(u32),
     Char(u8),
     Record(Vec<Datum>),
+    Range(Box<Range>),
+    Multirange(Box<Multirange>),
     /// Any of the seven geometric types.
     Geo(Box<Geo>),
     /// inet and cidr (the SQL type decides which).
@@ -381,6 +386,8 @@ impl Datum {
             Datum::Oid(_) => "Oid",
             Datum::Char(_) => "Char",
             Datum::Record(_) => "Record",
+            Datum::Range(_) => "Range",
+            Datum::Multirange(_) => "Multirange",
             Datum::Geo(_) => "Geo",
             Datum::Inet(_) => "Inet",
             Datum::MacAddr(_) => "MacAddr",

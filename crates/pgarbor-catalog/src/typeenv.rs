@@ -58,12 +58,13 @@
 //! `Operator` → `+(integer,integer)`; `Namespace`/`Role`/`Collation` → quoted name (collation
 //! `"default"` is printed quoted as PG does). `Ok(None)` when the OID does not exist.
 use crate::env::CatalogEnv;
-use crate::model::{Column, Relation, StoredCast, TypeDef, TypeObj};
+use crate::model::{Column, RangeTypeDef, Relation, StoredCast, TypeDef, TypeObj};
 use crate::snapshot::UserTypeRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
 use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
+use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
@@ -274,7 +275,7 @@ fn array_info(oid: Oid, name: String, elem: &TypeInfo) -> TypeInfo {
         typtype: b'b',
         category: b'A',
         preferred: false,
-        delim: b',',
+        delim: elem.delim,
         relid: 0,
         elem: elem.oid,
         array: 0,
@@ -289,6 +290,45 @@ fn array_info(oid: Oid, name: String, elem: &TypeInfo) -> TypeInfo {
         ndims: 0,
         collation: elem.collation,
     }
+}
+
+/// The fields shared by the type kinds that have no other type behind them, for a variable-length
+/// type.
+fn varlena_info(t: &TypeObj) -> TypeInfo {
+    TypeInfo {
+        oid: t.oid,
+        name: Cow::Owned(t.name.clone()),
+        namespace: t.namespace,
+        len: -1,
+        byval: false,
+        typtype: b'b',
+        category: b'U',
+        preferred: false,
+        delim: b',',
+        relid: 0,
+        elem: 0,
+        array: t.array_type,
+        input: "-",
+        output: "-",
+        receive: "-",
+        send: "-",
+        align: b'i',
+        storage: b'x',
+        basetype: 0,
+        typmod: -1,
+        ndims: 0,
+        collation: 0,
+    }
+}
+
+/// Name of the builtin I/O routine behind a base type's function (`-` = none).
+fn io_name(symbol: &str) -> Result<&'static str> {
+    if symbol.is_empty() {
+        return Ok("-");
+    }
+    pgarbor_types::catalog_data::builtin_proc_by_symbol(symbol)
+        .map(|p| p.name)
+        .ok_or_else(|| PgError::corruption(format!("catalog is corrupt: unknown type I/O function \"{symbol}\"")))
 }
 
 fn composite_fields_from(rel: &Relation) -> Arc<[CompositeField]> {
@@ -357,7 +397,75 @@ impl CatalogEnv {
                     collation: *collation,
                 })
             }
+            // PG `TypeShellMake`.
+            TypeDef::Shell => Ok(TypeInfo {
+                len: 4,
+                byval: true,
+                typtype: b'p',
+                category: b'P',
+                input: "shell_in",
+                output: "shell_out",
+                receive: "-",
+                send: "-",
+                align: b'i',
+                storage: b'p',
+                ..varlena_info(t)
+            }),
+            TypeDef::Base(b) => Ok(TypeInfo {
+                len: b.len,
+                byval: b.byval,
+                typtype: b'b',
+                category: b.category,
+                preferred: b.preferred,
+                delim: b.delim,
+                elem: b.elem,
+                input: io_name(&b.input_symbol)?,
+                output: io_name(&b.output_symbol)?,
+                receive: io_name(&b.receive_symbol)?,
+                send: io_name(&b.send_symbol)?,
+                align: b.align,
+                storage: b.storage,
+                collation: b.collation,
+                ..varlena_info(t)
+            }),
+            TypeDef::Range(r) => Ok(TypeInfo {
+                typtype: b'r',
+                category: b'R',
+                input: "range_in",
+                output: "range_out",
+                receive: "range_recv",
+                send: "range_send",
+                align: self.range_align(r.subtype)?,
+                ..varlena_info(t)
+            }),
+            TypeDef::Multirange { range, .. } => {
+                let of_range = self.range_def(*range).ok_or_else(|| crate::errors::cache_lookup_failed("range type", *range))?;
+                Ok(TypeInfo {
+                    typtype: b'm',
+                    category: b'R',
+                    input: "multirange_in",
+                    output: "multirange_out",
+                    receive: "multirange_recv",
+                    send: "multirange_send",
+                    align: self.range_align(of_range.subtype)?,
+                    ..varlena_info(t)
+                })
+            }
         }
+    }
+
+    /// The user range type `oid`.
+    pub(crate) fn range_def(&self, oid: Oid) -> Option<&RangeTypeDef> {
+        match self.snapshot().type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Range(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Alignment of a range over `subtype`: that of the bounds, at least int4's.
+    fn range_align(&self, subtype: Oid) -> Result<u8> {
+        let sub = self.type_info(subtype).ok_or_else(|| crate::errors::cache_lookup_failed("type", subtype))?;
+        Ok(if sub.align == b'd' { b'd' } else { b'i' })
     }
 
     fn namespace_name_of(&self, oid: Oid) -> Option<String> {
@@ -440,7 +548,7 @@ impl CatalogEnv {
                 v.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
                 Ok(Some(v.into()))
             }
-            TypeDef::Domain { .. } => Ok(None),
+            _ => Ok(None),
         }
     }
 
@@ -714,6 +822,30 @@ impl TypeEnv for CatalogEnv {
     }
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.composite_fields_of(type_oid).ok().flatten()
+    }
+    fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
+        if let Some(r) = pgarbor_types::range::builtin_range_info(oid) {
+            return Some(r);
+        }
+        let r = self.range_def(oid)?;
+        Some(RangeInfo {
+            range: oid,
+            subtype: r.subtype,
+            multirange: r.multirange,
+            collation: r.collation,
+            subopc: r.opclass,
+            canonical: self.internal_symbol(r.canonical).and_then(Canonical::of_symbol),
+            subdiff: r.subdiff,
+        })
+    }
+    fn range_of_multirange(&self, oid: Oid) -> Option<Oid> {
+        if let Some(r) = pgarbor_types::range::builtin_range_of_multirange(oid) {
+            return Some(r);
+        }
+        match self.snapshot().type_obj(oid).map(|t| &t.def) {
+            Some(TypeDef::Multirange { range, .. }) => Some(*range),
+            _ => None,
+        }
     }
     fn user_cast(&self, source: Oid, target: Oid) -> Option<pgarbor_types::catalog_data::BuiltinCast> {
         use pgarbor_types::catalog_data::{BuiltinCast, CastContext, CastMethod};
