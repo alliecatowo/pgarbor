@@ -1,0 +1,23 @@
+//! Time zone, formatting and float output behavior. Expected values were taken from PostgreSQL 18.6.
+use crate::support;
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn text(s: &mut Session, sql: &str) -> String {
+    match &rows(s, sql)[0][0] {
+        Datum::Text(t) => t.clone(),
+        other => panic!("expected text from {sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn folded_age_uses_the_session_zone() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET timezone = 'America/New_York'");
+    assert_eq!(
+        text(&mut s, "SELECT age('2024-07-01 12:00'::timestamptz, '2024-01-01 12:00'::timestamptz)::text"),
+        "6 mons"
+    );
+}

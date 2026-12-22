@@ -296,7 +296,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
         ExprKind::FuncCall(f) => {
             // `f(VARIADIC arr)` is left to the executor, which unpacks the array for VARIADIC "any"
             // procs (`eval_call::eval_func_call`); `fold_call` does not do that.
-            if f.retset || f.variadic || f.volatility != Volatility::Immutable {
+            if f.retset || f.variadic || f.volatility != Volatility::Immutable || reads_time_zone(f.func) {
                 return Ok(None);
             }
             fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)
@@ -535,6 +535,13 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         }
     }
     Ok(Some(if has_null { Datum::Null } else { Datum::Bool(!s.use_or) }))
+}
+
+/// PostgreSQL marks `age(timestamptz, timestamptz)` immutable although it subtracts the fields of
+/// the session's local time, so it cannot be folded with the pinned settings of [`with_ctx`].
+fn reads_time_zone(proc: Oid) -> bool {
+    const TIMESTAMPTZ_AGE: Oid = 1199;
+    proc == TIMESTAMPTZ_AGE
 }
 
 /// Datum values of `args` when every argument is a constant.
