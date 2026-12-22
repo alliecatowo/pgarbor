@@ -42,6 +42,7 @@ pub mod network;
 pub mod names;
 pub mod numeric;
 pub mod oids;
+pub mod range;
 pub mod pg_lsn;
 pub mod record;
 pub mod registry;
@@ -50,8 +51,10 @@ pub mod scalar;
 pub mod system_funcs;
 pub mod text;
 pub mod tuple;
+pub mod tslex;
 pub mod typmod;
 pub mod uuid;
+pub mod xml;
 
 /// Operator resolution API (alias of [`resolve::oper`]).
 pub mod ops {

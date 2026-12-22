@@ -74,7 +74,7 @@ fn def_items(b: &mut Binder, defs: &[DefElem]) -> Result<Vec<DefItem>> {
             Some(DefArg::String(s)) => Some(DefVal::Str(s.clone())),
             Some(DefArg::Keyword(k)) => Some(DefVal::Str(k.clone())),
         };
-        out.push(DefItem { name: d.name.clone(), value });
+        out.push(DefItem { name: d.name.clone(), value, pos: d.pos });
     }
     Ok(out)
 }
@@ -195,6 +195,23 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     }))
 }
 
+fn ts_args(b: &mut Binder, defs: &[DefElem]) -> Vec<(String, Option<TsArg>)> {
+    defs.iter()
+        .map(|def| {
+            let value = def.arg.as_ref().map(|arg| match arg {
+                DefArg::Type(dt) | DefArg::Setof(dt) => match type_as_qname(b, dt) {
+                    Some(name) => TsArg::Name(name),
+                    None => TsArg::Text(dt.to_string().to_ascii_lowercase()),
+                },
+                DefArg::String(s) | DefArg::Keyword(s) => TsArg::Text(s.clone()),
+                DefArg::Number(n) => TsArg::Number(n.clone()),
+                DefArg::Operator(o) => TsArg::Name(oper_qname(b, o)),
+            });
+            (def.name.clone(), value)
+        })
+        .collect()
+}
+
 /// `ExtraStatement::Ext`.
 pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
     match stmt {
@@ -212,6 +229,22 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }).collect();
             Ok(ext(ExtDdl::CreateTsConfig { name, defs }))
         }
+        ExtStmt::CreateType { name, body } => {
+            let definition = match body {
+                CreateTypeBody::Listed(rep) => return super::ddl_objects::bind_create_type(b, name, Some(rep)),
+                CreateTypeBody::Shell => TypeDefinition::Shell,
+                CreateTypeBody::Base(defs) => TypeDefinition::Base(def_items(b, defs)?),
+                CreateTypeBody::Range(defs) => TypeDefinition::Range(def_items(b, defs)?),
+            };
+            Ok(ext(ExtDdl::CreateType { name: qname(b, name)?, definition }))
+        }
+        ExtStmt::AlterTypeSet { name, defs } => {
+            let n = qname(b, name)?;
+            let tn = TypeName { schema: n.schema, name: n.name, quoted: true, ..Default::default() };
+            let ty = pgarbor_types::names::resolve_type_name(b.env, &tn)?.oid;
+            Ok(ext(ExtDdl::AlterTypeSet { ty, defs: def_items(b, defs)? }))
+        }
+        ExtStmt::AlterTypeAttributes { name, actions } => super::ddl_alter::bind_alter_type_attributes(b, name, actions),
         ExtStmt::AlterTsConfig { name, action } => {
             Ok(ext(ExtDdl::AlterTsConfig { name: qname(b, name)?, action: alter_ext(b, action)? }))
         }
@@ -228,6 +261,24 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::MapTsConfig { name: qname(b, name)?, tokens, action }))
         }
         ExtStmt::DropTsConfig { names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsConfig {
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+            cascade: *cascade,
+        })),
+        ExtStmt::CreateTsDictionary { name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::CreateTsDictionary { name, defs }))
+        }
+        ExtStmt::AlterTsDictionaryOptions { name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::AlterTsDictionaryOptions { name, defs }))
+        }
+        ExtStmt::AlterTsDictionary { name, action } => {
+            Ok(ext(ExtDdl::AlterTsDictionary { name: qname(b, name)?, action: alter_ext(b, action)? }))
+        }
+        ExtStmt::DropTsDictionaries { names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsDictionaries {
             names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
             if_exists: *if_exists,
             cascade: *cascade,

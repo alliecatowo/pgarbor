@@ -2,7 +2,7 @@
 //! CREATE/ALTER/DROP OPERATOR [FAMILY|CLASS], AGGREGATE, CAST, CONVERSION, COLLATION, EXTENSION and
 //! COMMENT ON for those object kinds. Names are kept as written (`Ident` with quote style) so the
 //! binder applies PG's case folding and truncation; positions are 1-based character positions.
-use sqlparser::ast::{DataType, Ident, ObjectName, OperateFunctionArg};
+use sqlparser::ast::{DataType, Ident, ObjectName, OperateFunctionArg, UserDefinedTypeRepresentation};
 
 /// A possibly schema-qualified operator name (`schema.===`).
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +138,10 @@ pub enum ExtStmt {
     AlterTsConfig { name: ObjectName, action: AlterAct },
     MapTsConfig { name: ObjectName, tokens: Vec<Ident>, action: TsMappingAst },
     DropTsConfig { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    CreateTsDictionary { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionaryOptions { name: ObjectName, defs: Vec<DefElem> },
+    AlterTsDictionary { name: ObjectName, action: AlterAct },
+    DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -206,6 +210,38 @@ pub enum ExtStmt {
     /// checked for syntax only: PG looks for the label provider before it resolves the object, and
     /// a server without loadable modules never has one.
     SecurityLabel { provider: Option<Ident> },
+    CreateType { name: ObjectName, body: CreateTypeBody },
+    /// `ALTER TYPE name SET (option = value, ...)`.
+    AlterTypeSet { name: ObjectName, defs: Vec<DefElem> },
+    /// `ALTER TYPE name {ADD | DROP | ALTER} ATTRIBUTE ..., ...` on a composite type.
+    AlterTypeAttributes { name: ObjectName, actions: Vec<AttributeAction> },
+}
+
+/// What follows the name in CREATE TYPE.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CreateTypeBody {
+    /// Nothing: a shell type.
+    Shell,
+    /// `(option = value, ...)`.
+    Base(Vec<DefElem>),
+    /// `AS RANGE (option = value, ...)`.
+    Range(Vec<DefElem>),
+    /// `AS ENUM (...)` or `AS (attribute type, ...)`.
+    Listed(UserDefinedTypeRepresentation),
+}
+
+/// One `alter_type_cmd` with its CASCADE / RESTRICT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeAction {
+    pub kind: AttributeChange,
+    pub cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttributeChange {
+    Add { name: Ident, data_type: DataType, collation: Option<ObjectName> },
+    Drop { if_exists: bool, name: Ident },
+    AlterType { name: Ident, data_type: DataType, collation: Option<ObjectName> },
 }
 
 /// `function_with_argtypes`: a function name with its argument list, `None` when none is written.

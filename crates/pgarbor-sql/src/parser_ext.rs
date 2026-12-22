@@ -13,7 +13,10 @@ use super::{is_eof, is_word, parse_drop_behavior, parse_if_exists, role_spec, Cx
 use crate::diag;
 use crate::ext_stmt::*;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{
+    ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg, UserDefinedTypeCompositeAttributeDef,
+    UserDefinedTypeRepresentation,
+};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 /// Characters of PG's `op_chars`.
@@ -29,14 +32,11 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY")) {
         return true;
     }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
     {
-        return true;
-    }
-    if verb && at(1, "LANGUAGE") {
         return true;
     }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "TRANSFORM") {
@@ -45,16 +45,52 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
         return true;
     }
+    // CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE; ALTER|DROP [PROCEDURAL] LANGUAGE.
+    if at(0, "CREATE") {
+        let mut i = 1;
+        if at(i, "OR") && at(i + 1, "REPLACE") {
+            i += 2;
+        }
+        if at(i, "TRUSTED") {
+            i += 1;
+        }
+        if at(i, "PROCEDURAL") {
+            i += 1;
+        }
+        if at(i, "LANGUAGE") {
+            return true;
+        }
+    }
+    if (at(0, "ALTER") || at(0, "DROP")) && (at(1, "LANGUAGE") || (at(1, "PROCEDURAL") && at(2, "LANGUAGE"))) {
+        return true;
+    }
     if at(0, "CREATE") && at(1, "DEFAULT") && at(2, "CONVERSION") {
         return true;
     }
     if at(0, "SECURITY") && at(1, "LABEL") {
         return true;
     }
+    if at(0, "CREATE") && at(1, "TYPE") {
+        return true;
+    }
+    if at(0, "ALTER") && at(1, "TYPE") {
+        return alters_type_definition(tokens);
+    }
     if at(0, "COMMENT") && at(1, "ON") {
         return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION"].iter().any(|w| at(2, w));
     }
     false
+}
+
+/// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
+fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
+    let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).skip(3).peekable();
+    while words.next_if(|t| t.token == Token::Period).is_some() {
+        words.next();
+    }
+    let (Some(verb), Some(next)) = (words.next(), words.next()) else { return false };
+    (is_word(verb, "SET") && next.token == Token::LParen)
+        || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
 }
 
 /// Parse the chunk.
@@ -69,6 +105,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     }
     if at(1, "TEXT") && at(2, "SEARCH") && at(3, "CONFIGURATION") {
         let stmt = parse_ts_config(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
+    }
+    if at(1, "TEXT") && at(2, "SEARCH") && at(3, "DICTIONARY") {
+        let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
     }
@@ -126,6 +167,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             ExtStmt::CreateConversion { is_default, name, for_encoding, to_encoding, func }
         } else if cx.word("EXTENSION") {
             parse_create_extension(cx)?
+        } else if cx.word("TYPE") {
+            let name = cx.object_name()?;
+            ExtStmt::CreateType { name, body: create_type_body(cx)? }
         } else {
             return Err(cx.fail_here());
         }
@@ -156,18 +200,24 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
                 let action = alter_act(cx, true, true, true)?;
                 ExtStmt::AlterCollation { name, action: Some(action) }
             }
+        } else if cx.word("PROCEDURAL") || at_word(cx, "LANGUAGE") {
+            cx.expect_word("LANGUAGE")?;
+            let name = cx.ident()?;
+            let action = alter_act(cx, true, true, false)?;
+            ExtStmt::AlterLanguage { name, action }
         } else if cx.word("CONVERSION") {
             let name = cx.object_name()?;
             let action = alter_act(cx, true, true, true)?;
             ExtStmt::AlterConversion { name, action }
         } else if cx.word("EXTENSION") {
             parse_alter_extension(cx)?
-        } else if at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
-            cx.word("PROCEDURAL");
-            cx.expect_word("LANGUAGE")?;
-            let name = cx.ident()?;
-            let action = alter_act(cx, true, true, false)?;
-            ExtStmt::AlterLanguage { name, action }
+        } else if cx.word("TYPE") {
+            let name = cx.object_name()?;
+            if cx.word("SET") {
+                ExtStmt::AlterTypeSet { name, defs: definition(cx)? }
+            } else {
+                ExtStmt::AlterTypeAttributes { name, actions: cx.comma_list(attribute_action)? }
+            }
         } else {
             return Err(cx.fail_here());
         }
@@ -245,6 +295,90 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     };
     cx.finish()?;
     Ok(stmt)
+}
+
+/// `CREATE TYPE name` ... (gram.y `DefineStmt`).
+fn create_type_body(cx: &mut Cx<'_>) -> Result<CreateTypeBody> {
+    if is_eof(&cx.peek()) {
+        return Ok(CreateTypeBody::Shell);
+    }
+    if !cx.word("AS") {
+        return Ok(CreateTypeBody::Base(definition(cx)?));
+    }
+    if cx.word("RANGE") {
+        return Ok(CreateTypeBody::Range(definition(cx)?));
+    }
+    let is_enum = cx.word("ENUM");
+    cx.expect_token(&Token::LParen)?;
+    let empty = cx.peek().token == Token::RParen;
+    let listed = if is_enum {
+        let labels = if empty { Vec::new() } else { cx.comma_list(enum_label)? };
+        UserDefinedTypeRepresentation::Enum { labels }
+    } else {
+        let attributes = if empty { Vec::new() } else { cx.comma_list(composite_attribute)? };
+        UserDefinedTypeRepresentation::Composite { attributes }
+    };
+    cx.expect_token(&Token::RParen)?;
+    Ok(CreateTypeBody::Listed(listed))
+}
+
+fn enum_label(cx: &mut Cx<'_>) -> Result<Ident> {
+    Ok(Ident::with_quote('\'', sconst(cx)?))
+}
+
+/// `TableFuncElement`: `ColId Typename [COLLATE any_name]`.
+fn composite_attribute(cx: &mut Cx<'_>) -> Result<UserDefinedTypeCompositeAttributeDef> {
+    let name = attribute_name(cx)?;
+    let (data_type, collation) = attribute_type(cx)?;
+    Ok(UserDefinedTypeCompositeAttributeDef { name, data_type, collation })
+}
+
+/// `ColId`: a reserved word is a syntax error.
+fn attribute_name(cx: &mut Cx<'_>) -> Result<Ident> {
+    let t = cx.peek();
+    match &t.token {
+        Token::Word(w)
+            if w.quote_style.is_none() && RESERVED_DEF_WORDS.contains(&w.value.to_ascii_lowercase().as_str()) =>
+        {
+            Err(cx.fail_at(&t))
+        }
+        _ => cx.ident(),
+    }
+}
+
+/// `Typename [COLLATE any_name]`.
+fn attribute_type(cx: &mut Cx<'_>) -> Result<(DataType, Option<ObjectName>)> {
+    let t = cx.peek();
+    if !matches!(t.token, Token::Word(_)) {
+        return Err(cx.fail_at(&t));
+    }
+    let data_type = cx.data_type()?;
+    let collation = if cx.word("COLLATE") { Some(cx.object_name()?) } else { None };
+    Ok((data_type, collation))
+}
+
+/// gram.y `alter_type_cmd`.
+fn attribute_action(cx: &mut Cx<'_>) -> Result<AttributeAction> {
+    let kind = if cx.word("ADD") {
+        cx.expect_word("ATTRIBUTE")?;
+        let name = attribute_name(cx)?;
+        let (data_type, collation) = attribute_type(cx)?;
+        AttributeChange::Add { name, data_type, collation }
+    } else if cx.word("DROP") {
+        cx.expect_word("ATTRIBUTE")?;
+        AttributeChange::Drop { if_exists: parse_if_exists(cx)?, name: attribute_name(cx)? }
+    } else {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("ATTRIBUTE")?;
+        let name = attribute_name(cx)?;
+        if cx.word("SET") {
+            cx.expect_word("DATA")?;
+        }
+        cx.expect_word("TYPE")?;
+        let (data_type, collation) = attribute_type(cx)?;
+        AttributeChange::AlterType { name, data_type, collation }
+    };
+    Ok(AttributeAction { kind, cascade: parse_drop_behavior(cx) })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -859,7 +993,10 @@ fn parse_create_language(cx: &mut Cx<'_>, or_replace: bool) -> Result<ExtStmt> {
     let trusted = cx.word("TRUSTED");
     cx.word("PROCEDURAL");
     cx.expect_word("LANGUAGE")?;
-    let name = cx.ident()?;
+    let name = match cx.string_const() {
+        Some(s) => Ident::with_quote('"', s),
+        None => cx.ident()?,
+    };
     if !cx.word("HANDLER") {
         // gram.y turns this into CREATE EXTENSION, with OR REPLACE read as IF NOT EXISTS.
         return Ok(ExtStmt::CreateExtension {
@@ -1161,6 +1298,26 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("TEXT")?;
+    cx.expect_word("SEARCH")?;
+    cx.expect_word("DICTIONARY")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropTsDictionaries { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    let name = cx.object_name()?;
+    if create {
+        return Ok(ExtStmt::CreateTsDictionary { name, defs: definition(cx)? });
+    }
+    if matches!(cx.peek().token, Token::LParen) {
+        return Ok(ExtStmt::AlterTsDictionaryOptions { name, defs: definition(cx)? });
+    }
+    Ok(ExtStmt::AlterTsDictionary { name, action: alter_act(cx, true, true, true)? })
 }
 
 fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {

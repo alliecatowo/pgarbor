@@ -854,35 +854,28 @@ fn group_bytes(groups: &[u16]) -> Vec<u8> {
     groups.iter().flat_map(|g| g.to_ne_bytes()).collect()
 }
 
-/// `hash_numeric`: hash of the NBASE digits (leading/trailing zero groups ignored) XOR weight.
-/// Relies on `compare::pg_hash_bytes` (TYP-49); until that lands this reports its 0A000.
-fn f_hash_numeric(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let d = match nm(arg(args, 0)?)? {
-        Numeric::Finite(d) => d,
-        _ => return Ok(Datum::Int4(0)),
-    };
+/// `hash_numeric`, or `hash_numeric_extended` when `seed` is given: hash of the NBASE digits
+/// (leading/trailing zero groups ignored) XOR weight.
+pub(crate) fn hash_value(n: &Numeric, seed: Option<u64>) -> Result<u64> {
+    let Numeric::Finite(d) = n else { return Ok(seed.unwrap_or(0)) };
     let (groups, weight) = nbase_groups(d);
-    if groups.is_empty() {
-        return Ok(Datum::Int4(-1));
+    let bytes = group_bytes(&groups);
+    match seed {
+        None if groups.is_empty() => Ok(u64::from(u32::MAX)),
+        None => Ok(u64::from(pg_hash_bytes(&bytes)? ^ weight as i32 as u32)),
+        Some(seed) if groups.is_empty() => Ok(seed.wrapping_sub(1)),
+        Some(seed) => Ok(pg_hash_bytes_extended(&bytes, seed)? ^ weight as u64),
     }
-    let h = pg_hash_bytes(&group_bytes(&groups))?;
-    Ok(Datum::Int4((h ^ (weight as i32 as u32)) as i32))
+}
+
+fn f_hash_numeric(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(hash_value(nm(arg(args, 0)?)?, None)? as u32 as i32))
 }
 
 /// `hash_numeric_extended(numeric, seed)`.
 fn f_hash_numeric_extended(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let n = nm(arg(args, 0)?)?;
     let seed = i64_of(arg(args, 1)?)? as u64;
-    let d = match n {
-        Numeric::Finite(d) => d,
-        _ => return Ok(Datum::Int8(seed as i64)),
-    };
-    let (groups, weight) = nbase_groups(d);
-    if groups.is_empty() {
-        return Ok(Datum::Int8(seed.wrapping_sub(1) as i64));
-    }
-    let h = pg_hash_bytes_extended(&group_bytes(&groups), seed)?;
-    Ok(Datum::Int8((h ^ (weight as u64)) as i64))
+    Ok(Datum::Int8(hash_value(nm(arg(args, 0)?)?, Some(seed))? as i64))
 }
 
 #[cfg(test)]

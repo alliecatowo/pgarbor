@@ -373,6 +373,7 @@ pub fn check_domain(cx: &mut ExecContext, value: Datum, to: TypeId) -> Result<Da
             arg: BoundExpr::constant(value, TypeId::of(base)),
             domain: to.oid,
             form: pgarbor_sql::ir::CoercionForm::Implicit,
+            pos: None,
         })),
         ty: to,
     };
