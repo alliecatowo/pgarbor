@@ -21,6 +21,7 @@ use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
     ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,

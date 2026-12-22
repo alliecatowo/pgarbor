@@ -5,3 +5,7 @@ idiomatic_version_file_enable_tools = ["rust"]
 [tools]
 pnpm = "latest"
 uv = "latest"
+
+[tasks.clean-builds]
+description = "Delete idle build output from other worktrees (--dry-run to preview)"
+run = "bash scripts/clean-builds.sh"

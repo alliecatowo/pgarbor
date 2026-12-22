@@ -9,12 +9,11 @@ Changing anything here or any `// CONTRACT` item in Rust requires an amendment t
 1. **No silent stubs.** Code that cannot yet do the PostgreSQL thing returns
    `Err(PgError::unimplemented("LEASE-ID", "what"))` (SQLSTATE `0A000`). Never `todo!()`,
    `unimplemented!()`, `panic!`, fake empty results, or `Ok(())` no-ops for unsupported behavior.
-   The factory counts `PgError::unimplemented(` call sites as UNIMPLEMENTED inventory.
 2. **No panics on user input.** No `unwrap()`/`expect()` on data that comes from SQL, the wire,
    or the file. Internal invariants may `debug_assert!`. Corruption → `PgError::corruption(..)` (XX001).
 3. **Dependency direction is law** (see §1). Storage knows nothing about SQL, types, or catalogs.
-4. **One author per file.** Only edit files listed in your lease. `Cargo.toml`, `lib.rs`, `mod.rs`
-   files and anything under `contracts/`, `harness/oracle/`, `tests/expected/` are not yours.
+4. **Evidence is never edited to pass.** `tests/expected/` and `contracts/reference/` come only from the
+   pinned oracle, and a case under `tests/cases/` never changes to suit PGArbor.
 5. **The engine is synchronous.** No async runtime inside engine crates (wasm-friendly). Only
    `pgarbor-wire`/`pgarbor-cli` use threads/sockets (std::net, thread per connection).
 6. **Reference PG18 is truth.** Pinned: `docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336`
@@ -135,10 +134,8 @@ db_path_hint, created_unix_ms, crc32c}`; resolution validates db_uuid, errors lo
   + savepoint stack (overlay checkpoints) + isolation + `TxnState {Idle, InProgress, Failed}`.
 - Reads see overlay over snapshot. READ COMMITTED refreshes the snapshot root at every statement
   start (`Txn::begin_statement`). REPEATABLE READ keeps the first statement's snapshot.
-  SERIALIZABLE: until SSI exists (TXN-11), it runs with REPEATABLE READ snapshot + write-conflict
-  rules. That matches PG for histories without rw-antidependency cycles but can admit write-skew
-  that PG would abort. This is a KNOWN INCOMPATIBILITY recorded in `docs/compatibility/KNOWN_GAPS.md`
-  and the inventory (`serializable_ssi = UNIMPLEMENTED`), never reported as PASS.
+  SERIALIZABLE runs on a REPEATABLE READ snapshot plus the SSI tracker (TXN-11), which is experimental:
+  see `docs/compatibility/KNOWN_GAPS.md`.
 - **Row/key locks** (`LockManager`): every write (`put`/`delete` on relation data or unique index keys,
   catalog rows) first takes an exclusive key lock (branch_id, key). Fresh allocated table-row
   keys may use `put_fresh` without a key lock; unique keys and UPDATE/DELETE still lock (core-01).

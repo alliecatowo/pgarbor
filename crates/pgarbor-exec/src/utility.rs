@@ -25,6 +25,7 @@ use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
+use crate::index_method::brin;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::error;
@@ -158,7 +159,7 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
 
 pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
     match kind {
-        MaintenanceKind::Vacuum => Ok(ExecResult::command("VACUUM")),
+        MaintenanceKind::Vacuum => vacuum(cx, targets),
         MaintenanceKind::Analyze => analyze(cx, targets),
         MaintenanceKind::Cluster => cluster(cx, targets),
         MaintenanceKind::Checkpoint => {
@@ -167,6 +168,35 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
         }
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => reindex(cx, targets),
     }
+}
+
+/// VACUUM: there are no dead rows to remove (core reclaims old versions), so what is left is
+/// `brinvacuumcleanup`: summarize the ranges of BRIN indexes that need it. Tables the role may not
+/// maintain and tables being written are left alone. Empty `targets` = every table.
+fn vacuum(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+    let snap = cx.se.env.snapshot().clone();
+    let mut tables: Vec<Oid> = snap
+        .data()
+        .indexes
+        .values()
+        .filter(|i| i.method == IndexMethod::Brin && i.valid && (targets.is_empty() || targets.contains(&i.table)))
+        .map(|i| i.table)
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for table in tables {
+        let stored = snap.relation(table).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView));
+        if !stored || perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]).is_err() {
+            continue;
+        }
+        let td = tabledesc::build_table_desc(&cx.se, table)?;
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut *cx);
+        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+            brin::summarize(&mut ex, &td, idx, brin::Ranges::Stale)?;
+        }
+    }
+    Ok(ExecResult::command("VACUUM"))
 }
 
 /// ANALYZE (PG `vacuum_is_permitted_for_relation`): a table the role may not MAINTAIN is skipped with a
@@ -193,6 +223,9 @@ fn analyze(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
 /// `mark_index_clustered`), which is what a later plain `CLUSTER table` looks up. The physical
 /// reorder itself stays a no-op.
 fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
+    if let Some(&table) = targets.first() {
+        crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
+    }
     if let &[table, index] = targets {
         let changes: Vec<(Oid, bool)> = cx
             .se
@@ -294,7 +327,7 @@ fn relkind_word(kind: &RelKind) -> &'static str {
     }
 }
 
-/// One table to rebuild: its OID, name and the btree index OIDs to rebuild on it.
+/// One table to rebuild: its OID, name and the index OIDs to rebuild on it.
 struct ReindexItem {
     table: Oid,
     name: String,
@@ -311,9 +344,7 @@ fn item_position(items: &mut Vec<ReindexItem>, table: Oid, name: &str) -> usize 
 }
 
 /// Resolve the REINDEX targets against the catalog snapshot into owned work items (no borrow of the
-/// snapshot survives the call). Empty `targets` = every user table, in OID order. Indexes that are
-/// not btree are not stored by the executor and are skipped when reached through their table; naming
-/// one directly is 0A000.
+/// snapshot survives the call). Empty `targets` = every user table, in OID order.
 fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexItem>> {
     let mut items: Vec<ReindexItem> = Vec::new();
     if targets.is_empty() {
@@ -326,7 +357,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
         for (oid, name) in tables {
             let pos = item_position(&mut items, oid, &name);
             for idx in snap.indexes_of(oid) {
-                if idx.method == IndexMethod::Btree && !items[pos].indexes.contains(&idx.oid) {
+                if !items[pos].indexes.contains(&idx.oid) {
                     items[pos].indexes.push(idx.oid);
                 }
             }
@@ -346,19 +377,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
                 }
                 let pos = item_position(&mut items, rel_oid, &rel.name);
                 for idx in snap.indexes_of(rel_oid) {
-                    if idx.method == IndexMethod::Btree && !items[pos].indexes.contains(&idx.oid) {
+                    if !items[pos].indexes.contains(&idx.oid) {
                         items[pos].indexes.push(idx.oid);
                     }
                 }
             }
             Some(ClassRef::Index(idx_oid)) => {
                 let idx = snap.index(idx_oid).ok_or_else(|| error::relation_vanished(idx_oid))?;
-                if idx.method != IndexMethod::Btree {
-                    return Err(PgError::unimplemented(
-                        "EXE-39",
-                        format!("REINDEX of non-btree index \"{}\"", idx.name),
-                    ));
-                }
                 let table = snap.relation(idx.table).ok_or_else(|| error::relation_vanished(idx.table))?;
                 let pos = item_position(&mut items, table.oid, &table.name);
                 if !items[pos].indexes.contains(&idx_oid) {
@@ -384,7 +409,7 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
     Ok(items)
 }
 
-/// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each btree index
+/// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap.
 fn reindex(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;

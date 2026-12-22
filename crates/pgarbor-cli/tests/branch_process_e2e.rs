@@ -86,3 +86,21 @@ fn branch_export_reopens_as_standalone_sql_database() {
     assert_eq!(report["statements"][0]["rows"],json!([[99]]));
     code(&c.run(&["branch","export","main","--out",path(&dest),"--db",path(&c.db)]),6);
 }
+
+#[test]
+fn compare_and_reset_against_the_fork_point() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE f(id int); INSERT INTO f VALUES (1)"));
+    ok(c.run(&["branch","create","feature","--from","main","--db",path(&c.db)]));
+    json_ok(c.sql("feature","INSERT INTO f VALUES (2)"));
+    json_ok(c.sql("main","INSERT INTO f VALUES (3)"));
+    let report=json_ok(c.run(&["--json","branch","compare","main","feature","--since-fork","--db",path(&c.db)]));
+    assert_eq!(report["forked"],"feature");
+    assert!(!report["b"]["spaces"].as_array().unwrap().is_empty());
+    ok(c.run(&["branch","compare","main","feature","--since-fork","--db",path(&c.db)]));
+    ok(c.run(&["branch","reset","feature","--to-fork","--yes","--db",path(&c.db)]));
+    assert_eq!(c.rows("feature","SELECT id FROM f ORDER BY id"),json!([[1]]));
+    code(&c.run(&["branch","release-fork","feature","--db",path(&c.db)]),7);
+    ok(c.run(&["branch","release-fork","feature","--yes","--db",path(&c.db)]));
+    assert!(!c.run(&["branch","reset","feature","--to-fork","--yes","--db",path(&c.db)]).status.success());
+}

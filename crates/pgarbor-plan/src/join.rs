@@ -832,6 +832,17 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_list(&mut n.index_cond, f)?;
             map_opt(&mut n.filter, f)?;
         }
+        NodeKind::BitmapHeapScan(n) => {
+            map_list(&mut n.recheck, f)?;
+            map_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+                map_in_place(value, f)?;
+            }
+            map_list(&mut n.index_cond, f)?;
+        }
+        NodeKind::BitmapOr(_) => {}
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;

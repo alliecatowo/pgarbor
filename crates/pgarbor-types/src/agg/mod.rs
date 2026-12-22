@@ -67,7 +67,7 @@ pub fn make_aggregate(spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>
         ImplModule::AggCollect => collect::make(agg, spec, ctx),
         ImplModule::AggStats => stats::make(agg, spec, ctx),
         ImplModule::AggOrderedSet => ordered_set::make(agg, spec, ctx),
-        _ => Err(crate::extra_types::unsupported_aggregate(agg)),
+        _ => crate::range::agg::make(agg, spec).ok_or_else(|| crate::extra_types::unsupported_aggregate(agg)),
     }
 }
 

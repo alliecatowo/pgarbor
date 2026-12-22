@@ -28,6 +28,7 @@ use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::signature_string;
+use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
 
@@ -449,47 +450,13 @@ fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) ->
 
 /// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
 /// of a family that can deduce it. 42P13 `cannot determine result data type` with the PG DETAIL text.
-fn check_polymorphic_result(b: &Binder<'_>, ret: Oid, in_types: &[Oid]) -> Result<()> {
-    let has = |list: &[Oid]| in_types.iter().any(|t| list.contains(t));
-    let (ok, want) = match ret {
-        oids::ANYRANGE | oids::ANYMULTIRANGE => (
-            has(&[oids::ANYRANGE, oids::ANYMULTIRANGE]),
-            "anyrange or anymultirange",
-        ),
-        oids::ANYCOMPATIBLERANGE | oids::ANYCOMPATIBLEMULTIRANGE => (
-            has(&[oids::ANYCOMPATIBLERANGE, oids::ANYCOMPATIBLEMULTIRANGE]),
-            "anycompatiblerange or anycompatiblemultirange",
-        ),
-        oids::ANYELEMENT | oids::ANYARRAY | oids::ANYNONARRAY | oids::ANYENUM => (
-            has(&[
-                oids::ANYELEMENT,
-                oids::ANYARRAY,
-                oids::ANYNONARRAY,
-                oids::ANYENUM,
-                oids::ANYRANGE,
-                oids::ANYMULTIRANGE,
-            ]),
-            "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange",
-        ),
-        oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLEARRAY | oids::ANYCOMPATIBLENONARRAY => (
-            has(&[
-                oids::ANYCOMPATIBLE,
-                oids::ANYCOMPATIBLEARRAY,
-                oids::ANYCOMPATIBLENONARRAY,
-                oids::ANYCOMPATIBLERANGE,
-                oids::ANYCOMPATIBLEMULTIRANGE,
-            ]),
-            "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange",
-        ),
-        _ => return Ok(()),
-    };
-    if ok {
-        return Ok(());
+fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
+    match undetermined_result_detail(ret, in_types) {
+        None => Ok(()),
+        Some(detail) => {
+            Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(detail))
+        }
     }
-    Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine result data type").with_detail(format!(
-        "A result of type {} requires at least one input of type {want}.",
-        b.type_name(TypeId::of(ret))
-    )))
 }
 
 /// PG `ProcedureCreate` checks for `CREATE OR REPLACE` of an existing routine with the same identity.
@@ -670,7 +637,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     // ProcedureCreate.
     let in_types = function.in_arg_types();
-    check_polymorphic_result(b, ret, &in_types)?;
+    check_polymorphic_result(ret, &in_types)?;
     let existing = env
         .snapshot()
         .functions_in_namespace(namespace, &qn.name)
@@ -716,6 +683,9 @@ fn validate(
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
+    if !b.env.check_function_bodies() {
+        return Ok(());
+    }
     check_plpgsql_body(b, f, source, lang)
 }
 
@@ -745,6 +715,7 @@ fn validate_sql(
     let stmts = match (analyzed, source) {
         (Some(stmts), _) => stmts,
         (None, None) => return Ok(()),
+        (None, Some(_)) if !b.env.check_function_bodies() => return Ok(()),
         (None, Some(source)) => {
             let raw = parse(&source.text).map_err(|e| source.transpose(e, &context))?;
             // With a polymorphic argument the body can be analyzed only for actual argument types.

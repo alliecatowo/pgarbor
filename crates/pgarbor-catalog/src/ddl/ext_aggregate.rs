@@ -19,6 +19,7 @@ use pgarbor_types::cast::lookup::is_binary_coercible;
 use pgarbor_types::names::display_name;
 use pgarbor_types::oids;
 use pgarbor_types::resolve::func::{resolve_function, FuncCall};
+use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 
 const LANG_INTERNAL: Oid = 12;
 const BYTEA: Oid = 17;
@@ -133,41 +134,6 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
         }
     }
     Ok((cand.oid, ret))
-}
-
-/// `check_valid_polymorphic_signature` (simplified to the PG 18 rules for aggregates).
-fn polymorphic_detail(ret: Oid, args: &[Oid]) -> Option<String> {
-    if !is_polymorphic(ret) {
-        return None;
-    }
-    let anycompatible = matches!(ret, 5077 | 5078 | 5079 | 5080 | 4538);
-    let ok = if anycompatible {
-        args.iter().any(|a| matches!(*a, 5077 | 5078 | 5079 | 5080 | 4538))
-    } else {
-        args.iter().any(|a| matches!(*a, 2283 | 2277 | 2776 | 3500 | 3831 | 4537))
-    };
-    if ok {
-        None
-    } else {
-        let name = match ret {
-            2283 => "anyelement",
-            2277 => "anyarray",
-            2776 => "anynonarray",
-            3500 => "anyenum",
-            3831 => "anyrange",
-            4537 => "anymultirange",
-            5077 => "anycompatible",
-            5078 => "anycompatiblearray",
-            5079 => "anycompatiblenonarray",
-            5080 => "anycompatiblerange",
-            _ => "anycompatiblemultirange",
-        };
-        Some(if anycompatible {
-            format!("A result of type {name} requires at least one input of type anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange.")
-        } else {
-            format!("A result of type {name} requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.")
-        })
-    }
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -403,11 +369,11 @@ impl<'a> CatalogTxn<'a> {
         if num_args > 100 - 1 {
             return Err(PgError::new(SqlState(*b"54023"), "aggregates cannot have more than 99 arguments"));
         }
-        if let Some(d) = polymorphic_detail(trans, &arg_types) {
+        if let Some(d) = undetermined_result_detail(trans, &arg_types) {
             return Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine transition data type").with_detail(d));
         }
         if mtrans != 0 {
-            if let Some(d) = polymorphic_detail(mtrans, &arg_types) {
+            if let Some(d) = undetermined_result_detail(mtrans, &arg_types) {
                 return Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine transition data type").with_detail(d));
             }
         }
@@ -553,7 +519,7 @@ impl<'a> CatalogTxn<'a> {
             }
             deserialfn_oid = o;
         }
-        if let Some(d) = polymorphic_detail(finaltype, &arg_types) {
+        if let Some(d) = undetermined_result_detail(finaltype, &arg_types) {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot determine result data type").with_detail(d));
         }
         if finaltype == oids::INTERNAL && !arg_types.contains(&oids::INTERNAL) {

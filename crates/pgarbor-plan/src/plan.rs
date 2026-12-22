@@ -203,11 +203,14 @@ impl PlanNode {
             NodeKind::Result(_)
             | NodeKind::SeqScan(_)
             | NodeKind::IndexScan(_)
+            | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_) => Vec::new(),
+            NodeKind::BitmapHeapScan(n) => vec![&n.source],
+            NodeKind::BitmapOr(inputs) => inputs.iter().collect(),
             NodeKind::Filter(n) => vec![&n.input],
             NodeKind::Project(n) => vec![&n.input],
             NodeKind::ProjectSet(n) => vec![&n.input],
@@ -232,11 +235,14 @@ impl PlanNode {
             NodeKind::Result(_)
             | NodeKind::SeqScan(_)
             | NodeKind::IndexScan(_)
+            | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_) => Vec::new(),
+            NodeKind::BitmapHeapScan(n) => vec![&mut n.source],
+            NodeKind::BitmapOr(inputs) => inputs.iter_mut().collect(),
             NodeKind::Filter(n) => vec![&mut n.input],
             NodeKind::Project(n) => vec![&mut n.input],
             NodeKind::ProjectSet(n) => vec![&mut n.input],
@@ -266,6 +272,12 @@ pub enum NodeKind {
     Result(ResultNode),
     SeqScan(SeqScan),
     IndexScan(IndexScan),
+    /// Rows of a table named by the bitmap its child produces (`BitmapIndexScan` or `BitmapOr`).
+    BitmapHeapScan(Box<BitmapHeapScan>),
+    /// Child of `BitmapHeapScan` / `BitmapOr` only: a bitmap of rowids (see [`BitmapIndexScan`]).
+    BitmapIndexScan(BitmapIndexScan),
+    /// Union of the bitmaps of its children.
+    BitmapOr(Vec<PlanNode>),
     /// Virtual `pg_catalog`/`information_schema` relation (`pgarbor_catalog::vrel::scan`).
     VirtualScan(VirtualScan),
     ValuesScan(ValuesScan),
@@ -421,6 +433,75 @@ pub struct IndexScan {
     pub direction: ScanDirection,
     pub with_rowid: bool,
     pub needed: Vec<bool>,
+}
+
+/// Heap side of a bitmap scan. Output row: table row [+ rowid], in rowid order, exactly like
+/// `SeqScan`. `recheck` holds the conditions the indexes were searched for; the executor evaluates
+/// it only for rows whose bitmap entry asks for it. `filter` is always evaluated.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitmapHeapScan {
+    pub table: TableRef,
+    pub source: PlanNode,
+    /// `Recheck Cond`, AND semantics.
+    pub recheck: Vec<BoundExpr>,
+    /// Remaining quals (`Filter`), AND semantics.
+    pub filter: Option<BoundExpr>,
+    pub with_rowid: bool,
+    pub needed: Vec<bool>,
+}
+
+/// Search of an index of any access method (`pgarbor_catalog::index_am`). A row is in the result when it
+/// passes every probe. Output rows are `(first rowid int8, last rowid int8, recheck bool)`: ascending
+/// disjoint rowid ranges (rowids are u64, stored bit for bit). A range with `recheck` may contain
+/// rows that do not match (and rowids without a row); without it every live row of the range matches.
+/// `PlanNode::vars` are the columns of the table, so `index_cond` can be deparsed.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitmapIndexScan {
+    pub table: TableRef,
+    pub index: IndexRef,
+    pub probes: Vec<IndexProbe>,
+    /// The conditions behind `probes`, for EXPLAIN `Index Cond`.
+    pub index_cond: Vec<BoundExpr>,
+}
+
+/// One condition on key column `column` (0-based) of an index.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexProbe {
+    pub column: u16,
+    pub test: ProbeTest,
+}
+
+/// The condition of an [`IndexProbe`]. `strategy` is the operator's `pg_amop.amopstrategy` in the operator
+/// family of the key. Values are evaluated once per scan start (`Const`, `Param`, `OuterRef`, stable
+/// expressions); a NULL value matches nothing (every indexable operator is strict).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProbeTest {
+    /// `key OP value`.
+    Op { strategy: i16, value: BoundExpr },
+    /// `key OP ANY (array)`: the value is the array.
+    AnyOf { strategy: i16, values: BoundExpr },
+    /// `key IS NULL` (true) / `key IS NOT NULL` (false).
+    Null(bool),
+}
+
+impl ProbeTest {
+    /// The value expression, if the test has one.
+    pub fn value(&self) -> Option<&BoundExpr> {
+        match self {
+            ProbeTest::Op { value, .. } | ProbeTest::AnyOf { values: value, .. } => Some(value),
+            ProbeTest::Null(_) => None,
+        }
+    }
+    pub fn value_mut(&mut self) -> Option<&mut BoundExpr> {
+        match self {
+            ProbeTest::Op { value, .. } | ProbeTest::AnyOf { values: value, .. } => Some(value),
+            ProbeTest::Null(_) => None,
+        }
+    }
 }
 
 /// Scan of a virtual catalog relation. Output row: relation columns (`ncols`). `eq_filters` are
@@ -890,6 +971,10 @@ pub struct ModifyTableNode {
     pub update: Option<UpdateSpec>,
     pub returning: Vec<BoundExpr>,
     pub returning_extra_from: Option<u32>,
+    /// The RETURNING input row of INSERT, UPDATE and DELETE ends with the rows before and after the change:
+    /// `.. ++ tableoid ++ old (ncols) ++ old tableoid ++ new (ncols) ++ new tableoid`, all NULL for a row
+    /// that does not exist (amendment pgarbor-sql-returning-old-new).
+    pub returning_versions: bool,
     /// `ModifyOp::Merge` only (amendment pgarbor-plan-merge-wco).
     pub merge: Option<MergeSpec>,
 }

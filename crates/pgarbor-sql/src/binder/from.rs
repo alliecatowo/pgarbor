@@ -562,6 +562,9 @@ fn bind_function_factor(
     with_ordinality: bool,
     alias: Option<&TableAlias>,
 ) -> Result<FromItem> {
+    if is_marker_name(name, crate::parser_sqljson::SQLJSON_MARKER) {
+        return bind_json_table(b, &args, with_ordinality, alias);
+    }
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
@@ -660,6 +663,29 @@ fn bind_function_factor(
         funcs: vec![RangeFunction { expr: call, columns: fn_part }],
         with_ordinality,
     };
+    register_entry(b, entry)
+}
+
+/// `FROM JSON_TABLE(..)`: a function item whose columns the table itself declares.
+fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, alias: Option<&TableAlias>) -> Result<FromItem> {
+    let (call, mut columns) = super::expr_sqljson::bind_table(b, args)?;
+    let count = columns.len();
+    if with_ordinality {
+        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+    }
+    let mut entry = RangeEntry {
+        kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
+        alias: alias.map_or_else(|| "json_table".to_string(), |a| b.ident(&a.name)),
+        columns,
+        lateral: true,
+        visible: true,
+        access: AccessNeeded::default(),
+    };
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
+    }
+    let own = entry.columns[..count].to_vec();
+    entry.kind = RangeKind::Function { funcs: vec![RangeFunction { expr: call, columns: own }], with_ordinality };
     register_entry(b, entry)
 }
 

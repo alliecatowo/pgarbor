@@ -147,7 +147,9 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreateIndex(ci) => ddl_index::bind_create_index(b, ci),
         Statement::CreateView(_) => ddl_view::bind_create_view(b, stmt),
         Statement::CreateSchema { .. } => ddl_objects::bind_create_schema(b, stmt),
-        Statement::CreateType { .. } => ddl_objects::bind_create_type(b, stmt),
+        Statement::CreateType { name, representation } => {
+            ddl_objects::bind_create_type(b, name, representation.as_ref())
+        }
         Statement::CreateDomain(_) => ddl_objects::bind_create_domain(b, stmt),
         Statement::CreateDatabase { .. } => ddl_objects::bind_create_database(b, stmt),
         Statement::CreateTrigger(t) => bind_create_trigger(b, t),

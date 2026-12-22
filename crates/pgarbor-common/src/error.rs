@@ -218,7 +218,7 @@ impl PgError {
             internal_position: None,
         }
     }
-    /// Feature not implemented yet. `lease` names the owning task/lease so the factory can inventory it.
+    /// Feature not implemented yet. `lease` is the owning feature id, reported in DETAIL.
     pub fn unimplemented(lease: &str, what: impl Into<String>) -> PgError {
         let what = what.into();
         PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{what} is not supported by PGArbor yet"))

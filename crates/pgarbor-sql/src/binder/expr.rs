@@ -110,6 +110,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::IsUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", false, ec),
         Expr::IsNotUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", true, ec),
         Expr::IsDistinctFrom(l, r) => {
+            if let Some(e) = super::expr_sqljson::bind_is_json(b, l, r, ec)? {
+                return Ok(e);
+            }
             let op_pos = binary_op_pos(b.src, l);
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
