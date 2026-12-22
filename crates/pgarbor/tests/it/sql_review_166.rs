@@ -761,3 +761,28 @@ fn xmltable_default_of_the_column_type_keeps_its_value() {
     let got=rows(&mut s,"SELECT a::text, b::text, c::text FROM XMLTABLE('/r' PASSING XML '<r/>' COLUMNS a numeric(10,2) DEFAULT 1.239, b numeric(10,2) DEFAULT '1.239', c varchar(2) DEFAULT 'abc'::varchar)");
     assert_eq!(got,vec![vec![Datum::Text("1.239".into()),Datum::Text("1.24".into()),Datum::Text("abc".into())]]);
 }
+
+#[test]
+fn xml_keywords_still_name_relations_and_aliases() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "CREATE TABLE xmlparse (id int primary key)",
+        "CREATE TABLE IF NOT EXISTS xmlpi (id int REFERENCES xmlparse (id))",
+        "CREATE INDEX ON xmlparse (id)",
+        "INSERT INTO xmlparse (id) VALUES (1)",
+        "ANALYZE xmlparse (id)",
+        "VACUUM (ANALYZE) xmlparse (id)",
+        "CREATE VIEW xmlserialize (a) AS SELECT 1",
+        "CREATE TYPE xmlconcat AS (a int)",
+    ] {
+        execute(&mut s,sql);
+    }
+    let got=rows(&mut s,"WITH xmlroot(a) AS (SELECT 1) SELECT * FROM xmlroot, (SELECT 2) xmlelement(b), (SELECT 3) AS xmlforest(c), generate_series(4, 4) xmlpi(d)");
+    assert_eq!(got,vec![vec![Datum::Int4(1),Datum::Int4(2),Datum::Int4(3),Datum::Int4(4)]]);
+    let text=rows(&mut s,"SELECT DISTINCT ON (id) xmlconcat('<a/>')::text FROM (SELECT xmlparse.id FROM xmlparse) q");
+    assert_eq!(text,vec![vec![Datum::Text("<a/>".into())]]);
+    assert_eq!(rows(&mut s,"SELECT * FROM xmlparse xmlexists(z)"),vec![vec![Datum::Int4(1)]]);
+    for sql in ["SELECT xmlparse(id) FROM xmlparse","SELECT 1 FROM xmlparse t JOIN xmlparse u ON xmlparse(u.id)"] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
+    }
+}
