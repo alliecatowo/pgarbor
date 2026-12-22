@@ -482,11 +482,11 @@ fn run_merge(
 ) -> Result<u64> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
-    let mut touched: HashSet<u64> = HashSet::new();
+    let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
     let mut count: u64 = 0;
     let nulls = vec![Datum::Null; ncols];
-    let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str| -> Row {
+    let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str, table: pgarbor_common::Oid| -> Row {
         let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 3);
         r.extend_from_slice(image);
         r.extend_from_slice(old);
@@ -494,7 +494,7 @@ fn run_merge(
         r.extend_from_slice(input);
         r.push(Datum::Text(action.to_string()));
         for absent in [action == "INSERT", action == "DELETE"] {
-            r.push(if absent { Datum::Null } else { Datum::Oid(td.oid) });
+            r.push(if absent { Datum::Null } else { Datum::Oid(table) });
         }
         r
     };
@@ -506,7 +506,13 @@ fn run_merge(
         let mut pinned: Option<Vec<Datum>> = None;
         'row: loop {
             let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
-            let rowid = rowid_of(input_row, rowid_slot)?;
+            // A row of an inheritance child is identified by its relation as well as its rowid.
+            let identity = match rowid_slot.and_then(|s| input_row.get(s as usize)) {
+                Some(Datum::Record(_)) => crate::dml_inherit::row_identity(input_row, rowid_slot, td.oid)?,
+                _ => rowid_of(input_row, rowid_slot)?.map(|rowid| (td.oid, rowid)),
+            };
+            let rowid = identity.map(|(_, rowid)| rowid);
+            let member = identity.map_or(td.oid, |(member, _)| member);
             let has_source = input_row.get(marker).is_some_and(|d| !d.is_null());
             let kind = match (rowid.is_some(), has_source) {
                 (true, true) => MergeMatchKind::Matched,
@@ -525,8 +531,20 @@ fn run_merge(
                     MergePlanActionKind::Update(u) => {
                         let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
                         // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
-                        if touched.contains(&rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
                             return Err(merge_twice());
+                        }
+                        if member != td.oid {
+                            touched.insert((member, rowid));
+                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid)? {
+                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
+                                count += 1;
+                                ex.rt.modified_rows.insert((member, rowid));
+                                if want_returning {
+                                    kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in));
+                                }
+                            }
+                            break 'row;
                         }
                         let mode = dml_update::update_lock_mode(ex, td, u);
                         let old = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, mode, &mut pinned)? {
@@ -537,20 +555,32 @@ fn run_merge(
                             }
                             TargetLock::Skip => break 'row,
                         };
-                        touched.insert(rowid);
+                        touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
                         if let Some((_, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone())? {
                             count += 1;
-                            ex.rt.modified_rows.insert((target.table.oid, rowid));
+                            ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
-                                kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE"));
+                                kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid));
                             }
                         }
                     }
                     MergePlanActionKind::Delete => {
                         let rowid = rowid.ok_or_else(|| PgError::internal("MERGE DELETE without a target row"))?;
-                        if touched.contains(&rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
                             return Err(merge_twice());
+                        }
+                        if member != td.oid {
+                            touched.insert((member, rowid));
+                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid)? {
+                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
+                                count += 1;
+                                ex.rt.modified_rows.insert((member, rowid));
+                                if want_returning {
+                                    kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE", member));
+                                }
+                            }
+                            break 'row;
                         }
                         let existing = match lock_merge_target(ex, td, spec, rowid_slot, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
                             TargetLock::Current(img) => img,
@@ -560,13 +590,13 @@ fn run_merge(
                             }
                             TargetLock::Skip => break 'row,
                         };
-                        touched.insert(rowid);
+                        touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                         if dml_delete::apply_delete(ex, td, rowid, &existing)? {
                             count += 1;
-                            ex.rt.modified_rows.insert((target.table.oid, rowid));
+                            ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
-                                kept.push(ret_row(&existing, &existing, &nulls, input_row, "DELETE"));
+                                kept.push(ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid));
                             }
                         }
                     }
@@ -575,7 +605,7 @@ fn run_merge(
                         if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
                             count += 1;
                             if want_returning {
-                                kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT"));
+                                kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", td.oid));
                             }
                         }
                     }
