@@ -351,6 +351,20 @@ fn plpgsql_can_be_dropped_and_installed_again() {
 }
 
 #[test]
+fn c_functions_show_their_module() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    execute(&mut s, "CREATE EXTENSION xml2");
+    assert_eq!(
+        text(&mut s, "SELECT pg_get_functiondef('nlevel(ltree)'::regprocedure)"),
+        "CREATE OR REPLACE FUNCTION public.nlevel(ltree)\n RETURNS integer\n LANGUAGE c\n IMMUTABLE PARALLEL SAFE STRICT\n\
+         AS '$libdir/ltree', $function$nlevel$function$\n"
+    );
+    assert_eq!(text(&mut s, "SELECT probin::text FROM pg_proc WHERE proname = 'xpath_bool'"), "$libdir/pgxml");
+}
+
+#[test]
 fn unimplemented_extension_functions_say_so() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "postgres");

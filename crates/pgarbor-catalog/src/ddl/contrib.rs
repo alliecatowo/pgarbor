@@ -268,6 +268,16 @@ pub(crate) fn control(name: &str) -> Option<&'static Control> {
     CONTROLS.iter().find(|c| c.name == name)
 }
 
+/// `pg_proc.probin` of an extension's C function `symbol`: the module PostgreSQL loads it from.
+pub(crate) fn module_of(symbol: &str) -> Option<String> {
+    let has = |c: &&Control| c.scripts.iter().flat_map(|s| s.functions).any(|f| !f.internal && f.symbol == symbol);
+    let module = match CONTROLS.iter().find(has)?.name {
+        "xml2" => "pgxml",
+        name => name,
+    };
+    Some(format!("$libdir/{module}"))
+}
+
 /// A `CREATE EXTENSION` that passed the checks made before anything is created. The caller installs
 /// [`missing`](Self::missing) first, then calls `CatalogTxn::install_extension` and runs the statements
 /// it returns, all as [`script_role`](Self::script_role) with [`script_path`](Self::script_path).

@@ -1102,6 +1102,11 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
         _ => {
             buf.push_str("AS ");
+            if f.language == builtin::LANG_C {
+                if let Some(module) = crate::ddl::contrib::module_of(&f.body) {
+                    buf.push_str(&format!("'{module}', "));
+                }
+            }
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
             while f.body.contains(dq.as_str()) {
                 dq.push('x');
