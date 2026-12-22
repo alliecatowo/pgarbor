@@ -287,3 +287,15 @@ fn oids_option_takes_the_boolean_spellings_of_postgresql() {
         assert_eq!((error.sqlstate.0.as_slice(), error.message.as_str()), (state.as_bytes(), message), "{value}");
     }
 }
+
+#[test]
+fn table_element_lists_reject_a_trailing_comma() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (x int)");
+    for elements in ["LIKE src, a int,", "a int, LIKE src,", "a int,", "LIKE src, a int, LIKE src, b int,"] {
+        let error = s.simple_query(&format!("CREATE TABLE dst ({elements})")).expect_err(elements);
+        assert_eq!((error.sqlstate.code(), error.message.as_str()), ("42601", "syntax error at or near \")\""), "{elements}");
+    }
+    execute(&mut s, "CREATE TABLE dst (a int, LIKE src)");
+}

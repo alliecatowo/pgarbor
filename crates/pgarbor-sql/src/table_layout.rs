@@ -548,9 +548,6 @@ fn element_list(
             }
             let like = like_clause(c, k, end, columns)?;
             layout.likes.push(like);
-            if has_comma && matches!(c.tok(end + 1), Some(Token::RParen)) {
-                return Err(c.syntax_error(end + 1));
-            }
             c.drop_range(k, end + usize::from(has_comma));
         } else {
             kept += 1;
@@ -572,6 +569,10 @@ fn element_list(
             };
             layout.elements.push(element);
             open_comma = has_comma.then_some(end);
+        }
+        // The grammar has no trailing comma; check before the cleanup below could remove it.
+        if has_comma && matches!(c.tok(end + 1), Some(Token::RParen)) {
+            return Err(c.syntax_error(end + 1));
         }
         k = end + usize::from(has_comma);
     }
