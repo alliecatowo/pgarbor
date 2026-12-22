@@ -66,6 +66,7 @@ fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
 pub fn check_nested(b: &Binder, stmt: &BoundStatement, in_with: bool) -> Result<()> {
     let Some((target, kind)) = target_of(stmt) else { return Ok(()) };
     let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(()) };
+    check_on_conflict(stmt, rel)?;
     let rules = firing(rel, kind);
     if rules.is_empty() {
         return Ok(());
@@ -94,6 +95,7 @@ pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
     }
     let Some((target, kind)) = target_of(&stmt) else { return Ok(stmt) };
     let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(stmt) };
+    check_on_conflict(&stmt, rel)?;
     if firing(rel, kind).is_empty() {
         return Ok(stmt);
     }
@@ -180,6 +182,18 @@ fn privileges_of(stmt: &BoundStatement) -> Result<Vec<RulePrivilege>> {
     })
 }
 
+/// ON CONFLICT cannot be combined with an `INSERT` rule that produces a statement, nor with any `UPDATE`
+/// rule (the conflict action would bypass it), whether or not an `INSERT` rule exists.
+fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
+    let BoundStatement::Insert(insert) = stmt else { return Ok(()) };
+    if insert.on_conflict.is_some()
+        && (firing(rel, DmlKind::Insert).iter().any(|r| !r.actions.is_empty()) || !firing(rel, DmlKind::Update).is_empty())
+    {
+        return Err(feature("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules"));
+    }
+    Ok(())
+}
+
 fn rewrite_one(
     b: &mut Binder,
     stmt: BoundStatement,
@@ -189,6 +203,7 @@ fn rewrite_one(
     let Some((target, kind)) = target_of(&stmt) else { return Ok((vec![stmt], None)) };
     let env = b.env;
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
+    check_on_conflict(&stmt, rel)?;
     let rules = firing(rel, kind);
     if rules.is_empty() {
         return Ok((vec![stmt], Some(0)));
@@ -201,11 +216,6 @@ fn rewrite_one(
     }
     match &stmt {
         BoundStatement::Insert(i) => {
-            if i.on_conflict.is_some() && (!firing(rel, DmlKind::Insert).is_empty() || !firing(rel, DmlKind::Update).is_empty()) {
-                return Err(feature(
-                    "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules",
-                ));
-            }
             if !i.ctes.is_empty() {
                 return Err(unsupported("WITH on a statement that rules rewrite"));
             }
