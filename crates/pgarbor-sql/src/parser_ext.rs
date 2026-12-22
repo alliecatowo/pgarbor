@@ -93,7 +93,8 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return alters_type_definition(tokens);
     }
     if at(0, "COMMENT") && at(1, "ON") {
-        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS"].iter().any(|w| at(2, w));
+        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS", "POLICY", "TEXT", "ACCESS",
+            "SERVER", "FOREIGN"].iter().any(|w| at(2, w));
     }
     false
 }
@@ -1309,8 +1310,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             } else {
                 cx.expect_word("DATA")?;
                 cx.expect_word("WRAPPER")?;
-                cx.ident()?;
-                ObjectRef::Other { keyword: "FOREIGN DATA WRAPPER".into() }
+                named(cx, "FOREIGN DATA WRAPPER")?
             }
         }
         "TYPE" | "DOMAIN" => ObjectRef::Type { keyword: kw, ty: cx.data_type()? },
@@ -1360,7 +1360,30 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         "COLLATION" => ObjectRef::Collation(cx.object_name()?),
         "EXTENSION" => ObjectRef::Extension(cx.ident()?),
         "STATISTICS" => ObjectRef::Statistics(cx.object_name()?),
-        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "ACCESS" | "TEXT" | "TRANSFORM"
+        "POLICY" => {
+            let name = cx.ident()?;
+            cx.expect_word("ON")?;
+            ObjectRef::Policy { name, table: cx.object_name()? }
+        }
+        "SERVER" => named(cx, "SERVER")?,
+        "ACCESS" => {
+            cx.expect_word("METHOD")?;
+            named(cx, "ACCESS METHOD")?
+        }
+        "TEXT" => {
+            cx.expect_word("SEARCH")?;
+            if cx.word("DICTIONARY") {
+                named(cx, "TEXT SEARCH DICTIONARY")?
+            } else if cx.word("CONFIGURATION") {
+                named(cx, "TEXT SEARCH CONFIGURATION")?
+            } else if cx.word("PARSER") || cx.word("TEMPLATE") {
+                cx.object_name()?;
+                ObjectRef::Other { keyword: "TEXT SEARCH".into() }
+            } else {
+                return Err(cx.fail_here());
+            }
+        }
+        "LANGUAGE" | "PROCEDURAL" | "TRANSFORM"
         | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
@@ -1370,6 +1393,10 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         }
         _ => return Err(cx.fail_at(&t)),
     })
+}
+
+fn named(cx: &mut Cx<'_>, keyword: &str) -> Result<ObjectRef> {
+    Ok(ObjectRef::Named { keyword: keyword.into(), name: cx.object_name()? })
 }
 
 fn parse_comment(cx: &mut Cx<'_>) -> Result<ExtStmt> {

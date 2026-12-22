@@ -23,6 +23,8 @@ use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::txn::ExecCatalogStore;
 
+use pgarbor_catalog::ddl::role::MD5_PASSWORD_WARNING;
+
 /// Unique-per-call stamp for `finish_statement` (module docs, step 4).
 pub fn next_stamp(txn_id: u64) -> u64 {
     let r = pgarbor_core::session::random_bytes(8)
@@ -63,7 +65,12 @@ pub fn run_ddl<T>(
         crate::event_trigger::note_drop();
     }
     crate::event_trigger::record_ddl(&env, &cx.se.env, &res.outcome)?;
+    // The catalog raises the MD5 deprecation warning without seeing settings.
+    let md5_warnings = cx.se.guc.get("md5_password_warnings").as_deref() != Some("off");
     for n in &res.outcome.notices {
+        if !md5_warnings && n.message == MD5_PASSWORD_WARNING {
+            continue;
+        }
         cx.notice(n.clone());
     }
     for f in &res.outcome.follow_ups {

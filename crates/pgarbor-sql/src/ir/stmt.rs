@@ -586,8 +586,9 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `set_role_config(role, guc, value)` (`None` = RESET).
-    RoleConfig { role: Oid, guc: String, value: Option<String> },
+    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
+    /// `from_current` stores the session's current value.
+    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.

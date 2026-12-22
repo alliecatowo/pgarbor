@@ -824,8 +824,8 @@ mod sql_cursor_rows_tests {
                 position: 0,
                 scroll,
                 hold,
-                depth: Some(0),
                 binary: false,
+                depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
                 creation_ms: 946_684_800_000,
             });

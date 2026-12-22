@@ -513,6 +513,14 @@ impl CatalogSnapshot {
             _ => None,
         })
     }
+
+    pub fn role_settings(&self) -> impl Iterator<Item = &crate::model::ext::RoleSetting> {
+        self.ext_objects().filter_map(|e| match e {
+            ExtObject::RoleSetting(s) => Some(s),
+            _ => None,
+        })
+    }
+
     /// Event triggers, in the order they fire (by name).
     pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
         let mut triggers: Vec<_> = self

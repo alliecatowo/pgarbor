@@ -166,7 +166,8 @@ impl<'a> CatalogTxn<'a> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
-            | ObjClass::Conversion | ObjClass::Rewrite => addr.class.classid(),
+            | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
+            | ObjClass::TsConfig | ObjClass::TsDictionary => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -295,7 +296,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Transform(_)
                     | ExtObject::AccessMethod(_)
                     // REASSIGN OWNED leaves default privileges to DROP OWNED.
-                    | ExtObject::DefaultAcl(_) => return false,
+                    | ExtObject::DefaultAcl(_)
+                    | ExtObject::RoleSetting(_) => return false,
                 };
                 old_roles.contains(&owner)
             })

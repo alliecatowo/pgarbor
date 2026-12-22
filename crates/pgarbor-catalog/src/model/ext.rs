@@ -316,6 +316,18 @@ pub enum ExtObject {
     AccessMethod(AccessMethod),
     // Appended after AccessMethod (persisted encoding).
     DefaultAcl(DefaultAcl),
+    // Appended after DefaultAcl (persisted encoding).
+    RoleSetting(RoleSetting),
+}
+
+/// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
+/// databases (`role` and `database` 0), and one role in one database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleSetting {
+    pub oid: Oid,
+    pub role: Oid,
+    pub database: Oid,
+    pub config: Vec<String>,
 }
 
 impl ExtObject {
@@ -338,6 +350,7 @@ impl ExtObject {
             ExtObject::Transform(t) => t.oid,
             ExtObject::AccessMethod(a) => a.oid,
             ExtObject::DefaultAcl(d) => d.oid,
+            ExtObject::RoleSetting(s) => s.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

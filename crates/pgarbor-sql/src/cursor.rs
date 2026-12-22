@@ -21,8 +21,8 @@ enum StagedSimple {
         name: String,
         query: Staged,
         hold: bool,
-        scroll: bool,
         binary: bool,
+        scroll: bool,
         unsupported: Option<PgError>,
     },
     CursorCommand(SimpleStatement),
@@ -188,10 +188,19 @@ impl Header<'_> {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
             Some(PgError::syntax("SELECT ... INTO is not allowed here", self.into_target_position(start)))
         } else {
-            lock.map(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
+            match lock {
+                Some(lock) if hold || insensitive || scroll == Some(true) => {
+                    Some(lock_error(lock, hold, insensitive))
+                }
+                // These clauses were stripped for sqlparser, so running the query would lock wrongly.
+                Some(_) if !omitted.is_empty() => Some(PgError::unimplemented("SQL-01", "locking cursor query")),
+                _ => None,
+            }
         };
+        // A locking cursor cannot scan backwards unless SCROLL was given, which is rejected above.
+        let scroll = scroll.unwrap_or(lock.is_none());
         self.indices.clear();
-        Ok(StagedSimple::Declare { name, query, hold, scroll: scroll.unwrap_or(true), binary, unsupported })
+        Ok(StagedSimple::Declare { name, query, hold, scroll, binary, unsupported })
     }
 
     /// Position of the first `INTO` target name at or after `start` (skipping `TEMP`, `UNLOGGED` and
@@ -300,7 +309,7 @@ fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
     }
 }
 
-fn lock_error(lock: &str, hold: bool, scroll: bool, insensitive: bool) -> PgError {
+fn lock_error(lock: &str, hold: bool, insensitive: bool) -> PgError {
     use pgarbor_common::SqlState;
     if insensitive {
         return PgError::new(SqlState(*b"42P11"),
@@ -309,10 +318,8 @@ fn lock_error(lock: &str, hold: bool, scroll: bool, insensitive: bool) -> PgErro
     }
     let (clause, kind) = if hold {
         ("CURSOR WITH HOLD", "Holdable")
-    } else if scroll {
-        ("SCROLL CURSOR", "Scrollable")
     } else {
-        return PgError::unimplemented("SQL-01", "locking cursor query");
+        ("SCROLL CURSOR", "Scrollable")
     };
     PgError::new(SqlState(*b"0A000"), format!("DECLARE {clause} ... FOR {lock} is not supported"))
         .with_detail(format!("{kind} cursors must be READ ONLY."))
@@ -388,5 +395,18 @@ mod tests {
         }
         let plain = parse_simple("DECLARE c CURSOR FOR SELECT 1").expect("plain cursor");
         assert!(matches!(&plain[0], SimpleStatement::Declare { binary: false, .. }));
+    }
+}
+
+#[cfg(test)]
+mod declare_option_tests {
+    use super::*;
+
+    #[test]
+    fn binary_and_locking_cursors_are_declared() {
+        let batch = parse_simple("DECLARE b BINARY CURSOR FOR SELECT 1; DECLARE l CURSOR FOR SELECT * FROM t FOR UPDATE")
+            .expect("parses");
+        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: true, .. }));
+        assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: false, .. }));
     }
 }

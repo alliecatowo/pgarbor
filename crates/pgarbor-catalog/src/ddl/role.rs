@@ -31,6 +31,8 @@
 //! - The three builtin `pg_auth_members` rows are read-only edges in the membership closure.
 //! - DROP ROLE of a pinned role (OID below 16384) after the permission checks: 2BP01 `cannot drop role
 //!   pg_x because it is required by the database system` (PG `checkSharedDependencies`).
+use crate::acl::RoleGraph;
+use crate::model::ext::{ExtObject, RoleSetting};
 use super::spec::*;
 use crate::builtin::{BOOTSTRAP_SUPERUSER, PG_DATABASE_OWNER};
 use crate::data::CatalogData;
@@ -144,6 +146,16 @@ fn check_password(p: &str) -> Result<Option<String>> {
         return Err(errors::password_not_hashed());
     }
     Ok(Some(p.to_string()))
+}
+
+pub const MD5_PASSWORD_WARNING: &str = "setting an MD5-encrypted password";
+
+/// PG `encrypt_password`: storing an MD5 verifier warns.
+fn md5_password_warning() -> PgError {
+    PgError::new(SqlState(*b"01P01"), MD5_PASSWORD_WARNING)
+        .with_severity(Severity::Warning)
+        .with_detail("MD5 password support is deprecated and will be removed in a future release of PostgreSQL.")
+        .with_hint("Refer to the PostgreSQL documentation for details about migrating to another password type.")
 }
 
 fn empty_password_notice() -> PgError {
@@ -559,8 +571,10 @@ impl<'a> CatalogTxn<'a> {
         let mut password = None;
         if let Some(p) = &spec.password {
             password = check_password(p)?;
-            if password.is_none() {
-                self.notice(empty_password_notice());
+            match &password {
+                None => self.notice(empty_password_notice()),
+                Some(v) if v.starts_with("md5") => self.notice(md5_password_warning()),
+                Some(_) => {}
             }
         }
 
@@ -684,8 +698,10 @@ impl<'a> CatalogTxn<'a> {
             Some(None) => Some(None),
             Some(Some(p)) => {
                 let v = check_password(p)?;
-                if v.is_none() {
-                    self.notice(empty_password_notice());
+                match &v {
+                    None => self.notice(empty_password_notice()),
+                    Some(v) if v.starts_with("md5") => self.notice(md5_password_warning()),
+                    Some(_) => {}
                 }
                 Some(v)
             }
@@ -816,6 +832,99 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// ALTER ROLE {name | ALL} [IN DATABASE db] SET / RESET (PG `AlterRoleSet` + `AlterSetting`).
+    /// `role` 0 is ALL, `guc` None is RESET ALL. A role's cluster-wide settings live on the role and
+    /// a database's settings for all roles on the database (as ALTER DATABASE SET writes them).
+    pub fn alter_role_setting(
+        &mut self,
+        role: Oid,
+        database: Option<&str>,
+        guc: Option<&str>,
+        value: Option<&str>,
+    ) -> Result<()> {
+        let cur = self.current_user();
+        if role != 0 {
+            let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
+            if target.superuser {
+                if !is_super(&self.data, cur) {
+                    return Err(errors::permission_denied_to("alter role")
+                        .with_detail("Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute."));
+                }
+            } else if (!has_createrole(&self.data, cur) || !is_admin_of_role(&self.data, cur, role)) && role != cur {
+                return Err(errors::permission_denied_to("alter role").with_detail(format!(
+                    "Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may alter this role.",
+                    target.name
+                )));
+            }
+        }
+        let db = match database {
+            Some(name) => {
+                let snap = self.snapshot()?;
+                let db = snap.database_by_name(name).ok_or_else(|| {
+                    PgError::new(SqlState(*b"3D000"), format!("database \"{name}\" does not exist"))
+                })?;
+                if role == 0 && !is_super(&self.data, cur) && !RoleGraph::build(&snap, self.env.database())?
+                    .has_privs_of_role(cur, db.owner)?
+                {
+                    return Err(errors::must_be_owner("database", name));
+                }
+                db.oid
+            }
+            None => {
+                if role == 0 && !is_super(&self.data, cur) {
+                    return Err(errors::permission_denied_to("alter setting")
+                        .with_detail("Only roles with the SUPERUSER attribute may alter settings globally."));
+                }
+                0
+            }
+        };
+        let apply = |config: &mut Vec<String>| {
+            let Some(guc) = guc else { return config.clear() };
+            let matches = |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
+            match value {
+                Some(v) => {
+                    let item = format!("{guc}={v}");
+                    match config.iter_mut().find(|e| matches(e.as_str())) {
+                        Some(slot) => *slot = item,
+                        None => config.push(item),
+                    }
+                }
+                None => config.retain(|e| !matches(e.as_str())),
+            }
+        };
+        if role != 0 && db == 0 {
+            if !self.data.roles.contains_key(&role) {
+                let name = attrs(&self.data, role).map(|a| a.name.clone()).unwrap_or_default();
+                return Err(builtin_role_error("alter role", &name));
+            }
+            return self.update_role(role, |r| {
+                apply(&mut r.config);
+                Ok(())
+            });
+        }
+        if role == 0 && db != 0 {
+            return self.update_database(db, |d| {
+                apply(&mut d.config);
+                Ok(())
+            });
+        }
+        let existing = self.data.ext.values().find_map(|o| match o {
+            ExtObject::RoleSetting(s) if s.role == role && s.database == db => Some(s.clone()),
+            _ => None,
+        });
+        let mut setting = match existing {
+            Some(s) => s,
+            None if value.is_none() => return Ok(()),
+            None => RoleSetting { oid: self.new_oid()?, role, database: db, config: Vec::new() },
+        };
+        apply(&mut setting.config);
+        if setting.config.is_empty() {
+            self.remove(ObjKind::Ext, setting.oid)
+        } else {
+            self.put_ext(ExtObject::RoleSetting(setting))
+        }
+    }
+
     /// DROP ROLE `role` (already resolved): checks in PG order - not the current/session user
     /// (55006), not a builtin role, caller has CREATEROLE + admin (or superuser; dropping a
     /// superuser needs superuser), no owned objects / no ACL grants anywhere (2BP01
@@ -904,6 +1013,13 @@ impl<'a> CatalogTxn<'a> {
             self.remove(ObjKind::RoleMembership, oid)?;
         }
         self.clear_descriptions(ObjClass::Role.classid(), role)?;
+        let settings: Vec<Oid> = self.data.ext.values().filter_map(|o| match o {
+            ExtObject::RoleSetting(s) if s.role == role => Some(s.oid),
+            _ => None,
+        }).collect();
+        for oid in settings {
+            self.remove(ObjKind::Ext, oid)?;
+        }
         self.remove(ObjKind::Role, role)?;
         self.record_dropped(ObjectAddress::new(ObjClass::Role, role));
         Ok(())

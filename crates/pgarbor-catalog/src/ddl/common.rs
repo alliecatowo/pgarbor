@@ -436,6 +436,10 @@ impl<'a> CatalogTxn<'a> {
                 Some(t) => relation_owner(&snap, t.relation),
                 None => Err(errors::cache_lookup_failed("trigger", oid)),
             },
+            ObjClass::Policy => match crate::describe::user_policy(&snap, oid) {
+                Some((r, _)) => Ok(r.owner),
+                None => Err(errors::cache_lookup_failed("policy", oid)),
+            },
             ObjClass::Operator
             | ObjClass::OpClass
             | ObjClass::OpFamily
@@ -465,6 +469,10 @@ impl<'a> CatalogTxn<'a> {
                 Some((_, name, _)) if addr.is_column() => ("relation", name.to_string()),
                 Some((_, name, kind)) => (relkind_word(kind), name.to_string()),
                 None => return Err(errors::cache_lookup_failed("relation", oid)),
+            },
+            ObjClass::Policy => match crate::describe::user_policy(snap, oid) {
+                Some((r, _)) => (relkind_word(r.kind), r.name.clone()),
+                None => return Err(errors::cache_lookup_failed("policy", oid)),
             },
             ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
                 Some(r) => ("relation", r.name.clone()),
