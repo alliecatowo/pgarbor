@@ -293,3 +293,20 @@ fn analyze_evaluates_partial_index_predicates_without_expression_statistics() {
         "ANALYZE t(a)",
     ], &["br", "bt", "ex", "gi"], 5.0);
 }
+
+#[test]
+fn skipped_analyze_keeps_no_lock_of_its_own() {
+    let db = Database::in_memory().unwrap();
+    let mut holder = session(&db, "main");
+    let mut s = session(&db, "main");
+    execute(&mut holder, "CREATE TABLE t(a int)");
+    execute(&mut holder, "BEGIN; LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE");
+    execute(&mut s, "BEGIN; ANALYZE (SKIP_LOCKED) t");
+    execute(&mut holder, "COMMIT; BEGIN; LOCK TABLE t NOWAIT; COMMIT");
+    // A lock the caller took itself survives the skipped ANALYZE.
+    execute(&mut s, "LOCK TABLE t IN ACCESS SHARE MODE");
+    execute(&mut holder, "BEGIN; LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE");
+    execute(&mut s, "ANALYZE (SKIP_LOCKED) t");
+    execute(&mut holder, "COMMIT; BEGIN");
+    assert_eq!(holder.simple_query("LOCK TABLE t NOWAIT").unwrap_err().sqlstate.code(), "55P03");
+}

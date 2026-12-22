@@ -395,6 +395,15 @@ impl Txn {
         self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)
     }
 
+    /// Give back one `lock_relation` grant taken in the current subtransaction, for a momentary
+    /// lock. Locks the transaction already held stay: each acquisition is counted.
+    pub fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        self.engine.locks().release_one(self.session.id, scope, &tag, mode)?;
+        Ok(())
+    }
+
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):
     /// `release_all()`, mark finished, session activity `xact_start_ms = None`, `txn = None`,
     /// `backend_xid = None`. Sequence state is not touched (non-transactional).

@@ -84,10 +84,13 @@ fn work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Work>> {
         // `expand_vacuum_rel` looks at a named table under a momentary lock: when it cannot get
         // one, nothing derived from that name is processed. Members that can be locked here but
         // not for the work itself are skipped one by one.
-        if explicit && v.skip_locked && !cx.txn.lock_relation(rel.oid, LockMode::AccessShare, WaitPolicy::SkipLocked)? {
-            let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);
-            warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
-            continue;
+        if explicit && v.skip_locked {
+            if !cx.txn.lock_relation(rel.oid, LockMode::AccessShare, WaitPolicy::SkipLocked)? {
+                let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);
+                warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
+                continue;
+            }
+            cx.txn.unlock_relation(rel.oid, LockMode::AccessShare)?;
         }
         check_columns(&rel.name, rel, &target.columns)?;
         let partitioned = rel.kind == RelKind::PartitionedTable;

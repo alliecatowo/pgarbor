@@ -122,6 +122,9 @@ pub trait ExecTxn: KvWrite {
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
+    /// Release one successful `lock_relation` of this statement before the transaction ends
+    /// (PG `UnlockRelationOid`).
+    fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
     /// Take the per-branch catalog write lock (`pgarbor_catalog::ddl_lock_key()`), protocol step 1 of
     /// the catalog contract. If another transaction committed catalog changes after this statement's
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
@@ -272,6 +275,10 @@ impl ExecTxn for TxnKv<'_> {
                 }
             }
         }
+    }
+
+    fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        self.txn_mut().unlock_relation(relid, mode)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {

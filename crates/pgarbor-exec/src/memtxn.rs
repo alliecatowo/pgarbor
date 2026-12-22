@@ -120,6 +120,10 @@ impl ExecTxn for MemTxn {
         let value = self.kv.get(key)?;
         Ok(LatestRead::Locked { value, changed: false })
     }
+    fn unlock_relation(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Ok(())
+    }
+
     fn lock_relation(&mut self, _relid: RelId, _mode: LockMode, _policy: WaitPolicy) -> Result<bool> {
         Ok(true)
     }
