@@ -5538,18 +5538,106 @@ pub const SET_STORAGE_MARKER: &str = "\0pgarbor set storage";
 pub const IDENTITY_ALTER_MARKER: &str = "\0pgarbor alter identity";
 /// Prefix of the item calls inside [`IDENTITY_ALTER_MARKER`]: `<prefix><key>(value?)`.
 pub const IDENTITY_OPTION_PREFIX: &str = "\0pgarbor identity ";
+/// `ALTER COLUMN c SET (..)` / `RESET (..)`: the arguments are the option items as strings.
+pub const SET_COLUMN_OPTIONS_MARKER: &str = "\0pgarbor alter options";
+pub const RESET_COLUMN_OPTIONS_MARKER: &str = "\0pgarbor alter reset options";
+/// `CLUSTER ON index` / `SET WITHOUT CLUSTER` inside a subcommand list, written as `VALIDATE CONSTRAINT
+/// "<marker>"`; for the former `q` or `u` (the name was quoted or not) and the index name follow.
+pub const CLUSTER_MARKER: &str = "\0pgarbor cluster";
+
+fn alter_marker(name: &str, span: Span) -> TokenWithSpan {
+    TokenWithSpan::new(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span)
+}
+
+/// `ALTER [COLUMN] c {SET | RESET} (..)` with `ALTER` at token `i` (see [`expression_alter_at`]).
+fn column_options_at(toks: &[TokenWithSpan], i: usize, src: &SourceMap) -> Result<Option<(usize, Vec<TokenWithSpan>)>> {
+    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
+    let head = || -> Option<(usize, usize, usize)> {
+        if !word(i, "ALTER") {
+            return None;
+        }
+        let mut column = next_significant(toks, i + 1)?;
+        if word(column, "COLUMN") {
+            column = next_significant(toks, column + 1)?;
+        }
+        if !matches!(toks[column].token, Token::Word(_)) {
+            return None;
+        }
+        let verb = next_significant(toks, column + 1)?;
+        let open = next_significant(toks, verb + 1)?;
+        ((word(verb, "SET") || word(verb, "RESET")) && matches!(toks[open].token, Token::LParen)).then_some((verb, open, column))
+    };
+    let Some((verb, open, _)) = head() else { return Ok(None) };
+    let mut depth = 0usize;
+    let close = (open..toks.len()).find(|&k| {
+        match toks[k].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0
+    });
+    let Some(close) = close else { return Ok(None) };
+    let reset = word(verb, "RESET");
+    let items = crate::parser_extra::column_option_list(toks[open..=close].to_vec(), src, reset)?;
+    let span = toks[verb].span;
+    let mut out = toks[i..verb].to_vec();
+    out.push(TokenWithSpan::new(Token::make_keyword("SET"), span));
+    out.push(TokenWithSpan::new(Token::make_keyword("DEFAULT"), span));
+    out.push(alter_marker(if reset { RESET_COLUMN_OPTIONS_MARKER } else { SET_COLUMN_OPTIONS_MARKER }, span));
+    out.push(TokenWithSpan::new(Token::LParen, span));
+    for (n, item) in items.into_iter().enumerate() {
+        if n > 0 {
+            out.push(TokenWithSpan::new(Token::Comma, span));
+        }
+        out.push(TokenWithSpan::new(Token::SingleQuotedString(item), span));
+    }
+    out.push(TokenWithSpan::new(Token::RParen, span));
+    Ok(Some((close, out)))
+}
+
+/// `CLUSTER ON index` or `SET WITHOUT CLUSTER` starting at token `i`.
+fn cluster_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
+    let first = next_significant(toks, i + 1)?;
+    let (last, name) = if word(i, "CLUSTER") && word(first, "ON") {
+        let index = next_significant(toks, first + 1)?;
+        let Token::Word(w) = &toks[index].token else { return None };
+        let quoted = if w.quote_style.is_some() { 'q' } else { 'u' };
+        (index, format!("{CLUSTER_MARKER}{quoted}{}", w.value))
+    } else if word(i, "SET") && word(first, "WITHOUT") {
+        let cluster = next_significant(toks, first + 1).filter(|&k| word(k, "CLUSTER"))?;
+        (cluster, CLUSTER_MARKER.to_string())
+    } else {
+        return None;
+    };
+    let span = toks[i].span;
+    let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
+    let out = vec![
+        TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
+        space(),
+        TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
+        space(),
+        alter_marker(&name, span),
+    ];
+    Some((last, out))
+}
 
 /// Rewrite the expression subcommands of `ALTER TABLE` (see the marker constants) into
 /// `SET DEFAULT <marker>(e)` and `SET DEFAULT <marker>()`. Every other statement is unchanged.
-fn mark_expression_alters(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(2).collect();
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     let mut out = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        match expression_alter_at(toks, i).or_else(|| identity_alter_at(toks, i)) {
+        let marked = match column_options_at(toks, i, src)? {
+            Some(marked) => Some(marked),
+            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
+        };
+        match marked {
             Some((last, replacement)) => {
                 out.extend(replacement);
                 i = last + 1;
@@ -5560,7 +5648,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// For `ALTER [COLUMN] c SET EXPRESSION AS`, `ALTER [COLUMN] c DROP EXPRESSION [IF EXISTS]` or
@@ -7000,6 +7088,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
+    let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_variadic_args(&toks);
     let toks = mark_between_symmetric(&toks);
@@ -7066,7 +7155,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = strip_merge_target_star(toks);
     reject_truncate_identity_tail(&toks, src)?;
-    let toks = mark_expression_alters(&toks);
+    let toks = mark_expression_alters(&toks, src)?;
     let toks = mark_where_current_of(&toks, src)?;
     let toks = mark_using_alias(toks);
     let toks = mark_cte_search_cycle(toks, src);

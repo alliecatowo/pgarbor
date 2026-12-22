@@ -49,6 +49,9 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     let (_, outcome) = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
+        ExtDdl::AlterTsConfig { .. } | ExtDdl::AlterTsDictionary { .. } => {
+            ddl.alter_ts_following(stmt, &SqlExprRewriter)
+        }
         other => ddl.run_ext(other),
     })?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;

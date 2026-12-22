@@ -604,12 +604,22 @@ impl<'a> CatalogTxn<'a> {
             return Err(schema_clash_error(&env, &snap, old.namespace, new_name, &in_types)?);
         }
         let before = self.env()?;
+        let schema = snap
+            .namespace(old.namespace)
+            .map(|n| n.name.clone())
+            .ok_or_else(|| errors::cache_lookup_failed("schema", old.namespace))?;
         let mut renamed = old.clone();
         renamed.name = new_name.to_string();
         self.put(CatalogObject::Function(renamed))?;
         self.rewrite_function_dependents(
             ObjectAddress::proc(func),
-            &NameChange::Function { oid: func, old: old.name.clone(), new: new_name.to_string() },
+            &NameChange::Function {
+                oid: func,
+                old_schema: schema.clone(),
+                old: old.name.clone(),
+                new_schema: schema,
+                new: new_name.to_string(),
+            },
             rewriter,
         )?;
         self.rewrite_statement_texts(&before, &old.name, rewriter)
@@ -648,10 +658,15 @@ impl<'a> CatalogTxn<'a> {
         let mut moved = old.clone();
         moved.namespace = new_schema;
         self.put(CatalogObject::Function(moved))?;
-        // The function has no schema-specific NameChange: the schema names are passed as old/new.
         self.rewrite_function_dependents(
             ObjectAddress::proc(func),
-            &NameChange::Function { oid: func, old: old_schema_name, new: new_schema_name },
+            &NameChange::Function {
+                oid: func,
+                old_schema: old_schema_name,
+                old: old.name.clone(),
+                new_schema: new_schema_name,
+                new: old.name.clone(),
+            },
             rewriter,
         )?;
         self.rewrite_statement_texts(&before, &old.name, rewriter)

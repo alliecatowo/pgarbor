@@ -720,10 +720,13 @@ pub enum NameChange {
     RelationSchema { oid: Oid, old_schema: Oid, new_schema: Oid },
     /// Schema rename: expressions that print the schema qualifier (`s.f(x)`, `'s.seq'::regclass`).
     Schema { oid: Oid, old: String, new: String },
-    /// Type rename / SET SCHEMA (`'a'::mood`).
-    Type { oid: Oid, old: String, new: String },
-    /// Function rename / SET SCHEMA.
-    Function { oid: Oid, old: String, new: String },
+    /// Type rename / SET SCHEMA (`'a'::mood`). `old_schema.old` became `new_schema.new`.
+    Type { oid: Oid, old_schema: String, old: String, new_schema: String, new: String },
+    /// Rename / SET SCHEMA of an object written as a `'name'::<regtype>` constant (text search
+    /// configurations and dictionaries).
+    RegObject { regtype: &'static str, old_schema: String, old: String, new_schema: String, new: String },
+    /// Function rename / SET SCHEMA. `old_schema.old` became `new_schema.new`.
+    Function { oid: Oid, old_schema: String, old: String, new_schema: String, new: String },
 }
 
 /// Supplied by the SQL layer (pgarbor-sql owns the deparser). Given a stored expression that
