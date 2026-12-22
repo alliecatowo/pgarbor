@@ -95,6 +95,7 @@ pub mod plpgsql;
 pub mod result;
 pub mod role_password;
 pub mod rowstore;
+pub mod rowver;
 pub mod runtime;
 pub mod session_fns;
 mod xml_map;

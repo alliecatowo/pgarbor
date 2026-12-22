@@ -321,6 +321,7 @@ impl ColumnNamer for PropNamer {
             -4 => "xmax",
             -5 => "cmax",
             -6 => "tableoid",
+            crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
         Some(format!("{alias}.{system}"))
@@ -1133,7 +1134,7 @@ mod tests {
     }
 
     fn seq(name: &str, alias: &str) -> PlanNode {
-        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, needed: vec![true], sample: None, };
+        let scan = SeqScan { table: tref(name, alias), filter: None, with_rowid: false, system: Vec::new(), needed: vec![true], sample: None, };
         PlanNode::new(NodeKind::SeqScan(scan), Vec::new())
     }
 
@@ -1154,7 +1155,7 @@ mod tests {
             recheck_index_cond: false,
             filter: None,
             direction,
-            with_rowid: false,
+            with_rowid: false, system: Vec::new(),
             needed: vec![true],
         };
         PlanNode::new(NodeKind::IndexScan(scan), Vec::new())

@@ -571,7 +571,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
         let mut cursor = HeapCursor::new(table);
         let mut counter: u32 = 0;
         let mut changed_any = false;
-        while let Some((rowid, mut row)) = cursor.next(&mut ex, &td, None)? {
+        while let Some((rowid, version, mut row)) = cursor.next_version(&mut ex, &td, None)? {
             ex.tick(&mut counter)?;
             let mut changed = false;
             for &(slot, col_ty) in &slots {
@@ -580,7 +580,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
                 }
             }
             if changed {
-                rowstore::write_row(&mut ex, &td, rowid, &row)?;
+                rowstore::store_version(&mut ex, &td, rowid, &version, &row)?;
                 changed_any = true;
             }
         }

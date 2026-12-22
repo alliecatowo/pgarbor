@@ -299,9 +299,9 @@ fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
 /// A column that is not a var of the context: whole-row and `tableoid` of a scan's own quals, else
 /// the internal error of PG `set_plan_refs` (`variable not found in subplan target list`).
 fn resolve_column(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Result<BoundExpr> {
-    // The row id `CURRENT OF` compares (int8, unlike a `ctid` in the query): the slot after the
-    // table's columns, which the scan of an UPDATE or DELETE target always has.
-    if c.attnum == crate::planner::CTID_ATTNUM && c.levels_up == 0 && ty == TypeId::INT8 {
+    // The row identity `CURRENT OF` compares: the slot after the table's columns, which the scan of an
+    // UPDATE or DELETE target always has.
+    if c.attnum == crate::planner::ROWID_ATTNUM && c.levels_up == 0 {
         if let Some(info) = ctx.scan {
             return Ok(BoundExpr::input_ref(info.cols.len() as u32, ty));
         }
@@ -380,6 +380,7 @@ fn system_column_name(attnum: i16) -> &'static str {
         -4 => "xmax",
         -5 => "cmax",
         -6 => "tableoid",
+        crate::planner::ROWID_ATTNUM => "ctid",
         _ => "unknown",
     }
 }
@@ -1054,7 +1055,7 @@ mod tests {
             col_types: vec![TypeId::INT4; ncols as usize],
         };
         let mut node = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: vec![true; ncols as usize], sample: None }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: vec![true; ncols as usize], sample: None }),
             outs(ncols as usize),
         );
         node.vars = (1..=ncols).map(|i| col(rt, i as i16)).collect();

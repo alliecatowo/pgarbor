@@ -1381,6 +1381,7 @@ impl CopyFrom<'_> {
         }
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
+        ex.output_command()?;
         crate::triggers::before_statement(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
         let mut count = 0u64;
         let mut ticks = 0u32;

@@ -853,6 +853,7 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
         table: table.clone(),
         filter: make_and(scan.quals.clone()),
         with_rowid: scan.with_rowid,
+        system: scan.system.clone(),
         needed: vec![true; ncols],
         sample: match &scan.source {
             ScanSource::Sample { sample, .. } => Some(sample.clone()),
@@ -929,6 +930,7 @@ fn index_scan_node(
         filter: make_and(remaining),
         direction,
         with_rowid: scan.with_rowid,
+        system: scan.system.clone(),
         needed: vec![true; ncols],
     };
     let mut n = st.new_node(NodeKind::IndexScan(node), out);
@@ -1040,6 +1042,7 @@ fn btree_bitmap_node(
         recheck,
         filter: make_and(filter),
         with_rowid: scan.with_rowid,
+        system: scan.system.clone(),
         needed: vec![true; out.len()],
     };
     let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out);
@@ -1405,7 +1408,7 @@ mod tests {
                 is_virtual: false,
             },
             quals,
-            with_rowid: false,
+            with_rowid: false, system: Vec::new(),
         }
     }
 
