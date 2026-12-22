@@ -332,17 +332,21 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
 
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
 fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, method: IndexMethod, buf: &mut String) -> Result<()> {
-    let row = index_am::builtin_opclass(opclass).ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
+    let class = env
+        .all_opclasses()
+        .into_iter()
+        .find(|c| c.oid == opclass)
+        .ok_or_else(|| errors::cache_lookup_failed("opclass", opclass))?;
     if index_am::default_opclass(env, keytype, method) == Some(opclass) {
         return Ok(());
     }
     buf.push(' ');
-    let visible = row.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&row.namespace);
+    let visible = class.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&class.namespace);
     if !visible {
-        buf.push_str(&quote_identifier(&namespace_name(env, row.namespace)?)?);
+        buf.push_str(&quote_identifier(&namespace_name(env, class.namespace)?)?);
         buf.push('.');
     }
-    buf.push_str(&quote_identifier(row.name)?);
+    buf.push_str(&quote_identifier(&class.name)?);
     Ok(())
 }
 

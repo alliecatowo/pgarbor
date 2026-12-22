@@ -439,7 +439,21 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::unimplemented("CAT-EXT-02", "adding members to a built-in operator family"));
         };
         for m in ops {
-            if is_add && f.operators.iter().any(|o| o.lefttype == m.lefttype && o.righttype == m.righttype && o.strategy as i32 == m.number) {
+            let exists = f.operators.iter().any(|o| o.lefttype == m.lefttype && o.righttype == m.righttype && o.strategy as i32 == m.number);
+            // CREATE OPERATOR CLASS skips the lookup and fails on the catalog's unique index.
+            if exists && !is_add {
+                return Err(PgError::new(
+                    SqlState::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"pg_amop_fam_strat_index\"",
+                )
+                .with_detail(format!(
+                    "Key (amopfamily, amoplefttype, amoprighttype, amopstrategy)=({family}, {}, {}, {}) already exists.",
+                    m.lefttype, m.righttype, m.number
+                ))
+                .with_table("pg_catalog", "pg_amop")
+                .with_constraint("pg_amop_fam_strat_index"));
+            }
+            if exists {
                 return Err(PgError::new(
                     SqlState::DUPLICATE_OBJECT,
                     format!(
@@ -463,7 +477,21 @@ impl<'a> CatalogTxn<'a> {
             });
         }
         for m in procs {
-            if is_add && f.procs.iter().any(|o| o.lefttype == m.lefttype && o.righttype == m.righttype && o.procnum as i32 == m.number) {
+            let exists = f.procs.iter().any(|o| o.lefttype == m.lefttype && o.righttype == m.righttype && o.procnum as i32 == m.number);
+            // CREATE OPERATOR CLASS skips the lookup and fails on the catalog's unique index.
+            if exists && !is_add {
+                return Err(PgError::new(
+                    SqlState::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"pg_amproc_fam_proc_index\"",
+                )
+                .with_detail(format!(
+                    "Key (amprocfamily, amproclefttype, amprocrighttype, amprocnum)=({family}, {}, {}, {}) already exists.",
+                    m.lefttype, m.righttype, m.number
+                ))
+                .with_table("pg_catalog", "pg_amproc")
+                .with_constraint("pg_amproc_fam_proc_index"));
+            }
+            if exists {
                 return Err(PgError::new(
                     SqlState::DUPLICATE_OBJECT,
                     format!(
