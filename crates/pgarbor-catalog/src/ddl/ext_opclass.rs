@@ -820,7 +820,7 @@ impl<'a> CatalogTxn<'a> {
                 Some(oid) => {
                     let addr = ObjectAddress::new(if is_family { ObjClass::OpFamily } else { ObjClass::OpClass }, oid);
                     if !addr.is_pinned() {
-                        self.require_owner(&addr)?;
+                        self.require_drop_owner(&addr, Some((word, &format!("{method}.{}", n.display()))))?;
                     }
                     targets.push(addr);
                 }

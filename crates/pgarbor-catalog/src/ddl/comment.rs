@@ -519,11 +519,12 @@ impl<'a> CatalogTxn<'a> {
         if graph.is_superuser(cur) {
             return Ok(());
         }
+        let verb = if new_owner.is_some() { "reassign" } else { "drop" };
         for &old in old_roles {
             if !graph.has_privs_of_role(cur, old)? {
                 let name = role_name(snap, old)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects owned by it.")));
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects"))
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it.")));
             }
         }
         if let Some(new) = new_owner {

@@ -287,6 +287,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Count one inheritance source of NOT NULL on `child` alone. True when the constraint is new.
     fn inherit_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<bool> {
+        self.require_owner(&ObjectAddress::relation(child))?;
         let rel = self.rec_rel(child)?;
         let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(false) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
@@ -561,6 +562,7 @@ impl<'a> CatalogTxn<'a> {
     fn add_check_below(&mut self, children: &[Oid], con: &Constraint, rebound: &[ChildCheck]) -> Result<()> {
         let parent = self.rec_rel(con.table)?;
         for &child in children {
+            self.require_owner(&ObjectAddress::relation(child))?;
             let rel = self.rec_rel(child)?;
             let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
             // PG parses the constraint again for each child, where the name of the parent's whole row may mean

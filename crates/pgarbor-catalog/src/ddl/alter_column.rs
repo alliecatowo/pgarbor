@@ -1075,7 +1075,10 @@ impl<'a> CatalogTxn<'a> {
         if kind == RelKind::Toast {
             return Err(errors::alter_action_not_supported("RENAME", &old_name, kind_plural(kind)));
         }
-        self.require_schema_create(ns)?;
+        // PG `RenameType` asks for the ownership of the type alone.
+        if kind != RelKind::CompositeType {
+            self.require_schema_create(ns)?;
+        }
         if kind.has_rowtype() {
             // pg_class clash (42P07) and the rowtype name in pg_type (an auto array type is moved aside).
             self.check_new_relation_name(ns, new_name, false)?;

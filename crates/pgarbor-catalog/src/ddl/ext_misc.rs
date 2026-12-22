@@ -322,7 +322,7 @@ impl<'a> CatalogTxn<'a> {
                 Some(o) => {
                     let addr = ObjectAddress::new(class, o);
                     if !addr.is_pinned() {
-                        self.require_owner(&addr)?;
+                        self.require_drop_owner(&addr, Some((word, &n.display())))?;
                     }
                     targets.push(addr);
                 }

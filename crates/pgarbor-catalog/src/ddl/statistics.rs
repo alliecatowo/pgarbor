@@ -330,7 +330,6 @@ impl CatalogTxn<'_> {
     /// DROP STATISTICS [IF EXISTS] name, ... Owning the object or its schema is enough (PG `RemoveObjects`).
     pub fn drop_statistics(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let env = self.env()?;
-        let graph = crate::acl::RoleGraph::build(env.snapshot(), env.database())?;
         let mut targets = Vec::new();
         for name in names {
             let found = match env.lookup_statistic(name) {
@@ -342,11 +341,7 @@ impl CatalogTxn<'_> {
             };
             match found {
                 Some(oid) => {
-                    let ns = env.snapshot().statistic_ext(oid).map(|s| s.namespace).unwrap_or(0);
-                    let schema_owner = self.owner_of(&ObjectAddress::namespace(ns))?;
-                    if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                        self.require_owner(&address(oid))?;
-                    }
+                    self.require_drop_owner(&address(oid), Some(("statistics object", &name.display())))?;
                     targets.push(address(oid));
                 }
                 None if if_exists => {

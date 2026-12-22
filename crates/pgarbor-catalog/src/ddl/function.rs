@@ -518,7 +518,10 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn alter_function_attrs(&mut self, func: Oid, changes: &FunctionChanges) -> Result<()> {
         let old = self.function_or_err(func)?;
-        self.require_owner(&ObjectAddress::proc(func))?;
+        self.require_owner(&ObjectAddress::proc(func)).map_err(|e| match old.kind {
+            FuncKind::Procedure if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => errors::must_be_owner("procedure", &old.name),
+            _ => e,
+        })?;
         let mut f = old;
         if let Some(c) = changes.cost {
             if !(c > 0.0) {
@@ -630,12 +633,13 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn set_function_schema(&mut self, func: Oid, new_schema: Oid, rewriter: &dyn ExprRewriter) -> Result<()> {
         let old = self.function_or_err(func)?;
-        self.require_owner(&ObjectAddress::proc(func))?;
+        // PG `LookupCreationNamespace`: CREATE on the new schema comes first, also when it is the old one.
+        self.require_schema_create(new_schema)?;
         if old.namespace == new_schema {
             return Ok(());
         }
+        self.require_owner(&ObjectAddress::proc(func))?;
         let before = self.env()?;
-        self.require_schema_create(new_schema)?;
         self.check_set_namespace(old.namespace, new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
         let in_types = old.in_arg_types();

@@ -981,6 +981,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn rename_type(&mut self, ty: Oid, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         match self.alterable_type(ty)? {
             Alterable::Composite(rel) => {
+                self.require_owner(&ObjectAddress::type_(ty))?;
                 let (rowtype, old_name) = match self.data.relations.get(&rel) {
                     Some(r) => (r.rowtype, r.name.clone()),
                     None => return Err(errors::cache_lookup_failed("relation", rel)),
@@ -1047,6 +1048,7 @@ impl<'a> CatalogTxn<'a> {
         self.require_schema_create(new_schema)?;
         match self.alterable_type(ty)? {
             Alterable::Composite(rel) => {
+                self.require_owner(&ObjectAddress::type_(ty))?;
                 let (rowtype, name, old_ns) = match self.data.relations.get(&rel) {
                     Some(r) => (r.rowtype, r.name.clone(), r.namespace),
                     None => return Err(errors::cache_lookup_failed("relation", rel)),
@@ -1125,7 +1127,12 @@ impl<'a> CatalogTxn<'a> {
     /// [`CatalogTxn::change_relation_owner`]): REASSIGN OWNED passes false.
     pub(crate) fn change_type_owner(&mut self, ty: Oid, new_owner: Oid, schema_create: bool) -> Result<()> {
         match self.alterable_type(ty)? {
-            Alterable::Composite(rel) => self.change_relation_owner(rel, new_owner, schema_create),
+            Alterable::Composite(rel) => {
+                if self.data.relations.get(&rel).is_some_and(|r| r.owner != new_owner) {
+                    self.require_owner(&ObjectAddress::type_(ty))?;
+                }
+                self.change_relation_owner(rel, new_owner, schema_create)
+            }
             Alterable::Obj(t) => {
                 // Same owner: success (dump restoration), before any permission check.
                 if t.owner == new_owner {
