@@ -1,5 +1,5 @@
-# Quarantined: the documented deadlock example. Docs state the victim is not predictable, so the expected
-# error step cannot be pinned to one session without an oracle-side victim-agnostic check.
+# The documented deadlock example. The docs do not promise a victim. Session b blocks first, so its
+# deadlock_timeout expires first and the pinned server aborts b.
 id: doc-explicit-locking.deadlock-detected-40p01
 title: Two row-lock holders waiting on each other trigger deadlock_detected
 family: doc-explicit-locking
@@ -9,8 +9,6 @@ required_capabilities: [create-table, insert, update, row-locks, transactions, m
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/mvcc.sgml#locking-deadlocks (accounts example)"
-quarantine:
-  reason: "victim selection is intentionally unpredictable (docs) and depends on deadlock_timeout timing; needs a victim-agnostic check before recording"
 sessions: [a, b]
 setup: |
   CREATE TABLE accounts (acctnum int4 PRIMARY KEY, balance int4 NOT NULL);

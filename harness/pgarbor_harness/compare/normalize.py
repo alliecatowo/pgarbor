@@ -14,6 +14,9 @@ target (at compare time).
 
 Registry (name -> Normalizer):
 
+``volatile_identifiers`` (DEFAULT) masks identifiers in notice/error text that change on every
+run; see the section below.
+
 ``user_oids`` (DEFAULT, always applied)
     Why: descriptor table/type identities are allocation-dependent. Canonically renumber
     descriptor OIDs bijectively in first-appearance order. OID-typed row values are data:
@@ -49,7 +52,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 from ..cases.model import Case
 from ..model import ColumnDesc, ErrorInfo, Notice, StatementResult, StepObservation, Transcript
@@ -176,6 +179,52 @@ def _user_oids(t: Transcript) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# volatile_identifiers (default, transcript-wide)
+#
+# Identifiers inside notice/error text that the reference allocates anew on every run. Only the
+# identifier is replaced; the rest of each message is still compared.
+# ---------------------------------------------------------------------------------------------
+
+#: The harness names the reference's per-case database (oracle.pool); PGArbor's embedded
+#: database is always "postgres". Masked only where the text names a database.
+_CASE_DB_RE = re.compile(
+    r'(\b(?:database|DATABASE) "?|\btable ")(?:pgarbor_case_[0-9]+_[0-9a-f]{10}|postgres)\b')
+_TEMP_SCHEMA_RE = re.compile(r"\bpg_(temp|toast_temp)_[0-9]+\b")
+#: "Process 1 waits for ShareLock on transaction 2; blocked by process 3."
+_DEADLOCK_RE = re.compile(
+    r"Process [0-9]+ waits for (\w+) on transaction [0-9]+; blocked by process [0-9]+\.")
+_DUPLICATE_KEY_RE = re.compile(r"Key \(([^()]*)\)=\(([^()]*)\) already exists\.")
+#: System-catalog key columns that hold the OID of the object's container.
+_CATALOG_OID_COLUMNS = frozenset({"amopfamily", "enumtypid", "mapcfg", "oprnamespace"})
+
+
+def _mask_catalog_key(m: re.Match[str]) -> str:
+    columns, values = m.group(1).split(", "), m.group(2).split(", ")
+    if len(columns) != len(values):
+        return m.group(0)
+    masked = ["<oid>" if c in _CATALOG_OID_COLUMNS and v.isdigit() and _is_user_oid(int(v)) else v
+              for c, v in zip(columns, values)]
+    return f"Key ({m.group(1)})=({', '.join(masked)}) already exists."
+
+
+def _redact_volatile(text: Optional[str]) -> Optional[str]:
+    if text is None:
+        return None
+    text = _CASE_DB_RE.sub(lambda m: m.group(1) + "<database>", text)
+    text = _TEMP_SCHEMA_RE.sub(lambda m: f"pg_{m.group(1)}_<n>", text)
+    text = _DEADLOCK_RE.sub(
+        r"Process <pid> waits for \1 on transaction <xid>; blocked by process <pid>.", text)
+    return _DUPLICATE_KEY_RE.sub(_mask_catalog_key, text)
+
+
+def _volatile_identifiers(t: Transcript) -> None:
+    for step in [*t.setup, *t.steps]:
+        for entry in [*step.notices, *(r.error for r in step.results if r.error is not None)]:
+            for name in ("message", "detail", "hint", "context"):
+                setattr(entry, name, _redact_volatile(getattr(entry, name)))
+
+
+# ---------------------------------------------------------------------------------------------
 # Step-scoped helpers
 # ---------------------------------------------------------------------------------------------
 
@@ -260,6 +309,9 @@ def _explain_numbers(s: StepObservation) -> None:
 REGISTRY: dict[str, Normalizer] = {
     "user_oids": Normalizer("user_oids", "descriptor object identities are allocation-dependent", True,
                             _user_oids),
+    "volatile_identifiers": Normalizer(
+        "volatile_identifiers", "per-run database, schema, lock and catalog identities in "
+        "message text", True, _volatile_identifiers),
     "timestamps": Normalizer("timestamps", "wall clock values differ per run", False,
                              _timestamps),
     "uuids": Normalizer("uuids", "random UUIDs differ per run", False, _uuids),
