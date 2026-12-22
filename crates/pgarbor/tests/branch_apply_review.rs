@@ -74,3 +74,17 @@ fn numeric_primary_key_representation_is_an_update() {
     assert_eq!((report.updated, report.inserted, report.deleted), (1,0,0));
     assert_eq!(rows(&mut main, "SELECT id::text FROM t"), vec![vec![Datum::text("1.0")]]);
 }
+
+#[test]
+fn cycling_sequence_advanced_equally_on_both_sides_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE SEQUENCE seq CYCLE");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "SELECT nextval('seq')");
+    execute(&mut main, "SELECT nextval('seq')");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(!report.applied);
+    assert_eq!(report.conflicts, vec!["cycling sequence public.seq advanced on both sides".to_string()]);
+}

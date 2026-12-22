@@ -75,13 +75,18 @@ pub struct SequenceMerge {
 
 impl SequenceMerge {
     pub fn resolve(&self, current: (i64, bool)) -> Result<Option<SequenceState>> {
-        if self.before == self.after || current == self.after {
+        if self.before == self.after {
             return Ok(None);
         }
         if current != self.before {
+            // A cycling sequence has no "further" value: even equal end states mean both sides
+            // handed out the same values.
             if self.params.cycle {
                 return Err(PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE,
                     format!("cycling sequence {} advanced on both sides", self.params.name)));
+            }
+            if current == self.after {
+                return Ok(None);
             }
             let further = if self.params.increment > 0 {
                 current > self.after
