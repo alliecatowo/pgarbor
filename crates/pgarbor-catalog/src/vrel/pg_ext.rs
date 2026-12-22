@@ -357,4 +357,37 @@ impl VirtualRelation for PgEventTrigger {
     }
 }
 
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgEventTrigger];
+/// `pg_transform`: the user transforms (`ExtObject::Transform`); PG 18 ships none.
+#[derive(Clone, Copy, Debug)]
+pub struct PgTransform;
+
+impl VirtualRelation for PgTransform {
+    fn oid(&self) -> Oid {
+        relid::PG_TRANSFORM
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let oid = req.oid_eq_on(0);
+        let type_oid = req.oid_eq_on(1);
+        let language = req.oid_eq_on(2);
+        let mut rows = Vec::new();
+        for t in ctx.env.snapshot().transforms() {
+            if oid.is_some_and(|x| x != t.oid)
+                || type_oid.is_some_and(|x| x != t.type_oid)
+                || language.is_some_and(|x| x != t.language)
+            {
+                continue;
+            }
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(t.oid))
+                .set("trftype", d::oid(t.type_oid))
+                .set("trflang", d::oid(t.language))
+                .set("trffromsql", d::oid(t.from_sql))
+                .set("trftosql", d::oid(t.to_sql));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgEventTrigger, &PgTransform];
