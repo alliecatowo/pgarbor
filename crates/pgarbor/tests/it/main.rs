@@ -46,3 +46,6 @@ mod sql_user_casts;
 mod sql_variadic_any_contract;
 mod sql_variadic_contract;
 mod sql_view_defaults;
+mod group_by_row;
+mod record_shape_paths;
+mod record_shape_reassign;

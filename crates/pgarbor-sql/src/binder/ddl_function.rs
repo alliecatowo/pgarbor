@@ -1577,6 +1577,7 @@ mod call_argument_tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(sql);
         let mut b = Binder::new(&ctx, &src);

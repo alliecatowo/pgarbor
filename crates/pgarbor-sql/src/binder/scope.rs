@@ -43,6 +43,7 @@
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::anon_record::record_type;
 use pgarbor_types::TypeId;
 
 use super::context::Binder;
@@ -747,6 +748,11 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         };
         let (expr, origin) = match &entry.kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
+            // The key encoder checks this shape's width against the value it is given.
+            _ if ty == TypeId::RECORD => {
+                let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
+                (BoundExpr::column(0, rt, 0, ty), None)
+            }
             RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {
                 (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table: *oid, attnum: 0 }))
             }

@@ -287,6 +287,8 @@ impl Interp {
             let mut vars = self.vars.borrow_mut();
             let v = &mut vars[idx];
             v.value = value;
+            // The shape is that of the value held now, not of the first one.
+            v.ty = if from.oid == oids::RECORD { from } else { TypeId::RECORD };
             if fields.is_some() || v.rec_fields.is_none() {
                 v.rec_fields = fields;
             }

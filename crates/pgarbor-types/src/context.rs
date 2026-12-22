@@ -66,6 +66,11 @@ pub enum RegKind {
 /// pgarbor-catalog's snapshot (builtins + user types). All methods must be cheap and pure.
 // CONTRACT
 pub trait TypeEnv {
+    /// Registry that names the column types of anonymous records (`anon_record`). A session's
+    /// environments share their own.
+    fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
+        crate::anon_record::RecordShapes::process()
+    }
     /// Metadata for a type OID (base, array, enum, domain, composite, pseudo), or None if unknown.
     fn type_info(&self, oid: Oid) -> Option<TypeInfo>;
     /// Resolve a type by its catalog `typname` (NOT SQL aliases; see `crate::names` for those),
