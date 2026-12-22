@@ -655,16 +655,21 @@ impl CatalogEnv {
             RegKind::Operator => {
                 let (names, args) = split_name_and_args(name, true, self.database_text().encoding)?;
                 let (schema, op) = schema_and_name(&names)?;
-                if args.len() != 2 {
+                // PG parses every argument type before it counts them.
+                let mut ids: Vec<Oid> = Vec::with_capacity(args.len());
+                for a in &args {
+                    ids.push(match a {
+                        Some(a) => parse_type_string(self, a)?.oid,
+                        None => 0,
+                    });
+                }
+                if args.len() == 1 {
                     return Err(PgError::new(SqlState(*b"42P02"), "missing argument")
                         .with_hint("Use NONE to denote the missing argument of a unary operator."));
                 }
-                let mut ids: [Oid; 2] = [0, 0];
-                for (k, a) in args.iter().enumerate() {
-                    if let Some(a) = a {
-                        ids[k] = parse_type_string(self, a)?.oid;
-                    }
-                }
+                let Ok(ids) = <[Oid; 2]>::try_from(ids) else {
+                    return Err(PgError::new(SqlState(*b"54023"), "too many arguments"));
+                };
                 match self.lookup_operator(schema, op, ids[0], ids[1]) {
                     Ok(o) => Ok(o),
                     Err(e) if e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(None),

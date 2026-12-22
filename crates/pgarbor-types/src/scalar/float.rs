@@ -217,7 +217,7 @@ pub fn parse_float8(s: &str) -> Result<f64> {
         Some(Lit::Num(n, nonzero)) => {
             let v: f64 = n.parse().map_err(|_| bad_syntax(s, T))?;
             if v.is_infinite() || (v == 0.0 && nonzero) {
-                return Err(out_of_range(s, T));
+                return Err(out_of_range(t, T));
             }
             Ok(v)
         }
@@ -244,7 +244,7 @@ pub fn parse_float4(s: &str) -> Result<f32> {
             // Parse directly to f32 (correctly rounded; avoids double rounding), like strtof.
             let v: f32 = n.parse().map_err(|_| bad_syntax(s, T))?;
             if v.is_infinite() || (v == 0.0 && nonzero) {
-                return Err(out_of_range(s, T));
+                return Err(out_of_range(t, T));
             }
             Ok(v)
         }

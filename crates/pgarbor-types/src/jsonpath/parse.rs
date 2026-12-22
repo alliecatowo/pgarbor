@@ -1,5 +1,5 @@
 //! jsonpath grammar (PG `jsonpath_gram.y`), including the checks `jsonpath_in` makes afterwards.
-use super::lexer::{lex, syntax, Lexed, Tok};
+use super::lexer::{lex, near, syntax, Lexed, Tok};
 use super::{Arith, Cmp, JsonPath, Method, Node, Step};
 use crate::numeric::io::parse_numeric;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -110,7 +110,7 @@ impl Parser {
     }
     fn error(&self) -> PgError {
         match self.toks.get(self.pos) {
-            Some(t) if t.tok != Tok::End => syntax(format!("syntax error at or near \"{}\" of jsonpath input", t.text)),
+            Some(t) if t.tok != Tok::End => near("syntax error", &t.text),
             _ => syntax("syntax error at end of jsonpath input"),
         }
     }

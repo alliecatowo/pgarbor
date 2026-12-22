@@ -386,7 +386,9 @@ pub fn name_components(s: &str) -> Vec<String> {
             } else {
                 cur.push(c);
             }
-        } else if c == '"' {
+        } else if c == '"' && !part_quoted && cur.trim().is_empty() {
+            // Only a quote that opens a component quotes it; inside one it is an ordinary character.
+            cur.clear();
             in_quotes = true;
             part_quoted = true;
         } else if c == '.' {
@@ -750,42 +752,22 @@ fn read_i32_be(buf: &[u8], pos: &mut usize) -> Option<i32> {
 }
 
 /// Binary input for int2vector / oidvector: the 1-D array wire format with lower bound 0.
-fn vector_recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
+fn vector_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let elem = vector_elem(ty.oid);
-    let esz = vector_elem_size(ty.oid);
     let bad = || PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, format!("invalid {} data", vector_name(ty.oid)));
-    let mut pos = 0usize;
-    let ndim = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let has_nulls = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let elem_oid = read_i32_be(buf, &mut pos).ok_or_else(bad)? as u32;
-    if ndim != 1 || has_nulls != 0 || elem_oid != elem {
+    let array_type = if elem == oids::INT2 { oids::INT2_ARRAY } else { oids::OID_ARRAY };
+    // As PG: receive an array (its errors come first), then look at its shape.
+    let received = crate::array::io::recv(ctx, TypeId::of(array_type), buf).map_err(|e| {
+        // PG looks at the shape before anyone looks for unread bytes.
+        if crate::io::is_unread_binary(&e) && buf.starts_with(&0i32.to_be_bytes()) { bad() } else { e }
+    })?;
+    let Datum::Array(array) = received else {
+        return Err(bad());
+    };
+    if array.dims.len() != 1 || array.dims[0].1 != 0 || array.items.iter().any(Datum::is_null) {
         return Err(bad());
     }
-    let dim = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let lbound = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    if lbound != 0 {
-        return Err(bad());
-    }
-    let n = usize::try_from(dim).map_err(|_| bad())?;
-    let mut items = Vec::with_capacity(n.min(buf.len() / esz.max(1)));
-    for _ in 0..n {
-        let len = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-        if len != esz as i32 {
-            return Err(bad());
-        }
-        let end = pos.checked_add(esz).ok_or_else(bad)?;
-        let bytes = buf.get(pos..end).ok_or_else(bad)?;
-        pos = end;
-        items.push(if esz == 2 {
-            Datum::Int2(i16::from_be_bytes([bytes[0], bytes[1]]))
-        } else {
-            Datum::Oid(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        });
-    }
-    if pos != buf.len() {
-        return Err(invalid_binary(""));
-    }
-    Ok(vector_datum(elem, items))
+    Ok(vector_datum(elem, array.items))
 }
 
 /// Binary output for int2vector / oidvector. An empty vector sends PG's `ndim=1, dim=0` header.
@@ -820,7 +802,7 @@ fn vector_send(ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match ty.oid {
         oids::XID8 | oids::PG_LSN => Ok(Datum::Int8(u64::from_be_bytes(read_be_exact::<8>(buf)?) as i64)),
-        oids::INT2VECTOR | oids::OIDVECTOR => vector_recv(ty, buf),
+        oids::INT2VECTOR | oids::OIDVECTOR => vector_recv(ctx, ty, buf),
         _ => Ok(Datum::Oid(u32::from_be_bytes(read_be_exact::<4>(buf)?))),
     }
 }

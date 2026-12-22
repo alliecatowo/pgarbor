@@ -200,6 +200,19 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if crate::contrib::io_name(info.input).is_some() {
         return crate::contrib::recv(info.input, &info.name, buf);
     }
+    // A fixed-size receive function reads its fields, then the caller finds what is left over.
+    if let Some(size) = fixed_receive_size(&info.receive, buf.len()) {
+        if buf.len() < size {
+            // These read byte by byte, so running out is reported as the byte reader does.
+            let bytewise = matches!(&*info.receive, "boolrecv" | "macaddr_recv" | "macaddr8_recv");
+            let message = if bytewise { "no data left in message" } else { "insufficient data left in message" };
+            return Err(PgError::new(pgarbor_common::SqlState::PROTOCOL_VIOLATION, message));
+        }
+        if buf.len() > size {
+            recv(ctx, ty, &buf[..size])?;
+            return Err(invalid_binary(""));
+        }
+    }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::recv(ctx, ty, buf),
         IoFamily::Int => scalar::int::recv(ctx, ty, buf),
@@ -224,6 +237,41 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         IoFamily::Void => Ok(Datum::Null),
         IoFamily::Other => extra_types::recv(ctx, ty, buf),
     }
+}
+
+/// Bytes read by the receive function `symbol`, when that does not depend on the value.
+fn fixed_receive_size(symbol: &str, len: usize) -> Option<usize> {
+    Some(match symbol {
+        "boolrecv" => 1,
+        "int2recv" => 2,
+        "int4recv" | "float4recv" | "oidrecv" | "xidrecv" | "cidrecv" | "date_recv" | "regprocrecv"
+        | "regprocedurerecv" | "regoperrecv" | "regoperatorrecv" | "regclassrecv" | "regtyperecv"
+        | "regconfigrecv" | "regdictionaryrecv" | "regrolerecv" | "regnamespacerecv" | "regcollationrecv" => 4,
+        "tidrecv" | "macaddr_recv" => 6,
+        // Six bytes, or eight when the message holds exactly eight.
+        "macaddr8_recv" => if len == 8 { 8 } else { 6 },
+        "int8recv" | "float8recv" | "xid8recv" | "time_recv" | "timestamp_recv" | "timestamptz_recv"
+        | "cash_recv" | "pg_lsn_recv" => 8,
+        "timetz_recv" => 12,
+        "interval_recv" | "uuid_recv" | "point_recv" => 16,
+        "line_recv" | "circle_recv" => 24,
+        "lseg_recv" | "box_recv" => 32,
+        _ => return None,
+    })
+}
+
+/// [`recv`] for a range bound, where PG does not mind bytes a fixed-size receive function leaves.
+pub(crate) fn recv_leading(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+    let (info, _) = info_for(ctx, ty)?;
+    let size = fixed_receive_size(&info.receive, buf.len()).filter(|size| *size < buf.len());
+    recv(ctx, ty, &buf[..size.unwrap_or(buf.len())])
+}
+
+/// Whether `error` says a receive function left bytes unread. Whoever handed it the bytes reports
+/// that in its own words.
+pub fn is_unread_binary(error: &PgError) -> bool {
+    error.sqlstate == pgarbor_common::SqlState::INVALID_BINARY_REPRESENTATION
+        && error.message == "incorrect binary data format"
 }
 
 /// Binary output (PG `typsend`).

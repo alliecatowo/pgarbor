@@ -343,7 +343,7 @@ fn tokenize(s: &str) -> Result<(Vec<Tok>, Vec<usize>)> {
                 j += 1;
             }
             if buf.is_empty() {
-                return Err(syntax_err("zero-length delimited identifier"));
+                return Err(syntax_err("zero-length delimited identifier at or near \"\"\"\""));
             }
             out.push(Tok::Quoted(buf));
             i = j + 1;
