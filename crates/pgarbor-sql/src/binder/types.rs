@@ -302,6 +302,15 @@ fn resolve_data_type_with(
         }
     }
     let tn = data_type_to_type_name(b, dt, pos)?;
+    // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`).
+    if let Some(schema) = tn.schema.as_deref() {
+        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
+            match b.env.namespace_for_use(schema) {
+                Err(e) if e.sqlstate == pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE => return Err(diag::with_position(e, pos)),
+                _ => {}
+            }
+        }
+    }
     let ndims = tn.array_dims as i32;
     // PG (gram.y `opt_float`) reports a bad `float(p)` precision at the precision literal.
     let error_pos = match dt {
@@ -310,6 +319,15 @@ fn resolve_data_type_with(
     };
     let id = resolve(b.env, &tn).map_err(|e| diag::with_position(e, error_pos))?;
     Ok(ResolvedType { id, ndims })
+}
+
+/// Position of a user type name written in `dt`, for statements that carry no type position.
+pub(super) fn custom_type_pos(b: &Binder, dt: &DataType) -> Option<u32> {
+    match dt {
+        DataType::Custom(name, _) => b.pos_span(name.0.first()?.as_ident()?.span),
+        DataType::Array(ArrayElemTypeDef::SquareBracket(inner, _)) => custom_type_pos(b, inner),
+        _ => None,
+    }
 }
 
 /// Position of the precision literal in `float(p)` whose `float` keyword starts at `pos`.
