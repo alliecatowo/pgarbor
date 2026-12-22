@@ -39,6 +39,12 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     {
         return true;
     }
+    if verb && at(1, "EVENT") && at(2, "TRIGGER") {
+        return true;
+    }
+    if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
+        return true;
+    }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "CAST") {
         return true;
     }
@@ -119,7 +125,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             false
         };
         let trusted = cx.word("TRUSTED");
-        if trusted || at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
+        if !or_replace && !trusted && cx.word("EVENT") {
+            cx.expect_word("TRIGGER")?;
+            parse_create_event_trigger(cx)?
+        } else if trusted || at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
             cx.word("PROCEDURAL");
             parse_create_language(cx, or_replace, trusted)?
         } else if cx.word("OPERATOR") {
@@ -206,6 +215,9 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             let name = cx.object_name()?;
             let action = alter_act(cx, true, true, true)?;
             ExtStmt::AlterConversion { name, action }
+        } else if cx.word("EVENT") {
+            cx.expect_word("TRIGGER")?;
+            parse_alter_event_trigger(cx)?
         } else if cx.word("EXTENSION") {
             parse_alter_extension(cx)?
         } else if cx.word("TYPE") {
@@ -220,7 +232,13 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         }
     } else {
         cx.expect_word("DROP")?;
-        if cx.word("OPERATOR") {
+        if cx.word("EVENT") {
+            cx.expect_word("TRIGGER")?;
+            let if_exists = parse_if_exists(cx)?;
+            let names = cx.comma_list(|c| c.ident())?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropEventTrigger { if_exists, names, cascade }
+        } else if cx.word("OPERATOR") {
             if cx.word("FAMILY") || at(2, "CLASS") {
                 let family = !at(2, "CLASS");
                 if !family {
@@ -795,6 +813,59 @@ fn alter_act(cx: &mut Cx<'_>, rename: bool, owner: bool, schema: bool) -> Result
 // ------------------------------------------------------------------------------------------------
 // statements
 
+/// `CREATE EVENT TRIGGER name ON event [WHEN var IN ('v', ..) [AND ..]] EXECUTE {FUNCTION|PROCEDURE} f()`
+/// (gram.y `CreateEventTrigStmt`); the leading words are already consumed.
+fn parse_create_event_trigger(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    cx.expect_word("ON")?;
+    let event = cx.ident()?;
+    let mut filters = Vec::new();
+    if cx.word("WHEN") {
+        loop {
+            let variable = cx.ident()?;
+            cx.expect_word("IN")?;
+            cx.expect_token(&Token::LParen)?;
+            let values = cx.comma_list(|c| match c.string_const() {
+                Some(v) => Ok(v),
+                None => Err(c.fail_here()),
+            })?;
+            cx.expect_token(&Token::RParen)?;
+            filters.push((variable, values));
+            if !cx.word("AND") {
+                break;
+            }
+        }
+    }
+    cx.expect_word("EXECUTE")?;
+    if !cx.word("FUNCTION") {
+        cx.expect_word("PROCEDURE")?;
+    }
+    let function = cx.object_name()?;
+    cx.expect_token(&Token::LParen)?;
+    cx.expect_token(&Token::RParen)?;
+    Ok(ExtStmt::CreateEventTrigger { name, event, filters, function })
+}
+
+/// `ALTER EVENT TRIGGER name {ENABLE [REPLICA|ALWAYS] | DISABLE | OWNER TO r | RENAME TO n}`.
+fn parse_alter_event_trigger(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    let (enabled, action) = if cx.word("ENABLE") {
+        let mode = if cx.word("REPLICA") {
+            b'R'
+        } else if cx.word("ALWAYS") {
+            b'A'
+        } else {
+            b'O'
+        };
+        (Some(mode), None)
+    } else if cx.word("DISABLE") {
+        (Some(b'D'), None)
+    } else {
+        (None, Some(alter_act(cx, true, true, false)?))
+    };
+    Ok(ExtStmt::AlterEventTrigger { name, enabled, action })
+}
+
 fn parse_alter_operator(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let sig = oper_sig(cx)?;
     let action = if cx.word("OWNER") {
@@ -1133,6 +1204,10 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
                 ObjectRef::Operator(oper_sig(cx)?)
             }
         }
+        "EVENT" => {
+            cx.expect_word("TRIGGER")?;
+            ObjectRef::EventTrigger(cx.ident()?)
+        }
         "CAST" => {
             cx.expect_token(&Token::LParen)?;
             let source = cx.data_type()?;
@@ -1144,7 +1219,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         "CONVERSION" => ObjectRef::Conversion(cx.object_name()?),
         "COLLATION" => ObjectRef::Collation(cx.object_name()?),
         "EXTENSION" => ObjectRef::Extension(cx.ident()?),
-        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "EVENT" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
+        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
         | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {

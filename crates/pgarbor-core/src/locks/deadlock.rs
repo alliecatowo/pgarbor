@@ -81,7 +81,7 @@ pub fn wait_for_edges(table: &LockTable) -> Result<Vec<WaitForEdge>> {
     }
     // Hard edges sort before soft ones for the same blocker; duplicates (same waiter, position,
     // blocker) are collapsed keeping the first.
-    keyed.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+    keyed.sort_by_key(|a| (a.0, a.1, a.2, a.3));
     let mut out: Vec<WaitForEdge> = Vec::with_capacity(keyed.len());
     let mut last: Option<(SessionId, usize, SessionId)> = None;
     for (waiter, pos, blocker, _soft, edge) in keyed {

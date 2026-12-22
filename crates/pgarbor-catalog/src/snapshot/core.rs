@@ -293,27 +293,6 @@ impl CatalogSnapshot {
     pub fn trigger_by_name(&self, relation: Oid, name: &str) -> Option<&Trigger> {
         self.triggers_of(relation).find(|t| t.name == name)
     }
-    /// Event triggers in name order (the order PostgreSQL fires them in).
-    pub fn event_triggers(&self) -> Vec<&EventTrigger> {
-        let mut found: Vec<&EventTrigger> = self
-            .inner
-            .data
-            .ext
-            .values()
-            .filter_map(|o| match o {
-                ExtObject::EventTrigger(t) => Some(t),
-                _ => None,
-            })
-            .collect();
-        found.sort_by(|a, b| a.name.cmp(&b.name));
-        found
-    }
-    pub fn event_trigger(&self, oid: Oid) -> Option<&EventTrigger> {
-        match self.inner.data.ext.get(&oid) {
-            Some(ExtObject::EventTrigger(t)) => Some(t),
-            _ => None,
-        }
-    }
     /// `pg_class.relhastriggers`: user triggers, or the referential-integrity triggers a foreign key
     /// puts on both of its tables.
     pub fn has_triggers(&self, relation: Oid) -> bool {

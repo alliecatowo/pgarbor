@@ -26,13 +26,13 @@
 //! ## Branch binding ([`bind_branch`])
 //! Once the database is open: if the target came from a handle, find the active branch with that id
 //! (`Database::list_branches(false)`), verify `handle.db_uuid` equals the container's uuid
-//! (`HandleFile::check`, mismatch is a loud exit 65 error), and use the branch's CURRENT name (rename
-//! safe). If the branch id is gone: exit 5 `branch "<hint>" (id <uuid>) no longer exists in "<db>"`. Else
-//! `--branch NAME`, else `$PGARBOR_BRANCH`, else the default branch (`is_default`), else the only
+//! (`HandleFile::check`, mismatch is a loud exit 65 error). If the branch id is gone: exit 5
+//! `branch "<hint>" no longer exists`. The precedence is `--branch NAME` (or positional), else the
+//! handle's branch by its CURRENT name (rename safe), else `$PGARBOR_BRANCH`, else the default branch (`is_default`), else the only
 //! active branch, else exit 64 `database has no default branch: pass --branch`.
 use std::path::{Path, PathBuf};
 
-use pgarbor::Database;
+use pgarbor::{BranchInfo, Database};
 use pgarbor_common::BranchId;
 
 use crate::cli::{BranchTarget, TargetFlags};
@@ -48,8 +48,10 @@ pub const HANDLE_FILE_NAME: &str = ".pgabranch";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub db_path: PathBuf,
-    /// Explicit branch name (flag, positional or env), if any.
+    /// Explicit branch name (flag or positional), if any.
     pub branch: Option<String>,
+    /// `$PGARBOR_BRANCH`, which only applies when there is neither an explicit name nor a handle.
+    pub env_branch: Option<String>,
     /// Set when the target came from a handle: the branch identity and the handle path.
     pub from_handle: Option<HandleOrigin>,
 }
@@ -97,8 +99,8 @@ pub fn resolve_target(file: Option<&Path>, flags: &TargetFlags) -> CliResult<Tar
         let h = r.handle;
         (r.db_path, Some(HandleOrigin { handle_path: path, db_uuid: h.db_uuid.to_hyphenated(), branch_id: h.branch_id, branch_name_hint: h.branch_name_hint }))
     } else { (resolve_db(file, flags.db.as_deref())?, None) };
-    let branch = flags.branch.clone().or_else(|| std::env::var(ENV_BRANCH).ok().filter(|s| !s.is_empty()));
-    Ok(Target { db_path, branch, from_handle })
+    let env_branch = std::env::var(ENV_BRANCH).ok().filter(|s| !s.is_empty());
+    Ok(Target { db_path, branch: flags.branch.clone(), env_branch, from_handle })
 }
 
 /// Database + branch intent for commands whose branch is a positional argument (`branch exec`, ...).
@@ -127,22 +129,50 @@ pub fn find_handle_upwards(start: &Path) -> CliResult<Option<PathBuf>> {
 }
 
 /// Decide the branch NAME a command binds to (module docs, "Branch binding").
-#[allow(unused_variables)]
 pub fn bind_branch(db: &Database, target: &Target) -> CliResult<String> {
-    let branches = db.list_branches(false)?;
-    if let Some(origin) = &target.from_handle {
-        if origin.db_uuid != db.engine().container().db_uuid().to_hyphenated() {
-            return Err(CliError::data("branch handle database UUID does not match"));
-        }
-        // An explicit branch flag takes precedence, but handle identity is always verified.
-        let current = branches.iter().find(|b| b.id == origin.branch_id.to_hyphenated())
-            .ok_or_else(|| CliError::not_found(format!("branch \"{}\" no longer exists", origin.branch_name_hint)))?;
-        if let Some(name) = &target.branch { return Ok(name.clone()); }
-        return Ok(current.name.clone());
+    if let Some(origin) = &target.from_handle { check_handle_database(origin, &db.engine().container().db_uuid().to_hyphenated())?; }
+    let handle = target.from_handle.as_ref().map(|o| (o.branch_id.to_hyphenated(), o.branch_name_hint.as_str()));
+    select_branch(&db.list_branches(false)?, target.requested_name(), handle.as_ref().map(|(id, hint)| (id.as_str(), *hint)))
+}
+
+impl Target {
+    /// The branch name asked for. `$PGARBOR_BRANCH` never overrides the identity in a handle.
+    pub(crate) fn requested_name(&self) -> Option<&str> {
+        self.branch.as_deref().or_else(|| if self.from_handle.is_none() { self.env_branch.as_deref() } else { None })
     }
-    if let Some(name) = &target.branch { return Ok(name.clone()); }
-    if let Some(b) = branches.iter().find(|b| b.is_default).or_else(|| if branches.len() == 1 { branches.first() } else { None }) {
-        return Ok(b.name.clone());
+}
+
+/// A handle only names a branch of the database it was linked from.
+pub(crate) fn check_handle_database(origin: &HandleOrigin, db_uuid: &str) -> CliResult<()> {
+    if origin.db_uuid != db_uuid { return Err(CliError::data("branch handle database UUID does not match")); }
+    Ok(())
+}
+
+/// Branch binding over the active branches. `handle` is `(branch id, name hint)` and is always
+/// verified, even when an explicit name takes precedence.
+pub(crate) fn select_branch(branches: &[BranchInfo], name: Option<&str>, handle: Option<(&str, &str)>) -> CliResult<String> {
+    if let Some((id, hint)) = handle {
+        let current = branches.iter().find(|b| b.id == id)
+            .ok_or_else(|| CliError::not_found(format!("branch \"{hint}\" no longer exists")))?;
+        return Ok(name.unwrap_or(&current.name).to_string());
     }
-    Err(CliError::usage("database has no default branch: pass --branch"))
+    if let Some(name) = name { return Ok(name.to_string()); }
+    branches.iter().find(|b| b.is_default).or_else(|| if branches.len() == 1 { branches.first() } else { None })
+        .map(|b| b.name.clone())
+        .ok_or_else(|| CliError::usage("database has no default branch: pass --branch"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_branch_never_overrides_a_handle() {
+        let mut target = Target { db_path: "x.pga".into(), branch: None, env_branch: Some("env".into()), from_handle: None };
+        assert_eq!(target.requested_name(), Some("env"));
+        target.from_handle = Some(HandleOrigin { handle_path: "h".into(), db_uuid: "u".into(), branch_id: BranchId::parse("00000000-0000-0000-0000-000000000001").expect("id"), branch_name_hint: "f".into() });
+        assert_eq!(target.requested_name(), None);
+        target.branch = Some("flag".into());
+        assert_eq!(target.requested_name(), Some("flag"));
+    }
 }

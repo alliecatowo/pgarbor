@@ -14,10 +14,11 @@
 //! ### Qual matching (a conjunct matches key column `k` of btree index `I` when)
 //! * shape `key OP value` or `value OP key` (commute with the operator's commutator for the second form),
 //!   `OP` one of `=`, `<`, `<=`, `>`, `>=` (by operator name AND being a btree comparison operator of
-//!   the key's type family), also `key = ANY(array)` / `key IN (...)` (ScalarArrayOp `use_or`), `key IS
+//!   the key's type family), also `key = ANY(array)` / `key IN (...)` (ScalarArrayOp `use_or`, any array-valued expression, so parameters too), `key IS
 //!   NULL`/`IS NOT NULL` are NOT used (NULLs are indexed but keep it simple: skip);
 //! * `key` is exactly `Column{levels_up: 0, rt_index == scan.rt_index, attnum == I.keys[k].column}`
-//!   (relabel-only implicit casts allowed); expression-key indexes are not matched in v1;
+//!   (relabel-only implicit casts allowed), or for an expression key the stored expression bound and
+//!   simplified like the quals;
 //! * `value` contains no columns of the same level and no volatile functions (constants, params, outer
 //!   references, stable functions allowed; evaluated once at scan start);
 //! * operand types: same type, or same builtin btree opfamily pair (int2/int4/int8; float4/float8; text/
@@ -28,9 +29,8 @@
 //!   prefix at most one range column (`lower` and/or `upper` from `>`/`>=`/`<`/`<=` conjuncts - keep the
 //!   tightest constant pair only if both are literals, else keep the first of each side and leave the
 //!   others as filter). Anything not consumed stays in `IndexScan::filter`.
-//! * Partial indexes (`Index::predicate`): usable only if the predicate text equals a conjunct of the
-//!   query quals after deparse (exact structural match); v1 may skip partial indexes.
-//! * Only `valid`, btree, non-expression-only indexes. `Index::keys[k].column == None` ends matching.
+//! * Partial indexes (`Index::predicate`): usable when the quals imply the predicate (`crate::predicate`).
+//! * Only `valid` btree indexes.
 //!
 //! ### Choice (no statistics available; rule based)
 //! 1. If `options.enable_indexscan` is off or no usable index: `SeqScan`.
@@ -54,8 +54,10 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind};
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{CastContext, Volatility};
+use pgarbor_types::registry::element_type_of;
 use pgarbor_types::{oids, Datum, TypeId};
 
+use crate::bitmap::key_expr;
 use crate::context::PlannerState;
 use crate::cost;
 use crate::logical::{LogicalScan, ScanSource};
@@ -63,7 +65,8 @@ use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
 };
-use crate::simplify::make_and;
+use crate::predicate::implied_by;
+use crate::simplify::{make_and, split_conjuncts};
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
 const CPU_TUPLE_COST: f64 = 0.01;
@@ -156,6 +159,10 @@ pub(crate) fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
     cur
 }
 
+/// Recognizes a key of the index being matched: `(key id, type)`. A column key's id is its attribute
+/// number; expression key `i` has the id `-(i + 1)`.
+type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(i16, TypeId)> + 'a;
+
 /// `(attnum, type)` when `e` is a plain attribute of this scan (level 0, range-table index `rt`).
 fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
     let inner = strip_relabel(e);
@@ -188,19 +195,26 @@ pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
 }
 
 /// Classify one conjunct as `key OP value` (or `key = ANY(array)`) on this scan.
-fn classify(e: &BoundExpr, rt: u32, pos: usize, allow_other_rels: bool) -> Option<QualInfo> {
+fn classify(
+    env: &CatalogEnv,
+    e: &BoundExpr,
+    rt: u32,
+    pos: usize,
+    allow_other_rels: bool,
+    key_of: &KeyOf<'_>,
+) -> Option<QualInfo> {
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
             let cmp = Cmp::from_op(&o.op.name)?;
             let l = &o.args[0];
             let r = &o.args[1];
-            if let Some((attnum, key_ty)) = scan_column(l, rt) {
+            if let Some((attnum, key_ty)) = key_of(l) {
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
                 return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone() });
             }
-            if let Some((attnum, key_ty)) = scan_column(r, rt) {
+            if let Some((attnum, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
@@ -209,12 +223,15 @@ fn classify(e: &BoundExpr, rt: u32, pos: usize, allow_other_rels: bool) -> Optio
             None
         }
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
-            let (attnum, key_ty) = scan_column(&s.left, rt)?;
+            let (attnum, key_ty) = key_of(&s.left)?;
+            // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
                 ExprKind::Array(arr) => arr.elem_type,
-                _ => return None,
+                _ => element_type_of(env, s.right.ty.oid)?,
             };
-            if elem_type != key_ty.oid || !value_ok(&s.right, rt, allow_other_rels) {
+            let text_like = |oid| matches!(oid, oids::TEXT | oids::VARCHAR);
+            let comparable = elem_type == key_ty.oid || (text_like(elem_type) && text_like(key_ty.oid));
+            if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
             Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value: s.right.clone() })
@@ -224,8 +241,9 @@ fn classify(e: &BoundExpr, rt: u32, pos: usize, allow_other_rels: bool) -> Optio
 }
 
 /// All classifiable conjuncts of `quals`, keeping their positions.
-fn collect_infos(quals: &[BoundExpr], rt: u32, allow_other_rels: bool) -> Vec<QualInfo> {
-    quals.iter().enumerate().filter_map(|(i, q)| classify(q, rt, i, allow_other_rels)).collect()
+fn collect_infos(env: &CatalogEnv, quals: &[BoundExpr], rt: u32, allow_other_rels: bool) -> Vec<QualInfo> {
+    let column = |e: &BoundExpr| scan_column(e, rt);
+    quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &column)).collect()
 }
 
 /// Wrap `value` in a cast node to `target` (typmod -1: the key's own storage type).
@@ -303,30 +321,77 @@ fn plain_key_columns(idx: &Index) -> &[IndexKey] {
     &keys[..n]
 }
 
-/// Whether `idx` can serve scans of `table_oid` in v1 (valid btree, no partial predicate, at least one
-/// plain key column).
-fn index_usable(idx: &Index, table_oid: Oid) -> bool {
-    idx.table == table_oid
-        && idx.valid
-        && idx.method == IndexMethod::Btree
-        && idx.predicate.is_none()
-        && !plain_key_columns(idx).is_empty()
+/// What a btree index offers one particular scan.
+struct Usable {
+    /// The leading key columns that can be matched: the bound expression for an expression key,
+    /// `None` for a plain column.
+    exprs: Vec<Option<BoundExpr>>,
+    /// Conjuncts of the partial index predicate (empty for a full index).
+    predicate: Vec<BoundExpr>,
+}
+
+/// Whether `idx` can serve a scan of `table_oid` filtered by `quals`: a valid btree whose partial
+/// predicate, if any, the quals imply.
+fn index_usable(
+    st: &mut PlannerState,
+    idx: &Index,
+    table_oid: Oid,
+    rt: u32,
+    quals: &[BoundExpr],
+) -> Result<Option<Usable>> {
+    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree {
+        return Ok(None);
+    }
+    let mut predicate = Vec::new();
+    if let Some(stored) = &idx.predicate {
+        let Some(bound) = key_expr(st, stored, table_oid, rt)? else { return Ok(None) };
+        predicate = split_conjuncts(bound);
+        if !predicate.iter().all(|p| implied_by(quals, p)) {
+            return Ok(None);
+        }
+    }
+    let mut exprs = Vec::new();
+    for key in idx.key_columns() {
+        match (key.column, &key.expr) {
+            (Some(_), _) => exprs.push(None),
+            (None, Some(stored)) => match key_expr(st, stored, table_oid, rt)? {
+                Some(e) => exprs.push(Some(e)),
+                None => break,
+            },
+            (None, None) => break,
+        }
+    }
+    Ok((!exprs.is_empty()).then_some(Usable { exprs, predicate }))
 }
 
 /// Match the classified quals against the key columns of `idx`: equality prefix, then one range
 /// on the next key column. `None` when neither an equality nor a range is consumed.
-fn build_match(env: &CatalogEnv, idx: &Index, quals: &[BoundExpr], infos: &[QualInfo]) -> Option<IndexMatch> {
-    let keys = plain_key_columns(idx);
+fn build_match(
+    env: &CatalogEnv,
+    idx: &Index,
+    usable: &Usable,
+    quals: &[BoundExpr],
+    column_infos: &[QualInfo],
+    rt: u32,
+    allow_other_rels: bool,
+) -> Option<IndexMatch> {
+    let keys = &idx.key_columns()[..usable.exprs.len()];
+    let ids: Vec<i16> = keys.iter().zip(1i16..).map(|(k, n)| k.column.unwrap_or(-n)).collect();
+    let mut infos = column_infos.to_vec();
+    for (expr, id) in usable.exprs.iter().zip(&ids) {
+        let Some(expr) = expr else { continue };
+        let key_of = |e: &BoundExpr| {
+            let inner = strip_relabel(e);
+            (inner == strip_relabel(expr)).then_some((*id, inner.ty))
+        };
+        infos.extend(quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)));
+    }
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for key in keys {
-        let attnum = match key.column {
-            Some(a) => a,
-            None => break,
-        };
+    for &attnum in &ids {
         let mut hit: Option<(usize, KeyEq)> = None;
-        for q in infos {
+        for q in &infos {
             if q.attnum != attnum || used.contains(&q.pos) {
                 continue;
             }
@@ -355,8 +420,8 @@ fn build_match(env: &CatalogEnv, idx: &Index, quals: &[BoundExpr], infos: &[Qual
 
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
-    if let Some(attnum) = keys.get(eq.len()).and_then(|k| k.column) {
-        for q in infos {
+    if let Some(&attnum) = ids.get(eq.len()) {
+        for q in &infos {
             if q.attnum != attnum || used.contains(&q.pos) {
                 continue;
             }
@@ -551,8 +616,8 @@ fn index_rows(base: f64, m: Option<&IndexMatch>) -> f64 {
 }
 
 /// Equality hints of a virtual scan: `column = value` with the column's own type, no NULLs.
-fn virtual_eq_filters(quals: &[BoundExpr], rt: u32) -> Vec<(i16, BoundExpr)> {
-    collect_infos(quals, rt, false)
+fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i16, BoundExpr)> {
+    collect_infos(env, quals, rt, false)
         .into_iter()
         .filter(|q| q.cmp == Cmp::Eq && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
         .map(|q| (q.attnum, q.value))
@@ -705,7 +770,7 @@ pub fn choose_scan(
         let width = cost::output_width(&out);
         let node = VirtualScan {
             table: table.clone(),
-            eq_filters: virtual_eq_filters(quals, rt),
+            eq_filters: virtual_eq_filters(st.ctx.env, quals, rt),
             filter: make_and(quals.clone()),
         };
         let mut n = st.new_node(NodeKind::VirtualScan(node), out);
@@ -724,18 +789,16 @@ pub fn choose_scan(
     }
 
     let env: &CatalogEnv = st.ctx.env;
-    let infos = collect_infos(quals, rt, false);
+    let infos = collect_infos(env, quals, rt, false);
 
-    // Score: (rank, equality columns, has range, provides order). Rank 3 unique point, 2 bounds,
+    // Score: (rank, equality columns, has range, provides order, is partial). Rank 3 unique point, 2 bounds,
     // 1 ordering only (only when the planner asks for an ordered scan for a LIMIT).
-    type Score = (u8, usize, bool, bool);
-    let mut best: Option<(Score, &Index, Option<IndexMatch>, Option<ScanDirection>)> = None;
+    type Score = (u8, usize, bool, bool, bool);
+    let mut best: Option<(Score, &Index, Vec<BoundExpr>, Option<IndexMatch>, Option<ScanDirection>)> = None;
     for idx in env.snapshot().indexes_of(table.oid) {
-        if !index_usable(idx, table.oid) {
-            continue;
-        }
+        let Some(usable) = index_usable(st, idx, table.oid, rt, quals)? else { continue };
         let keys = plain_key_columns(idx);
-        let m = build_match(env, idx, quals, &infos);
+        let m = build_match(env, idx, &usable, quals, &infos, rt, false);
         let eq: &[KeyEq] = match &m {
             Some(x) => &x.eq,
             None => &[],
@@ -751,13 +814,13 @@ pub fn choose_scan(
             Some(x) => (x.eq_cols, x.lower.is_some() || x.upper.is_some()),
             None => (0, false),
         };
-        let score: Score = (rank, eq_cols, ranged, dir.is_some());
+        let score: Score = (rank, eq_cols, ranged, dir.is_some(), !usable.predicate.is_empty());
         let better = match &best {
             None => true,
-            Some((s, _, _, _)) => score > *s,
+            Some((s, ..)) => score > *s,
         };
         if better {
-            best = Some((score, idx, m, dir));
+            best = Some((score, idx, usable.predicate, m, dir));
         }
     }
 
@@ -768,7 +831,19 @@ pub fn choose_scan(
         }
     }
     match best {
-        Some((_, idx, m, dir)) => Ok(index_scan_node(st, scan, table, idx, m, dir, out, vars, base)),
+        Some((_, idx, predicate, m, dir)) => {
+            // A condition the partial predicate already guarantees needs no filter. Rows that will be
+            // locked or changed keep it, since it is rechecked against newer row versions.
+            let mut m = m;
+            let mut scan = scan.clone();
+            if !scan.with_rowid && !predicate.is_empty() {
+                match &mut m {
+                    Some(m) => m.remaining.retain(|q| !implied_by(&predicate, q)),
+                    None => scan.quals.retain(|q| !implied_by(&predicate, q)),
+                }
+            }
+            Ok(index_scan_node(st, &scan, table, idx, m, dir, out, vars, base))
+        }
         None => seq_scan_node(st, scan, table, out, vars, base),
     }
 }
@@ -796,7 +871,7 @@ pub struct IndexMatch {
 /// Match `quals` against index `index_oid` of table `table_oid` for range-table entry `rt_index`.
 /// `None` when nothing matches. Pure function over the catalog snapshot (`st.ctx.env`).
 pub fn match_index(
-    st: &PlannerState,
+    st: &mut PlannerState,
     table_oid: pgarbor_common::Oid,
     rt_index: u32,
     index_oid: pgarbor_common::Oid,
@@ -807,11 +882,11 @@ pub fn match_index(
         Some(idx) => idx,
         None => return Ok(None),
     };
-    if !index_usable(idx, table_oid) {
+    let Some(usable) = index_usable(st, idx, table_oid, rt_index, quals)? else {
         return Ok(None);
-    }
-    let infos = collect_infos(quals, rt_index, false);
-    Ok(build_match(env, idx, quals, &infos))
+    };
+    let infos = collect_infos(env, quals, rt_index, false);
+    Ok(build_match(env, idx, &usable, quals, &infos, rt_index, false))
 }
 
 /// Best equality-lookup index for a join inner side: given equi-join conjuncts `inner.col = outer_expr`
@@ -820,27 +895,22 @@ pub fn match_index(
 /// match with `eq` values referring to the outer expressions (the join planner rewrites them to
 /// `OuterRef`s).
 pub fn find_param_index(
-    st: &PlannerState,
+    st: &mut PlannerState,
     table_oid: pgarbor_common::Oid,
     rt_index: u32,
     equi_quals: &[BoundExpr],
 ) -> Result<Option<IndexMatch>> {
     let env = st.ctx.env;
-    let infos: Vec<QualInfo> = collect_infos(equi_quals, rt_index, true)
+    let infos: Vec<QualInfo> = collect_infos(env, equi_quals, rt_index, true)
         .into_iter()
         .filter(|q| q.cmp == Cmp::Eq)
         .collect();
-    if infos.is_empty() {
-        return Ok(None);
-    }
     let mut best: Option<IndexMatch> = None;
     for idx in env.snapshot().indexes_of(table_oid) {
-        if !index_usable(idx, table_oid) {
-            continue;
-        }
-        let m = match build_match(env, idx, equi_quals, &infos) {
-            Some(m) => m,
-            None => continue,
+        let Some(usable) = index_usable(st, idx, table_oid, rt_index, equi_quals)? else { continue };
+        let m = match build_match(env, idx, &usable, equi_quals, &infos, rt_index, true) {
+            Some(m) if m.eq.iter().all(|e| matches!(e, KeyEq::Value(_))) && m.eq_cols > 0 => m,
+            _ => continue,
         };
         let better = match &best {
             None => true,
@@ -996,7 +1066,7 @@ mod tests {
         assert_eq!(s.bounds.eq, vec![KeyEq::Value(int4(5))]);
         assert!(s.filter.is_none());
         let pk = index_oid(&env, tbl, "t_pkey").ok_or_else(|| PgError::internal("no t_pkey"))?;
-        let m = match_index(&st, tbl, 1, pk, &quals)?.ok_or_else(|| PgError::internal("no match"))?;
+        let m = match_index(&mut st, tbl, 1, pk, &quals)?.ok_or_else(|| PgError::internal("no match"))?;
         assert!(m.unique_point);
         Ok(())
     }
@@ -1100,10 +1170,10 @@ mod tests {
     fn param_index_lookup_on_outer_column() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
         let ctx = ctx_for(&env, PlanOptions::default());
-        let st = PlannerState::new(&ctx);
+        let mut st = PlannerState::new(&ctx);
         let outer = BoundExpr::column(0, 2, 1, TypeId::INT4);
         let quals = vec![op("=", col(2, TypeId::INT4), outer.clone())];
-        let m = find_param_index(&st, tbl, 1, &quals)?.ok_or_else(|| PgError::internal("no param index"))?;
+        let m = find_param_index(&mut st, tbl, 1, &quals)?.ok_or_else(|| PgError::internal("no param index"))?;
         assert_eq!(m.eq_cols, 1);
         assert_eq!(m.eq, vec![KeyEq::Value(outer)]);
         assert!(m.lower.is_none() && m.upper.is_none());

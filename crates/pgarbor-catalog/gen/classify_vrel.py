@@ -18,7 +18,7 @@ for sch, name, kind, const, oid in re.findall(r"/// `(\w+)\.(\w+)` \(relkind '(\
 # --- producers (file stem in src/vrel) -> relation names
 PRODUCERS = {
     "pg_class": ["pg_namespace", "pg_class", "pg_inherits", "pg_sequence", "pg_rewrite"],
-    "triggers": ["pg_trigger", "pg_event_trigger"],
+    "triggers": ["pg_trigger"],
     "pg_attribute": ["pg_attribute", "pg_attrdef"],
     "pg_type": ["pg_type", "pg_enum", "pg_range"],
     "pg_constraint": ["pg_index", "pg_constraint"],

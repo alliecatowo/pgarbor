@@ -275,3 +275,76 @@ fn serve_and_branch_exec_reuse_primary_and_on_demand_branches() {
     assert!(!control_sock.exists(), "control socket must be removed on shutdown");
     ok(c.run(&["verify", path(&c.db)]));
 }
+
+/// Start `pgarbor serve` and wait until it announces its listener.
+fn start_serve(c: &Cli) -> ServeGuard {
+    let mut child = c
+        .command()
+        .args(["serve", path(&c.db), "--host", "127.0.0.1", "--port", "0", "--auth", "trust"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pgarbor serve");
+    let stdout = child.stdout.take().expect("serve stdout");
+    let guard = ServeGuard(Some(child));
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = lines.any(|l| l.is_ok_and(|l| l.starts_with("pgarbor: listening on ")));
+        let _ = tx.send(ready);
+        lines.for_each(drop);
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(10)).expect("serve readiness"), "serve exited early");
+    guard
+}
+
+#[test]
+fn served_branch_exec_follows_the_handle_identity_not_its_name() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE marker(val text); INSERT INTO marker VALUES ('from_main')"));
+    ok(c.run(&["branch", "create", "feature", "--from", "main", "--db", path(&c.db)]));
+    json_ok(c.sql("feature", "UPDATE marker SET val = 'original'"));
+    let handle = c.dir.path().join("h.pgabranch");
+    ok(c.run(&["branch", "link", "feature", path(&handle), "--db", path(&c.db)]));
+    ok(c.run(&["branch", "rename", "feature", "old", "--db", path(&c.db)]));
+    ok(c.run(&["branch", "create", "feature", "--from", "main", "--db", path(&c.db)]));
+    json_ok(c.sql("feature", "UPDATE marker SET val = 'impostor'"));
+
+    let other = Cli::new();
+    other.init();
+    let foreign = other.dir.path().join("foreign.pgabranch");
+    ok(other.run(&["branch", "link", "main", path(&foreign), "--db", path(&other.db)]));
+
+    let _serve = start_serve(&c);
+    let exe = std::env::current_exe().expect("current test executable");
+    let exec = |selector: &[&str], env_branch: Option<&str>, branch: &str, val: &str| {
+        let mut command = c.command();
+        command
+            .env("PGARBOR_E2E_EXPECT_BRANCH", branch)
+            .env("PGARBOR_E2E_EXPECT_VAL", val)
+            .env("PGARBOR_E2E_URL_OUT", c.dir.path().join("url.txt"))
+            .env("PGARBOR_E2E_DB_PATH", &c.db);
+        if let Some(name) = env_branch {
+            command.env("PGARBOR_BRANCH", name);
+        }
+        command
+            .args(["branch", "exec"])
+            .args(selector)
+            .args(["--db", path(&c.db), "--", path(&exe), "--exact", "helper_verify_database_url_probe", "--nocapture"])
+            .output()
+            .expect("run branch exec")
+    };
+    let by_handle = ["--handle", path(&handle)];
+    ok(exec(&by_handle, None, "old", "original"));
+    // $PGARBOR_BRANCH does not override the handle, but does apply without one.
+    ok(exec(&by_handle, Some("feature"), "old", "original"));
+    ok(exec(&[], Some("feature"), "feature", "impostor"));
+    // No selector at all means the default branch.
+    ok(exec(&[], None, "main", "from_main"));
+
+    let refused = exec(&["--handle", path(&foreign)], None, "main", "from_main");
+    assert_eq!(refused.status.code(), Some(65), "{}", String::from_utf8_lossy(&refused.stderr));
+    let missing = exec(&["nope"], None, "nope", "");
+    assert_eq!(missing.status.code(), Some(5), "{}", String::from_utf8_lossy(&missing.stderr));
+}

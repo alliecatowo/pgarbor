@@ -639,6 +639,10 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
                 push(out, me, proc(c.func), DepType::Normal);
             }
         }
+        ExtObject::EventTrigger(t) => {
+            let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
+            push(out, me, proc(t.func), DepType::Normal);
+        }
         ExtObject::Conversion(c) => {
             let me = ObjectAddress::new(ObjClass::Conversion, c.oid);
             push(out, me, ObjectAddress::namespace(c.namespace), DepType::Normal);
@@ -659,9 +663,6 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsDict(d) => {
             let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
             push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
-        }
-        ExtObject::EventTrigger(t) => {
-            push(out, ObjectAddress::new(ObjClass::EventTrigger, t.oid), proc(t.function), DepType::Normal);
         }
         // `derive_language` covers the builtin languages too.
         ExtObject::Language(_) => {}

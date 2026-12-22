@@ -162,50 +162,6 @@ impl TriggerEnabled {
     }
 }
 
-/// An event trigger (`pg_event_trigger` row).
-// CONTRACT
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventTrigger {
-    pub oid: Oid,
-    pub name: String,
-    pub event: EventTriggerEvent,
-    pub owner: Oid,
-    pub function: Oid,
-    #[serde(default)]
-    pub enabled: TriggerEnabled,
-    /// `evttags`: upper-cased command tags of `WHEN TAG IN (..)`; empty = every command.
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-// CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EventTriggerEvent {
-    DdlCommandStart,
-    DdlCommandEnd,
-    SqlDrop,
-    TableRewrite,
-    Login,
-}
-
-impl EventTriggerEvent {
-    /// `evtevent` and `TG_EVENT`.
-    pub fn sql(self) -> &'static str {
-        match self {
-            EventTriggerEvent::DdlCommandStart => "ddl_command_start",
-            EventTriggerEvent::DdlCommandEnd => "ddl_command_end",
-            EventTriggerEvent::SqlDrop => "sql_drop",
-            EventTriggerEvent::TableRewrite => "table_rewrite",
-            EventTriggerEvent::Login => "login",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<EventTriggerEvent> {
-        use EventTriggerEvent::*;
-        [DdlCommandStart, DdlCommandEnd, SqlDrop, TableRewrite, Login].into_iter().find(|e| e.sql() == name)
-    }
-}
-
 /// Persisted object kind = the kind byte of its key (`persist::keys`).
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

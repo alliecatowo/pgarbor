@@ -1,4 +1,4 @@
-//! `pg_trigger` and `pg_event_trigger`. The referential-integrity triggers PostgreSQL adds for foreign
+//! `pg_trigger`. The referential-integrity triggers PostgreSQL adds for foreign
 //! keys are not listed: PGArbor enforces foreign keys without trigger objects.
 use super::rowbuild::{d, RowBuilder};
 use super::pg_class::keep_oid;
@@ -53,32 +53,4 @@ impl VirtualRelation for PgTrigger {
     }
 }
 
-struct PgEventTrigger;
-
-impl VirtualRelation for PgEventTrigger {
-    fn oid(&self) -> Oid {
-        relid::PG_EVENT_TRIGGER
-    }
-
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        let schema = self.schema()?;
-        let mut found = ctx.env.snapshot().event_triggers();
-        found.sort_by_key(|t| t.oid);
-        found
-            .into_iter()
-            .map(|t| {
-                let mut row = RowBuilder::new(schema);
-                row.set("oid", d::oid(t.oid))
-                    .set("evtname", d::name(&t.name))
-                    .set("evtevent", d::name(t.event.sql()))
-                    .set("evtowner", d::oid(t.owner))
-                    .set("evtfoid", d::oid(t.function))
-                    .set("evtenabled", d::char_(t.enabled.as_char()))
-                    .set("evttags", if t.tags.is_empty() { Datum::Null } else { d::text_array(&t.tags) });
-                row.finish()
-            })
-            .collect()
-    }
-}
-
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTrigger, &PgEventTrigger];
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTrigger];

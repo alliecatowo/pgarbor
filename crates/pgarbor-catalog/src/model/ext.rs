@@ -150,6 +150,21 @@ pub struct CastDef {
     pub method: u8,
 }
 
+/// `pg_event_trigger` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventTrigger {
+    pub oid: Oid,
+    pub name: String,
+    /// `ddl_command_start`, `ddl_command_end`, `sql_drop`, `table_rewrite`.
+    pub event: String,
+    pub owner: Oid,
+    pub func: Oid,
+    /// b'O' origin, b'R' replica, b'A' always, b'D' disabled.
+    pub enabled: u8,
+    /// Upper-cased command tags; empty fires for every tag.
+    pub tags: Vec<String>,
+}
+
 /// `pg_conversion` row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversion {
@@ -266,10 +281,11 @@ pub enum ExtObject {
     Collation(Collation),
     Extension(Extension),
     TsConfig(TsConfig),
-    EventTrigger(super::object::EventTrigger),
     TsDict(TsDict),
     Language(Language),
     Transform(Transform),
+    // Appended last: the persisted encoding numbers the variants.
+    EventTrigger(EventTrigger),
 }
 
 impl ExtObject {

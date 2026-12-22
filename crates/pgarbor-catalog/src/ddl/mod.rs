@@ -45,6 +45,7 @@ pub mod comment;
 pub mod common;
 pub mod constraint;
 pub mod drop_stmt;
+pub mod event_trigger;
 pub mod ext;
 pub mod ext_aggregate;
 pub mod ext_language;

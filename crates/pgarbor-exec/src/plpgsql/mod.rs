@@ -360,6 +360,31 @@ pub(crate) fn call_trigger(
     }
 }
 
+/// Run one event trigger function with `tg_event` and `tg_tag`; it returns no value.
+pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
+    if f.language != plfunc::LANG_PLPGSQL || f.security_definer || !f.config.is_empty() {
+        return Err(PgError::unimplemented("EXE-35", "event trigger function variant"));
+    }
+    let _depth = plfunc::DepthGuard::enter()?;
+    cx.check_interrupts()?;
+    let ast = compile(&f.body, &f.name, None)?;
+    let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
+    interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);
+    interp.push_scope(Some(f.name.clone()));
+    for (name, value) in [("tg_event", event), ("tg_tag", tag)] {
+        interp.declare_var(cx, name, TypeId::of(oids::TEXT), Datum::Text(value.into()))?;
+    }
+    interp.declare_found(cx)?;
+    let caller_view = cx.stmt.view.clone();
+    if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
+        cx.stmt.view = None;
+    }
+    let result = interp.run_block_top(cx, &ast.block);
+    cx.stmt.view = caller_view;
+    interp.close_local_cursors();
+    result
+}
+
 pub(crate) fn trigger_depth() -> i32 {
     TRIGGER_DEPTH.with(Cell::get)
 }
