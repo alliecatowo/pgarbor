@@ -4,7 +4,7 @@
 //! 1. State Failed → `release_all()`, session activity cleared → `Ok(CommitOutcome::RolledBack)`
 //!    (PG: COMMIT of an aborted block reports ROLLBACK).
 //! 2. SSI: `ssi.pre_commit(&self)` (may raise 40001; ssi.rs). Runs for every commit, read-only too.
-//! 3. Empty overlay (read-only work) → NO storage write at all (no `begin_write`, no fsync, no
+//! 3. Empty overlay and no database operation (read-only work) → NO storage write at all (no `begin_write`, no fsync, no
 //!    CommitSeq bump): `ssi` finish, `release_all()` → `Committed{seq: None}`.
 //! 4. `w = container.begin_write()` (the container's single writer; held briefly). Then
 //!    `apply_commit(&mut w, ..)`:
@@ -123,8 +123,8 @@ impl Txn {
         for merge in merges {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
-        // 3. Nothing to write: no storage access at all.
-        if self.overlay.is_empty() {
+        // 3. Nothing to write: no storage access at all. A queued database operation is a write.
+        if self.overlay.is_empty() && self.database_ops.is_empty() {
             crate::ssi::finish_txn(&self, true);
             let r = self.release_all();
             self.clear_activity();

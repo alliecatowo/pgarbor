@@ -573,16 +573,33 @@ mod tests {
     }
 
     #[test]
+    fn a_database_operation_alone_is_committed() {
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let root = |e: &Engine| e.branches().get(&BranchRef::name("main")).unwrap().database_root(OTHER);
+
+        for source in [crate::txn::DatabaseSource::Copy(DB), crate::txn::DatabaseSource::Fresh(Default::default())] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.create_database(OTHER, source).unwrap();
+            let outcome = txn.commit().unwrap();
+            assert!(matches!(outcome, crate::CommitOutcome::Committed { seq: Some(_) }), "{outcome:?}");
+            assert!(root(&e).is_some(), "the database was not created");
+
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.drop_database(OTHER, "other", false).unwrap();
+            txn.commit().unwrap();
+            assert!(root(&e).is_none(), "the database was not dropped");
+        }
+    }
+
+    #[test]
     fn a_database_operation_is_refused_in_a_subtransaction() {
-        use crate::sequence::{state::SequenceParams, store};
         const OTHER: Oid = 16400;
         let e = engine();
         let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
         let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
         txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
-        // The sequence only gives the commit something to write.
-        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
-        store::create(&mut txn, 16384, &params).unwrap();
         txn.commit().unwrap();
         let mut req = SessionRequest::embedded("main");
         req.database_oid = OTHER;
@@ -610,15 +627,11 @@ mod tests {
 
     #[test]
     fn a_failed_database_operation_keeps_the_earlier_ones_closed() {
-        use crate::sequence::{state::SequenceParams, store};
         const OTHER: Oid = 16400;
         let e = engine();
         let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
         let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
         txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
-        // The sequence only gives the commit something to write.
-        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
-        store::create(&mut txn, 16384, &params).unwrap();
         txn.commit().unwrap();
         let mut req = SessionRequest::embedded("main");
         req.database_oid = OTHER;
@@ -648,21 +661,16 @@ mod tests {
 
     #[test]
     fn a_drop_admits_no_new_session_until_it_ends() {
-        use crate::sequence::{state::SequenceParams, store};
         const DROPPED: Oid = 16400;
         let e = engine();
         let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
-        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
-        // The sequence only gives each commit something to write.
         let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
         txn.create_database(DROPPED, crate::txn::DatabaseSource::Copy(DB)).unwrap();
-        store::create(&mut txn, 16384, &params).unwrap();
         txn.commit().unwrap();
 
-        for (relid, commit) in [(16385, false), (16386, true)] {
+        for commit in [false, true] {
             let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
             txn.drop_database(DROPPED, "doomed", false).unwrap();
-            store::create(&mut txn, relid, &params).unwrap();
             let (sent, attached) = std::sync::mpsc::channel();
             let engine = Arc::clone(&e);
             let thread = std::thread::spawn(move || {
@@ -687,16 +695,12 @@ mod tests {
 
     #[test]
     fn a_copy_admits_no_new_session_to_its_template_until_it_ends() {
-        use crate::sequence::{state::SequenceParams, store};
         let e = engine();
         let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
-        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
 
-        for (oid, relid, commit) in [(16400, 16384, false), (16401, 16385, true)] {
+        for (oid, commit) in [(16400, false), (16401, true)] {
             let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
             txn.create_database(oid, crate::txn::DatabaseSource::Copy(DB)).unwrap();
-            // The sequence only gives the commit something to write.
-            store::create(&mut txn, relid, &params).unwrap();
             let (sent, attached) = std::sync::mpsc::channel();
             let engine = Arc::clone(&e);
             let thread = std::thread::spawn(move || {
