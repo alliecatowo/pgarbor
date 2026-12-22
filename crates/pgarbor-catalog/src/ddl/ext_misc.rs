@@ -17,6 +17,7 @@ use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
+use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
 use crate::txn::CatalogTxn;
@@ -767,6 +768,64 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::Extension(extension))
     }
 
+    /// ALTER EXTENSION ... SET SCHEMA: move every member that lives in a schema. All members
+    /// must still be in the extension's schema.
+    pub fn alter_extension_schema(&mut self, name: &str, schema: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let env = self.env()?;
+        let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
+        // Errors and the built-in plpgsql are the general path's.
+        let Some(mut extension) = found else { return self.alter_extension(name, None, Some(schema)) };
+        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, extension.oid)).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let target = env.namespace_oid(schema)?;
+        let source = extension.namespace;
+        if target == source {
+            return Ok(());
+        }
+        let refused = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
+        if !extension.relocatable {
+            return Err(refused());
+        }
+        if extension.members.contains(&ObjectAddress::new(ObjClass::Namespace, target)) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot move extension \"{name}\" into schema \"{schema}\" because the extension contains the schema"),
+            ));
+        }
+        for member in extension.members.clone() {
+            let env = self.env()?;
+            let snap = env.snapshot();
+            let current = match member.class {
+                ObjClass::Type => snap.type_obj(member.oid).map(|t| t.namespace),
+                ObjClass::Proc => snap.function(member.oid).map(|f| f.namespace),
+                ObjClass::Relation => {
+                    let relation = snap.relation(member.oid).map(|r| r.namespace);
+                    relation.or_else(|| snap.sequence(member.oid).map(|s| s.namespace))
+                }
+                ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Conversion | ObjClass::Collation => {
+                    Some(self.ext_ns_owner(&member)?.0)
+                }
+                ObjClass::Cast => None,
+                _ => return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA with this member kind")),
+            };
+            let Some(current) = current else { continue };
+            if current != source {
+                let object = crate::describe::describe_existing(&env, &member)?;
+                let old = snap.namespace(source).map(|n| n.name.clone()).unwrap_or_default();
+                return Err(refused().with_detail(format!("{object} is not in the extension's schema \"{old}\"")));
+            }
+            match member.class {
+                ObjClass::Type => self.set_type_schema(member.oid, target, rewriter)?,
+                ObjClass::Proc => self.set_function_schema(member.oid, target, rewriter)?,
+                ObjClass::Relation => self.set_relation_schema(member.oid, target, rewriter)?,
+                _ => self.set_ext_schema(&member, target)?,
+            }
+        }
+        extension.namespace = target;
+        self.put_ext(ExtObject::Extension(extension))
+    }
+
     /// DROP EXTENSION.
     pub fn drop_extensions(&mut self, if_exists: bool, names: &[String], cascade: bool) -> Result<()> {
         let env = self.env()?;
@@ -826,7 +885,7 @@ impl<'a> CatalogTxn<'a> {
                     format!("extension \"{name}\" does not support SET SCHEMA"),
                 ));
             }
-            return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA"));
+            return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA without an expression rewriter"));
         }
         let target = version.map(str::to_string).unwrap_or_else(|| cur_version.clone());
         if target == cur_version {

@@ -103,7 +103,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// `(namespace, owner)` of a user extensibility object, or XX000 for builtin/missing ones.
-    fn ext_ns_owner(&self, addr: &ObjectAddress) -> Result<(Oid, Oid)> {
+    pub(super) fn ext_ns_owner(&self, addr: &ObjectAddress) -> Result<(Oid, Oid)> {
         match self.data().ext.get(&addr.oid) {
             Some(ExtObject::Operator(o)) => Ok((o.namespace, o.owner)),
             Some(ExtObject::OpClass(c)) => Ok((c.namespace, c.owner)),
