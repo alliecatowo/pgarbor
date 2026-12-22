@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
-use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
+use pgarbor_sql::ir::{TransactionStmt, BoundExpr, BoundStatement, DistinctSpec, QueryBody};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::RawStatement;
 use pgarbor_types::{oids, Datum, TypeId};
@@ -192,7 +192,7 @@ impl Interp {
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
-        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+        if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
