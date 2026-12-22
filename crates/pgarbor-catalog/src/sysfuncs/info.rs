@@ -396,7 +396,7 @@ fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> 
             if parts[0] != db {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
-                    format!("cross-database references are not implemented: {}", parts.join(".")),
+                    format!("cross-database references are not implemented: \"{}\"", parts.join(".")),
                 ));
             }
             (Some(parts[1].as_str()), parts[2].as_str())

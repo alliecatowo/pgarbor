@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(tn.name, "t");
         let e = expect_err(name_of("otherdb.public.t"));
         assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
-        assert_eq!(e.message, "cross-database references are not implemented: otherdb.public.t");
+        assert_eq!(e.message, "cross-database references are not implemented: \"otherdb.public.t\"");
     }
 
     #[test]

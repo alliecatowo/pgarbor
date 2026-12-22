@@ -690,7 +690,7 @@ impl CatalogEnv {
                         if current != Some(database.as_str()) {
                             return Err(PgError::new(
                                 SqlState::FEATURE_NOT_SUPPORTED,
-                                format!("cross-database references are not implemented: {}", names.join(".")),
+                                format!("cross-database references are not implemented: \"{}\"", names.join(".")),
                             ));
                         }
                         (Some(schema.as_str()), object.as_str())
