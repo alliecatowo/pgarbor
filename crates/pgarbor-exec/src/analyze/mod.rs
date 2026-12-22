@@ -19,6 +19,7 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
+use crate::ctas::with_restricted_search_path;
 use crate::index_method::brin;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
@@ -460,6 +461,13 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         }
         return Err(error::relation_lock_not_available(&rel.name));
     }
+    // Index and statistics expressions are the owner's code: run them as the owner, restricted
+    // (PG `vacuum_rel`, `do_analyze_rel`).
+    with_restricted_search_path(cx, rel.owner, |cx| process_as_owner(cx, v, work, &snap, rel))
+}
+
+fn process_as_owner(cx: &mut ExecContext, v: &BoundVacuum, work: &Work, snap: &CatalogSnapshot, rel: &Relation) -> Result<()> {
+    let oid = work.relation;
     if v.vacuum {
         summarize_brin(cx, oid)?;
     }
@@ -491,7 +499,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
         let own = if partitioned { None } else { Some(own_rows(&mut ex, &td, own_want)?) };
-        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, &snap, &td, tree_want)?) } else { None };
+        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td, tree_want)?) } else { None };
         (own, tree)
     };
 

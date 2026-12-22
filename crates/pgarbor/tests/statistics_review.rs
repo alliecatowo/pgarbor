@@ -203,3 +203,35 @@ fn column_type_changes_rebind_extended_statistics() {
     execute(&mut s, "INSERT INTO t VALUES (3000000000, 1), (3000000001, 2)");
     execute(&mut s, "ANALYZE t");
 }
+
+#[test]
+fn analyze_evaluates_stored_expressions_as_the_table_owner() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE owner",
+        "CREATE ROLE maintainer",
+        "GRANT CREATE ON SCHEMA public TO owner",
+        "SET ROLE owner",
+        "CREATE TABLE secret (x int)",
+        "INSERT INTO secret VALUES (1)",
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "CREATE FUNCTION f(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \
+         'BEGIN RETURN i + (SELECT x FROM public.secret); END'",
+        "CREATE INDEX ON t (f(a)) WHERE f(a) > 0",
+        "CREATE STATISTICS st ON (f(a)) FROM t",
+        "GRANT MAINTAIN ON t TO maintainer",
+        "SET ROLE maintainer",
+        "ANALYZE t",
+        "VACUUM (ANALYZE) t",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT current_user::text"), vec![vec![Datum::Text("maintainer".into())]]);
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN i / 0; END'");
+    execute(&mut s, "SET ROLE maintainer");
+    assert_eq!(s.simple_query("ANALYZE t").unwrap_err().sqlstate.code(), "22012");
+    assert_eq!(rows(&mut s, "SELECT current_user::text"), vec![vec![Datum::Text("maintainer".into())]]);
+}

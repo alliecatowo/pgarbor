@@ -193,7 +193,7 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
 
 /// Run `f` with search_path `pg_catalog, pg_temp`, as PG does for maintenance operations. Stored
 /// expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
-fn with_restricted_search_path<T>(
+pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
     f: impl FnOnce(&mut ExecContext) -> Result<T>,
