@@ -34,6 +34,7 @@ use crate::env::CatalogEnv;
 use crate::model::*;
 use crate::persist::{self, CatalogStore, CatalogVersion};
 use crate::snapshot::CatalogSnapshot;
+use crate::row_versions::RowVersion;
 use pgarbor_common::{Oid, PgError, Result};
 
 pub use crate::ddl::spec::FollowUp;
@@ -107,6 +108,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) created_for_acl: Vec<(ObjKind, Oid)>,
     /// OIDs this statement removed.
     pub(crate) removed: std::collections::BTreeSet<Oid>,
+    /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
+    version: Option<RowVersion>,
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -127,7 +130,15 @@ impl<'a> CatalogTxn<'a> {
             changed: false,
             changed_shared: false,
             outcome: DdlOutcome::default(),
+            version: None,
         })
+    }
+
+    /// The transaction and command that write the catalog rows of this statement. Without one they
+    /// count as written before every transaction in use.
+    pub fn written_by(mut self, version: RowVersion) -> CatalogTxn<'a> {
+        self.version = Some(version);
+        self
     }
 
     /// The statement's current naming context, with a snapshot that includes this statement's own
@@ -186,7 +197,11 @@ impl<'a> CatalogTxn<'a> {
             }),
             _ => None,
         };
-        persist::put_object(&mut *self.store, &obj)?;
+        let versions = self.version.map(|by| {
+            let old = self.data.get(obj.kind(), obj.oid());
+            self.data.versions.after_change(old.as_ref(), &obj, by)
+        });
+        persist::put_object_version(&mut *self.store, &obj, versions.as_ref())?;
         self.note_created_for_default_acl(&obj);
         self.outcome.written.extend(obj.address());
         let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
@@ -195,7 +210,12 @@ impl<'a> CatalogTxn<'a> {
             CatalogObject::Stats(stats) => Some(stats.relation),
             _ => None,
         };
+        let key = (obj.oid(), obj.kind());
         self.data.insert(obj);
+        match versions {
+            Some(versions) => self.data.versions.objects.insert(key, versions),
+            None => self.data.versions.objects.remove(&key),
+        };
         self.dirty = true;
         self.changed = true;
         for parent in lost.unwrap_or_default() {
@@ -259,12 +279,17 @@ impl<'a> CatalogTxn<'a> {
     pub fn set_description(&mut self, key: DescriptionKey, text: Option<&str>) -> Result<()> {
         match text {
             Some(t) if !t.is_empty() => {
-                persist::put_description(&mut *self.store, &key, t)?;
+                persist::put_description_version(&mut *self.store, &key, t, self.version)?;
+                match self.version {
+                    Some(version) => self.data.versions.comments.insert(key, version),
+                    None => self.data.versions.comments.remove(&key),
+                };
                 self.data.descriptions.insert(key, t.to_string());
             }
             _ => {
                 persist::delete_description(&mut *self.store, &key)?;
                 self.data.descriptions.remove(&key);
+                self.data.versions.comments.remove(&key);
             }
         }
         self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::description_key(&key));

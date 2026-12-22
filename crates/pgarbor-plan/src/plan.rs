@@ -659,13 +659,15 @@ impl ProbeTest {
     }
 }
 
-/// Scan of a virtual catalog relation. Output row: relation columns (`ncols`). `eq_filters` are
+/// Scan of a virtual catalog relation. Output row: relation columns (`ncols`), then the `system`
+/// columns (`attnum`s, as on [`SeqScan`]). `eq_filters` are
 /// `(attnum, value)` equality hints passed to `ScanRequest`; `filter` is the complete qual (always
 /// re-applied by the executor).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct VirtualScan {
     pub table: TableRef,
+    pub system: Vec<i16>,
     pub eq_filters: Vec<(i16, BoundExpr)>,
     pub filter: Option<BoundExpr>,
 }

@@ -779,9 +779,14 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     Ok(names)
 }
 
-/// Whether two catalogs define the same objects. What ANALYZE collected is not part of a definition.
+/// Whether two catalogs define the same objects. What ANALYZE collected and who wrote the rows is not part
+/// of a definition.
 fn same_schema(a: &CatalogData, b: &CatalogData) -> bool {
-    let definitions = |data: &CatalogData| CatalogData { stats: BTreeMap::new(), ..data.clone() };
+    let definitions = |data: &CatalogData| CatalogData {
+        stats: BTreeMap::new(),
+        versions: Default::default(),
+        ..data.clone()
+    };
     definitions(a) == definitions(b)
 }
 

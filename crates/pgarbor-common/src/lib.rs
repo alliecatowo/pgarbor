@@ -13,4 +13,4 @@ pub mod shared_keys;
 pub use error::{PgError, Result, Severity, SqlState};
 pub use ids::{BranchId, CommitSeq, DatabaseUuid, Oid, PageId, RelId, TxnId, FIRST_NORMAL_OID};
 pub use kv::{KvIter, KvRead, KvWrite, MemKv, SpaceId};
-pub use rowver::{RowHeader, FROZEN_XID};
+pub use rowver::{LongValue, RowHeader, FROZEN_XID};

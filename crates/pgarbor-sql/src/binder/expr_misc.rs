@@ -540,7 +540,7 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         sql_extract: false,
         sql_normalize: false,
         input_collation: 0,
-        packed_arg: None,
+        packed_arg: false,
     }
 }
 

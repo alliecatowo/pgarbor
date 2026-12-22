@@ -2466,7 +2466,7 @@ mod tests {
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
-                packed_arg: None,
+                packed_arg: false,
             })),
             TypeId::TEXT,
         );

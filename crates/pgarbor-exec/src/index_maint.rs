@@ -686,6 +686,7 @@ mod tests {
                 identity: None,
                 missing: None,
                 storage: None,
+            compression: None,
             }],
             indexes: vec![IndexDesc {
                 oid: 16401,

@@ -65,5 +65,23 @@ values, so applied rows get versions of the target branch.
   freeze.
 - A DDL statement consumes one command id. PostgreSQL consumes one for each catalog step.
 
-Still 0A000: system columns of system catalogs and sequences (PLN-01), in policies, ALTER COLUMN TYPE USING,
+## System catalogs and sequences
+
+- Catalog rows are computed from stored objects. An object's stored value (`persist::codec`, `FORMAT_V2`) starts
+  with the versions of the catalog rows it stands for (`row_versions::ObjectVersions`): transaction and command
+  that created it, and those that last changed each part with a row of its own (a column, a default, the row
+  type, ...). A part changed when its content changed. `CatalogTxn::written_by` names the writer.
+- Values without versions (`FORMAT_V1`, older files) read as `xmin` 2. Compiled-in objects have `xmin` 1, as
+  rows of the bootstrap transaction do in PostgreSQL. An older PGArbor cannot read values with versions.
+- `ctid` is the place of the row among all rows of the catalog, 291 per block. `VirtualScan::system` lists the
+  columns a query reads; with `ctid` among them the scan does not skip rows.
+- `xmax` is 0, and `cmin` and `cmax` show the writing command. `pg_depend` and `pg_shdepend` rows have the version
+  that created the dependent object.
+- The row of a sequence is at `(0,1)` with `xmin` 2, as in PostgreSQL.
+- `SessionInfo::notice` (default: drop it) lets a catalog function send a message; `amvalidate` uses it.
+
+Differences: rows initdb changes after the bootstrap have `xmin` 1 too; dropping an object moves the rows behind
+it; a statement that writes a catalog row without changing it keeps the row's version.
+
+Still 0A000: `xmin`, `cmin` and `cmax` of large objects (PLN-01), and system columns in policies, ALTER COLUMN TYPE USING,
 COPY FROM WHERE (SQL-42) and trigger WHEN conditions (SQL-28).

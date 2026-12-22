@@ -491,7 +491,7 @@ pub fn build_call(
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
-                packed_arg: None,
+                packed_arg: false,
             })),
             resolved.ret,
         ));
@@ -582,17 +582,16 @@ pub fn build_call(
         870 | 871 | 872 | 6412 => super::order::call_input_collation(b, &out),
         _ => 0,
     };
-    let packed_arg = if resolved.oid == 1269 {
+    let packed_arg = if matches!(resolved.oid, 1269 | 2121 | 6316) {
         use pgarbor_catalog::model::{GeneratedKind, RelKind};
         match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
-            Some(origin) => b.env.snapshot().relation(origin.table)
-                .filter(|rel| matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable))
-                .and_then(|rel| rel.column(origin.attnum))
-                .filter(|c| c.generated != Some(GeneratedKind::Virtual))
-                .map(|c| c.storage),
-            None => None,
+            Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                    && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
+            }),
+            None => false,
         }
-    } else { None };
+    } else { false };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,

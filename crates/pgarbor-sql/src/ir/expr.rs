@@ -168,9 +168,8 @@ pub struct FuncCallExpr {
     /// default; `INDETERMINATE_COLLATION` = conflicting implicit collations), for others as in
     /// [`BoundExpr::collation`].
     pub input_collation: Oid,
-    /// For pg_column_size of a physically stored table column, the column's `attstorage` override
-    /// (inner `None` = the type's).
-    pub packed_arg: Option<Option<u8>>,
+    /// For pg_column_size, the argument originates from a physically stored table column.
+    pub packed_arg: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.

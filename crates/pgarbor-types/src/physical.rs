@@ -7,9 +7,9 @@
 //! from the values themselves: varlena headers and alignment, the heap tuple header with its null
 //! bitmap, and line pointers on 8 kB pages.
 //!
-//! Rows above the TOAST target use the default PGLZ compression size for text, bytea and json
-//! byte payloads before externalization. For other varlena types the physical payload is modeled
-//! only by its uncompressed size; column-specific compression/storage choices are not modeled.
+//! Values of rows above the TOAST target are compressed and moved out of the row as PostgreSQL does it,
+//! with the bytes PostgreSQL would store ([`varlena`]). A type whose bytes are not known there counts as
+//! one that does not compress.
 use crate::context::TypeEnv;
 use crate::datum::{Datum, TypeId};
 use crate::geometry::Geo;
@@ -18,6 +18,7 @@ use crate::numeric::Numeric;
 use crate::oids;
 use crate::range::Range;
 use crate::tsearch::query::Node;
+use crate::varlena::{self, Compression};
 use pgarbor_common::{Oid, PgError, Result};
 
 /// `BLCKSZ`.
@@ -60,15 +61,21 @@ const fn align_bytes(align: u8) -> usize {
 
 /// Storage properties of a type (`typlen`, `typalign`, `typstorage`), domains resolved.
 #[derive(Clone, Copy, Debug)]
-struct Shape {
-    len: i16,
-    align: usize,
+pub(crate) struct Shape {
+    pub(crate) len: i16,
+    pub(crate) align: usize,
     storage: u8,
 }
 
+impl Shape {
+    pub(crate) fn of(env: &dyn TypeEnv, oid: Oid) -> Result<Shape> {
+        let info = env.type_info(oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
+        Ok(Shape { len: info.len, align: align_bytes(info.align), storage: info.storage })
+    }
+}
+
 fn shape(env: &dyn TypeEnv, oid: Oid) -> Result<Shape> {
-    let info = env.type_info(oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
-    Ok(Shape { len: info.len, align: align_bytes(info.align), storage: info.storage })
+    Shape::of(env, oid)
 }
 
 /// Bytes of a varlena value without its length header.
@@ -246,34 +253,66 @@ fn header_size(row: &[Datum]) -> usize {
 pub struct StoredColumn {
     pub ty: TypeId,
     pub storage: Option<u8>,
+    /// How a value of the row is compressed if it has to be.
+    pub compression: Compression,
 }
 
 impl From<TypeId> for StoredColumn {
     fn from(ty: TypeId) -> StoredColumn {
-        StoredColumn { ty, storage: None }
+        StoredColumn { ty, storage: None, compression: Compression::default() }
     }
 }
 
-#[derive(Clone, Copy)]
 struct MeasuredAttr {
     shape: Shape,
+    compression: Compression,
     size: usize,
     packed: bool,
-    /// Size of the value moved out of line, without a header (`VARATT_EXTERNAL_GET_EXTSIZE`).
-    external: Option<usize>,
+    /// The compressed content, if the value is compressed.
+    compressed: Option<Vec<u8>>,
+    /// Bytes the value takes in the TOAST table, if it is there, and how many of the row's values were
+    /// moved there before it.
+    external: Option<(usize, usize)>,
 }
 
 impl MeasuredAttr {
-    /// Leave a pointer in the row; returns the chunks the value takes in the TOAST table.
-    fn move_out(&mut self) -> u64 {
-        /// `TOAST_MAX_CHUNK_SIZE`.
-        const CHUNK: usize = 1996;
-        let chunks = self.size.saturating_sub(VARHDRSZ).div_ceil(CHUNK);
-        self.external = Some(self.size.saturating_sub(VARHDRSZ));
+    /// Move the value to the TOAST table and leave a pointer in the row.
+    fn move_out(&mut self, before: usize) {
+        self.external = Some((self.size - if self.packed { 1 } else { VARHDRSZ }, before));
         self.size = TOAST_POINTER;
         self.packed = true;
-        chunks as u64
     }
+}
+
+/// A value of so many bytes always stays in its row, uncompressed.
+pub const NEVER_MOVED: usize = max_align(TOAST_POINTER);
+
+/// How many values are in the TOAST table.
+fn moved_out(attrs: &[Option<MeasuredAttr>]) -> usize {
+    attrs.iter().flatten().filter(|a| a.external.is_some()).count()
+}
+
+/// `TOAST_MAX_CHUNK_SIZE`: bytes of a value in one row of a TOAST table.
+pub const TOAST_CHUNK: usize = 1996;
+
+/// Lengths of the TOAST table rows that hold `bytes` bytes of a value: a tuple header, `chunk_id`,
+/// `chunk_seq` and `chunk_data` with a four-byte length.
+pub fn chunk_tuples(bytes: usize) -> impl Iterator<Item = usize> {
+    (0..bytes.div_ceil(TOAST_CHUNK)).map(move |i| max_align(TUPLE_HEADER) + 8 + VARHDRSZ + (bytes - i * TOAST_CHUNK).min(TOAST_CHUNK))
+}
+
+/// Length of a full row of a TOAST table.
+pub const FULL_CHUNK_TUPLE: usize = max_align(TUPLE_HEADER) + 8 + VARHDRSZ + TOAST_CHUNK;
+
+/// How a row keeps the value of one column.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredValue {
+    /// Its bytes in the row with their header, or in the TOAST table without (`pg_column_size`).
+    pub size: usize,
+    /// For a value in the TOAST table, how many values of the row were stored there before it.
+    pub external: Option<usize>,
+    /// The length word and the compressed bytes, for a compressed value.
+    pub compressed: Option<Vec<u8>>,
 }
 
 /// `heap_compute_data_size` over already measured attributes.
@@ -289,85 +328,22 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
     columns.iter().zip(row).map(|(column, d)| match d {
         Datum::Null => Ok(None),
         d => {
-            let StoredColumn { ty, storage } = (*column).into();
+            let StoredColumn { ty, storage, compression } = (*column).into();
             let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
             // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
             shape.storage = storage.unwrap_or(shape.storage);
-            Ok(Some(MeasuredAttr { shape, size, packed, external: None }))
+            Ok(Some(MeasuredAttr { shape, compression, size, packed, compressed: None, external: None }))
         }
     }).collect()
 }
 
-/// The compressed inline datum size using PostgreSQL's default PGLZ tokenization, without
-/// constructing output bytes. See PostgreSQL 18.6 `src/common/pg_lzcompress.c` for the format,
-/// match heuristics and 25% compression-rate cutoff.
-fn pglz_size(data: &[u8]) -> Option<usize> {
-    if data.len() < 32 { return None; }
-    let hash_count = match data.len() {
-        0..=127 => 512,
-        128..=255 => 1024,
-        256..=511 => 2048,
-        512..=1023 => 4096,
-        _ => 8192,
-    };
-    let hash = |p: usize| {
-        let n = usize::from(data[p]);
-        let n = if data.len() - p >= 4 {
-            (n << 6) ^ (usize::from(data[p + 1]) << 4) ^ (usize::from(data[p + 2]) << 2) ^ usize::from(data[p + 3])
-        } else { n };
-        n & (hash_count - 1)
-    };
-    // A circular history of the most recent 4096 input positions. Older links can be ignored once
-    // their offset no longer fits in the tag; that avoids retaining history proportional to input.
-    let mut heads = vec![None; hash_count];
-    let mut prev = vec![None; 4096];
-    let mut at = 0;
-    let mut output = 0;
-    let mut tokens = 0;
-    let mut found_match = false;
-    let max_output = data.len().saturating_mul(3) / 4;
-    while at < data.len() {
-        if output >= max_output || (!found_match && output >= 1024) { return None; }
-        let mut candidate: Option<usize> = heads[hash(at)];
-        let mut best = 0;
-        let mut good_match = 128;
-        while let Some(p) = candidate {
-            if at - p >= 4095 { break; }
-            let matched = data[at..].iter().zip(&data[p..]).take(273).take_while(|(a, b)| a == b).count();
-            best = best.max(matched);
-            candidate = prev[p % 4096];
-            if best >= good_match { break; }
-            good_match -= good_match / 10;
-        }
-        if tokens % 8 == 0 { output += 1; }
-        tokens += 1;
-        let length = if best >= 3 {
-            found_match = true;
-            output += if best >= 18 { 3 } else { 2 };
-            best
-        } else {
-            output += 1;
-            1
-        };
-        for p in at..at + length {
-            let h = hash(p);
-            prev[p % 4096] = heads[h];
-            heads[h] = Some(p);
-        }
-        at += length;
-    }
-    // Four-byte compressed varlena header and four-byte compression-info word.
-    (output < max_output).then_some(output + 8)
-}
-
 /// `toast_tuple_try_compression` over the widest attributes of one storage class while the tuple is
 /// over the TOAST target. The EXTENDED pass also visits EXTERNAL attributes, which cannot shrink, and
-/// moves a value that alone exceeds the data budget out of line before choosing another. Returns the
-/// TOAST chunks of the values moved out.
-fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, main: bool) -> u64 {
-    let mut chunks = 0;
+/// moves a value that alone exceeds the data budget out of line before choosing another. A value whose
+/// stored form is not known ([`varlena::content`]) counts as one that does not compress.
+fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, main: bool) -> Result<()> {
     let mut attempted = vec![false; attrs.len()];
     while header + data_size(attrs) > TOAST_THRESHOLD {
         let widest = attrs.iter().enumerate().rev().filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
@@ -376,23 +352,21 @@ fn compress_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usi
             .max_by_key(|(_, a)| a.size).map(|(i, _)| i);
         let Some(i) = widest else { break };
         attempted[i] = true;
+        let moved = moved_out(attrs);
         let Some(attr) = attrs[i].as_mut() else { continue };
-        let bytes = match row.get(i) {
-            Some(Datum::Text(s) | Datum::Json(s)) => Some(s.as_bytes()),
-            Some(Datum::Bytea(b)) => Some(b.as_slice()),
-            _ => None,
-        };
-        if let Some(compressed) = bytes.filter(|_| attr.shape.storage != b'e').and_then(pglz_size) {
-            if compressed < attr.size {
-                attr.size = compressed;
+        if attr.shape.storage != b'e' {
+            let content = row.get(i).map_or(Ok(None), |d| varlena::content(env, d))?;
+            if let Some(compressed) = content.and_then(|c| attr.compression.compress(&c)) {
+                attr.size = compressed.len() + VARHDRSZ;
                 attr.packed = false;
+                attr.compressed = Some(compressed);
             }
         }
         if !main && attr.size > TOAST_THRESHOLD.saturating_sub(header) {
-            chunks += attr.move_out();
+            attr.move_out(moved);
         }
     }
-    chunks
+    Ok(())
 }
 
 fn tuple_size_untoasted(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
@@ -405,7 +379,7 @@ pub fn needs_toast_table(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredCo
     let mut length = 0;
     let (mut toastable, mut unbounded) = (false, false);
     for column in columns {
-        let StoredColumn { ty, storage } = (*column).into();
+        let StoredColumn { ty, storage, .. } = (*column).into();
         let s = shape(env, ty.oid)?;
         length = align_up(length, s.align);
         if let Ok(fixed) = usize::try_from(s.len) {
@@ -465,48 +439,61 @@ pub fn rows_of_width(width: usize) -> u32 {
     u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
 }
 
-/// Pages of a TOAST table and its index holding `chunks` chunks (four to a page).
-pub fn toast_pages(chunks: u64) -> u32 {
-    let heap = u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
-    heap.saturating_add(btree_pages(chunks, 8))
-}
-
 /// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
 pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
     toast(env, columns, row).map(|(size, _)| size)
 }
 
-/// [`tuple_size`] of one row, and the TOAST chunks of the values moved out of it.
-pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, u64)> {
-    toast(env, columns, row)
+/// [`tuple_size`] of one row, and the bytes in the TOAST table of each value moved out of it.
+pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, Vec<usize>)> {
+    let (size, attrs) = toast(env, columns, row)?;
+    Ok((size, attrs.iter().flatten().filter_map(|a| a.external).map(|(bytes, _)| bytes).collect()))
 }
 
-/// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
-fn toast(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<(usize, u64)> {
+/// [`tuple_size`] of one row, and how it keeps the value of each column; `None` for NULL.
+pub fn stored_values(
+    env: &dyn TypeEnv,
+    columns: &[StoredColumn],
+    row: &[Datum],
+) -> Result<(usize, Vec<Option<StoredValue>>)> {
+    let (size, attrs) = toast(env, columns, row)?;
+    let value = |a: MeasuredAttr| StoredValue {
+        size: a.external.map_or(a.size, |(bytes, _)| bytes),
+        external: a.external.map(|(_, before)| before),
+        compressed: a.compressed,
+    };
+    Ok((size, attrs.into_iter().map(|a| a.map(value)).collect()))
+}
+
+/// The columns whose values may leave the row, for a row that is too long to be stored as it is, the
+/// widest value first: the order in which they are considered.
+pub fn movable_columns(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<Vec<usize>> {
+    let attrs = measure(env, columns, row)?;
+    if header_size(row) + data_size(&attrs) <= TOAST_THRESHOLD {
+        return Ok(Vec::new());
+    }
+    let movable = |a: &MeasuredAttr| a.shape.len == -1 && a.shape.storage != b'p' && a.size > max_align(TOAST_POINTER);
+    let mut found: Vec<(usize, usize)> =
+        attrs.iter().enumerate().filter_map(|(i, a)| a.as_ref().filter(|a| movable(a)).map(|a| (a.size, i))).collect();
+    found.sort_by_key(|(size, i)| (std::cmp::Reverse(*size), *i));
+    Ok(found.into_iter().map(|(_, i)| i).collect())
+}
+
+/// The size of the heap tuple of `row`, and what became of its values.
+fn toast(
+    env: &dyn TypeEnv,
+    columns: &[impl Copy + Into<StoredColumn>],
+    row: &[Datum],
+) -> Result<(usize, Vec<Option<MeasuredAttr>>)> {
     let mut attrs = measure(env, columns, row)?;
-    let chunks = toast_attrs(&mut attrs, row);
-    Ok((header_size(row) + data_size(&attrs), chunks))
-}
-
-/// `pg_column_size` of a stored column: what the value takes once TOAST has compressed it or moved it
-/// out of line. Judged as the only column of its row, since the caller has no other.
-pub fn stored_column_size(env: &dyn TypeEnv, column: StoredColumn, value: &Datum) -> Result<usize> {
-    let row = std::slice::from_ref(value);
-    let mut attrs = measure(env, &[column], row)?;
-    toast_attrs(&mut attrs, row);
-    Ok(attrs.first().copied().flatten().map_or(0, |a| a.external.unwrap_or(a.size)))
-}
-
-/// `heap_toast_insert_or_update` over measured attributes; returns the TOAST chunks written.
-fn toast_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum]) -> u64 {
-    let mut chunks = 0;
     let header = header_size(row);
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression
         // is tried only after EXTENDED/EXTERNAL storage has done what it can.
-        chunks += compress_attrs(attrs, row, header, main);
-        while header + data_size(attrs) > target {
+        compress_attrs(env, &mut attrs, row, header, main)?;
+        while header + data_size(&attrs) > target {
+            let moved = moved_out(&attrs);
             let widest = attrs
                 .iter_mut()
                 .flatten()
@@ -518,12 +505,12 @@ fn toast_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum]) -> u64 {
                 })
                 .max_by_key(|a| a.size);
             match widest {
-                Some(a) => chunks += a.move_out(),
+                Some(a) => a.move_out(moved),
                 None => break,
             }
         }
     }
-    chunks
+    Ok((header + data_size(&attrs), attrs))
 }
 
 /// Assigns heap positions to rows inserted one after the other (`RelationPutHeapTuple` with the free

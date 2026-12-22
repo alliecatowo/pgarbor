@@ -368,7 +368,7 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         sql_extract: false,
         sql_normalize: false,
         input_collation: 0,
-        packed_arg: None,
+        packed_arg: false,
     };
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(proc.ret)))
 }
