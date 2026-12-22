@@ -208,7 +208,8 @@ pub fn default_opclass_of(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oi
     if let Some(c) = user().find(|c| c.input_type == t) {
         return Some(c.oid);
     }
-    builtin_default(env, t, am).or_else(|| {
+    let declared = |intype| user().find(|c| c.input_type == intype).map(|c| c.oid);
+    default_by_kind(env, t, |intype| builtin_default_for(am, intype).or_else(|| declared(intype))).or_else(|| {
         let mut fits = user().filter(|c| is_binary_coercible(env, t, c.input_type).unwrap_or(false));
         // Several candidates and none of them exact: PostgreSQL picks none.
         let first = fits.next()?;
@@ -216,16 +217,25 @@ pub fn default_opclass_of(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oi
     })
 }
 
+/// The class whose functions compare and hash `type_oid` outside the indexes: the builtin default, or
+/// the declared one of a type that has no builtin class.
+pub fn type_opclass(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
+    builtin_default(env, type_oid, am).or_else(|| default_opclass_of(env, type_oid, am))
+}
+
 /// [`default_opclass_of`] among the builtin classes: the order that code outside the indexes knows.
+/// A user class never counts, however it is declared, because its functions may order differently.
 pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
+    default_by_kind(env, type_oid, |intype| builtin_default_for(am, intype))
+}
+
+fn builtin_default_for(am: Oid, intype: Oid) -> Option<Oid> {
+    builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype).map(|r| r.oid)
+}
+
+/// The class `find` has for `type_oid`, for the type it is binary-coercible to, or for its kind.
+fn default_by_kind(env: &CatalogEnv, type_oid: Oid, find: impl Fn(Oid) -> Option<Oid>) -> Option<Oid> {
     let t = pgarbor_types::registry::base_type(env, type_oid);
-    let find = |intype: Oid| {
-        let builtin = builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype);
-        builtin.map(|r| r.oid).or_else(|| {
-            let mut user = env.snapshot().user_opclasses();
-            user.find(|c| c.method == am && c.is_default && c.input_type == intype).map(|c| c.oid)
-        })
-    };
     if let Some(o) = find(t) {
         return Some(o);
     }
@@ -234,7 +244,7 @@ pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> 
         650 => Some(869), // cidr -> inet
         _ => None,
     };
-    if let Some(o) = coerced.and_then(find) {
+    if let Some(o) = coerced.and_then(&find) {
         return Some(o);
     }
     let info = env.type_info(t)?;

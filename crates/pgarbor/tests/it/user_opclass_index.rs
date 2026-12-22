@@ -204,3 +204,30 @@ fn a_comparison_function_of_the_user_is_refused_under_an_icu_collation() {
     run(&mut s, "CREATE INDEX t_s ON t (s COLLATE \"C\" my_text_ops); SET enable_seqscan = off");
     assert_eq!(column(&mut s, "SELECT s FROM t ORDER BY s COLLATE \"C\""), "B a b");
 }
+
+/// A default class of an enum is not the builtin enum order under another name: the index is ordered by
+/// its comparison function. Results from PostgreSQL 18.6.
+#[test]
+fn a_default_enum_class_orders_the_index_with_its_own_function() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "
+        CREATE TYPE mood AS ENUM ('a', 'b', 'c');
+        CREATE FUNCTION rcmp(mood, mood) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_cmp($2, $1)';
+        CREATE FUNCTION rlt(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_gt($1, $2)';
+        CREATE FUNCTION req(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_eq($1, $2)';
+        CREATE FUNCTION rgt(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_lt($1, $2)';
+        CREATE OPERATOR <<< (leftarg = mood, rightarg = mood, procedure = rlt, commutator = >>>);
+        CREATE OPERATOR === (leftarg = mood, rightarg = mood, procedure = req, commutator = ===);
+        CREATE OPERATOR >>> (leftarg = mood, rightarg = mood, procedure = rgt, commutator = <<<);
+        CREATE OPERATOR CLASS rmood DEFAULT FOR TYPE mood USING btree AS
+            OPERATOR 1 <<<, OPERATOR 3 ===, OPERATOR 5 >>>, FUNCTION 1 rcmp(mood, mood);
+        CREATE TABLE t (m mood);
+        INSERT INTO t VALUES ('b'), ('c'), ('a');
+        CREATE INDEX t_m ON t (m);
+        SET enable_seqscan = off; SET enable_bitmapscan = off");
+    assert_eq!(column(&mut s, "SELECT m::text AS s FROM t ORDER BY m USING <<<"), "c b a");
+    assert_eq!(column(&mut s, "SELECT m::text FROM t WHERE m >>> 'c'"), "b a");
+    // Range values compare in enum order, which this class does not have.
+    assert_eq!(failure(&mut s, "CREATE TYPE mood_range AS RANGE (subtype = mood)").0, "0A000");
+}
