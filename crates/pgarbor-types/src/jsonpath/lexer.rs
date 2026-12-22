@@ -25,7 +25,7 @@ pub(super) fn syntax(msg: impl Into<String>) -> PgError {
     PgError::new(SqlState::SYNTAX_ERROR, msg)
 }
 
-fn near(msg: &str, text: &str) -> PgError {
+pub(super) fn near(msg: &str, text: &str) -> PgError {
     if text.is_empty() {
         syntax(format!("{msg} at end of jsonpath input"))
     } else {
@@ -308,12 +308,13 @@ pub(super) fn lex(src: &str) -> Result<Vec<Lexed>> {
             Tok::Word(name)
         };
         // PG's scanner ends a word on the blank run after it and a string on its closing quote;
-        // that last match is what "at or near" shows.
+        // that last match is what "at or near" shows. A word ended by anything else leaves no match,
+        // which reads "at end of jsonpath input".
         let text = match &tok {
             Tok::Word(_) => {
                 let rest = c.src.get(c.pos..).unwrap_or_default();
                 let blanks = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
-                rest.get(..blanks).filter(|b| !b.is_empty()).unwrap_or(c.since(start))
+                rest.get(..blanks).unwrap_or_default()
             }
             Tok::Str(_) => "\"",
             _ => c.since(start),

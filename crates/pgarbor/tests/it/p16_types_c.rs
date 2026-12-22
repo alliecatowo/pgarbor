@@ -101,3 +101,22 @@ fn a_third_numeric_modifier_is_an_invalid_modifier() {
         ("CREATE TABLE t(a decimal(4, -2, 1))", "22023 invalid NUMERIC type modifier"),
     ]);
 }
+
+#[test]
+fn input_errors_name_what_postgresql_names() {
+    check(&[
+        ("SELECT ' 1e400  '::float8", "22003 \"1e400\" is out of range for type double precision"),
+        ("SELECT '([1,5)'::int4range", "22P02 invalid input syntax for type integer: \"[1\""),
+        ("SELECT 'pu\"\"x'::regclass", "42P01 relation \"pu\"\"x\" does not exist"),
+    ]);
+}
+
+#[test]
+fn jsonpath_words_and_regoperator_arguments() {
+    check(&[
+        ("SELECT 'x'::jsonpath", "42601 syntax error at end of jsonpath input"),
+        ("SELECT 'x '::jsonpath", "42601 syntax error at or near \" \" of jsonpath input"),
+        ("SELECT '+(x)'::regoperator", "42704 type \"x\" does not exist"),
+        ("SELECT '+()'::regoperator", "54023 too many arguments"),
+    ]);
+}
