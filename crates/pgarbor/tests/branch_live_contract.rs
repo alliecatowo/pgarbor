@@ -141,3 +141,46 @@ fn connection_limits_count_only_sessions_of_the_same_branch() {
     );
     login(&db, "limited", "app").expect("another branch has its own count");
 }
+
+#[test]
+fn snapshot_of_an_open_database_holds_the_visible_value_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.pga");
+    let db = Database::create(&path, OpenOptions::default()).unwrap();
+    advanced(&db);
+    db.create_snapshot("main", "at3").unwrap();
+    db.close().unwrap();
+    drop(db);
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    db.create_branch_from_snapshot("copy", "main", "at3").unwrap();
+    assert_eq!(next(&mut session(&db, "copy")), 4);
+}
+
+#[test]
+fn snapshots_taken_beside_a_running_session_neither_skip_nor_repeat() {
+    let db = Database::in_memory().unwrap();
+    advanced(&db);
+    std::thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            let mut main = session(&db, "main");
+            for want in 4..=60 {
+                assert_eq!(next(&mut main), want);
+            }
+        });
+        for i in 0..20 {
+            db.create_snapshot("main", &format!("s{i}")).unwrap();
+        }
+        caller.join().unwrap();
+    });
+}
+
+#[test]
+fn notifications_keep_working_after_a_branch_rename() {
+    let db = Database::in_memory().unwrap();
+    db.create_branch("feature", "main").unwrap();
+    let mut listener = session(&db, "feature");
+    execute(&mut listener, "LISTEN ch");
+    db.rename_branch("feature", "renamed").unwrap();
+    execute(&mut session(&db, "renamed"), "NOTIFY ch");
+    assert_eq!(listener.take_notifications().len(), 1);
+}

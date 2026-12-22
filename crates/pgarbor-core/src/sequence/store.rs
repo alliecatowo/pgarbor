@@ -19,8 +19,8 @@
 //!    `state::advance(..)`; if `persist` is Some → MINI-COMMIT before returning the value:
 //!    `w = container.begin_write()`; read the branch record (`directory::load_record`) — deleted →
 //!    `branch_deleted`; `new_root = w.apply(rec.database_root(db), {seq_key → persist.encode()})`;
-//!    `ops::advance_head(.., rec.generation, db, new_root)` (the generation of the CURRENT record:
-//!    sequence writes are valid on whatever the head is); `w.commit()`. Commit failure → error,
+//!    `ops::advance_head(.., rec.generation, db, new_root)` (refused with 55000 when the record's
+//!    generation is no longer the transaction's: the branch was reset meanwhile); `w.commit()`. Commit failure → error,
 //!    in-memory state unchanged (no value handed out).
 //! 5. Update the entry, push extras into the session CACHE range, record currval/lastval.
 //!
@@ -197,14 +197,24 @@ fn overlay_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
     }
 }
 
-/// Durably write the given sequence states in one storage commit onto the CURRENT head of
-/// `branch` (whatever its generation is). Caller holds the `entries` lock.
-fn mini_commit(engine: &Engine, branch: &BranchId, db: Oid, writes: &[(RelId, SequenceState)]) -> Result<CommitSeq> {
+/// Durably write the given sequence states in one storage commit onto the head of `branch`,
+/// provided it was not reset since the transaction began (`generation`). Caller holds the
+/// `entries` lock.
+fn mini_commit(
+    engine: &Engine,
+    branch: &BranchId,
+    generation: u64,
+    db: Oid,
+    writes: &[(RelId, SequenceState)],
+) -> Result<CommitSeq> {
     let mut w = engine.container().begin_write()?;
     let dir = w.directory_root();
     let rec = directory::load_record(&w.tree(dir), branch)?.ok_or_else(|| branch_error::branch_id_not_found(branch))?;
     if rec.state != BranchState::Active {
         return Err(branch_error::branch_deleted(&rec.name, &rec.id));
+    }
+    if rec.generation != generation {
+        return Err(core_error::branch_changed_under_transaction(&rec.name));
     }
     let root = rec.database_root(db).ok_or_else(|| core_error::database_not_in_branch(db, &rec.name))?;
     let mut batch = WriteBatch::new();
@@ -305,7 +315,7 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
         let adv = state::advance(&cur, params, force_log)?;
         if let Some(p) = adv.persist {
             // Durable before the value is handed out; on failure nothing changes in memory.
-            mini_commit(&engine, &ckey.branch, ckey.database, &[(relid, p)])?;
+            mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, p)])?;
         }
         entries.insert(ckey, SeqEntry { state: adv.state });
         adv
@@ -331,7 +341,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         if !entries.contains_key(&ckey) {
             load_from_head(&engine, &ckey.branch, ckey.database, relid)?;
         }
-        mini_commit(&engine, &ckey.branch, ckey.database, &[(relid, new_state)])?;
+        mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, new_state)])?;
         entries.insert(ckey, SeqEntry { state: new_state });
     }
 
