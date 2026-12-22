@@ -295,6 +295,13 @@ impl VirtualRelation for PgDbRoleSetting {
                 .set("setconfig", d::text_array(&r.config));
             rows.push(b.finish()?);
         }
+        for s in snap.role_settings() {
+            let mut b = RowBuilder::new(schema);
+            b.set("setdatabase", d::oid(s.database))
+                .set("setrole", d::oid(s.role))
+                .set("setconfig", d::text_array(&s.config));
+            rows.push(b.finish()?);
+        }
         Ok(rows)
     }
 }

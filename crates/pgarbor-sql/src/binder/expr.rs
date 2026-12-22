@@ -54,6 +54,7 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::catalog_data::ProcKind;
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, UnaryOperator};
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -96,7 +97,7 @@ fn frame_bytes(e: &Expr) -> u32 {
 }
 
 /// Unquoted reserved keywords (PG `c_expr` cannot start with them): a bare one is a syntax error at
-/// the keyword, not a column reference (`SELECT DEFAULT` -> 42601 `syntax error at or near "DEFAULT"`).
+/// the keyword, not a column reference (DEFAULT alone has its own message, below).
 const RESERVED_BARE_WORDS: &[&str] = &[
     "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast", "check",
     "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role", "current_time",
@@ -136,6 +137,10 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 }
             }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
+                // gram.y makes DEFAULT an `a_expr`; parse analysis rejects it outside VALUES/SET.
+                if id.value.eq_ignore_ascii_case("default") {
+                    return Err(diag::syntax("DEFAULT is not allowed in this context", p));
+                }
                 return Err(diag::syntax_error_near(&id.value, p));
             }
             bind_column_ref(b, std::slice::from_ref(id), p, ec)
@@ -210,13 +215,23 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
+                // gram.y: `x LIKE ANY (..)` is `x ~~ ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
+                // gram.y: `x ILIKE ANY (..)` is `x ~~* ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
@@ -232,10 +247,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             None => match custom_prefix_operator(b.src, op, expr) {
                 // A user prefix operator spelled by several tokens (`parser::spell_operator_runs`).
                 Some((name, op_pos)) => expr_ops::bind_named_prefix_op(b, &name, expr, op_pos, ec),
-                None => {
-                    let op_pos = unary_op_pos(b.src, expr);
-                    expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
-                }
+                None => match sign_below_exponent(*op, expr) {
+                    Some(rotated) => bind_expr(b, &rotated, ec),
+                    None => {
+                        let op_pos = unary_op_pos(b.src, expr);
+                        expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
+                    }
+                },
             },
         },
         Expr::AtTimeZone { timestamp, time_zone } => expr_ops::bind_at_time_zone(b, timestamp, time_zone, ec),
@@ -360,7 +378,23 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             pos,
         )),
     };
+    let resolved = match resolved {
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN && matches!(names.len(), 2 | 3) => {
+            attribute_as_function(b, &names, ec).ok_or(e)
+        }
+        other => other,
+    };
     resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// PG `ParseFuncOrColumn` on a missing column: `rel.f` is `f(rel.*)` when such a function exists
+/// (a computed field). `None` when it does not resolve, so the caller reports the missing column.
+fn attribute_as_function(b: &mut Binder, names: &[String], ec: ExprCtx) -> Option<BoundExpr> {
+    let quote = |s: &String| format!("\"{}\"", s.replace('"', "\"\""));
+    let (name, qualifier) = names.split_last()?;
+    let row = qualifier.iter().map(quote).collect::<Vec<_>>().join(".");
+    let call = crate::parser::parse_expr_text(&format!("{}({row}.*)", quote(name))).ok()?;
+    bind_arg(b, &call, ec).ok().map(|arg| arg.expr)
 }
 
 /// A system column reference in a CHECK constraint or a generation expression is rejected by PG
@@ -410,6 +444,21 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
     }
 }
 
+/// A sign binds tighter than `^` in PostgreSQL (`-2 ^ 2` is 4), but sqlparser reads `-(2 ^ 2)`.
+/// Move the sign down to the leftmost operand of the `^` chain; written parentheses stay a
+/// `Nested` node and are left alone.
+fn sign_below_exponent(op: UnaryOperator, operand: &Expr) -> Option<Expr> {
+    if !matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) {
+        return None;
+    }
+    let Expr::BinaryOp { left, op: BinaryOperator::PGExp, right } = operand else {
+        return None;
+    };
+    let signed = sign_below_exponent(op, left)
+        .unwrap_or_else(|| Expr::UnaryOp { op, expr: left.clone() });
+    Some(Expr::BinaryOp { left: Box::new(signed), op: BinaryOperator::PGExp, right: right.clone() })
+}
+
 /// `CAST(e AS t)` / `e::t` (module docs). The operand is bound first (as PG `transformTypeCast`
 /// does), then the type is resolved, then the explicit coercion is applied.
 pub fn bind_cast(
@@ -446,7 +495,19 @@ pub fn bind_cast(
             }
         }
     }
-    let operand_expr = bind_expr(b, operand, ec)?;
+    // A row constructor cast to a composite type keeps its unknown literals unknown, so each is read
+    // as its field's type.
+    let operand_expr = match expr_misc::row_literal_elems(operand) {
+        Some(fields) => {
+            let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
+            if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
+                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+            } else {
+                bind_expr(b, operand, ec)?
+            }
+        }
+        None => bind_expr(b, operand, ec)?,
+    };
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
     let separator = cast_separator_after(b.src, operand);
     let type_pos = separator.map(|i| cast_target_position(b.src, i)).or(pos);
@@ -679,11 +740,54 @@ fn in_keyword_pos(src: &SourceMap, left: &Expr, negated: bool) -> Option<u32> {
     None
 }
 
+/// Byte offset where `operand` starts in the source, including its own prefix operators and opening
+/// parentheses: sqlparser's spans of `UnaryOp` and `Nested` cover only the expression inside.
+fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
+    use sqlparser::ast::UnaryOperator as U;
+    let bytes = src.text().as_bytes();
+    let (inner, parens) = match operand {
+        Expr::Nested(inner) => (inner, true),
+        Expr::UnaryOp { op, expr } if !matches!(op, U::Not) => (expr, false),
+        _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),
+    };
+    let mut i = operand_start(src, inner)?;
+    while i > 0 && is_blank(bytes[i - 1]) {
+        i -= 1;
+    }
+    if parens {
+        return Some(if i > 0 && bytes[i - 1] == b'(' { i - 1 } else { i });
+    }
+    let end = i;
+    while i > 0 && "+-*/<>=~!@#%^&|`?".contains(bytes[i - 1] as char) {
+        i -= 1;
+    }
+    Some(i + last_operator_piece(src.text().get(i..end)?))
+}
+
+/// Byte offset, within a run of operator characters, of the last operator PG's scan.l lexes from it
+/// (trailing `+`/`-` are trimmed from multi-character operators without any of `~!@#^&|`?%`).
+fn last_operator_piece(run: &str) -> usize {
+    let mut start = 0usize;
+    let mut last = 0usize;
+    while start < run.len() {
+        let rest = &run[start..];
+        let mut len = rest.len();
+        if len > 1 && !rest.chars().any(|c| "~!@#^&|`?%".contains(c)) {
+            while len > 1 && (rest.as_bytes()[len - 1] == b'+' || rest.as_bytes()[len - 1] == b'-') {
+                len -= 1;
+            }
+        }
+        last = start;
+        start += len;
+    }
+    last
+}
+
 /// Position of a prefix operator token: the run of non-blank text that ends just before the
 /// operand (skipping blanks and opening parentheses).
 fn unary_op_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
     let bytes = src.text().as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
         i -= 1;
     }
@@ -705,7 +809,7 @@ fn unary_op_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
 fn qualified_prefix_operator(src: &SourceMap, operand: &Expr) -> Option<(String, Option<u32>)> {
     let text = src.text();
     let bytes = text.as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && is_blank(bytes[i - 1]) {
         i -= 1;
     }
@@ -751,7 +855,7 @@ fn custom_prefix_operator(src: &SourceMap, op: &sqlparser::ast::UnaryOperator, o
     }
     let text = src.text();
     let bytes = text.as_bytes();
-    let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
+    let mut i = operand_start(src, operand)?;
     while i > 0 && is_blank(bytes[i - 1]) {
         i -= 1;
     }
@@ -763,29 +867,16 @@ fn custom_prefix_operator(src: &SourceMap, op: &sqlparser::ast::UnaryOperator, o
     if run.is_empty() || run.contains("*/") || run.contains("--") {
         return None;
     }
-    // PG scan.l splits the run into operators (trailing `+`/`-` trimmed from multi-character
-    // operators without any of `~!@#^&|`?%`); the last one applies to the operand.
-    let mut start = 0usize;
-    let mut last = (0usize, run.len());
-    while start < run.len() {
-        let rest = &run[start..];
-        let mut len = rest.len();
-        if len > 1 && !rest.chars().any(|c| "~!@#^&|`?%".contains(c)) {
-            while len > 1 && (rest.as_bytes()[len - 1] == b'+' || rest.as_bytes()[len - 1] == b'-') {
-                len -= 1;
-            }
-        }
-        last = (start, start + len);
-        start += len;
-    }
-    let name = &run[last.0..last.1];
+    // The last operator lexed from the run applies to the operand.
+    let last = last_operator_piece(run);
+    let name = &run[last..];
     if name.len() < 2 && matches!(name, "-" | "+" | "~" | "@" | "#" | "!") {
         return None;
     }
     if matches!(name, "|/" | "||/" | "!!" | "@-@" | "?-" | "?|") {
         return None;
     }
-    Some((name.to_string(), Some(src.pos_of_byte(i + last.0))))
+    Some((name.to_string(), Some(src.pos_of_byte(i + last))))
 }
 
 /// Position of the `COLLATE` keyword of `operand COLLATE name`: the first token after the operand's

@@ -165,6 +165,7 @@ impl Session {
                     result: StatementResult::Empty,
                     notices: self.take_notices(),
                     param_status: self.guc.take_reported_changes(),
+                    result_formats: Vec::new(),
                 };
                 if let Err(error) = check_output(self, &output) {
                     self.fail_query(&mut out, StepFailure { error, notices: output.notices });

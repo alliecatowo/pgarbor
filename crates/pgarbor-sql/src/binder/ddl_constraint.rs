@@ -46,7 +46,7 @@ use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind, IndexKeySpe
 use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod};
 use pgarbor_catalog::StoredExpr;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use sqlparser::ast::{
+use sqlparser::ast::{ConstraintUsingIndex,
     ColumnOption, ConstraintCharacteristics, ExcludeConstraint, ExcludeConstraintOperator, ConstraintReferenceMatchKind, DeferrableInitial, Expr,
     ForeignKeyConstraint, Ident, IndexColumn, NullsDistinctOption, OrderBySort, ReferentialAction, TableConstraint,
 };
@@ -98,14 +98,8 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
             let name = opt_name(b, c.name.as_ref());
             check_spec(b, name, &c.expr, c.no_inherit, c.enforced, tctx)
         }
-        TableConstraint::PrimaryKeyUsingIndex(_) => Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "PRIMARY KEY USING INDEX is not supported by PGArbor yet",
-        )),
-        TableConstraint::UniqueUsingIndex(_) => Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "UNIQUE USING INDEX is not supported by PGArbor yet",
-        )),
+        TableConstraint::PrimaryKeyUsingIndex(c) => using_index_spec(b, c, true),
+        TableConstraint::UniqueUsingIndex(c) => using_index_spec(b, c, false),
         TableConstraint::Exclude(x) => exclusion_spec(b, x, tctx),
         TableConstraint::Index(c) => {
             let token = if c.display_as_key { "KEY" } else { "INDEX" };
@@ -116,6 +110,17 @@ pub fn bind_table_constraint(b: &mut Binder, tc: &TableConstraint, tctx: &Constr
             Err(diag::syntax_error_near(token, None))
         }
     }
+}
+
+fn using_index_spec(b: &mut Binder, c: &ConstraintUsingIndex, primary: bool) -> Result<ConstraintSpec> {
+    let name = opt_name(b, c.name.as_ref());
+    let index = b.ident(&c.index_name);
+    let (deferrable, initially_deferred) = key_deferrability(c.characteristics.as_ref())?;
+    let mut spec = ConstraintSpec::new(ConstraintSpecKind::UsingIndex { index, primary });
+    spec.name = name;
+    spec.deferrable = deferrable;
+    spec.initially_deferred = initially_deferred;
+    Ok(spec)
 }
 
 fn exclusion_spec(b: &mut Binder, x: &ExcludeConstraint, tctx: &ConstraintTableCtx) -> Result<ConstraintSpec> {

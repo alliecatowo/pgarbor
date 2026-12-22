@@ -7,9 +7,9 @@
 //! 2. the result:
 //!    * `Empty` -> `EmptyQueryResponse`;
 //!    * `Command{tag}` -> `CommandComplete{tag}`;
-//!    * `Rows{columns, rows, tag}` -> `RowDescription` (all columns format 0 = text; simple Query
-//!      always returns text), one `DataRow` per row, `CommandComplete{tag}`. Every row is encoded with
-//!      `Session::encode_row(columns, &[], row)` BEFORE the RowDescription is queued; if encoding fails
+//!    * `Rows{columns, rows, tag}` -> `RowDescription` (formats from `out.result_formats`: text unless
+//!      a BINARY cursor's FETCH set them), one `DataRow` per row, `CommandComplete{tag}`. Every row is
+//!      encoded with `Session::encode_row(columns, &out.result_formats, row)` BEFORE the RowDescription is queued; if encoding fails
 //!      the function returns that `PgError` having queued nothing for this result (the caller reports it
 //!      as the statement's error);
 //! 3. `param_status` is NOT written here: it is handed to the [`ParamReporter`], which emits
@@ -66,16 +66,20 @@ pub fn send_statement_output(
 ) -> WireResult<()> {
     send_notices(io, &out.notices)?;
 
-    let encoded_rows = prepare_statement_rows(session, &out.result).map_err(WireError::Pg)?;
+    let encoded_rows = prepare_statement_rows(session, out).map_err(WireError::Pg)?;
     send_prepared_result(io, reporter, out, encoded_rows)
 }
 
 pub type EncodedRows = Vec<Vec<Option<Vec<u8>>>>;
 
-/// Convert rows before the statement commits. No protocol messages are sent at this point.
-pub fn prepare_statement_rows(session: &Session, result: &StatementResult) -> pgarbor::Result<EncodedRows> {
-    match result {
-        StatementResult::Rows { columns, rows, .. } => rows.iter().map(|row| session.encode_row(columns, &[], row)).collect(),
+/// Convert the rows of a result before the statement commits. No protocol messages are sent at this point:
+/// a failed conversion leaves no RowDescription or partial set of DataRows on the wire (printtup.c sends
+/// each tuple only after its output functions have completed).
+pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarbor::Result<EncodedRows> {
+    match &out.result {
+        StatementResult::Rows { columns, rows, .. } => {
+            rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -93,7 +97,7 @@ fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &Sta
             io.send(&Backend::CommandComplete { tag: tag.clone() })?
         }
         StatementResult::Rows { columns, tag, .. } => {
-            io.send(&Backend::RowDescription(row_fields(columns, &[])))?;
+            io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
             for row in encoded_rows {
                 io.send(&Backend::DataRow(row))?;
             }

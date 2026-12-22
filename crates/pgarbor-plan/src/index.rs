@@ -1007,6 +1007,7 @@ mod tests {
                 options: Vec::new(),
                 if_not_exists: false,
                 concurrently: false,
+                only: false,
             };
             let (_r, next) = testing::run(&mut kv, &env, |t| t.create_index(&ispec).map(|_| ()))?;
             env = next;

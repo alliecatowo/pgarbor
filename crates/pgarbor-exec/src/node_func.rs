@@ -29,7 +29,7 @@ use pgarbor_types::{Datum, TypeEnv};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
-use crate::eval_srf::{contains_srf, expand_record, open_srf, SrfIter};
+use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
 use crate::runtime::{Executor, Row, RowSource};
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
@@ -53,7 +53,10 @@ impl FunctionScanOp {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
         for item in &self.funcs {
             let it: SrfIter = match &item.expr.kind {
-                ExprKind::FuncCall(call) => open_srf(ex, call, item.expr.ty, &[])?,
+                ExprKind::FuncCall(call) => {
+                    let desc = (item.expr.ty.oid == pgarbor_types::oids::RECORD).then_some(item.columns.as_slice());
+                    open_srf_desc(ex, call, item.expr.ty, &[], desc)?
+                }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))

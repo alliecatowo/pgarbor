@@ -11,17 +11,22 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use pgarbor::Database;
+use pgarbor_common::BranchId;
 use pgarbor_wire::ServerConfig;
 
 use crate::ctx::CliError;
+#[cfg(unix)]
+use crate::paths::BoundBranch;
 
 /// Everything the control server needs to start on-demand listeners that match the primary.
 // CONTRACT
 #[derive(Clone, Debug)]
 pub struct ControlConfig {
     pub db_path: PathBuf,
-    /// Branch served by the primary listener.
+    /// Name of the branch served by the primary listener, when it started.
     pub primary_branch: String,
+    /// Identity of that branch.
+    pub primary_branch_id: BranchId,
     pub primary_host: String,
     pub primary_port: u16,
     /// Template for on-demand listeners (auth policy, limits, default GUCs); `branch`/`listen` are
@@ -50,12 +55,14 @@ struct UnixState {
     stopped: std::sync::atomic::AtomicBool,
     db: Database,
     cfg: ControlConfig,
-    entries: std::sync::Mutex<std::collections::HashMap<String, OnDemand>>,
+    entries: std::sync::Mutex<std::collections::HashMap<BranchId, OnDemand>>,
     workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 #[cfg(unix)]
 struct OnDemand {
+    /// The branch's name when the listener started.
+    branch: String,
     server: pgarbor_wire::Server,
     leases: usize,
     host: String,
@@ -72,6 +79,12 @@ struct Request {
     /// Branch identity from a handle (`listen`).
     #[serde(default)]
     branch_id: Option<String>,
+    /// Name the handle remembers, for the error when that branch is gone (`listen`).
+    #[serde(default)]
+    branch_hint: Option<String>,
+    /// Database that identity belongs to (`listen`).
+    #[serde(default)]
+    db_uuid: Option<String>,
     /// Payload of the `branch` op.
     #[serde(default)]
     request: Option<crate::branch_ops::Forwarded>,
@@ -103,17 +116,47 @@ fn named(mut response: serde_json::Value, branch: &str) -> serde_json::Value {
 
 /// The active branch a `listen` request asks for, chosen as an owning command would choose it.
 #[cfg(unix)]
-fn resolve_listen_branch(db: &Database, name: Option<&str>, id: Option<&str>) -> Result<String, CliError> {
-    if name == Some("") {
+fn resolve_listen_branch(db: &Database, req: &Request) -> Result<BoundBranch, CliError> {
+    if let Some(uuid) = &req.db_uuid {
+        crate::paths::check_handle_database(uuid, &db.engine().container().db_uuid().to_hyphenated())?;
+    }
+    if req.branch.as_deref() == Some("") {
         return Err(CliError::not_found("branch \"\" does not exist"));
     }
+    let name = req.branch.as_deref();
+    let id = req.branch_id.as_deref();
     let branches = db.list_branches(false)?;
-    let hint = name.or(id).unwrap_or_default();
+    let hint = req.branch_hint.as_deref().or(id).unwrap_or_default();
     let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
-    if !branches.iter().any(|b| b.name == branch) {
-        return Err(CliError::not_found(format!("branch \"{branch}\" does not exist")));
+    crate::paths::find_active(&branches, &branch)
+}
+
+/// The running listeners, primary first, each with its branch's current name.
+#[cfg(unix)]
+fn listener_records(state: &UnixState) -> Vec<crate::reports::ListenerInfo> {
+    let branches = state.db.list_branches(false).unwrap_or_default();
+    let record = |id: &BranchId, started_as: &str, host: &str, port: u16| {
+        let id = id.to_hyphenated();
+        let current = branches.iter().find(|b| b.id == id).map_or(started_as, |b| b.name.as_str());
+        crate::reports::ListenerInfo {
+            branch: current.to_owned(),
+            branch_id: Some(id),
+            host: host.to_owned(),
+            port,
+            socket_dir: None,
+            on_demand: true,
+        }
+    };
+    let cfg = &state.cfg;
+    let mut out = vec![crate::reports::ListenerInfo {
+        socket_dir: primary_socket_dir(cfg),
+        on_demand: false,
+        ..record(&cfg.primary_branch_id, &cfg.primary_branch, &cfg.primary_host, cfg.primary_port)
+    }];
+    if let Ok(entries) = state.entries.lock() {
+        out.extend(entries.iter().map(|(id, e)| record(id, &e.branch, &e.host, e.port)));
     }
-    Ok(branch)
+    out
 }
 
 #[cfg(unix)]
@@ -274,23 +317,7 @@ impl ControlServer {
     pub fn listeners(&self) -> Vec<crate::reports::ListenerInfo> {
         #[cfg(unix)]
         {
-            let mut out = vec![crate::reports::ListenerInfo {
-                branch: self.state.cfg.primary_branch.clone(),
-                host: self.state.cfg.primary_host.clone(),
-                port: self.state.cfg.primary_port,
-                socket_dir: primary_socket_dir(&self.state.cfg),
-                on_demand: false,
-            }];
-            if let Ok(entries) = self.state.entries.lock() {
-                out.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo {
-                    branch: branch.clone(),
-                    host: e.host.clone(),
-                    port: e.port,
-                    socket_dir: None,
-                    on_demand: true,
-                }));
-            }
-            out
+            listener_records(&self.state)
         }
         #[cfg(not(unix))]
         { Vec::new() }
@@ -305,23 +332,7 @@ impl Drop for ControlServer {
 #[cfg(unix)]
 fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo>>, state: &UnixState) {
     if let Ok(mut record) = info.lock() {
-        let mut listeners = vec![crate::reports::ListenerInfo {
-            branch: state.cfg.primary_branch.clone(),
-            host: state.cfg.primary_host.clone(),
-            port: state.cfg.primary_port,
-            socket_dir: primary_socket_dir(&state.cfg),
-            on_demand: false,
-        }];
-        if let Ok(entries) = state.entries.lock() {
-            listeners.extend(entries.iter().map(|(branch, e)| crate::reports::ListenerInfo {
-                branch: branch.clone(),
-                host: e.host.clone(),
-                port: e.port,
-                socket_dir: None,
-                on_demand: true,
-            }));
-        }
-        record.listeners = listeners;
+        record.listeners = listener_records(state);
         let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
     }
 }
@@ -336,10 +347,12 @@ fn run_branch_op(
     let Ok(entries) = state.entries.lock() else {
         return error_response("control server unavailable", 1);
     };
-    // Listeners address their branch by name: renaming or deleting that name would leave a listener
-    // that could later serve a different branch.
+    // A branch in use by a listener keeps the name its clients were given, and stays.
     if let Some(name) = forwarded.op.removes_name() {
-        if name == state.cfg.primary_branch || entries.contains_key(name) {
+        let bound = state.db.list_branches(false).map_err(CliError::from)
+            .and_then(|branches| crate::paths::find_active(&branches, name));
+        // A name that does not resolve is reported by the command itself.
+        if bound.is_ok_and(|b| b.id == state.cfg.primary_branch_id || entries.contains_key(&b.id)) {
             return crate::branch_ops::reply(
                 Vec::new(),
                 Err(CliError::refused(format!("branch \"{name}\" has a listener in the serving process"))
@@ -418,7 +431,7 @@ fn serve_connection(
             return;
         }
     };
-    let mut lease_branch: Option<String> = None;
+    let mut lease_branch: Option<BoundBranch> = None;
     let response = match req.op.as_str() {
         "ping" => serde_json::json!({"ok":true,"pid":std::process::id()}),
         "status" => match info.lock() {
@@ -430,7 +443,7 @@ fn serve_connection(
             None => error_response("bad request", 1),
         },
         "listen" => {
-            // Held from the lookup on, so that the name cannot move to another branch (run_branch_op).
+            // Held from the lookup on, so that run_branch_op cannot take the branch away meanwhile.
             let mut entries = match state.entries.lock() {
                 Ok(v) => v,
                 Err(_) => {
@@ -439,28 +452,28 @@ fn serve_connection(
                     return;
                 }
             };
-            let requested = req.branch.as_deref();
-            let branch = match resolve_listen_branch(&state.db, requested, req.branch_id.as_deref()) {
-                Ok(branch) => branch,
+            let bound = match resolve_listen_branch(&state.db, &req) {
+                Ok(bound) => bound,
                 Err(e) => {
                     let _ = writeln!(stream, "{}", error_response(&e.message, e.exit.code()));
                     let _ = stream.flush();
                     return;
                 }
             };
-            if branch == state.cfg.primary_branch {
+            if bound.id == state.cfg.primary_branch_id {
                 let response = success_response(&state.cfg.primary_host, state.cfg.primary_port, false);
-                let _ = writeln!(stream, "{}", named(response, &branch));
+                let _ = writeln!(stream, "{}", named(response, &bound.name));
                 let _ = stream.flush();
                 return;
             }
-            if let Some(entry) = entries.get_mut(&branch) {
+            if let Some(entry) = entries.get_mut(&bound.id) {
                 entry.leases += 1;
-                lease_branch = Some(branch.clone());
+                lease_branch = Some(bound);
                 success_response(&entry.host, entry.port, true)
             } else {
                 let mut config = state.cfg.template.clone();
-                config.branch = branch.clone();
+                config.branch = bound.name.clone();
+                config.branch_id = Some(bound.id);
                 config.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: "127.0.0.1".into(), port: 0 }];
                 config.allow_nonloopback = false;
                 match pgarbor_wire::Server::start(state.db.clone(), config) {
@@ -468,8 +481,8 @@ fn serve_connection(
                         Some(addr) => {
                             let host = "127.0.0.1".to_string();
                             let port = addr.port();
-                            lease_branch = Some(branch.clone());
-                            entries.insert(branch.clone(), OnDemand { server, leases: 1, host: host.clone(), port });
+                            entries.insert(bound.id, OnDemand { branch: bound.name.clone(), server, leases: 1, host: host.clone(), port });
+                            lease_branch = Some(bound);
                             drop(entries);
                             rewrite_info(&info, &state);
                             success_response(&host, port, true)
@@ -493,7 +506,7 @@ fn serve_connection(
         && response.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true)
         && response.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
     let response = match &lease_branch {
-        Some(branch) => named(response, branch),
+        Some(bound) => named(response, &bound.name),
         None => response,
     };
     let _ = writeln!(stream, "{response}");
@@ -517,11 +530,11 @@ fn serve_connection(
             Err(_) => break,
         }
     }
-    if let (Some(branch), Ok(mut entries)) = (lease_branch, state.entries.lock()) {
-        let stop_server = if let Some(entry) = entries.get_mut(&branch) {
+    if let (Some(bound), Ok(mut entries)) = (lease_branch, state.entries.lock()) {
+        let stop_server = if let Some(entry) = entries.get_mut(&bound.id) {
             entry.leases = entry.leases.saturating_sub(1);
             if entry.leases == 0 {
-                entries.remove(&branch)
+                entries.remove(&bound.id)
             } else {
                 None
             }
@@ -555,8 +568,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::create(dir.path().join("test.pga"), pgarbor::OpenOptions::default())
             .expect("create database");
-        assert_eq!(resolve_listen_branch(&db, None, None).expect("default"), "main");
-        assert!(resolve_listen_branch(&db, Some(""), None).is_err());
+        let listen = |request: serde_json::Value| {
+            resolve_listen_branch(&db, &serde_json::from_value(request).expect("request")).map(|bound| bound.name)
+        };
+        assert_eq!(listen(serde_json::json!({"op":"listen"})).expect("default"), "main");
+        assert!(listen(serde_json::json!({"op":"listen","branch":""})).is_err());
     }
 
     #[test]
@@ -571,6 +587,7 @@ mod tests {
         let cfg_without = ControlConfig {
             db_path: PathBuf::from("test.pga"),
             primary_branch: "main".into(),
+            primary_branch_id: BranchId::default(),
             primary_host: "127.0.0.1".into(),
             primary_port: 5432,
             template: template.clone(),

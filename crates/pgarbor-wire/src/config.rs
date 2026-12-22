@@ -18,7 +18,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor::BranchRef;
+use pgarbor_common::{BranchId, PgError, Result, SqlState};
 
 use crate::consts::{DEFAULT_IDLE_POLL_MS, DEFAULT_MAX_FRAME_BYTES};
 use crate::transcript::TranscriptHandle;
@@ -85,6 +86,9 @@ pub enum TlsPolicy {
 pub struct ServerConfig {
     /// The branch every connection of this listener is bound to (RFC 001 section 7).
     pub branch: String,
+    /// Identity of that branch. When set, connections are bound by it and `branch` is only the name
+    /// it had: the listener stays on its branch when the branch is renamed and the name reused.
+    pub branch_id: Option<BranchId>,
     pub listen: Vec<ListenAddr>,
     pub auth: AuthPolicy,
     pub tls: TlsPolicy,
@@ -117,6 +121,7 @@ impl ServerConfig {
     pub fn loopback(branch: &str) -> ServerConfig {
         ServerConfig {
             branch: branch.to_string(),
+            branch_id: None,
             listen: vec![ListenAddr::Tcp { host: "127.0.0.1".to_string(), port: 0 }],
             auth: AuthPolicy::Auto,
             tls: TlsPolicy::Disabled,
@@ -130,6 +135,20 @@ impl ServerConfig {
             shutdown_grace: Duration::from_secs(5),
             allow_nonloopback: false,
             tcp_nodelay: true,
+        }
+    }
+
+    /// Bind connections to a branch identity (see `branch_id`).
+    pub fn with_branch_id(mut self, id: BranchId) -> ServerConfig {
+        self.branch_id = Some(id);
+        self
+    }
+
+    /// What connections are bound to: the identity when known, else the name.
+    pub fn branch_ref(&self) -> BranchRef {
+        match self.branch_id {
+            Some(id) => BranchRef::id(id),
+            None => BranchRef::name(self.branch.as_str()),
         }
     }
 

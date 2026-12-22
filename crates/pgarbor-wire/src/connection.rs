@@ -99,7 +99,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
     };
-    let mut session = match shared.db.connect(Some(&shared.config.branch), options.clone()) {
+    let mut session = match shared.db.session_on(&shared.config.branch_ref(), options.clone()) {
         Ok(session) => session,
         Err(error) => {
             send_fatal(&mut io, error);

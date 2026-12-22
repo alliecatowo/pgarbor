@@ -237,6 +237,28 @@ fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
 }
 
 #[test]
+fn a_star_in_a_values_row_expands_to_the_columns_of_the_row() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE t(a int, b text); CREATE TABLE audit(op text, a int, b text, rest int);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO audit VALUES (TG_OP, NEW.*);
+           INSERT INTO audit(op, a, b, rest) VALUES (TG_OP, NEW.*, 5), ('two', 0, 'x', DEFAULT);
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER k AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep();
+         INSERT INTO t VALUES (1, 'one')",
+    );
+    assert_eq!(
+        texts(&mut s, "SELECT concat_ws(',', op, a, b, rest) FROM audit ORDER BY rest NULLS LAST, op"),
+        ["INSERT,1,one,5", "INSERT,1,one", "two,0,x"]
+    );
+    assert_eq!(texts(&mut s, "SELECT v.column2 FROM t, LATERAL (VALUES (t.*)) v"), ["one"]);
+}
+
+#[test]
 fn statement_trigger_replacement_keeps_partition_row_clones_like_postgres() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE p(v int) PARTITION BY RANGE(v);

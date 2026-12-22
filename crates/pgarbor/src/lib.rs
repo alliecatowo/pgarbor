@@ -54,7 +54,7 @@ pub use pgarbor_exec::copy::{CopyChannel, MemChannel};
 pub use pgarbor_sql::ir::CopyDirection;
 pub use guc::{GucScope, GucSource, GucTable};
 pub use session::Session;
-pub use pgarbor_branches::DiffBase;
+pub use pgarbor_branches::{BranchRef, DiffBase};
 pub use pgarbor_catalog::diff::{render_diff, ChangeKind, SchemaChange};
 pub use types::{
     BranchDiff, BranchInfo, CancelToken, ColumnInfo, Datum, EncodedRow, FormatCode, Notification, OpenOptions, Oid, PgError, PortalOutput,

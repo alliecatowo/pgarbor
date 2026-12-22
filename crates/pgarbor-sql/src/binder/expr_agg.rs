@@ -108,7 +108,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
             !matches!(arg, FunctionArg::Unnamed(_))
         })) {
-            return Err(at(PgError::unimplemented("SQL-13", "named arguments in aggregate calls"), pos));
+            return Err(at(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments"), pos));
         }
         if args.is_empty() && !is_star_call(f) && def.kind == b'n' {
             return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
@@ -206,6 +206,27 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         None => None,
     };
 
+    // PG `ParseFuncOrColumn`: a built-in hypothetical-set aggregate takes one direct argument per
+    // ordering column.
+    if matches!(resolved.oid, 3986 | 3988 | 3990 | 3992) && direct.len() != key_args.len() {
+        let types: Vec<String> = direct
+            .iter()
+            .map(|a| a.ty())
+            .chain(key_args.iter().map(|k| k.expr.ty))
+            .map(|t| b.type_name(t))
+            .collect();
+        let func = &name;
+        return Err(at(
+            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {func}({}) does not exist", types.join(", ")))
+                .with_hint(format!(
+                    "To use the hypothetical-set aggregate {func}, the number of hypothetical direct arguments (here {}) must match the number of ordering columns (here {}).",
+                    direct.len(),
+                    key_args.len()
+                )),
+            pos,
+        ));
+    }
+
     // Coercions (PG `transformAggregateCall`: args to the declared types).
     let direct_out = {
         let mut v = Vec::with_capacity(direct.len());
@@ -286,6 +307,16 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     }
 
     if level > 0 {
+        let owner = b.scopes.len().checked_sub(1 + level as usize).and_then(|i| b.scopes.get(i));
+        if owner.is_some_and(|scope| scope.in_from_subquery) {
+            return Err(at(
+                PgError::new(
+                    SqlState::GROUPING_ERROR,
+                    "aggregate functions are not allowed in FROM clause of their own query level",
+                ),
+                pos,
+            ));
+        }
         return Err(PgError::unimplemented("SQL-13", "aggregate evaluated by an enclosing query level"));
     }
     let owner = b

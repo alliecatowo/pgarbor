@@ -373,6 +373,7 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: Vec::new(),
         };
         self.put(CatalogObject::Relation(relation))?;

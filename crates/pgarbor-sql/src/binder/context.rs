@@ -184,10 +184,10 @@ impl ExprCtx {
     pub const fn window_def(clause: ExprClause) -> ExprCtx {
         ExprCtx { aggs_ok: true, ..ExprCtx::base(clause) }
     }
-    /// The same context with aggregates/windows/SRFs/sublinks switched off (used for the argument of
-    /// an aggregate: no nested aggregates, no windows).
+    /// The context of an aggregate's argument: no nested aggregates. A window call still binds here,
+    /// so that the aggregate can reject it with its own grouping error.
     pub const fn inside_aggregate(self) -> ExprCtx {
-        ExprCtx { aggs_ok: false, windows_ok: false, ..self }
+        ExprCtx { aggs_ok: false, ..self }
     }
 }
 

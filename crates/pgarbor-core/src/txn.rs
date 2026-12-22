@@ -167,6 +167,8 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// Set while a statement writes a temporary relation, which a read-only transaction allows.
+    pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -234,6 +236,7 @@ impl Txn {
             kind: opts.kind,
             isolation: opts.isolation,
             read_only,
+            temp_writes: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -383,6 +386,11 @@ impl Txn {
             TxnState::Failed => Err(error::in_failed_transaction()),
             _ => Ok(()),
         }
+    }
+    /// Allow (or stop allowing) key-value writes in a read-only transaction, for writes to a
+    /// temporary relation. Returns the previous setting.
+    pub fn set_temp_writes(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.temp_writes, on)
     }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {
