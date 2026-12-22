@@ -130,7 +130,9 @@
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
 use std::collections::{HashMap, HashSet};
 
-use pgarbor_catalog::model::{ObjClass, ObjectAddress as ObjAddr, StoredCast};
+use pgarbor_catalog::model::{ArgMode, ObjClass, ObjectAddress as ObjAddr, StoredCast};
+use pgarbor_types::catalog_data::builtin_proc;
+use pgarbor_types::{names, oids};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
@@ -143,7 +145,7 @@ use crate::binder::stored::record_casts;
 use crate::ir::{
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
-    LockWait, OpRef, OuterRef, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
+    LockWait, OpRef, OuterRef, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
 
 #[path = "dml.rs"]
@@ -565,6 +567,39 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
+    /// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
+    /// the column definition list written after it.
+    fn needs_coldefs(&self, e: &BoundExpr) -> bool {
+        let ExprKind::FuncCall(fc) = &e.kind else { return false };
+        if e.ty.oid != oids::RECORD {
+            return false;
+        }
+        let outs = if fc.func < 16384 {
+            builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
+        } else {
+            self.env.snapshot().function(fc.func).map_or(0, |f| {
+                f.args
+                    .iter()
+                    .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
+                    .count()
+            })
+        };
+        outs == 0
+    }
+
+    /// `(name type, ..)`.
+    fn push_coldefs(&mut self, columns: &[RangeColumn]) -> Result<()> {
+        let mut parts = Vec::with_capacity(columns.len());
+        for c in columns {
+            let ty = names::format_type(self.env, c.ty.oid, c.ty.typmod)?;
+            parts.push(format!("{} {ty}", quote_identifier(&c.name)?));
+        }
+        self.buf.push('(');
+        self.buf.push_str(&parts.join(", "));
+        self.buf.push(')');
+        Ok(())
+    }
+
     fn push_col_list(&mut self, names: &[String]) -> Result<()> {
         self.buf.push('(');
         for (i, n) in names.iter().enumerate() {
@@ -970,7 +1005,10 @@ impl<'e> Printer<'e> {
         // `JSON_TABLE` is implicitly lateral; PG prints the keyword only when it reads an earlier item.
         let uncorrelated_json_table = matches!(&entry.kind, RangeKind::Function { funcs, .. }
             if funcs.first().is_some_and(|f| matches!(f.expr.kind, ExprKind::JsonTable(_)) && !reads_columns(&f.expr)));
-        if entry.lateral && !uncorrelated_json_table {
+        // Function scans are implicitly lateral; PG prints the keyword only when one reads an earlier item.
+        let uncorrelated_function = matches!(&entry.kind, RangeKind::Function { funcs, .. }
+            if !funcs.iter().any(|f| reads_columns(&f.expr)));
+        if entry.lateral && !uncorrelated_json_table && !uncorrelated_function {
             self.buf.push_str("LATERAL ");
         }
         match &entry.kind {
@@ -1027,7 +1065,10 @@ impl<'e> Printer<'e> {
                 if funcs.is_empty() {
                     return Err(PgError::internal("function FROM item without a function"));
                 }
-                if funcs.len() == 1 {
+                let coldefs: Vec<bool> = funcs.iter().map(|f| self.needs_coldefs(&f.expr)).collect();
+                // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
+                let wrap_single = *with_ordinality && coldefs.contains(&true);
+                if funcs.len() == 1 && !wrap_single {
                     let t = self.expr(scope, &funcs[0].expr)?;
                     self.buf.push_str(&t);
                 } else {
@@ -1058,6 +1099,10 @@ impl<'e> Printer<'e> {
                             }
                             let t = self.expr(scope, &f.expr)?;
                             self.buf.push_str(&t);
+                            if coldefs.get(n) == Some(&true) {
+                                self.buf.push_str(" AS ");
+                                self.push_coldefs(&f.columns)?;
+                            }
                         }
                         self.buf.push(')');
                     }
@@ -1079,6 +1124,9 @@ impl<'e> Printer<'e> {
                     return Ok(());
                 }
                 self.push_alias(&refname)?;
+                if funcs.len() == 1 && !wrap_single && coldefs.contains(&true) {
+                    return self.push_coldefs(&entry.columns);
+                }
                 let fname = match funcs.first().map(|f| &f.expr.kind) {
                     Some(ExprKind::FuncCall(fc)) => fc.name.clone(),
                     _ => String::new(),

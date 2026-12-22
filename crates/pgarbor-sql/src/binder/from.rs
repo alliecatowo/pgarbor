@@ -147,13 +147,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     if fa.settings.is_some() {
                         return Err(diag::unsupported_construct("SETTINGS in a table function", pos));
                     }
-                    if is_marker_name(name, parser::ROWS_FROM_MARKER) {
-                        return bind_rows_from(b, fa.args.clone(), *with_ordinality, alias.as_ref());
-                    }
-                    if let Some(members) = multi_array_unnest_members(name, &fa.args) {
-                        return bind_rows_from(b, members, *with_ordinality, alias.as_ref());
-                    }
-                    bind_function_factor(b, name, fa.args.clone(), *with_ordinality, alias.as_ref())
+                    bind_table_function(b, name, &fa.args, *with_ordinality, alias.as_ref())
                 }
                 None => {
                     // Reserved SQL value functions are function calls even without parentheses.
@@ -172,7 +166,8 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
         }
         TableFactor::Function { name, args, with_ordinality, alias, .. } => {
-            bind_function_factor(b, name, args.clone(), *with_ordinality, alias.as_ref())
+            // `LATERAL f(..)` parses to this form; it takes `ROWS FROM` and multi-array UNNEST too.
+            bind_table_function(b, name, args, *with_ordinality, alias.as_ref())
         }
         TableFactor::UNNEST { alias, array_exprs, with_offset, with_offset_alias, with_ordinality } => {
             if *with_offset || with_offset_alias.is_some() {
@@ -656,6 +651,23 @@ fn is_sql_value_function(name: &ObjectName) -> bool {
         )
 }
 
+/// A function call in FROM: `ROWS FROM (..)`, multi-array `unnest`, or a single function.
+fn bind_table_function(
+    b: &mut Binder,
+    name: &ObjectName,
+    args: &[FunctionArg],
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
+    if is_marker_name(name, parser::ROWS_FROM_MARKER) {
+        return bind_rows_from(b, args.to_vec(), with_ordinality, alias);
+    }
+    if let Some(members) = multi_array_unnest_members(name, args) {
+        return bind_rows_from(b, members, with_ordinality, alias);
+    }
+    bind_function_factor(b, name, args.to_vec(), with_ordinality, alias)
+}
+
 fn bind_function_factor(
     b: &mut Binder,
     name: &ObjectName,
@@ -1086,7 +1098,10 @@ fn rows_from_member(arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)
     let mut defs = Vec::new();
     for a in it {
         match a {
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. } => {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), .. }
+            | FunctionArg::ExprNamed {
+                name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(Expr::Cast { data_type, .. }), ..
+            } => {
                 defs.push((name, data_type));
             }
             _ => return Err(bad()),
