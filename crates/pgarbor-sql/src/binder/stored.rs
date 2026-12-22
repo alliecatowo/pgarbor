@@ -513,11 +513,25 @@ mod tests {
     }
 
     #[test]
-    fn nextval_default_depends_on_sequence_only() {
-        // nextval('s'::regclass) with the sequence at OID 16400; nextval (1574) is builtin.
-        let e = func(1574, "nextval", vec![seq_oid_const(16400)]);
-        let deps = visit_collect(&e, Some(16500));
-        assert_eq!(deps, vec![ObjectAddress::relation(16400)]);
+    fn nextval_default_depends_on_sequence_only() -> Result<()> {
+        // A real sequence OID is a dependency; nextval (1574) is builtin.
+        use pgarbor_catalog::ddl::spec::CreateSequenceSpec;
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut sequence = None;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            sequence = t.create_sequence(&CreateSequenceSpec {
+                namespace: 2200, name: "s".into(), owner: 10,
+                persistence: pgarbor_catalog::model::Persistence::Permanent,
+                options: Default::default(), owned_by: None, if_not_exists: false,
+            })?;
+            Ok(())
+        })?;
+        let oid = sequence.expect("sequence created");
+        let e = func(1574, "nextval", vec![seq_oid_const(oid)]);
+        let mut deps = Vec::new();
+        visit_deps(&env, &e, Some(16500), &mut deps)?;
+        assert_eq!(deps, vec![ObjectAddress::relation(oid)]);
+        Ok(())
     }
 
     #[test]
