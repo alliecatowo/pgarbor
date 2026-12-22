@@ -43,6 +43,7 @@ use pgarbor_types::{tuple, Datum, TypeId};
 use tempfile::SpooledTempFile;
 
 use crate::build::open_plan;
+use crate::analyze::sizes::BuiltIndex;
 use crate::context::ExecContext;
 use crate::ddl_table;
 use crate::dml_insert;
@@ -138,16 +139,21 @@ pub fn analyze_create_table_as(
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, false)
+    populate(cx, relation, false).map(|(n, _)| n)
+}
+
+/// [`populate_matview`] for a plain `REFRESH`, which also returns what the index builds counted.
+pub(crate) fn refresh_matview_data(cx: &mut ExecContext, relation: Oid) -> Result<Vec<BuiltIndex>> {
+    populate(cx, relation, false).map(|(_, built)| built)
 }
 
 /// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
 /// rows without null columns (PG `refresh_by_match_merge`).
 pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, true)
+    populate(cx, relation, true).map(|(n, _)| n)
 }
 
-fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u64> {
+fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -232,17 +238,24 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             }
         }
 
+        // Btree indexes are filled row by row. The other methods are built from the finished rows, as
+        // PG's rebuild does, so that predicates and expressions run once and the build counts the
+        // entries. CONCURRENTLY changes rows in place instead and keeps those indexes up to date,
+        // except that BRIN summarizes ranges of finished rows.
+        let mut load = (*td).clone();
+        load.indexes.retain(|i| concurrently || i.method == IndexMethod::Btree);
         let distinct = concurrently.then(HashSet::new);
         let (n, _) = match pinned_rows {
-            Some(mut rows) => insert_batches(cx, &td, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
-            None => insert_query_rows(cx, &plan, &td, distinct)?,
+            Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
+            None => insert_query_rows(cx, &plan, &load, distinct)?,
         };
-        // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
-        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+        let mut built = Vec::new();
+        let finished = |m| m == IndexMethod::Brin || (!concurrently && m != IndexMethod::Btree);
+        for idx in td.indexes.iter().filter(|i| finished(i.method)) {
             let mut rt = Runtime::default();
-            crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?;
+            built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }
-        Ok(n)
+        Ok((n, built))
     })
 }
 

@@ -231,3 +231,27 @@ fn refresh_larger_than_the_spool_memory_keeps_every_row_and_reads_the_old_conten
         "SELECT 6000::bigint, 18003000::bigint, 6000000::bigint, 6000::bigint, 6000::bigint",
     );
 }
+
+#[test]
+fn refresh_runs_each_index_predicate_and_expression_once_per_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE FUNCTION p(a int[]) RETURNS bool IMMUTABLE LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE NOTICE 'p %', a[1]; RETURN a[1] > 1; END $$",
+        "CREATE TABLE t (a int[])",
+        "INSERT INTO t VALUES ('{1,7}'), ('{2,7}'), ('{3,7}')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+        "CREATE INDEX g ON mv USING gin (a) WHERE p(a)",
+        "CREATE INDEX br ON mv USING brin ((a[1])) WHERE p(a)",
+        "CREATE INDEX h ON mv USING hash ((a[1])) WHERE p(a)",
+        "CREATE INDEX b ON mv ((a[1])) WHERE p(a)",
+    ]);
+    let notices = s.simple_query("REFRESH MATERIALIZED VIEW mv").unwrap().remove(0).notices;
+    assert_eq!(notices.len(), 4 * 3, "{:?}", notices.iter().map(|n| &n.message).collect::<Vec<_>>());
+    assert_rows(
+        &mut s,
+        "SELECT relname::text, reltuples FROM pg_class WHERE relname IN ('b', 'br', 'g', 'h') ORDER BY 1",
+        "VALUES ('b'::text, 2::real), ('br', 1), ('g', 2), ('h', 2)",
+    );
+}
