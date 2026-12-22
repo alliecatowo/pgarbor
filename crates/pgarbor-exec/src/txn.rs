@@ -17,6 +17,7 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
@@ -172,6 +173,10 @@ pub trait ExecTxn: KvWrite {
     /// every database of the branch contends for. Same outcome as [`ExecTxn::lock_ddl`]. Taken after
     /// it, so the two locks are always acquired in one order.
     fn lock_shared_ddl(&mut self) -> Result<()>;
+    /// Create the data tree of a new logical database at commit.
+    fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()>;
+    /// Remove the data tree of a logical database at commit.
+    fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
@@ -433,6 +438,14 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
         lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key())
+    }
+
+    fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
+        self.txn_mut().create_database(oid, source)
+    }
+
+    fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
+        self.txn_mut().drop_database(oid, name, force)
     }
 
     fn lock_shared_ddl(&mut self) -> Result<()> {
