@@ -19,6 +19,7 @@
 //! has one here.
 use std::ops::Bound;
 
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -28,7 +29,7 @@ use pgarbor_types::Datum;
 use crate::index_key::{self, rowid_of_entry_value, with_rowid};
 use crate::index_maint::taken_key;
 use crate::index_method::{self, compared};
-use crate::rowstore::{decode_row, row_key};
+use crate::rowstore::{decode_row, row_key, HeapCursor};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, LatestRead};
@@ -142,6 +143,23 @@ pub(crate) fn row_changed(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Op
         }
         if let (Some(row), true, false) = (new, idx.is_compared(), idx.deferrable) {
             check_compared(ex, td, idx, rowid, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill an index left behind by a failed build, which has no data, from the rows of the table. Rows that
+/// share a unique key are no error: such an index is not valid.
+pub(crate) fn refill(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<()> {
+    if idx.method == IndexMethod::Brin {
+        return index_method::build(ex, td, idx).map(drop);
+    }
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0;
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        for e in row_entries(ex, idx, rowid, &row)? {
+            ex.txn().put_fresh(&e.key, &e.value)?;
         }
     }
     Ok(())

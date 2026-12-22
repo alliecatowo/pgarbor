@@ -486,10 +486,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
-        for idx in &td.indexes {
-            rowstore::delete_relation_data(ex, idx.oid)?;
-            index_maint::build_index(ex, td, idx)?;
-        }
+        index_maint::rebuild_all(ex, td)?;
     }
     Ok(found)
 }

@@ -112,8 +112,10 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
         return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
     };
     if !valid {
-        // A failed concurrent build leaves an empty file.
-        return Ok(0);
+        // What the last build recorded; one that failed left an empty file.
+        let stats = ex.cx.se.env.snapshot().relation_stats(table);
+        let recorded = stats.and_then(|s| s.indexes.iter().find(|i| i.index == oid)).map_or(0, |i| i.pages);
+        return Ok(u32::try_from(recorded).unwrap_or(0));
     }
     if ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::Toast) {
         return Ok(toast_owner_pages(ex, table)?.1);

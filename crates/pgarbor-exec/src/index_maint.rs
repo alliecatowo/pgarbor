@@ -617,6 +617,18 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     }
 }
 
+/// Write the data of every index of `td` again, after its rows got other images or places. Returns the
+/// sizes of the valid ones.
+pub(crate) fn rebuild_all(ex: &mut Executor, td: &TableDesc) -> Result<Vec<BuiltIndex>> {
+    for idx in td.indexes.iter().chain(&td.unfinished) {
+        rowstore::delete_relation_data(ex, idx.oid)?;
+    }
+    for idx in &td.unfinished {
+        index_unfinished::refill(ex, td, idx)?;
+    }
+    td.indexes.iter().map(|idx| build_index(ex, td, idx)).collect()
+}
+
 /// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
 /// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
 pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
