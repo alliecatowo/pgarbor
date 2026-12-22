@@ -253,6 +253,10 @@ fn entry_key(prefix: &[u8], item: &[u8], rowid: u64) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------- maintenance
 
+pub(super) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(entry_keys(ex, idx, rowid, keys)?.into_iter().map(|key| (key, entry_value(rowid).to_vec())).collect())
+}
+
 pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
     for key in entry_keys(ex, idx, rowid, keys)? {
         ex.txn().put_fresh(&key, &entry_value(rowid))?;

@@ -59,6 +59,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                 immediate: true,
                 clustered: false,
                 valid: true,
+                state: Default::default(),
                 replident: false,
                 predicate: None,
                 constraint: (system.constraint != 0).then_some(system.constraint),

@@ -64,6 +64,7 @@
 //! - `is_updatable` is `YES` for tables and auto-updatable view columns.
 //! - Builtin types are owned by the bootstrap superuser, which matters for the views that test
 //!   `pg_has_role(typowner, 'USAGE')` only (`column_udt_usage`, `domain_udt_usage`, ...).
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
@@ -528,7 +529,8 @@ impl VirtualRelation for IsColumns {
                     .set("table_name", d::text(&rel.name))
                     .set("column_name", d::text(&col.name))
                     .set("ordinal_position", d::int4(i32::from(col.attnum)));
-                let expr = col.default.as_ref().map(|cd| cd.expr.sql.as_str());
+                let expr = col.default.as_ref().map(|cd| cx.env.list_stored(TextOwner::Relation(rel.oid), &cd.expr));
+                let expr = expr.as_deref();
                 if col.generated.is_none() {
                     b.set("column_default", d::opt_text(expr));
                 } else {

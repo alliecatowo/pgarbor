@@ -27,6 +27,11 @@
 //! for that depth; a CTE's id is `base + (number of materialized CTEs before it in the list)`.
 //! Decisions depend only on the bound CTE itself, so a reference recomputes them deterministically.
 //!
+//! ## Bodies that read outer columns
+//! A materialized body lives outside the tree of the level that owns the WITH list, so the columns it reads from the
+//! levels around that one become parameters of its own (`st.cte_binds`). `build_query` puts a `BindCtes` on top of the
+//! level, which evaluates them each time the level is started.
+//!
 //! ## Inlined bodies
 //! PG plans an inlined body in the scope of its defining query level. The planner therefore truncates
 //! `st.cte_scopes` to the defining level while building the body and restores it afterwards.
@@ -41,9 +46,10 @@ use pgarbor_types::catalog_data::Volatility;
 use crate::build;
 use crate::build_dml;
 use crate::context::{CteScope, PlannerState};
-use crate::logical::ScanSource;
-use crate::plan::{AppendNode, CteBodyPlan, CteDef, NodeKind, OutCol, PlanNode};
+use crate::logical::{LogicalBindCtes, ScanSource};
+use crate::plan::{AppendNode, BindCtesNode, CteBind, CteBodyPlan, CteDef, NodeKind, OutCol, PlanNode};
 use crate::planner;
+use crate::subplan::{correlate_body, Correlation};
 
 /// What [`register_ctes`] does with one CTE of a WITH list (PG `SS_process_ctes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +95,86 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
     Ok(())
 }
 
-/// Leave the query level: pop the scope pushed by `register_ctes`.
-pub fn unregister_ctes(st: &mut PlannerState) {
-    st.cte_scopes.pop();
+/// Leave the query level: pop the scope pushed by `register_ctes`. Returns its CTEs that read outer columns.
+pub fn unregister_ctes(st: &mut PlannerState) -> Vec<CteBind> {
+    let Some(scope) = st.cte_scopes.pop() else { return Vec::new() };
+    let own = st.cte_binds.partition_point(|b| b.cte_id < scope.base);
+    st.cte_binds.split_off(own)
+}
+
+/// Physical form of [`LogicalBindCtes`].
+pub fn plan_bind_ctes(st: &mut PlannerState, b: &LogicalBindCtes) -> Result<PlanNode> {
+    let input = planner::plan_logical(st, &b.input)?;
+    let (ctes, subplans) = dependents(st, &b.binds)?;
+    let (vars, out, est, ordering) = (input.vars.clone(), input.out.clone(), input.est, input.ordering.clone());
+    let bind = BindCtesNode { input, binds: b.binds.clone(), ctes, subplans };
+    let mut node = st.new_node(NodeKind::BindCtes(Box::new(bind)), out);
+    (node.vars, node.est, node.ordering) = (vars, est, ordering);
+    Ok(node)
+}
+
+/// The CTEs and sub-plans whose results change with the outer columns of `binds`: the CTEs themselves and, step by
+/// step, what reads one that does.
+fn dependents(st: &PlannerState, binds: &[CteBind]) -> Result<(Vec<u32>, Vec<u32>)> {
+    /// The CTEs and sub-plans `node` and its descendants read.
+    fn reads(node: &PlanNode, ctes: &mut Vec<u32>, subplans: &mut Vec<u32>) -> Result<()> {
+        pgarbor_common::stack::check()?;
+        if let NodeKind::CteScan(scan) = &node.kind {
+            ctes.push(scan.cte_id);
+        }
+        let mut exprs = Vec::new();
+        crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+        for e in exprs {
+            e.any(&mut |x| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    subplans.push(sp.plan_id);
+                }
+                false
+            });
+        }
+        node.children().into_iter().try_for_each(|child| reads(child, ctes, subplans))
+    }
+    let trees = |body: &CteBodyPlan| -> Result<(Vec<u32>, Vec<u32>)> {
+        let (mut ctes, mut subplans) = (Vec::new(), Vec::new());
+        match body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => reads(n, &mut ctes, &mut subplans)?,
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                reads(non_recursive, &mut ctes, &mut subplans)?;
+                reads(recursive, &mut ctes, &mut subplans)?;
+            }
+        }
+        Ok((ctes, subplans))
+    };
+    // Whatever reads a CTE of this level belongs to the level, and so was planned after the first of them.
+    let first = binds.iter().map(|b| b.cte_id).min().unwrap_or(0) as usize;
+    let cte_reads = st.ctes.iter().skip(first).map(|c| Ok((c.id, trees(&c.body)?))).collect::<Result<Vec<_>>>()?;
+    let mut subplan_reads = Vec::with_capacity(st.subplans.len());
+    for def in &st.subplans {
+        let (mut ctes, mut subplans) = (Vec::new(), Vec::new());
+        reads(&def.plan, &mut ctes, &mut subplans)?;
+        subplan_reads.push((def.id, (ctes, subplans)));
+    }
+    let mut ctes: Vec<u32> = binds.iter().map(|b| b.cte_id).collect();
+    let mut subplans: Vec<u32> = Vec::new();
+    loop {
+        let known = ctes.len() + subplans.len();
+        let affected = |(c, s): &(Vec<u32>, Vec<u32>), ctes: &[u32], subplans: &[u32]| {
+            c.iter().any(|id| ctes.contains(id)) || s.iter().any(|id| subplans.contains(id))
+        };
+        for (id, read) in &cte_reads {
+            if !ctes.contains(id) && affected(read, &ctes, &subplans) {
+                ctes.push(*id);
+            }
+        }
+        for (id, read) in &subplan_reads {
+            if !subplans.contains(id) && affected(read, &ctes, &subplans) {
+                subplans.push(*id);
+            }
+        }
+        if ctes.len() + subplans.len() == known {
+            return Ok((ctes, subplans));
+        }
+    }
 }
 
 /// Resolve a `RangeKind::Cte` range entry to its scan source and output columns.
@@ -163,7 +246,7 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
 
 /// Plan the body of a materialized CTE into its reserved slot `id`.
 fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDef> {
-    let body = match &cte.body {
+    let mut body = match &cte.body {
         CteBody::Modify(stmt) => {
             let (node, _kind) = build_dml::plan_dml_statement(st, stmt)?;
             CteBodyPlan::Modify(node)
@@ -171,6 +254,23 @@ fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDe
         CteBody::Query(q) if cte.recursive => plan_recursive_body(st, q)?,
         CteBody::Query(q) => CteBodyPlan::Query(planner::plan_query_node(st, q)?),
     };
+    let mut corr = Correlation::default();
+    match &mut body {
+        CteBodyPlan::Query(node) | CteBodyPlan::Modify(node) => correlate_body(st, node, &mut corr)?,
+        CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+            correlate_body(st, non_recursive, &mut corr)?;
+            correlate_body(st, recursive, &mut corr)?;
+        }
+    }
+    if !corr.args.is_empty() {
+        // `args` are in terms of the level around the one that owns the WITH list.
+        for arg in &mut corr.args {
+            if let ExprKind::Column(c) = &mut arg.kind {
+                c.levels_up += 1;
+            }
+        }
+        st.cte_binds.push(CteBind { cte_id: id, params: corr.args });
+    }
     Ok(CteDef {
         id,
         name: cte.name.clone(),
@@ -238,9 +338,7 @@ fn decide(cte: &BoundCte) -> Decision {
             let wanted = match cte.materialized {
                 Some(true) => false,
                 Some(false) => true,
-                // One result kept for all the reads would be that of the first outer row only, so a body that
-                // reads columns around its WITH is evaluated where it is read.
-                None => cte.ref_count == 1 || reads_outer(q),
+                None => cte.ref_count == 1,
             };
             let inlinable = wanted
                 && !contain_dml(q)
@@ -398,7 +496,7 @@ pub fn read_only_violation(q: &BoundQuery) -> Option<&'static str> {
 
 /// Does a single expression call a volatile function or operator? Sub-links are not volatile by
 /// themselves; their sub-queries are checked through [`child_queries`].
-fn expr_volatile(e: &BoundExpr) -> bool {
+pub(crate) fn expr_volatile(e: &BoundExpr) -> bool {
     e.any(&mut |x| match &x.kind {
         ExprKind::FuncCall(f) => f.volatility == Volatility::Volatile,
         ExprKind::Op(o) => o.op.volatility == Volatility::Volatile,
@@ -417,9 +515,10 @@ fn contain_volatile(q: &BoundQuery) -> bool {
 /// Whether `q` reads a column of a query around it.
 fn reads_outer(q: &BoundQuery) -> bool {
     let mut outer = false;
-    let walked = rule_walk::walk_query(&mut q.clone(), 0, &mut |e, depth| {
+    // At depth 1 the queries of its own WITH list count as deep as `q`, which is how they are bound.
+    let walked = rule_walk::walk_query(&mut q.clone(), 1, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
-            outer |= c.levels_up > depth;
+            outer |= c.levels_up >= depth;
         }
         Ok(false)
     });

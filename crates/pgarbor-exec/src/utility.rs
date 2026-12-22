@@ -33,6 +33,7 @@ use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::concurrent_index;
 use crate::toast;
 use crate::gist_order;
 use crate::index_method::compared;
@@ -250,6 +251,16 @@ fn remember_boundary(cx: &mut ExecContext, nonatomic: bool) {
 /// COMMIT / ROLLBACK inside a non-atomic procedure or DO block (PG `_SPI_commit` /
 /// `_SPI_rollback`). `chain` keeps the characteristics of the ended transaction.
 pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) -> Result<()> {
+    restart_transaction(cx, commit, &|defaults| (!chain).then_some(defaults))
+}
+
+/// End the transaction of a statement that goes on in another one. `options` makes the characteristics
+/// of the next from the session's defaults; None keeps those of the ended one.
+pub(crate) fn restart_transaction(
+    cx: &mut ExecContext,
+    commit: bool,
+    options: &dyn Fn(pgarbor_core::types::TxnOptions) -> Option<pgarbor_core::types::TxnOptions>,
+) -> Result<()> {
     if cx.stmt.subxact_depth > 0 {
         let verb = if commit { "commit" } else { "roll back" };
         return Err(PgError::new(
@@ -274,7 +285,7 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     cx.txn.end_and_restart(commit, &mut |committed| {
         services.transaction_ended(committed);
         let defaults = guc.transaction_boundary(committed)?;
-        Ok((!chain).then_some(defaults))
+        Ok(options(defaults))
     })?;
     if commit {
         cx.se.env = cx.se.env.clone().with_committed(None);
@@ -475,10 +486,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
-        for idx in &td.indexes {
-            rowstore::delete_relation_data(ex, idx.oid)?;
-            index_maint::build_index(ex, td, idx)?;
-        }
+        index_maint::rebuild_all(ex, td)?;
     }
     Ok(found)
 }
@@ -904,12 +912,16 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
 }
 
 /// The indexes of `item` REINDEX CONCURRENTLY can rebuild; the others are skipped with a warning, unless
-/// the command names them.
-fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<Vec<Oid>> {
+/// the command names them. `skip_dropped`: those that are gone are skipped too.
+fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid], skip_dropped: bool) -> Result<Vec<Oid>> {
     let snap = cx.se.env.snapshot().clone();
     let mut kept = Vec::with_capacity(item.indexes.len());
     for &oid in &item.indexes {
-        let index = snap.index(oid).ok_or_else(|| error::relation_vanished(oid))?;
+        let index = match snap.index(oid) {
+            Some(index) => index,
+            None if skip_dropped => continue,
+            None => return Err(error::relation_vanished(oid)),
+        };
         let named = targets.contains(&oid);
         let schema = snap.namespace(index.namespace).map(|n| n.name.as_str()).unwrap_or_default();
         let warning = if !index.valid && !named {
@@ -919,10 +931,7 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid])
             )
             .with_hint("Use DROP INDEX or REINDEX INDEX.")
         } else if index.exclusion && named {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "concurrent index creation for exclusion constraints is not supported",
-            ));
+            return Err(concurrent_index::exclusion_not_supported());
         } else if index.exclusion {
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -937,58 +946,27 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid])
     Ok(kept)
 }
 
-/// REINDEX CONCURRENTLY of one table (PG `ReindexRelationConcurrently`): commit an invalid copy of each
-/// index, build the copies, then let them take the place of the originals. A failed build leaves the
-/// originals as they were, and the invalid copies. Returns whether there was an index to rebuild.
+/// REINDEX CONCURRENTLY of one table: see `concurrent_index`. Returns whether there was an index to rebuild.
 fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<bool> {
-    let indexes = concurrent_indexes(cx, item, targets)?;
+    // The table before this one is done with.
+    let later = cx.stmt.ended_transaction;
+    if later {
+        concurrent_index::next_transaction(cx, true)?;
+    }
+    crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
+    if later {
+        // Other sessions may have dropped the table or some of its indexes since the command was planned.
+        concurrent_index::refresh(cx)?;
+        if cx.se.env.snapshot().relation(item.table).is_none() {
+            return Ok(true);
+        }
+    }
+    let indexes = concurrent_indexes(cx, item, targets, later)?;
     if indexes.is_empty() {
         return Ok(false);
     }
-    // ShareUpdateExclusive keeps out DROP, ALTER and a second rebuild. The session holds it too, on the
-    // table and every index, so that nothing can take one away between the commit and the rebuild.
-    crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
-    lock_for_reindex(cx, item)?;
-    let mut held = Vec::with_capacity(1 + 2 * indexes.len());
-    let rebuilt = rebuild_concurrently(cx, item, &indexes, &mut held);
-    let released = held
-        .into_iter()
-        .try_for_each(|oid| cx.txn.unlock_relation_session(oid, CoreLockMode::ShareUpdateExclusive));
-    rebuilt.and(released).map(|()| true)
-}
-
-/// The two transactions of `reindex_concurrently`. `held` collects the session locks taken.
-fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid], held: &mut Vec<Oid>) -> Result<()> {
-    let mut hold = |cx: &mut ExecContext, oid: Oid| -> Result<()> {
-        cx.txn.lock_relation_session(oid, CoreLockMode::ShareUpdateExclusive)?;
-        held.push(oid);
-        Ok(())
-    };
-    for &oid in [item.table].iter().chain(indexes) {
-        hold(cx, oid)?;
-    }
-    let (copies, _) = crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().map(|i| ddl.copy_index(*i)).collect::<Result<Vec<Oid>>>())?;
-    for &copy in &copies {
-        hold(cx, copy)?;
-    }
-    procedure_txn_control(cx, true, false)?;
-
-    lock_for_reindex(cx, item)?;
-    cx.txn.ensure_rewrite_snapshot()?;
-    crate::ddl_driver::run_ddl(cx, |ddl| copies.iter().try_for_each(|c| ddl.set_index_valid(*c, true)))?;
-    let built = build_indexes(cx, item.table, &copies)?;
-    crate::ddl_driver::run_ddl(cx, |ddl| {
-        indexes.iter().zip(&copies).try_for_each(|(index, copy)| ddl.replace_index(*index, *copy))
-    })?;
-    {
-        let mut rt = Runtime::default();
-        let mut ex = Executor::new(&mut rt, &mut *cx);
-        for index in indexes {
-            rowstore::delete_relation_data(&mut ex, *index)?;
-        }
-    }
-    sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
-    Ok(())
+    concurrent_index::rebuild(cx, item.table, &indexes)?;
+    Ok(true)
 }
 
 #[cfg(test)]

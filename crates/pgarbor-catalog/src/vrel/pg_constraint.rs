@@ -41,6 +41,10 @@
 //! | conexclop | NULL |
 //! | conbin | CHECK expression text (`check.sql`) or NULL |
 use crate::system_objects;
+use crate::vrel::rowbuild::opt_expr;
+use crate::vrel::rowbuild::expr_list;
+use crate::env::CatalogEnv;
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, SystemRel};
@@ -59,7 +63,7 @@ impl VirtualRelation for PgIndex {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let rel = self.schema()?;
-        index_rows(ctx.env.snapshot(), rel, req)
+        index_rows(ctx.env, rel, req)
     }
 }
 
@@ -73,7 +77,7 @@ impl VirtualRelation for PgConstraint {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let rel = self.schema()?;
-        constraint_rows(ctx.env.snapshot(), rel, req)
+        constraint_rows(ctx.env, rel, req)
     }
 }
 
@@ -90,7 +94,8 @@ fn nonempty<T>(v: &[T], f: impl FnOnce(&[T]) -> Datum) -> Datum {
 }
 
 /// All `pg_index` rows, ordered by `indexrelid`.
-fn index_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
+fn index_rows(env: &CatalogEnv, rel: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
+    let snap = env.snapshot();
     let want_id = req.oid_eq_on(0);
     let want_table = req.oid_eq_on(1);
     let mut candidates: Vec<&Index> = match want_table {
@@ -104,15 +109,13 @@ fn index_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest
         if want_id.is_some_and(|o| o != idx.oid) || want_table.is_some_and(|t| t != idx.table) {
             continue;
         }
-        rows.push(index_row(rel, idx, snap.is_partitioned(idx.oid))?);
+        rows.push(index_row(env, rel, idx, snap.is_partitioned(idx.oid))?);
     }
     Ok(rows)
 }
 
-fn index_row(rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<Row> {
+fn index_row(env: &CatalogEnv, rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<Row> {
     let keys = &idx.keys;
-    let exprs: Vec<&str> = keys.iter().filter_map(|k| k.expr.as_ref().map(|e| e.sql.as_str())).collect();
-    let exprs_text = exprs.join(", ");
     let collations: Vec<Oid> = keys.iter().map(|k| k.collation).collect();
     let classes: Vec<Oid> = keys.iter().map(|k| k.opclass).collect();
     let options: Vec<i16> = keys.iter().map(|k| k.indoption()).collect();
@@ -131,21 +134,21 @@ fn index_row(rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<
         .set("indisvalid", d::bool_(idx.valid))
         .set("indcheckxmin", d::bool_(false))
         // A partitioned index is invalid while a partition lacks its counterpart; inserts still maintain it.
-        // Any other is so after a failed concurrent build, and gets no entries.
-        .set("indisready", d::bool_(idx.valid || partitioned))
-        .set("indislive", d::bool_(true))
+        .set("indisready", d::bool_(idx.is_ready() || partitioned))
+        .set("indislive", d::bool_(idx.is_live()))
         .set("indisreplident", d::bool_(idx.replident))
         .set("indkey", d::int2vector(&idx.indkey()))
         .set("indcollation", d::oidvector(&collations))
         .set("indclass", d::oidvector(&classes))
         .set("indoption", d::int2vector(&options))
-        .set("indexprs", d::opt_text(if exprs.is_empty() { None } else { Some(exprs_text.as_str()) }))
-        .set("indpred", d::opt_text(idx.predicate.as_ref().map(|e| e.sql.as_str())));
+        .set("indexprs", expr_list(env, TextOwner::Relation(idx.table), keys.iter().filter_map(|k| k.expr.as_ref())))
+        .set("indpred", opt_expr(env, TextOwner::Relation(idx.table), idx.predicate.as_ref()));
     b.finish()
 }
 
 /// All `pg_constraint` rows, ordered by `oid`.
-fn constraint_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
+fn constraint_rows(env: &CatalogEnv, rel: &'static SystemRel, req: &ScanRequest) -> Result<Vec<Row>> {
+    let snap = env.snapshot();
     let want_oid = req.oid_eq_on(0);
     let want_rel = req.oid_eq_on(8);
     let want_type = req.oid_eq_on(9);
@@ -181,13 +184,13 @@ fn constraint_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRe
             continue;
         }
         let partitioned = snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
-        rows.push(constraint_row(rel, c, partitioned)?);
+        rows.push(constraint_row(env, rel, c, partitioned)?);
     }
     Ok(rows)
 }
 
 /// `partitioned`: the constraint's table is a partitioned table.
-fn constraint_row(rel: &'static SystemRel, c: &Constraint, partitioned: bool) -> Result<Row> {
+fn constraint_row(env: &CatalogEnv, rel: &'static SystemRel, c: &Constraint, partitioned: bool) -> Result<Row> {
     let fk = c.fk.as_ref();
     let (upd, del, mat) = match fk {
         Some(f) => (f.on_update.as_char(), f.on_delete.as_char(), f.match_type.as_char()),
@@ -235,7 +238,7 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint, partitioned: bool) ->
         .set("conffeqop", conffeqop)
         .set("confdelsetcols", confdelsetcols)
         .set("conexclop", Datum::Null)
-        .set("conbin", d::opt_text(c.check.as_ref().map(|e| e.sql.as_str())));
+        .set("conbin", opt_expr(env, c.text_owner(), c.check.as_ref()));
     b.finish()
 }
 
@@ -292,7 +295,7 @@ mod tests {
     fn pk_index_row_shape() -> Result<()> {
         let (snap, table) = create_pk_table()?;
         let rel = PgIndex.schema()?;
-        let rows = index_rows(&snap, rel, &ScanRequest { eq: vec![(1, Datum::Oid(table))] })?;
+        let rows = index_rows(&CatalogEnv::with_default_path(snap.clone()), rel, &ScanRequest { eq: vec![(1, Datum::Oid(table))] })?;
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(col(rel, row, "indnatts"), d::int2(1));
@@ -312,7 +315,7 @@ mod tests {
     fn pk_constraint_and_not_null_rows() -> Result<()> {
         let (snap, table) = create_pk_table()?;
         let rel = PgConstraint.schema()?;
-        let rows = constraint_rows(&snap, rel, &ScanRequest { eq: vec![(8, Datum::Oid(table))] })?;
+        let rows = constraint_rows(&CatalogEnv::with_default_path(snap.clone()), rel, &ScanRequest { eq: vec![(8, Datum::Oid(table))] })?;
         let pk_index = snap.primary_key(table).expect("primary key").index;
 
         let pk = rows.iter().find(|r| col(rel, r, "contype") == Datum::Char(b'p')).expect("pk row");
@@ -334,12 +337,12 @@ mod tests {
     fn constraint_oid_filter_returns_only_that_row() -> Result<()> {
         let (snap, table) = create_pk_table()?;
         let rel = PgConstraint.schema()?;
-        let all = constraint_rows(&snap, rel, &ScanRequest::all())?;
+        let all = constraint_rows(&CatalogEnv::with_default_path(snap.clone()), rel, &ScanRequest::all())?;
         let first_oid = match col(rel, &all[0], "oid") {
             Datum::Oid(o) => o,
             other => panic!("unexpected oid datum {other:?}"),
         };
-        let one = constraint_rows(&snap, rel, &ScanRequest { eq: vec![(0, Datum::Oid(first_oid))] })?;
+        let one = constraint_rows(&CatalogEnv::with_default_path(snap.clone()), rel, &ScanRequest { eq: vec![(0, Datum::Oid(first_oid))] })?;
         assert_eq!(one.len(), 1);
         assert!(!all.is_empty());
         let _ = table;

@@ -49,7 +49,7 @@ pub mod resolver;
 pub mod space;
 
 pub use compare::{
-    CompareReport, KeyDiffSample, SinceForkReport, SinceForkSide, SpaceChanges, SpaceDiff, SpaceKind,
+    changed_keys, CompareReport, KeyDiffSample, SinceForkReport, SinceForkSide, SpaceChanges, SpaceDiff, SpaceKind,
 };
 pub use detach::{detach_branch, DetachReport, StrategyUsed};
 pub use export::export_branch;

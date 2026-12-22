@@ -66,6 +66,7 @@
 //! ## Helpers used by other modules
 //! [`call_function_by_name`] resolves `pg_catalog.<name>(args)` for internal rewrites (BETWEEN no,
 //! AT TIME ZONE -> `timezone`, SIMILAR TO -> `similar_to_escape`, LIKE ESCAPE -> `like_escape`).
+use std::borrow::Cow;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::cast::{find_cast, CastPathway};
 use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
@@ -75,6 +76,7 @@ use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, Spanned, TrimWhereField,
@@ -851,7 +853,7 @@ fn has_args(f: &Function) -> bool {
 
 /// The plain positional expressions of a call (for the special forms that take a fixed argument
 /// list). Named arguments, `*`, DISTINCT and ORDER BY inside the call are syntax errors.
-fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<&Expr>> {
+fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<Cow<'_, Expr>>> {
     let list = match &f.args {
         FunctionArguments::None => return Ok(Vec::new()),
         FunctionArguments::Subquery(_) => return Err(diag::syntax("syntax error", pos)),
@@ -860,14 +862,21 @@ fn plain_exprs(f: &Function, pos: Option<u32>) -> Result<Vec<&Expr>> {
     if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || !f.within_group.is_empty() {
         return Err(diag::syntax("syntax error", pos));
     }
-    let mut out: Vec<&Expr> = Vec::with_capacity(list.args.len());
+    let mut out = Vec::with_capacity(list.args.len());
     for a in &list.args {
         match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(Cow::Borrowed(e)),
+            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(row)) => {
+                out.push(Cow::Owned(Expr::QualifiedWildcard(row.clone(), AttachedToken::empty())));
+            }
             _ => return Err(diag::syntax("syntax error", pos)),
         }
     }
     Ok(out)
+}
+
+fn refs<'e>(exprs: &'e [Cow<'_, Expr>]) -> Vec<&'e Expr> {
+    exprs.iter().map(Cow::as_ref).collect()
 }
 
 /// `t.*` as a call argument: the whole-row reference to `t` (PG `transformColumnRef`, `A_Star` after
@@ -976,15 +985,15 @@ fn bind_special_function(b: &mut Binder, name: &str, f: &Function, pos: Option<u
         }
         "coalesce" => {
             let exprs = plain_exprs(f, pos)?;
-            expr_misc::bind_coalesce(b, &exprs, pos, ec)?
+            expr_misc::bind_coalesce(b, &refs(&exprs), pos, ec)?
         }
         "greatest" | "least" => {
             let exprs = plain_exprs(f, pos)?;
-            expr_misc::bind_minmax(b, name == "greatest", &exprs, pos, ec)?
+            expr_misc::bind_minmax(b, name == "greatest", &refs(&exprs), pos, ec)?
         }
         "nullif" => {
             let exprs = plain_exprs(f, pos)?;
-            expr_misc::bind_nullif(b, &exprs, pos, ec)?
+            expr_misc::bind_nullif(b, &refs(&exprs), pos, ec)?
         }
         "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
             let op = match name {

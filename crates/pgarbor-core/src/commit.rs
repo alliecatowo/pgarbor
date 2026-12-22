@@ -35,7 +35,7 @@ use crate::txn::{DatabaseOp, DatabaseSource, Txn};
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
-use pgarbor_common::{CommitSeq, Oid, RelId, Result, SpaceId};
+use pgarbor_common::{CommitSeq, KvRead, Oid, RelId, Result, SpaceId};
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
@@ -123,7 +123,7 @@ impl Txn {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
         // 3. Nothing to write: no storage access at all.
-        if self.overlay.is_empty() {
+        if self.overlay.is_empty() && self.guarded.is_empty() {
             crate::ssi::finish_txn(&self, true);
             let r = self.release_all();
             self.clear_activity();
@@ -216,14 +216,12 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     let old_root = root_of(db)?;
     // Shared rows go to their own tree; both roots move in this one storage transaction.
-    let (local, shared) = if db == SHARED_DATABASE_OID {
-        (txn.overlay.to_batch()?, None)
-    } else {
-        let (shared, local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
-        let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
-        (WriteBatch::from_map(local), shared)
-    };
+    // A session of the shared database keeps every key in that one tree.
+    let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        txn.overlay.as_map().clone().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
+    local.extend(guarded_writes(txn, &w.tree(old_root))?);
+    let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+    let local = WriteBatch::from_map(local);
     let new_root = w.apply(old_root, &local)?;
     let mut changed = Vec::with_capacity(2);
     if new_root != old_root {
@@ -267,6 +265,22 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     w.set_directory_root(new_dir);
     Ok(new_root)
+}
+
+/// The writes of [`Txn::write_if_unchanged`] whose guards still hold in the tree the commit goes on.
+fn guarded_writes(txn: &Txn, head: &dyn KvRead) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    let Some(snapshot) = txn.snapshot.as_ref() else { return Ok(Vec::new()) };
+    let mut out = Vec::with_capacity(txn.guarded.len());
+    for write in &txn.guarded {
+        let mut holds = true;
+        for key in &write.unchanged {
+            holds = holds && head.get(key)? == snapshot.base_get(key)?;
+        }
+        if holds {
+            out.push((write.key.clone(), write.value.clone()));
+        }
+    }
+    Ok(out)
 }
 
 pub fn describe_commit(seq: Option<CommitSeq>) -> String {

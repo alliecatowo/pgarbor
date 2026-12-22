@@ -151,7 +151,8 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     for info in engine.locks().snapshot()? {
         // PG keeps held row locks on the tuples themselves: pg_locks shows a tuple only while a
         // backend waits for it.
-        if info.granted && info.tag.locktype == "tuple" {
+        // The row of a transaction's own `virtualxid` lock is made below.
+        if info.granted && matches!(info.tag.locktype, "tuple" | "virtualxid") {
             continue;
         }
         let owner = sessions.get(info.session);
@@ -182,7 +183,7 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
             relation,
             page: None,
             tuple: None,
-            virtualxid: None,
+            virtualxid: info.tag.transaction.map(|(session, txn)| vxid_of(session, Some(txn))),
             transactionid: None,
             classid,
             objid,

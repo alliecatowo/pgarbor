@@ -330,30 +330,51 @@ fn rows_per_page(ex: &mut Executor, td: &TableDesc) -> Result<u32> {
 
 // ------------------------------------------------------------------------------------ row changes
 
-/// Keep the index right for a new or changed row (module docs, "Rules").
-pub(super) fn put_row(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum], fresh: bool) -> Result<()> {
-    let Some(meta) = KvRead::get(&*ex.cx.txn, &meta_key(idx))? else { return Ok(()) };
+/// The entry a row needs because the summary of its range does not cover it.
+pub(super) fn row_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let Some(meta) = KvRead::get(&*ex.cx.txn, &meta_key(idx))? else { return Ok(None) };
     let range = Meta::decode(&meta)?.range_of(rowid);
     let row = Summary::of_row(&ex.cx.se.env, idx, keys)?;
     let covered = match KvRead::get(&*ex.cx.txn, &range_key(idx, range))? {
         Some(raw) => Summary::decode(&raw, idx.key_cols.len())?.covers(&row),
         None => true,
     };
-    let key = row_key(idx, range, rowid);
-    if !covered {
-        let value = row.encode()?;
+    if covered {
+        return Ok(None);
+    }
+    Ok(Some((row_key(idx, range, rowid), row.encode()?)))
+}
+
+/// The key a row's entry has if it needs one.
+pub(super) fn row_entry_key(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = KvRead::get(&*ex.cx.txn, &meta_key(idx))? else { return Ok(None) };
+    Ok(Some(row_key(idx, Meta::decode(&meta)?.range_of(rowid), rowid)))
+}
+
+/// The row an entry is about; None for the sizes and the summaries of ranges.
+pub(super) fn entry_owner(key: &[u8]) -> Result<Option<u64>> {
+    if key.get(4) != Some(&RANGES) {
+        return Ok(None);
+    }
+    parse_key(key).map(|(_, rowid)| rowid)
+}
+
+/// Keep the index right for a new or changed row (module docs, "Rules").
+pub(super) fn put_row(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum], fresh: bool) -> Result<()> {
+    if let Some((key, value)) = row_entry(ex, idx, rowid, keys)? {
         return if fresh { ex.txn().put_fresh(&key, &value) } else { ex.txn().put(&key, &value) };
     }
     if !fresh {
-        delete_existing(ex, &key)?;
+        remove_row(ex, idx, rowid)?;
     }
     Ok(())
 }
 
 pub(super) fn remove_row(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
-    let Some(meta) = KvRead::get(&*ex.cx.txn, &meta_key(idx))? else { return Ok(()) };
-    let range = Meta::decode(&meta)?.range_of(rowid);
-    delete_existing(ex, &row_key(idx, range, rowid))
+    match row_entry_key(ex, idx, rowid)? {
+        Some(key) => delete_existing(ex, &key),
+        None => Ok(()),
+    }
 }
 
 fn delete_existing(ex: &mut Executor, key: &[u8]) -> Result<()> {
@@ -427,7 +448,8 @@ pub(crate) fn range_count(idx: &IndexDesc, heap_pages: u32) -> u32 {
 /// Create the index data: range sizes, then a summary for every range that has rows, or for the first
 /// range of an empty table.
 pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
-    if !exclude_writers(ex, td, idx, WaitPolicy::Block)? {
+    // What writers do beside a concurrent build is seen to afterwards (`concurrent_index`).
+    if idx.valid && !exclude_writers(ex, td, idx, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&td.name));
     }
     let pages = int_option(&idx.options, "pages_per_range", DEFAULT_PAGES_PER_RANGE);
