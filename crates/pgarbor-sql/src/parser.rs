@@ -53,6 +53,7 @@
 //! across the newline; `refresh materialized view v` -> `Parsed::Extra`; `show tables` handled as
 //! `Parsed::Ast(ShowVariable)` or rejected per `classify` (document which); `create function f() ...
 //! begin atomic select 1; select 2; end` -> 1 statement.
+use std::ops::Range;
 use std::sync::Arc;
 
 use pgarbor_common::{PgError, Result};
@@ -4238,24 +4239,39 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
 pub(crate) type CteOverriding = Vec<(sqlparser::tokenizer::Location, crate::ir::stmt::Overriding)>;
 
 /// [`extract_insert_overriding`] for every `AS [[NOT] MATERIALIZED] (INSERT ...)`.
-fn extract_cte_overriding(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWithSpan>, CteOverriding)> {
+fn extract_cte_overriding(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWithSpan>, CteOverriding)> {
     let mut found = Vec::new();
+    let mut clauses: Vec<Range<usize>> = Vec::new();
     let mut at = next_significant(&toks, 0);
     let mut previous = None;
     while let Some(i) = at {
         if matches!(toks[i].token, Token::LParen) && matches!(previous.as_deref(), Some("AS" | "MATERIALIZED")) {
             if let Some(body) = next_significant(&toks, i + 1) {
-                let (rest, overriding) = extract_insert_overriding(toks.split_off(body), src)?;
-                if let (Some(head), Some(overriding)) = (rest.first(), overriding) {
-                    found.push((head.span.start, overriding));
+                if let Some((clause, overriding)) = find_insert_overriding(&toks[body..], src)? {
+                    found.push((toks[body].span.start, overriding));
+                    clauses.push(body + clause.start..body + clause.end);
                 }
-                toks.extend(rest);
             }
         }
         previous = bare_word(&toks[i].token);
         at = next_significant(&toks, i + 1);
     }
-    Ok((toks, found))
+    Ok((remove_ranges(toks, &clauses), found))
+}
+
+/// `toks` without the tokens in `ranges`, which are ascending and disjoint.
+fn remove_ranges(mut toks: Vec<TokenWithSpan>, ranges: &[Range<usize>]) -> Vec<TokenWithSpan> {
+    if !ranges.is_empty() {
+        let mut ranges = ranges.iter().peekable();
+        let mut i = 0;
+        toks.retain(|_| {
+            while ranges.next_if(|r| r.end <= i).is_some() {}
+            let keep = !ranges.peek().is_some_and(|r| r.contains(&i));
+            i += 1;
+            keep
+        });
+    }
+    toks
 }
 
 /// gram.y `insert_rest`: `INSERT INTO t [AS a] [(cols)] OVERRIDING {SYSTEM|USER} VALUE <select>`. sqlparser 0.63
@@ -4266,41 +4282,52 @@ fn extract_insert_overriding(
     toks: Vec<TokenWithSpan>,
     src: &SourceMap,
 ) -> Result<(Vec<TokenWithSpan>, Option<crate::ir::stmt::Overriding>)> {
-    let Some(head) = next_significant(&toks, 0) else { return Ok((toks, None)) };
+    Ok(match find_insert_overriding(&toks, src)? {
+        Some((clause, kind)) => (remove_ranges(toks, &[clause]), Some(kind)),
+        None => (toks, None),
+    })
+}
+
+/// Where the clause of the `INSERT` that starts `toks` is, and what it says.
+fn find_insert_overriding(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> Result<Option<(Range<usize>, crate::ir::stmt::Overriding)>> {
+    let Some(head) = next_significant(toks, 0) else { return Ok(None) };
     if bare_word(&toks[head].token).as_deref() != Some("INSERT") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    let Some(into) = next_significant(&toks, head + 1) else { return Ok((toks, None)) };
+    let Some(into) = next_significant(toks, head + 1) else { return Ok(None) };
     if bare_word(&toks[into].token).as_deref() != Some("INTO") {
-        return Ok((toks, None));
+        return Ok(None);
     }
     // Target name: word (. word)*
-    let mut k = next_significant(&toks, into + 1);
+    let mut k = next_significant(toks, into + 1);
     while let Some(i) = k {
         if !matches!(toks[i].token, Token::Word(_)) {
-            return Ok((toks, None));
+            return Ok(None);
         }
-        k = next_significant(&toks, i + 1);
+        k = next_significant(toks, i + 1);
         match k {
-            Some(d) if matches!(toks[d].token, Token::Period) => k = next_significant(&toks, d + 1),
+            Some(d) if matches!(toks[d].token, Token::Period) => k = next_significant(toks, d + 1),
             _ => break,
         }
     }
     // Optional `AS alias`.
     if let Some(i) = k {
         if bare_word(&toks[i].token).as_deref() == Some("AS") {
-            k = next_significant(&toks, i + 1).and_then(|a| next_significant(&toks, a + 1));
+            k = next_significant(toks, i + 1).and_then(|a| next_significant(toks, a + 1));
         }
     }
     // Optional column list.
     if let Some(i) = k {
         if matches!(toks[i].token, Token::LParen) {
-            let first = next_significant(&toks, i + 1);
+            let first = next_significant(toks, i + 1);
             let query_start = first.is_some_and(|f| {
                 matches!(bare_word(&toks[f].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
             });
             if query_start {
-                return Ok((toks, None));
+                return Ok(None);
             }
             let mut depth = 0usize;
             let mut j = i;
@@ -4319,31 +4346,29 @@ fn extract_insert_overriding(
                 }
                 j += 1;
             }
-            k = close.and_then(|c| next_significant(&toks, c + 1));
+            k = close.and_then(|c| next_significant(toks, c + 1));
         }
     }
-    let Some(ov) = k else { return Ok((toks, None)) };
+    let Some(ov) = k else { return Ok(None) };
     if bare_word(&toks[ov].token).as_deref() != Some("OVERRIDING") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    let kind_at = next_significant(&toks, ov + 1);
+    let kind_at = next_significant(toks, ov + 1);
     let kind = match kind_at.and_then(|i| bare_word(&toks[i].token)).as_deref() {
         Some("SYSTEM") => crate::ir::stmt::Overriding::System,
         Some("USER") => crate::ir::stmt::Overriding::User,
-        _ => return Ok((toks, None)),
+        _ => return Ok(None),
     };
-    let Some(value_at) = kind_at.and_then(|i| next_significant(&toks, i + 1)) else { return Ok((toks, None)) };
+    let Some(value_at) = kind_at.and_then(|i| next_significant(toks, i + 1)) else { return Ok(None) };
     if bare_word(&toks[value_at].token).as_deref() != Some("VALUE") {
-        return Ok((toks, None));
+        return Ok(None);
     }
-    if let Some(after) = next_significant(&toks, value_at + 1) {
+    if let Some(after) = next_significant(toks, value_at + 1) {
         if bare_word(&toks[after].token).as_deref() == Some("DEFAULT") {
             return Err(syntax_error::token_problem(&toks[after], src));
         }
     }
-    let out: Vec<TokenWithSpan> =
-        toks[..ov].iter().chain(&toks[value_at + 1..]).cloned().collect();
-    Ok((out, Some(kind)))
+    Ok(Some((ov..value_at + 1, kind)))
 }
 
 /// A leading `TABLE name` accepts no FROM-clause continuation (gram.y `TABLE relation_expr`): `WHERE`, `GROUP BY`,

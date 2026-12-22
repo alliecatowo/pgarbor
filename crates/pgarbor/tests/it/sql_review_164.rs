@@ -299,3 +299,15 @@ fn table_element_lists_reject_a_trailing_comma() {
     }
     execute(&mut s, "CREATE TABLE dst (a int, LIKE src)");
 }
+
+#[test]
+fn every_cte_insert_keeps_its_own_overriding_clause() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY, v int)");
+    let sql = "WITH a AS (INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (10, 1) RETURNING id), \
+               b AS MATERIALIZED (INSERT INTO t OVERRIDING USER VALUE VALUES (20, 2) RETURNING id), \
+               c AS (SELECT 1), \
+               d AS (INSERT INTO t(id, v) OVERRIDING SYSTEM VALUE VALUES (30, 3) RETURNING id) \
+               SELECT (SELECT id FROM a), (SELECT id FROM b), (SELECT id FROM d)";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(10), Datum::Int4(1), Datum::Int4(30)]]);
+}
