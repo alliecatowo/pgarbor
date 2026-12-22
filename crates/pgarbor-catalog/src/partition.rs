@@ -15,8 +15,11 @@ use std::cmp::Ordering;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{IoConfig, IoCtx};
+use pgarbor_types::names::format_type;
+use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, Datum, TypeEnv, TypeId};
 
+use crate::env::CatalogEnv;
 use crate::model::{PartitionKey, Relation};
 use crate::snapshot::CatalogSnapshot;
 
@@ -427,6 +430,236 @@ pub fn key_names(rel: &Relation) -> Vec<String> {
         .collect()
 }
 
+/// `pg_get_partition_constraintdef(rel)`: the implicit constraint of a partition, ancestors'
+/// terms first (PG `get_partition_qual_relid`). `None` for non-partitions and empty constraints.
+pub fn constraint_def(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
+    let snap = env.snapshot();
+    let mut chain = snap.partition_ancestors(rel);
+    chain.reverse();
+    chain.push(rel);
+    let mut terms = Vec::new();
+    for pair in chain.windows(2) {
+        if let [parent, child] = *pair {
+            partition_terms(env, parent, child, &mut terms)?;
+        }
+    }
+    Ok((!terms.is_empty()).then(|| joined(terms, " AND ")))
+}
+
+fn joined(mut terms: Vec<String>, op: &str) -> String {
+    match terms.len() {
+        0 => "true".to_string(),
+        1 => terms.remove(0),
+        _ => format!("({})", terms.join(op)),
+    }
+}
+
+/// A key item as it appears in a deparsed constraint.
+struct KeyText {
+    ty: TypeId,
+    /// The column or expression.
+    name: String,
+    /// `name`, relabelled when the operator class takes another type (varchar -> text).
+    operand: String,
+}
+
+/// A stored bound value as a deparsed constant (PG `get_const_expr`).
+fn const_sql(env: &CatalogEnv, ty: TypeId, v: &str) -> Result<String> {
+    let bare = match ty.oid {
+        16 => return Ok(if v.starts_with('t') { "true" } else { "false" }.to_string()),
+        23 => !v.starts_with('-'),
+        1700 => v.starts_with(|c: char| c.is_ascii_digit()) && v.contains(['e', 'E', '.']),
+        _ => false,
+    };
+    let text = if bare { v.to_string() } else { quote_literal(v) };
+    let label = match ty.oid {
+        23 => !bare,
+        1700 => !bare || ty.typmod >= 0,
+        _ => true,
+    };
+    Ok(if label { format!("{text}::{}", format_type(env, ty.oid, ty.typmod)?) } else { text })
+}
+
+/// The test that key item `k` equals one of the non-null list values.
+fn list_match(env: &CatalogEnv, k: &KeyText, values: &[&str]) -> Result<String> {
+    let consts = values.iter().map(|v| const_sql(env, k.ty, v)).collect::<Result<Vec<_>>>()?;
+    Ok(match consts.as_slice() {
+        [one] => format!("({} = {one})", k.operand),
+        _ => format!("({} = ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
+    })
+}
+
+fn list_terms(env: &CatalogEnv, k: &KeyText, values: &[&str], has_null: bool) -> Result<Vec<String>> {
+    Ok(match (has_null, values.is_empty()) {
+        (true, true) => vec![format!("({} IS NULL)", k.name)],
+        (true, false) => vec![format!("(({} IS NULL) OR {})", k.name, list_match(env, k, values)?)],
+        (false, true) => Vec::new(),
+        (false, false) => vec![format!("({} IS NOT NULL)", k.name), list_match(env, k, values)?],
+    })
+}
+
+/// The comparisons of one range partition (PG `get_qual_for_range`, without the null tests).
+fn range_terms(env: &CatalogEnv, keys: &[KeyText], lower: &[RangeValue], upper: &[RangeValue]) -> Result<Vec<String>> {
+    let cmp = |i: usize, op: &str, v: &str| -> Result<String> {
+        let k = keys.get(i).ok_or_else(|| PgError::internal("range bound longer than partition key"))?;
+        Ok(format!("({} {op} {})", k.operand, const_sql(env, k.ty, v)?))
+    };
+    let mut terms = Vec::new();
+    // Leading columns with equal bounds are plain equalities.
+    let mut first = 0;
+    while let (Some(RangeValue::Value(l)), Some(RangeValue::Value(u))) = (lower.get(first), upper.get(first)) {
+        if l != u || first + 1 >= keys.len() {
+            break;
+        }
+        terms.push(cmp(first, "=", l)?);
+        first += 1;
+    }
+    for (bound, is_lower) in [(lower, true), (upper, false)] {
+        let mut arms = Vec::new();
+        for last in first..bound.len() {
+            let RangeValue::Value(v) = &bound[last] else { break };
+            let next = bound.get(last + 1);
+            // The arm that includes equality ends the list.
+            let inclusive = if is_lower {
+                matches!(next, None | Some(RangeValue::MinValue))
+            } else {
+                matches!(next, Some(RangeValue::MaxValue))
+            };
+            let op = match (is_lower, inclusive) {
+                (true, true) => ">=",
+                (true, false) => ">",
+                (false, true) => "<=",
+                (false, false) => "<",
+            };
+            let mut arm = Vec::new();
+            for (i, prefix) in bound.iter().enumerate().take(last).skip(first) {
+                if let RangeValue::Value(p) = prefix {
+                    arm.push(cmp(i, "=", p)?);
+                }
+            }
+            arm.push(cmp(last, op, v)?);
+            arms.push(joined(arm, " AND "));
+            if inclusive {
+                break;
+            }
+        }
+        if !arms.is_empty() {
+            terms.push(joined(arms, " OR "));
+        }
+    }
+    Ok(terms)
+}
+
+/// Append the terms `child`'s bound under `parent` contributes.
+fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<String>) -> Result<()> {
+    let snap = env.snapshot();
+    let Some(prel) = snap.relation(parent) else { return Ok(()) };
+    let (Some(key), Some((_, text))) = (&prel.partition_key, snap.relation(child).and_then(|r| r.partition_of.as_ref()))
+    else {
+        return Ok(());
+    };
+    let bound = PartitionBound::parse(text)?;
+    let mut exprs = key.exprs.iter();
+    let mut keys = Vec::new();
+    for (attnum, ty) in key.columns.iter().zip(key_types(prel)) {
+        let name = match prel.column(*attnum) {
+            Some(column) => quote_identifier(&column.name)?,
+            None => {
+                let sql = &exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?.sql;
+                if sql.ends_with(')') && sql.starts_with(|c: char| c.is_alphabetic()) {
+                    sql.clone()
+                } else {
+                    format!("({sql})")
+                }
+            }
+        };
+        let operand = match ty.oid {
+            1043 => format!("({name})::text"),
+            650 => format!("({name})::inet"),
+            _ => name.clone(),
+        };
+        keys.push(KeyText { ty, name, operand });
+    }
+    let not_null: Vec<String> = keys.iter().map(|k| format!("({} IS NOT NULL)", k.name)).collect();
+    match bound {
+        PartitionBound::Hash { modulus, remainder } => {
+            let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();
+            out.push(format!(
+                "satisfies_hash_partition('{parent}'::oid, {modulus}, {remainder}, {})",
+                names.join(", ")
+            ));
+        }
+        PartitionBound::List(values) => {
+            let Some(k) = keys.first() else { return Ok(()) };
+            let present: Vec<&str> = values.iter().flatten().map(String::as_str).collect();
+            out.extend(list_terms(env, k, &present, values.iter().any(Option::is_none))?);
+        }
+        PartitionBound::Range { lower, upper } => {
+            out.extend(not_null);
+            out.extend(range_terms(env, &keys, &lower, &upper)?);
+        }
+        // The default partition holds whatever no sibling accepts.
+        PartitionBound::Default => {
+            let types: Vec<TypeId> = keys.iter().map(|k| k.ty).collect();
+            let mut siblings = Vec::new();
+            for (oid, sibling) in partitions_of(snap, parent)? {
+                if sibling != PartitionBound::Default {
+                    siblings.push((oid, sibling));
+                }
+            }
+            if siblings.is_empty() {
+                return Ok(());
+            }
+            let inner = match key.strategy {
+                b'l' => {
+                    let Some(k) = keys.first() else { return Ok(()) };
+                    let mut has_null = false;
+                    let mut values: Vec<(Datum, &str)> = Vec::new();
+                    for (_, sibling) in &siblings {
+                        let (PartitionBound::List(texts), ResolvedBound::List(datums)) =
+                            (sibling, sibling.resolve(env, &types)?)
+                        else {
+                            continue;
+                        };
+                        for (text, datum) in texts.iter().zip(datums) {
+                            match text {
+                                Some(text) => values.push((datum, text)),
+                                None => has_null = true,
+                            }
+                        }
+                    }
+                    let mut failed = None;
+                    values.sort_by(|a, b| {
+                        cmp_datums(env, k.ty, &a.0, &b.0).unwrap_or_else(|e| {
+                            failed = Some(e);
+                            Ordering::Equal
+                        })
+                    });
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
+                    let values: Vec<&str> = values.iter().map(|(_, text)| *text).collect();
+                    joined(list_terms(env, k, &values, has_null)?, " AND ")
+                }
+                _ => {
+                    let ordered = order_partitions(snap, prel, siblings.iter().map(|(oid, _)| *oid).collect());
+                    let mut items = Vec::new();
+                    for oid in ordered {
+                        if let Some((_, PartitionBound::Range { lower, upper })) = siblings.iter().find(|(o, _)| *o == oid) {
+                            items.push(joined(range_terms(env, &keys, lower, upper)?, " AND "));
+                        }
+                    }
+                    let mut all = not_null;
+                    all.push(joined(items, " OR "));
+                    joined(all, " AND ")
+                }
+            };
+            out.push(format!("(NOT {inner})"));
+        }
+    }
+    Ok(())
+}
+
 /// Direct partitions of `parent` with their stored bounds, ordered by OID.
 pub fn partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, PartitionBound)>> {
     let mut out = Vec::new();
@@ -786,6 +1019,17 @@ pub fn range_text(env: &dyn TypeEnv, types: &[TypeId], vals: &[RangeDatum]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_constraint_terms_match_oracle() {
+        let (_kv, env) = crate::testing::bootstrapped().expect("env");
+        let key = |name: &str| KeyText { ty: TypeId::INT4, name: name.into(), operand: name.into() };
+        let v = |s: &str| RangeValue::Value(s.into());
+        let terms = range_terms(&env, &[key("a"), key("b")], &[v("1"), v("2")], &[v("1"), v("5")]).expect("terms");
+        assert_eq!(terms, ["(a = 1)", "(b >= 2)", "(b < 5)"]);
+        let terms = range_terms(&env, &[key("a"), key("b")], &[v("-3"), RangeValue::MinValue], &[v("3"), v("4")]).expect("terms");
+        assert_eq!(terms, ["(a >= '-3'::integer)", "((a < 3) OR ((a = 3) AND (b < 4)))"]);
+    }
 
     #[test]
     fn bound_text_round_trip() {

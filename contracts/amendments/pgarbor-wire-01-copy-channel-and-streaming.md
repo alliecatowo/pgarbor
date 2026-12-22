@@ -1,4 +1,4 @@
-Status: PARTIAL. Items (a) and (b) landed as amendment `pgarbor-wire-05`; item (c), ordered streaming of multi-statement strings, stays DEFERRED. Until (c) lands, `pgarbor-wire` refuses a multi-statement Query string that contains COPY with 0A000 (WIR-13) before anything runs.
+Status: IMPLEMENTED. Items (a) and (b) landed as amendment `pgarbor-wire-05`. Item (c) is `Session::simple_query_streaming(sql, emit)`: `emit` receives each `StatementOutput` before the next statement runs; the error and final `TxnStatus` are in the returned `SimpleQueryOutput`. This replaces the WIR-13 refusal of COPY in multi-statement strings. The design-around and steward notes below are history.
 Crate: pgarbor-wire
 Affects: pgarbor (embedded API), pgarbor-exec (copy.rs), pgarbor-wire (copy.rs, simple_query.rs)
 Leases: WIR-13 (copy), WIR-11 (simple_query), API-07/API-12 (pgarbor)

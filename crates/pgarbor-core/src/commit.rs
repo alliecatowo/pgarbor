@@ -26,13 +26,15 @@
 //! 7. `Ok(Committed{seq: Some(seq)})`.
 //!
 //! Group commit / fsync batching is out of scope for v1 (2 fsyncs per writing commit).
+use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
+use std::collections::BTreeMap;
 use crate::error;
 use crate::txn::Txn;
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
 use pgarbor_common::{CommitSeq, Oid, RelId, Result, SpaceId};
-use pgarbor_storage::WriteTxn;
+use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
@@ -148,23 +150,43 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     if rec.state == BranchState::Deleted || rec.generation != txn.generation {
         return Err(error::branch_changed_under_transaction(&txn.branch_name));
     }
-    let old_root = match rec.database_root(db) {
-        Some(r) => r,
-        None => return Err(error::database_not_in_branch(db, &txn.branch_name)),
+    let root_of = |database: Oid| {
+        rec.database_root(database).ok_or_else(|| error::database_not_in_branch(database, &txn.branch_name))
     };
-    let batch = txn.overlay.to_batch()?;
-    let new_root = w.apply(old_root, &batch)?;
+    let old_root = root_of(db)?;
+    // Shared rows go to their own tree; both roots move in this one storage transaction.
+    let (local, shared) = if db == SHARED_DATABASE_OID {
+        (txn.overlay.to_batch()?, None)
+    } else {
+        let (shared, local): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
+        let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+        (WriteBatch::from_map(local), shared)
+    };
+    let new_root = w.apply(old_root, &local)?;
+    let mut changed = Vec::with_capacity(2);
+    if new_root != old_root {
+        changed.push((db, new_root));
+    }
+    if let Some(batch) = shared {
+        let old_shared = root_of(SHARED_DATABASE_OID)?;
+        changed.push((SHARED_DATABASE_OID, w.apply(old_shared, &batch)?));
+    }
+    if changed.is_empty() {
+        changed.push((db, new_root));
+    }
     let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
     let new_dir = {
         let mut t = w.tree(dir);
-        ops::advance_head(&mut t, &ctx, &branch, txn.generation, db, new_root)?;
+        for (database, root) in changed {
+            ops::advance_head(&mut t, &ctx, &branch, txn.generation, database, root)?;
+        }
         t.root()
     };
     w.set_directory_root(new_dir);
     Ok(new_root)
 }
 
-/// Durable sequence number of the last commit a txn produced (diagnostics helper used by tests).
 pub fn describe_commit(seq: Option<CommitSeq>) -> String {
     match seq {
         Some(s) => format!("committed at {}", s.0),

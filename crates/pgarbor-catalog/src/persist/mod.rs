@@ -7,6 +7,6 @@ pub mod meta;
 
 pub use codec::{delete_description, delete_object, load_data, put_description, put_object};
 pub use meta::{
-    allocate_oid, bootstrap, bump_version, is_bootstrapped, oid_seed, read_version, CatalogVersion, MemoryOids,
+    allocate_oid, bootstrap, bump_shared_version, bump_version, is_bootstrapped, oid_seed, read_version, CatalogVersion, MemoryOids,
     OidSource, RangeOids, CatalogStore, WithOids,
 };
