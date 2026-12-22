@@ -222,6 +222,7 @@ fn sublink_clause_name(clause: ExprClause) -> &'static str {
         ExprClause::CopyWhere => "COPY FROM WHERE condition",
         ExprClause::GeneratedColumn => "column generation expression",
         ExprClause::PolicyExpression => "policy expression",
+        ExprClause::TriggerWhen => "trigger WHEN condition",
         ExprClause::AlterColumnType => "transform expression",
         other => other.name(),
     }

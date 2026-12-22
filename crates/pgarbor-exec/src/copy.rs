@@ -1284,7 +1284,7 @@ impl CopyFrom<'_> {
             }
         }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
-        let Some(row) = crate::plpgsql::before_row(ex.cx, self.td, event, None, row)? else { return Ok(false) };
+        let Some(row) = crate::triggers::before_row(ex.cx, self.td, event, None, row, &[])? else { return Ok(false) };
         dml_insert::insert_row(ex, self.td, row)?;
         Ok(true)
     }
@@ -1297,6 +1297,7 @@ impl CopyFrom<'_> {
         }
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
+        crate::triggers::before_statement(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
         let mut count = 0u64;
         let mut ticks = 0u32;
         let mut header = self.fmt.opts.header && !binary;
@@ -1335,6 +1336,7 @@ impl CopyFrom<'_> {
             let rows = if self.skipped == 1 { "row was" } else { "rows were" };
             ex.cx.notice(PgError::notice(format!("{} {rows} skipped due to data type incompatibility", self.skipped)));
         }
+        crate::triggers::queue_after_statement(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
         after::finish_query(ex.cx)?;
         Ok(count)
     }

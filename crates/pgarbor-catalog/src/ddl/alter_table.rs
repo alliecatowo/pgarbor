@@ -619,7 +619,7 @@ impl<'a> CatalogTxn<'a> {
         for o in puts {
             self.put(o)?;
         }
-        Ok(())
+        self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&addr), &change, rewriter, &env)
     }
 
     /// RENAME COLUMN on an index: renames the index attribute.
@@ -682,6 +682,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        self.check_column_free_of_triggers(table, attnum, column)?;
         // Generated columns of the same table reading the column.
         for c in rel.columns.iter() {
             if c.dropped || c.attnum == attnum || c.generated.is_none() {

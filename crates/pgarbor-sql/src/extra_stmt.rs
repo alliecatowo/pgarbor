@@ -271,6 +271,8 @@ pub enum ExtraStatement {
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
     /// conversions, collations, extensions, COMMENT ON those): amendment pgarbor-sql-rewrite-rls-merge.
     Ext(crate::ext_stmt::ExtStmt),
+    /// Trigger and event-trigger statements (amendment triggers-01).
+    Trigger(crate::trigger_stmt::TriggerStmt),
     /// `CREATE | ALTER | DROP | COMMENT ON` RULE.
     Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
