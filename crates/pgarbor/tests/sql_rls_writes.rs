@@ -140,3 +140,23 @@ fn a_column_grant_reads_through_policies() {
         assert_eq!(error(&mut s, sql), ("42501".into(), "permission denied for table c".into()), "{sql}");
     }
 }
+
+#[test]
+fn a_locking_read_through_a_view_applies_the_view_owners_update_policies() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE ROLE own; CREATE ROLE cal; GRANT CREATE ON SCHEMA public TO own;
+        CREATE TABLE t(id int); INSERT INTO t VALUES (1), (2), (3); ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+        GRANT SELECT, UPDATE ON t TO own, cal;
+        CREATE POLICY s ON t FOR SELECT USING (true);
+        CREATE POLICY uo ON t FOR UPDATE TO own USING (id <= 2);
+        CREATE POLICY uc ON t FOR UPDATE TO cal USING (id >= 2);
+        SET ROLE own; CREATE VIEW v AS SELECT id FROM t; CREATE VIEW vv AS SELECT id FROM (SELECT id FROM v) q; RESET ROLE;
+        CREATE VIEW vi WITH (security_invoker) AS SELECT id FROM t;
+        GRANT SELECT, UPDATE ON v, vv, vi TO cal; SET ROLE cal");
+    let locked = |s: &mut Session, from: &str| count(s, &format!("SELECT string_agg(id::text, ',') FROM (SELECT id FROM {from} FOR UPDATE) x"));
+    for (from, ids) in [("v", "1,2"), ("vv", "1,2"), ("vi", "2,3"), ("t", "2,3")] {
+        assert_eq!(locked(s, from), Datum::text(ids), "{from}");
+    }
+}
