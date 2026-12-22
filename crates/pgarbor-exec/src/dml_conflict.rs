@@ -123,9 +123,10 @@ fn resolve_conflict(
         let slot = slot_index(root.ncols(), *attnum)?;
         new_row[slot] = value;
     }
-    // Stored generated columns are recomputed over the new row (PG `ExecOnConflictUpdate`).
+    let mut new_row = partition::convert_row(root, td, &new_row);
+    // Stored generated columns are recomputed over the new row (PG `ExecOnConflictUpdate`), by `td`'s
+    // own expressions and in its layout.
     dml_update::recompute_generated(ex, generated, &mut new_row)?;
-    let new_row = partition::convert_row(root, td, &new_row);
     // Only the SET targets: `apply_update` adds the generated columns they change.
     let modified: Vec<i16> = assignments
         .iter()

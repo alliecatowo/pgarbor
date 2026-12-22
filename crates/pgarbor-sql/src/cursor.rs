@@ -363,7 +363,7 @@ mod declare_option_tests {
     fn binary_and_locking_cursors_are_declared() {
         let batch = parse_simple("DECLARE b BINARY CURSOR FOR SELECT 1; DECLARE l CURSOR FOR SELECT * FROM t FOR UPDATE")
             .expect("parses");
-        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: Some(true), .. }));
+        assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: None, .. }));
         assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: Some(false), .. }));
     }
 }

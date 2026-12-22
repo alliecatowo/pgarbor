@@ -131,7 +131,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::model::{ArgMode, ObjClass, ObjectAddress as ObjAddr, StoredCast};
-use pgarbor_types::catalog_data::builtin_proc;
+use pgarbor_types::catalog_data::{builtin_proc, TABLE_AT_OID, TABLE_AT_SHAPED_OID};
 use pgarbor_types::{names, oids};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastPlan;
@@ -571,7 +571,8 @@ impl<'e> Printer<'e> {
     /// the column definition list written after it.
     fn needs_coldefs(&self, e: &BoundExpr) -> bool {
         let ExprKind::FuncCall(fc) = &e.kind else { return false };
-        if e.ty.oid != oids::RECORD {
+        // The branch table functions take their columns from that branch's table and accept no list.
+        if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
             return false;
         }
         let outs = if fc.func < 16384 {

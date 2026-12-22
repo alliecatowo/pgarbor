@@ -7597,10 +7597,9 @@ mod tests {
     }
 
     #[test]
-    fn type_and_domain_grants_are_leased_and_notify_accepts_dollar_payload() {
+    fn type_and_domain_grants_parse_and_notify_accepts_dollar_payload() {
         for sql in ["GRANT USAGE ON TYPE public.e TO r", "REVOKE USAGE ON DOMAIN public.d FROM PUBLIC"] {
-            let e = parse_one(sql).err();
-            assert!(e.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED), "{sql}");
+            assert!(parse_one(sql).is_ok(), "{sql}");
         }
         // A table named type is still a table.
         let table = parse_one("GRANT SELECT ON type TO r").err();

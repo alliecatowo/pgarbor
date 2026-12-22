@@ -3283,8 +3283,11 @@ mod tests {
             ExtraStatement::Cluster { table: Some(name(&["t"])), index: Some(ident("i")), verbose: false }
         );
         assert_eq!(ok("CLUSTER t"), ExtraStatement::Cluster { table: Some(name(&["t"])), index: None, verbose: false });
-        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
-        assert_eq!(ok("CLUSTER (VERBOSE OFF) t"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
+        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Cluster { table: None, index: None, verbose: true });
+        assert_eq!(
+            ok("CLUSTER (VERBOSE OFF) t"),
+            ExtraStatement::Cluster { table: Some(name(&["t"])), index: None, verbose: false }
+        );
         let e = err("CLUSTER (Bogus) t");
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(e.message, "unrecognized CLUSTER option \"bogus\"");
@@ -3629,11 +3632,6 @@ mod tests {
                 ],
             }
         );
-    }
-
-    #[test]
-    fn unsupported_commands_keep_feature_text() {
-        assert_eq!(ok("CLUSTER VERBOSE"), ExtraStatement::Unsupported { feature: "CLUSTER VERBOSE".into() });
     }
 
     #[test]
