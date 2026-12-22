@@ -255,7 +255,11 @@ fn subarray(args: &[Datum]) -> Result<Option<Output>> {
     let count = v.len() as i64;
     let start = i64::from(int4(args, 1)?);
     let length = if args.len() > 2 { i64::from(int4(args, 2)?) } else { 0 };
-    let start = if start > 0 { start - 1 } else { count + start };
+    let start = match start {
+        s if s > 0 => s - 1,
+        s if s < 0 => count + s,
+        _ => 0,
+    };
     let end = match length {
         0 => count,
         l if l < 0 => count + l,
