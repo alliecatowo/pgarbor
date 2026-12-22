@@ -127,6 +127,15 @@ pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::resu
     lookup_zone(name)
 }
 
+/// Like [`lookup_zone_in`] for a word with digits or punctuation, which PostgreSQL hands to `pg_tzset`:
+/// a POSIX TZ string such as `e3` also names a zone.
+pub(crate) fn lookup_tzset_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    Ok(match lookup_zone_in(setting, name)? {
+        Err(_) if Zone::posix(name).is_some() => Ok(ZoneSpec::Region(name.to_string())),
+        found => found,
+    })
+}
+
 /// Separates the zone and the abbreviation in a [`ZoneSpec::Region`] from [`lookup_zone_in`].
 const ABBREV_SEPARATOR: char = ' ';
 

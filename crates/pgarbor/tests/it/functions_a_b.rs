@@ -41,3 +41,15 @@ fn to_reg_functions_read_numbers_and_report_only_hard_errors() {
         assert_eq!(error.sqlstate.code(), state, "{sql}");
     }
 }
+
+#[test]
+fn a_posix_zone_in_date_time_input_is_not_an_unknown_zone() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    let sql = "SELECT ('2024-01-01 10:00 e3'::timestamptz = '2024-01-01 13:00+00'), '10:00 e3'::timetz::text";
+    assert_eq!(row(&mut s, sql), [Datum::Bool(true), Datum::Text("10:00:00-03".into())]);
+    for sql in ["SELECT 'e3'::time", "SELECT 'a1'::timetz", "SELECT '10:00 a1b'::timetz"] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "22007", "{sql}");
+    }
+}

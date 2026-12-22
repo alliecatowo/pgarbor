@@ -127,7 +127,7 @@ impl<'a> Cursor<'a> {
             }
             end = self.at;
         }
-        (end - start >= 3).then(|| String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
+        (end > start).then(|| String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
     }
     fn rule_day(&mut self) -> Option<(RuleDay, i64)> {
         let day = if self.eat(b'J') {
