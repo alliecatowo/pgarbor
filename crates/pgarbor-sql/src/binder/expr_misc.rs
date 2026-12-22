@@ -48,6 +48,9 @@
 //!   `INTERVAL '1-2' YEAR TO MONTH`: build a typed literal of type `interval` with the `TypeName`
 //!   interval range/precision (same as `literal::bind_typed_string` with an `interval` type);
 //!   non-literal `value` expressions -> 0A000 (PG's grammar only allows string literals there).
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
+use crate::source::SourceMap;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
@@ -201,7 +204,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[Expr], pos: Option<u3
 /// `Expr::Array`.
 pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if elems.is_empty() {
-        return Err(empty_array_error(pos));
+        return Err(empty_array_error(pos.or_else(|| uncast_empty_array_pos(b.src))));
     }
     let bound = bind_array_elems(b, elems, ec)?;
     // PG transformArrayExpr: the element type is the common type of the elements (context ARRAY).
@@ -590,6 +593,35 @@ fn empty_array_error(pos: Option<u32>) -> PgError {
         "Explicitly cast to the desired type, for example ARRAY[]::integer[].",
     );
     diag::with_position(e, pos)
+}
+
+/// Position of the first `ARRAY[]` of the statement that no cast names a type for, which is the one PG
+/// reports. sqlparser gives an empty constructor no span, so it is found in the source text.
+fn uncast_empty_array_pos(src: &SourceMap) -> Option<u32> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, src.text()).tokenize_with_location().ok()?;
+    let sig: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let is = |k: usize, word: &str| {
+        matches!(sig.get(k).map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    let at = |k: usize| sig.get(k).map(|t| &t.token);
+    (0..sig.len())
+        .find(|&k| {
+            if !is(k, "array") || !matches!(at(k + 1), Some(Token::LBracket)) || !matches!(at(k + 2), Some(Token::RBracket)) {
+                return false;
+            }
+            // `ARRAY[]::t`, `(ARRAY[])::t` and `CAST(ARRAY[] AS t)` are typed.
+            let mut after = k + 3;
+            while matches!(at(after), Some(Token::RParen)) {
+                after += 1;
+            }
+            let mut before = k;
+            while before > 0 && matches!(at(before - 1), Some(Token::LParen)) {
+                before -= 1;
+            }
+            let in_cast = before < k && before > 0 && is(before - 1, "cast") && is(k + 3, "as");
+            !matches!(at(after), Some(Token::DoubleColon)) && !in_cast
+        })
+        .and_then(|k| src.char_pos(sig[k].span.start))
 }
 
 /// 2202E `multidimensional arrays must have array expressions with matching dimensions`.
@@ -1031,6 +1063,12 @@ mod tests {
         assert_eq!(case_mismatch_position(env, &results), Some(34));
         let reversed = [BoundArg::new(array_of(1, false), Some(35)), BoundArg::new(int4_const(1), Some(28))];
         assert_eq!(case_mismatch_position(env, &reversed), Some(28));
+    }
+
+    #[test]
+    fn the_uncast_empty_array_is_the_one_located() {
+        let src = SourceMap::new("SELECT ARRAY[]::int[], CAST(ARRAY[] AS int[]), ARRAY[]");
+        assert_eq!(uncast_empty_array_pos(&src), Some(48));
     }
 
     #[test]
