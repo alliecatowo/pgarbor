@@ -134,7 +134,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
     for fk in referencing {
         let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
-        fire_action_on(ex, &fk_td, &fk, old_key, new_key)?;
+        crate::plpgsql::at_trigger_depth(|| fire_action_on(ex, &fk_td, &fk, old_key, new_key))?;
     }
     Ok(())
 }
@@ -573,8 +573,40 @@ fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datu
     cast_value(ex, &value, expr.ty, col_ty)
 }
 
-/// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs).
+/// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
+/// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
 fn change_referencing(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    old_key: &[Datum],
+    new_key: Option<&[Datum]>,
+) -> Result<()> {
+    let snapshot = ex.cx.se.env.snapshot();
+    let owner = snapshot
+        .relation(fk_td.oid)
+        .ok_or_else(|| PgError::internal("referencing table not found"))?
+        .owner;
+    // Its BEFORE triggers may write the rows it is about to change.
+    let has_triggers = snapshot
+        .triggers_of(fk_td.oid)
+        .any(|t| t.row && t.timing == pgarbor_catalog::model::TriggerTiming::Before);
+    let view = if has_triggers { ex.cx.txn.open_read_view() } else { None };
+    let caller_view = std::mem::replace(&mut ex.cx.stmt.view, view);
+    let out = if owner == ex.cx.se.env.current_user() {
+        change_referencing_rows(ex, fk_td, fk, action, old_key, new_key)
+    } else {
+        let rt = &mut *ex.rt;
+        crate::plfunc::as_user(&mut *ex.cx, owner, |cx| {
+            change_referencing_rows(&mut Executor::new(rt, cx), fk_td, fk, action, old_key, new_key)
+        })
+    };
+    ex.cx.stmt.view = caller_view;
+    out
+}
+
+fn change_referencing_rows(
     ex: &mut Executor,
     fk_td: &TableDesc,
     fk: &FkDesc,
@@ -596,47 +628,59 @@ fn change_referencing(
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
-        let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, &fk_key)? else {
-            continue;
-        };
-        let applied = match action {
-            FkAction::Cascade => match &new_fk_vals {
-                None => apply_delete(ex, fk_td, rowid, &img).map(|_| ()),
-                Some(vals) => {
-                    let mut row = img.clone();
-                    for (a, v) in fk.cols.iter().zip(vals.iter()) {
-                        set_col(&mut row, *a, v.clone())?;
-                    }
-                    apply_update(ex, fk_td, rowid, &img, row, Some(fk.cols.as_slice())).map(|_| ())
-                }
-            },
-            FkAction::SetNull | FkAction::SetDefault => {
-                let mut row = img.clone();
-                for a in &set_cols {
-                    let v = if action == FkAction::SetNull {
-                        Datum::Null
-                    } else {
-                        column_default(ex, fk_td, *a, &img)?
-                    };
-                    set_col(&mut row, *a, v)?;
-                }
-                apply_update(ex, fk_td, rowid, &img, row, Some(set_cols.as_slice())).map(|_| ())
-            }
-            FkAction::NoAction | FkAction::Restrict => {
-                return Err(PgError::internal("unexpected referential action in cascade"));
-            }
-        };
-        if let Err(e) = applied {
-            // PG runs these actions as SPI statements, so a constraint failure on the referencing
-            // row is reported with the statement as its CONTEXT (`ri_triggers.c`).
-            if e.sqlstate.class() == "23" {
-                let sql = referencing_action_sql(fk_td, fk, action, &set_cols, new_fk_vals.is_some())?;
-                return Err(e.with_context_line(sql));
-            }
-            return Err(e);
+        let new_vals = new_fk_vals.as_deref();
+        if let Err(e) = change_referencing_row(ex, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
+            // PG runs these actions as SPI statements, so an error of the referencing row's constraints
+            // or triggers is reported with the statement as its CONTEXT (`ri_triggers.c`).
+            let sql = referencing_action_sql(fk_td, fk, action, &set_cols, new_vals.is_some())?;
+            return Err(e.with_context_line(sql));
         }
     }
     Ok(())
+}
+
+/// Apply the action to one referencing row, unless it stopped referencing the old key.
+#[allow(clippy::too_many_arguments)]
+fn change_referencing_row(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    rowid: u64,
+    mode: LockMode,
+    fk_key: &[Datum],
+    new_fk_vals: Option<&[Datum]>,
+    set_cols: &[i16],
+) -> Result<()> {
+    // Only the table's own BEFORE triggers, fired for an earlier row, can have written this one.
+    // PostgreSQL notices while fetching the row for them and says "updated" for a DELETE as well.
+    rowstore::check_not_self_modified(ex, fk_td.oid, rowid, "updated")?;
+    let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, fk_key)? else { return Ok(()) };
+    let mut row = img.clone();
+    let changed = match (action, new_fk_vals) {
+        (FkAction::Cascade, None) => return apply_delete(ex, fk_td, rowid, &img, "deleted").map(|_| ()),
+        (FkAction::Cascade, Some(vals)) => {
+            for (a, v) in fk.cols.iter().zip(vals.iter()) {
+                set_col(&mut row, *a, v.clone())?;
+            }
+            fk.cols.as_slice()
+        }
+        (FkAction::SetNull | FkAction::SetDefault, _) => {
+            for a in set_cols {
+                let v = if action == FkAction::SetNull {
+                    Datum::Null
+                } else {
+                    column_default(ex, fk_td, *a, &img)?
+                };
+                set_col(&mut row, *a, v)?;
+            }
+            set_cols
+        }
+        (FkAction::NoAction | FkAction::Restrict, _) => {
+            return Err(PgError::internal("unexpected referential action in cascade"));
+        }
+    };
+    apply_update(ex, fk_td, rowid, &img, row, Some(changed)).map(|_| ())
 }
 
 /// The statement PG's RI trigger runs on the referencing table: `UPDATE ONLY` for SET NULL /

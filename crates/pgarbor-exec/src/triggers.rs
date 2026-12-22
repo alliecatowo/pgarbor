@@ -141,6 +141,7 @@ fn suppress_redundant_updates(
     if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
         return Ok(None);
     }
+    // Like every trigger result, the row has the live columns only.
     Ok(Some(new_live))
 }
 

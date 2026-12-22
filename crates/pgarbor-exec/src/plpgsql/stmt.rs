@@ -873,6 +873,14 @@ impl Interp {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
         let (v, t) = self.eval_expr(cx, e, None)?;
+        let returns_row = matches!(self.ret_type.oid, oids::TRIGGER | oids::RECORD)
+            || plfunc::composite_fields(cx, self.ret_type.oid).is_some();
+        if returns_row && !matches!(v, Datum::Null | Datum::Record(_)) {
+            return Err(PgError::new(
+                SqlState::DATATYPE_MISMATCH,
+                "cannot return non-composite value from function returning composite type",
+            ));
+        }
         self.retval = Some((v, t));
         self.returned = true;
         Ok(Flow::Return)
