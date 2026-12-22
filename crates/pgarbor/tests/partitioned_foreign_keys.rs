@@ -260,3 +260,18 @@ fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
     execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
 }
+
+#[test]
+fn detach_looks_for_departed_keys_in_a_complete_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    // The partial index matches the key columns and is older than the index of the constraint.
+    execute(s, "CREATE TABLE p(id int UNIQUE) PARTITION BY LIST (id);
+        CREATE TABLE c1(id int);
+        CREATE UNIQUE INDEX aaa ON c1 (id) WHERE id > 1;
+        ALTER TABLE p ATTACH PARTITION c1 FOR VALUES IN (1, 2);
+        CREATE TABLE r(id int REFERENCES p (id));
+        INSERT INTO p VALUES (1); INSERT INTO r VALUES (1)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", "removing partition \"c1\" violates foreign key constraint \"r_id_fkey_1\"");
+}

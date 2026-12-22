@@ -384,7 +384,10 @@ fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc,
         there.ref_index = td
             .indexes
             .iter()
-            .find(|i| i.unique && i.keys.len() == there.ref_cols.len() && index_order(i, &there.ref_cols).is_ok())
+            // A partial index has no entry for the rows outside its predicate.
+            .find(|i| {
+                i.unique && i.predicate.is_none() && i.keys.len() == there.ref_cols.len() && index_order(i, &there.ref_cols).is_ok()
+            })
             .map(|i| i.oid)
             .ok_or_else(|| PgError::internal(format!("relation {holder} lacks the referenced unique index")))?;
         if referenced_row_exists(ex, &td, &there, &ref_types, &probe)? {
