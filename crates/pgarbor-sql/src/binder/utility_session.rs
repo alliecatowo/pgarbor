@@ -53,11 +53,13 @@ use sqlparser::ast::{
     TransactionMode, TransactionModifier, UnaryOperator, Value,
 };
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
 use crate::diag;
 use crate::extra_stmt::TxnCommandKind;
+use crate::ir::ExprKind;
+use pgarbor_types::Datum;
 use crate::ir::{
-    BoundStatement, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
+    BoundStatement, ConstraintsSet, DiscardKind, IsolationLevel, SetScope, SetStmt, SetValue, TransactionStmt, TxnModes,
 };
 
 /// Outcome of rendering one `SET` argument: a value text, or the `DEFAULT` keyword (which PG turns
@@ -156,12 +158,20 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
                 _ => Err(diag::syntax("syntax error", b.pos(expr))),
             }
         }
-        // `SET TIME ZONE INTERVAL '...'` needs PG's interval normalization (`interval_in` then
-        // `interval_out`), which this engine does not have yet.
-        Expr::Interval(_) if zone => Err(PgError::unimplemented(
-            "SQL-40",
-            "SET TIME ZONE with an INTERVAL value (interval normalization)",
-        )),
+        // `SET TIME ZONE INTERVAL '...'`: the value is the interval as an ISO offset.
+        Expr::Interval(_) if zone => {
+            let bound = crate::binder::expr_misc::bind_interval(b, expr, ExprCtx::values())?;
+            let ExprKind::Const(Datum::Interval(iv)) = bound.kind else {
+                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with a computed INTERVAL value"));
+            };
+            if iv.months != 0 || iv.days != 0 || iv.is_infinite() {
+                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with months or days in the INTERVAL"));
+            }
+            let secs = iv.micros.unsigned_abs() / 1_000_000;
+            let sign = if iv.micros < 0 { "-" } else { "+" };
+            let text = format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+            Ok(Arg::Text(format!("interval '{text}'")))
+        }
         _ => Err(diag::syntax("syntax error", b.pos(expr))),
     }
 }
@@ -443,19 +453,9 @@ pub fn bind_transaction_modes(
 }
 
 /// `SET CONSTRAINTS` (from `ExtraStatement::SetConstraints`).
-///
-/// `ALL IMMEDIATE` is accepted as a no-op (every constraint is already immediate). `DEFERRED` needs
-/// deferrable constraints, which do not exist yet, and naming constraints needs a catalog lookup
-/// (42704) that this binder does not do; both are reported as unsupported, never silently ignored.
 pub fn bind_set_constraints(b: &mut Binder, names: Option<&[ObjectName]>, deferred: bool) -> Result<BoundStatement> {
-    let _ = b;
-    if deferred {
-        return Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS ... DEFERRED"));
-    }
-    if names.is_some() {
-        return Err(PgError::unimplemented("SQL-40", "SET CONSTRAINTS with constraint names"));
-    }
-    Ok(BoundStatement::Noop { tag: "SET CONSTRAINTS".to_string(), notices: Vec::new() })
+    let names = names.map(|names| names.iter().map(|n| b.qual(n)).collect::<Result<Vec<_>>>()).transpose()?;
+    Ok(BoundStatement::SetConstraints(ConstraintsSet { names, deferred }))
 }
 
 #[cfg(test)]
@@ -607,19 +607,18 @@ mod tests {
     }
 
     #[test]
-    fn set_constraints_all_immediate_is_noop() {
-        let got = with_binder("SET CONSTRAINTS ALL IMMEDIATE", |b| bind_set_constraints(b, None, false))
+    fn set_constraints_keeps_names_for_the_executor() {
+        let got = with_binder("SET CONSTRAINTS ALL DEFERRED", |b| bind_set_constraints(b, None, true))
             .expect("context builds")
             .expect("binds");
-        assert_eq!(got, BoundStatement::Noop { tag: "SET CONSTRAINTS".to_string(), notices: Vec::new() });
-    }
-
-    #[test]
-    fn set_constraints_deferred_is_unsupported() {
-        let err = with_binder("SET CONSTRAINTS ALL DEFERRED", |b| bind_set_constraints(b, None, true))
+        assert_eq!(got, BoundStatement::SetConstraints(ConstraintsSet { names: None, deferred: true }));
+        let name = ObjectName::from(vec![Ident::new("S"), Ident::new("c")]);
+        let got = with_binder("SET CONSTRAINTS S.c IMMEDIATE", |b| bind_set_constraints(b, Some(&[name.clone()]), false))
             .expect("context builds")
-            .err()
-            .expect("must fail");
-        assert_eq!(err.sqlstate.code(), "0A000");
+            .expect("binds");
+        let BoundStatement::SetConstraints(ConstraintsSet { names: Some(names), deferred: false }) = got else {
+            panic!("unexpected statement");
+        };
+        assert_eq!(names.iter().map(|n| n.display()).collect::<Vec<_>>(), ["s.c"]);
     }
 }

@@ -42,7 +42,7 @@ use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
 
 /// Run one catalog statement, execute its data follow-ups, and report the command tag.
-fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
+pub(crate) fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
     let (_, outcome) = run_ddl(cx, f)?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
@@ -74,7 +74,15 @@ pub fn exec_create_schema(cx: &mut ExecContext, name: &str, owner: Oid, if_not_e
     ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists))
 }
 
+/// CREATE INDEX reads the table once, so no writer may be active while it does and every committed
+/// row must be visible to it: PG `DefineIndex` takes the same `ShareLock`.
 pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
+    use pgarbor_core::{locks::LockMode, WaitPolicy};
+    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
+    }
+    cx.txn.ensure_rewrite_snapshot()?;
+    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
 

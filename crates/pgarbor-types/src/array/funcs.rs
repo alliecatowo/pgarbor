@@ -39,7 +39,9 @@ use crate::enum_type;
 use crate::func::{FuncImpl, SetIter};
 use crate::io;
 use crate::names::display_name;
+use crate::numeric;
 use crate::oids;
+use crate::range;
 use crate::registry;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
@@ -492,6 +494,9 @@ enum HashKind {
     Uuid,
     /// Carries the enum type: values are label text, `hashenum` hashes the label's pg_enum OID.
     Enum(Oid),
+    Numeric,
+    Array,
+    Range,
 }
 
 /// The type under any stack of domains: a domain hashes like its base type.
@@ -529,6 +534,7 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
         oids::BPCHAR => HashKind::Bpchar,
         oids::BYTEA => HashKind::Bytea,
         oids::UUID => HashKind::Uuid,
+        oids::NUMERIC => HashKind::Numeric,
         oids::JSON => {
             return Err(PgError::new(
                 SqlState::UNDEFINED_FUNCTION,
@@ -536,6 +542,8 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid) -> Result<HashKind> {
             ))
         }
         _ if env.enum_labels(base).is_some() => HashKind::Enum(base),
+        _ if env.type_info(base).is_some_and(|t| t.is_range() || t.is_multirange()) => HashKind::Range,
+        _ if registry::is_array_type(env, base) => HashKind::Array,
         _ => {
             return Err(PgError::unimplemented(
                 "TYP-38",
@@ -588,6 +596,9 @@ fn hash32(env: &dyn TypeEnv, kind: HashKind, d: &Datum) -> Result<u32> {
         (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(s.trim_end_matches(' ').as_bytes()),
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes(b),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes(u),
+        (HashKind::Numeric, Datum::Numeric(n)) => Ok(numeric::funcs::hash_value(n, None)? as u32),
+        (HashKind::Array, Datum::Array(a)) => Ok(hash_array_value(env, a, None)? as u32),
+        (HashKind::Range, d) => Ok(range::funcs::hash(env, d, None)? as u32),
         (_, other) => Err(type_mismatch("hashable array element", other)),
     }
 }
@@ -616,7 +627,19 @@ fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64
         }
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes_extended(b, seed),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes_extended(u, seed),
+        (HashKind::Numeric, Datum::Numeric(n)) => numeric::funcs::hash_value(n, Some(seed)),
+        (HashKind::Array, Datum::Array(a)) => hash_array_value(env, a, Some(seed)),
+        (HashKind::Range, d) => range::funcs::hash(env, d, Some(seed)),
         (_, other) => Err(type_mismatch("hashable array element", other)),
+    }
+}
+
+/// PostgreSQL's default hash of one non-NULL value of type `ty` (32-bit, or 64-bit when seeded).
+pub(crate) fn hash_element(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u64>) -> Result<u64> {
+    let kind = hash_kind(env, ty)?;
+    match seed {
+        None => Ok(u64::from(hash32(env, kind, d)?)),
+        Some(seed) => hash64(env, kind, d, seed),
     }
 }
 

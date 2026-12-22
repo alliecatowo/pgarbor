@@ -39,6 +39,8 @@ pub mod class_oid {
     pub const PG_AMPROC: Oid = 2603;
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
+    pub const PG_TS_DICT: Oid = 3600;
+    pub const PG_TRANSFORM: Oid = 3576;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -76,6 +78,9 @@ pub enum ObjClass {
     AmProc,
     Conversion,
     TsConfig,
+    TsDictionary,
+    /// pg_transform (amendment pgarbor-catalog-languages).
+    Transform,
 }
 
 impl ObjClass {
@@ -106,6 +111,8 @@ impl ObjClass {
             ObjClass::AmProc => PG_AMPROC,
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
+            ObjClass::TsDictionary => PG_TS_DICT,
+            ObjClass::Transform => PG_TRANSFORM,
         }
     }
 
@@ -136,6 +143,8 @@ impl ObjClass {
             PG_AMPROC => ObjClass::AmProc,
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
+            PG_TS_DICT => ObjClass::TsDictionary,
+            PG_TRANSFORM => ObjClass::Transform,
             _ => return None,
         })
     }
@@ -183,11 +192,17 @@ impl ObjectAddress {
         matches!(self.class, ObjClass::Relation) && self.sub_id != 0
     }
     /// Pinned (system) objects can never be dropped: every OID below `FIRST_NORMAL_OID` except the
-    /// bootstrap-mutable `public` namespace (2200). PG reports dropping them as 2BP01
-    /// `cannot drop <desc> because it is required by the database system`.
+    /// bootstrap-mutable `public` namespace (2200) and the objects of the preinstalled extension
+    /// `plpgsql` (created by initdb after PG's pin limit, OID 12000). PG reports dropping them as
+    /// 2BP01 `cannot drop <desc> because it is required by the database system`.
     pub fn is_pinned(&self) -> bool {
-        self.oid < pgarbor_common::FIRST_NORMAL_OID
-            && !(self.class == ObjClass::Namespace && self.oid == crate::builtin::PUBLIC_NAMESPACE)
+        let unpinned = match self.class {
+            ObjClass::Namespace => self.oid == crate::builtin::PUBLIC_NAMESPACE,
+            ObjClass::Extension | ObjClass::Language => self.oid >= crate::builtin::FIRST_UNPINNED_OID,
+            ObjClass::Proc => crate::builtin::PLPGSQL_HANDLERS.contains(&self.oid),
+            _ => false,
+        };
+        self.oid < pgarbor_common::FIRST_NORMAL_OID && !unpinned
     }
 }
 
@@ -257,16 +272,39 @@ pub struct StoredExpr {
     pub bound: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<ObjectAddress>,
+    /// - `casts`: how each conversion without a built-in `pg_cast` row was done. PG stores the function
+    ///   call itself, so DROP CAST or a later CREATE CAST does not change what is stored. Text only
+    ///   says `x::t`, so the choice is recorded here and used again on every re-bind.
+    #[serde(default)]
+    pub casts: Vec<StoredCast>,
+}
+
+/// One conversion used by a stored expression (see `StoredExpr::casts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCast {
+    pub source: Oid,
+    pub target: Oid,
+    /// The cast function; 0 for a binary-coercible or I/O conversion.
+    pub func: Oid,
+    /// The weakest context it applied in: b'i', b'a' or b'e'.
+    pub context: u8,
+    /// b'f' function, b'b' binary-coercible, b'i' I/O conversion.
+    pub method: u8,
 }
 
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new() }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new() }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {
         self.depends_on = deps;
+        self
+    }
+    /// Same expression with its recorded conversions.
+    pub fn with_casts(mut self, casts: Vec<StoredCast>) -> StoredExpr {
+        self.casts = casts;
         self
     }
 }

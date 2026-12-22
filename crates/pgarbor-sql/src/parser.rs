@@ -269,6 +269,7 @@ fn stage_statement(
         strict_check::check(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
+        let toks = crate::parser_returning::mark_returning_options(toks, src)?;
         let toks = strip_like_options(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
@@ -2077,64 +2078,6 @@ fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// `JSON_TABLE` named columns without a `PATH` clause take the default path `$."name"` (PG gram.y
-/// `makeJsonTablePath`). sqlparser 0.63 requires `PATH`, so the default is spelled out before the column's
-/// closing `,` or `)`. Only the `COLUMNS (...)` lists of a `JSON_TABLE` call are rewritten.
-fn json_table_default_paths(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if !sig.iter().any(|&i| bare_word(&toks[i].token).as_deref() == Some("JSON_TABLE")) {
-        return toks.to_vec();
-    }
-    // (token index, token) pairs: each token is inserted right before the token at that index.
-    let mut inserts: Vec<(usize, Token)> = Vec::new();
-    for k in 0..sig.len() {
-        let opens_columns = bare_word(&toks[sig[k]].token).as_deref() == Some("COLUMNS")
-            && matches!(sig.get(k + 1).map(|&j| &toks[j].token), Some(Token::LParen));
-        if !opens_columns {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut item: Vec<usize> = Vec::new();
-        for &j in &sig[k + 2..] {
-            let ends_item = match toks[j].token {
-                Token::LParen => {
-                    depth += 1;
-                    false
-                }
-                Token::RParen if depth == 0 => true,
-                Token::RParen => {
-                    depth -= 1;
-                    false
-                }
-                Token::Comma if depth == 0 => true,
-                _ => false,
-            };
-            if !ends_item {
-                item.push(j);
-                continue;
-            }
-            if let Some(path) = default_json_path(toks, &item) {
-                inserts.push((j, Token::make_keyword("PATH")));
-                inserts.push((j, Token::SingleQuotedString(path)));
-            }
-            item.clear();
-            if matches!(toks[j].token, Token::RParen) {
-                break;
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(toks.len() + inserts.len());
-    for (i, t) in toks.iter().enumerate() {
-        for (at, token) in &inserts {
-            if *at == i {
-                out.push(TokenWithSpan::new(token.clone(), t.span));
-            }
-        }
-        out.push(t.clone());
-    }
-    out
-}
-
 /// Suffix of the function name `JSON_OBJECT` / `JSON_OBJECTAGG` when the call carried `WITH UNIQUE KEYS`.
 /// sqlparser 0.63 cannot parse that clause, so [`mark_json_unique_keys`] removes it and renames the
 /// function to a quoted identifier ending in this marker (it holds a NUL, which PostgreSQL identifiers
@@ -2204,308 +2147,6 @@ fn mark_json_unique_keys(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     out
-}
-
-/// Parse-analysis errors of SQL/JSON clauses that PG reports before anything runs (parse_expr.c
-/// `transformJsonFuncExpr`, parse_jsontable.c `transformJsonTable`): `WITH [CONDITIONAL|UNCONDITIONAL]
-/// [ARRAY] WRAPPER OMIT QUOTES` (JSON_QUERY and JSON_TABLE columns), a top-level `JSON_TABLE` `ON ERROR`
-/// behavior other than `EMPTY [ARRAY]` / `ERROR`, and a second `FOR ORDINALITY` column in one `COLUMNS`
-/// list. All are 42601; sqlparser 0.63 cannot parse these calls, so they are checked on the tokens.
-fn check_json_clause_errors(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if !sig.iter().any(|&i| matches!(bare_word(&toks[i].token).as_deref(), Some("JSON_QUERY" | "JSON_TABLE"))) {
-        return Ok(());
-    }
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
-    let at = |e: PgError, k: usize| match src.char_pos(toks[sig[k]].span.start) {
-        Some(pos) => e.with_position(pos),
-        None => e,
-    };
-    let close_of = |open: usize| -> Option<usize> {
-        let mut depth = 0usize;
-        for m in open..sig.len() {
-            match tok(m) {
-                Some(Token::LParen) => depth += 1,
-                Some(Token::RParen) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(m);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-    // Top-level ON ERROR of JSON_TABLE.
-    for k in 1..sig.len() {
-        if word(k - 1).as_deref() != Some("JSON_TABLE") || !matches!(tok(k), Some(Token::LParen)) {
-            continue;
-        }
-        let Some(end) = close_of(k) else { continue };
-        let mut depth = 0usize;
-        let mut cols_close = None;
-        let mut m = k;
-        while m < end {
-            match tok(m) {
-                Some(Token::LParen) => depth += 1,
-                Some(Token::RParen) => depth = depth.saturating_sub(1),
-                _ if depth == 1 && word(m).as_deref() == Some("COLUMNS") && matches!(tok(m + 1), Some(Token::LParen)) => {
-                    cols_close = close_of(m + 1);
-                    break;
-                }
-                _ => {}
-            }
-            m += 1;
-        }
-        let Some(cc) = cols_close else { continue };
-        let first = cc + 1;
-        if first < end && matches!(word(first).as_deref(), Some("NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "DEFAULT")) {
-            let has_on_error = (first..end).any(|j| word(j).as_deref() == Some("ON") && word(j + 1).as_deref() == Some("ERROR"));
-            if has_on_error {
-                let e = PgError::syntax("invalid ON ERROR behavior", None)
-                    .with_detail("Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.");
-                return Err(at(e, first));
-            }
-        }
-    }
-    // A second FOR ORDINALITY column in one COLUMNS list.
-    for k in 1..sig.len() {
-        if word(k - 1).as_deref() != Some("COLUMNS") || !matches!(tok(k), Some(Token::LParen)) {
-            continue;
-        }
-        let Some(end) = close_of(k) else { continue };
-        let mut depth = 0usize;
-        let mut start = k + 1;
-        let mut seen = false;
-        for m in k + 1..=end {
-            let boundary = match tok(m) {
-                Some(Token::LParen) => {
-                    depth += 1;
-                    false
-                }
-                Some(Token::RParen) if m < end => {
-                    depth = depth.saturating_sub(1);
-                    false
-                }
-                Some(Token::Comma) => depth == 0,
-                Some(Token::RParen) => true,
-                _ => false,
-            };
-            if !boundary {
-                continue;
-            }
-            if word(start + 1).as_deref() == Some("FOR") && word(start + 2).as_deref() == Some("ORDINALITY") {
-                if seen {
-                    return Err(at(PgError::syntax("only one FOR ORDINALITY column is allowed", None), start));
-                }
-                seen = true;
-            }
-            start = m + 1;
-        }
-    }
-    // WITH WRAPPER together with OMIT QUOTES.
-    for q in 1..sig.len() {
-        if word(q).as_deref() != Some("OMIT") || word(q + 1).as_deref() != Some("QUOTES") {
-            continue;
-        }
-        if word(q - 1).as_deref() != Some("WRAPPER") {
-            continue;
-        }
-        let mut w = q - 1;
-        if w > 0 && word(w - 1).as_deref() == Some("ARRAY") {
-            w -= 1;
-        }
-        if w > 0 && matches!(word(w - 1).as_deref(), Some("CONDITIONAL" | "UNCONDITIONAL")) {
-            w -= 1;
-        }
-        if w == 0 || word(w - 1).as_deref() != Some("WITH") {
-            continue;
-        }
-        let w = w - 1;
-        // Enclosing parenthesis of the clause.
-        let mut depth = 0usize;
-        let mut open = None;
-        for m in (0..w).rev() {
-            match tok(m) {
-                Some(Token::RParen) => depth += 1,
-                Some(Token::LParen) => {
-                    if depth == 0 {
-                        open = Some(m);
-                        break;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        let Some(open) = open else { continue };
-        let owner = open.checked_sub(1).and_then(|p| word(p));
-        let pos_at = match owner.as_deref() {
-            Some("JSON_QUERY") => open - 1,
-            Some("COLUMNS") => {
-                let mut d = 0usize;
-                let mut start = open + 1;
-                for m in (open + 1..w).rev() {
-                    match tok(m) {
-                        Some(Token::RParen) => d += 1,
-                        Some(Token::LParen) => d = d.saturating_sub(1),
-                        Some(Token::Comma) if d == 0 => {
-                            start = m + 1;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                start
-            }
-            _ => continue,
-        };
-        let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
-        return Err(at(e, pos_at));
-    }
-    Ok(())
-}
-
-/// `JSON_VALUE` / `JSON_QUERY` / `JSON_EXISTS` with `PASSING`, `ON ERROR`, `ON EMPTY`, `WRAPPER` or
-/// `QUOTES` clauses: sqlparser 0.63 cannot parse them and PGArbor has no SQL/JSON query functions yet,
-/// so they are a leased 0A000 instead of a syntax error.
-fn reject_json_query_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    let mut stack: Vec<Option<usize>> = Vec::new();
-    for k in 0..sig.len() {
-        match &toks[sig[k]].token {
-            Token::LParen => {
-                let name = match k.checked_sub(1).and_then(|p| word(p)).as_deref() {
-                    Some("JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" | "JSON_TABLE") => Some(sig[k - 1]),
-                    _ => None,
-                };
-                stack.push(name);
-            }
-            Token::RParen => {
-                stack.pop();
-            }
-            _ => {
-                // JSON_TABLE clauses also occur inside its (nested) COLUMNS lists.
-                let direct = stack.last().copied().flatten();
-                let table = stack
-                    .iter()
-                    .rev()
-                    .filter_map(|n| *n)
-                    .find(|&n| bare_word(&toks[n].token).as_deref() == Some("JSON_TABLE"));
-                let Some(name) = direct.or(table) else { continue };
-                let is_table = bare_word(&toks[name].token).as_deref() == Some("JSON_TABLE");
-                let prev_ok = k > 0 && !matches!(toks[sig[k - 1]].token, Token::LParen | Token::Comma);
-                let clause = match word(k).as_deref() {
-                    Some("PASSING") => true,
-                    Some("WRAPPER" | "QUOTES") if is_table => prev_ok,
-                    Some("ON") if is_table => prev_ok && matches!(word(k + 1).as_deref(), Some("ERROR" | "EMPTY")),
-                    _ if is_table => false,
-                    Some("ON") if matches!(word(k + 1).as_deref(), Some("ERROR" | "EMPTY")) => true,
-                    Some("PASSING" | "WRAPPER" | "QUOTES") => true,
-                    _ => false,
-                };
-                if clause {
-                    let fname = bare_word(&toks[name].token).unwrap_or_default();
-                    let err = PgError::unimplemented("SQL-01", format!("{fname} with PASSING, WRAPPER, QUOTES, ON ERROR or ON EMPTY clauses"));
-                    return Err(match src.char_pos(toks[name].span.start) {
-                        Some(pos) => err.with_position(pos),
-                        None => err,
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `JSON(expr FORMAT JSON [ENCODING e] [WITH|WITHOUT UNIQUE [KEYS]])` (gram.y `json_func_expr`): sqlparser
-/// 0.63 cannot parse the `FORMAT` / `UNIQUE` clauses and PGArbor has no `JSON()` constructor yet, so a
-/// call that carries one is a leased 0A000 instead of a syntax error.
-fn reject_json_constructor_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    for k in 0..sig.len() {
-        if word(k).as_deref() != Some("JSON") || !matches!(sig.get(k + 1).map(|&i| &toks[i].token), Some(Token::LParen)) {
-            continue;
-        }
-        if k > 0 && matches!(toks[sig[k - 1]].token, Token::Period | Token::DoubleColon) {
-            continue;
-        }
-        let mut depth = 0usize;
-        for m in k + 1..sig.len() {
-            match &toks[sig[m]].token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ if depth == 1 => {
-                    let clause = match word(m).as_deref() {
-                        Some("FORMAT") => true,
-                        Some("WITH" | "WITHOUT") => word(m + 1).as_deref() == Some("UNIQUE"),
-                        _ => false,
-                    };
-                    if clause {
-                        let err = PgError::unimplemented("SQL-01", "JSON() constructor with FORMAT or UNIQUE KEYS clauses");
-                        return Err(match src.char_pos(toks[sig[k]].span.start) {
-                            Some(pos) => err.with_position(pos),
-                            None => err,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `JSON_ARRAY(query [RETURNING t])` (gram.y `json_array_constructor` with a `select_no_parens` argument):
-/// sqlparser 0.63 parses the call arguments as expressions and fails at the subquery's select list, and
-/// PGArbor has no query form of `JSON_ARRAY` yet, so it is a leased 0A000 instead of a syntax error.
-fn reject_json_array_subquery(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
-    for k in 0..sig.len() {
-        if word(k).as_deref() != Some("JSON_ARRAY") || !matches!(sig.get(k + 1).map(|&i| &toks[i].token), Some(Token::LParen)) {
-            continue;
-        }
-        if k > 0 && matches!(toks[sig[k - 1]].token, Token::Period | Token::DoubleColon) {
-            continue;
-        }
-        if matches!(word(k + 2).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE")) {
-            let err = PgError::unimplemented("SQL-01", "JSON_ARRAY with a subquery argument");
-            return Err(match src.char_pos(toks[sig[k]].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// The default `PATH` (`$."name"`) of one `JSON_TABLE` column; `item` holds the significant token indexes
-/// of the column definition. `None` for an empty item, a `NESTED` or `FOR ORDINALITY` column, or a column
-/// that already has a `PATH` clause.
-fn default_json_path(toks: &[TokenWithSpan], item: &[usize]) -> Option<String> {
-    let first = *item.first()?;
-    let name = match &toks[first].token {
-        Token::Word(w) => w.value.clone(),
-        _ => return None,
-    };
-    let has_path_clause = item
-        .iter()
-        .any(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("PATH" | "FOR" | "NESTED")));
-    if has_path_clause {
-        None
-    } else {
-        Some(format!("$.\"{name}\""))
-    }
 }
 
 /// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] TABLE name (col, col) ... AS query`: PostgreSQL names
@@ -3499,6 +3140,10 @@ fn next_significant(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
 /// identifiers cannot contain.
 pub const SUBSCRIPT_TARGET_MARKER: &str = "\0pgarbor subscript target";
 
+/// Function name that carries a subscripted SET assignment. `SET p[1] = v` is rewritten to
+/// `p."<marker>" = "<this>"(p[1], v)` so that the subscripts and the value keep their source positions.
+pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
+
 /// One indirected target found by [`scan_target_list`]: (name token index, first suffix token index,
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 type IndirectedTarget = (usize, usize, usize, bool);
@@ -3871,11 +3516,57 @@ fn mark_subscript_targets(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             out.extend_from_slice(&toks[at..first]);
             out.push(TokenWithSpan::new(Token::Period, toks[first].span));
             out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_MARKER, Some('"')), toks[first].span));
+            if let Some((eq, end)) = assigned_value_extent(toks, last) {
+                let span = toks[eq].span;
+                out.extend_from_slice(&toks[last + 1..=eq]);
+                out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_ASSIGN_MARKER, Some('"')), span));
+                out.push(TokenWithSpan::new(Token::LParen, span));
+                out.extend_from_slice(&toks[name..=last]);
+                out.push(TokenWithSpan::new(Token::Comma, span));
+                out.extend_from_slice(&toks[eq + 1..end]);
+                out.push(TokenWithSpan::new(Token::RParen, span));
+                at = end;
+                continue;
+            }
         }
         at = last + 1;
     }
     out.extend_from_slice(&toks[at..]);
     out
+}
+
+/// The `=` that follows the SET target ending at token `last`, and the index just past its value: the
+/// next depth-0 comma, semicolon, unmatched `)` or clause keyword. `None` when no value follows.
+fn assigned_value_extent(toks: &[TokenWithSpan], last: usize) -> Option<(usize, usize)> {
+    let eq = next_significant(toks, last + 1).filter(|&k| matches!(toks[k].token, Token::Eq))?;
+    let mut depth = 0usize;
+    let mut previous: Option<String> = None;
+    let mut end = eq + 1;
+    while let Some(t) = toks.get(end) {
+        match &t.token {
+            Token::EOF => break,
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket if depth == 0 => break,
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::Comma | Token::SemiColon if depth == 0 => break,
+            _ => {}
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            let word = bare_word(&t.token);
+            // `IS [NOT] DISTINCT FROM` is an operator, not the FROM clause.
+            let clause = match word.as_deref() {
+                Some("WHERE" | "RETURNING") => true,
+                Some("FROM") => previous.as_deref() != Some("DISTINCT"),
+                _ => false,
+            };
+            if depth == 0 && clause {
+                break;
+            }
+            previous = word;
+        }
+        end += 1;
+    }
+    next_significant(toks, eq + 1).filter(|&first| first < end).map(|_| (eq, end))
 }
 
 /// Scan one comma-separated target list starting at token `start`. The list ends at the first depth-0
@@ -5190,35 +4881,6 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
     Ok(())
 }
 
-/// `RETURNING WITH (OLD [AS] a, NEW [AS] b)` (gram.y `returning_with_clause`) is PostgreSQL 18 grammar that
-/// sqlparser 0.63 does not read; the binder has no OLD/NEW row versions yet (lease SQL-28), so it fails here
-/// with that 0A000 at the `WITH` instead of a syntax error.
-fn reject_returning_with_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
-    for i in 0..toks.len() {
-        if !word(i, "RETURNING") {
-            continue;
-        }
-        let Some(with) = next_significant(toks, i + 1) else { continue };
-        if !word(with, "WITH") {
-            continue;
-        }
-        let Some(open) = next_significant(toks, with + 1) else { continue };
-        if !matches!(toks[open].token, Token::LParen) {
-            continue;
-        }
-        let Some(first) = next_significant(toks, open + 1) else { continue };
-        if word(first, "OLD") || word(first, "NEW") {
-            let err = PgError::unimplemented("SQL-01", "RETURNING WITH (OLD AS ..., NEW AS ...)");
-            return Err(match src.char_pos(toks[with].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// `expr IS [NOT] DOCUMENT` and `XMLPARSE ( DOCUMENT|CONTENT expr [PRESERVE|STRIP WHITESPACE] )` (gram.y
 /// `a_expr IS DOCUMENT_P`, `XMLPARSE '(' document_or_content a_expr xml_whitespace_option ')'`). sqlparser has
 /// neither form, and the xml type has no implementation yet (TYP-42), so both are 0A000 at the keyword instead of
@@ -5555,13 +5217,14 @@ fn join_composite_compare_ops(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// Only plain words qualify (quoted, not a keyword, or `name`), so a clause keyword such as `SELECT 'a'` or
 /// `AND 'b'` never becomes a type. Used only when the chunk fails to parse as written ([`parse_ast_chunk`]).
 /// `None` when the tokens hold no such pair.
-fn typed_literal_as_cast(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+fn typed_literal_as_cast(toks: &[TokenWithSpan], applies: impl Fn(&str) -> bool) -> Option<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 4);
     let mut changed = false;
     let mut i = 0;
     while i < toks.len() {
         if let Token::Word(w) = &toks[i].token {
-            let plain = w.quote_style.is_some() || matches!(w.keyword, Keyword::NoKeyword | Keyword::NAME);
+            let plain = (w.quote_style.is_some() || matches!(w.keyword, Keyword::NoKeyword | Keyword::NAME))
+                && applies(&w.value);
             if let (true, Some(j)) = (plain, next_significant(toks, i + 1)) {
                 if matches!(toks[j].token, Token::SingleQuotedString(_)) {
                     out.push(TokenWithSpan::new(Token::make_keyword("CAST"), toks[i].span));
@@ -5582,6 +5245,26 @@ fn typed_literal_as_cast(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     changed.then_some(out)
 }
 
+/// `RESET TIME ZONE` is `RESET timezone` (gram.y `generic_reset`), which sqlparser cannot read.
+fn reset_time_zone(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut out = toks.to_vec();
+    if word(0).as_deref() == Some("RESET") && word(1).as_deref() == Some("TIME") && word(2).as_deref() == Some("ZONE") {
+        out[sig[1]].token = Token::make_word("timezone", None);
+        out.remove(sig[2]);
+    }
+    out
+}
+
+/// Builtin types sqlparser has no typed-literal syntax for. It reads `inet '...'` as a column with a
+/// string alias, which parses, so these are rewritten before parsing ([`typed_literal_as_cast`]).
+fn is_alias_prone_type(name: &str) -> bool {
+    ["inet", "cidr", "macaddr", "macaddr8", "money", "pg_lsn", "pg_snapshot", "txid_snapshot"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
+}
+
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
 /// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
 /// only when it parses, otherwise the original error is returned.
@@ -5590,7 +5273,7 @@ fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement>
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
-    let typed = typed_literal_as_cast(toks);
+    let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
         return Err(err);
@@ -5776,6 +5459,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         }
         None => (toks.to_vec(), None),
     };
+    let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
+    let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks);
     let toks = mark_conflict_expressions(&toks, src)?;
@@ -5834,12 +5519,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
-    let toks = json_table_default_paths(&toks);
-    check_json_clause_errors(&toks, src)?;
-    reject_json_query_clauses(&toks, src)?;
-    reject_json_constructor_clauses(&toks, src)?;
-    reject_json_array_subquery(&toks, src)?;
     let toks = mark_json_unique_keys(&toks);
+    let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
     let toks = mark_paren_star(&toks);
     let toks = mark_force_quote_star(&toks);
@@ -5847,7 +5528,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
-    reject_returning_with_alias(&toks, src)?;
     reject_using_alias(&toks, src)?;
     reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
@@ -5971,6 +5651,8 @@ pub fn parse_expr_text(sql: &str) -> Result<Expr> {
     let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|_| fail())?;
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_multiply(&tokens);
+    let tokens = mark_json_unique_keys(&tokens);
+    let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let expr = parser.parse_expr().map_err(|_| fail())?;
     if !matches!(parser.peek_token().token, Token::EOF) {
@@ -6129,25 +5811,6 @@ mod tests {
     }
 
     /// SQL/JSON parse-analysis errors: WITH WRAPPER + OMIT QUOTES, bad top-level ON ERROR, double ORDINALITY.
-    #[test]
-    fn json_clause_parse_errors() {
-        let msg = |sql: &str| parse(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message, e.position));
-        let (st, m, pos) = msg("SELECT JSON_QUERY(jsonb '[1]', '$' WITH WRAPPER OMIT QUOTES)").expect("error");
-        assert_eq!((st.as_str(), pos), ("42601", Some(8)));
-        assert!(m.contains("QUOTES behavior"), "{m}");
-        let (_, m, pos) =
-            msg("SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (a int PATH '$') NULL ON ERROR) jt").expect("error");
-        assert_eq!(m, "invalid ON ERROR behavior");
-        assert_eq!(pos, Some(61));
-        let (_, m, pos) =
-            msg("SELECT * FROM JSON_TABLE('1', '$' COLUMNS (i FOR ORDINALITY, j FOR ORDINALITY)) jt").expect("error");
-        assert_eq!(m, "only one FOR ORDINALITY column is allowed");
-        assert_eq!(pos, Some(62));
-        let (st, _, _) = msg("SELECT * FROM JSON_TABLE('1', '$' COLUMNS (a text PATH '$' KEEP QUOTES)) jt").expect("error");
-        assert_eq!(st, "0A000");
-        let e = parse("SELECT JSON('{\"a\":1}' FORMAT JSON)").err().expect("0A000");
-        assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(8)));
-    }
 
     /// Nested `GROUPING SETS`, `CUBE` and `ROLLUP` elements inside `GROUPING SETS` parse (flattened).
     #[test]
@@ -6598,17 +6261,7 @@ mod tests {
         assert!(matches!(&toks[last - 1].token, Token::RParen));
     }
 
-    #[test]
-    fn json_table_column_without_path_parses() {
-        assert!(parse("SELECT * FROM JSON_TABLE(NULL::jsonb, '$' COLUMNS (foo int)) bar").is_ok());
-    }
 
-    #[test]
-    fn json_array_subquery_is_leased_unimplemented() {
-        let err = parse("SELECT JSON_ARRAY(SELECT i FROM (VALUES (1)) foo(i) ORDER BY i)").unwrap_err();
-        assert_eq!(err.sqlstate.code(), "0A000");
-        assert!(parse("SELECT JSON_ARRAY(1, 2)").is_ok());
-    }
 
     #[test]
     fn json_unique_keys_clause_parses() {
@@ -6617,29 +6270,15 @@ mod tests {
         assert!(parse("CREATE UNIQUE INDEX i ON t (a)").is_ok());
     }
 
-    #[test]
-    fn json_table_passing_is_leased_unimplemented() {
-        let r = parse("SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*] ? (@ < $x)' PASSING 3 AS x COLUMNS (y int PATH '$')) jt");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
-    }
+
 
     #[test]
-    fn json_exists_passing_is_leased_unimplemented() {
-        let r = parse("SELECT JSON_EXISTS(jsonb '{}', '$.a ? (@ > $x)' PASSING 2 AS x)");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
+    fn returning_with_old_new_alias_parses() {
+        assert!(parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a").is_ok());
+        let r = parse("DELETE FROM t RETURNING WITH (OLD o) o.a");
+        assert!(matches!(r, Err(ref e) if e.message == "syntax error at or near \"o\""));
     }
 
-    #[test]
-    fn returning_with_old_new_alias_is_leased_unimplemented() {
-        let r = parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
-    }
-
-    #[test]
-    fn json_value_on_error_is_leased_unimplemented() {
-        let r = parse("SELECT JSON_VALUE(jsonb '1', '$' RETURNING int ERROR ON ERROR)");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
-    }
 
     #[test]
     fn cte_search_and_cycle_clauses_are_leased_unimplemented() {

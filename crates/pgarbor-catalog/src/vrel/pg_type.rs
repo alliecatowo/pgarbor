@@ -110,7 +110,7 @@ impl VirtualRelation for PgEnum {
             }
             let labels = match &obj.def {
                 TypeDef::Enum { labels } => labels,
-                TypeDef::Domain { .. } => continue,
+                _ => continue,
             };
             let mut sorted: Vec<&EnumLabelDef> = labels.iter().collect();
             sorted.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
@@ -165,6 +165,21 @@ impl VirtualRelation for PgRange {
                 rows.push(row);
             }
         }
+        for (oid, obj) in ctx.env.snapshot().data().types.iter() {
+            let TypeDef::Range(r) = &obj.def else { continue };
+            if !keep_oid(want_oid, *oid) {
+                continue;
+            }
+            let mut b = RowBuilder::new(schema);
+            b.set("rngtypid", d::oid(*oid))
+                .set("rngsubtype", d::oid(r.subtype))
+                .set("rngmultitypid", d::oid(r.multirange))
+                .set("rngcollation", d::oid(r.collation))
+                .set("rngsubopc", d::oid(r.opclass))
+                .set("rngcanonical", d::oid(r.canonical))
+                .set("rngsubdiff", d::oid(r.subdiff));
+            rows.push(b.finish()?);
+        }
         rows.sort_by_key(|r| match r.first() {
             Some(Datum::Oid(o)) => *o,
             _ => 0,
@@ -201,7 +216,10 @@ struct TypeRow<'a> {
     typmod: i32,
     ndims: i32,
     collation: Oid,
+    /// `typdefaultbin`; `typdefault` is its text, or a base type's external representation.
+    default_expr: Option<&'a str>,
     default: Option<&'a str>,
+    defined: bool,
     acl: Datum,
 }
 
@@ -217,7 +235,7 @@ impl TypeRow<'_> {
             .set("typtype", d::char_(self.typtype))
             .set("typcategory", d::char_(self.category))
             .set("typispreferred", d::bool_(self.preferred))
-            .set("typisdefined", d::bool_(true))
+            .set("typisdefined", d::bool_(self.defined))
             .set("typdelim", d::char_(self.delim))
             .set("typrelid", d::oid(self.relid))
             .set("typsubscript", d::oid(self.subscript))
@@ -237,7 +255,7 @@ impl TypeRow<'_> {
             .set("typtypmod", d::int4(self.typmod))
             .set("typndims", d::int4(self.ndims))
             .set("typcollation", d::oid(self.collation))
-            .set("typdefaultbin", d::opt_text(self.default))
+            .set("typdefaultbin", d::opt_text(self.default_expr))
             .set("typdefault", d::opt_text(self.default))
             .set("typacl", self.acl);
         b.finish()
@@ -273,7 +291,9 @@ fn builtin_row(schema: &'static SystemRel, t: &BuiltinType) -> Result<Row> {
         typmod: t.typmod,
         ndims: t.ndims,
         collation: t.collation,
+        default_expr: None,
         default: None,
+        defined: true,
         acl: Datum::Null,
     }
     .into_row(schema)
@@ -321,7 +341,19 @@ fn user_row(
             // Domains never get typsubscript; typanalyze is inherited from the base type.
             analyze = analyze_of(snapshot, info.basetype, 0);
         }
+        analyze = match info.typtype {
+            b'r' => regproc_oid("range_typanalyze"),
+            b'm' => regproc_oid("multirange_typanalyze"),
+            _ => analyze,
+        };
     }
+    let mut io = [info.input, info.output, info.receive, info.send].map(regproc_oid);
+    let default_expr = default;
+    if let Some(TypeDef::Base(b)) = own.map(|obj| &obj.def) {
+        io = [b.input, b.output, b.receive, b.send];
+        default = b.default.as_deref();
+    }
+    let [input, output, receive, send] = io;
     let name: &str = &info.name;
     TypeRow {
         oid,
@@ -338,10 +370,10 @@ fn user_row(
         subscript,
         elem: info.elem,
         array: info.array,
-        input: regproc_oid(info.input),
-        output: regproc_oid(info.output),
-        receive: regproc_oid(info.receive),
-        send: regproc_oid(info.send),
+        input,
+        output,
+        receive,
+        send,
         analyze,
         align: info.align,
         storage: info.storage,
@@ -350,7 +382,9 @@ fn user_row(
         typmod: info.typmod,
         ndims: info.ndims,
         collation: info.collation,
+        default_expr,
         default,
+        defined: !info.is_shell(),
         acl,
     }
     .into_row(schema)

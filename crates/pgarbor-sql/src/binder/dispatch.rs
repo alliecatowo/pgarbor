@@ -210,6 +210,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         Parsed::Ast(ast) => bind_inner_statement(&mut b, &**ast, true)?,
         Parsed::Extra(extra) => bind_extra_statement(&mut b, extra)?,
     };
+    let statement = super::rule_rewrite::rewrite(&mut b, statement)?;
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices })
 }
@@ -239,7 +240,9 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreateIndex(ci) => ddl_index::bind_create_index(b, ci),
         Statement::CreateView(_) => ddl_view::bind_create_view(b, stmt),
         Statement::CreateSchema { .. } => ddl_objects::bind_create_schema(b, stmt),
-        Statement::CreateType { .. } => ddl_objects::bind_create_type(b, stmt),
+        Statement::CreateType { name, representation } => {
+            ddl_objects::bind_create_type(b, name, representation.as_ref())
+        }
         Statement::CreateDomain(_) => ddl_objects::bind_create_domain(b, stmt),
         Statement::CreateDatabase { .. } => ddl_objects::bind_create_database(b, stmt),
         Statement::CreateTrigger(t) => bind_create_trigger(b, t),
@@ -305,6 +308,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
 pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
+        ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
         }
@@ -379,6 +383,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
         }
+        ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
     }
 }

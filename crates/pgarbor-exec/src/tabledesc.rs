@@ -23,9 +23,10 @@
 //! (`error::relation_vanished`).
 use std::rc::Rc;
 
+use pgarbor_catalog::index_am::{key_rule, KeyRule};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
-    RelKind,
+    RelKind, StoredExpr,
 };
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -70,7 +71,7 @@ pub struct IdxKeyDesc {
     pub label: String,
 }
 
-/// A btree index as seen by DML.
+/// An index as seen by DML.
 // CONTRACT
 #[derive(Clone, Debug)]
 pub struct IndexDesc {
@@ -78,6 +79,9 @@ pub struct IndexDesc {
     pub name: String,
     pub unique: bool,
     pub primary: bool,
+    /// Backs a DEFERRABLE constraint: a duplicate key is accepted and rechecked later
+    /// (`index_maint`, "Deferrable unique indexes").
+    pub deferrable: bool,
     pub nulls_not_distinct: bool,
     /// Key columns only (INCLUDE columns are not part of the key and not stored).
     pub keys: Vec<IdxKeyDesc>,
@@ -91,6 +95,12 @@ pub struct IndexDesc {
     /// The constraint this index backs (PK / UNIQUE): `(oid, name)`. Errors report the CONSTRAINT
     /// name when present, else the index name.
     pub constraint: Option<(Oid, String)>,
+    /// Access method. `index_key` describes btree data, `index_method` all other data.
+    pub method: IndexMethod,
+    /// How entries are made from each key, parallel to `keys` (`pgarbor_catalog::index_am`).
+    pub rules: Vec<KeyRule>,
+    /// Storage parameters, `name=value`.
+    pub options: Vec<String>,
 }
 
 impl IndexDesc {
@@ -239,9 +249,6 @@ pub fn table_desc(cx: &ExecContext, oid: Oid) -> Result<Rc<TableDesc>> {
 pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     let snap = se.env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| relation_vanished(oid))?;
-    if snap.constraints_of(oid).iter().any(|c| c.deferrable || c.initially_deferred) {
-        return Err(PgError::unimplemented("EXE-01", "deferred constraint enforcement"));
-    }
     // Row storage is what DML and table-shaped DDL need; views, indexes, sequences, ... have none.
     // A partitioned table has no rows of its own: DML routes them to partitions (`crate::partition`),
     // so its (partitioned) indexes and outgoing foreign keys are maintained on the partitions.
@@ -259,7 +266,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             continue;
         }
         if let Some(d) = c.default.as_ref() {
-            let g = bind_column_default_text(se, &d.expr.sql, oid, &c.name, c.type_id)?;
+            let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
@@ -320,13 +327,13 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
     })
 }
 
-/// Valid btree indexes of `table`: primary key first, then other unique, then the rest; ties by OID
+/// Valid indexes of `table`: primary key first, then other unique, then the rest; ties by OID
 /// (`constraints_of`/`indexes_of` are OID-sorted, and the sort below is stable).
 fn index_descs(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid) -> Result<Vec<IndexDesc>> {
     let mut indexes: Vec<&Index> = snap
         .indexes_of(table)
         .into_iter()
-        .filter(|i| i.method == IndexMethod::Btree && i.valid)
+        .filter(|i| i.valid)
         .collect();
     indexes.sort_by_key(|i| (index_group(i), i.oid));
     indexes.into_iter().map(|i| index_desc(se, snap, table, i)).collect()
@@ -345,7 +352,15 @@ fn index_group(i: &Index) -> u8 {
 fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) -> Result<IndexDesc> {
     let mut keys = Vec::with_capacity(i.key_columns().len());
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
+    let mut rules = Vec::with_capacity(i.key_columns().len());
     for k in i.key_columns() {
+        rules.push(match i.method {
+            IndexMethod::Btree => KeyRule::Ordered,
+            // CREATE INDEX accepts only operator classes that have a rule.
+            _ => key_rule(k.opclass).ok_or_else(|| {
+                PgError::internal(format!("index \"{}\" has unsupported operator class {}", i.name, k.opclass))
+            })?,
+        });
         keys.push(index_key_desc(se, table, k)?);
         key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first });
     }
@@ -353,25 +368,29 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     for k in i.include_columns() {
         include.push(index_key_desc(se, table, k)?);
     }
-    let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, &p.sql, table)).transpose()?;
+    let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
     Ok(IndexDesc {
         oid: i.oid,
         name: i.name.clone(),
         unique: i.unique,
         primary: i.primary,
+        deferrable: !i.immediate,
         nulls_not_distinct: i.nulls_not_distinct,
         keys,
         include,
         key_cols,
         predicate,
         constraint,
+        method: i.method,
+        rules,
+        options: i.options.clone(),
     })
 }
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, &stored.sql, table)?), stored.sql.clone()),
+        Some(stored) => (Some(bound_row_expr(se, stored, table)?), stored.sql.clone()),
         None => (None, k.name.clone()),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })
@@ -390,7 +409,7 @@ fn check_descs(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid) -> Result<Ve
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for constraint {}", c.oid)))?;
         // VIRTUAL generated columns are NULL in storage: a CHECK reads their generation expression
         // (PG `expand_generated_columns_in_expr` in `ExecRelCheck`).
-        let bound = expand_virtual_columns(se, snap, table, bind_stored_text(se, &stored.sql, table)?)?;
+        let bound = expand_virtual_columns(se, snap, table, bind_stored_text(se, stored, table)?)?;
         out.push(CheckDesc {
             oid: c.oid,
             name: c.name.clone(),
@@ -414,7 +433,7 @@ fn expand_virtual_columns(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, e
             continue;
         }
         if let Some(d) = c.default.as_ref() {
-            gens.push((c.attnum, bind_column_default_text(se, &d.expr.sql, table, &c.name, c.type_id)?));
+            gens.push((c.attnum, bind_column_default_text(se, &d.expr, table, &c.name, c.type_id)?));
         }
     }
     if gens.is_empty() {
@@ -462,19 +481,19 @@ fn fk_desc(snap: &CatalogSnapshot, c: &Constraint) -> Result<FkDesc> {
 }
 
 /// Bind stored text and rewrite its column references to table-row inputs.
-fn bound_row_expr(se: &SessionEnv, sql: &str, rel_oid: Oid) -> Result<BoundExpr> {
-    columns_to_input_refs(bind_stored_text(se, sql, rel_oid)?)
+fn bound_row_expr(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
+    columns_to_input_refs(bind_stored_text(se, stored, rel_oid)?)
 }
 
-/// Parse and bind catalog expression TEXT (`StoredExpr::sql`) in the scope of relation `rel_oid`:
+/// Parse and bind a catalog expression (`StoredExpr::sql`) in the scope of relation `rel_oid`:
 /// creates a `BindContext` from `se` (env, `BindSession{database: se.services.database_name()}`,
 /// `se.io`, `se.statement_ts`, no declared params) and a throwaway `Binder`
 /// (`pgarbor_sql::binder::stored::bind_stored_expr`, `ExprCtx::check()`/`column_default()` as
 /// appropriate). Columns bind to `Column{levels_up:0, rt_index:1, attnum}`; apply
 /// [`columns_to_input_refs`] to make the result executable over a table row. Bind failure of stored
 /// text is an internal error XX000 `could not bind stored expression`.
-pub fn bind_stored_text(se: &SessionEnv, sql: &str, rel_oid: Oid) -> Result<BoundExpr> {
-    bind_stored_text_as(se, sql, rel_oid, None)
+pub fn bind_stored_text(se: &SessionEnv, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
+    bind_stored_text_as(se, stored, rel_oid, None)
 }
 
 /// Like [`bind_stored_text`] for a column DEFAULT: the bound text is assignment-coerced to the
@@ -483,17 +502,17 @@ pub fn bind_stored_text(se: &SessionEnv, sql: &str, rel_oid: Oid) -> Result<Boun
 /// has the wrong datum variant).
 pub fn bind_column_default_text(
     se: &SessionEnv,
-    sql: &str,
+    stored: &StoredExpr,
     rel_oid: Oid,
     col_name: &str,
     col_type: TypeId,
 ) -> Result<BoundExpr> {
-    bind_stored_text_as(se, sql, rel_oid, Some((col_name, col_type)))
+    bind_stored_text_as(se, stored, rel_oid, Some((col_name, col_type)))
 }
 
 fn bind_stored_text_as(
     se: &SessionEnv,
-    sql: &str,
+    stored: &StoredExpr,
     rel_oid: Oid,
     target: Option<(&str, TypeId)>,
 ) -> Result<BoundExpr> {
@@ -505,9 +524,9 @@ fn bind_stored_text_as(
         statement_timestamp: se.txn_ts,
         declared_params: Vec::new(),
     };
-    let src = SourceMap::new(sql);
+    let src = SourceMap::new(&stored.sql);
     let mut binder = Binder::new(&ctx, &src);
-    let bound = match bind_stored_expr(&mut binder, sql, rel_oid, ExprCtx::check()) {
+    let bound = match bind_stored_expr(&mut binder, stored, rel_oid, ExprCtx::check()) {
         Ok(expr) => expr,
         // Unimplemented features of a stored expression keep their 0A000 so they are not masked.
         Err(e) if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED => return Err(e),
@@ -515,7 +534,11 @@ fn bind_stored_text_as(
     };
     match target {
         None => Ok(bound),
-        Some((name, ty)) => coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty),
+        // The text leaves the implicit cast to the column type out; the casts recorded with it do not.
+        Some((name, ty)) => {
+            let _casts = env.enter_stored_casts(&stored.casts);
+            coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
+        }
     }
 }
 
@@ -548,7 +571,7 @@ mod tests {
     use std::rc::Rc;
 
     use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
-    use pgarbor_catalog::model::{DropBehavior, Persistence, StoredExpr};
+    use pgarbor_catalog::model::{DropBehavior, Persistence};
     use pgarbor_catalog::{testing, CatalogEnv};
     use pgarbor_common::MemKv;
     use pgarbor_types::context::IoConfig;
