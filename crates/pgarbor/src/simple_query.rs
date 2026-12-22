@@ -48,6 +48,25 @@ struct StepFailure {
 }
 
 /// Wall-clock time in unix milliseconds for `pg_stat_activity` (0 if the clock is before 1970).
+/// True when a simple Query string has several statements and one of them is `COPY`. A wire server
+/// cannot order COPY data against the results of earlier statements yet (amendment
+/// `pgarbor-wire-01`), so it refuses such strings before anything runs. A string that does not parse
+/// reports `false`; `simple_query_raw` then reports the syntax error as usual.
+pub fn copy_in_multi_statement(sql: &str) -> bool {
+    let Ok(statements) = parse_simple(sql) else {
+        return false;
+    };
+    statements.len() > 1
+        && statements.iter().any(|statement| match statement {
+            SimpleStatement::Ordinary(raw) => raw
+                .text
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("copy")),
+            _ => false,
+        })
+}
+
 fn now_unix_ms() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
