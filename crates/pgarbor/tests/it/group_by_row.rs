@@ -264,3 +264,18 @@ fn record_shapes_belong_to_a_session() {
     }
     assert_eq!(rows(&mut first, "EXECUTE p").len(), 1);
 }
+
+#[test]
+fn anonymous_records_order_enum_fields_by_enum_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('sad','ok','happy')");
+    let text = |t: &str| vec![Datum::Text(t.into())];
+    assert_eq!(
+        rows(&mut s, "SELECT DISTINCT row(m)::text, row(m) FROM (VALUES ('happy'::mood),('sad'),('ok')) t(m) ORDER BY 2")
+            .into_iter()
+            .map(|r| vec![r[0].clone()])
+            .collect::<Vec<_>>(),
+        vec![text("(sad)"), text("(ok)"), text("(happy)")]
+    );
+}
