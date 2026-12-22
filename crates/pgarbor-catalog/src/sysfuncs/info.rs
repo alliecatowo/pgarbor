@@ -998,6 +998,14 @@ mod tests {
     }
 
     #[test]
+    fn relation_is_publishable_skips_catalogs_and_unknown_oids() {
+        // pg_class is a system catalog: never publishable. An OID with no pg_class row is NULL.
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Oid(1259)]).unwrap(), Datum::Bool(false));
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Oid(999_999)]).unwrap(), Datum::Null);
+        assert_eq!(run("pg_relation_is_publishable", &[Datum::Null]).unwrap(), Datum::Null);
+    }
+
+    #[test]
     fn userbyid() {
         assert_eq!(run("pg_get_userbyid", &[Datum::Oid(10)]).unwrap(), Datum::text("postgres"));
         assert_eq!(run("pg_get_userbyid", &[Datum::Oid(999999)]).unwrap(), Datum::text("unknown (OID=999999)"));
