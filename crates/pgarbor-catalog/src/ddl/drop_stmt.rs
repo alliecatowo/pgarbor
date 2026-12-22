@@ -528,9 +528,10 @@ impl<'a> CatalogTxn<'a> {
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
         let addr = ObjectAddress::proc(cand.oid);
+        // PG `check_object_ownership` of a DROP: the statement's kind and the name as written.
         self.require_owner(&addr).map_err(|e| {
-            if cand.oid < FIRST_NORMAL_OID && e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
-                errors::must_be_owner("function", &qualified)
+            if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                errors::must_be_owner(word, &qualified)
             } else {
                 e
             }

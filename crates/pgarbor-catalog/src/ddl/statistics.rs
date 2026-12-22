@@ -345,7 +345,12 @@ impl CatalogTxn<'_> {
                     let ns = env.snapshot().statistic_ext(oid).map(|s| s.namespace).unwrap_or(0);
                     let schema_owner = self.owner_of(&ObjectAddress::namespace(ns))?;
                     if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                        self.require_owner(&address(oid))?;
+                        self.require_owner(&address(oid)).map_err(|e| match e.sqlstate {
+                            SqlState::INSUFFICIENT_PRIVILEGE => {
+                                crate::errors::must_be_owner("statistics object", &name.display())
+                            }
+                            _ => e,
+                        })?;
                     }
                     targets.push(address(oid));
                 }
