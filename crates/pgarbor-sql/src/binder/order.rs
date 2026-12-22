@@ -600,7 +600,7 @@ fn make_sort_key(b: &mut Binder, target_idx: usize, ty: TypeId, item: &OrderByEx
         None | Some(OrderBySort::Asc) => (false, default_sort_op(b, ty, false, pos)?),
         Some(OrderBySort::Desc) => (true, default_sort_op(b, ty, true, pos)?),
         Some(OrderBySort::Using(name)) => {
-            let op_name = last_name_part(name);
+            let op_name = super::expr_ops::using_operator_name(name);
             let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
             let descending = index_am::ordering_operator(b.env, op.op).ok_or_else(|| invalid_ordering_op(&op_name, pos))?;
             (descending, Some(op))
@@ -675,13 +675,6 @@ fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()>
 }
 
 /// Last identifier of a (possibly qualified) operator name.
-fn last_name_part(name: &ObjectName) -> String {
-    match name.0.last() {
-        Some(ObjectNamePart::Identifier(id)) => id.value.clone(),
-        _ => name.to_string(),
-    }
-}
-
 /// Index of the set-operation output column an ORDER BY name refers to (module docs).
 fn output_index_for_name(b: &mut Binder, inner: &Expr, output: &[OutputColumn], pos: Option<u32>) -> Result<usize> {
     let (name, qualified) = match inner {

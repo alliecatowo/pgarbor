@@ -306,6 +306,10 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
+        MaintenanceKind::ReindexNotOwner { schema, .. } => {
+            let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
+            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
+        }
     }
 }
 

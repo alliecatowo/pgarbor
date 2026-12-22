@@ -158,7 +158,7 @@ pub fn update_locked(
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
     let mode = update_lock_mode(ex, td, spec);
     let assigned = trigger_columns(spec);
-    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, mode)?;
+    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, mode, false)?;
     Ok(stored.map(|stored| (old_row, stored)))
 }
 
@@ -215,7 +215,7 @@ pub fn apply_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
 ) -> Result<Option<Vec<Datum>>> {
-    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", LockMode::ForUpdate)
+    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", LockMode::ForUpdate, true)
 }
 
 /// BEFORE ROW triggers, stored generated columns (computed once, over what the triggers left: PG
@@ -230,11 +230,22 @@ fn update_in_place(
     assigned: Option<&[i16]>,
     change: &str,
     mode: LockMode,
+    on_conflict: bool,
 ) -> Result<Option<Vec<Datum>>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let updated = assigned.unwrap_or_default();
     let new_row = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated)?;
     let Some(new_row) = new_row else { return Ok(None) };
+    // PG `ExecCrossPartitionUpdate`: ON CONFLICT DO UPDATE may not move its row, even one named as a
+    // leaf partition.
+    if on_conflict
+        && crate::partition::is_partition(&*ex.cx, td.oid)?
+        && !crate::partition::check_partition_constraint(ex, td, &new_row)?
+    {
+        crate::constraints::check_rls_wco(ex, td, &new_row, WcoKind::RlsUpdate)?;
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
+            .with_detail("The result tuple would appear in a different partition than the original tuple."));
+    }
     let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
     store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change, mode).map(Some)
 }

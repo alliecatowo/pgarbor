@@ -344,7 +344,8 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
                 self.prevent_in_transaction_block(command)?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }
+                | MaintenanceKind::ReindexNotOwner { concurrently, .. }, .. } => {
                 let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
                 self.prevent_in_transaction_block(command)?
             }
@@ -712,7 +713,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently { .. } | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently { .. } | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } | MaintenanceKind::ReindexNotOwner { .. } => "REINDEX",
         MaintenanceKind::Cluster { .. } => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }
