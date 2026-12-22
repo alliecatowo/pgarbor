@@ -502,6 +502,10 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }
             Ok(ext(ExtDdl::DropConversions { if_exists: *if_exists, names: v, cascade: *cascade }))
         }
+        ExtStmt::DropAccessMethod { if_exists, name, cascade } => {
+            let name = b.ident(name);
+            Ok(ext(ExtDdl::DropAccessMethod { if_exists: *if_exists, name, cascade: *cascade }))
+        }
         ExtStmt::CreateAccessMethod { name, index, handler } => {
             let name = b.ident(name);
             let handler = qname(b, handler)?;

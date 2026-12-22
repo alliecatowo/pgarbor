@@ -42,7 +42,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
-    if at(0, "CREATE") && at(1, "ACCESS") && at(2, "METHOD") {
+    if (at(0, "CREATE") || at(0, "DROP")) && at(1, "ACCESS") && at(2, "METHOD") {
         return true;
     }
     if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
@@ -123,6 +123,16 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let stmt = parse_create_access_method(cx)?;
         cx.finish()?;
         return Ok(stmt);
+    }
+    if at(0, "DROP") && at(1, "ACCESS") && at(2, "METHOD") {
+        cx.expect_word("DROP")?;
+        cx.expect_word("ACCESS")?;
+        cx.expect_word("METHOD")?;
+        let if_exists = parse_if_exists(cx)?;
+        let name = cx.ident()?;
+        let cascade = parse_drop_behavior(cx);
+        cx.finish()?;
+        return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
     }
     let stmt = if at(0, "CREATE") {
         cx.expect_word("CREATE")?;

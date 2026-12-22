@@ -7,7 +7,9 @@
 //! Storage is not affected: PGArbor's table and index storage is fixed, so a user access method
 //! only changes what `pg_am` reports and which name `USING` accepts.
 use crate::ddl::ext_operator::{func_rettype, lookup_func_exact};
+use crate::builtin;
 use crate::ddl::ext_spec::QName;
+use crate::errors;
 use crate::model::*;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -37,5 +39,24 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::AccessMethod(AccessMethod { oid, name: name.to_string(), index, handler: handler_oid }))?;
         self.record_created(ObjectAddress::new(ObjClass::AccessMethod, oid));
         Ok(oid)
+    }
+
+    /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]. Built-in methods cannot be dropped.
+    pub fn drop_access_method(&mut self, if_exists: bool, name: &str, cascade: bool) -> Result<()> {
+        if let Some(a) = self.snapshot()?.user_access_method_by_name(name) {
+            let addr = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
+            return self.drop_objects(&[addr], if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict });
+        }
+        if builtin::ACCESS_METHODS.iter().any(|a| a.name == name) {
+            return Err(PgError::new(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop access method {name} because it is required by the database system"),
+            ));
+        }
+        if if_exists {
+            self.notice(PgError::notice(format!("access method \"{name}\" does not exist, skipping")));
+            return Ok(());
+        }
+        Err(errors::access_method_does_not_exist(name))
     }
 }
