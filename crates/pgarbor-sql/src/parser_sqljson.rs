@@ -9,6 +9,8 @@
 //! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS DISTINCT FROM "\0isjson.."`.
 //! * `FORMAT JSON` on a constructor argument becomes a `::json` cast; `JSON(x ..)` with clauses
 //!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
+use std::collections::HashSet;
+
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::numeric::Numeric;
@@ -126,14 +128,39 @@ fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
-/// Whether `name (...)` closed at `end` declares a CTE and its columns: `AS (` or `AS [NOT]
-/// MATERIALIZED` follows, which no expression can be followed by.
-fn names_cte(toks: &[TokenWithSpan], end: usize) -> bool {
-    let next = |k: usize| toks.get(end + k);
-    next(1).and_then(word).as_deref() == Some("AS")
-        && next(2).is_some_and(|t| {
-            matches!(t.token, Token::LParen) || matches!(word(t).as_deref(), Some("MATERIALIZED" | "NOT"))
-        })
+/// Mark CTE names with column lists in a `WITH [RECURSIVE]` clause. Their parentheses resemble
+/// function arguments, but an `AS materialized` output or table alias can follow a real call.
+fn mark_cte_names(toks: &[TokenWithSpan], with: usize, names: &mut HashSet<usize>) {
+    let mut c = Cursor { toks, at: with + 1 };
+    c.eat("RECURSIVE");
+    while matches!(c.peek(), Some(Token::Word(_))) {
+        let name = c.at;
+        c.at += 1;
+        let columns = matches!(c.peek(), Some(Token::LParen));
+        if columns {
+            let Some(end) = close_of(toks, c.at) else { break };
+            c.at = end + 1;
+        }
+        if !c.eat("AS") {
+            break;
+        }
+        if c.eat("NOT") && !c.is(0, "MATERIALIZED") {
+            break;
+        }
+        c.eat("MATERIALIZED");
+        if !matches!(c.peek(), Some(Token::LParen)) {
+            break;
+        }
+        let Some(end) = close_of(toks, c.at) else { break };
+        if columns {
+            names.insert(name);
+        }
+        c.at = end + 1;
+        if !matches!(c.peek(), Some(Token::Comma)) {
+            break;
+        }
+        c.at += 1;
+    }
 }
 
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
@@ -236,10 +263,14 @@ impl Rewriter<'_> {
             return Err(PgError::new(pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
         }
         let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        let mut cte_names = HashSet::new();
         let mut i = 0;
         while i < toks.len() {
             let t = &toks[i];
             let w = word(t);
+            if w.as_deref() == Some("WITH") {
+                mark_cte_names(toks, i, &mut cte_names);
+            }
             if w.as_deref() == Some("IS") {
                 if let Some((marker, used)) = is_json(&toks[i..]) {
                     out.push(t.clone());
@@ -253,8 +284,9 @@ impl Rewriter<'_> {
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
             // `AS name(...)` is an alias, not a call.
             let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
-            let call = !qualified && !alias && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
-            let end = if call { close_of(toks, i + 1).filter(|&end| !names_cte(toks, end)) } else { None };
+            let call = !qualified && !alias && !cte_names.contains(&i)
+                && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            let end = if call { close_of(toks, i + 1) } else { None };
             if let (Some(name), Some(end)) = (w.as_deref(), end) {
                 let inner = &toks[i + 2..end];
                 let replaced = match name {
@@ -681,6 +713,7 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
     let mut depth = 0usize;
     // Where the current argument starts in `out`.
     let mut start = 0;
+    let mut in_key = object;
     while let Some(t) = toks.get(c.at) {
         // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
         let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
@@ -693,7 +726,7 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
             }
             continue;
         }
-        let value_keyword = object
+        let value_keyword = in_key
             && out.len() > start
             && word(t).as_deref() == Some("VALUE")
             && !matches!(toks[c.at - 1].token, Token::Period)
@@ -703,9 +736,18 @@ fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
         match t.token {
             Token::LParen | Token::LBracket => depth += 1,
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-            Token::Comma if depth == 0 => start = out.len(),
-            Token::Colon if depth == 0 && object => start = out.len(),
-            _ if depth == 0 && value_keyword => start = out.len(),
+            Token::Comma if depth == 0 => {
+                start = out.len();
+                in_key = object;
+            }
+            Token::Colon if depth == 0 && in_key => {
+                start = out.len();
+                in_key = false;
+            }
+            _ if depth == 0 && value_keyword => {
+                start = out.len();
+                in_key = false;
+            }
             _ => {}
         }
     }

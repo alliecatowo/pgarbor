@@ -58,6 +58,7 @@ impl SessionServices<'_> {
     fn require_branch_admin(&self, branch: &str, role: &str) -> Result<()> {
         let (_, catalog) = read_catalog(self.db, branch)?;
         let allowed = match (catalog.role_by_name(role), catalog.database_by_name(&self.database_name)) {
+            (Some(role), _) if role.superuser => true,
             (Some(role), Some(database)) => {
                 RoleGraph::build(&catalog, database.oid)?.has_privs_of_role(role.oid, database.owner)?
             }
@@ -381,6 +382,27 @@ mod tests {
         // Huge inputs saturate instead of wrapping.
         let v = unix_ms_to_timestamptz(u64::MAX);
         assert!(v > 0);
+    }
+
+    #[test]
+    fn target_superuser_can_administer_branch_without_matching_database() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("CREATE ROLE plain").expect("create role");
+        db.create_branch("dev", "main").expect("create branch");
+        let shared = s.handle.shared().clone();
+        let svc = SessionServices {
+            db: &db,
+            shared: &shared,
+            prepared: &s.prepared,
+            listen: &s.listen,
+            database_name: "missing".to_string(),
+            in_block: false,
+            read_only: false,
+        };
+        svc.require_branch_admin("dev", "postgres").expect("target superuser");
+        assert_eq!(svc.require_branch_admin("dev", "plain").unwrap_err().sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(svc.require_branch_admin("dev", "absent").unwrap_err().sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
     }
 
     #[test]

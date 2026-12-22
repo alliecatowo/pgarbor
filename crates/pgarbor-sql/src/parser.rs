@@ -6467,10 +6467,21 @@ mod tests {
 
 
     #[test]
+    fn sql_json_table_alias_is_not_mistaken_for_a_cte() {
+        let sql = r#"SELECT * FROM JSON_VALUE('{"n":7}', '$.n' RETURNING int) AS materialized(n)"#;
+        assert!(parse(sql).is_ok(), "{sql}");
+    }
+
+    #[test]
     fn a_cte_may_be_named_like_a_json_function() {
         for name in ["json_value", "json_query", "json_table", "json", "json_object"] {
-            let sql = format!("WITH {name}(a) AS (SELECT 1) SELECT a FROM {name}");
-            assert!(parse(&sql).is_ok(), "{sql}");
+            for sql in [
+                format!("WITH {name}(a) AS (SELECT 1) SELECT a FROM {name}"),
+                format!("WITH RECURSIVE {name}(a) AS MATERIALIZED (SELECT 1) SELECT a FROM {name}"),
+                format!("WITH first AS (SELECT 1), {name}(a) AS NOT MATERIALIZED (SELECT 1) SELECT a FROM {name}"),
+            ] {
+                assert!(parse(&sql).is_ok(), "{sql}");
+            }
         }
     }
 
