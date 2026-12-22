@@ -11,7 +11,7 @@
 //! * `ALTER SCHEMA name {RENAME TO | OWNER TO}`.
 //! `ColId` is an identifier, an unreserved keyword or a column-name keyword; reserved and
 //! type-or-function-name keywords (`kwlist.h`) must be quoted.
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 use crate::diag;
@@ -403,8 +403,11 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         }
     }
+    let mut after = k;
+    let mut opts = CopyOptSeen::default();
     if is(k, |t| matches!(t, Token::LParen)) {
         let Some(close) = close_of(k) else { return Ok(()) };
+        after = close + 1;
         let mut p = k + 1;
         while p < close {
             if let Token::Word(w) = &sig[p].token {
@@ -419,6 +422,8 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
                         src.char_pos(sig[p].span.start),
                     ));
                 }
+                let value = if p + 1 < close { Some(&sig[p + 1].token) } else { None };
+                copy_option_value(&mut opts, &w.value, value, src.char_pos(sig[p].span.start))?;
             }
             // Skip the value up to the next top-level comma.
             let mut depth = 0usize;
@@ -434,6 +439,98 @@ fn copy_clauses(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
             p += 1;
         }
     }
+    if opts.reject_limit && !opts.on_error_ignore {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"));
+    }
+    if opts.on_error_ignore && opts.format_binary {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "only ON_ERROR STOP is allowed in BINARY mode"));
+    }
+    // copy.gram: `where_clause` follows the option list. COPY FROM may filter rows, but a subquery
+    // is rejected at the sublink's position (`IN` / `EXISTS` keyword, else the opening parenthesis).
+    if !is_to && kw(after, "WHERE") {
+        for j in after + 1..sig.len() {
+            let opens_subquery = is(j, |t| matches!(t, Token::LParen))
+                && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|&s| kw(j + 1, s));
+            if opens_subquery {
+                let at = if kw(j - 1, "IN") || kw(j - 1, "EXISTS") { j - 1 } else { j };
+                let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use subquery in COPY FROM WHERE condition");
+                e.position = src.char_pos(sig[at].span.start);
+                return Err(e);
+            }
+        }
+        opts.unsupported.get_or_insert("COPY FROM WHERE");
+    }
+    if let Some(what) = opts.unsupported {
+        return Err(PgError::unimplemented("SQL-42", what));
+    }
+    Ok(())
+}
+
+/// Option facts gathered while scanning `COPY ... (options)` before the statement reaches sqlparser,
+/// which models none of ON_ERROR, REJECT_LIMIT, LOG_VERBOSITY or a row filter.
+#[derive(Default)]
+struct CopyOptSeen {
+    format_binary: bool,
+    on_error_ignore: bool,
+    reject_limit: bool,
+    /// Accepted syntax whose behavior PGArbor does not implement; reported as 0A000 after the
+    /// PostgreSQL validation errors have had their chance.
+    unsupported: Option<&'static str>,
+}
+
+/// copy.c `ProcessCopyOptions` value checks for one option, at the option's position where PG
+/// reports one. Options PGArbor does not model are only recorded in `opts`.
+fn copy_option_value(opts: &mut CopyOptSeen, name: &str, value: Option<&Token>, at: Option<u32>) -> Result<()> {
+    let name = name.to_ascii_lowercase();
+    let text = match value {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+        Some(Token::Word(w)) => w.value.clone(),
+        Some(Token::SingleQuotedString(s)) => s.clone(),
+        _ => String::new(),
+    };
+    match name.as_str() {
+        "quote" | "escape" | "delimiter" => {
+            if let Some(Token::SingleQuotedString(s)) = value {
+                if s.len() != 1 {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("COPY {name} must be a single one-byte character"),
+                    ));
+                }
+            }
+        }
+        "format" => opts.format_binary = text == "binary",
+        "on_error" => {
+            if text.is_empty() {
+                return Ok(());
+            }
+            if text != "stop" && text != "ignore" {
+                let mut e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("COPY ON_ERROR \"{text}\" not recognized"));
+                e.position = at;
+                return Err(e);
+            }
+            opts.on_error_ignore |= text == "ignore";
+            opts.unsupported.get_or_insert("COPY ON_ERROR");
+        }
+        "reject_limit" => {
+            if let Some(Token::Number(n, _)) = value {
+                if let Ok(limit) = n.parse::<i64>() {
+                    if limit <= 0 {
+                        return Err(PgError::new(
+                            SqlState::INVALID_PARAMETER_VALUE,
+                            format!("REJECT_LIMIT ({limit}) must be greater than zero"),
+                        ));
+                    }
+                    opts.reject_limit = true;
+                    opts.unsupported.get_or_insert("COPY REJECT_LIMIT");
+                }
+            }
+        }
+        "log_verbosity" => {
+            opts.unsupported.get_or_insert("COPY LOG_VERBOSITY");
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -444,6 +541,23 @@ fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse;
+
+    /// PG 18 `ProcessCopyOptions` and `transformCopyStmt` errors that sqlparser cannot report itself.
+    #[test]
+    fn copy_option_checks_report_postgres_sqlstates() {
+        let e = parse("COPY t TO STDOUT (FORMAT csv, QUOTE 'ab')").expect_err("quote");
+        assert_eq!((e.sqlstate.code(), e.message.as_str(), e.position), ("0A000", "COPY quote must be a single one-byte character", None));
+        let e = parse("COPY t FROM STDIN (ON_ERROR nope)").expect_err("on_error");
+        assert_eq!((e.sqlstate.code(), e.position), ("22023", Some(21)));
+        let e = parse("COPY t FROM STDIN (REJECT_LIMIT 5)").expect_err("reject_limit");
+        assert_eq!(e.sqlstate.code(), "22023");
+        let e = parse("COPY t FROM STDIN (FORMAT binary, ON_ERROR ignore)").expect_err("binary");
+        assert_eq!(e.sqlstate.code(), "42601");
+        let e = parse("COPY t FROM STDIN WHERE id IN (SELECT 1)").expect_err("subquery");
+        assert_eq!((e.sqlstate.code(), e.position), ("0A000", Some(29)));
+        let e = parse("COPY t FROM STDIN (ON_ERROR ignore)").expect_err("supported-later");
+        assert_eq!(e.sqlstate.code(), "0A000");
+    }
 
     /// PG error text and position for input that must be rejected.
     fn reject(sql: &str) -> (String, Option<u32>) {
