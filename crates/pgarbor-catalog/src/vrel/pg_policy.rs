@@ -112,11 +112,11 @@ pub fn rule_event_name(event: u8) -> &'static str {
 }
 
 /// `pg_get_ruledef(oid, pretty)` text of a user rule (`ruleutils.c` `make_ruledef`): the table name is
-/// schema-qualified when the schema is not visible in the search path.
+/// schema-qualified unless `pretty` and an unqualified lookup finds this very relation.
 pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &Rule, pretty: bool) -> Result<String> {
     let snap = ctx_env.snapshot();
     use pgarbor_types::text::format::quote_identifier;
-    let table = if pretty && ctx_env.search_path().contains(&rel.namespace) {
+    let table = if pretty && ctx_env.relation_is_visible(rel.oid)? {
         quote_identifier(&rel.name)?
     } else {
         format!("{}.{}", quote_identifier(&schema_name(snap, rel.namespace)?)?, quote_identifier(&rel.name)?)
