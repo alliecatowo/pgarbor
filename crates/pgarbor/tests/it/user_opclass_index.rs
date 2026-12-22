@@ -363,3 +363,60 @@ fn a_repeated_column_is_matched_by_the_class_of_each_key() {
     assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 5 AND a < 10"), "5");
     assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 10 AND a > 5"), "10");
 }
+
+/// A unique index keeps apart only the writers of equal keys: an insert that waits for the writer
+/// removing an equal key keeps none of its writer's earlier keys from blocking anyone else. Results
+/// from PostgreSQL 18.6.
+#[test]
+fn an_uncommitted_insert_holds_only_its_own_key() {
+    let db = Database::in_memory().expect("database");
+    let mut b = session(&db);
+    run(&mut b, ABS_CLASS);
+    run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut b, "SET lock_timeout = '10s'; BEGIN; DELETE FROM t WHERE id = 1");
+    let (inserted, first) = mpsc::channel();
+    // A session stays on its thread, so the insert that waits has one of its own.
+    thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            let mut a = session(&db);
+            run(&mut a, "SET lock_timeout = '10s'; BEGIN; INSERT INTO t VALUES (10, 10)");
+            inserted.send(()).expect("receiver");
+            run(&mut a, "INSERT INTO t VALUES (2, -1)");
+            run(&mut a, "COMMIT");
+        });
+        first.recv_timeout(Duration::from_secs(5)).expect("the first insert");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the insert must wait for the delete");
+        let mut c = session(&db);
+        run(&mut c, "SET lock_timeout = '50ms'");
+        assert_eq!(failure(&mut c, "INSERT INTO t VALUES (3, -10)").0, "55P03");
+        run(&mut b, "INSERT INTO t VALUES (20, 20)");
+        run(&mut b, "COMMIT");
+        waiting.join().expect("the waiting insert");
+    });
+    assert_eq!(column(&mut b, "SELECT v::text FROM t ORDER BY v"), "-1 10 20");
+}
+
+/// A key written but not committed keeps a writer of an equal one waiting, until the subtransaction
+/// that wrote it is rolled back or the transaction ends. Results from PostgreSQL 18.6.
+#[test]
+fn a_writer_of_an_equal_key_waits_for_the_uncommitted_one() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 1); SAVEPOINT s; INSERT INTO t VALUES (2, 2)");
+    let mut b = session(&db);
+    run(&mut b, "SET lock_timeout = '50ms'");
+    for arbitrate in ["", " ON CONFLICT DO NOTHING", " ON CONFLICT (v) DO UPDATE SET id = 9"] {
+        for v in [-1, -2] {
+            assert_eq!(failure(&mut b, &format!("INSERT INTO t VALUES (3, {v}){arbitrate}")).0, "55P03", "{v}{arbitrate}");
+        }
+    }
+    run(&mut a, "ROLLBACK TO s");
+    run(&mut b, "INSERT INTO t VALUES (4, -2)");
+    assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "55P03");
+    run(&mut a, "COMMIT");
+    assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "23505");
+    assert_eq!(column(&mut b, "SELECT id::text FROM t ORDER BY id"), "1 4");
+}

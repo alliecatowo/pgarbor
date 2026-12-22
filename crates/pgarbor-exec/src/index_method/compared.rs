@@ -14,12 +14,13 @@
 //!
 //! ## Uniqueness
 //! Keys are equal when the function returns 0. Two such keys can have different bytes, so a key lock on
-//! the bytes cannot keep two writers apart: writers of a unique index are serialized by a lock on the
-//! index prefix, held to the end of the transaction, and the latest committed entries are compared
-//! (the same protocol as `exclusion`). A writer that deletes a row or changes its key does not take
-//! that lock, but holds the entry's key until it ends: a check that finds an equal entry so held gives
-//! up the index lock it took, waits for the writer and looks again. ON CONFLICT, which writes no entry
-//! after a conflict, gives the lock up before it waits for the conflicting row.
+//! the bytes cannot keep two writers apart. The protocol is that of `exclusion`: checks of a unique index
+//! are serialized by a lock on the index prefix, held only while one looks, and compare the latest
+//! committed entries and the keys other transactions have written but not committed, which each
+//! announces once its check has passed. A writer that deletes a row or changes its key holds the
+//! entry's key until it ends. Nobody waits for another transaction while holding the index lock, so
+//! only writers of equal keys wait for each other. An ON CONFLICT probe that finds nothing keeps the
+//! lock until the insert has been checked.
 use std::cmp::Ordering;
 use std::ops::Bound;
 
@@ -35,6 +36,7 @@ use pgarbor_types::{tuple, Datum, TypeId};
 use super::{keys_of, query_scan};
 use crate::error;
 use crate::eval_call::call_operator;
+use crate::exclusion;
 use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
@@ -330,12 +332,16 @@ pub(crate) enum Look {
 }
 
 /// Lock the unique index and look for the entry of a row other than `own` with the key of `row`. The
-/// lock is still held on return; before waiting for [`Look::Wait`], give it up unless it was held
-/// before the call ([`index_lock_held`]).
+/// lock is still held on return; give it up before waiting for [`Look::Wait`].
 pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[Datum]) -> Result<Look> {
     let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(Look::Clear) };
     let prefix = index_prefix(idx.oid);
     ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
+    // The pending keys first: one committed in between is then found by the scan.
+    let pending = exclusion::announcer(ex, idx, |ex, other| equal(ex, idx, &decode(other)?.keys, &keys))?;
+    if let Some(writer) = pending {
+        return Ok(Look::Wait(writer));
+    }
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;
     let mut ticks = 0u32;
@@ -370,33 +376,41 @@ pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[
     }
 }
 
-/// Whether this transaction holds the lock of the unique index, which then protects what it wrote.
-pub(crate) fn index_lock_held(ex: &mut Executor, idx: &IndexDesc) -> bool {
-    ex.txn().holds_key(&index_prefix(idx.oid))
-}
-
-/// [`look`] until no unfinished writer is in the way.
+/// [`look`] until no unfinished writer is in the way, and give up the index lock.
 pub(crate) fn find_equal(
     ex: &mut Executor,
     idx: &IndexDesc,
     own: Option<u64>,
     row: &[Datum],
 ) -> Result<Option<(Entry, Vec<Datum>)>> {
-    let held = index_lock_held(ex, idx);
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
-        match look(ex, idx, own, row)? {
+        let found = look(ex, idx, own, row)?;
+        if let Look::Clear = found {
+            // Before the lock goes: the next check must see these keys.
+            if let Some(rowid) = own {
+                publish(ex, idx, rowid)?;
+            }
+        }
+        ex.txn().release_key(&index_prefix(idx.oid))?;
+        match found {
             Look::Clear => return Ok(None),
             Look::Conflict(entry, keys) => return Ok(Some((entry, keys))),
             Look::Wait(writer) => {
-                if !held {
-                    ex.txn().release_key(&index_prefix(idx.oid))?;
-                }
                 ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
             }
         }
     }
+}
+
+/// Let other transactions' checks see the entry of row `rowid`, whose keys have just passed this one's.
+fn publish(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
+    let Some(value) = ex.txn().get(&entry_key(idx, rowid))? else { return Ok(()) };
+    if !can_conflict(idx, &decode(&value)?.keys) {
+        return Ok(());
+    }
+    exclusion::announce_row(ex, idx.oid, rowid, &value)
 }
 
 /// 23505 if the stored row `rowid` has the key of another row.

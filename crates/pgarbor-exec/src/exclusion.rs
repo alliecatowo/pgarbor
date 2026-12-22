@@ -203,37 +203,54 @@ pub(crate) fn check_visible(ex: &mut Executor, td: &TableDesc, c: &Conflict) -> 
     Ok(())
 }
 
-/// Let other transactions' checks see row `rowid`, which has just passed this one's.
-fn publish(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<()> {
-    let Some(image) = latest_image(ex, td, rowid)? else { return Ok(()) };
+/// Let other transactions' checks of `index` see `payload`, what stands for row `rowid` there, until
+/// this subtransaction is rolled back or the transaction ends.
+pub(crate) fn announce_row(ex: &mut Executor, index: Oid, rowid: u64, payload: &[u8]) -> Result<()> {
     let (txn, subxact) = ex.txn().writer_id();
-    // The announced value is the lock to wait on, followed by the row.
-    let mut value = publisher_key(idx.oid, txn, subxact);
+    // The announced value is the lock to wait on, followed by the payload.
+    let mut value = publisher_key(index, txn, subxact);
     ex.txn().lock_and_read_latest(&value, LockMode::ForUpdate, WaitPolicy::Block)?;
-    value.extend_from_slice(&image);
-    ex.txn().announce(&index_key::index_prefix(idx.oid), rowid, value);
+    value.extend_from_slice(payload);
+    ex.txn().announce(&index_key::index_prefix(index), rowid, value);
     Ok(())
 }
 
-/// The lock of an unfinished subtransaction whose uncommitted row conflicts with `new_values`.
-fn pending_writer(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, new_values: &[Datum]) -> Result<Option<Vec<u8>>> {
+/// The lock of an unfinished subtransaction that announced a row of `idx` whose payload `conflicts`.
+pub(crate) fn announcer(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    mut conflicts: impl FnMut(&mut Executor, &[u8]) -> Result<bool>,
+) -> Result<Option<Vec<u8>>> {
     let mut ticks = 0u32;
     let key_len = publisher_key(idx.oid, 0, 0).len();
     for (_, value) in ex.txn().announced_by_others(&index_key::index_prefix(idx.oid)) {
         ex.tick(&mut ticks)?;
-        let Some((writer, image)) = value.split_at_checked(key_len) else {
+        let Some((writer, payload)) = value.split_at_checked(key_len) else {
             return Err(PgError::internal(format!("short announcement for index \"{}\"", idx.name)));
         };
-        let other = rowstore::decode_row(td, image, None)?;
-        let Some(values) = values_of(ex, idx, &other)? else { continue };
-        if conflicts(ex, idx, &values, new_values)? {
-            // A free lock means the write was rolled back to a savepoint.
-            if !ex.txn().wait_for_key(writer, WaitPolicy::NoWait)? {
-                return Ok(Some(writer.to_vec()));
-            }
+        // A free lock means the write was rolled back to a savepoint.
+        if conflicts(ex, payload)? && !ex.txn().wait_for_key(writer, WaitPolicy::NoWait)? {
+            return Ok(Some(writer.to_vec()));
         }
     }
     Ok(None)
+}
+
+/// Let other transactions' checks see row `rowid`, which has just passed this one's.
+fn publish(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<()> {
+    let Some(image) = latest_image(ex, td, rowid)? else { return Ok(()) };
+    announce_row(ex, idx.oid, rowid, &image)
+}
+
+/// The lock of an unfinished subtransaction whose uncommitted row conflicts with `new_values`.
+fn pending_writer(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, new_values: &[Datum]) -> Result<Option<Vec<u8>>> {
+    announcer(ex, idx, |ex, image| {
+        let other = rowstore::decode_row(td, image, None)?;
+        match values_of(ex, idx, &other)? {
+            Some(values) => conflicts(ex, idx, &values, new_values),
+            None => Ok(false),
+        }
+    })
 }
 
 /// The first latest-committed row other than `own` that conflicts.

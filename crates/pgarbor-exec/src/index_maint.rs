@@ -413,13 +413,10 @@ fn blocked_insert<'a>(
                 }
             }
         } else if idx.unique && idx.is_compared() {
-            let held = compared::index_lock_held(ex, idx);
             if let Some(lock) = compared::lock_busy(ex, idx, row)? {
                 return Ok(Some(Blocker::UniqueKey(idx, lock, Vec::new())));
             }
-            if !held {
-                probed.push(compared::lock_key(idx));
-            }
+            probed.push(compared::lock_key(idx));
             match compared::look(ex, idx, None, row)? {
                 compared::Look::Clear => {}
                 compared::Look::Conflict(_, values) => {
@@ -484,8 +481,6 @@ fn probe_arbiters(
             }
         }
         if idx.is_compared() {
-            let lock = compared::lock_key(idx);
-            let held = compared::index_lock_held(ex, idx);
             // Do not wait for the index while holding a constraint lock.
             if excluding {
                 if let Some(lock) = compared::lock_busy(ex, idx, row)? {
@@ -493,9 +488,7 @@ fn probe_arbiters(
                 }
             }
             let found = compared::look(ex, idx, None, row)?;
-            if !held {
-                probed.push(lock);
-            }
+            probed.push(compared::lock_key(idx));
             let entry = match found {
                 compared::Look::Clear => continue,
                 compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
