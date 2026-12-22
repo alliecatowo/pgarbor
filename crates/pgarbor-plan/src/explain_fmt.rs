@@ -173,6 +173,9 @@ pub struct ScanCounters {
     /// Entries of an index-only scan whose heap page PostgreSQL would have to visit, because VACUUM has not
     /// marked it all-visible or it changed since (`Heap Fetches`).
     pub heap_fetches: Option<u64>,
+    /// Kilobytes PostgreSQL's hash table takes for the groups of hashed grouping (`Memory Usage`). There is always one
+    /// batch: nothing is written to disk.
+    pub hash_kilobytes: Option<u64>,
 }
 
 /// What the rendering shows of the session besides the plan itself.
@@ -544,9 +547,36 @@ impl<'a> Builder<'a> {
             cost: Some(node.est),
             actual,
             disabled: is_disabled(&node.kind, &self.session.planner),
-            props: with_removed_by_filter(&node.props, actual, self.opts.format == ExplainFormat::Text),
+            props: self.runtime_props(node, actual),
             children,
         })
+    }
+
+    /// The properties of a node with what is known of its run.
+    fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
+        let text = self.opts.format == ExplainFormat::Text;
+        let mut props = with_removed_by_filter(&node.props, actual, text);
+        let int = |key: &str, n: u64| Prop { key: key.to_string(), value: PropValue::Int(i64::try_from(n).unwrap_or(i64::MAX)) };
+        let hashed = match &node.kind {
+            NodeKind::Aggregate(a) => a.strategy == AggStrategy::Hashed,
+            NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed),
+            _ => false,
+        };
+        // PG `show_hashagg_info`, between the filter and the rows it removed.
+        let mut hash = Vec::new();
+        if hashed && !text && self.opts.costs {
+            hash.push(int("Planned Partitions", 0));
+        }
+        match actual.and_then(|a| a.scan.hash_kilobytes) {
+            Some(n) if text => {
+                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(format!("1  Memory Usage: {n}kB")) })
+            }
+            Some(n) => hash.extend([int("HashAgg Batches", 1), int("Peak Memory Usage", n), int("Disk Usage", 0)]),
+            None => {}
+        }
+        let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
+        props.splice(at..at, hash);
+        props
     }
 
     fn cte_name(&self, id: u32) -> Result<String> {

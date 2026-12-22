@@ -34,6 +34,7 @@ mod trigger_stats;
 mod triggers;
 mod tsvector_trigger;
 pub mod build;
+mod hash_memory;
 mod heap_space;
 pub mod constraints;
 pub mod context;

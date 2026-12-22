@@ -22,10 +22,12 @@
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
+use crate::hash_memory::HashMemory;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::row_key_bytes;
 
@@ -54,6 +56,8 @@ struct DistinctOp {
     /// Sorted mode: key of the previous input row.
     last: Option<Vec<u8>>,
     counter: u32,
+    /// Memory of the hash table, when statistics are collected.
+    memory: Option<HashMemory>,
 }
 
 impl RowSource for DistinctOp {
@@ -67,6 +71,10 @@ impl RowSource for DistinctOp {
             let key = self.key.key(ex, &row)?;
             if self.hashed {
                 if self.seen.insert(key) {
+                    if let Some(memory) = &mut self.memory {
+                        let keys: Vec<Datum> = self.key.slots.iter().filter_map(|s| row.get(*s).cloned()).collect();
+                        memory.add_group(ex.cx, &self.key.types, &keys)?;
+                    }
                     return Ok(Some(row));
                 }
             } else {
@@ -84,7 +92,14 @@ impl RowSource for DistinctOp {
         self.input.rescan(ex, params)?;
         self.seen.clear();
         self.last = None;
+        if let Some(memory) = &mut self.memory {
+            memory.clear();
+        }
         Ok(())
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { hash_kilobytes: self.memory.as_ref().map(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
 
@@ -188,14 +203,17 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         slots.push(i);
         types.push(col.ty);
     }
+    let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
+    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, node.est.rows, &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
-        hashed: matches!(n.strategy, DistinctStrategy::Hashed),
+        hashed,
         input,
         key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
         last: None,
         counter: 0,
+        memory,
     }))
 }
 
@@ -291,6 +309,7 @@ mod tests {
             seen: HashSet::new(),
             last: None,
             counter: 0,
+            memory: None,
         }
     }
 

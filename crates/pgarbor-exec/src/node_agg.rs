@@ -52,6 +52,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, PlanNode, SortKeySpec};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::text::collate::with_collation;
@@ -67,6 +68,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
+use crate::hash_memory::HashMemory;
 use crate::eval_call::{call_function, resolve_support_handle, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
@@ -438,10 +440,13 @@ struct AggregateOp {
     // Sorted (streaming) mode.
     input_done: bool,
     cur: Option<Group>,
+    /// Memory of the hash table, when statistics are collected and it is known.
+    memory: Option<HashMemory>,
+    /// Groups HAVING rejected.
+    removed: u64,
 }
 
 pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    let _ = node;
     let nkeys = n.group_keys.len();
     let grouping = n.grouping_sets.is_some();
     if grouping && nkeys > MAX_MASK_KEYS {
@@ -478,6 +483,8 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         }
         calls.push(rt);
     }
+    let measured = b.stats.is_some() && !grouping && matches!(n.strategy, AggStrategy::Hashed);
+    let memory = if measured { HashMemory::new(b.cx, node.est.rows, &n.aggs) } else { None };
     let input = b.child(&n.input)?;
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
@@ -496,6 +503,8 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         emit_idx: 0,
         input_done: false,
         cur: None,
+        memory,
+        removed: 0,
     }))
 }
 
@@ -768,6 +777,12 @@ impl AggregateOp {
                 find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &nulls, &empty)?;
             }
         }
+        if let (Some(memory), Some(table)) = (&mut self.memory, self.tables.first()) {
+            let types: Vec<TypeId> = self.key_types.iter().map(|(ty, _)| *ty).collect();
+            for group in &table.groups {
+                memory.add_group(ex.cx, &types, &group.keys)?;
+            }
+        }
         Ok(())
     }
 
@@ -790,6 +805,7 @@ impl AggregateOp {
             if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
                 return Ok(Some(out));
             }
+            self.removed += 1;
         }
         Ok(None)
     }
@@ -802,7 +818,9 @@ impl AggregateOp {
                 let Some(mut group) = self.cur.take() else {
                     return Ok(None);
                 };
-                return emit_group(ex, &self.calls, &self.sets[0], false, &mut group, &self.having);
+                let out = emit_group(ex, &self.calls, &self.sets[0], false, &mut group, &self.having)?;
+                self.removed += u64::from(out.is_none());
+                return Ok(out);
             }
             let row = match self.input.next(ex)? {
                 Some(r) => r,
@@ -829,6 +847,7 @@ impl AggregateOp {
                 if let Some(out) = emit_group(ex, &self.calls, &self.sets[0], false, &mut finished, &self.having)? {
                     return Ok(Some(out));
                 }
+                self.removed += 1;
             }
         }
     }
@@ -845,6 +864,9 @@ impl RowSource for AggregateOp {
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.input.rescan(ex, params)?;
+        if let Some(memory) = self.memory.as_mut().filter(|_| self.consumed) {
+            memory.clear();
+        }
         self.consumed = false;
         for table in self.tables.iter_mut() {
             table.index.clear();
@@ -855,6 +877,14 @@ impl RowSource for AggregateOp {
         self.input_done = false;
         self.cur = None;
         Ok(())
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.having.as_ref().map(|_| self.removed)
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { hash_kilobytes: self.memory.as_ref().map(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
 
@@ -963,6 +993,8 @@ mod tests {
             emit_idx: 0,
             input_done: false,
             cur: None,
+            memory: None,
+            removed: 0,
         })
     }
 
