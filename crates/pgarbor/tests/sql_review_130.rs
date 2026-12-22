@@ -149,3 +149,20 @@ fn legacy_strings_decode_backslashes_in_plain_literals() {
     let got = rows(&mut s, r"SELECT 'a\nb' = E'a\nb', 'it\'s', $$a\n$$, '\\'");
     assert_eq!(got, [[Datum::Bool(true), Datum::text("it's"), Datum::text(r"a\n"), Datum::text(r"\")]]);
 }
+
+#[test]
+fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE stamps (x timestamptz, y timestamptz)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO stamps VALUES ('now'::timestamptz, 'now'::text::timestamptz); END $$",
+    );
+    execute(&mut s, "SELECT f()");
+    execute(&mut s, "SELECT pg_sleep(0.05)");
+    execute(&mut s, "SELECT f()");
+    let got = rows(&mut s, "SELECT count(DISTINCT x), count(DISTINCT y) FROM stamps");
+    assert_eq!(got, [[Datum::Int8(1), Datum::Int8(2)]]);
+}

@@ -196,6 +196,7 @@ fn build_session(
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
+        plan_times: Default::default(),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
         error_since_sync: false,
