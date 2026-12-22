@@ -13,7 +13,7 @@ use crate::env::CatalogEnv;
 use crate::model::*;
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
-use pgarbor_types::catalog_data::{self, CastContext, CastMethod, OprKind};
+use pgarbor_types::catalog_data::{self, BuiltinProc, CastContext, CastMethod, OprKind};
 use pgarbor_types::names::display_name;
 use pgarbor_types::resolve::oper::OperCandidate;
 use pgarbor_types::text::format::quote_identifier;
@@ -613,6 +613,13 @@ impl CatalogSnapshot {
             Some(ExtObject::BuiltinRoutineAcl(a)) => a.acl.clone(),
             _ => builtin::proc_acl::builtin_proc_acl(oid),
         }
+    }
+    /// The compiled-in routines of schema `ns` that this database did not drop.
+    pub fn builtin_routines(&self, ns: Oid) -> impl Iterator<Item = &'static BuiltinProc> + '_ {
+        catalog_data::PROCS
+            .iter()
+            .chain(catalog_data::PGARBOR_PROCS)
+            .filter(move |p| p.namespace == ns && !self.builtin_dropped(p.oid))
     }
     /// `typacl` of a built-in type or of a relation's row type (None = the default).
     pub fn unstored_type_acl(&self, oid: Oid) -> Option<&Acl> {

@@ -39,7 +39,7 @@
 use super::core::*;
 use crate::builtin;
 use crate::data::CatalogData;
-use crate::model::{Acl, AclItem, Database, Namespace, Role, TypeDef, ACL_ALL_RIGHTS_STR};
+use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, Role, TypeDef, ACL_ALL_RIGHTS_STR};
 use crate::naming;
 use crate::persist::CatalogVersion;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -128,6 +128,13 @@ impl CatalogSnapshot {
         for n in builtin::NAMESPACES.iter().filter(|n| n.oid != builtin::PUBLIC_NAMESPACE) {
             let acl = parse_acl_text(n.acl, &builtin_role_oid)?;
             idx.namespaces.insert(n.oid, Namespace { oid: n.oid, name: n.name.to_string(), owner: n.owner, acl });
+        }
+        for obj in data.ext.values() {
+            if let ExtObject::BuiltinSchemaAcl(a) = obj {
+                if let Some(n) = idx.namespaces.get_mut(&a.oid) {
+                    n.acl = Some(a.acl.clone());
+                }
+            }
         }
         for n in data.namespaces.values() {
             idx.namespaces.insert(n.oid, n.clone());

@@ -302,6 +302,7 @@ impl<'a> CatalogTxn<'a> {
                     // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
                     | ExtObject::UserMapping(_)
                     | ExtObject::BuiltinRoutineAcl(_)
+                    | ExtObject::BuiltinSchemaAcl(_)
                     | ExtObject::DroppedBuiltin(_)
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
@@ -557,7 +558,7 @@ impl<'a> CatalogTxn<'a> {
         let whole = addr.whole();
         let (owner, kind, name, acl) = match addr.class {
             ObjClass::Namespace => {
-                let n = d.namespaces.get(&addr.oid)?;
+                let n = snap.namespace(addr.oid)?;
                 (n.owner, AclObject::Schema, n.name.clone(), n.acl.clone())
             }
             ObjClass::Relation => match d.relations.get(&addr.oid) {
@@ -595,10 +596,17 @@ impl<'a> CatalogTxn<'a> {
     /// Write back the ACL of an address (`None` = equal to the default).
     fn store_acl(&mut self, addr: &ObjectAddress, acl: Option<Acl>) -> Result<()> {
         match addr.class {
-            ObjClass::Namespace => self.update_namespace(addr.oid, |n| {
-                n.acl = acl;
-                Ok(())
-            }),
+            ObjClass::Namespace if self.data().namespaces.contains_key(&addr.oid) => {
+                self.update_namespace(addr.oid, |n| {
+                    n.acl = acl;
+                    Ok(())
+                })
+            }
+            ObjClass::Namespace => {
+                let owner = self.snapshot()?.namespace(addr.oid).map(|n| n.owner);
+                let owner = owner.ok_or_else(|| errors::cache_lookup_failed("schema", addr.oid))?;
+                self.store_builtin_schema_acl(addr.oid, owner, acl)
+            }
             ObjClass::Relation => {
                 if self.data().relations.contains_key(&addr.oid) {
                     self.update_relation(addr.oid, |r| {

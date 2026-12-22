@@ -351,6 +351,15 @@ pub struct TypeAcl {
     pub acl: Acl,
 }
 
+/// `nspacl` of a built-in schema that GRANT or REVOKE changed. The rest of its `pg_namespace` row stays
+/// compiled in. As in PostgreSQL the ACL is written out from then on, even where it is the default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinSchemaAcl {
+    /// The schema's `pg_namespace` OID.
+    pub oid: Oid,
+    pub acl: Acl,
+}
+
 /// The current name, schema and owner of a built-in operator class or family that ALTER changed,
 /// stored under the built-in's OID. Everything else about it stays the compiled-in row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,8 +406,10 @@ pub enum ExtObject {
     /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
     DroppedBuiltin(Oid),
     TypeAcl(TypeAcl),
-    // Appended last (persisted encoding).
+    // Appended after TypeAcl (persisted encoding).
     BuiltinNamed(BuiltinNamed),
+    // Appended last (persisted encoding).
+    BuiltinSchemaAcl(BuiltinSchemaAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -442,6 +453,7 @@ impl ExtObject {
             ExtObject::DroppedBuiltin(oid) => *oid,
             ExtObject::TypeAcl(a) => a.oid,
             ExtObject::BuiltinNamed(b) => b.oid,
+            ExtObject::BuiltinSchemaAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).
