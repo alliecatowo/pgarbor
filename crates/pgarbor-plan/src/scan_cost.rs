@@ -6,6 +6,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use crate::cost::{CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST};
 use crate::index::IndexMatch;
 use crate::plan::KeyEq;
+use crate::predicate::implied_by;
 use crate::relstats::{clamp_rows, RelEstimate, UNKNOWN_ARRAY_LENGTH};
 
 const SEQ_PAGE_COST: f64 = 1.0;
@@ -91,7 +92,11 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     let rows = if m.is_some_and(|m| m.unique_point) {
         1.0
     } else {
-        clamp_rows(rel.tuples * predicate_sel * rel.conjunction(consumed))
+        // `add_predicate_to_index_quals`: what the scan's conditions imply narrows nothing further.
+        let mut quals: Vec<BoundExpr> =
+            predicate.iter().filter(|p| !implied_by(consumed, p)).cloned().collect();
+        quals.extend_from_slice(consumed);
+        clamp_rows(rel.tuples * rel.conjunction(&quals))
     };
     let entries = clamp_rows(rows / searches);
     let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };
