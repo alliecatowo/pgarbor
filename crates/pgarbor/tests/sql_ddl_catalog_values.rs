@@ -124,3 +124,17 @@ fn index_rows_describe_what_the_index_stores() {
         vec![vec![text("integer")]]
     );
 }
+
+#[test]
+fn stable_defaults_of_added_columns_become_missing_values() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (x int)");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    execute(&mut s, "ALTER TABLE t ADD COLUMN a text DEFAULT current_user, ADD COLUMN c int[] DEFAULT ARRAY[1,2]");
+    assert_eq!(
+        rows(&mut s, "SELECT atthasmissing FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 1"),
+        vec![vec![Datum::Bool(true)], vec![Datum::Bool(true)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT a = current_user, c::text FROM t"), vec![vec![Datum::Bool(true), text("{1,2}")]]);
+}

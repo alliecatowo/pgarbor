@@ -119,6 +119,8 @@ pub struct ColumnSpec {
     /// ADD COLUMN only: the default contains a volatile function (e.g. `random()`, `nextval()`) so
     /// every existing row needs its own value.
     pub default_is_volatile: bool,
+    /// The default is not volatile but only the executor can evaluate it, once, to the missing value.
+    pub default_is_stable: bool,
 }
 
 impl ColumnSpec {
@@ -138,6 +140,7 @@ impl ColumnSpec {
             compression: None,
             fast_default: None,
             default_is_volatile: false,
+            default_is_stable: false,
         }
     }
 }
