@@ -987,16 +987,16 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         Persistence::Permanent
     };
     let (namespace, persistence) = ctas_creation_target(b, &qn, persistence)?;
-    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
-    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
-        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
-    }
     let inner = query_without_into(q);
     let bq = select::bind_query(
         b,
         &inner,
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
+    // PG checks the target after analyzing the query and before planning it or defining columns.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let columns = ctas_columns(&bq, &[])?;
     let table = CreateTableSpec {
         namespace,
