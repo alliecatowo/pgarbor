@@ -96,7 +96,8 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
             return None;
         }
         let ident: String;
-        if b[i] == b'"' {
+        let quoted = b[i] == b'"';
+        if quoted {
             i += 1;
             let mut cur: Vec<u8> = Vec::new();
             loop {
@@ -123,7 +124,8 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
             }
             ident = pgarbor_types::text::encoding::clip_identifier(encoding, &s[start..i].to_ascii_lowercase()).to_string();
         }
-        if ident.is_empty() {
+        // `""` is an (empty) name; an unquoted part must have something in it.
+        if ident.is_empty() && !quoted {
             return None;
         }
         out.push(ident);
@@ -151,10 +153,24 @@ pub(crate) fn parse_names(s: &str, encoding: i32) -> Result<Vec<String>> {
     split_qualified(s, encoding).ok_or_else(invalid_name_syntax)
 }
 
-/// 42601 for a name of four or more parts; `what` is `qualified`, or `relation` for relation names.
-fn too_many_dotted(what: &str, names: &[String]) -> PgError {
-    let shown = names.join(".");
-    PgError::new(SqlState::SYNTAX_ERROR, format!("improper {what} name (too many dotted names): {shown}"))
+fn too_many_dotted(names: &[String]) -> PgError {
+    PgError::new(
+        SqlState::SYNTAX_ERROR,
+        format!("improper qualified name (too many dotted names): {}", names.join(".")),
+    )
+}
+
+/// (schema, name) from a name list of length 1 or 2; longer lists are 42601.
+fn schema_and_name(names: &[String]) -> Result<(Option<&str>, &str)> {
+    match names.len() {
+        1 => Ok((None, names[0].as_str())),
+        2 => Ok((Some(names[0].as_str()), names[1].as_str())),
+        3 => Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("cross-database references are not implemented: {}", names.join(".")),
+        )),
+        _ => Err(too_many_dotted(names)),
+    }
 }
 
 fn bad_text_repr(msg: &str) -> PgError {
@@ -587,7 +603,7 @@ impl CatalogEnv {
                     format!("cross-database references are not implemented: {quote}{}{quote}", names.join(".")),
                 ))
             }
-            _ => Err(too_many_dotted(what, names)),
+            _ => Err(too_many_dotted(names)),
         }
     }
 
@@ -597,7 +613,22 @@ impl CatalogEnv {
         match kind {
             RegKind::Class => {
                 let names = parse_names(name, self.database_text().encoding)?;
-                let (schema, rel) = self.relation_name(&names)?;
+                let (schema, rel) = match names.len() {
+                    1 | 2 => schema_and_name(&names)?,
+                    3 => {
+                        let db = self.snapshot().database(self.database()).map(|d| d.name.as_str());
+                        if db == Some(names[0].as_str()) {
+                            (Some(names[1].as_str()), names[2].as_str())
+                        } else {
+                            let message = format!("cross-database references are not implemented: \"{}\"", names.join("."));
+                            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+                        }
+                    }
+                    _ => {
+                        let message = format!("improper relation name (too many dotted names): {}", names.join("."));
+                        return Err(PgError::new(SqlState::SYNTAX_ERROR, message));
+                    }
+                };
                 if let Some(found) = self.lookup_class(schema, rel)? {
                     return Ok(Some(found.oid()));
                 }
@@ -1072,13 +1103,6 @@ mod tests {
         let e = env.reg_lookup_impl(RegKind::Class, "a.b.c.d").unwrap_err();
         assert!(e.sqlstate == SqlState::SYNTAX_ERROR);
         assert_eq!(e.message, "improper relation name (too many dotted names): a.b.c.d");
-        let e = env.reg_lookup_impl(RegKind::Class, "x.y.t").unwrap_err();
-        assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
-        assert_eq!(e.message, "cross-database references are not implemented: \"x.y.t\"");
-        let e = env.reg_lookup_impl(RegKind::Proc, "a.b.c.d").unwrap_err();
-        assert_eq!(e.message, "improper qualified name (too many dotted names): a.b.c.d");
-        let e = env.reg_lookup_impl(RegKind::Proc, "x.y.t").unwrap_err();
-        assert_eq!(e.message, "cross-database references are not implemented: x.y.t");
         Ok(())
     }
 

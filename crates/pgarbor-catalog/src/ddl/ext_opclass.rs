@@ -425,6 +425,19 @@ impl<'a> CatalogTxn<'a> {
         for m in members.iter_mut() {
             m.opclass = opclass;
             if base != BTREE && base != HASH {
+                // `gistadjustmembers`, `ginadjustmembers`, `spgadjustmembers`, `brinadjustmembers`:
+                // only the support functions the method cannot do without are part of the class;
+                // every operator and optional function can be dropped from the family.
+                let required: &[i32] = match base {
+                    783 => &[1, 2, 5, 6, 7],
+                    2742 => &[2, 3],
+                    4000 => &[1, 2, 3, 4, 5],
+                    3580 => &[1, 2, 3, 4],
+                    _ => continue,
+                };
+                if !m.is_func || !required.contains(&m.number) {
+                    m.opclass = 0;
+                }
                 continue;
             }
             let required_proc = if base == BTREE { 1 } else { 1 };

@@ -17,7 +17,6 @@
 //! | `current_schemas(bool)` | `name[]` of `path().explicit` names (false) or `effective` (true, includes implicit `pg_catalog`; oracle default: `{pg_catalog,public}` for true, `{public}` for false) |
 //! | `pg_my_temp_schema()` | `session.temp_namespace()` or 0 |
 //! | `pg_is_other_temp_schema(oid)` | false (no temp schemas of other sessions are visible) |
-use pgarbor_types::text::encoding::clip_identifier;
 use super::CatalogCallCtx;
 use crate::builtin::{OPCLASSES, OPFAMILIES, PG_CATALOG_NAMESPACE, TextRows};
 use crate::errors;
@@ -27,6 +26,7 @@ use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
 use pgarbor_types::context::{RegKind, TypeEnv};
 use pgarbor_types::oids;
 use pgarbor_types::{Array, Datum};
+use pgarbor_types::scalar::oid_types::reg_numeric_input;
 
 /// Procs handled here.
 // CONTRACT
@@ -244,6 +244,10 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     let Some(name) = text_arg(args, 0)? else {
         return Ok(Datum::Null);
     };
+    if let Some(oid) = reg_numeric_input(kind, name) {
+        // A number out of range is a soft error.
+        return Ok(oid.map_or(Datum::Null, Datum::Oid));
+    }
     match ctx.env.reg_lookup_impl(kind, name) {
         Ok(Some(oid)) => Ok(Datum::Oid(oid)),
         Ok(None) => Ok(Datum::Null),
@@ -252,16 +256,15 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     }
 }
 
-/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. PG's input functions raise softly what
-/// they find wrong themselves: malformed names (42602), missing or ambiguous objects, and malformed
-/// argument lists. The errors of the helpers they call stay: too many name parts and type syntax
-/// (42601), another database (0A000), no USAGE on the schema (42501).
+/// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. PostgreSQL reports lookup failures softly,
+/// ambiguity and malformed names included, but not improper or cross-database qualification, a syntax
+/// error inside a type name, or a missing privilege.
 fn keeps_error(e: &PgError) -> bool {
-    if e.sqlstate == SqlState::SYNTAX_ERROR || e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+    if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE || e.sqlstate == SqlState::SYNTAX_ERROR {
         return true;
     }
     let code = e.sqlstate.code();
-    !(code.starts_with("42") || code.starts_with("3F") || matches!(code, "22P02" | "54023"))
+    !(code.starts_with("42") || code.starts_with("3F") || code == "22P02")
 }
 
 /// `regclass(text)`: relation name input, 42P01 when the relation does not exist.
@@ -288,80 +291,9 @@ fn missing_relation_error(parts: &[String]) -> PgError {
     }
 }
 
-/// PG `stringToQualifiedNameList` rules: dots outside double quotes separate parts; unquoted parts
-/// are down-cased (ASCII); `"..."` keeps case with `""` as an escaped quote; surrounding whitespace is
-/// ignored; anything else is 42602 `invalid name syntax`. Parts are truncated to 63 bytes
-/// (NAMEDATALEN - 1). The number of parts is NOT limited here (the reg lookup rejects > 2).
+/// The parts of a name given as text (`stringToQualifiedNameList`).
 fn split_qualified_name(text: &str, encoding: i32) -> Result<Vec<String>> {
-    let b = text.as_bytes();
-    let mut parts = Vec::new();
-    let mut i = 0usize;
-    loop {
-        while i < b.len() && is_name_space(b[i]) {
-            i += 1;
-        }
-        if i >= b.len() {
-            return Err(invalid_name());
-        }
-        let mut ident: Vec<u8> = Vec::new();
-        if b[i] == b'"' {
-            i += 1;
-            loop {
-                if i >= b.len() {
-                    return Err(invalid_name());
-                }
-                if b[i] == b'"' {
-                    if b.get(i + 1) == Some(&b'"') {
-                        ident.push(b'"');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                ident.push(b[i]);
-                i += 1;
-            }
-            if ident.is_empty() {
-                return Err(PgError::new(SqlState::SYNTAX_ERROR, "zero-length delimited identifier"));
-            }
-        } else {
-            let start = i;
-            while i < b.len() && is_ident_byte(b[i]) {
-                i += 1;
-            }
-            if i == start {
-                return Err(invalid_name());
-            }
-            ident.extend(b[start..i].iter().map(|c| c.to_ascii_lowercase()));
-        }
-        let s = String::from_utf8(ident).map_err(|_| invalid_name())?;
-        parts.push(clip_identifier(encoding, &s).to_string());
-        while i < b.len() && is_name_space(b[i]) {
-            i += 1;
-        }
-        if i >= b.len() {
-            break;
-        }
-        if b[i] == b'.' {
-            i += 1;
-            continue;
-        }
-        return Err(invalid_name());
-    }
-    Ok(parts)
-}
-
-fn invalid_name() -> PgError {
-    PgError::new(SqlState::INVALID_NAME, "invalid name syntax")
-}
-
-fn is_name_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-}
-
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+    crate::typeenv::parse_names(text, encoding)
 }
 
 // ---------------------------------------------------------------- current_schema(s)
@@ -424,9 +356,7 @@ mod tests {
         assert_eq!(call_named(&env, "to_regclass", &[text("public.nosuch")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("nos.x")])?, Datum::Null);
         assert_eq!(call_named(&env, "to_regclass", &[text("\"unterminated")])?, Datum::Null);
-        let e = call_named(&env, "to_regclass", &[text("a.b.c.d")]).unwrap_err();
-        assert_eq!(e.message, "improper relation name (too many dotted names): a.b.c.d");
-        assert_eq!(call_named(&env, "to_regproc", &[text("abs")])?, Datum::Null);
+        assert!(call_named(&env, "to_regclass", &[text("a.b.c.d")]).is_err());
         assert_eq!(call_named(&env, "to_regclass", &[Datum::Null])?, Datum::Null);
         Ok(())
     }

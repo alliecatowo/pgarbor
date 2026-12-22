@@ -19,10 +19,14 @@ use pgarbor_catalog::StoredExpr;
 use super::rule_walk::walk_expr;
 use super::stored::{bind_stored_expr, virtual_generation_exprs};
 use crate::diag::ExprClause;
+use pgarbor_catalog::row_security;
 use crate::ir::{
     AccessNeeded, BoolExpr, BoolOp, BoundExpr, BoundQuery, BoundSelect, ColumnOrigin, DistinctSpec, ExprKind,
     FromItem, GroupBy, OutputColumn, QueryBody, RangeEntry, RangeKind, RowExpr, TargetEntry, TargetWco, WcoKind,
 };
+
+/// Whether policies apply to a relation for a role (shared with `row_security_active`).
+pub use row_security::enabled;
 
 /// The statement command a policy set is selected for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +48,7 @@ impl RlsCmd {
 /// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     let env = b.env;
-    if CatalogEnv::has_row_security(rel) {
+    if row_security::secured(rel) {
         b.depends_on_role.set(true);
     }
     let user = b.check_as.unwrap_or_else(|| env.current_user());
@@ -63,11 +67,6 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
         return Err(e);
     }
     Ok(true)
-}
-
-/// Whether policies apply to `rel` for role `user`, whatever `row_security` says.
-pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
-    env.row_security_applies(rel, user)
 }
 
 /// Policies of `rel` for `cmd` that apply to the current user, split (permissive, restrictive), each

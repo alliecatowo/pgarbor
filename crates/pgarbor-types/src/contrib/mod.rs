@@ -9,6 +9,7 @@ pub mod citext;
 pub mod cube;
 pub mod earthdistance;
 pub mod hstore;
+pub mod intarray;
 pub mod ltree;
 pub mod pg_trgm;
 pub mod xml2;
@@ -41,6 +42,8 @@ pub struct Session<'a> {
 
 /// The I/O functions of the extension types whose values are canonical text.
 const IO_SYMBOLS: &[&str] = &[
+    "_intbig_in", "_intbig_out",
+    "bqarr_in", "bqarr_out",
     "cube_in", "cube_out", "cube_recv", "cube_send",
     "gbtreekey_in", "gbtreekey_out",
     "ghstore_in", "ghstore_out",
@@ -60,6 +63,7 @@ pub fn io_name(symbol: &str) -> Option<&'static str> {
 /// The value written as `s` for the type named `type_name` whose input function is `symbol`.
 pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
     Ok(Datum::Text(match symbol {
+        "bqarr_in" => intarray::QueryInt::parse(s)?.to_text(),
         "cube_in" => cube::Cube::parse(s)?.to_text(1)?,
         "hstore_in" => hstore::Hstore::parse(s)?.to_text(),
         "ltree_in" => ltree::parse_ltree(s)?,
@@ -195,7 +199,9 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     };
     let found = match found {
         Some(out) => Some(out),
-        None => match ltree::call(session.env.database_text().encoding, symbol, args)? {
+        None => match intarray::call(symbol, args)? {
+            Some(out) => Some(out),
+            None => match ltree::call(session.env.database_text().encoding, symbol, args)? {
             Some(out) => Some(out),
             None => match pg_trgm::call(session, symbol, args)? {
                 Some(out) => Some(out),
@@ -204,6 +210,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
                     None => xml2::call(session, symbol, args)?,
                 },
             },
+        },
         },
     };
     found.ok_or_else(|| PgError::unimplemented(LEASE, format!("extension function \"{symbol}\"")))

@@ -49,7 +49,7 @@ pub fn div(a: f64, b: f64) -> Result<f64> {
 }
 
 /// Distance as PostgreSQL computes it (`x * sqrt(1 + (y/x)^2)`), which can differ from libm's
-/// `hypot` in the last digit.
+/// `hypot` in the last digit. The reference build fuses the multiply and the add.
 pub fn hypot(a: f64, b: f64) -> Result<f64> {
     if a.is_infinite() || b.is_infinite() {
         return Ok(f64::INFINITY);
@@ -65,7 +65,7 @@ pub fn hypot(a: f64, b: f64) -> Result<f64> {
         return Ok(x);
     }
     let ratio = y / x;
-    let r = x * (1.0 + ratio * ratio).sqrt();
+    let r = x * ratio.mul_add(ratio, 1.0).sqrt();
     if r.is_infinite() {
         return Err(overflow());
     }
