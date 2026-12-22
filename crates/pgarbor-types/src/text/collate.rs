@@ -104,9 +104,14 @@ impl TextCollation {
     /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
     /// starts there (PG `text_position_next` for a nondeterministic collation).
     pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
+        let weighted = self.icu.weighted_in(needle);
         text.char_indices().map(|(start, _)| start).find_map(|start| {
             let rest = &text[start..];
-            let ends = std::iter::once(rest.len()).chain(rest.char_indices().rev().map(|(i, _)| i));
+            // A prefix with more letters and digits than the needle cannot equal it: without this bound,
+            // every position compares every prefix of what follows.
+            let reach = weighted.and_then(|count| rest.char_indices().filter(|&(_, c)| self.icu.weighted(c)).nth(count));
+            let reach = reach.map_or(rest.len(), |(i, _)| i);
+            let ends = std::iter::once(reach).chain(rest[..reach].char_indices().rev().map(|(i, _)| i));
             ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
         })
     }
@@ -338,6 +343,8 @@ impl TypeEnv for CollatedEnv<'_> {
 pub struct IcuCollator {
     collator: CollatorBorrowed<'static>,
     language: String,
+    /// `kn`: a run of digits is weighed as one number.
+    numeric: bool,
     custom: Option<Custom>,
 }
 
@@ -380,6 +387,7 @@ impl IcuCollator {
     pub fn open(tag: &str) -> Result<IcuCollator> {
         let locale = Locale::try_from_str(tag).map_err(|_| unsupported(tag))?;
         let mut options = CollatorOptions::default();
+        let mut numeric = false;
         for (key, value) in locale.extensions.unicode.keywords.iter() {
             let value = value.to_string();
             match (key.as_str(), value.as_str()) {
@@ -396,8 +404,9 @@ impl IcuCollator {
                 ("kv", "currency") => options.max_variable = Some(MaxVariable::Currency),
                 ("kc", "" | "true") => options.case_level = Some(CaseLevel::On),
                 ("kc", "false") => options.case_level = Some(CaseLevel::Off),
+                ("kn", "" | "true") => numeric = true,
                 // Read from the locale by the collator itself.
-                ("kn", "" | "true" | "false") | ("kf", "upper" | "lower" | "false") | ("co", _) => {}
+                ("kn", "false") | ("kf", "upper" | "lower" | "false") | ("co", _) => {}
                 // Canonically equivalent strings always compare equal here.
                 ("kk", "" | "true" | "false") | ("kb", "false") => {}
                 ("ks" | "ka" | "kv" | "kc" | "kn" | "kf" | "kk" | "kb" | "kh" | "kr" | "vt", _) => return Err(unsupported(tag)),
@@ -406,7 +415,7 @@ impl IcuCollator {
             }
         }
         let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator, language: locale.id.language.to_string(), custom: None })
+        Ok(IcuCollator { collator, language: locale.id.language.to_string(), numeric, custom: None })
     }
 
     /// [`IcuCollator::open`] with custom rules (`collicurules`).
@@ -437,6 +446,20 @@ impl IcuCollator {
         let tailoring = Tailoring::new(&icu_rules::chains(rules).map_err(refuse)?, &keys)?;
         icu.custom = Some(Custom { tailoring, keys });
         Ok(icu)
+    }
+
+    /// Whether `c` is an ASCII character that has a primary weight of its own in the root order.
+    fn weighted(&self, c: char) -> bool {
+        c.is_ascii_alphabetic() || (c.is_ascii_digit() && !self.numeric)
+    }
+
+    /// How many primary weights of letters and digits `needle` has, where that is known: ASCII under the
+    /// root order, which neither contracts nor expands it.
+    fn weighted_in(&self, needle: &str) -> Option<usize> {
+        let plain = self.custom.is_none() && ROOT_ORDER.contains(&self.language.as_str()) && needle.is_ascii();
+        // A number is one weight however many digits it has.
+        let counted = !(self.numeric && needle.bytes().any(|b| b.is_ascii_digit()));
+        (plain && counted).then(|| needle.chars().filter(|&c| self.weighted(c)).count())
     }
 
     fn sort_key(&self, s: &str) -> Vec<u8> {
@@ -590,6 +613,26 @@ mod tests {
 
     fn like(tag: &str, text: &str, pattern: &str) -> bool {
         IcuCollator::open(tag).and_then(|c| c.like(text, pattern)).expect("matches")
+    }
+
+    #[test]
+    fn find_takes_the_longest_match_at_the_first_position() {
+        let open = |tag| TextCollation::open(tag, None, false).expect("collator");
+        for (tag, text, needle, found) in [
+            ("und", "a\u{ad}a\u{ad}-", "a", Some((0, 3))),
+            ("und-u-ka-shifted", "xa-b- c", "ab", Some((1, 6))),
+            ("und-u-ks-level1", "x\u{e4}bz", "AB", Some((1, 4))),
+            ("de-u-co-phonebk-ks-level1", "x\u{e4}z", "ae", Some((1, 3))),
+            ("und-u-kn", "a007b", "7", Some((1, 4))),
+            ("und-u-kn", "a007b", "a7", Some((0, 4))),
+            ("und", "abc", "abcd", None),
+        ] {
+            assert_eq!(open(tag).find(text, needle), found, "{tag} {text:?} {needle:?}");
+        }
+        // Every position matches or fails after a few characters, not after all of them.
+        let long = "a".repeat(100_000);
+        assert_eq!(open("und").split(&long, "a").len(), 100_001);
+        assert_eq!(open("und").find(&long, "b"), None);
     }
 
     #[test]
