@@ -2725,18 +2725,55 @@ fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::AttachPartition { if_exists, name, partition, for_values })
 }
 
-/// The bound of ATTACH PARTITION. sqlparser only parses it as part of `CREATE TABLE ... PARTITION OF`,
-/// so the remaining tokens (with their source spans) are parsed behind such a head.
+/// The bound of ATTACH PARTITION, which must end the command. sqlparser only parses it as part of
+/// `CREATE TABLE ... PARTITION OF`, so the tokens of the bound alone are parsed behind such a head;
+/// taking more would let it read other `CREATE TABLE` clauses, which would then be lost.
 fn partition_for_values(cx: &mut Cx<'_>) -> Result<sqlparser::ast::ForValues> {
-    if !(is_word(&cx.peek(), "FOR") || is_word(&cx.peek(), "DEFAULT")) {
-        return Err(cx.fail_here());
-    }
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let head = sqlparser::tokenizer::Tokenizer::new(&dialect, "CREATE TABLE c PARTITION OF p ")
         .tokenize_with_location();
     let mut tokens = head.map_err(|_| cx.fail_here())?;
-    while !is_eof(&cx.peek()) {
-        tokens.push(cx.p.next_token());
+    let word = |cx: &mut Cx<'_>, tokens: &mut Vec<TokenWithSpan>, w: &str| {
+        let found = is_word(&cx.peek(), w);
+        if found {
+            tokens.push(cx.p.next_token());
+        }
+        found
+    };
+    let group = |cx: &mut Cx<'_>, tokens: &mut Vec<TokenWithSpan>| {
+        if cx.peek().token != Token::LParen {
+            return Err(cx.fail_here());
+        }
+        let mut depth = 0usize;
+        loop {
+            match cx.peek().token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::EOF => return Err(cx.fail_here()),
+                _ => {}
+            }
+            tokens.push(cx.p.next_token());
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    };
+    if !word(cx, &mut tokens, "DEFAULT") {
+        if !(word(cx, &mut tokens, "FOR") && word(cx, &mut tokens, "VALUES")) {
+            return Err(cx.fail_here());
+        }
+        if word(cx, &mut tokens, "FROM") {
+            group(cx, &mut tokens)?;
+            if !word(cx, &mut tokens, "TO") {
+                return Err(cx.fail_here());
+            }
+        } else if !(word(cx, &mut tokens, "IN") || word(cx, &mut tokens, "WITH")) {
+            return Err(cx.fail_here());
+        }
+        group(cx, &mut tokens)?;
+    }
+    if !is_eof(&cx.peek()) {
+        return Err(cx.fail_here());
     }
     let mut parser = nesting::parser(&dialect, tokens)?;
     let parsed = parser.parse_statement();
@@ -2890,6 +2927,20 @@ mod tests {
 
     fn is_extra(sql: &str) -> bool {
         is_extra_statement(&lex(sql)).expect("is_extra_statement")
+    }
+
+    #[test]
+    fn attach_partition_takes_nothing_after_the_bound() {
+        for bound in ["DEFAULT", "FOR VALUES IN (1, (2))", "FOR VALUES FROM (0) TO (10)", "FOR VALUES WITH (MODULUS 2, REMAINDER 0)"] {
+            ok(&format!("ALTER TABLE p ATTACH PARTITION c {bound}"));
+            for tail in ["partition by range (id)", "tablespace t", "with (fillfactor=10)", "using heap", "on commit drop", "(a int)"] {
+                let sql = format!("ALTER TABLE p ATTACH PARTITION c {bound} {tail}");
+                let e = err(&sql);
+                let near = tail.split_whitespace().next().filter(|w| !w.starts_with('(')).unwrap_or("(");
+                assert_eq!(e.message, format!("syntax error at or near \"{near}\""), "{sql}");
+                assert_eq!(e.position, Some(34 + bound.len() as u32 + 1), "{sql}");
+            }
+        }
     }
 
     #[test]
