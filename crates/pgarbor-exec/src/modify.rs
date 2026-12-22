@@ -61,6 +61,8 @@ use crate::tabledesc::{table_desc, TableDesc};
 
 /// Runtime state of one `ModifyTable` operator (module docs). Owns copies of everything it needs.
 struct ModifyTableOp {
+    /// The target is a temporary relation, writable in a read-only transaction.
+    temp_target: bool,
     op: ModifyOp,
     target: ModifyTarget,
     input: Box<dyn RowSource>,
@@ -151,7 +153,11 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
             }
         }
     }
-    b.cx.txn.check_writable(command)?;
+    // PG `ExecCheckXactReadOnly`: temporary relations stay writable in a read-only transaction.
+    let temp_target = table_desc(&*b.cx, oid)?.schema.starts_with("pg_temp");
+    if !temp_target {
+        b.cx.txn.check_writable(command)?;
+    }
     let input = b.child(&n.input)?;
     let policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),
@@ -162,6 +168,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     Ok(Box::new(ModifyTableOp {
         op: n.op,
         target: n.target.clone(),
+        temp_target,
         input,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
@@ -421,7 +428,9 @@ impl RowSource for ModifyTableOp {
             if pushed {
                 ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             }
+            let outer = ex.cx.txn.set_temp_writes(self.temp_target);
             let result = self.advance(ex);
+            ex.cx.txn.set_temp_writes(outer);
             if pushed {
                 ex.cx.stmt.wco.pop();
             }
