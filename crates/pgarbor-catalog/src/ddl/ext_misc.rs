@@ -419,7 +419,9 @@ impl<'a> CatalogTxn<'a> {
                         .with_detail("FROM cannot be specified together with any other options."))
                 }
                 other => {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized")))
+                    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized"));
+                    e.position = d.pos;
+                    return Err(e);
                 }
             };
             if slot.is_some() {
@@ -502,7 +504,7 @@ impl<'a> CatalogTxn<'a> {
                         "PG_UNICODE_FAST" => "PG_UNICODE_FAST",
                         _ => {
                             return Err(PgError::new(
-                                SqlState::INVALID_PARAMETER_VALUE,
+                                SqlState::WRONG_OBJECT_TYPE,
                                 format!("invalid locale name \"{l}\" for builtin provider"),
                             ))
                         }
@@ -591,7 +593,7 @@ impl<'a> CatalogTxn<'a> {
         let other = if encoding == -1 { builtin::UTF8_ENCODING } else { -1 };
         if clash(other) {
             if if_not_exists {
-                self.notice(PgError::notice(format!("collation \"{}\" already exists, skipping", name.name)));
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists, skipping", name.name)).with_severity(Severity::Notice));
                 return Ok(None);
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists", name.name)));
