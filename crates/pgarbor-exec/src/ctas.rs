@@ -188,6 +188,16 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             plan
         };
 
+        // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
+        // removed and the new rows written against the current one.
+        let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
+            let rows = query_rows(cx, &plan);
+            cx.txn.exchange_pinned_snapshot();
+            Some(rows?)
+        } else {
+            None
+        };
+
         // Remove the old contents: heap rows, then the entries of every index of the matview.
         {
             let mut rt = Runtime::default();
@@ -199,7 +209,13 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
         }
 
         let distinct = concurrently.then(HashSet::new);
-        let (n, _) = insert_query_rows(cx, &plan, &td, distinct)?;
+        let (n, _) = match pinned_rows {
+            Some(rows) => {
+                let mut rows = Some(rows);
+                insert_batches(cx, &td, distinct, |_| Ok(rows.take().unwrap_or_default())).map(|n| (n, None))?
+            }
+            None => insert_query_rows(cx, &plan, &td, distinct)?,
+        };
         // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
         for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
             let mut rt = Runtime::default();
@@ -277,14 +293,39 @@ fn insert_query_rows(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
-    mut distinct: Option<HashSet<String>>,
+    distinct: Option<HashSet<String>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
+    let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
+    Ok((inserted, stream.actuals()))
+}
+
+/// Every output row of `plan`, collected.
+fn query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<Vec<Vec<Datum>>> {
+    let mut stream = open_plan(plan, &mut *cx)?;
+    let mut rows = Vec::new();
+    loop {
+        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        if batch.is_empty() {
+            return Ok(rows);
+        }
+        cx.check_interrupts()?;
+        rows.extend(batch);
+    }
+}
+
+/// Insert the rows `fetch` returns, batch by batch, until it returns an empty one.
+fn insert_batches(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    mut distinct: Option<HashSet<String>>,
+    mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
+) -> Result<u64> {
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
     let mut inserted: u64 = 0;
     loop {
-        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        let batch = fetch(&mut *cx)?;
         if batch.is_empty() {
             break;
         }
@@ -312,7 +353,7 @@ fn insert_query_rows(
             inserted += 1;
         }
     }
-    Ok((inserted, stream.actuals()))
+    Ok(inserted)
 }
 
 /// `dropped[i]` for every stored column slot of `td` (attnum order).

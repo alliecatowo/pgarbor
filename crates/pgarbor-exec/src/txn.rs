@@ -174,6 +174,12 @@ pub trait ExecTxn: KvWrite {
     fn lock_shared_ddl(&mut self) -> Result<()>;
     /// Check after locking the entire rewrite set and before any mutation.
     fn ensure_rewrite_snapshot(&self) -> Result<()>;
+    /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
+    fn pin_snapshot(&mut self) {}
+    fn exchange_pinned_snapshot(&mut self) -> bool {
+        false
+    }
+    fn unpin_snapshot(&mut self) {}
     /// `pg_advisory_*` family (core `locks::advisory`). `wait = false` = the `pg_try_*` forms.
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool>;
     fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult>;
@@ -406,6 +412,18 @@ impl ExecTxn for TxnKv<'_> {
             return Err(crate::error::catalog_retry());
         }
         Ok(true)
+    }
+
+    fn pin_snapshot(&mut self) {
+        self.txn_mut().pin_snapshot();
+    }
+
+    fn exchange_pinned_snapshot(&mut self) -> bool {
+        self.txn_mut().exchange_pinned_snapshot()
+    }
+
+    fn unpin_snapshot(&mut self) {
+        self.txn_mut().unpin_snapshot();
     }
 
     fn ensure_rewrite_snapshot(&self) -> Result<()> {

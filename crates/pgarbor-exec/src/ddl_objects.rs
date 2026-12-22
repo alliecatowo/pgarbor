@@ -282,6 +282,8 @@ fn lock_for_refresh(cx: &mut ExecContext, view: Oid, with_data: bool, concurrent
 }
 
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
+    // The new contents are computed with the snapshot taken before any lock wait.
+    cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
@@ -309,6 +311,7 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
             other => run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
     }
+    cx.txn.unpin_snapshot();
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }
 

@@ -166,6 +166,8 @@ pub struct Txn {
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
+    /// Data snapshot a utility statement took before it waited for locks ([`Txn::pin_snapshot`]).
+    pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
@@ -227,6 +229,7 @@ impl Txn {
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
+            pinned_snapshot: None,
             statements: 0,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
@@ -414,6 +417,30 @@ impl Txn {
         }
         self.statements += 1;
         Ok(())
+    }
+
+    /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility
+    /// statement's snapshot before the statement locks anything, so a lock wait must not move it.
+    /// The first pin wins until [`Txn::unpin_snapshot`].
+    pub fn pin_snapshot(&mut self) {
+        if self.pinned_snapshot.is_none() {
+            self.pinned_snapshot = self.snapshot.clone();
+        }
+    }
+
+    /// Swap the pinned and the current data snapshot (call again to swap back). False without both.
+    pub fn exchange_pinned_snapshot(&mut self) -> bool {
+        match (self.snapshot.as_mut(), self.pinned_snapshot.as_mut()) {
+            (Some(current), Some(pinned)) => {
+                std::mem::swap(current, pinned);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn unpin_snapshot(&mut self) {
+        self.pinned_snapshot = None;
     }
 
     /// `SET TRANSACTION ISOLATION LEVEL` (variable.c check_transaction_isolation): same level → Ok;
