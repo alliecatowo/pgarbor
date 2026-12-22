@@ -92,9 +92,6 @@ impl ExecTxn for MemTxn {
     fn request_xid(&mut self) {
         self.xid_requested = true;
     }
-    fn next_txn_id(&self) -> u64 {
-        4
-    }
     fn isolation(&self) -> IsolationLevel {
         IsolationLevel::ReadCommitted
     }

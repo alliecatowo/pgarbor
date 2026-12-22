@@ -280,7 +280,8 @@ fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// `)`, `]`, parameter) is never directly followed by another string constant, except in `DO`
 /// (`dostmt_opt_list`). sqlparser reads `'a' 'b'` as `'a' AS 'b'` and then fails at a later string,
 /// so the error is raised here at the second string. Only statements whose operands are expressions
-/// are checked, so `DO LANGUAGE 'x' 'body'` keeps working.
+/// are checked, so `DO LANGUAGE 'x' 'body'` keeps working. A `)` that closes `name(...)` is left to
+/// the parser: `varchar(3) 'abc'` and `func_name(args) 'str'` are typed literals.
 fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
     let expr_statement = match sig.first().map(|t| &t.token) {
@@ -293,7 +294,10 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     if !expr_statement {
         return Ok(());
     }
-    for pair in sig.windows(2) {
+    for (i, pair) in sig.windows(2).enumerate() {
+        if pair[0].token == Token::RParen && closes_named_call(&sig[..=i]) {
+            continue;
+        }
         if matches!(pair[1].token, Token::SingleQuotedString(_))
             && matches!(
                 pair[0].token,
@@ -304,6 +308,25 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the `)` ending `sig` closes a parenthesis opened right after a word other than the
+/// statement's leading keyword, so it may be a type modifier or a call's argument list.
+fn closes_named_call(sig: &[&TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    for (i, t) in sig.iter().enumerate().rev() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i > 1 && matches!(sig[i - 1].token, Token::Word(_));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Identifier start characters of PostgreSQL's scanner (`ident_start`).
@@ -603,6 +626,10 @@ mod tests {
         assert_eq!(reject("PREPARE p1 AS SELECT $1a"), ("trailing junk after parameter at or near \"$1a\"".into(), Some(22)));
         assert_eq!(reject("SELECT 'a' 'b'"), ("syntax error at or near \"'b'\"".into(), Some(12)));
         assert_eq!(reject("SELECT 1 'x'"), ("syntax error at or near \"'x'\"".into(), Some(10)));
+        assert_eq!(reject("SELECT ('a') 'b'"), ("syntax error at or near \"'b'\"".into(), Some(14)));
+        // A typmod before a string is a typed literal, not a second operand.
+        let message = parse("SELECT varchar(3) 'abc'").err().map(|e| e.message);
+        assert!(!message.is_some_and(|m| m.contains("'abc'")));
         // `DO LANGUAGE 'plpgsql' 'body'` is valid (dostmt_opt_list), so the check must not fire there.
         assert!(parse("DO LANGUAGE 'plpgsql' 'BEGIN END'").is_ok());
     }
