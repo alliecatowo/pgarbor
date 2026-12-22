@@ -104,6 +104,17 @@ pub struct StatusReport {
     pub problems: Vec<String>,
 }
 
+/// `branch diff`: at most one of `against` and `snapshot` is set; neither means the fork point.
+#[derive(Debug, Serialize)]
+pub struct BranchDiffReport {
+    pub branch: String,
+    pub against: Option<String>,
+    pub snapshot: Option<String>,
+    pub base_seq: u64,
+    pub head_seq: u64,
+    pub schema: Vec<pgarbor::SchemaChange>,
+}
+
 /// Branch row used by `branch list`, `create`, `rename`, `delete`, ...
 // CONTRACT
 #[derive(Debug, Clone, Serialize)]
