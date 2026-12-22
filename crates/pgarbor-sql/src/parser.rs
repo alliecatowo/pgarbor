@@ -253,6 +253,8 @@ pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<Sou
 
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
+    let masked = crate::legacy_strings::mask_continued_escapes(sql);
+    let sql = masked.as_deref().unwrap_or(sql);
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
     let tokenize = |text: &str| match Tokenizer::new(&dialect, text).tokenize_with_location() {
         Ok(t) => Ok(t),
@@ -2212,9 +2214,11 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
         let raw = src.slice(start, end);
         let quote = if is_string { '\'' } else { '"' };
         let open = raw.find(quote).map_or(0, |at| at + 1);
+        let continued = is_string.then(|| crate::binder::literal::quoted_segments(raw, open.saturating_sub(1), false)).flatten();
         // PostgreSQL decodes the token text, in which a doubled quote is already one character, and
         // reports offsets in that text.
-        let body = raw.get(open..raw.len().saturating_sub(1)).unwrap_or_default().replace([quote, quote].iter().collect::<String>().as_str(), &quote.to_string());
+        let body = continued.map_or_else(|| raw.get(open..raw.len().saturating_sub(1)).unwrap_or_default().to_string(), |parts| parts.concat());
+        let body = body.replace([quote, quote].iter().collect::<String>().as_str(), &quote.to_string());
         let text = decode_unicode_escapes(&body, escape).map_err(|(problem, at)| {
             let pos = Some(src.pos_of_byte(start + open + at));
             let err = diag::syntax(problem, pos);
@@ -5767,7 +5771,12 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     }
                 }
             }
-            Token::SingleQuotedString(first) => {
+            Token::SingleQuotedString(first)
+            | Token::NationalStringLiteral(first)
+            | Token::EscapedStringLiteral(first)
+            | Token::UnicodeStringLiteral(first)
+            | Token::HexStringLiteral(first)
+            | Token::SingleQuotedByteStringLiteral(first) => {
                 let mut value = first.clone();
                 let mut last = i;
                 let mut k = i + 1;
@@ -5794,7 +5803,15 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 }
                 if last > i {
                     let span = Span::new(toks[i].span.start, toks[last].span.end);
-                    out.push(TokenWithSpan::new(Token::SingleQuotedString(value), span));
+                    let token = match &toks[i].token {
+                        Token::NationalStringLiteral(_) => Token::NationalStringLiteral(value),
+                        Token::EscapedStringLiteral(_) => Token::EscapedStringLiteral(value),
+                        Token::UnicodeStringLiteral(_) => Token::UnicodeStringLiteral(value),
+                        Token::HexStringLiteral(_) => Token::HexStringLiteral(value),
+                        Token::SingleQuotedByteStringLiteral(_) => Token::SingleQuotedByteStringLiteral(value),
+                        _ => Token::SingleQuotedString(value),
+                    };
+                    out.push(TokenWithSpan::new(token, span));
                     i = last + 1;
                     continue;
                 }
@@ -7810,5 +7827,16 @@ mod grant_object_kind_tests {
         assert_eq!(grant_routine_text("GRANT SELECT ON LARGE OBJECT 1, 2 TO r"), Some("large object"));
         assert_eq!(grant_routine_text("GRANT SELECT ON type TO r"), None);
         assert_eq!(grant_routine_text("GRANT SELECT ON large TO r"), None);
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    #[test]
+    fn every_quoted_literal_kind_continues_on_a_new_line() {
+        for sql in ["select E'a'\n'\\'b'", "select B'1'\n'0'", "select X'1'\n'f'", "select N'a'\n'b'", "select U&'a'\n'b'"] {
+            assert!(super::parse(sql).is_ok(), "{sql}");
+        }
+        assert!(super::parse("select E'a' 'b'").is_err());
     }
 }
