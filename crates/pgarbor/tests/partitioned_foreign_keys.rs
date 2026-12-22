@@ -357,3 +357,22 @@ fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
         vec![row("own", "c1"), row("own", "c11"), row("p_a_fkey", "p")]
     );
 }
+
+#[test]
+fn detach_follows_a_key_derived_through_an_intermediate_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(id int PRIMARY KEY, ref int REFERENCES r) PARTITION BY RANGE (id);
+        CREATE TABLE m PARTITION OF r FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+        CREATE TABLE l PARTITION OF m FOR VALUES FROM (0) TO (10);
+        INSERT INTO r VALUES (1, NULL), (2, 1)");
+    let detach = "ALTER TABLE m DETACH PARTITION l";
+    let err = s.simple_query(detach).expect_err(detach);
+    assert_eq!(
+        (err.sqlstate.code(), err.message.as_str(), err.detail.as_deref()),
+        ("23503", "removing partition \"l\" violates foreign key constraint \"r_ref_fkey_1_1\"",
+         Some("Key (ref)=(1) is still referenced from table \"r\"."))
+    );
+    execute(s, "UPDATE r SET ref = NULL; ALTER TABLE m DETACH PARTITION l");
+}

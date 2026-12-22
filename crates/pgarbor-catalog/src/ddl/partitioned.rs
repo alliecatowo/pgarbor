@@ -328,32 +328,41 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let mut tables = vec![parent];
         tables.extend(snap.partition_ancestors(parent));
+        // PostgreSQL names the key's row for a partition after the row for the partition above it,
+        // numbered among its siblings: `fk_2`, then `fk_2_1` below that.
+        let mut suffix = String::new();
+        let mut below = child;
         for table in tables {
-            let mut below: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
-            let mut next = 0;
-            while let Some(&p) = below.get(next) {
-                next += 1;
-                below.extend(partition::partitions_of(&snap, p)?.into_iter().map(|(c, _)| c));
-            }
-            below.sort_unstable();
-            let n = below.iter().position(|t| *t == child).map_or(1, |i| i + 1);
-            let mut keys: Vec<(Oid, Oid, String)> = Vec::new();
+            let mut siblings: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
+            siblings.sort_unstable();
+            let n = siblings.iter().position(|t| *t == below).map_or(1, |i| i + 1);
+            suffix.insert_str(0, &format!("_{n}"));
+            below = table;
+            let mut keys: Vec<(Oid, Oid, String, String)> = Vec::new();
             for key in snap.foreign_keys_referencing(table) {
                 if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                     continue;
                 }
-                let name = format!("{}_{n}", key.name);
+                let name = format!("{}{suffix}", key.name);
+                let referencing = snap.relation(key.table).map(|r| r.name.clone()).unwrap_or_default();
                 // The departing partition takes its derived copy of an ancestor's key with it, so
-                // its rows have to be checked apart from the rows that stay.
-                let derived = snap.constraints_of(child).into_iter().find(|c| c.parent == key.oid);
+                // its rows have to be checked apart from the rows that stay. Below an intermediate
+                // partition the copy derives from the key through that partition's copy.
+                let derived = snap.constraints_of(child).into_iter().find(|c| {
+                    let mut above = c.parent;
+                    while above != 0 && above != key.oid {
+                        above = snap.constraint(above).map_or(0, |a| a.parent);
+                    }
+                    above == key.oid
+                });
                 if let Some(derived) = derived {
-                    keys.push((child, derived.oid, name.clone()));
+                    keys.push((child, derived.oid, name.clone(), referencing.clone()));
                 }
-                keys.push((key.table, key.oid, name));
+                keys.push((key.table, key.oid, name, referencing));
             }
-            for (table, constraint, name) in keys {
+            for (table, constraint, name, referencing) in keys {
                 let partition = child_name.to_string();
-                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, departed: child, partition, name });
+                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, departed: child, partition, name, referencing });
             }
         }
         Ok(())
