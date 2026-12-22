@@ -91,3 +91,4 @@ mod sql_review_163;
 mod sql_review_164;
 mod sql_review_165;
 mod sql_review_166;
+mod sql_xml_mapping;

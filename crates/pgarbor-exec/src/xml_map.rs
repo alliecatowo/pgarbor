@@ -3,7 +3,8 @@
 //! the tables by running SQL, so privileges and row security apply as for any query.
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundStatement, CteBody};
+use pgarbor_plan::plan::{CteBodyPlan, NodeKind, PlanNode};
+use pgarbor_sql::ir::{BoundQuery, BoundStatement, CteBody, LockStrength, QueryBody, RangeKind};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::xml::{self, mapping, mapping::SchemaType};
 use pgarbor_types::{Datum, TypeId};
@@ -83,8 +84,58 @@ fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
         BoundStatement::Merge(_) => "MERGE",
         _ => return PgError::unimplemented(LEASE, "utility statements in XML mapping queries"),
     };
+    not_in_read_only(command, sql)
+}
+
+fn not_in_read_only(command: &str, sql: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
         .with_context_line(format!("SQL statement \"{sql}\""))
+}
+
+/// The strength of the query's own locking clauses that reach a table, through subqueries and views.
+fn clause_lock(query: &BoundQuery) -> Option<LockStrength> {
+    fn has_table(kind: &RangeKind) -> bool {
+        match kind {
+            RangeKind::Relation { .. } => true,
+            RangeKind::Subquery { query } => match &query.body {
+                QueryBody::Select(select) => select.range_table.iter().any(|e| has_table(&e.kind)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    let QueryBody::Select(select) = &query.body else { return None };
+    let locks = |of: &[u32]| {
+        (1..).zip(&select.range_table).any(|(i, e)| (of.is_empty() || of.contains(&i)) && has_table(&e.kind))
+    };
+    query.locking.iter().find(|clause| locks(&clause.of)).map(|clause| clause.strength)
+}
+
+/// The strength of the outermost row lock below `node`.
+fn node_lock(node: &PlanNode) -> Option<LockStrength> {
+    match &node.kind {
+        NodeKind::LockRows(lock) => Some(lock.strength),
+        _ => node.children().into_iter().find_map(node_lock),
+    }
+}
+
+/// PG refuses row locks in a read-only SPI call, wherever in the statement they are.
+fn check_no_row_locks(query: &BoundQuery, plan: Option<&pgarbor_plan::Plan>, sql: &str) -> Result<()> {
+    let planned = plan.and_then(|plan| {
+        let ctes = plan.ctes.iter().flat_map(|cte| match &cte.body {
+            CteBodyPlan::Query(node) | CteBodyPlan::Modify(node) => vec![node],
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => vec![non_recursive, recursive],
+        });
+        std::iter::once(&plan.root).chain(ctes).chain(plan.subplans.iter().map(|s| &s.plan)).find_map(node_lock)
+    });
+    let Some(strength) = clause_lock(query).or(planned) else { return Ok(()) };
+    let clause = match strength {
+        LockStrength::Update => "FOR UPDATE",
+        LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
+        LockStrength::Share => "FOR SHARE",
+        LockStrength::KeyShare => "FOR KEY SHARE",
+    };
+    Err(not_in_read_only(&format!("SELECT {clause}"), sql))
 }
 
 /// The query of `query_to_xml`: it runs read-only, and the last result is the one mapped.
@@ -102,9 +153,11 @@ fn run_query(cx: &mut ExecContext, sql: &str, execute: bool) -> Result<Data> {
             return Err(read_only_error(statement, sql));
         }
         let columns = pgarbor_plan::planner::output_columns(query).into_iter().map(|c| (c.name, c.type_id)).collect();
+        // Planned even when only the schema is wanted: a subquery's row lock shows in the plan.
+        let types = spi::merged_types(&[], &bound.param_types);
+        let plan = spi::plan(cx, &bound.statement, &types)?;
+        check_no_row_locks(query, plan.as_ref(), sql)?;
         let rows = if execute {
-            let types = spi::merged_types(&[], &bound.param_types);
-            let plan = spi::plan(cx, &bound.statement, &types)?;
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?.rows
         } else {
             Vec::new()
