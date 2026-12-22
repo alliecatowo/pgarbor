@@ -171,10 +171,11 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         _ => None,
     };
     b.scopes.pop();
-    let mut constraints = outcome?;
+    let (mut constraints, mut pk_pos) = outcome?;
     if !copied.is_empty() {
+        pk_pos.extend(copied.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. })).map(|_| None));
         constraints.extend(copied);
-        check_single_primary_key(&table, &constraints)?;
+        check_single_primary_key(&table, &constraints, &pk_pos)?;
     }
     let partition_key = key.transpose()?;
     let temporary = is_temporary(ct);
@@ -366,22 +367,30 @@ fn bind_table_level(
     columns: &mut [ColumnSpec],
     table: &str,
     tctx: &ConstraintTableCtx,
-) -> Result<Vec<ConstraintSpec>> {
-    let mut constraints = bind_column_clauses(b, &ct.columns, columns, table, tctx)?;
+) -> Result<(Vec<ConstraintSpec>, Vec<Option<u32>>)> {
+    let mut pk_pos = Vec::new();
+    let mut constraints = bind_column_clauses(b, &ct.columns, columns, table, tctx, &mut pk_pos)?;
     for tc in &ct.constraints {
-        constraints.push(ddl_constraint::bind_table_constraint(b, tc, tctx)?);
+        let spec = ddl_constraint::bind_table_constraint(b, tc, tctx)?;
+        if matches!(spec.kind, ConstraintSpecKind::PrimaryKey { .. }) {
+            pk_pos.push(None);
+        }
+        constraints.push(spec);
     }
-    check_single_primary_key(table, &constraints)?;
-    Ok(constraints)
+    check_single_primary_key(table, &constraints, &pk_pos)?;
+    Ok((constraints, pk_pos))
 }
 
-fn check_single_primary_key(table: &str, constraints: &[ConstraintSpec]) -> Result<()> {
+/// PG rejects a second PRIMARY KEY at that constraint's location (42P16). `pk_pos[k]` is the source
+/// position of the k-th primary key in `constraints` order (None when not known, e.g. LIKE copies).
+fn check_single_primary_key(table: &str, constraints: &[ConstraintSpec], pk_pos: &[Option<u32>]) -> Result<()> {
     let count = constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. })).count();
     if count > 1 {
-        return Err(PgError::new(
+        let err = PgError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             format!("multiple primary keys for table \"{table}\" are not allowed"),
-        ));
+        );
+        return Err(diag::with_position(err, pk_pos.get(1).copied().flatten()));
     }
     Ok(())
 }
@@ -584,6 +593,7 @@ fn bind_column_clauses(
     columns: &mut [ColumnSpec],
     table: &str,
     tctx: &ConstraintTableCtx,
+    pk_pos: &mut Vec<Option<u32>>,
 ) -> Result<Vec<ConstraintSpec>> {
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let generated_flags: Vec<bool> = defs
@@ -607,7 +617,9 @@ fn bind_column_clauses(
         let mut saw_not_null = false;
         let mut saw_identity = false;
         let mut saw_generated = false;
-        let clause_starts = column_clause_starts(b, def);
+        let keyword_starts = column_keyword_starts(b, def);
+        let clause_starts: Vec<u32> = keyword_starts.iter().filter(|(k, _)| *k != "PRIMARY").map(|(_, p)| *p).collect();
+        let mut pk_starts = keyword_starts.iter().filter(|(k, _)| *k == "PRIMARY").map(|(_, p)| *p);
         let mut clause_idx = 0usize;
         for opt in &def.options {
             // Where PG's `Constraint.location` (the DEFAULT / GENERATED keyword) of this clause is.
@@ -769,9 +781,14 @@ fn bind_column_clauses(
                     if matches!(opt.option, ColumnOption::PrimaryKey(_)) && saw_null {
                         return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
                     }
+                    let is_pk = matches!(opt.option, ColumnOption::PrimaryKey(_));
+                    let pk_at = if is_pk { pk_starts.next() } else { None };
                     if let Some(spec) =
                         ddl_constraint::bind_column_constraint(b, &col_name, opt.name.as_ref(), &opt.option, tctx)?
                     {
+                        if is_pk {
+                            pk_pos.push(pk_at);
+                        }
                         out.push(spec);
                     }
                 }
@@ -894,16 +911,19 @@ fn flag_at(flags: &[bool], attnum: i16) -> bool {
     attnum_index(attnum).and_then(|i| flags.get(i)).copied().unwrap_or(false)
 }
 
-/// Positions of the top-level `DEFAULT` / `GENERATED` keywords of a column definition, in
-/// source order (`BY DEFAULT` of an identity clause is not a DEFAULT clause). Scanning starts at the
-/// column name and stops at the comma or parenthesis that ends the definition.
-fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
+/// Positions of the top-level `DEFAULT` / `GENERATED` / `PRIMARY KEY` keywords of a column definition,
+/// in source order, tagged with the keyword (`BY DEFAULT` of an identity clause is not a DEFAULT clause).
+/// A named `CONSTRAINT name PRIMARY KEY` is located at its `CONSTRAINT` keyword, as PG's grammar does.
+/// Scanning starts at the column name and stops at the comma or parenthesis that ends the definition.
+fn column_keyword_starts(b: &Binder, def: &ColumnDef) -> Vec<(&'static str, u32)> {
     let mut out = Vec::new();
     let Some(start) = b.src.byte_offset(def.name.span.start) else { return out };
     let Some(text) = b.src.text().get(start..) else { return out };
     let bytes = text.as_bytes();
     let (mut i, mut depth) = (0usize, 0usize);
     let mut prev = String::new();
+    // Position of a `CONSTRAINT` keyword and how many tokens followed it (the constraint name).
+    let mut named: Option<(u32, usize)> = None;
     while i < bytes.len() {
         let c = bytes[i];
         match c {
@@ -921,6 +941,9 @@ fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
                 }
                 i += 1;
                 prev.clear();
+                if let Some((_, n)) = named.as_mut() {
+                    *n += 1;
+                }
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -938,6 +961,7 @@ fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
                 depth += 1;
                 i += 1;
                 prev.clear();
+                named = None;
             }
             b')' => {
                 if depth == 0 {
@@ -946,6 +970,7 @@ fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
                 depth -= 1;
                 i += 1;
                 prev.clear();
+                named = None;
             }
             b',' if depth == 0 => break,
             _ if c.is_ascii_alphanumeric() || c == b'_' => {
@@ -954,8 +979,25 @@ fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
                     i += 1;
                 }
                 let word = text[w0..i].to_ascii_uppercase();
-                if depth == 0 && ((word == "DEFAULT" && prev != "BY") || word == "GENERATED") {
-                    out.push(b.src.pos_of_byte(start + w0));
+                let pos = b.src.pos_of_byte(start + w0);
+                if depth == 0 {
+                    match word.as_str() {
+                        "DEFAULT" if prev != "BY" => out.push(("DEFAULT", pos)),
+                        "GENERATED" => out.push(("GENERATED", pos)),
+                        "PRIMARY" => {
+                            let at = match named {
+                                Some((cpos, 1)) => cpos,
+                                _ => pos,
+                            };
+                            out.push(("PRIMARY", at));
+                        }
+                        _ => {}
+                    }
+                    named = if word == "CONSTRAINT" {
+                        Some((pos, 0))
+                    } else {
+                        named.map(|(p, n)| (p, n + 1))
+                    };
                 }
                 prev = word;
             }
