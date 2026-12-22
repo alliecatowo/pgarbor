@@ -1,6 +1,6 @@
 //! `pgarbor_current_branch()` and `pgarbor_branches()`: branches as seen from plain SQL.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;

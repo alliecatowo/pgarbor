@@ -147,6 +147,9 @@ pub struct Index {
     pub options: Vec<String>,
     #[serde(default)]
     pub persistence: Persistence,
+    /// The index of the partitioned table this one is a partition of (`pg_inherits`); 0 none.
+    #[serde(default)]
+    pub parent: Oid,
 }
 
 fn default_true() -> bool {

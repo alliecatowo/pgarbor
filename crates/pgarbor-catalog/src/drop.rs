@@ -796,6 +796,7 @@ mod tests {
             constraint: Some(UQ),
             options: Vec::new(),
             persistence: Persistence::Permanent,
+            parent: 0,
         }
     }
 

@@ -422,7 +422,9 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relpersistence = rel.persistence.as_char();
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
-    c.relhasindex = storage && !snap.indexes_of(rel.oid).is_empty();
+    c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && !snap.indexes_of(rel.oid).is_empty();
+    c.relhassubclass = !snap.inheritance_children(rel.oid).is_empty();
+    c.relispartition = rel.partition_of.is_some();
     c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
     c.relhastriggers = snap.data().triggers.values().any(|t| t.relation == rel.oid);
     c.relrowsecurity = rel.row_security;
@@ -494,7 +496,11 @@ impl VirtualRelation for PgTrigger {
 
 /// Columns of a user index (`relkind` 'i', relnatts = all index columns including INCLUDE).
 fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
-    let mut c = ClassCols::new(idx.oid, &idx.name, idx.namespace, idx.owner, RelKind::Index.as_char());
+    let partitioned = snap.relation(idx.table).is_some_and(|t| t.kind == RelKind::PartitionedTable);
+    let kind = if partitioned { RelKind::PartitionedIndex } else { RelKind::Index };
+    let mut c = ClassCols::new(idx.oid, &idx.name, idx.namespace, idx.owner, kind.as_char());
+    c.relispartition = idx.parent != 0;
+    c.relhassubclass = partitioned && !snap.inheritance_children(idx.table).is_empty();
     c.relam = idx.method.am_oid();
     c.relfilenode = idx.oid;
     c.relpages = 1;
@@ -542,8 +548,13 @@ fn pg_inherits_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         for (i, parent) in rel.inherits.iter().enumerate() {
             edges.push((rel.oid, count32(i + 1), *parent));
         }
-        if let Some((parent, _)) = &rel.partition_of {
+        if let Some((parent, _)) = rel.partition_of.as_ref().filter(|(p, _)| !rel.inherits.contains(p)) {
             edges.push((rel.oid, 1, *parent));
+        }
+    }
+    for rel in snap.user_relations() {
+        for index in snap.indexes_of(rel.oid).iter().filter(|i| i.parent != 0) {
+            edges.push((index.oid, 1, index.parent));
         }
     }
     edges.sort_by_key(|(child, seqno, _)| (*child, *seqno));
@@ -783,6 +794,7 @@ mod tests {
             constraint: None,
             options: Vec::new(),
             persistence: Persistence::Permanent,
+            parent: 0,
         };
         let seq = Sequence {
             oid: 16389,

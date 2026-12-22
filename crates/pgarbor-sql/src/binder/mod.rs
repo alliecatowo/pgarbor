@@ -72,6 +72,7 @@ pub mod target;
 pub mod target_table;
 pub mod types;
 mod subscript_assign;
+mod insert_target;
 pub mod update_delete;
 pub mod utility;
 pub mod utility_session;

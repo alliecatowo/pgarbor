@@ -1,6 +1,6 @@
 //! Schema diff between two catalog snapshots (branch compare / merge preview). Lease CAT-27.
-//! This is a PGArbor feature, not a PG one: `pgarbor branch diff a b` and the embedded
-//! `Database::compare_branches` call it with the snapshots of two branch heads.
+//! This is a PGArbor feature, not a PG one: `pgarbor branch diff` and the embedded
+//! `Database::diff_branch` call it with a base state (fork point, branch or snapshot) and a head.
 //!
 //! Matching is by NAME, not OID (OIDs are per-branch counters): objects are identified by
 //! `(kind, schema name, object name[, parent])`:
@@ -41,7 +41,8 @@ use std::collections::BTreeMap;
 
 /// Kind of difference.
 // CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
     Added,
     Removed,
@@ -50,7 +51,7 @@ pub enum ChangeKind {
 
 /// One difference.
 // CONTRACT
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SchemaChange {
     pub kind: ChangeKind,
     /// `schema`, `table`, `view`, `materialized view`, `sequence`, `index`, `column`, `constraint`,

@@ -5,11 +5,14 @@
 #[path = "../process_support/mod.rs"]
 mod support;
 
+mod branch_error_hints;
 mod branch_process_e2e;
 mod cli_22;
 mod exec_flags;
+mod help_descriptions;
 mod import_failures;
 mod process_lifecycle;
+mod serve_branch_commands_e2e;
 mod serve_branch_exec_e2e;
 mod sql_roundtrip;
 mod sqljson;
