@@ -254,25 +254,26 @@ fn bind_owned_by(b: &mut Binder, name: &ObjectName) -> Result<Option<(Oid, i16)>
     if is_none_name(name) {
         return Ok(None);
     }
+    // PG `process_owned_by` raises these without a parse position (no `parser_errposition`).
     if name.0.len() < 2 {
-        let e = PgError::new(SqlState::SYNTAX_ERROR, "invalid OWNED BY option")
-            .with_hint("Specify OWNED BY table.column or OWNED BY NONE.");
-        return Err(diag::with_position(e, pos));
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "invalid OWNED BY option")
+            .with_hint("Specify OWNED BY table.column or OWNED BY NONE."));
     }
     let column = match &name.0[name.0.len() - 1] {
         ObjectNamePart::Identifier(id) => b.ident(id),
         ObjectNamePart::Function(_) => return Err(diag::syntax("syntax error", pos)),
     };
     let table_name = ObjectName(name.0[..name.0.len() - 1].to_vec());
-    let (schema, table, tpos) = target_name(b, &table_name)?;
+    // The table is looked up like `RangeVarGetRelid` (no position on 42P01), and so is its column.
+    let (schema, table, _) = target_name(b, &table_name)?;
     let env = b.env;
-    let class = env.resolve_class(schema.as_deref(), &table).map_err(|e| diag::with_position(e, tpos))?;
+    let class = env.resolve_class(schema.as_deref(), &table)?;
     match class {
         ClassRef::Relation(oid) => {
             let rel = env
                 .snapshot()
                 .relation(oid)
-                .ok_or_else(|| diag::with_position(errors::cache_lookup_failed("relation", oid), tpos))?;
+                .ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
             match rel.columns.iter().find(|c| !c.dropped && c.name == column) {
                 Some(col) => Ok(Some((oid, col.attnum))),
                 None => Err(diag::column_of_relation_missing(&column, &table, None)),

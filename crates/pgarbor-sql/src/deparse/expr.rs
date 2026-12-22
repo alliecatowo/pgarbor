@@ -528,6 +528,19 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, out);
     }
+    // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
+    if f.sql_extract && f.args.len() == 2 {
+        if let ExprKind::Const(field) = &f.args[0].kind {
+            if let Some(field) = field.as_str() {
+                out.push_str("EXTRACT(");
+                out.push_str(field);
+                out.push_str(" FROM ");
+                expr(ctx, &f.args[1], out)?;
+                out.push(')');
+                return Ok(());
+            }
+        }
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -858,6 +871,33 @@ mod tests {
     }
 
     #[test]
+    fn extract_uses_sql_syntax() -> Result<()> {
+        with_ctx(&["logdate"], |ctx| {
+            let extract = |sql_extract: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 6199,
+                        name: "extract".into(),
+                        args: vec![
+                            BoundExpr::constant(Datum::text("year"), TypeId::TEXT),
+                            BoundExpr::column(0, 1, 1, TypeId::DATE),
+                        ],
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Immutable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract,
+                    })),
+                    TypeId::FLOAT8,
+                )
+            };
+            assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
+            assert_eq!(deparse_expr(ctx, &extract(false))?, "extract('year'::text, logdate)");
+            Ok(())
+        })
+    }
+
     fn functions_and_aggregates() -> Result<()> {
         with_ctx(&["b"], |ctx| {
             let lower = BoundExpr::new(
@@ -870,6 +910,7 @@ mod tests {
                     volatility: Volatility::Immutable,
                     strict: true,
                     is_cast_call: false,
+                    sql_extract: false,
                 })),
                 TypeId::TEXT,
             );
@@ -884,6 +925,7 @@ mod tests {
                     volatility: Volatility::Stable,
                     strict: true,
                     is_cast_call: false,
+                    sql_extract: false,
                 })),
                 TypeId::new(1184, -1),
             );
