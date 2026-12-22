@@ -20,6 +20,7 @@
 use std::ops::Range;
 
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
+use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
@@ -153,6 +154,14 @@ pub trait ExecTxn: KvWrite {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
     }
+
+    /// Read the latest committed data (plus own writes) until [`ExecTxn::end_latest_read`]; see
+    /// `Txn::begin_latest_read` (amendment exec-latest-read). `None` when the adapter's reads
+    /// already see the latest data.
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        Ok(None)
+    }
+    fn end_latest_read(&mut self, _prior: TxnSnapshot) {}
 
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
@@ -349,6 +358,13 @@ impl ExecTxn for TxnKv<'_> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.txn().scan_latest(lower, upper, limit)
+    }
+
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        self.txn_mut().begin_latest_read()
+    }
+    fn end_latest_read(&mut self, prior: TxnSnapshot) {
+        self.txn_mut().end_latest_read(prior)
     }
 
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
