@@ -732,9 +732,15 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
         Kind::Json | Kind::Unsupported(_) => false,
         Kind::Array(k) => kind_orderable(env, k)?,
         Kind::Anonymous(fields) => {
-            for &ty in fields.iter() {
-                if !is_orderable(env, ty)? {
-                    return Ok(false);
+            // Many columns can share one nested shape: visit each only once.
+            let mut pending = fields.to_vec();
+            let mut seen = std::collections::HashSet::new();
+            while let Some(ty) = pending.pop() {
+                match anon_record::comparable_field_types(env, ty) {
+                    Some(nested) if seen.insert(ty.typmod) => pending.extend_from_slice(&nested),
+                    Some(_) => {}
+                    None if !is_orderable(env, ty)? => return Ok(false),
+                    None => {}
                 }
             }
             true

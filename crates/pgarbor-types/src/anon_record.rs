@@ -6,7 +6,7 @@
 //! registries, so a typmod looked up in the wrong one is unknown rather than another shape.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -67,19 +67,25 @@ impl RecordShapes {
         self.0.write().map_err(|_| poisoned())?.intern(fields)
     }
 
+    /// Lookups survive a poisoned lock: descriptors are only ever added, so none is half-changed, and
+    /// reporting a known shape as unknown would change how its values compare.
+    fn shared(&self) -> RwLockReadGuard<'_, Shapes> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Field types of an anonymous record type, when its shape is known.
     pub fn field_types(&self, ty: TypeId) -> Option<Arc<[TypeId]>> {
         if ty.oid != oids::RECORD || ty.typmod < 0 {
             return None;
         }
-        self.0.read().ok()?.fields.get(&ty.typmod).map(|d| d.fields.clone())
+        self.shared().fields.get(&ty.typmod).map(|d| d.fields.clone())
     }
 
     fn flags(&self, ty: TypeId) -> Option<(bool, bool)> {
         if ty.oid != oids::RECORD || ty.typmod < 0 {
             return None;
         }
-        self.0.read().ok()?.fields.get(&ty.typmod).map(|d| (d.has_unknown, d.has_key_shape))
+        self.shared().fields.get(&ty.typmod).map(|d| (d.has_unknown, d.has_key_shape))
     }
 }
 
@@ -219,6 +225,7 @@ mod tests {
             unknown = record_type(env, [unknown, unknown]).unwrap();
         }
         assert!(has_key_shape(env, known) && !has_unknown(env, known));
+        assert!(crate::compare::is_orderable(env, known).unwrap());
         assert!(!has_key_shape(env, unknown) && !has_unknown(env, unknown));
     }
 

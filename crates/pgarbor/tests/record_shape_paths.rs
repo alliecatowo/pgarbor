@@ -138,6 +138,11 @@ fn whole_rows_group_by_every_supported_range_entry() {
         ("ROWS FROM (generate_series(1,1), generate_series(1,2)) w", &["(,2)", "(1,1)"]),
         ("unnest(ARRAY[1,2], ARRAY['a']) w", &["(1,a)", "(2,)"]),
         ("(VALUES (1,'a'), (1,'a')) w", &["(1,a)"]),
+        ("t, LATERAL (SELECT t.x, t.y) w", &["(1,a)", "(2,b)"]),
+        ("(SELECT x, count(*) OVER (), y FROM t ORDER BY x + 1) w", &["(1,3,a)", "(2,3,b)"]),
+        ("(SELECT x FROM t GROUP BY x, y HAVING count(*) > 0) w", &["(1)", "(2)"]),
+        ("(SELECT generate_series(1,2) FROM t ORDER BY y) w", &["(1)", "(2)"]),
+        ("(SELECT x FROM t UNION SELECT x FROM t) w", &["(1)", "(2)"]),
     ] {
         let sql = format!("SELECT w::text FROM {from} GROUP BY w ORDER BY 1");
         let want: Vec<_> = want.iter().map(|w| vec![Datum::Text((*w).into())]).collect();
