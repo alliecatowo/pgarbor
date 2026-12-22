@@ -73,11 +73,6 @@ pub trait RowSource {
     fn removed_by_filter(&self) -> Option<u64> {
         None
     }
-    /// `(rows removed by the index recheck, exact heap blocks read)` of a bitmap heap scan
-    /// (EXPLAIN ANALYZE).
-    fn bitmap_counts(&self) -> Option<(u64, u64)> {
-        None
-    }
 }
 
 /// Cached result of an uncorrelated (`is_initplan`) sub-plan, or of a hashed ANY sub-plan.
@@ -318,10 +313,6 @@ impl RowSource for Instrumented {
                 a.rows += 1.0;
             }
             a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
-            if let Some((removed, blocks)) = self.inner.bitmap_counts() {
-                a.removed_by_recheck = Some(removed as f64);
-                a.heap_blocks = Some(blocks);
-            }
         }
         Ok(r)
     }
@@ -334,9 +325,6 @@ impl RowSource for Instrumented {
     }
     fn removed_by_filter(&self) -> Option<u64> {
         self.inner.removed_by_filter()
-    }
-    fn bitmap_counts(&self) -> Option<(u64, u64)> {
-        self.inner.bitmap_counts()
     }
 }
 

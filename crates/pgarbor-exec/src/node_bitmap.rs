@@ -4,9 +4,6 @@
 //! The ranges travel as ordinary rows `(first rowid, last rowid, recheck)`, so these nodes are
 //! `RowSource`s like all others: EXPLAIN ANALYZE counts them and rescans reach them without a second
 //! protocol. The conditions of an index search are evaluated once per scan start.
-use std::collections::{HashMap, HashSet};
-
-use pgarbor_types::physical::{tuple_size, HeapLayout};
 use std::rc::Rc;
 
 use pgarbor_catalog::index_am::KeyRule;
@@ -164,45 +161,7 @@ struct BitmapHeapSource {
     done: bool,
     /// Rows the filter removed (EXPLAIN ANALYZE).
     removed: u64,
-    /// Heap block accounting, kept for EXPLAIN ANALYZE only.
-    blocks: Option<Blocks>,
     counter: u32,
-}
-
-/// PGArbor has no heap pages: a row's block is where PostgreSQL's heap puts it when rows are only
-/// inserted (`HeapLayout`, as ANALYZE counts `relpages`).
-struct Blocks {
-    fillfactor: u32,
-    /// Block of each rowid, computed at the first row.
-    of: Option<HashMap<u64, u32>>,
-    /// Blocks of the current pass.
-    seen: HashSet<u32>,
-    /// Blocks over all passes.
-    exact: u64,
-    removed_by_recheck: u64,
-}
-
-impl Blocks {
-    fn visit(&mut self, ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<()> {
-        if self.of.is_none() {
-            let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-            let mut layout = HeapLayout::new(self.fillfactor);
-            let mut cursor = HeapCursor::for_query(td.oid);
-            let mut of = HashMap::new();
-            let mut ticks = 0;
-            while let Some((id, row)) = cursor.next(ex, td, None)? {
-                ex.tick(&mut ticks)?;
-                of.insert(id, layout.place(tuple_size(&ex.se().env, &types, &row)?).0);
-            }
-            self.of = Some(of);
-        }
-        if let Some(block) = self.of.as_ref().and_then(|of| of.get(&rowid)) {
-            if self.seen.insert(*block) {
-                self.exact += 1;
-            }
-        }
-        Ok(())
-    }
 }
 
 impl BitmapHeapSource {
@@ -221,17 +180,11 @@ impl BitmapHeapSource {
                 self.current = None;
                 continue;
             };
-            if let Some(blocks) = &mut self.blocks {
-                blocks.visit(ex, &self.td, rowid)?;
-            }
             if self.with_rowid {
                 row.push(Datum::Int8(rowid as i64));
             }
             if !recheck || passes(ex, &self.recheck, &row)? {
                 return Ok(Some(row));
-            }
-            if let Some(blocks) = &mut self.blocks {
-                blocks.removed_by_recheck += 1;
             }
         }
     }
@@ -269,17 +222,10 @@ impl RowSource for BitmapHeapSource {
         self.filter.as_ref().map(|_| self.removed)
     }
 
-    fn bitmap_counts(&self) -> Option<(u64, u64)> {
-        self.blocks.as_ref().map(|b| (b.removed_by_recheck, b.exact))
-    }
-
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.current = None;
         self.locked = false;
         self.done = false;
-        if let Some(blocks) = &mut self.blocks {
-            blocks.seen.clear();
-        }
         self.source.rescan(ex, params)
     }
 }
@@ -289,19 +235,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
-    let blocks = b.cx.se.options.collect_stats.then(|| {
-        let fillfactor = b
-            .cx
-            .se
-            .env
-            .snapshot()
-            .relation(n.table.oid)
-            .and_then(|r| r.options.iter().find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok()))
-            .unwrap_or(100);
-        Blocks { fillfactor, of: None, seen: HashSet::new(), exact: 0, removed_by_recheck: 0 }
-    });
     Ok(Box::new(BitmapHeapSource {
-        blocks,
         source,
         recheck: n.recheck.clone(),
         filter: n.filter.clone(),
