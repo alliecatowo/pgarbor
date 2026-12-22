@@ -61,14 +61,17 @@
 //! table) none are queued.
 use super::common::SYSTEM_COLUMNS;
 use super::spec::*;
+use crate::builtin;
 use crate::data::CatalogData;
+use crate::env::CatalogEnv;
+use crate::index_am;
 use crate::errors;
 use crate::model::*;
 use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::ops::{self, OperCandidate};
-use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::catalog_data::{builtin_operator, CastContext};
 use pgarbor_types::{names, oids, registry, TypeEnv};
 
 /// PG `INDEX_MAX_KEYS`.
@@ -91,6 +94,38 @@ fn kind_plural(kind: RelKind) -> &'static str {
 }
 
 /// 54011 `cannot have more than 32 keys in a foreign key`.
+struct ExclusionParams<'a> {
+    method: IndexMethod,
+    keys: &'a [IndexKeySpec],
+    operators: &'a [Oid],
+    include: &'a [String],
+    predicate: Option<&'a StoredExpr>,
+}
+
+/// The operator of an exclusion element must be commutative and searchable by the key's index.
+fn check_exclusion_operator(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Result<()> {
+    let op = builtin_operator(operator)
+        .ok_or_else(|| PgError::unimplemented("CAT-12", "exclusion constraints with user-defined operators"))?;
+    let type_name = |oid: Oid| env.type_info(oid).map(|t| t.name.to_string()).unwrap_or_else(|| oid.to_string());
+    let signature = format!("{}({},{})", op.name, type_name(op.left), type_name(op.right));
+    if op.commutator != operator {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("operator {signature} is not commutative"))
+            .with_detail("Only commutative operators can be used in exclusion constraints."));
+    }
+    if index_am::search_strategy(opclass, operator).is_none() {
+        let family = index_am::builtin_opclass(opclass)
+            .and_then(|c| builtin::OPFAMILIES.rows.iter().find(|r| r.first().copied().flatten() == Some(c.family.to_string().as_str())))
+            .and_then(|r| r.get(2).copied().flatten())
+            .unwrap_or("?");
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("operator {signature} is not a member of operator family \"{family}\""),
+        )
+        .with_detail("The exclusion operator must be related to the index operator class for the constraint."));
+    }
+    Ok(())
+}
+
 fn too_many_fk_keys() -> PgError {
     PgError::new(SqlState(*b"54011"), "cannot have more than 32 keys in a foreign key")
 }
@@ -332,7 +367,10 @@ impl<'a> CatalogTxn<'a> {
                 };
                 self.con_add_fk(table, spec, &p, creating)
             }
-            ConstraintSpecKind::Exclusion => Err(PgError::unimplemented("CAT-12", "EXCLUDE constraints")),
+            ConstraintSpecKind::Exclusion { method, keys, operators, include, predicate } => {
+                let p = ExclusionParams { method: *method, keys, operators, include, predicate: predicate.as_ref() };
+                self.con_add_exclusion(table, spec, &p, creating)
+            }
         }
     }
 
@@ -453,6 +491,7 @@ impl<'a> CatalogTxn<'a> {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,
@@ -472,6 +511,111 @@ impl<'a> CatalogTxn<'a> {
         }
         created.push(coid);
         Ok(created)
+    }
+
+    /// EXCLUDE: the backing index and the constraint row (module docs).
+    fn con_add_exclusion(
+        &mut self,
+        table: Oid,
+        spec: &ConstraintSpec,
+        p: &ExclusionParams<'_>,
+        creating: bool,
+    ) -> Result<Vec<Oid>> {
+        let rel = self.con_rel(table)?;
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::unimplemented("CAT-12", "exclusion constraints on partitioned tables"));
+        }
+        if matches!(p.method, IndexMethod::Gin | IndexMethod::Brin) {
+            return Err(p.method.unsupported("exclusion constraints"));
+        }
+        if p.keys.len() != p.operators.len() {
+            return Err(PgError::internal("exclusion constraint without one operator per key"));
+        }
+        let snap = self.snapshot()?;
+        let name = match &spec.name {
+            Some(n) => {
+                if snap.class_in_namespace(rel.namespace, n).is_some() {
+                    return Err(errors::relation_already_exists(n));
+                }
+                if self.con_find(table, n).is_some() {
+                    return Err(errors::constraint_already_exists(n, &rel.name));
+                }
+                n.clone()
+            }
+            None => {
+                let sources: Vec<IndexKeySource> = p
+                    .keys
+                    .iter()
+                    .map(|k| match &k.column {
+                        Some(c) => IndexKeySource::Column(c.clone()),
+                        None => match &k.expr_func_name {
+                            Some(n) => IndexKeySource::FunctionCall(n.clone()),
+                            None => IndexKeySource::Expression,
+                        },
+                    })
+                    .chain(p.include.iter().map(|c| IndexKeySource::Column(c.clone())))
+                    .collect();
+                let col_names = naming::choose_index_column_names(&sources)?;
+                naming::choose_exclusion_name(&snap, rel.namespace, &rel.name, &col_names)
+            }
+        };
+        let coid = self.new_oid()?;
+        let ispec = IndexSpec {
+            table,
+            name: Some(name.clone()),
+            unique: false,
+            nulls_not_distinct: false,
+            method: p.method,
+            keys: p.keys.to_vec(),
+            include: p.include.to_vec(),
+            predicate: p.predicate.cloned(),
+            options: spec.index_options.clone(),
+            if_not_exists: false,
+            concurrently: false,
+        };
+        let index = self.create_index_internal(&ispec, Some(coid), false, !spec.deferrable)?;
+        let mut idx = self
+            .data
+            .indexes
+            .get(&index)
+            .cloned()
+            .ok_or_else(|| errors::cache_lookup_failed("index", index))?;
+        for (key, op) in idx.key_columns().iter().zip(p.operators) {
+            check_exclusion_operator(&self.env()?, key.opclass, *op)?;
+        }
+        idx.exclusion = true;
+        let columns = idx.key_columns().iter().map(|k| k.column.unwrap_or(0)).collect();
+        self.put(CatalogObject::Index(idx))?;
+
+        let con = Constraint {
+            oid: coid,
+            name,
+            namespace: rel.namespace,
+            kind: ConstraintKind::Exclusion,
+            table,
+            domain: 0,
+            columns,
+            index,
+            deferrable: spec.deferrable,
+            initially_deferred: spec.initially_deferred,
+            validated: true,
+            enforced: true,
+            is_local: true,
+            inh_count: 0,
+            exclusion_ops: p.operators.to_vec(),
+            no_inherit: true,
+            period: false,
+            fk: None,
+            check: None,
+            parent: 0,
+        };
+        self.put(CatalogObject::Constraint(con))?;
+        self.con_record_index_created(index);
+        self.record_created(ObjectAddress::constraint(coid));
+        if !creating {
+            self.follow_up(FollowUp::BuildIndex { index, table });
+        }
+        Ok(vec![coid])
     }
 
     /// CHECK constraint.
@@ -536,6 +680,7 @@ impl<'a> CatalogTxn<'a> {
             enforced: spec.enforced,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit,
             period: false,
             fk: None,
@@ -786,6 +931,7 @@ impl<'a> CatalogTxn<'a> {
             enforced: spec.enforced,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: Some(ForeignKey {
@@ -826,11 +972,10 @@ impl<'a> CatalogTxn<'a> {
         let mut primaries: Vec<&ConstraintSpec> = Vec::new();
         let mut uniques: Vec<&ConstraintSpec> = Vec::new();
         let mut fks: Vec<&ConstraintSpec> = Vec::new();
+        let mut exclusions: Vec<&ConstraintSpec> = Vec::new();
         for s in specs {
             match &s.kind {
-                ConstraintSpecKind::Exclusion => {
-                    return Err(PgError::unimplemented("CAT-12", "EXCLUDE constraints"));
-                }
+                ConstraintSpecKind::Exclusion { .. } => exclusions.push(s),
                 ConstraintSpecKind::Check { .. } => checks.push(s),
                 ConstraintSpecKind::NotNull { column } => {
                     let attnum = rel
@@ -853,7 +998,7 @@ impl<'a> CatalogTxn<'a> {
         for (_, s) in not_nulls {
             out.extend(self.con_add(table, s, true)?);
         }
-        for s in primaries.into_iter().chain(uniques) {
+        for s in primaries.into_iter().chain(uniques).chain(exclusions) {
             out.extend(self.con_add(table, s, true)?);
         }
         for s in fks {
@@ -941,6 +1086,7 @@ impl<'a> CatalogTxn<'a> {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,

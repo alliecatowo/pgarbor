@@ -108,6 +108,18 @@ pub trait ExecTxn: KvWrite {
         it.take(limit).collect()
     }
 
+    /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
+    /// that hold a lock excluding concurrent writers of what they read.
+    fn latest_scan_vec(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let it: KvIter<'_> = self.scan(lower, upper)?;
+        it.take(limit).collect()
+    }
+
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
     /// `ForShare`/`ForKeyShare` for SELECT FOR ...) and return the latest committed value merged
@@ -239,6 +251,15 @@ impl ExecTxn for TxnKv<'_> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         TxnKv::scan_in(self, view, lower, upper, limit)
+    }
+
+    fn latest_scan_vec(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.txn().scan_latest(lower, upper, limit)
     }
 
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {

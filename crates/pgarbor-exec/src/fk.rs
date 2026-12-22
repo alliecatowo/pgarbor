@@ -703,6 +703,7 @@ mod tests {
             label: format!("c{attnum}"),
         };
         let idx = IndexDesc {
+            exclusion: Vec::new(),
             oid: 4000,
             name: "p_pkey".to_string(),
             unique: true,

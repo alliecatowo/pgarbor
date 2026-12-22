@@ -79,7 +79,7 @@ pub struct ConflictRow {
 }
 
 /// `Key (a, b)=(1, 2)` for the key columns of `idx` and the given evaluated values.
-fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> {
+pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Result<String> {
     let names: Vec<String> = idx.keys.iter().map(|k| k.label.clone()).collect();
     let types: Vec<TypeId> = idx.keys.iter().map(|k| k.ty).collect();
     error::key_description(&ex.se().io_ctx(), &names, &types, values)
@@ -143,6 +143,9 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
     let td = table_desc(&*ex.cx, table)?;
     let idx = td.index(index).ok_or_else(|| PgError::internal(format!("cache lookup failed for index {index}")))?;
     let Some(row) = rowstore::get_row(ex, &td, rowid)? else { return Ok(()) };
+    if !idx.exclusion.is_empty() {
+        return crate::exclusion::check(ex, &td, idx, rowid, &row);
+    }
     let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
     let Some(probe) = &e.probe else { return Ok(()) };
     let own = index_key::with_rowid(probe, rowid);
@@ -184,8 +187,28 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
                 rechecks.push(idx.oid);
             }
         }
+        check_exclusion(ex, td, idx, rowid, row, &mut rechecks)?;
     }
     Ok(rechecks)
+}
+
+/// Enforce the exclusion constraint of `idx` on a stored row, or note that it is checked later.
+fn check_exclusion(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    rowid: u64,
+    row: &[Datum],
+    rechecks: &mut Vec<Oid>,
+) -> Result<()> {
+    if idx.exclusion.is_empty() {
+        return Ok(());
+    }
+    if idx.deferrable {
+        rechecks.push(idx.oid);
+        return Ok(());
+    }
+    crate::exclusion::check(ex, td, idx, rowid, row)
 }
 
 /// Remove the entries of the old image of row `rowid` from every index.
@@ -234,6 +257,7 @@ pub fn update_entries(
         }
         if idx.method != IndexMethod::Btree {
             index_method::update(ex, idx, rowid, old_row, new_row)?;
+            check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
             continue;
         }
         let old_e = index_key::make_entry(ex, idx, rowid, old_row)?;
@@ -254,13 +278,14 @@ pub fn update_entries(
                 rechecks.push(idx.oid);
             }
         }
+        check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
     }
     Ok(rechecks)
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
-    for idx in td.unique_indexes() {
+    for idx in td.indexes.iter().filter(|i| i.unique || !i.exclusion.is_empty()) {
         if let Some(list) = arbiters {
             if !list.contains(&idx.oid) {
                 continue;
@@ -273,6 +298,12 @@ pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters:
             )
             .with_table(&td.schema, &td.name)
             .with_constraint(&idx.name));
+        }
+        if !idx.exclusion.is_empty() {
+            if let Some(c) = crate::exclusion::find(ex, td, idx, None, row)? {
+                return Ok(Some(ConflictRow { index: idx.oid, rowid: c.rowid, row: c.row, changed: false }));
+            }
+            continue;
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -345,6 +376,9 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
 /// Populate a NEW index from the table's rows (module docs, "Building"). Returns the number of
 /// entries written.
 pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    if !idx.exclusion.is_empty() {
+        crate::exclusion::check_all(ex, td, idx)?;
+    }
     if idx.method != IndexMethod::Btree {
         return index_method::build(ex, td, idx);
     }
@@ -435,6 +469,7 @@ mod tests {
                 predicate: None,
                 constraint: None,
                 method: pgarbor_catalog::model::IndexMethod::Btree,
+                exclusion: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
                 options: Vec::new(),
             }],
