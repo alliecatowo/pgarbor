@@ -352,7 +352,7 @@ fn stage_create_schema(
         let (s, e) = (start + s, start + e);
         schema_elements::check_element(&tokens[s..e], src)?;
         let element = stage_statement(src, tokens, s, e)?;
-        schema_elements::reject_table_as(&element.parsed, &tokens[s..e], src)?;
+        schema_elements::check_parsed_element(&element.parsed, &tokens[s..e], src)?;
         staged.schema_elements.push(element);
     }
     if header.windows(3).any(|w| w[0] == "IF" && w[1] == "NOT" && w[2] == "EXISTS") {

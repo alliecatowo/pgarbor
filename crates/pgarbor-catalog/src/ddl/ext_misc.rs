@@ -742,6 +742,14 @@ impl<'a> CatalogTxn<'a> {
         let member = addr.whole();
         let current = env.snapshot().extension_member_of(&addr);
         if add {
+            if addr.class == ObjClass::Namespace && addr.oid == ext.namespace {
+                let schema = env.snapshot().namespace(addr.oid)
+                    .ok_or_else(|| errors::cache_lookup_failed("namespace", addr.oid))?;
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot add schema \"{}\" to extension \"{name}\" because the schema contains the extension", schema.name),
+                ));
+            }
             if let Some(other) = current {
                 let other_name = env.extension_name(other).unwrap_or_default();
                 return Err(PgError::new(
@@ -817,6 +825,25 @@ mod ownership_tests {
     use crate::search_path::SearchPath;
     use crate::testing;
     use pgarbor_types::TypeId;
+
+    #[test]
+    fn extension_cannot_adopt_its_own_schema() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner: 10,
+                version: "1".into(), relocatable: true, members: Vec::new(),
+                auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let schema = ObjectAddress::new(ObjClass::Namespace, 2200);
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(schema)).expect_err("extension's schema");
+        assert_eq!(error.sqlstate.code(), "55000");
+        assert!(txn.env()?.snapshot().extension_member_of(&schema).is_none());
+        Ok(())
+    }
 
     #[test]
     fn extension_owner_cannot_adopt_another_roles_table() -> Result<()> {

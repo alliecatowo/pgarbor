@@ -677,7 +677,7 @@ pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 
 /// `jsonb[...]` read (PG `jsonbsubs.c`): each position is a one-element JSONB path, so the result is
 /// always jsonb and a lookup of the wrong kind or out of range is NULL. Slices are rejected. An unknown-typed
-/// subscript is text; any other subscript must coerce implicitly to integer, else implicitly to text.
+/// subscript is text; any other subscript must coerce implicitly to exactly one of integer or text.
 fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
     let mut acc = cur;
     for access in chain {
@@ -698,17 +698,18 @@ fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec
         } else {
             coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
         };
-        let key_expr = match as_int {
-            Some(expr) => expr,
-            None => match coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)? {
-                Some(expr) => expr,
-                None => {
-                    let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
-                    let err = PgError::new(SqlState::DATATYPE_MISMATCH, msg)
-                        .with_hint("jsonb subscript must be coercible to either integer or text.");
-                    return Err(diag::with_position(err, key_pos));
-                }
-            },
+        let as_text = coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)?;
+        let key_expr = match (as_int, as_text) {
+            (Some(expr), None) | (None, Some(expr)) => expr,
+            (as_int, as_text) => {
+                let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
+                let hint = if as_int.is_some() && as_text.is_some() {
+                    "jsonb subscript must be coercible to only one type, integer or text."
+                } else {
+                    "jsonb subscript must be coercible to either integer or text."
+                };
+                return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_hint(hint), key_pos));
+            }
         };
         // JSONB subscripts interpret a textual key according to each actual container (a key in an
         // object or an integer index in an array). Use the builtin path operator directly, so

@@ -71,6 +71,8 @@ fn missing_ddl_targets_have_no_postgres_cursor_position() {
     for (sql, state) in [
         ("ALTER TABLE missing ADD COLUMN n int", "42P01"),
         ("CREATE SEQUENCE s OWNED BY t", "42601"),
+        ("CREATE SEQUENCE s OWNED BY missing.id", "42P01"),
+        ("CREATE SEQUENCE s OWNED BY missing_schema.missing.id", "3F000"),
         ("CREATE TABLE child (id int) INHERITS (missing)", "42P01"),
     ] {
         let error = s.simple_query(sql).expect_err(sql);
@@ -110,4 +112,46 @@ fn partition_key_expression_binding_emits_one_notice() {
     let output = s.simple_query("CREATE TABLE p(doc tsvector) PARTITION BY LIST ((doc @@ ''::tsquery))").expect("partition key");
     let notices = output.iter().flat_map(|o| &o.notices).filter(|n| n.message.contains("text-search query")).count();
     assert_eq!(notices, 1);
+}
+
+#[test]
+fn jsonb_subscript_type_must_have_a_single_implicit_cast() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TYPE key_type AS ENUM ('k')");
+    execute(&mut s, "CREATE FUNCTION key_to_int(key_type) RETURNS int LANGUAGE SQL IMMUTABLE AS 'SELECT 0'");
+    execute(&mut s, "CREATE FUNCTION key_to_text(key_type) RETURNS text LANGUAGE SQL IMMUTABLE AS $$ SELECT 'k'::text $$");
+    execute(&mut s, "CREATE CAST (key_type AS int) WITH FUNCTION key_to_int(key_type) AS IMPLICIT");
+    execute(&mut s, "CREATE CAST (key_type AS text) WITH FUNCTION key_to_text(key_type) AS IMPLICIT");
+    let error = s.simple_query("SELECT ('{\"k\":1}'::jsonb)['k'::key_type]").expect_err("ambiguous subscript type");
+    assert_eq!(error.sqlstate.code(), "42804");
+    assert_eq!(error.hint.as_deref(), Some("jsonb subscript must be coercible to only one type, integer or text."));
+    execute(&mut s, "DROP CAST (key_type AS int)");
+    assert_eq!(rows(&mut s, "SELECT (('{\"k\":1}'::jsonb)['k'::key_type])::text"), vec![vec![Datum::Text("1".into())]]);
+}
+
+#[test]
+fn materialized_view_accepts_bare_boolean_storage_options() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE MATERIALIZED VIEW m WITH (autovacuum_enabled) AS SELECT 1");
+    assert_eq!(rows(&mut s, "SELECT reloptions::text FROM pg_class WHERE oid='m'::regclass"), vec![vec![Datum::Text("{autovacuum_enabled=true}".into())]]);
+    execute(&mut s, "CREATE MATERIALIZED VIEW m2 WITH (fillfactor=50) AS SELECT 1");
+    assert_eq!(rows(&mut s, "SELECT reloptions::text FROM pg_class WHERE oid='m2'::regclass"), vec![vec![Datum::Text("{fillfactor=50}".into())]]);
+    let err = s.simple_query("CREATE MATERIALIZED VIEW n WITH (fillfactor) AS SELECT 1").expect_err("integer storage option");
+    assert_eq!(err.sqlstate.code(), "22023");
+}
+
+#[test]
+fn table_layout_checks_reserved_like_names_and_duplicate_storage_clauses() {
+    let (_db, mut s) = setup();
+    for (sql, token) in [
+        ("CREATE TABLE dst (LIKE select)", "select"),
+        ("CREATE TABLE dst (a text STORAGE PLAIN STORAGE EXTENDED)", "STORAGE"),
+        ("CREATE TABLE dst (a text COMPRESSION pglz COMPRESSION lz4)", "COMPRESSION"),
+    ] {
+        let error = s.simple_query(sql).expect_err("invalid table layout");
+        assert_eq!(error.sqlstate.code(), "42601");
+        assert_eq!(error.position, sql.rfind(token).map(|i| i as u32 + 1), "{sql}");
+    }
+    execute(&mut s, "CREATE TABLE \"select\" (a text STORAGE EXTENDED COMPRESSION pglz)");
+    execute(&mut s, "CREATE TABLE dst (LIKE \"select\")");
 }

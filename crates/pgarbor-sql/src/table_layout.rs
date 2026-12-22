@@ -322,12 +322,18 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
         let prev = prev.as_deref();
         let begins = match word.as_deref() {
             Some("STORAGE") if typed && e.clauses.is_empty() && !named && k + 1 < end => {
+                if e.storage.is_some() {
+                    return Err(c.syntax_error(k));
+                }
                 e.storage = Some(option_word(c, k + 1)?);
                 c.drop_range(k, k + 2);
                 k += 2;
                 continue;
             }
             Some("COMPRESSION") if typed && e.clauses.is_empty() && !named && k + 1 < end => {
+                if e.compression.is_some() {
+                    return Err(c.syntax_error(k));
+                }
                 e.compression = Some(option_word(c, k + 1)?);
                 c.drop_range(k, k + 2);
                 k += 2;
@@ -374,6 +380,11 @@ fn option_word(c: &Cur, k: usize) -> Result<String> {
 
 /// `LIKE name [INCLUDING|EXCLUDING option]...` at `start`.
 fn like_clause(c: &Cur, start: usize, end: usize, columns_before: usize) -> Result<LikeClause> {
+    if let Some(Token::Word(w)) = c.tok(start + 1) {
+        if w.quote_style.is_none() && crate::strict_check::NON_COLID_KEYWORDS.contains(&w.value.to_ascii_lowercase().as_str()) {
+            return Err(c.syntax_error(start + 1));
+        }
+    }
     let (source, mut k) = c.name(start + 1).ok_or_else(|| c.syntax_error(start + 1))?;
     let mut options = LikeOptions::default();
     while k < end {

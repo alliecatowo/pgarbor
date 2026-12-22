@@ -1052,18 +1052,19 @@ fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
     }
 }
 
-/// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
-/// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
+/// A heap storage parameter (reloptions.c). Bare names supply `true`, and the same validation
+/// applies to both explicit and implicit values.
 pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
-    let SqlOption::KeyValue { key, value } = opt else {
-        return Err(syntax_near(&opt.to_string(), None));
+    let (key, raw) = match opt {
+        SqlOption::KeyValue { key, value } => (key, value.to_string()),
+        SqlOption::Ident(key) => (key, "true".to_string()),
+        _ => return Err(syntax_near(&opt.to_string(), None)),
     };
     let name = fold_ident(key);
     if name == "oids" {
         // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
         // rejected. The value is a Boolean (defGetBoolean: 42601 `oids requires a Boolean value`).
-        let text = value.to_string();
-        let on = match text.trim().to_ascii_lowercase().as_str() {
+        let on = match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "on" | "yes" | "y" | "1" => true,
             "false" | "f" | "off" | "no" | "n" | "0" => false,
             _ => return Err(diag::syntax("\"oids\" requires a Boolean value", None)),
@@ -1075,11 +1076,11 @@ pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
     }
     // `defGetString` (define.c): the option is the text of the value, not its SQL spelling, so
     // '70', E'70', $$70$$ and "70" are all 70. A leading `+` is dropped by the grammar (NumericOnly).
-    let text = match value {
-        Expr::Value(v) => v.value.clone().into_string().unwrap_or_else(|| value.to_string()),
-        Expr::Identifier(word) => fold_ident(word),
-        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => expr.to_string(),
-        _ => value.to_string(),
+    let text = match opt {
+        SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string().unwrap_or(raw),
+        SqlOption::KeyValue { value: Expr::Identifier(word), .. } => fold_ident(word),
+        SqlOption::KeyValue { value: Expr::UnaryOp { op: UnaryOperator::Plus, expr }, .. } => expr.to_string(),
+        _ => raw,
     };
     // Names, types and ranges are checked by the catalog; the text is stored as written.
     pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
