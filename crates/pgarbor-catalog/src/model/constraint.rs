@@ -6,6 +6,7 @@ use super::common::StoredExpr;
 use super::object::TriggerEnabled;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `contype`.
 // CONTRACT
@@ -156,6 +157,13 @@ pub struct ForeignKey {
     /// `tgenabled` of the internal triggers that act on changes of the referenced table.
     #[serde(default)]
     pub action_triggers: TriggerEnabled,
+    /// `tgenabled` of the check triggers PostgreSQL clones onto each partition of the referencing
+    /// table, for those switched since they were created.
+    #[serde(default)]
+    pub partition_check_triggers: BTreeMap<Oid, TriggerEnabled>,
+    /// The same for the action triggers on the partitions of the referenced table.
+    #[serde(default)]
+    pub partition_action_triggers: BTreeMap<Oid, TriggerEnabled>,
 }
 
 /// A constraint.

@@ -69,7 +69,7 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
                 continue;
             }
-            if !triggers_fire(ex, fk.oid, false) {
+            if !triggers_fire(ex, fk.oid, td.oid, false) {
                 continue;
             }
             let old_key = key_vals(old, &fk.ref_cols)?;
@@ -86,7 +86,7 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
-        if !triggers_fire(ex, fk.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+        if !triggers_fire(ex, fk.oid, td.oid, true) || !needs_parent(&key_vals(new, &fk.cols)?, fk) {
             continue;
         }
         if let Some(old) = old {
@@ -179,11 +179,19 @@ pub(crate) fn queue_moved_actions(
 }
 
 /// Whether `ALTER TABLE .. DISABLE TRIGGER` or `session_replication_role` leaves the key's triggers
-/// on the referencing (`check`) or referenced side switched on.
-fn triggers_fire(ex: &Executor, fk: Oid, check: bool) -> bool {
+/// on `table`, which stores the changed row, switched on: those of the referencing (`check`) or the
+/// referenced side. A partition has triggers of its own.
+fn triggers_fire(ex: &Executor, fk: Oid, table: Oid, check: bool) -> bool {
     let replica = ex.cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
-    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref());
-    found.is_none_or(|f| if check { f.check_triggers } else { f.action_triggers }.fires(replica))
+    let Some(c) = ex.cx.se.env.snapshot().constraint(fk) else { return true };
+    c.fk.as_ref().is_none_or(|f| {
+        let (declared, mode, partitions) = if check {
+            (c.table, f.check_triggers, &f.partition_check_triggers)
+        } else {
+            (f.ref_table, f.action_triggers, &f.partition_action_triggers)
+        };
+        if table == declared { mode } else { partitions.get(&table).copied().unwrap_or_default() }.fires(replica)
+    })
 }
 
 /// Fire an [`AfterEvent::FkCheck`]: row `rowid` of the referencing table, if it still exists, must

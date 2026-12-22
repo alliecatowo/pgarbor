@@ -86,6 +86,47 @@ fn disabled_triggers_and_replica_role_do_not_fire() {
 }
 
 #[test]
+fn disabling_the_triggers_of_a_partition_leaves_its_siblings_checked() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE r(id int PRIMARY KEY);
+         CREATE TABLE f(k int, x int REFERENCES r) PARTITION BY LIST (k);
+         CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1);
+         CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2);
+         ALTER TABLE f1 DISABLE TRIGGER ALL;
+         INSERT INTO f VALUES (1, 99)",
+    );
+    let missing = |s: &mut Session, k: i32| s.simple_query(&format!("INSERT INTO f VALUES ({k}, 99)")).is_err();
+    assert!(missing(&mut s, 2));
+    // The parent switches the partitions it has, unless ONLY; a later one starts enabled.
+    execute(&mut s, "ALTER TABLE f DISABLE TRIGGER ALL; CREATE TABLE f3 PARTITION OF f FOR VALUES IN (3)");
+    assert!(!missing(&mut s, 1) && !missing(&mut s, 2));
+    assert!(missing(&mut s, 3));
+    execute(&mut s, "ALTER TABLE f ENABLE TRIGGER ALL");
+    assert!(missing(&mut s, 1) && missing(&mut s, 2));
+    execute(&mut s, "ALTER TABLE ONLY f DISABLE TRIGGER ALL");
+    assert!(missing(&mut s, 1));
+}
+
+#[test]
+fn disabling_the_triggers_of_a_referenced_partition_stops_only_its_actions() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE r(id int PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10);
+         CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20);
+         CREATE TABLE f(x int REFERENCES r ON DELETE CASCADE);
+         INSERT INTO r VALUES (1), (11);
+         INSERT INTO f VALUES (1), (11);
+         ALTER TABLE r1 DISABLE TRIGGER ALL;
+         DELETE FROM r",
+    );
+    assert_eq!(rows(&mut s, "SELECT x FROM f"), [[Datum::Int4(1)]]);
+}
+
+#[test]
 fn truncate_fires_statement_triggers() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE t(a int)");
