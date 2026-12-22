@@ -357,8 +357,7 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
 /// parameter list in sqlparser 0.63, and `DEFAULT` is not an operator class name (syntax error at it).
 /// For the GiST `tsvector_ops` class the parameter list is validated here like PG's reloption parser
-/// (`parse_one_reloption`: 22023) and then removed from the tokens, so the statement reaches the binder
-/// (which rejects the GiST method with 0A000). Other operator classes keep their tokens.
+/// (`parse_one_reloption`: 22023); a valid list is 0A000. Other operator classes keep their tokens.
 fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -373,7 +372,6 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
         return Ok(toks);
     };
     let gist = (on + 1..lp).any(|k| word(k).as_deref() == Some("GIST"));
-    let mut remove = vec![false; toks.len()];
     let mut depth = 0usize;
     let mut k = lp;
     while k < sig.len() {
@@ -415,9 +413,8 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     }
                     if gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS") {
                         validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
-                        for r in remove[sig[k]..=sig[end]].iter_mut() {
-                            *r = true;
-                        }
+                        // The catalog cannot store the parameter, and it is not dropped silently.
+                        return Err(PgError::unimplemented("CAT-13", "operator class parameters of tsvector_ops"));
                     }
                     k = end + 1;
                     continue;
@@ -437,10 +434,7 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
         }
         k += 1;
     }
-    if !remove.iter().any(|r| *r) {
-        return Ok(toks);
-    }
-    Ok(toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect())
+    Ok(toks)
 }
 
 /// The `name = value` list of a GiST `tsvector_ops` class (`sig` holds the token indexes between the
@@ -6013,7 +6007,8 @@ mod tests {
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2025))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 'abc'))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv DEFAULT (siglen = 100))").as_deref(), Some("42601"));
-        assert!(parse("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").is_ok());
+        // A valid list cannot be stored yet: refused, not ignored.
+        assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").as_deref(), Some("0A000"));
     }
 
     /// SQL/JSON parse-analysis errors: WITH WRAPPER + OMIT QUOTES, bad top-level ON ERROR, double ORDINALITY.
