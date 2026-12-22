@@ -72,7 +72,9 @@ impl SessionContext for ExecSessionContext<'_, '_> {
         self.se.next_random()
     }
     fn set_seed(&self, seed: f64) {
-        self.se.rng.set((((seed + 1.0) * 1e15) as u64) | 1);
+        // An earlier `SET seed` must not override this call later.
+        self.se.guc.take_seed();
+        self.se.reseed(seed);
     }
     fn notice(&self, notice: PgError) {
         self.se.notice(notice);
