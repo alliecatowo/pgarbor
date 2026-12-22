@@ -178,8 +178,12 @@ impl Scan<'_> {
             return Ok(lit.end);
         }
         self.out.push_str(&self.sql[self.copied..start]);
-        // The binder types `N'...'` like a literal without the prefix, so `E` can stand in for it.
-        self.mark(start);
+        if start < quote {
+            // `N'...'` is the keyword NCHAR and a literal.
+            self.mark(start);
+            self.out.push_str("NCHAR ");
+        }
+        self.mark(quote);
         self.out.push('E');
         self.mark(quote);
         self.out.push('\'');
@@ -369,7 +373,7 @@ mod tests {
     #[test]
     fn plain_literals_with_backslashes_become_escape_strings() {
         assert_eq!(rewritten(r"select 'a\\b\'c', 'd', E'\n'"), r"select E'a\\b\'c', 'd', E'\n'");
-        assert_eq!(rewritten(r"select N'a\n', X'1f', ab'\n'"), r"select E'a\n', X'1f', abE'\n'");
+        assert_eq!(rewritten(r"select N'a\n', X'1f', ab'\n'"), r"select NCHAR E'a\n', X'1f', abE'\n'");
         assert_eq!(rewritten("select 'a' -- c\n 'b\\'q' x"), "select E'ab\\'q' -- c\n  x");
         assert_eq!(rewritten("select 'a\\1'\n'01'"), "select E'a\\00101'\n");
     }
