@@ -36,6 +36,7 @@
 //! `Runtime::subplans[i].op` / `Runtime::ctes[i]` hold operator trees that are driven FROM INSIDE
 //! expression evaluation (which already has `&mut Executor`). Use the take/put-back pattern:
 //! `let mut op = ex.rt.subplans[i].op.take().ok_or(..)?; let r = drive(&mut op, ex); ex.rt.subplans[i].op = Some(op); r?`.
+use pgarbor_plan::explain_fmt::ScanCounters;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -67,6 +68,10 @@ pub trait RowSource {
     /// Rows affected, for `ModifyTable` operators only (command tag counts). `None` otherwise.
     fn affected_rows(&self) -> Option<u64> {
         None
+    }
+    /// The other work of a scan so far (EXPLAIN ANALYZE).
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters::default()
     }
     /// Tuples the scan's own qual rejected so far (EXPLAIN ANALYZE `Rows Removed by Filter`). `None`
     /// for operators that do not report it, and for scans without a qual.
@@ -313,6 +318,10 @@ impl RowSource for Instrumented {
                 a.rows += 1.0;
             }
             a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
+            a.scan = self.inner.scan_counters();
+            if let Some(n) = a.scan.bitmap_rows {
+                a.rows = n as f64;
+            }
         }
         Ok(r)
     }
@@ -322,6 +331,9 @@ impl RowSource for Instrumented {
     }
     fn affected_rows(&self) -> Option<u64> {
         self.inner.affected_rows()
+    }
+    fn scan_counters(&self) -> ScanCounters {
+        self.inner.scan_counters()
     }
     fn removed_by_filter(&self) -> Option<u64> {
         self.inner.removed_by_filter()

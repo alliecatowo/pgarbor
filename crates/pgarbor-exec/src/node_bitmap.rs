@@ -9,6 +9,7 @@ use std::rc::Rc;
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{PgError, Result};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, PlanNode, ProbeTest};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
@@ -41,6 +42,9 @@ fn row_span(row: &[Datum]) -> Result<Span> {
 struct BitmapSource {
     kind: Producer,
     out: Option<std::vec::IntoIter<Span>>,
+    /// Index searches and row ids found, over all passes (EXPLAIN ANALYZE).
+    searches: u64,
+    found: u64,
 }
 
 enum Producer {
@@ -116,10 +120,26 @@ impl RowSource for BitmapSource {
             Some(out) => out,
             None => {
                 let spans = self.kind.compute(ex)?.spans().to_vec();
+                match &self.kind {
+                    Producer::Range(source) => self.searches = source.searches(),
+                    Producer::Index { .. } => self.searches += 1,
+                    Producer::Or(_) => {}
+                }
+                self.found += spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>();
                 self.out.insert(spans.into_iter())
             }
         };
         Ok(out.next().map(|s| span_row(&s)))
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        let is_index = !matches!(self.kind, Producer::Or(_));
+        ScanCounters {
+            index_searches: is_index.then_some(self.searches),
+            // PostgreSQL does not count the rows of a BitmapOr.
+            bitmap_rows: Some(if is_index { self.found } else { 0 }),
+            ..ScanCounters::default()
+        }
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -136,18 +156,18 @@ impl RowSource for BitmapSource {
 pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     if let Some(bounds) = &n.bounds {
         let source = RowidSource::new(&n.table, &n.index, bounds, b)?;
-        return Ok(Box::new(BitmapSource { kind: Producer::Range(source), out: None }));
+        return Ok(Box::new(BitmapSource { kind: Producer::Range(source), out: None, searches: 0, found: 0 }));
     }
     let td = b.table_desc(n.table.oid)?;
     let index = td.indexes.iter().position(|i| i.oid == n.index.oid).ok_or_else(|| {
         PgError::internal(format!("index \"{}\" of table \"{}\" is not maintained", n.index.name, n.table.name))
     })?;
-    Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None }))
+    Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None, searches: 0, found: 0 }))
 }
 
 pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let inputs = inputs.iter().map(|i| b.child(i)).collect::<Result<Vec<_>>>()?;
-    Ok(Box::new(BitmapSource { kind: Producer::Or(inputs), out: None }))
+    Ok(Box::new(BitmapSource { kind: Producer::Or(inputs), out: None, searches: 0, found: 0 }))
 }
 
 // ------------------------------------------------------------------------------------- heap side
@@ -167,6 +187,13 @@ struct BitmapHeapSource {
     done: bool,
     /// Rows the filter removed (EXPLAIN ANALYZE).
     removed: u64,
+    /// Rows the recheck removed, and heap pages visited, over all passes (EXPLAIN ANALYZE).
+    rechecked: u64,
+    blocks: u64,
+    /// The last page counted in `blocks`.
+    block: Option<u64>,
+    /// Rows a page of the table holds in PostgreSQL's layout, by the typical width of its columns.
+    rows_per_page: u64,
     counter: u32,
 }
 
@@ -186,12 +213,18 @@ impl BitmapHeapSource {
                 self.current = None;
                 continue;
             };
+            let block = Some(rowid.saturating_sub(1) / self.rows_per_page);
+            if block != self.block {
+                self.block = block;
+                self.blocks += 1;
+            }
             if self.with_rowid {
                 row.push(Datum::Int8(rowid as i64));
             }
             if !recheck || passes(ex, &self.recheck, &row)? {
                 return Ok(Some(row));
             }
+            self.rechecked += 1;
         }
     }
 }
@@ -224,12 +257,21 @@ impl RowSource for BitmapHeapSource {
         Ok(None)
     }
 
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters {
+            removed_by_recheck: Some(self.rechecked),
+            heap_blocks: Some(self.blocks),
+            ..ScanCounters::default()
+        }
+    }
+
     fn removed_by_filter(&self) -> Option<u64> {
         self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.current = None;
+        self.block = None;
         self.locked = false;
         self.done = false;
         self.source.rescan(ex, params)
@@ -241,6 +283,8 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
+    let types = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty);
+    let rows_per_page = u64::from(pgarbor_types::physical::rows_per_page(&b.cx.se.env, types)).max(1);
     Ok(Box::new(BitmapHeapSource {
         source,
         recheck: n.recheck.clone(),
@@ -253,6 +297,10 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         locked: false,
         done: false,
         removed: 0,
+        rechecked: 0,
+        blocks: 0,
+        block: None,
+        rows_per_page,
         counter: 0,
     }))
 }

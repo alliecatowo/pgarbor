@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn range_bounds_on_indexed_column() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
+        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op(">", col(2, TypeId::INT4), int4(3)), op("<=", col(2, TypeId::INT4), int4(10))];
         let scan = table_scan(tbl, quals);
@@ -1217,7 +1217,7 @@ mod tests {
     #[test]
     fn composite_prefix_equality_then_range() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
+        let ctx = ctx_for(&env, PlanOptions { enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op("=", col(2, TypeId::INT4), int4(1)), op(">", col(3, TypeId::INT4), int4(2))];
         let scan = table_scan(tbl, quals);
@@ -1280,10 +1280,35 @@ mod tests {
         Ok(())
     }
 
+    /// PostgreSQL 18.6 on a table that was never counted: a condition on a plain index reads a bitmap, one
+    /// row by its primary key does not.
+    #[test]
+    fn many_expected_rows_are_read_through_a_bitmap() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let ctx = ctx_for(&env, PlanOptions::default());
+        let mut st = PlannerState::new(&ctx);
+        let quals = vec![op(">", col(2, TypeId::INT4), int4(3))];
+        let node = choose_scan(&mut st, &table_scan(tbl, quals.clone()), None, false)?;
+        let NodeKind::BitmapHeapScan(heap) = &node.kind else {
+            return Err(PgError::internal("expected a bitmap heap scan"));
+        };
+        assert_eq!((&heap.recheck, &heap.filter), (&quals, &None));
+        let NodeKind::BitmapIndexScan(search) = &heap.source.kind else {
+            return Err(PgError::internal("expected a bitmap index scan"));
+        };
+        assert!(search.probes.is_empty());
+        let lower = search.bounds.as_ref().and_then(|b| b.lower.clone());
+        assert_eq!(lower, Some(RangeEnd { value: int4(3), inclusive: false }));
+        assert_eq!(search.index_cond, quals);
+        let by_key = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
+        assert!(matches!(choose_scan(&mut st, &by_key, None, false)?.kind, NodeKind::IndexScan(_)));
+        Ok(())
+    }
+
     #[test]
     fn index_scans_disabled_uses_seq_scan() -> Result<()> {
         let (_kv, env, tbl) = fixture()?;
-        let options = PlanOptions { enable_indexscan: false, ..PlanOptions::default() };
+        let options = PlanOptions { enable_indexscan: false, enable_bitmapscan: false, ..PlanOptions::default() };
         let ctx = ctx_for(&env, options);
         let mut st = PlannerState::new(&ctx);
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);

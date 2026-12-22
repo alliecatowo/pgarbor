@@ -8,3 +8,5 @@
 * Building a btree over existing rows records `relpages` and `reltuples` of the table and the index.
 * An index that bounds a scan still wins over a sequential scan whatever the costs, unless
   `enable_indexscan` is off: nothing tells the planner how much a table has grown since it was counted.
+* `NodeActual::scan` (`ScanCounters`) carries index searches, rows removed by a recheck, heap blocks and bitmap
+  rows for EXPLAIN ANALYZE. Heap blocks follow PostgreSQL's page layout for rows of typical width.

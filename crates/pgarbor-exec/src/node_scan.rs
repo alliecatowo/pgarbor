@@ -55,6 +55,7 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
@@ -407,6 +408,10 @@ struct IndexScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// Key intervals searched, over all passes (EXPLAIN ANALYZE `Index Searches`).
+    searches: u64,
+    /// Rows rejected by the recheck.
+    rechecked: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
     order: Vec<Vec<Datum>>,
     /// Typed, non-NULL range bounds on key column `eq.len()`.
@@ -516,6 +521,7 @@ impl IndexScanSource {
                     return Ok(None);
                 }
                 let iv = self.interval_at_pos(ex)?;
+                self.searches += u64::from(iv.is_some());
                 self.pos += 1;
                 self.after = None;
                 self.cur = iv;
@@ -581,6 +587,7 @@ impl RowSource for IndexScanSource {
             if self.recheck {
                 for cond in &self.index_cond {
                     if !eval_qual(ex, cond, &row)? {
+                        self.rechecked += 1;
                         keep = false;
                         break;
                     }
@@ -593,6 +600,14 @@ impl RowSource for IndexScanSource {
             if keep && self.filter.is_some() {
                 self.removed += 1;
             }
+        }
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters {
+            index_searches: Some(self.searches),
+            removed_by_recheck: (!self.index_cond.is_empty()).then_some(self.rechecked),
+            ..ScanCounters::default()
         }
     }
 
@@ -652,6 +667,11 @@ impl RowidSource {
         rowids.dedup();
         Ok(rowids)
     }
+
+    /// Searches made by all calls of [`Self::rowids`].
+    pub fn searches(&self) -> u64 {
+        self.0.searches
+    }
 }
 
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -697,6 +717,8 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         done: false,
         counter: 0,
         removed: 0,
+        searches: 0,
+        rechecked: 0,
         order: Vec::new(),
         range_lo: None,
         range_hi: None,
