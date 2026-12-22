@@ -481,7 +481,14 @@ pub fn call_sql_function(
         // caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
         let analysis = |e: PgError| if inline { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?;
+            let bound = {
+                // A SQL-standard body was analyzed when the function was created: it keeps the objects it
+                // named then, whatever the caller's search_path.
+                let _stored = f.sql_body.as_ref().map(|body| {
+                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body.casts))
+                });
+                spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?
+            };
             check_sql_statement(f, &bound.statement).map_err(analysis)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
