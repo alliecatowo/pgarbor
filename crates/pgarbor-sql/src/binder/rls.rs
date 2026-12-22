@@ -234,8 +234,12 @@ fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
 
 /// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that requires
 /// ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects and views, where
-/// each table with row security sits in the wrapper built by [`wrap_select`].
+/// each table with row security sits in the wrapper built by [`wrap_select`]. Call it before the entry is
+/// marked: an entry that is marked already, by a clause further in, has its conditions.
 pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
+    if entry.access.lock {
+        return Ok(());
+    }
     let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
     let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
     if !entry.access.rls_wrapper {
@@ -246,12 +250,20 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
     let env = b.env;
     let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
     // Below a view the policies are those of the view's owner.
-    let mut quals = b.with_check_as(inner.access.check_as, |b| {
-        let mut quals = Vec::new();
-        security_quals(b, rel, RlsCmd::Update, &mut quals)?;
-        Ok(quals)
+    let all = b.with_check_as(inner.access.check_as, |b| {
+        let mut all = Vec::new();
+        security_quals(b, rel, RlsCmd::Update, &mut all)?;
+        security_quals(b, rel, RlsCmd::Select, &mut all)?;
+        Ok(all)
     })?;
-    quals.extend(sel.where_.take());
+    // PostgreSQL adds a condition that is already there only once (`list_append_unique`), so a volatile
+    // one that both commands share runs once per row. It compares whole conditions, never their parts.
+    let mut quals: Vec<BoundExpr> = Vec::with_capacity(all.len());
+    for qual in all {
+        if !quals.contains(&qual) {
+            quals.push(qual);
+        }
+    }
     sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
     sel.where_ = conjunction(quals);
     Ok(())
