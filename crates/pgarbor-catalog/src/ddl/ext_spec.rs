@@ -134,6 +134,8 @@ pub enum ExtObjRef {
     Statistic(QName),
     Language(String),
     Transform { for_type: TypeName, language: String },
+    /// `DOMAIN name`: resolved by the catalog, which rejects every other kind of type (42809).
+    Domain(TypeName),
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }

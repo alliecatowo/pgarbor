@@ -184,6 +184,21 @@ fn no_label_provider(provider: Option<&str>) -> PgError {
 pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> Result<Option<ObjectAddress>> {
     match r {
         ExtObjRef::Address(a) => Ok(Some(*a)),
+        ExtObjRef::Domain(tn) => {
+            let oid = resolve_tn(env, tn)?;
+            if !env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain()) {
+                // PG `TypeNameToString`: a grammar spelling (`int`) is named `pg_catalog.int4`.
+                let element = resolve_tn(env, &pgarbor_types::names::TypeName { array_dims: 0, ..tn.clone() })?;
+                let name = match (&tn.schema, pgarbor_types::TypeEnv::type_info(env, element)) {
+                    (Some(schema), _) => format!("{schema}.{}", tn.name),
+                    (None, Some(info)) if info.name != tn.name => format!("pg_catalog.{}", info.name),
+                    (None, _) => tn.name.clone(),
+                };
+                let written = format!("{name}{}", "[]".repeat(tn.array_dims as usize));
+                return Err(crate::errors::drop_not_a_domain(&written));
+            }
+            Ok(Some(ObjectAddress::type_(oid)))
+        }
         ExtObjRef::Operator(op) => {
             Ok(lookup_oper_with_args(env, op, missing_ok)?.map(|o| ObjectAddress::new(ObjClass::Operator, o)))
         }

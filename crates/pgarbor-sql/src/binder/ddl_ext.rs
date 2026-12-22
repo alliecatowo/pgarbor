@@ -185,7 +185,7 @@ fn opclass_items(b: &mut Binder, items: &[OpClassItem]) -> Result<Vec<OpClassIte
     Ok(out)
 }
 
-/// ALTER EXTENSION ADD|DROP targets the binder resolves to an address: TYPE / DOMAIN (the type's
+/// ALTER EXTENSION ADD|DROP targets the binder resolves to an address: TYPE (the type's
 /// `pg_type` row), and relations, routines and schemas through the COMMENT ON lookups.
 fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarbor_catalog::model::ObjectAddress>> {
     if let ObjectRef::Type { ty, .. } = o {
@@ -198,6 +198,7 @@ fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarb
 
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
     Ok(Some(match o {
+        ObjectRef::Type { keyword, ty } if keyword == "DOMAIN" => ExtObjRef::Domain(tn(b, ty)?),
         ObjectRef::Operator(sig) => ExtObjRef::Operator(oper_ref(b, sig)?),
         ObjectRef::Aggregate(sig) => ExtObjRef::Aggregate(agg_ref(b, sig)?),
         ObjectRef::OpClass { name, method } => ExtObjRef::OpClass { name: qname(b, name)?, method: b.ident(method) },

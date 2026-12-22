@@ -190,3 +190,20 @@ fn set_database_tablespace_resolves_the_destination() {
     execute(&mut s, "SET ROLE member");
     assert_eq!(code(&mut s, "ALTER DATABASE template1 SET TABLESPACE nosuch"), "42501");
 }
+
+#[test]
+fn alter_extension_domain_rejects_other_types() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TYPE ct AS (a int)");
+    for (sql, written) in [
+        ("ALTER EXTENSION plpgsql ADD DOMAIN ct", "ct"),
+        ("ALTER EXTENSION plpgsql DROP DOMAIN ct", "ct"),
+        ("ALTER EXTENSION plpgsql ADD DOMAIN int", "pg_catalog.int4"),
+    ] {
+        let error = s.simple_query(sql).expect_err("not a domain");
+        assert_eq!(error.sqlstate.code(), "42809", "{sql}: {}", error.message);
+        assert_eq!(error.message, format!("\"{written}\" is not a domain"));
+    }
+    let error = s.simple_query("ALTER EXTENSION nosuch ADD DOMAIN ct").expect_err("no extension");
+    assert_eq!(error.message, "extension \"nosuch\" does not exist");
+}

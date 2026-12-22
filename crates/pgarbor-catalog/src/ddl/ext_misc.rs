@@ -720,12 +720,12 @@ impl<'a> CatalogTxn<'a> {
         if self.require_owner(&ext_addr).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
-            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
-        };
         let addr = match resolve_ext_object(&env, object, false)? {
             Some(a) => a,
             None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
+        };
+        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
+            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
         };
         match addr.class {
             ObjClass::Cast => {
