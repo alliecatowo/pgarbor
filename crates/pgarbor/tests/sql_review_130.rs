@@ -2,7 +2,8 @@
 //! REASSIGN OWNED.
 mod support;
 use pgarbor::{Database, Session};
-use support::{execute, session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
 
 fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
     let error = s.simple_query(sql).expect_err(sql);
@@ -20,7 +21,14 @@ fn composite_changes_see_nested_storage() {
     let uses = "cannot alter type \"inn\" because column \"t.o\" uses it";
     fails(&mut s, "ALTER TYPE inn ALTER ATTRIBUTE a TYPE text", "0A000", uses);
     execute(&mut s, "INSERT INTO t VALUES (ARRAY[row(row(1,'x'),9)::outt]::d[])");
-    fails(&mut s, "ALTER TYPE inn DROP ATTRIBUTE a", "0A000", uses);
+    // Stored rows do not block ADD or DROP ATTRIBUTE, and keep their surviving fields.
+    let text = |s: &mut Session| rows(s, "SELECT o::text FROM t");
+    execute(&mut s, "ALTER TYPE inn DROP ATTRIBUTE a");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"(x)\",9)"}"#)]]);
+    execute(&mut s, "ALTER TYPE inn ADD ATTRIBUTE c int");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"(x,)\",9)"}"#)]]);
+    execute(&mut s, "ALTER TYPE inn DROP ATTRIBUTE b");
+    assert_eq!(text(&mut s), [[Datum::text(r#"{"(\"()\",9)"}"#)]]);
 }
 
 #[test]
