@@ -206,12 +206,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
-            if alias.is_some() {
-                return Err(diag::unsupported_construct("alias on a parenthesized join", None));
-            }
+            let base = b.scope()?.namespace.len();
             let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
             for j in &table_with_joins.joins {
                 item = join::bind_join(b, item, j)?;
+            }
+            if let Some(alias) = alias {
+                join::apply_join_alias(b, base, alias)?;
             }
             Ok(item)
         }
