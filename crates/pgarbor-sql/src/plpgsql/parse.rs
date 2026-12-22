@@ -691,10 +691,14 @@ impl<'a> Parser<'a> {
 
     /// The syntax of `sql` after `prefix` (PG `check_sql_expr`).
     fn check_sql(&self, prefix: &str, sql: &PlSql) -> PResult<()> {
+        self.check_sql_in(prefix, sql, "")
+    }
+
+    fn check_sql_in(&self, prefix: &str, sql: &PlSql, suffix: &str) -> PResult<()> {
         if !self.check_syntax {
             return Ok(());
         }
-        let Err(mut e) = crate::parser::parse(&format!("{prefix}{}", sql.text)) else { return Ok(()) };
+        let Err(mut e) = crate::parser::parse(&format!("{prefix}{}{suffix}", sql.text)) else { return Ok(()) };
         // PostgreSQL has every statement; one PGArbor lacks is refused when it runs.
         if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED {
             return Ok(());
@@ -1232,7 +1236,9 @@ impl<'a> Parser<'a> {
             }
             if self.at_op("[") {
                 self.pos += 1;
-                let (e, term) = self.read_expr(&["]"], "]")?;
+                // An index, or the bounds of a slice.
+                let (e, term) = self.read_construct(&["]"], "]", false)?;
+                self.check_sql_in("SELECT v[", &e, "]")?;
                 end = term.end;
                 subscripts.push(e);
                 continue;
