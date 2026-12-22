@@ -44,7 +44,7 @@ use crate::record::BranchRecord;
 use pgarbor_common::{BranchId, DatabaseUuid, KvRead, PgError, Result, SqlState};
 use pgarbor_storage::error as storage_error;
 use pgarbor_storage::io::{parent_dir, sibling_path};
-use pgarbor_storage::{FileIo, OpenMode, Vfs};
+use pgarbor_storage::{OpenMode, Vfs};
 use std::path::{Component, Path, PathBuf};
 
 /// The `format` member value.

@@ -1105,7 +1105,6 @@ fn classify_alter_type(env: &CatalogEnv, ty: Oid, name: &str) -> Result<AlterTyp
             match &obj.def {
                 TypeDef::Enum { .. } => Ok(AlterTypeTarget::Enum),
                 TypeDef::Domain { .. } => Ok(AlterTypeTarget::Domain),
-                _ => Err(unsupported(&format!("ALTER TYPE on {name}"))),
             }
         }
         Some(UserTypeRef::RowType(rel)) => {
@@ -1259,7 +1258,6 @@ fn function_changes(
 
 /// Current catalog values of a sequence, copied out of the snapshot.
 struct SeqCur {
-    oid: Oid,
     name: String,
     owner: Oid,
     namespace: Oid,
@@ -1277,7 +1275,6 @@ struct SeqCur {
 fn seq_cur(env: &CatalogEnv, oid: Oid) -> Result<SeqCur> {
     let s = env.snapshot().sequence(oid).ok_or_else(|| errors::cache_lookup_failed("sequence", oid))?;
     Ok(SeqCur {
-        oid,
         name: s.name.clone(),
         owner: s.owner,
         namespace: s.namespace,

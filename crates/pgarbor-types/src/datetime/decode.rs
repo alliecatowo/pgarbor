@@ -901,7 +901,7 @@ fn decode_date_time_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
                 }
             }
             FieldKind::String | FieldKind::Special => {
-                let mut tm_ = 1u32; // DTK_M(RESERV)
+                let mut tm_: u32;
                 match classify(&ctx.config.time_zone, text)? {
                     Kw::Ignore => continue,
                     Kw::Reserv(r) => match r {

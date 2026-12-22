@@ -44,7 +44,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
@@ -55,7 +55,7 @@ use crate::index_method;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
-use crate::txn::{kv_scan_vec, ExecTxn, LatestRead};
+use crate::txn::{kv_scan_vec, LatestRead};
 
 /// A live row that conflicts with a proposed row (module docs, "ON CONFLICT probing").
 // CONTRACT

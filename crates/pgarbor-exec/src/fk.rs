@@ -56,7 +56,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod, StoredExpr};
-use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::cast::CastContext;

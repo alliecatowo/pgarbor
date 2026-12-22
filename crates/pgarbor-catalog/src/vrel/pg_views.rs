@@ -22,7 +22,6 @@ use crate::deparse;
 use crate::model::{RelKind, Relation};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_types::Datum;
 
 /// `*owner` column text: the role name, or PG's `unknown (OID=n)` (`pg_get_userbyid`).
 fn owner_name(snap: &CatalogSnapshot, oid: Oid) -> String {
@@ -237,6 +236,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTables, &PgViews, &PgMatvie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgarbor_types::Datum;
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::IoConfig;

@@ -24,7 +24,7 @@ use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
     CreateSource, DeleteOptions, DetachOptions, DetachReport, PurgeFilter, ResetOptions, ResetTarget,
 };
-use pgarbor_common::{BranchId, PgError, Result};
+use pgarbor_common::{BranchId, Result};
 use pgarbor_core::BranchAdminOptions;
 use pgarbor_storage::CompactOptions;
 

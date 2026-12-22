@@ -39,7 +39,7 @@ use pgarbor_sql::rewrite::SqlExprRewriter;
 use pgarbor_sql::{parse_expr_text, SourceMap};
 use pgarbor_types::{enum_type, Datum, TypeEnv, TypeId};
 
-use crate::context::{EngineServices, ExecContext};
+use crate::context::{ExecContext};
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::eval;
