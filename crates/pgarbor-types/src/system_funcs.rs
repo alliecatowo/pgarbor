@@ -1011,6 +1011,11 @@ mod tests {
         assert_eq!(r.expect("ok"), text("character varying(10)"));
         let r = with_ctx(&[], |c| format_type_sql(&[Datum::Null, Datum::Int4(14)], c));
         assert_eq!(r.expect("ok"), Datum::Null);
+        // NULL typmod leaves FORMAT_TYPE_TYPEMOD_GIVEN unset (bpchar prints as "character"); -1 sets it.
+        let r = with_ctx(&[], |c| format_type_sql(&[Datum::Oid(1042), Datum::Null], c));
+        assert_eq!(r.expect("ok"), text("character"));
+        let r = with_ctx(&[], |c| format_type_sql(&[Datum::Oid(1042), Datum::Int4(-1)], c));
+        assert_eq!(r.expect("ok"), text("bpchar"));
     }
 
     #[test]
