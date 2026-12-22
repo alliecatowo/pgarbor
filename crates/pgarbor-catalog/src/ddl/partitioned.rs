@@ -354,6 +354,7 @@ impl<'a> CatalogTxn<'a> {
             self.update_constraint(oid, |k| {
                 k.inh_count = 0;
                 k.is_local = true;
+                k.parent = 0;
                 Ok(())
             })?;
         }
