@@ -6,6 +6,7 @@
 //!
 //! Productions (PostgreSQL 18 `src/backend/parser/gram.y`):
 //! * `LISTEN ColId`, `UNLISTEN {ColId | '*'}`, `NOTIFY ColId notify_payload`;
+//! * `DEALLOCATE [PREPARE] {ColId | ALL}`;
 //! * `EXECUTE name execute_param_clause` with `name: ColId` and `'(' expr_list ')'` (non-empty);
 //! * `RESET var_name` with `var_name: ColId | var_name '.' ColId`;
 //! * `ALTER SCHEMA name {RENAME TO | OWNER TO}`.
@@ -147,6 +148,13 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     match word(0).as_str() {
         "LISTEN" | "NOTIFY" => {
             colid(&sig, 1, src)?;
+        }
+        "DEALLOCATE" => {
+            // gram.y `DEALLOCATE [PREPARE] {ColId | ALL}`: the optional PREPARE is skipped only when a name follows.
+            let start = if word(1) == "PREPARE" && sig.len() > 2 { 2 } else { 1 };
+            if word(start) != "ALL" {
+                colid(&sig, start, src)?;
+            }
         }
         "UNLISTEN" => {
             if !matches!(sig.get(1).map(|t| &t.token), Some(Token::Mul)) {

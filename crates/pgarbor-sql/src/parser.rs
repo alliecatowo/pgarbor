@@ -273,6 +273,7 @@ fn stage_statement(
         let toks = rewrite_like_clauses(toks);
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
+        let toks = deallocate_prepare_name(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
         let toks = function_cost_attrs(toks);
@@ -1212,6 +1213,20 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
 /// plain string token with the same value: the text of `COMMENT ON .. IS`, every constant of
 /// `CREATE TYPE` / `ALTER TYPE` (enum labels, as node-pg-migrate writes them) and of `SET`.
 /// Statements with function bodies are left alone.
+/// gram.y `DEALLOCATE PREPARE` with no name after it: bison takes the word PREPARE as the `ColId`, so the
+/// statement deallocates a statement named "prepare". sqlparser needs a name after PREPARE, so that one
+/// token gets its quoted spelling (same name, same lookup).
+fn deallocate_prepare_name(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
+    if sig.len() == 2 && word(0) == "DEALLOCATE" && word(1) == "PREPARE" {
+        let mut toks = toks;
+        toks[sig[1]].token = Token::Word(Word { value: "prepare".to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword });
+        return toks;
+    }
+    toks
+}
+
 fn utility_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
