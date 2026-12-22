@@ -66,23 +66,86 @@ pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -
     b.plain_view == Some(rel.oid) || has_instead_rule(rel, kind)
 }
 
-/// Called before a `kind` statement on `view` is retargeted at its base table. A conditional
-/// INSTEAD rule makes the view not updatable; `DO ALSO` rules are remembered for [`rewrite_also`].
-pub(super) fn check_auto_update(b: &mut Binder, view: &Relation, info: &ViewInfo, kind: DmlKind) -> Result<()> {
-    // The views underneath are skipped by the retargeting, so their rules cannot fire.
+/// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
+/// makes a view not updatable; when other rules have to fire on the way, the views are remembered for
+/// [`bind_levels`].
+pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) -> Result<()> {
     let env = b.env;
-    let ruled = |oid: Oid| env.snapshot().relation(oid).is_some_and(|r| !firing(r, kind).is_empty());
-    if info.levels.iter().skip(1).any(|l| ruled(l.view_oid)) {
-        return Err(unsupported("rules on a view underneath an automatically updatable view"));
+    let mut ruled = false;
+    for level in &info.levels {
+        let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind)).unwrap_or_default();
+        if rules.iter().any(|r| r.instead) {
+            return Err(super::view_dml::conditional_rule_error(kind, &level.view_name));
+        }
+        ruled |= rules.iter().any(|r| !r.actions.is_empty());
     }
-    let rules = firing(view, kind);
-    if rules.iter().any(|r| r.instead) {
-        return Err(super::view_dml::conditional_rule_error(kind, &view.name));
-    }
-    if !rules.is_empty() {
-        b.also_view = Some(view.oid);
+    let stops_at_view = info.base.and_then(|o| env.snapshot().relation(o)).is_some_and(|r| r.kind == RelKind::View);
+    if ruled || stops_at_view {
+        b.ruled_views = info.levels.iter().map(|l| l.view_oid).collect();
     }
     Ok(())
+}
+
+/// A data-modifying statement bound once for every relation it is directed at in turn. PG retargets a
+/// statement on an updatable view one view at a time and applies the rules of each relation it reaches.
+pub struct Levels {
+    /// The statement against the relation it names.
+    pub stmt: BoundStatement,
+    /// The same statement against each relation underneath, ending with the one that is modified. Empty
+    /// when no view on the way has rules to apply.
+    updated: Vec<BoundStatement>,
+}
+
+impl Levels {
+    fn single(stmt: BoundStatement) -> Levels {
+        Levels { stmt, updated: Vec::new() }
+    }
+
+    /// The rules that fire for the statement, in the order their queries run.
+    fn rules(&self, b: &Binder) -> Vec<Rule> {
+        let targets: Vec<(Oid, DmlKind)> =
+            std::iter::once(&self.stmt).chain(&self.updated).filter_map(|s| target_of(s).map(|(t, k)| (t.oid, k))).collect();
+        rules_of(b, targets)
+    }
+}
+
+/// The rules on `targets` (outermost relation first) in the order their queries run: an INSERT runs before
+/// the actions its rules add, UPDATE and DELETE after them.
+fn rules_of(b: &Binder, mut targets: Vec<(Oid, DmlKind)>) -> Vec<Rule> {
+    if targets.first().is_some_and(|(_, k)| *k == DmlKind::Insert) {
+        targets.reverse();
+    }
+    targets
+        .into_iter()
+        .filter_map(|(oid, kind)| b.env.snapshot().relation(oid).map(|r| firing(r, kind)))
+        .flatten()
+        .collect()
+}
+
+/// Bind a statement with `bind`, and again for every view it passes through when rules fire on the way:
+/// they see the rows of their own view, not those of the base table.
+pub(super) fn bind_levels<'a>(
+    b: &mut Binder<'a>,
+    mut bind: impl FnMut(&mut Binder<'a>) -> Result<BoundStatement>,
+) -> Result<Levels> {
+    let last = bind(b)?;
+    let views = std::mem::take(&mut b.ruled_views);
+    if views.is_empty() || !is_dml(&last) {
+        return Ok(Levels::single(last));
+    }
+    let notices = b.notices.len();
+    let mut bound = Vec::with_capacity(views.len());
+    for view in views {
+        let outer = b.plain_view.replace(view);
+        let stmt = bind(b);
+        b.plain_view = outer;
+        b.ruled_views.clear();
+        bound.push(stmt?);
+    }
+    b.notices.truncate(notices);
+    bound.push(last);
+    let stmt = bound.remove(0);
+    Ok(Levels { stmt, updated: bound })
 }
 
 fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
@@ -94,18 +157,22 @@ fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
     }
 }
 
-pub(super) fn is_dml(stmt: &BoundStatement) -> bool {
+fn is_dml(stmt: &BoundStatement) -> bool {
     target_of(stmt).is_some()
 }
 
 /// Reject a data-modifying statement that rules would rewrite where rewriting is not available.
 pub fn check_nested(b: &mut Binder, stmt: &BoundStatement, in_with: bool) -> Result<()> {
-    let also_view = b.also_view.take();
+    let views = std::mem::take(&mut b.ruled_views);
+    if let BoundStatement::Merge(m) = stmt {
+        return reject_merge(b, m.target.oid);
+    }
     let Some((target, kind)) = target_of(stmt) else { return Ok(()) };
-    // A retargeted view statement is subject to the view's rules, not only the base table's.
-    let Some(rel) = b.env.snapshot().relation(also_view.unwrap_or(target.oid)) else { return Ok(()) };
-    check_on_conflict(&stmt, rel)?;
-    let rules = firing(rel, kind);
+    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(()) };
+    check_on_conflict(stmt, rel)?;
+    // A retargeted view statement is subject to the rules of the views too, not only the base table's.
+    let mut rules = rules_of(b, views.into_iter().chain([target.oid]).map(|oid| (oid, kind)).collect());
+    rules.retain(|r| r.instead || !r.actions.is_empty());
     if rules.is_empty() {
         return Ok(());
     }
@@ -126,16 +193,18 @@ pub fn check_nested(b: &mut Binder, stmt: &BoundStatement, in_with: bool) -> Res
 }
 
 /// Rewrite a top-level statement; statements no rule applies to are returned unchanged.
-pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
-    if let BoundStatement::Merge(m) = &stmt {
-        reject_merge(b, m)?;
-        return Ok(stmt);
+pub fn rewrite(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
+    if let BoundStatement::Merge(m) = &levels.stmt {
+        reject_merge(b, m.target.oid)?;
+        return Ok(levels.stmt);
     }
-    let Some((target, kind)) = target_of(&stmt) else { return Ok(stmt) };
-    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(stmt) };
-    check_on_conflict(&stmt, rel)?;
-    if firing(rel, kind).is_empty() {
-        return Ok(stmt);
+    let Some((target, kind)) = target_of(&levels.stmt) else { return Ok(levels.stmt) };
+    if levels.updated.is_empty() {
+        let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(levels.stmt) };
+        check_on_conflict(&levels.stmt, rel)?;
+        if firing(rel, kind).is_empty() {
+            return Ok(levels.stmt);
+        }
     }
     let default_tag = match kind {
         DmlKind::Update => "UPDATE 0",
@@ -144,37 +213,15 @@ pub fn rewrite(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
     };
     let mut stack = Vec::new();
     let mut requires = Vec::new();
-    let (queries, tag_query) = rewrite_one(b, stmt, None, &mut stack, &mut requires)?;
+    let (queries, tag_query) = rewrite_one(b, levels, &mut stack, &mut requires)?;
     Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag, requires })))
 }
 
-/// Rewrite a view statement that has `DO ALSO` rules: `viewed` is the statement bound against the view
-/// and `updated` the same statement retargeted at the base table.
-pub fn rewrite_also(b: &mut Binder, viewed: BoundStatement, updated: BoundStatement) -> Result<BoundStatement> {
-    let default_tag = match target_of(&updated) {
-        Some((_, DmlKind::Update)) => "UPDATE 0",
-        Some((_, DmlKind::Delete)) => "DELETE 0",
-        _ => "INSERT 0 0",
-    };
-    let mut stack = Vec::new();
-    let mut requires = Vec::new();
-    let (queries, tag_query) = rewrite_one(b, viewed, Some(updated), &mut stack, &mut requires)?;
-    Ok(BoundStatement::Rewritten(Box::new(BoundRewritten { queries, tag_query, default_tag, requires })))
-}
-
-/// PG refuses a MERGE action whose kind a rule applies to.
-pub(super) fn reject_merge(b: &Binder, merge: &BoundMerge) -> Result<()> {
-    let Some(rel) = b.env.snapshot().relation(merge.target.oid) else { return Ok(()) };
-    let ruled = merge.whens.iter().any(|w| {
-        let kind = match w.action {
-            MergeActionKind::Update { .. } => DmlKind::Update,
-            MergeActionKind::Delete => DmlKind::Delete,
-            MergeActionKind::Insert { .. } => DmlKind::Insert,
-            MergeActionKind::DoNothing => return false,
-        };
-        !firing(rel, kind).is_empty()
-    });
-    if ruled {
+/// PG refuses a MERGE into a relation that has any rule besides a view's own SELECT rule, whatever the
+/// actions of the MERGE are.
+pub(super) fn reject_merge(b: &Binder, target: Oid) -> Result<()> {
+    let Some(rel) = b.env.snapshot().relation(target) else { return Ok(()) };
+    if [DmlKind::Insert, DmlKind::Update, DmlKind::Delete].iter().any(|kind| !firing(rel, *kind).is_empty()) {
         return Err(feature(format!("cannot execute MERGE on relation \"{}\"", rel.name))
             .with_detail("MERGE is not supported for relations with rules."));
     }
@@ -185,12 +232,13 @@ type Queries = (Vec<BoundStatement>, Option<usize>);
 
 /// Rewrite the DML of `COPY (query) TO`. COPY runs exactly one query (PG `BeginCopyTo`), so rules that
 /// leave none, add to it or depend on a condition are rejected.
-pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
-    let rules = target_of(&stmt)
-        .and_then(|(target, kind)| b.env.snapshot().relation(target.oid).map(|rel| firing(rel, kind)))
-        .unwrap_or_default();
-    let BoundStatement::Rewritten(rewritten) = rewrite(b, stmt.clone())? else { return Ok(stmt) };
-    let mut queries = rewritten.queries;
+pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
+    let mut rules = levels.rules(b);
+    rules.retain(|r| !r.actions.is_empty());
+    let mut queries = match rewrite(b, levels)? {
+        BoundStatement::Rewritten(rewritten) => rewritten.queries,
+        stmt => return Ok(stmt),
+    };
     match (queries.pop(), queries.is_empty()) {
         (Some(query), true) => Ok(query),
         (None, _) => Err(feature("DO INSTEAD NOTHING rules are not supported for COPY")),
@@ -235,11 +283,24 @@ fn privileges_of(stmt: &BoundStatement) -> Result<Vec<RulePrivilege>> {
         }
         BoundStatement::Update(u) => {
             let assigned = u.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
-            vec![need(acl_mode::UPDATE, assigned)]
+            let mut needs = vec![need(acl_mode::UPDATE, assigned)];
+            needs.extend(view_read(target, &u.range_table, u.target_rt).map(|cols| need(acl_mode::SELECT, cols)));
+            needs
         }
-        BoundStatement::Delete(_) => vec![need(acl_mode::DELETE, Vec::new())],
+        BoundStatement::Delete(d) => {
+            let mut needs = vec![need(acl_mode::DELETE, Vec::new())];
+            needs.extend(view_read(target, &d.range_table, d.target_rt).map(|cols| need(acl_mode::SELECT, cols)));
+            needs
+        }
         _ => Vec::new(),
     })
+}
+
+/// The columns an UPDATE or DELETE reads from a target that is a view. Reading a table is checked by the
+/// scan; a view is expanded, so nothing else checks it.
+fn view_read(target: &TargetTable, range_table: &[RangeEntry], target_rt: u32) -> Option<Vec<i16>> {
+    let access = (target_rt as usize).checked_sub(1).and_then(|i| range_table.get(i)).map(|e| &e.access)?;
+    (target.kind == RelKind::View && access.select).then(|| access.select_cols.clone())
 }
 
 /// ON CONFLICT cannot be combined with an `INSERT` rule that produces a statement, nor with any `UPDATE`
@@ -254,38 +315,55 @@ fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
     Ok(())
 }
 
-/// `updated` is set when `stmt` targets an automatically updatable view: it replaces `stmt` in the result
-/// and is rewritten in turn by the base table's rules.
+/// The WITH list of a data-modifying statement.
+fn has_with(stmt: &BoundStatement) -> bool {
+    match stmt {
+        BoundStatement::Insert(i) => !i.ctes.is_empty(),
+        BoundStatement::Update(u) => !u.ctes.is_empty(),
+        BoundStatement::Delete(d) => !d.ctes.is_empty(),
+        _ => false,
+    }
+}
+
+/// Apply the rules of the relation `levels.stmt` names. The statement against the next relation, if any,
+/// replaces it in the result and is rewritten in turn (PG `rewriteTargetView` inside `RewriteQuery`).
 fn rewrite_one(
     b: &mut Binder,
-    stmt: BoundStatement,
-    updated: Option<BoundStatement>,
+    levels: Levels,
     stack: &mut Vec<(Oid, DmlKind)>,
     requires: &mut Vec<RulePrivilege>,
 ) -> Result<Queries> {
+    let Levels { stmt, mut updated } = levels;
+    let updated = (!updated.is_empty()).then(|| Levels { stmt: updated.remove(0), updated });
     let Some((target, kind)) = target_of(&stmt) else { return Ok((vec![stmt], None)) };
     let env = b.env;
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
-    check_on_conflict(&stmt, rel)?;
+    // The privileges of the statement as written are checked before those of what replaces it.
+    let requires_at = requires.len();
     let rules = firing(rel, kind);
-    if rules.is_empty() {
-        return Ok((vec![stmt], Some(0)));
-    }
+    let updated = match updated {
+        // The relation underneath decides about ON CONFLICT.
+        Some(next) if rules.is_empty() => {
+            let result = rewrite_one(b, next, stack, requires)?;
+            if !result.0.is_empty() {
+                requires.splice(requires_at..requires_at, privileges_of(&stmt)?);
+            }
+            return Ok(result);
+        }
+        Some(next) => Some(next),
+        None => {
+            check_on_conflict(&stmt, rel)?;
+            if rules.is_empty() {
+                return Ok((vec![stmt], Some(0)));
+            }
+            None
+        }
+    };
     if stack.contains(&(rel.oid, kind)) {
         return Err(PgError::new(
             SqlState::INVALID_OBJECT_DEFINITION,
             format!("infinite recursion detected in rules for relation \"{}\"", rel.name),
         ));
-    }
-    match &stmt {
-        BoundStatement::Insert(i) => {
-            if !i.ctes.is_empty() {
-                return Err(unsupported("WITH on a statement that rules rewrite"));
-            }
-        }
-        BoundStatement::Update(u) if !u.ctes.is_empty() => return Err(unsupported("WITH on a statement that rules rewrite")),
-        BoundStatement::Delete(d) if !d.ctes.is_empty() => return Err(unsupported("WITH on a statement that rules rewrite")),
-        _ => {}
     }
 
     // The rule text is fully qualified, so it binds under an empty search path. The stored text it
@@ -306,9 +384,9 @@ fn rewrite_one(
     let source = Source::of(b, &stmt, rel)?;
     let unconditional = rules.iter().any(|r| r.instead && r.qual.is_none());
     let mut conditions: Vec<BoundExpr> = Vec::new();
-    let mut products: Vec<BoundStatement> = Vec::new();
-    // (index in `products`, the action's RETURNING list) of the rule that answers RETURNING.
-    let mut returned: Option<(usize, Vec<TargetEntry>)> = None;
+    let mut products: Vec<Levels> = Vec::new();
+    // (index in `products`, the RETURNING list of each of its levels) of the rule that answers RETURNING.
+    let mut returned: Option<(usize, Vec<Vec<TargetEntry>>)> = None;
     let mut instead_of_kind: Option<usize> = None;
     for rule in &rules {
         let qual = match &rule.exec_qual {
@@ -320,22 +398,24 @@ fn rewrite_one(
             None => None,
         };
         for text in &rule.exec_actions {
-            let mut action = bind_action(&ctx, rel, text).map_err(without_position)?.bound;
-            walk_stmt(&mut action, 0, &mut |e, depth| Ok(mark(e, depth + 1)))?;
-            attach(&mut action, &source, qual.as_ref())?;
-            let provides = match &mut action {
-                BoundStatement::Insert(i) => std::mem::take(&mut i.returning),
-                BoundStatement::Update(u) => std::mem::take(&mut u.returning),
-                BoundStatement::Delete(d) => std::mem::take(&mut d.returning),
-                _ => Vec::new(),
-            };
-            if !provides.is_empty() && rule.instead && rule.qual.is_none() && has_returning(&stmt) {
+            let mut action = bind_action(&ctx, rel, text, false).map_err(without_position)?.bound;
+            let mut provides = Vec::with_capacity(action.updated.len() + 1);
+            for level in std::iter::once(&mut action.stmt).chain(&mut action.updated) {
+                walk_stmt(level, 0, &mut |e, depth| Ok(mark(e, depth + 1)))?;
+                attach(level, &source, qual.as_ref())?;
+                provides.push(match returning_mut(level) {
+                    Some(list) => std::mem::take(list),
+                    None => Vec::new(),
+                });
+            }
+            let answers = provides.first().is_some_and(|list| !list.is_empty());
+            if answers && rule.instead && rule.qual.is_none() && has_returning(&stmt) {
                 if returned.is_some() {
                     return Err(feature("cannot have RETURNING lists in multiple rules"));
                 }
                 returned = Some((products.len(), provides));
             }
-            if rule.instead && target_of(&action).is_some_and(|(_, k)| k == kind) {
+            if rule.instead && target_of(&action.stmt).is_some_and(|(_, k)| k == kind) {
                 instead_of_kind = Some(products.len());
             }
             products.push(action);
@@ -360,12 +440,10 @@ fn rewrite_one(
 
     // Substitute the rule's RETURNING expressions into the statement's list.
     if let Some((i, provided)) = returned.take() {
-        let list = substitute_returning(&stmt, &provided)?;
-        match products.get_mut(i) {
-            Some(BoundStatement::Insert(x)) => x.returning = list,
-            Some(BoundStatement::Update(x)) => x.returning = list,
-            Some(BoundStatement::Delete(x)) => x.returning = list,
-            _ => return Err(unsupported("RETURNING through this rule action")),
+        let action = products.get_mut(i).ok_or_else(|| PgError::internal("rule action missing"))?;
+        for (level, provided) in std::iter::once(&mut action.stmt).chain(&mut action.updated).zip(&provided) {
+            let list = substitute_returning(&stmt, provided)?;
+            *returning_mut(level).ok_or_else(|| unsupported("RETURNING through this rule action"))? = list;
         }
         instead_of_kind = Some(i);
     }
@@ -373,25 +451,41 @@ fn rewrite_one(
     // Rewrite the actions in turn.
     // The updated statement runs before the actions of an INSERT and after those of UPDATE and DELETE.
     let keeps_original = updated.is_none();
+    let mut updated_at = None;
     if let Some(updated) = updated {
         let at = if kind == DmlKind::Insert { 0 } else { products.len() };
         products.insert(at, updated);
         instead_of_kind = Some(at);
+        updated_at = Some(at);
     }
     stack.push((rel.oid, kind));
     let mut rewritten: Vec<BoundStatement> = Vec::new();
     let mut tag_query: Option<usize> = None;
+    let mut added = 0;
     for (i, product) in products.into_iter().enumerate() {
-        let (queries, inner) = rewrite_one(b, product, None, stack, requires)?;
+        let (queries, inner) = rewrite_one(b, product, stack, requires)?;
         if instead_of_kind == Some(i) {
             tag_query = inner.map(|n| rewritten.len() + n);
+        }
+        if updated_at != Some(i) {
+            added += queries.len();
         }
         rewritten.extend(queries);
     }
     stack.pop();
     // A statement replaced by nothing at all is not checked.
     if !rewritten.is_empty() || !unconditional {
-        requires.extend(needs);
+        requires.splice(requires_at..requires_at, needs);
+    }
+    if has_with(&stmt) {
+        // Every query would need the WITH list, which must run only once.
+        let kept = usize::from(keeps_original && !unconditional);
+        if rewritten.len() + kept > 1 {
+            return Err(feature("WITH cannot be used in a query that is rewritten by rules into multiple queries"));
+        }
+        if added > 0 || (kept > 0 && !conditions.is_empty()) {
+            return Err(unsupported("WITH on a statement that rules rewrite"));
+        }
     }
 
     if unconditional || !keeps_original {
@@ -419,6 +513,15 @@ fn has_returning(stmt: &BoundStatement) -> bool {
         BoundStatement::Update(u) => !u.returning.is_empty(),
         BoundStatement::Delete(d) => !d.returning.is_empty(),
         _ => false,
+    }
+}
+
+fn returning_mut(stmt: &mut BoundStatement) -> Option<&mut Vec<TargetEntry>> {
+    match stmt {
+        BoundStatement::Insert(i) => Some(&mut i.returning),
+        BoundStatement::Update(u) => Some(&mut u.returning),
+        BoundStatement::Delete(d) => Some(&mut d.returning),
+        _ => None,
     }
 }
 
