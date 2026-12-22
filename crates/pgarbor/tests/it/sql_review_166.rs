@@ -718,3 +718,46 @@ fn xml_labels_are_not_inferred_from_sql_value_functions() {
     assert_eq!(rows(&mut s,"SELECT XMLFOREST(\"current_schema\")::text, XMLFOREST(t.current_catalog)::text FROM (SELECT 1 AS \"current_schema\", 2 AS current_catalog) t"),
         vec![vec![Datum::Text("<current_schema>1</current_schema>".into()),Datum::Text("<current_catalog>2</current_catalog>".into())]]);
 }
+
+#[test]
+fn xmltable_views_deparse_as_postgresql_does_and_reload() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE d(id int, x xml, \"Path\" text)");
+    execute(&mut s,"INSERT INTO d VALUES (1, '<x:r xmlns:x=\"http://x\"/>', '')");
+    let text=|s: &mut Session, sql: &str| match &rows(s,sql)[0][0] { Datum::Text(v) => v.clone(), v => panic!("expected text: {v:?}") };
+    let views=[
+        ("SELECT * FROM XMLTABLE('/r/a' PASSING XML '<r><a>1</a></r>' COLUMNS i FOR ORDINALITY, \"A b\" int PATH '.' DEFAULT 1+1 NOT NULL, c text)",
+         "XMLTABLE(('/r/a'::text) PASSING ('<r><a>1</a></r>'::xml) COLUMNS i FOR ORDINALITY, \"A b\" integer DEFAULT ((1 + 1)) PATH ('.'::text) NOT NULL, c text);"),
+        ("SELECT t.* FROM d, XMLTABLE(XMLNAMESPACES('http://x' AS x, 'u' AS \"Y y\"), ('/x:r' || d.\"Path\") PASSING BY REF d.x BY REF COLUMNS a int, \"from\" text PATH 'b' NULL) AS t",
+         "LATERAL XMLTABLE(XMLNAMESPACES ('http://x'::text AS x, 'u'::text AS \"Y y\"), (('/x:r'::text || d.\"Path\")) PASSING (d.x) COLUMNS a integer, \"from\" text PATH ('b'::text)) t;"),
+        ("SELECT * FROM XMLTABLE(('/r') PASSING XML '<r/>' COLUMNS a numeric(10,2) PATH 'a'::text DEFAULT '0')",
+         "   FROM XMLTABLE(('/r'::text) PASSING ('<r/>'::xml) COLUMNS a numeric(10,2) DEFAULT ('0'::numeric(10,2)) PATH ('a'::text));"),
+        ("SELECT * FROM d CROSS JOIN LATERAL XMLTABLE('/r' PASSING x COLUMNS a int) AS t",
+         "CROSS JOIN LATERAL XMLTABLE(('/r'::text) PASSING (d.x) COLUMNS a integer) t);"),
+        // Implicit casts show, and a value already of the column's type keeps its typmod.
+        ("SELECT q.* FROM (VALUES ('a'::varchar)) v(p), XMLTABLE(XMLNAMESPACES(v.p AS n), v.p PASSING XML '<r/>' COLUMNS a int PATH v.p, b numeric(10,2) DEFAULT 5, c varchar(5) DEFAULT 'ab', e numeric(10,2) DEFAULT 1.239, h text DEFAULT 'x'::varchar) q",
+         "XMLTABLE(XMLNAMESPACES ((v.p)::text AS n), ((v.p)::text) PASSING ('<r/>'::xml) COLUMNS a integer PATH ((v.p)::text), b numeric(10,2) DEFAULT ((5)::numeric(10,2)), c character varying(5) DEFAULT ('ab'::character varying(5)), e numeric(10,2) DEFAULT (1.239), h text DEFAULT (('x'::character varying)::text)) q;"),
+        // PostgreSQL omits a column alias list here, and its text then names a missing column. The
+        // list is kept so that the definition reloads, as for JSON_TABLE.
+        ("SELECT * FROM XMLTABLE('/r' PASSING XML '<r/>' COLUMNS a int) AS q(z)",
+         "XMLTABLE(('/r'::text) PASSING ('<r/>'::xml) COLUMNS a integer) q(z);"),
+    ];
+    for (n,(query,expected)) in views.iter().enumerate() {
+        execute(&mut s,&format!("CREATE VIEW v{n} AS {query}"));
+        let definition=text(&mut s,&format!("SELECT pg_get_viewdef('v{n}')"));
+        assert!(definition.ends_with(expected),"{definition}");
+        execute(&mut s,&format!("CREATE VIEW restored{n} AS {definition}"));
+        assert_eq!(text(&mut s,&format!("SELECT pg_get_viewdef('restored{n}')")),definition);
+        assert_eq!(rows(&mut s,&format!("SELECT * FROM restored{n}")),rows(&mut s,&format!("SELECT * FROM v{n}")));
+    }
+    execute(&mut s,"ALTER TABLE d RENAME COLUMN x TO doc");
+    assert!(text(&mut s,"SELECT pg_get_viewdef('v1')").contains("PASSING (d.doc)"));
+    assert_eq!(rows(&mut s,"SELECT * FROM v1").len(),1);
+}
+
+#[test]
+fn xmltable_default_of_the_column_type_keeps_its_value() {
+    let (_db,mut s)=setup();
+    let got=rows(&mut s,"SELECT a::text, b::text, c::text FROM XMLTABLE('/r' PASSING XML '<r/>' COLUMNS a numeric(10,2) DEFAULT 1.239, b numeric(10,2) DEFAULT '1.239', c varchar(2) DEFAULT 'abc'::varchar)");
+    assert_eq!(got,vec![vec![Datum::Text("1.239".into()),Datum::Text("1.24".into()),Datum::Text("abc".into())]]);
+}

@@ -316,6 +316,15 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
 
 // ------------------------------------------------------------------ expressions
 
+/// `e`, with its own cast printed even if implicit (PG `get_rule_expr` with `showimplicit`).
+pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    match &e.kind {
+        ExprKind::Cast(c) => coercion(ctx, &c.arg, e.ty, out),
+        ExprKind::CoerceToDomain(c) => coercion(ctx, &c.arg, e.ty, out),
+        _ => expr(ctx, e, out),
+    }
+}
+
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
