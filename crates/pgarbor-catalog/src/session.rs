@@ -16,6 +16,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;
 
 use crate::env::CatalogEnv;
+use crate::model::relation::Rule;
 
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT
@@ -214,6 +215,12 @@ pub trait SessionInfo {
     fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
         let _ = (env, rel, wrap_column);
         Err(PgError::unimplemented("SQL-43", "pretty-printed view definitions in this session"))
+    }
+    /// The user rule `rule` of `table` with its texts printed pretty, for `pg_get_ruledef(oid, true)`.
+    /// Like [`Self::pretty_viewdef`] it takes the binder.
+    fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+        let _ = (env, table, rule);
+        Err(PgError::unimplemented("SQL-43", "pretty-printed rule definitions in this session"))
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {

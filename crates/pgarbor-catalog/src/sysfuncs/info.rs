@@ -106,7 +106,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_viewdef" => viewdef_call(ctx, args),
         "pg_get_ruledef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
-            Ok(opt_text(ruledef(env, oid, pretty_arg(args, 1))?))
+            Ok(opt_text(ruledef(ctx, oid, pretty_arg(args, 1))?))
         }
         // NULL for an unknown trigger OID (PG `pg_get_triggerdef_worker` with missing_ok).
         "pg_get_triggerdef" => {
@@ -499,11 +499,16 @@ fn viewdef_checked(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<St
 }
 
 /// `pg_get_ruledef` for the `_RETURN` rule of a view (rule OID = view OID).
-fn ruledef(env: &CatalogEnv, rule: Oid, pretty: bool) -> Result<Option<String>> {
+fn ruledef(ctx: &CatalogCallCtx, rule: Oid, pretty: bool) -> Result<Option<String>> {
+    let env = ctx.env;
     let snap = env.snapshot();
     let Some(r) = snap.relation(rule) else {
         let user = snap.user_relations().into_iter().find_map(|r| r.rules.iter().find(|x| x.oid == rule).map(|x| (r, x)));
         return match user {
+            Some((rel, x)) if pretty => {
+                let x = ctx.session.pretty_rule(env, rel.oid, x)?;
+                crate::vrel::pg_policy::rule_definition(env, rel, &x, pretty).map(Some)
+            }
             Some((rel, x)) => crate::vrel::pg_policy::rule_definition(env, rel, x, pretty).map(Some),
             None => Ok(None),
         };

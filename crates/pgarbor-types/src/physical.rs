@@ -259,6 +259,8 @@ struct MeasuredAttr {
     shape: Shape,
     size: usize,
     packed: bool,
+    /// Size of the value moved out of line, without a header (`VARATT_EXTERNAL_GET_EXTSIZE`).
+    external: Option<usize>,
 }
 
 impl MeasuredAttr {
@@ -267,6 +269,7 @@ impl MeasuredAttr {
         /// `TOAST_MAX_CHUNK_SIZE`.
         const CHUNK: usize = 1996;
         let chunks = self.size.saturating_sub(VARHDRSZ).div_ceil(CHUNK);
+        self.external = Some(self.size.saturating_sub(VARHDRSZ));
         self.size = TOAST_POINTER;
         self.packed = true;
         chunks as u64
@@ -292,7 +295,7 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
             // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
             shape.storage = storage.unwrap_or(shape.storage);
-            Ok(Some(MeasuredAttr { shape, size, packed }))
+            Ok(Some(MeasuredAttr { shape, size, packed, external: None }))
         }
     }).collect()
 }
@@ -481,14 +484,29 @@ pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) ->
 
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
 fn toast(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<(usize, u64)> {
-    let mut chunks = 0;
     let mut attrs = measure(env, columns, row)?;
+    let chunks = toast_attrs(&mut attrs, row);
+    Ok((header_size(row) + data_size(&attrs), chunks))
+}
+
+/// `pg_column_size` of a stored column: what the value takes once TOAST has compressed it or moved it
+/// out of line. Judged as the only column of its row, since the caller has no other.
+pub fn stored_column_size(env: &dyn TypeEnv, column: StoredColumn, value: &Datum) -> Result<usize> {
+    let row = std::slice::from_ref(value);
+    let mut attrs = measure(env, &[column], row)?;
+    toast_attrs(&mut attrs, row);
+    Ok(attrs.first().copied().flatten().map_or(0, |a| a.external.unwrap_or(a.size)))
+}
+
+/// `heap_toast_insert_or_update` over measured attributes; returns the TOAST chunks written.
+fn toast_attrs(attrs: &mut [Option<MeasuredAttr>], row: &[Datum]) -> u64 {
+    let mut chunks = 0;
     let header = header_size(row);
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression
         // is tried only after EXTENDED/EXTERNAL storage has done what it can.
-        chunks += compress_attrs(&mut attrs, row, header, main);
-        while header + data_size(&attrs) > target {
+        chunks += compress_attrs(attrs, row, header, main);
+        while header + data_size(attrs) > target {
             let widest = attrs
                 .iter_mut()
                 .flatten()
@@ -505,7 +523,7 @@ fn toast(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[D
             }
         }
     }
-    Ok((header + data_size(&attrs), chunks))
+    chunks
 }
 
 /// Assigns heap positions to rows inserted one after the other (`RelationPutHeapTuple` with the free

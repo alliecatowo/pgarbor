@@ -509,10 +509,13 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::Reset(_)
         | S::Show(None)
         | S::Execute(_)
-        | S::Deallocate(_)
         | S::Discard(_)
         | S::Listen(_)
         | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        S::Deallocate(name) => {
+            cx.se.services.deallocate_statement(name.as_deref())?;
+            Ok(Some(SpiResult { tag: stmt.tag(), ..SpiResult::default() }))
+        }
         S::Prepare(p) => {
             cx.se.services.prepare_statement((**p).clone())?;
             Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))

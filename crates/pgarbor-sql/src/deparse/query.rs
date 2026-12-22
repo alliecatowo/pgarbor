@@ -1723,12 +1723,13 @@ pub fn deparse_rule_action(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
     rule_rows: &[String],
+    opts: DeparseOptions,
 ) -> Result<String> {
     let outer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
         qualify: true,
     };
-    let mut p = Printer::new(env, DeparseOptions::default(), true);
+    let mut p = Printer::new(env, opts, true);
     match stmt {
         BoundStatement::Query(q) => p.query_def(q, Some(&outer), &[], true, None, true)?,
         _ => p.statement(stmt, Some(&outer), &["old".to_string(), "new".to_string()])?,
@@ -2461,7 +2462,7 @@ mod tests {
                 sql_extract: false,
                 sql_normalize: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: None,
             })),
             TypeId::TEXT,
         );

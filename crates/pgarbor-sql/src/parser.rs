@@ -3597,6 +3597,49 @@ fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// `t.* IS DISTINCT FROM u.*`, `t.*::text`: a whole-row star that is an operand is the composite value
+/// (PG `columnref`, which only expands a star that is a whole target item). sqlparser ends a select item
+/// at the `*`, so the reference is parenthesized when an operator follows it.
+fn parenthesize_operand_star(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let is_operator = |j: usize| {
+        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon)
+            || matches!(bare_word(&toks[j].token).as_deref(), Some("IS" | "ISNULL" | "NOTNULL" | "IN"))
+    };
+    let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let token = |k: usize| significant.get(k).map(|&i| &toks[i].token);
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    for k in 2..significant.len() {
+        let star = matches!(token(k), Some(Token::Mul)) && matches!(token(k - 1), Some(Token::Period));
+        if !star || !significant.get(k + 1).is_some_and(|&j| is_operator(j)) {
+            continue;
+        }
+        // Back over the qualifier: `name`, `schema.name`, `db.schema.name`.
+        let mut first = k - 2;
+        while first >= 2 && matches!(token(first - 1), Some(Token::Period)) {
+            first -= 2;
+        }
+        if matches!(token(first), Some(Token::Word(_))) {
+            opens.push(significant[first]);
+            closes.push(significant[k]);
+        }
+    }
+    if opens.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * opens.len());
+    for (i, t) in toks.iter().enumerate() {
+        if opens.binary_search(&i).is_ok() {
+            out.push(TokenWithSpan { token: Token::LParen, span: t.span });
+        }
+        out.push(t.clone());
+        if closes.binary_search(&i).is_ok() {
+            out.push(TokenWithSpan { token: Token::RParen, span: t.span });
+        }
+    }
+    out
+}
+
 /// `ORDER BY c.*` (an ORDER BY item that is a table alias with `.*`) is the whole-row reference `c` in PG
 /// (`transformColumnRef` outside a target list), which is also what `ORDER BY c` means. sqlparser rejects
 /// the `*`, so the `.*` of such an item is dropped. Only a single-word qualifier directly at an item start of
@@ -7260,6 +7303,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
     let toks = mark_paren_star(&toks);
+    let toks = parenthesize_operand_star(toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = strip_merge_target_star(toks);

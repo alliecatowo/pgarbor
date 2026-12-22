@@ -290,10 +290,11 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
-    if f.func == 1269 && f.packed_arg {
+    if let (1269, Some(storage)) = (f.func, f.packed_arg) {
         let varlena = arg_types.first().is_some_and(|t| ex.se().env.type_info(t.oid).is_some_and(|i| i.len == -1));
         if let (true, Some(value), Some(ty)) = (varlena, args.first().filter(|v| !v.is_null()), arg_types.first()) {
-            let size = pgarbor_types::physical::stored_size(&ex.se().env, ty.oid, value)?;
+            let column = pgarbor_types::physical::StoredColumn { ty: *ty, storage };
+            let size = pgarbor_types::physical::stored_column_size(&ex.se().env, column, value)?;
             return Ok(Datum::Int4(i32::try_from(size).unwrap_or(i32::MAX)));
         }
     }
