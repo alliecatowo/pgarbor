@@ -2732,6 +2732,44 @@ fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
     (!out).then_some(arg)
 }
 
+/// Joins schema and name in the one identifier sqlparser allows after `CREATE DOMAIN ... COLLATE`.
+pub const COLLATION_QUALIFIER: char = '\u{1}';
+
+/// `CREATE DOMAIN d AS t COLLATE schema.name`: sqlparser takes a bare identifier there, so the two
+/// parts become one quoted identifier that the binder splits at [`COLLATION_QUALIFIER`].
+fn qualified_domain_collation(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("CREATE") || word(1).as_deref() != Some("DOMAIN") {
+        return toks.to_vec();
+    }
+    let part = |k: usize| match &toks[sig[k]].token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        Token::Word(w) => Some(w.value.clone()),
+        _ => None,
+    };
+    let mut depth = 0usize;
+    for k in 2..sig.len().saturating_sub(3) {
+        match toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        // The domain's own COLLATE, not one inside a CHECK or DEFAULT expression.
+        if depth != 0 || word(k).as_deref() != Some("COLLATE") || toks[sig[k + 2]].token != Token::Period {
+            continue;
+        }
+        let (Some(schema), Some(name)) = (part(k + 1), part(k + 3)) else { continue };
+        let joined = format!("{schema}{COLLATION_QUALIFIER}{name}");
+        let span = Span::new(toks[sig[k + 1]].span.start, toks[sig[k + 3]].span.end);
+        let mut out = toks[..sig[k + 1]].to_vec();
+        out.push(TokenWithSpan::new(Token::make_word(&joined, Some('"')), span));
+        out.extend_from_slice(&toks[sig[k + 3] + 1..]);
+        return out;
+    }
+    toks.to_vec()
+}
+
 /// The routine object keyword of a GRANT/REVOKE statement text: `"routine"` for `ON ROUTINE`,
 /// `"all routines"` for `ALL ROUTINES IN SCHEMA`, `None` for every other statement.
 pub fn grant_routine_text(text: &str) -> Option<&'static str> {
@@ -7558,6 +7596,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = alter_procedure_as_function(&toks);
     let toks = drop_routine_as_function(&toks);
     let toks = routine_grant_as_function(&toks);
+    let toks = qualified_domain_collation(&toks);
     let toks = maintain_privilege_marker(&toks);
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
