@@ -415,11 +415,15 @@ fn owned_namespace(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
     Some(Owned { owner: n.owner, acl: n.acl.clone(), kind: AclObject::Schema })
 }
 
-fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
+fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
     if let Some(f) = snap.function(oid) {
-        return Some(Owned { owner: f.owner, acl: f.acl.clone(), kind: AclObject::Function });
+        return Ok(Some(Owned { owner: f.owner, acl: f.acl.clone(), kind: AclObject::Function }));
     }
-    builtin_proc(oid).map(|_| builtin_owned(builtin::BOOTSTRAP_SUPERUSER, AclObject::Function))
+    if builtin_proc(oid).is_none() {
+        return Ok(None);
+    }
+    let acl = builtin::proc_acl::builtin_proc_acl(snap, oid)?;
+    Ok(Some(Owned { owner: builtin::BOOTSTRAP_SUPERUSER, acl, kind: AclObject::Function }))
 }
 
 fn owned_type(snap: &CatalogSnapshot, oid: Oid) -> Option<Owned> {
@@ -667,7 +671,7 @@ fn resolve_function(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
         },
         Ref::Id(o) => o,
     };
-    Ok(owned_function(env.snapshot(), oid))
+    owned_function(env.snapshot(), oid)
 }
 
 fn resolve_language(env: &CatalogEnv, r: Ref<'_>) -> Result<Option<Owned>> {
