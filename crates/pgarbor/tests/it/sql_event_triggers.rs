@@ -102,4 +102,3 @@ fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
         assert_eq!(e.sqlstate.code(), "P0001", "{sql}");
     }
 }
-
