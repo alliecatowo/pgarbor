@@ -13,6 +13,7 @@
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
 use crate::ddl::contrib;
+use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -719,6 +720,51 @@ impl<'a> CatalogTxn<'a> {
             auto_dependents: Vec::new(),
             requires,
         }))
+    }
+
+    /// ALTER EXTENSION ... ADD / DROP object.
+    pub fn alter_extension_member(&mut self, name: &str, add: bool, object: &ExtObjRef) -> Result<()> {
+        let env = self.env()?;
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, oid)).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let target = resolve_ext_object(&env, object, false)?
+            .ok_or_else(|| PgError::internal("ALTER EXTENSION target not resolved"))?;
+        self.require_owner(&target)?;
+        let snap = self.snapshot()?;
+        let holder = snap.user_extensions().find(|e| e.members.contains(&target)).map(|e| (e.oid, e.name.clone()));
+        let mut extension = snap
+            .user_extension(oid)
+            .cloned()
+            .ok_or_else(|| PgError::unimplemented("CAT-EXT-08", "changing the members of the built-in plpgsql extension"))?;
+        let shown = crate::describe::describe_existing(&env, &target)?;
+        if add {
+            if let Some((_, other)) = holder {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{shown} is already a member of extension \"{other}\""),
+                ));
+            }
+            if target == ObjectAddress::new(ObjClass::Namespace, extension.namespace) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot add {shown} to extension \"{name}\" because the schema contains the extension"),
+                ));
+            }
+            extension.members.push(target);
+        } else {
+            if holder.is_none_or(|(h, _)| h != oid) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{shown} is not a member of extension \"{name}\""),
+                ));
+            }
+            extension.members.retain(|m| *m != target);
+        }
+        self.put_ext(ExtObject::Extension(extension))
     }
 
     /// DROP EXTENSION.

@@ -540,8 +540,20 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
         ExtStmt::AlterExtensionSchema { name, schema } => {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
-        ExtStmt::AlterExtensionMember { .. } => {
-            Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of member objects"))
+        ExtStmt::AlterExtensionMember { name, add, object } => {
+            let target = match object {
+                ObjectRef::Relation { keyword, name } => ExtObjRef::Relation { keyword: keyword.clone(), name: qname(b, name)? },
+                ObjectRef::Type { keyword, ty } => {
+                    ExtObjRef::Type { domain: keyword.eq_ignore_ascii_case("domain"), name: tn(b, ty)? }
+                }
+                ObjectRef::Schema(s) => ExtObjRef::Schema(b.ident(s)),
+                ObjectRef::Routine { keyword, name, args } => {
+                    ExtObjRef::Routine { keyword: keyword.clone(), func: func_ref(b, name, args)? }
+                }
+                other => ext_obj_ref(b, other)?
+                    .ok_or_else(|| PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind"))?,
+            };
+            Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object: target, kind_word: String::new() }))
         }
         ExtStmt::DropExtension { if_exists, names, cascade } => {
             let names = names.iter().map(|n| b.ident(n)).collect();

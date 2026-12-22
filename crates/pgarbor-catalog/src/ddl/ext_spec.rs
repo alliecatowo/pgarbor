@@ -133,6 +133,13 @@ pub enum ExtObjRef {
     Extension(String),
     Language(String),
     Transform { for_type: TypeName, language: String },
+    /// TABLE, VIEW, SEQUENCE, ...: `relkind` is the one the keyword names.
+    Relation { keyword: String, name: QName },
+    /// TYPE or DOMAIN.
+    Type { domain: bool, name: TypeName },
+    Schema(String),
+    /// FUNCTION, PROCEDURE or ROUTINE.
+    Routine { keyword: String, func: FuncRef },
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }
