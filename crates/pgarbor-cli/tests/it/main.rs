@@ -1,0 +1,15 @@
+//! Tests that drive the `pgarbor` binary. Each linked test binary costs about 70 MB, so add tests
+//! as a module here. In-process `run_with` tests go in `../in_process`: a test that opens a database
+//! in this process races with another thread's fork, which briefly inherits the file lock.
+
+#[path = "../process_support/mod.rs"]
+mod support;
+
+mod branch_process_e2e;
+mod cli_22;
+mod exec_flags;
+mod import_failures;
+mod process_lifecycle;
+mod serve_branch_exec_e2e;
+mod sql_roundtrip;
+mod sqljson;

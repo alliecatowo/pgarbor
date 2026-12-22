@@ -634,6 +634,10 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
         filter: make_and(scan.quals.clone()),
         with_rowid: scan.with_rowid,
         needed: vec![true; ncols],
+        sample: match &scan.source {
+            ScanSource::Sample { sample, .. } => Some(sample.clone()),
+            _ => None,
+        },
     };
     let mut n = st.new_node(NodeKind::SeqScan(node), out);
     n.vars = vars;
@@ -732,6 +736,7 @@ pub fn choose_scan(
 ) -> Result<PlanNode> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
+        ScanSource::Sample { table, .. } => (table, false),
         _ => return Err(PgError::internal("access path selection needs a base table scan")),
     };
     let rt = scan.rt_index;
@@ -756,6 +761,10 @@ pub fn choose_scan(
         .collect();
     let base = if is_virtual { cost::VIRTUAL_REL_ROWS } else { cost::table_rows(st, scan)? };
     let quals = &scan.quals;
+
+    if matches!(scan.source, ScanSource::Sample { .. }) {
+        return seq_scan_node(st, scan, table, out, vars, base);
+    }
 
     if is_virtual {
         let width = cost::output_width(&out);

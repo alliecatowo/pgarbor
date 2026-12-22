@@ -54,6 +54,7 @@ use pgarbor_catalog::vrel::{scan as vrel_scan, ScanContext, ScanRequest};
 use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
+use crate::tablesample::Sampler;
 use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
@@ -286,6 +287,7 @@ struct SeqScanSource {
     filter: Option<BoundExpr>,
     with_rowid: bool,
     needed: Option<Vec<bool>>,
+    sample: Option<Sampler>,
     cursor: HeapCursor,
     locked: bool,
     done: bool,
@@ -301,6 +303,9 @@ impl RowSource for SeqScanSource {
             lock_scan_relation(ex, self.relid, &self.table_name)?;
             self.locked = true;
         }
+        if let Some(sample) = &mut self.sample {
+            sample.start(ex)?;
+        }
         loop {
             ex.tick(&mut self.counter)?;
             let (rowid, mut row) = match self.cursor.next(ex, &self.td, self.needed.as_deref())? {
@@ -310,6 +315,11 @@ impl RowSource for SeqScanSource {
                     return Ok(None);
                 }
             };
+            if let Some(sample) = &mut self.sample {
+                if !sample.keep(&row)? {
+                    continue;
+                }
+            }
             if self.with_rowid {
                 row.push(Datum::Int8(rowid as i64));
             }
@@ -321,6 +331,9 @@ impl RowSource for SeqScanSource {
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
         self.cursor.reset();
+        if let Some(sample) = &mut self.sample {
+            sample.reset();
+        }
         self.locked = false;
         self.done = false;
         Ok(())
@@ -331,13 +344,24 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
     perm::require_relation_privilege(&b.cx.se, n.table.oid, acl_mode::SELECT, &needed_attnums(&n.needed))?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
+    let sample = match &n.sample {
+        Some(spec) => {
+            let env = &b.cx.se.env;
+            let options = env.snapshot().relation(n.table.oid).map(|r| r.options.clone()).unwrap_or_default();
+            Some(Sampler::new(spec, &td, env, &options)?)
+        }
+        None => None,
+    };
+    // Tuple sizes need every column.
+    let needed = if sample.is_some() { None } else { needed_mask(&n.needed) };
     Ok(Box::new(SeqScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),
         td,
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
-        needed: needed_mask(&n.needed),
+        needed,
+        sample,
         cursor: HeapCursor::for_query(n.table.oid),
         locked: false,
         done: false,
