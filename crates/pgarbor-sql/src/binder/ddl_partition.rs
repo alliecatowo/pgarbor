@@ -19,7 +19,7 @@ use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValu
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoConfig;
-use pgarbor_types::{io, Datum, IoCtx, TypeEnv, TypeId};
+use pgarbor_types::{io, oids, Datum, IoCtx, TypeEnv, TypeId};
 use sqlparser::ast::{
     CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, OnCommit,
     PartitionBoundValue,
@@ -30,7 +30,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::resolve_builtin_opclass;
 use super::stored;
 use crate::diag::{self, ExprClause};
-use crate::ir::ExprKind;
+use crate::ir::{BoundExpr, ExprKind};
 use crate::names::QualName;
 use crate::table_layout::TableLayout;
 
@@ -250,7 +250,7 @@ pub(super) fn bind_partition_by(
             }
             PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None, collation: None }
         } else {
-            bind_partition_expr(b, a, scope, columns).map_err(|mut e| {
+            bind_partition_expr(b, a, items.len() + 1, scope, columns).map_err(|mut e| {
                 e.position = None;
                 e
             })?
@@ -270,7 +270,13 @@ pub(super) fn bind_partition_by(
 }
 
 /// A partition key expression over the columns `scope`.
-fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)], columns: &[ColumnSpec]) -> Result<PartitionKeyItemSpec> {
+fn bind_partition_expr(
+    b: &mut Binder,
+    e: &Expr,
+    number: usize,
+    scope: &[(String, TypeId)],
+    columns: &[ColumnSpec],
+) -> Result<PartitionKeyItemSpec> {
     let invalid = |msg: &str| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
     let names = |attnum: i16| -> Option<String> {
         usize::try_from(attnum).ok()?.checked_sub(1).and_then(|i| scope.get(i)).map(|(n, _)| n.clone())
@@ -297,26 +303,104 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)], col
     if matches!(bound.kind, ExprKind::Const(_)) {
         return Err(invalid("cannot use constant expression as partition key"));
     }
-    let default = b.env.type_info(bound.ty.oid).map_or(0, |t| t.collation);
-    let mut explicit = explicit;
-    let mut implicit = default;
-    if default != 0 {
-        bound.walk(&mut |expr| {
-            match &expr.kind {
-                ExprKind::Collate(c) => { explicit.get_or_insert(c.collation); }
-                ExprKind::Column(c) => {
-                    if let Some(name) = names(c.attnum) {
-                        if let Some(collation) = columns.iter().find(|col| col.name == name).and_then(|col| col.collation) {
-                            if collation != 0 && collation != default { implicit = collation; }
-                        }
-                    }
-                }
-                _ => {}
+    let collation = match result_collation(b, &bound, columns)? {
+        DerivedCollation::Implicit(c) | DerivedCollation::Explicit(c) => c,
+        DerivedCollation::None => 0,
+        DerivedCollation::Conflict => {
+            let msg = format!(
+                "no collation was derived for partition key column {number} with collatable type {}",
+                b.type_name(bound.ty)
+            );
+            return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, msg)
+                .with_hint("Use the COLLATE clause to set the collation explicitly."));
+        }
+    };
+    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty), collation: Some(collation) })
+}
+
+/// The collation state an expression hands to its parent (parse_collate.c).
+#[derive(Clone, Copy)]
+enum DerivedCollation {
+    None,
+    Implicit(Oid),
+    Conflict,
+    Explicit(Oid),
+}
+
+impl DerivedCollation {
+    fn merge(self, other: Self) -> Result<Self> {
+        use DerivedCollation::{Conflict, Explicit, Implicit, None};
+        Ok(match (self, other) {
+            (Explicit(x), Explicit(y)) if x != y => {
+                let msg = format!(
+                    "collation mismatch between explicit collations \"{}\" and \"{}\"",
+                    super::expr_func::builtin_collation_name(x)?,
+                    super::expr_func::builtin_collation_name(y)?
+                );
+                return Err(PgError::new(SqlState::COLLATION_MISMATCH, msg));
             }
-            true
-        });
+            (Explicit(x), _) | (_, Explicit(x)) => Explicit(x),
+            (None, x) | (x, None) => x,
+            (Conflict, _) | (_, Conflict) => Conflict,
+            (Implicit(x), Implicit(y)) if x == y || y == oids::DEFAULT_COLLATION => Implicit(x),
+            (Implicit(x), Implicit(y)) if x == oids::DEFAULT_COLLATION => Implicit(y),
+            (Implicit(_), Implicit(_)) => Conflict,
+        })
     }
-    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty), collation: Some(explicit.unwrap_or(implicit)) })
+}
+
+/// PG `assign_collations` for the result of a partition key expression over `columns`: only the
+/// inputs that reach the result count, so not a CASE condition or an array subscript, and nothing
+/// below a value of a non-collatable type.
+fn result_collation(b: &Binder, e: &BoundExpr, columns: &[ColumnSpec]) -> Result<DerivedCollation> {
+    let type_collation = b.env.type_info(e.ty.oid).map_or(0, |t| t.collation);
+    let mut inputs = Ok(DerivedCollation::None);
+    let mut merge = |child: &BoundExpr| {
+        let previous = std::mem::replace(&mut inputs, Ok(DerivedCollation::None));
+        inputs = previous.and_then(|state| state.merge(result_collation(b, child, columns)?));
+    };
+    match &e.kind {
+        ExprKind::Case(case) => {
+            case.arms.iter().for_each(|arm| merge(&arm.result));
+            case.default.iter().for_each(|d| merge(d));
+        }
+        ExprKind::Subscript(subscript) => merge(&subscript.array),
+        _ => e.for_each_child(&mut merge),
+    }
+    let inputs = inputs?;
+    if let ExprKind::Collate(c) = &e.kind {
+        return Ok(DerivedCollation::Explicit(c.collation));
+    }
+    if type_collation == 0 {
+        return Ok(DerivedCollation::None);
+    }
+    // A column, a field or a domain value carries the collation it was declared with.
+    let declared = match &e.kind {
+        ExprKind::Column(c) => usize::try_from(c.attnum)
+            .ok()
+            .and_then(|n| columns.get(n.checked_sub(1)?))
+            .and_then(|column| column.collation),
+        ExprKind::FieldSelect(f) => b
+            .env
+            .type_info(f.arg.ty.oid)
+            .and_then(|t| b.env.snapshot().relation(t.relid))
+            .and_then(|r| r.columns.get(usize::try_from(f.field).ok()?.checked_sub(1)?))
+            .map(|column| column.collation),
+        ExprKind::CoerceToDomain(_) if type_collation != oids::DEFAULT_COLLATION => {
+            return Ok(match inputs {
+                DerivedCollation::Explicit(c) => DerivedCollation::Explicit(c),
+                _ => DerivedCollation::Implicit(type_collation),
+            });
+        }
+        _ => Option::None,
+    };
+    Ok(match declared.filter(|&c| c != 0) {
+        Some(c) => DerivedCollation::Implicit(c),
+        Option::None => match inputs {
+            DerivedCollation::None => DerivedCollation::Implicit(type_collation),
+            state => state,
+        },
+    })
 }
 
 /// Text of a datum in the bound's canonical (ISO, DateStyle-independent) form.
