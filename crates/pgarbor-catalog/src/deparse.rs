@@ -162,6 +162,68 @@ pub fn index_expr_key_text(sql: &str) -> String {
     }
 }
 
+/// Stored expression text with its `CASE`s laid out as PG's deparser prints them outside error
+/// messages (`PRETTYFLAG_INDENT`, which every `pg_get_*def` and `pg_get_expr` sets): each `CASE`,
+/// `WHEN`, `ELSE` and `END` starts a line, one step of four further for each enclosing `CASE`.
+pub(crate) fn case_layout(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut level = 0usize;
+    let mut chars = sql.char_indices().peekable();
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    while let Some((start, c)) = chars.next() {
+        if c == '\'' || c == '"' {
+            // In `E'...'` a backslash also escapes the next character.
+            let escapes = c == '\'' && out.ends_with('E');
+            out.push(c);
+            while let Some((_, q)) = chars.next() {
+                out.push(q);
+                if escapes && q == '\\' {
+                    out.extend(chars.next().map(|(_, next)| next));
+                } else if q == c {
+                    // A doubled quote reopens the literal on the next turn.
+                    break;
+                }
+            }
+        } else if word_char(c) {
+            let mut end = start + c.len_utf8();
+            while let Some(&(at, next)) = chars.peek() {
+                if !word_char(next) {
+                    break;
+                }
+                end = at + next.len_utf8();
+                chars.next();
+            }
+            let word = &sql[start..end];
+            match word {
+                "CASE" => {
+                    case_line(&mut out, level);
+                    level += 4;
+                }
+                "WHEN" | "ELSE" if level > 0 => case_line(&mut out, level),
+                "END" if level > 0 => {
+                    level -= 4;
+                    case_line(&mut out, level);
+                }
+                _ => {}
+            }
+            out.push_str(word);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// PG `appendContextKeyword`: end the line and indent, wrapping the indentation past 40.
+fn case_line(out: &mut String, level: usize) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\n');
+    let amount = if level < 40 { level } else { (40 + (level - 40) / 4) % 40 };
+    out.extend(std::iter::repeat_n(' ', amount));
+}
+
 /// An index expression key as the `Key (...)=(...)` error detail prints it. PG deparses it in pretty
 /// mode, without the parentheses the stored text of an operator expression already has, and then wraps
 /// it: text that one pair already encloses is therefore not wrapped again.
@@ -476,7 +538,7 @@ fn build_indexdef(
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    buf.push_str(&index_expr_key_text(&print_stored(printer, idx.table, e)?));
+                    buf.push_str(&index_expr_key_text(&case_layout(&print_stored(printer, idx.table, e)?)));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
@@ -531,11 +593,11 @@ fn build_indexdef(
             let text = print_stored(printer, idx.table, p)?;
             if exclusion_ops.is_some() {
                 buf.push_str(" WHERE (");
-                buf.push_str(&text);
+                buf.push_str(&case_layout(&text));
                 buf.push(')');
             } else {
                 buf.push_str(" WHERE ");
-                buf.push_str(&text);
+                buf.push_str(&case_layout(&text));
             }
         }
     }
@@ -659,8 +721,8 @@ fn build_constraintdef(
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
             match printer.filter(|_| c.table != 0) {
-                Some(print) => buf.push_str(&print(c.table, e)?),
-                None => buf.push_str(if pretty { pretty_top_level(&e.sql) } else { &e.sql }),
+                Some(print) => buf.push_str(&case_layout(&print(c.table, e)?)),
+                None => buf.push_str(&case_layout(if pretty { pretty_top_level(&e.sql) } else { &e.sql })),
             }
             buf.push(')');
             if c.no_inherit {
@@ -1525,6 +1587,20 @@ mod tests {
             support: 0,
             extensions: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod case_layout_tests {
+    use super::case_layout;
+
+    #[test]
+    fn each_case_keyword_starts_a_line_outside_literals() {
+        assert_eq!(
+            case_layout("((x > 0) AND CASE WHEN (x = 1) THEN CASE y WHEN 'CASE END'::text THEN 2 END ELSE 3 END)"),
+            "((x > 0) AND\nCASE\n    WHEN (x = 1) THEN\n    CASE y\n        WHEN 'CASE END'::text THEN 2\n    END\n    ELSE 3\nEND)"
+        );
+        assert_eq!(case_layout("(\"CASE\" = E'\\' END')"), "(\"CASE\" = E'\\' END')");
     }
 }
 
