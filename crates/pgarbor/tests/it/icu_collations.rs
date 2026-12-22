@@ -151,3 +151,14 @@ fn refresh_version_takes_the_actual_version() {
     execute(&mut s, "ALTER COLLATION old REFRESH VERSION");
     assert_eq!(lines(&mut s, version), ["153.128|t"]);
 }
+
+#[test]
+fn exclusion_operators_compare_under_the_key_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE t (v text COLLATE ci, EXCLUDE USING btree (v WITH =))");
+    execute(&mut s, "INSERT INTO t VALUES ('a'), ('b')");
+    let e = s.simple_query("INSERT INTO t VALUES ('A')").expect_err("equal under the key's collation");
+    assert_eq!(e.sqlstate.code(), "23P01");
+}
