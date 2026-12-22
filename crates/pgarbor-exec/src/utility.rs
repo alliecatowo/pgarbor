@@ -328,6 +328,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     if let Some(&table) = targets.first() {
         crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
+    let mut skipped: Vec<Oid> = Vec::new();
     if let &[table, index] = targets {
         // A partitioned table keeps no flag of its own: each leaf partition marks its part of `index`.
         let snap = cx.se.env.snapshot();
@@ -335,7 +336,12 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         if snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
             let mut leaves = Vec::new();
             partition_items(snap, table, Some(index), &mut leaves)?;
-            marks.extend(leaves.iter().filter_map(|l| Some((l.table, *l.indexes.first()?))));
+            for leaf in &leaves {
+                match leaf.indexes.first() {
+                    Some(&part) if may_cluster(cx, leaf.table)? => marks.push((leaf.table, part)),
+                    _ => skipped.push(leaf.table),
+                }
+            }
         } else {
             marks.push((table, index));
         }
@@ -367,7 +373,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     let snap = cx.se.env.snapshot().clone();
     // PG `cluster_rel` of each partition; a partitioned table has no storage of its own.
     let tables = match targets.first() {
-        Some(&table) => storage_members(&snap, table),
+        Some(&table) => storage_members(&snap, table).into_iter().filter(|t| !skipped.contains(t)).collect(),
         None => clustered_tables(cx, &snap)?,
     };
     for table in tables {
@@ -577,26 +583,34 @@ fn storage_members(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
     members.into_iter().filter(stores).collect()
 }
 
-/// PG `get_tables_to_cluster`: tables with a clustered index that the role may MAINTAIN; the others are
-/// skipped with a WARNING.
+/// PG `cluster_is_permitted_for_relation`: a WARNING for a table that the role may not MAINTAIN.
+fn may_cluster(cx: &mut ExecContext, table: Oid) -> Result<bool> {
+    match perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]) {
+        Ok(()) => Ok(true),
+        Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
+            let name = cx.se.env.snapshot().relation(table).map(|r| r.name.clone()).unwrap_or_default();
+            let message = format!("permission denied to cluster \"{name}\", skipping it");
+            cx.notice(PgError::new(SqlState::WARNING, message).with_severity(Severity::Warning));
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// PG `get_tables_to_cluster`: tables with a clustered index that the role may MAINTAIN.
 fn clustered_tables(cx: &mut ExecContext, snap: &CatalogSnapshot) -> Result<Vec<Oid>> {
-    let mut found: Vec<(Oid, Oid, String)> = snap
+    let mut found: Vec<(Oid, Oid)> = snap
         .user_relations()
         .filter_map(|r| {
             let index = snap.indexes_of(r.oid).iter().find(|i| i.clustered)?.oid;
-            Some((index, r.oid, r.name.clone()))
+            Some((index, r.oid))
         })
         .collect();
     found.sort_unstable();
     let mut out = Vec::with_capacity(found.len());
-    for (_, table, name) in found {
-        match perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]) {
-            Ok(()) => out.extend(storage_members(snap, table)),
-            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
-                let message = format!("permission denied to cluster \"{name}\", skipping it");
-                cx.notice(PgError::new(SqlState::WARNING, message).with_severity(Severity::Warning));
-            }
-            Err(e) => return Err(e),
+    for (_, table) in found {
+        if may_cluster(cx, table)? {
+            out.extend(storage_members(snap, table));
         }
     }
     Ok(out)

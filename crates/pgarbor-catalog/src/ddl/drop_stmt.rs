@@ -412,11 +412,6 @@ impl<'a> CatalogTxn<'a> {
             }
             _ => ObjectAddress::type_(oid),
         };
-        if addr.is_pinned() {
-            // Built-in types: the pinned check in `plan_drop` reports them (2BP01); they have no
-            // owner row in the snapshot to check against.
-            return Ok(Some(addr));
-        }
         let shown = pgarbor_types::names::display_name(env as &dyn pgarbor_types::context::TypeEnv, oid);
         self.require_drop(&addr, Written { word: Some("type"), name: &shown })?;
         Ok(Some(addr))

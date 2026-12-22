@@ -61,6 +61,14 @@ fn only_the_owner_alters_and_only_a_maintainer_rebuilds() {
     }
     execute(&mut s, "RESET ROLE");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM v"), vec![vec![Datum::Int8(4)]]);
+    // MAINTAIN on a partitioned table does not reach its partitions.
+    execute(
+        &mut s,
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2); \
+         CREATE INDEX pi ON p(a); GRANT MAINTAIN ON p, p2 TO g; SET ROLE g; CLUSTER p USING pi",
+    );
+    let clustered = "SELECT indrelid::regclass::text FROM pg_index WHERE indisclustered AND indrelid <> 't'::regclass";
+    assert_eq!(rows(&mut s, clustered), vec![vec![Datum::text("p2")]]);
 }
 
 #[test]
@@ -85,6 +93,7 @@ fn owner_errors_name_the_object_as_the_command_does() {
         ("DROP PROCEDURE s.p", "procedure s.p"),
         ("DROP AGGREGATE s.ag(int)", "aggregate s.ag"),
         ("DROP FUNCTION lower(text)", "function lower"),
+        ("DROP TYPE int4", "type integer"),
         ("DROP COLLATION s.co", "collation s.co"),
         ("DROP STATISTICS s.st", "statistics object s.st"),
         ("DROP TABLE s.t", "table t"),
