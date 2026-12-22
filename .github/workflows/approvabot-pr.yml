@@ -25,8 +25,8 @@ jobs:
       github.workflow_ref == 'alliecatowo/pgarbor/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
       github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.body == '@approvabot review') ||
-       (github.event_name == 'workflow_run' &&
+       (vars.APPROVABOT_ACTIONS_PUBLISH == 'true' && (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.body == '@approvabot review')) ||
+       (vars.APPROVABOT_ACTIONS_PUBLISH == 'true' && github.event_name == 'workflow_run' &&
         ((github.event.workflow_run.path == '.github/workflows/pr-source.yml' && github.event.workflow_run.event == 'pull_request') ||
          (github.event.workflow_run.path == '.github/workflows/approvabot-reply.yml' && github.event.workflow_run.event == 'pull_request_review_comment')) &&
         github.event.workflow_run.conclusion == 'success' &&
@@ -43,9 +43,11 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: alliecatowo/approvabot@5b74f91b69e46ffda2e711c2c4825b74ddc91302
+      - uses: alliecatowo/approvabot@278a85be6fa78566509f490b0ddc9880463c95cd
         with:
-          providers: claude,codex
+          # The installed App owns counted reviews. Dispatch tests the same order without publishing.
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          providers: ${{ vars.APPROVABOT_ORDER || 'claude:wif,codex:wif' }}
           pr: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
         env:
           CLAUDE_AUTH: wif
