@@ -498,7 +498,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::NullTest(n) => {
             own_paren(ctx, '(', out);
             operand(ctx, &n.arg, Parent::Other, true, out)?;
-            out.push_str(if n.is_null { " IS NULL" } else { " IS NOT NULL" });
+            // A scalar test of a composite value has no `IS NULL` spelling (PG `get_rule_expr`).
+            let composite = !n.row_semantics
+                && (n.arg.ty.oid == pgarbor_types::oids::RECORD
+                    || pgarbor_types::registry::type_info(ctx.env, n.arg.ty.oid).is_ok_and(|t| t.is_composite()));
+            out.push_str(match (composite, n.is_null) {
+                (false, true) => " IS NULL",
+                (false, false) => " IS NOT NULL",
+                (true, true) => " IS NOT DISTINCT FROM NULL",
+                (true, false) => " IS DISTINCT FROM NULL",
+            });
             own_paren(ctx, ')', out);
             Ok(())
         }
