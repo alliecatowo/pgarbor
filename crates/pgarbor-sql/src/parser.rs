@@ -5812,13 +5812,13 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
     Ok(())
 }
 
-/// Prefix of the `FROM` identifier a CTE carries for its `SEARCH` / `CYCLE` clauses (see
-/// [`mark_cte_search_cycle`]; decoded by `binder::cte_search`).
+/// Prefix of the name of the placeholder item that carries the `SEARCH` / `CYCLE` clauses of the CTE
+/// before it (see [`mark_cte_search_cycle`]; folded back by `binder::cte_search`).
 pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
 
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
 /// [TO v DEFAULT d] USING path` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, so
-/// the clauses become its `AS (...) FROM name` item, the name holding their parts: separated by `\x1f`, a
+/// the clauses become an extra item `, "name" AS (SELECT 1)`, the name holding their parts: separated by `\x1f`, a
 /// `search` record is (`S`, position, `B`|`D`, column, columns..) and a `cycle` record is (`C`, position,
 /// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Anything else is left for
 /// the parser to reject.
@@ -5898,9 +5898,13 @@ fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<Token
         let span = toks[sig[k]].span;
         let marker = format!("{CTE_SEARCH_CYCLE_MARKER}\x1e{}", records.join("\x1e"));
         out.extend_from_slice(&toks[copied..sig[k]]);
-        out.push(TokenWithSpan::new(Token::make_keyword("FROM"), span));
-        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
-        out.push(TokenWithSpan::new(Token::make_word(&marker, Some('"')), span));
+        out.push(TokenWithSpan::new(Token::Comma, span));
+        out.push(marker_word(&marker, span));
+        out.push(TokenWithSpan::new(Token::make_keyword("AS"), span));
+        out.push(TokenWithSpan::new(Token::LParen, span));
+        out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), span));
+        out.push(TokenWithSpan::new(Token::Number("1".into(), false), span));
+        out.push(TokenWithSpan::new(Token::RParen, span));
         copied = sig[end - 1] + 1;
     }
     out.extend_from_slice(&toks[copied..]);

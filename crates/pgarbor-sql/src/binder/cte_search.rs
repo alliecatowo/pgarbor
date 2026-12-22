@@ -3,8 +3,9 @@
 //! `SELECT w.*, <new columns> FROM (term) AS w(columns)`, and the recursive term also passes the
 //! previous row's columns out of its self reference.
 
+use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{
+use sqlparser::ast::{With, 
     BinaryOperator, Cte, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -79,6 +80,28 @@ fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Res
     let mut out = template.clone();
     out.body = outer.body;
     Ok(out)
+}
+
+/// Move each placeholder item's marker into `from` of the item it follows, where [`Clauses::of`] reads
+/// it, and drop the placeholder.
+pub(super) fn fold(with: &With) -> Cow<'_, With> {
+    if !with.cte_tables.iter().any(is_placeholder) {
+        return Cow::Borrowed(with);
+    }
+    let mut folded = with.clone();
+    folded.cte_tables.clear();
+    for cte in &with.cte_tables {
+        match folded.cte_tables.last_mut() {
+            Some(owner) if is_placeholder(cte) => owner.from = Some(cte.alias.name.clone()),
+            _ => folded.cte_tables.push(cte.clone()),
+        }
+    }
+    Cow::Owned(folded)
+}
+
+/// Whether the item only carries the `SEARCH` / `CYCLE` clauses of the one before it.
+pub(super) fn is_placeholder(cte: &Cte) -> bool {
+    cte.alias.name.value.starts_with(CTE_SEARCH_CYCLE_MARKER)
 }
 
 impl Clauses {

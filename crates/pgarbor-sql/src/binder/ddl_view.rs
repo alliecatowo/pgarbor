@@ -127,7 +127,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     check_catalog_qualifier(b, &qn)?;
     reject_query_forms(&cv.query)?;
     // The stored definition cannot carry SEARCH / CYCLE yet.
-    if cv.query.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| c.from.is_some())) {
+    if cv.query.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(super::cte_search::is_placeholder)) {
         return Err(PgError::unimplemented("SQL-01", "SEARCH and CYCLE clauses in a view definition"));
     }
     // Views referenced directly by the query are recorded in `b.deps` while it binds (see from.rs).
