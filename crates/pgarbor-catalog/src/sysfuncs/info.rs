@@ -482,9 +482,11 @@ fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         Some(Datum::Bool(true)) => Some(0),
         _ => None,
     };
-    if let (Some(wrap), Some(r)) = (wrap, env.snapshot().relation(rel)) {
+    if let Some(r) = env.snapshot().relation(rel) {
         if r.view.is_some() && matches!(r.kind, RelKind::View | RelKind::MatView) {
-            return Ok(opt_text(ctx.session.pretty_viewdef(env, rel, wrap)?));
+            if let Some(text) = ctx.session.print_viewdef(env, rel, wrap.is_some(), wrap.unwrap_or(0))? {
+                return Ok(Datum::text(text));
+            }
         }
     }
     Ok(opt_text(viewdef_checked(env, rel, wrap.is_some())?))

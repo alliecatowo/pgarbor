@@ -809,15 +809,16 @@ pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
     reprint_rule(env, env, table, rule, opts)
 }
 
-/// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored
-/// query of view `rel` printed without redundant parentheses. `None` when `rel` is not a stored view.
-pub fn pretty_viewdef(env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+/// `pg_get_viewdef`: the stored query of view `rel` printed again, so that names are qualified as the
+/// caller's search_path needs; `pretty_paren` (the `true` and wrap column forms) leaves out redundant
+/// parentheses. `None` when `rel` is not a stored view.
+pub fn print_viewdef(env: &CatalogEnv, rel: Oid, pretty_paren: bool, wrap_column: usize) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(relation) = snap.relation(rel) else { return Ok(None) };
     let Some(view) = &relation.view else { return Ok(None) };
     let names: Vec<Option<String>> =
         relation.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
-    let opts = DeparseOptions { pretty_paren: true, wrap_column, ..DeparseOptions::default() };
+    let opts = DeparseOptions { pretty_paren, wrap_column, ..DeparseOptions::default() };
     bind_view_with(&view.query.sql, &names, env, &view.query.depends_on, opts).map(Some)
 }
 
