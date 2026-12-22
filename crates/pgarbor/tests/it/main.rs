@@ -5,6 +5,8 @@ mod support;
 
 mod after_trigger_role;
 mod agg_distinct_order;
+mod view_virtual_columns;
+mod partition_key_collation;
 mod agg_user_moving;
 mod view_privileges;
 mod atomic_body;

@@ -248,7 +248,7 @@ pub(super) fn bind_partition_by(
                     pos,
                 ));
             }
-            PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None }
+            PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None, collation: None }
         } else {
             bind_partition_expr(b, a, scope).map_err(|mut e| {
                 e.position = None;
@@ -283,9 +283,15 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
     let mut refs: Vec<i16> = Vec::new();
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
     let (bound, stored_expr) = stored::bind_ddl_expr(b, e, partition_expr_ctx(), None, table, &mut refs, &names)?;
-    if let ExprKind::Column(c) = &bound.kind {
+    // A collated column is a column key carrying that collation (PG strips top-level CollateExprs).
+    let (mut inner, mut collation) = (&bound, None);
+    while let ExprKind::Collate(c) = &inner.kind {
+        collation = collation.or(Some(c.collation));
+        inner = &c.arg;
+    }
+    if let ExprKind::Column(c) = &inner.kind {
         if let Some(name) = names(c.attnum) {
-            return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
+            return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None, collation });
         }
     }
     if bound.volatility() != Volatility::Immutable {
@@ -294,7 +300,7 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
     if matches!(bound.kind, ExprKind::Const(_)) {
         return Err(invalid("cannot use constant expression as partition key"));
     }
-    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty) })
+    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty), collation: None })
 }
 
 /// Text of a datum in the bound's canonical (ISO, DateStyle-independent) form.
