@@ -6,6 +6,7 @@ mod support;
 mod after_trigger_role;
 mod function_scan_rescan;
 mod agg_distinct_order;
+mod query_text_and_shapes;
 mod amvalidate;
 mod foreign_objects;
 mod object_identity;
