@@ -248,6 +248,16 @@ pub fn constraint_does_not_exist(con: &str, rel: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{con}\" of relation \"{rel}\" does not exist"))
 }
 
+/// 42704 `constraint "nosuch" for table "t" does not exist` (COMMENT ON CONSTRAINT ... ON table).
+pub fn constraint_for_table_does_not_exist(con: &str, table: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{con}\" for table \"{table}\" does not exist"))
+}
+
+/// 42704 `constraint "nosuch" for domain d does not exist` (`dom` is already formatted as a type name).
+pub fn constraint_for_domain_does_not_exist(con: &str, dom: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{con}\" for domain {dom} does not exist"))
+}
+
 /// NOTICE 00000 `constraint "nosuch" of relation "t" does not exist, skipping`.
 pub fn constraint_does_not_exist_skipping(con: &str, rel: &str) -> PgError {
     notice(

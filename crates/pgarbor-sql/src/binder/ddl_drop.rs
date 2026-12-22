@@ -644,6 +644,62 @@ pub fn bind_comment_routine(
     })
 }
 
+/// `ExtraStatement::CommentConstraint`: COMMENT ON CONSTRAINT name ON table | ON DOMAIN domain (PG
+/// `get_object_address` for OBJECT_TABCONSTRAINT / OBJECT_DOMCONSTRAINT). The constraint is looked up
+/// among the owner's constraints; a missing owner is reported as the owner itself does not exist.
+pub fn bind_comment_constraint(
+    b: &mut Binder,
+    name: &Ident,
+    object: &ObjectName,
+    domain: bool,
+    comment: Option<&str>,
+) -> Result<BoundStatement> {
+    bind_comment_constraint_inner(b, name, object, domain, comment).map_err(drop_comment_position)
+}
+
+fn bind_comment_constraint_inner(
+    b: &mut Binder,
+    name: &Ident,
+    object: &ObjectName,
+    domain: bool,
+    comment: Option<&str>,
+) -> Result<BoundStatement> {
+    // PG treats an empty string like NULL: both remove the comment.
+    let text = match comment {
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    };
+    let con_name = b.ident(name);
+    let q = name_of(b, object)?;
+    let env = b.env;
+    let schema = q.schema.as_deref();
+    let con_oid = if domain {
+        let type_oid = env.lookup_type(schema, &q.name)?.ok_or_else(|| errors::type_does_not_exist(&q.display()))?;
+        let is_domain = env.snapshot().type_obj(type_oid).is_some_and(|t| t.is_domain());
+        if !is_domain {
+            return Err(errors::not_a_domain(&q.display()));
+        }
+        let dom = format_type(env, type_oid, -1)?;
+        let found = env.snapshot().domain_constraints(type_oid).into_iter().find(|c| c.name == con_name);
+        match found {
+            Some(c) => c.oid,
+            None => return Err(errors::constraint_for_domain_does_not_exist(&con_name, &dom)),
+        }
+    } else {
+        let found = env.lookup_class(schema, &q.name)?;
+        let rel = match found {
+            Some(ClassRef::Relation(oid) | ClassRef::Index(oid) | ClassRef::SystemIndex(oid) | ClassRef::Sequence(oid)) => oid,
+            None => return Err(errors::relation_does_not_exist(schema, &q.name)),
+        };
+        let found = env.snapshot().constraints_of(rel).into_iter().find(|c| c.name == con_name);
+        match found {
+            Some(c) => c.oid,
+            None => return Err(errors::constraint_for_table_does_not_exist(&con_name, &q.name)),
+        }
+    };
+    Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con_oid), text })
+}
+
 /// A `RoleSpec` of DROP OWNED / REASSIGN OWNED: unquoted `CURRENT_USER` / `CURRENT_ROLE` are the current
 /// user, `SESSION_USER` the session user (PG `get_rolespec_oid`); anything else is a role name.
 fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {

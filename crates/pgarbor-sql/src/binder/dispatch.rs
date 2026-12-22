@@ -383,6 +383,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
         }
+        ExtraStatement::CommentConstraint { name, object, domain, comment } => {
+            ddl_drop::bind_comment_constraint(b, name, object, *domain, comment.as_deref())
+        }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
     }
