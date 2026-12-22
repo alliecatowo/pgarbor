@@ -225,20 +225,22 @@ impl<'a> CatalogTxn<'a> {
                 Err(e) => Err(e),
             }
         };
-        let Some(s) = resolve(source)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", source.grammar_text())));
-            return Ok(());
+        // PG looks both types up with missing_ok; an unknown type under IF EXISTS makes the cast itself
+        // absent, so the skip notice names the cast, not the type.
+        let (s, t) = (resolve(source)?, resolve(target)?);
+        let cast = match (s, t) {
+            (Some(s), Some(t)) => env.find_cast(s, t).map(|c| (s, t, c)),
+            _ => None,
         };
-        let Some(t) = resolve(target)? else {
-            self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", target.grammar_text())));
-            return Ok(());
-        };
-        let Some(cast) = env.find_cast(s, t) else {
+        let Some((s, t, cast)) = cast else {
             if if_exists {
                 let (sn, tn) = (source.grammar_text(), target.grammar_text());
                 self.notice(PgError::notice(format!("cast from type {sn} to type {tn} does not exist, skipping")));
                 return Ok(());
             }
+            let (Some(s), Some(t)) = (s, t) else {
+                return Err(PgError::internal("DROP CAST: a missing type was not reported"));
+            };
             let (sn, tn) = (display_name(&env, s), display_name(&env, t));
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("cast from type {sn} to type {tn} does not exist")));
         };
