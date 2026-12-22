@@ -1676,9 +1676,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
                 return Ok(BoundStatement::Noop {
                     tag: "ALTER TABLE".to_string(),
                     notices: vec![errors::kind_does_not_exist_skipping(
-                        "relation",
-                        qn.schema_str(),
-                        &qn.name,
+                        "relation", None, &qn.name,
                     )],
                 });
             }
@@ -1844,7 +1842,7 @@ pub fn bind_alter_index_rename(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1888,7 +1886,7 @@ pub fn bind_alter_index_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1932,7 +1930,7 @@ pub fn bind_alter_table_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -1975,7 +1973,7 @@ pub fn bind_alter_table_cluster(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -2033,7 +2031,7 @@ pub fn bind_alter_view_options(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),
@@ -2077,7 +2075,7 @@ pub fn bind_alter_view_column_default(
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER VIEW".to_string(),
-                notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
             })
         }
         None => return Err(missing_relation(&qn)),

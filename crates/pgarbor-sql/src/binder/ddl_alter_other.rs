@@ -370,7 +370,7 @@ pub fn bind_alter_sequence(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "sequence")),
         None if if_exists => {
-            return Ok(noop("ALTER SEQUENCE", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER SEQUENCE", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
         None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
     };
@@ -544,7 +544,7 @@ pub fn bind_alter_table_set_schema(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "table")),
         None if if_exists => {
-            return Ok(noop("ALTER TABLE", errors::kind_does_not_exist_skipping("relation", rel_schema, &qn.name)))
+            return Ok(noop("ALTER TABLE", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
         None => return Err(errors::relation_does_not_exist(rel_schema, &qn.name)),
     };
@@ -569,7 +569,7 @@ pub fn bind_alter_view_owner(b: &mut Binder, if_exists: bool, name: &ObjectName,
         }
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {
-            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
         None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
     };
@@ -598,7 +598,7 @@ pub fn bind_alter_view_rename(
         }
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {
-            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", schema, &qn.name)))
+            return Ok(noop("ALTER VIEW", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
         None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
     };
@@ -736,7 +736,7 @@ pub fn bind_alter_matview(
         None if if_exists => {
             return Ok(noop(
                 "ALTER MATERIALIZED VIEW",
-                errors::kind_does_not_exist_skipping("relation", schema, &qn.name),
+                errors::kind_does_not_exist_skipping("relation", None, &qn.name),
             ))
         }
         None => return Err(errors::relation_does_not_exist(schema, &qn.name)),
