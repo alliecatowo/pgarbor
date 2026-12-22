@@ -1,17 +1,109 @@
-# Documented: the creator must own the type and the functions, and have USAGE on the language. Quarantined: exercising it needs a second login role, and roles are cluster-global, so it cannot be isolated per case.
+# The creator must own the type and both functions, and have USAGE on the type and the language and EXECUTE on the functions. Each is withheld in turn.
 id: cmd-create-transform.owner-and-usage-privileges
 title: "CREATE TRANSFORM requires type ownership, language USAGE and function EXECUTE for the creating role"
 family: cmd-create-transform
 tier: extended
-feature_ids: [create-transform, privileges, ownership]
-required_capabilities: [create-transform, create-role, set-role]
+feature_ids: [create-transform, privileges, ownership, roles]
+required_capabilities: [create-transform, roles, set-role, create-type, create-function, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "ref/create_transform.sgml#sql-createtransform-description"
 sessions: [a]
+setup: |
+  CREATE ROLE ct_owner NOLOGIN;
+  CREATE ROLE ct_other NOLOGIN;
+  CREATE TYPE ct_priv_t AS (a int4);
+  CREATE FUNCTION ct_from(internal) RETURNS internal LANGUAGE internal STABLE AS 'int4recv';
+  CREATE FUNCTION ct_to(internal) RETURNS ct_priv_t LANGUAGE internal STABLE AS 'int4recv';
+  ALTER TYPE ct_priv_t OWNER TO ct_owner;
+  ALTER FUNCTION ct_from(internal) OWNER TO ct_owner;
+  ALTER FUNCTION ct_to(internal) OWNER TO ct_owner;
+  REVOKE USAGE ON TYPE ct_priv_t FROM PUBLIC, ct_owner;
+  REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION ct_from(internal) FROM PUBLIC, ct_owner;
+  REVOKE EXECUTE ON FUNCTION ct_to(internal) FROM PUBLIC, ct_owner;
 steps:
   - sql: |
-      SET ROLE ct_nonowner
+      SET ROLE ct_other
     expect: ok
-quarantine:
-  reason: "requires creating a non-owner role; roles are cluster-global and cannot be isolated in a per-case database"
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "not the owner of the type"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "owns type and functions, but has no USAGE on the type"
+  - sql: |
+      RESET ROLE; GRANT USAGE ON TYPE ct_priv_t TO ct_owner; SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "no USAGE on the language"
+  - sql: |
+      RESET ROLE; GRANT USAGE ON LANGUAGE plpgsql TO ct_owner; SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "owns the from-SQL function but has no EXECUTE on it"
+  - sql: |
+      RESET ROLE; GRANT EXECUTE ON FUNCTION ct_from(internal) TO ct_owner; SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "owns the to-SQL function but has no EXECUTE on it"
+  - sql: |
+      RESET ROLE; GRANT EXECUTE ON FUNCTION ct_to(internal) TO ct_owner; ALTER FUNCTION ct_from(internal) OWNER TO ct_other; SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "does not own the from-SQL function"
+  - sql: |
+      RESET ROLE; ALTER FUNCTION ct_from(internal) OWNER TO ct_owner; ALTER FUNCTION ct_to(internal) OWNER TO ct_other; SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: error
+    sqlstate: "42501"
+    comment: "does not own the to-SQL function"
+  - sql: |
+      RESET ROLE; ALTER FUNCTION ct_to(internal) OWNER TO ct_owner
+    expect: ok
+  - sql: |
+      SELECT count(*) AS transforms FROM pg_transform WHERE trftype = 'ct_priv_t'::regtype
+    expect: rows
+    order: ordered
+    comment: "no refused statement created anything"
+  - sql: |
+      SET ROLE ct_owner
+    expect: ok
+  - sql: |
+      CREATE TRANSFORM FOR ct_priv_t LANGUAGE plpgsql (FROM SQL WITH FUNCTION ct_from(internal), TO SQL WITH FUNCTION ct_to(internal))
+    expect: ok
+    comment: "every requirement is met"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT count(*) AS transforms FROM pg_transform WHERE trftype = 'ct_priv_t'::regtype
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP TRANSFORM FOR ct_priv_t LANGUAGE plpgsql; DROP OWNED BY ct_owner, ct_other; DROP ROLE ct_owner, ct_other
+    expect: ok

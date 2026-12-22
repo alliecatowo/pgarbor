@@ -1,17 +1,56 @@
-# Documented: only a superuser may create a base type. Needs a non-superuser role to exercise, which is a cluster-global side effect.
+# Only a superuser may create a base type: a role with CREATE on the schema is refused and the shell type stays a shell.
 id: cmd-create-type.base-type-superuser-requirement
 title: "Base type creation by a non-superuser is rejected"
 family: cmd-create-type
 tier: extended
 feature_ids: [create-type, base-types, privileges, errors]
-required_capabilities: [create-type, roles, errors]
+required_capabilities: [create-type, create-function, create-role, set-role, grant, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/create_type.sgml#sql-createtype (Base Types)"
-quarantine:
-  reason: "requires a non-superuser role (CREATE ROLE is cluster-global and cannot be isolated to one per-case database)"
+sessions: [a]
+setup: |
+  CREATE ROLE ctype_role;
+  GRANT CREATE ON SCHEMA public TO ctype_role;
+  CREATE TYPE ctype_base;
+  CREATE FUNCTION ctype_in(cstring) RETURNS ctype_base LANGUAGE internal STRICT IMMUTABLE AS 'int4in';
+  CREATE FUNCTION ctype_out(ctype_base) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'int4out';
 steps:
   - sql: |
-      CREATE TYPE qbase (INPUT = int4in, OUTPUT = int4out, INTERNALLENGTH = 4)
+      SET ROLE ctype_role
+    expect: ok
+  - sql: |
+      CREATE TYPE ctype_base (INPUT = ctype_in, OUTPUT = ctype_out, INTERNALLENGTH = 4, PASSEDBYVALUE)
     expect: error
     sqlstate: "42501"
+    comment: "must be superuser"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT typname, typtype, typisdefined, pg_get_userbyid(typowner) = current_user AS owned_by_superuser FROM pg_type WHERE typname = 'ctype_base'
+    expect: rows
+    order: ordered
+    comment: "still a shell type"
+  - sql: |
+      CREATE TYPE ctype_base (INPUT = ctype_in, OUTPUT = ctype_out, INTERNALLENGTH = 4, PASSEDBYVALUE)
+    expect: ok
+    comment: "a superuser may"
+  - sql: |
+      SELECT typname, typtype, typisdefined, pg_get_userbyid(typowner) = current_user AS owned_by_superuser FROM pg_type WHERE typname = 'ctype_base'
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT '42'::ctype_base
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP TYPE ctype_base CASCADE
+    expect: ok
+    comment: "also drops the two I/O functions"
+  - sql: |
+      DROP OWNED BY ctype_role
+    expect: ok
+  - sql: |
+      DROP ROLE ctype_role
+    expect: ok

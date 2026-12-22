@@ -1,0 +1,426 @@
+{
+  "case_id": "cmd-create-type.base-type-superuser-requirement",
+  "case_sha256": "2083299b2ca0ff89f4ffb9816c6b061254fdb3e6d52d7f3e84d0a1b5118e824c",
+  "format": "pgarbor-expected/1",
+  "reference": {
+    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
+    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
+    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+  },
+  "transcript": {
+    "case_id": "cmd-create-type.base-type-superuser-requirement",
+    "endpoint": "reference",
+    "setup": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "return type ctype_base is only a shell",
+            "severity": "NOTICE",
+            "sqlstate": "42809"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "argument type ctype_base is only a shell",
+            "severity": "NOTICE",
+            "sqlstate": "42809"
+          }
+        ],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "CREATE ROLE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          },
+          {
+            "columns": [],
+            "command_tag": "GRANT",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          },
+          {
+            "columns": [],
+            "command_tag": "CREATE TYPE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          },
+          {
+            "columns": [],
+            "command_tag": "CREATE FUNCTION",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          },
+          {
+            "columns": [],
+            "command_tag": "CREATE FUNCTION",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "setup",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ],
+    "steps": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "SET",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 1,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": null,
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "must be superuser to create a base type",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "42501",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 2,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "RESET",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 3,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 2,
+                "format": 0,
+                "name": "typname",
+                "table_oid": 1247,
+                "type_oid": 19,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 7,
+                "format": 0,
+                "name": "typtype",
+                "table_oid": 1247,
+                "type_oid": 18,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 10,
+                "format": 0,
+                "name": "typisdefined",
+                "table_oid": 1247,
+                "type_oid": 16,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "owned_by_superuser",
+                "table_oid": 0,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "ctype_base",
+                "p",
+                "f",
+                "t"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 4,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "CREATE TYPE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 5,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 2,
+                "format": 0,
+                "name": "typname",
+                "table_oid": 1247,
+                "type_oid": 19,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 7,
+                "format": 0,
+                "name": "typtype",
+                "table_oid": 1247,
+                "type_oid": 18,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 10,
+                "format": 0,
+                "name": "typisdefined",
+                "table_oid": 1247,
+                "type_oid": 16,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "owned_by_superuser",
+                "table_oid": 0,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "ctype_base",
+                "b",
+                "t",
+                "t"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 6,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "ctype_base",
+                "table_oid": 0,
+                "type_oid": 1000000001,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "42"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 7,
+        "kind": "sql",
+        "notices": [
+          {
+            "context": null,
+            "detail": "drop cascades to function ctype_in(cstring)\ndrop cascades to function ctype_out(ctype_base)",
+            "hint": null,
+            "message": "drop cascades to 2 other objects",
+            "severity": "NOTICE",
+            "sqlstate": "00000"
+          }
+        ],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DROP TYPE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 8,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DROP OWNED",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 9,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "DROP ROLE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 {
   "case_id": "doc-functions-datetime.at-time-zone-variants",
-  "case_sha256": "4f66864d44740bb2fa35a947f7cf99ab273595b32220fafc95d7bdfa491495f1",
+  "case_sha256": "56941095939fe2d8dff9da541b7c351654e44f312af6fb2491b7f2440c846a77",
   "format": "pgarbor-expected/1",
   "reference": {
     "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
@@ -48,7 +48,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "doc_ts_to_tz",
+                "name": "ts_to_tstz",
                 "table_oid": 0,
                 "type_oid": 1184,
                 "typmod": -1
@@ -56,7 +56,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "doc_tz_to_ts",
+                "name": "tstz_to_ts",
                 "table_oid": 0,
                 "type_oid": 1114,
                 "typmod": -1
@@ -64,7 +64,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "doc_timetz",
+                "name": "timetz_to_utc",
                 "table_oid": 0,
                 "type_oid": 1266,
                 "typmod": -1
@@ -101,7 +101,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "iv_zone",
+                "name": "ts_local",
                 "table_oid": 0,
                 "type_oid": 1184,
                 "typmod": -1
@@ -109,9 +109,17 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "iv_zone_tz",
+                "name": "tstz_local",
                 "table_oid": 0,
                 "type_oid": 1114,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "timetz_local",
+                "table_oid": 0,
+                "type_oid": 1266,
                 "typmod": -1
               }
             ],
@@ -121,8 +129,9 @@
             "param_type_oids": null,
             "rows": [
               [
-                "2001-02-17 04:38:40+00",
-                "2001-02-16 17:38:40"
+                "2001-02-16 20:38:40+00",
+                "2001-02-17 01:38:40",
+                "10:34:17+00"
               ]
             ]
           }
@@ -137,6 +146,103 @@
         "elapsed_ms": 0,
         "harness_error": null,
         "index": 3,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "summer_ts",
+                "table_oid": 0,
+                "type_oid": 1184,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "summer_tstz",
+                "table_oid": 0,
+                "type_oid": 1114,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "2001-07-17 02:38:40+00",
+                "2001-07-16 19:38:40"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 4,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "ts_iv",
+                "table_oid": 0,
+                "type_oid": 1184,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "tstz_iv",
+                "table_oid": 0,
+                "type_oid": 1114,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "timetz_iv",
+                "table_oid": 0,
+                "type_oid": 1266,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "2001-02-17 04:38:40+00",
+                "2001-02-16 17:38:40",
+                "02:34:17-08"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 5,
         "kind": "sql",
         "notices": [],
         "results": [
@@ -169,9 +275,9 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "same_as_op",
+                "name": "fn_timetz_iv",
                 "table_oid": 0,
-                "type_oid": 16,
+                "type_oid": 1266,
                 "typmod": -1
               }
             ],
@@ -184,6 +290,59 @@
                 "2001-02-17 03:38:40+00",
                 "2001-02-16 18:38:40",
                 "10:34:17+00",
+                "02:34:17-08"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 6,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "ts_same",
+                "table_oid": 0,
+                "type_oid": 16,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "tstz_same",
+                "table_oid": 0,
+                "type_oid": 16,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "timetz_same",
+                "table_oid": 0,
+                "type_oid": 16,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "t",
+                "t",
                 "t"
               ]
             ]
@@ -198,7 +357,7 @@
         "connection_lost": false,
         "elapsed_ms": 0,
         "harness_error": null,
-        "index": 4,
+        "index": 7,
         "kind": "sql",
         "notices": [],
         "results": [
@@ -220,7 +379,7 @@
         "connection_lost": false,
         "elapsed_ms": 0,
         "harness_error": null,
-        "index": 5,
+        "index": 8,
         "kind": "sql",
         "notices": [],
         "results": [
@@ -229,7 +388,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "local_ts",
+                "name": "ts_local",
                 "table_oid": 0,
                 "type_oid": 1184,
                 "typmod": -1
@@ -237,7 +396,7 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "local_tstz",
+                "name": "tstz_local",
                 "table_oid": 0,
                 "type_oid": 1114,
                 "typmod": -1
@@ -245,9 +404,17 @@
               {
                 "column_attnum": 0,
                 "format": 0,
-                "name": "local_timetz",
+                "name": "fn_ts_local",
                 "table_oid": 0,
-                "type_oid": 1266,
+                "type_oid": 1184,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "fn_tstz_local",
+                "table_oid": 0,
+                "type_oid": 1114,
                 "typmod": -1
               }
             ],
@@ -259,7 +426,8 @@
               [
                 "2001-02-16 20:38:40-07",
                 "2001-02-16 18:38:40",
-                "04:34:17-06"
+                "2001-02-16 20:38:40-07",
+                "2001-02-16 18:38:40"
               ]
             ]
           }
@@ -273,7 +441,73 @@
         "connection_lost": false,
         "elapsed_ms": 0,
         "harness_error": null,
-        "index": 6,
+        "index": 9,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "SET",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 10,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "timetz_local",
+                "table_oid": 0,
+                "type_oid": 1266,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 0,
+                "format": 0,
+                "name": "fn_timetz_local",
+                "table_oid": 0,
+                "type_oid": 1266,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 1",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "03:34:17-07",
+                "03:34:17-07"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 11,
         "kind": "sql",
         "notices": [],
         "results": [
@@ -294,6 +528,80 @@
               "schema_name": null,
               "severity": "ERROR",
               "sqlstate": "42883",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 12,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": null,
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "time zone \"Mars/Olympus_Mons\" not recognized",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "22023",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 13,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": null,
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "interval time zone \"1 mon\" must not include months or days",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "22023",
               "table_name": null
             },
             "kind": "error",
