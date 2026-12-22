@@ -5,6 +5,8 @@
 //! on another database keeps one overlay and routes each key to the tree that owns it.
 
 use pgarbor_branches::POSTGRES_DATABASE_OID;
+pub use pgarbor_common::shared_keys::{is_shared_key, shared_version_key};
+use pgarbor_common::shared_keys::{DESCRIPTION_KIND, SHARED_CLASSES, SHARED_KINDS};
 use pgarbor_common::{KvIter, KvRead, Oid, Result, SpaceId};
 use pgarbor_storage::TreeSnapshot;
 use std::iter::Peekable;
@@ -12,39 +14,6 @@ use std::ops::Bound;
 
 /// The database whose tree holds the shared rows.
 pub const SHARED_DATABASE_OID: Oid = POSTGRES_DATABASE_OID;
-
-/// Space-3 key holding the version of the shared catalogs.
-pub const SHARED_VERSION_NAME: &[u8] = b"cat:shared_version";
-
-/// Catalogs PostgreSQL marks `relisshared` (their comments are shared too): pg_tablespace,
-/// pg_authid, pg_auth_members, pg_database, pg_replication_origin, pg_subscription,
-/// pg_parameter_acl. Sorted.
-const SHARED_CLASSES: [Oid; 7] = [1213, 1260, 1261, 1262, 6000, 6100, 6243];
-
-/// Kind bytes (space 1) of the shared object rows: role, database, membership. Sorted.
-const SHARED_KINDS: [u8; 3] = [b'a', b'd', b'm'];
-const DESCRIPTION_KIND: u8 = b'D';
-
-pub fn shared_version_key() -> Vec<u8> {
-    let mut k = SpaceId::BRANCH_META.prefix().to_vec();
-    k.extend_from_slice(SHARED_VERSION_NAME);
-    k
-}
-
-/// True when `key` belongs to the shared tree.
-pub fn is_shared_key(key: &[u8]) -> bool {
-    if let Some(rest) = key.strip_prefix(&SpaceId::CATALOG.prefix()) {
-        return match rest.split_first() {
-            Some((&DESCRIPTION_KIND, d)) => d
-                .get(..4)
-                .and_then(|b| b.try_into().ok())
-                .is_some_and(|b| SHARED_CLASSES.contains(&u32::from_be_bytes(b))),
-            Some((kind, _)) => SHARED_KINDS.contains(kind),
-            None => false,
-        };
-    }
-    key.strip_prefix(&SpaceId::BRANCH_META.prefix()) == Some(SHARED_VERSION_NAME)
-}
 
 /// The disjoint ranges `[low, high)` that hold exactly the shared keys, in key order.
 fn shared_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
