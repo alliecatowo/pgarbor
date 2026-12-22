@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use pgarbor_branches::{BranchRecord, BranchRef, ForkBase, ForkStatus, ResetTarget};
 use pgarbor_common::{KvRead, PageId};

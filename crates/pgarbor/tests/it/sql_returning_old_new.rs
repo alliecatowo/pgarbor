@@ -1,5 +1,5 @@
 //! RETURNING `old` / `new`: whole rows, missing rows, joined column origins. Expected results are PostgreSQL 18.6's.
-mod support;
+use crate::support;
 
 use pgarbor::Database;
 use pgarbor_types::Datum;
