@@ -27,6 +27,7 @@ mod large_objects;
 mod explain_settings;
 mod pretty_viewdef;
 mod relation_size;
+mod row_versions;
 mod timezone_views;
 mod rename_stored_text;
 mod shared_catalog_ddl;

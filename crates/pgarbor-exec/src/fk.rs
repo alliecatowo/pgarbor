@@ -559,6 +559,8 @@ fn referenced_row_exists(
 
 /// NO ACTION check for a vanished referenced key (module docs).
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
+    // PG looks for the key and then for rows that refer to it with two `SELECT ... FOR KEY SHARE`.
+    ex.txn().next_command()?;
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     // A partitioned referenced table (the target of a cross-partition UPDATE) stores its keys in
@@ -582,6 +584,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
             return Ok(());
         }
     }
+    ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
     let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
     if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
@@ -744,7 +747,9 @@ fn change_referencing(
     old_key: &[Datum],
     new_key: Option<&[Datum]>,
 ) -> Result<()> {
+    // PG runs the action as a query of its own.
     ex.rt.versions.next_command();
+    ex.output_command()?;
     let snapshot = ex.cx.se.env.snapshot();
     // Its BEFORE triggers may write the rows it is about to change.
     let has_triggers = snapshot

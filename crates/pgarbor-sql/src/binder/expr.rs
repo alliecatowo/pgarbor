@@ -346,8 +346,8 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
     resolved.and_then(|e| reject_stored_system_column(ec, e, pos))
 }
 
-/// System columns other than `tableoid` are readable in queries. PG refuses them in CHECK constraints and
-/// generation expressions (`scanNSItemForColumn`). The other clauses DDL stores or evaluates apart from a
+/// System columns other than `tableoid` are readable in queries. PG refuses them in CHECK constraints,
+/// generation expressions and MERGE WHEN conditions (`scanNSItemForColumn`). The other clauses DDL stores or evaluates apart from a
 /// scan have no row version here: 0A000, which callers with a PG error of their own replace.
 fn reject_stored_system_column(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<BoundExpr> {
     let name = match &e.kind {
@@ -363,6 +363,10 @@ fn reject_stored_system_column(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> R
         ExprClause::GeneratedColumn => PgError::new(
             SqlState::INVALID_COLUMN_REFERENCE,
             format!("cannot use system column \"{name}\" in column generation expression"),
+        ),
+        ExprClause::Other(super::merge::WHEN_CONDITIONS) => PgError::new(
+            SqlState::INVALID_COLUMN_REFERENCE,
+            format!("cannot use system column \"{name}\" in MERGE WHEN condition"),
         ),
         ExprClause::DomainCheck
         | ExprClause::IndexExpression

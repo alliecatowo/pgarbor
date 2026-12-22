@@ -629,7 +629,10 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     }
     // System columns exist only for plain relations (PG `scanRTEForColumn`, RTE_RELATION).
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
-        let is_relation = entry_at(scope, rt).map(|e| matches!(e.kind, RangeKind::Relation { .. })).unwrap_or(false);
+        // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
+        let is_relation = entry_at(scope, rt).is_some_and(|e| {
+            matches!(e.kind, RangeKind::Relation { pseudo, .. } if pseudo != Some(PseudoRelation::Excluded))
+        });
         if is_relation {
             let ty = system_type(attnum);
             let expr = BoundExpr::column(0, rt, attnum, ty);
