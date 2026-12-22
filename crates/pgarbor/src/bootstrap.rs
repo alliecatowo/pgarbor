@@ -198,6 +198,7 @@ fn build_session(
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
+        signatures: RefCell::default(),
         error_since_sync: false,
         pipelining: false,
         closed: false,
