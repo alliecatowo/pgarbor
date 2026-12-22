@@ -60,12 +60,15 @@ use super::target_table::{self, DmlKind};
 use super::insert_target::{self, InsertCol};
 use super::returning::bind_returning;
 use super::values::{self, InsertTargetCol};
+use super::rule_rewrite;
 use crate::diag;
 use crate::ir::{
     AccessNeeded, BoundExpr, BoundInsert, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, ExprKind, FromItem,
     GroupBy, InsertSource, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, TargetColumn,
-    TargetEntry, TargetTable, ConflictAction, WcoKind,
+    TargetEntry, TargetTable, ConflictAction, WcoKind, BoundValues,
 };
+use pgarbor_catalog::model::RelKind;
+use pgarbor_types::{registry, TypeId};
 
 /// SQLSTATE 428C9 (`GENERATED_ALWAYS`): a non-DEFAULT value for an identity ALWAYS or generated column.
 const GENERATED_ALWAYS: SqlState = SqlState(*b"428C9");
@@ -319,7 +322,8 @@ fn bind_source(
 
 /// VALUES source: cells are assignment-coerced by `values::bind_values_body` (indirected entries with
 /// the part's type); here the identity and generated rules are applied per cell, and the cells of
-/// one target column fold into one value (`insert_target::fold`).
+/// one target column fold into one value (`insert_target::fold`). Where folding would reorder the
+/// cells of several rows, the source is built by [`evaluate_then_fold`] instead.
 fn bind_values_source(
     b: &mut Binder,
     vals: &Values,
@@ -342,15 +346,87 @@ fn bind_values_source(
         });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
-    let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(bound.rows.len());
+    let mut slots: Vec<Vec<BoundExpr>> = Vec::with_capacity(bound.rows.len());
     for row in bound.rows {
         let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
         for (cell, entry) in row.into_iter().zip(used.iter()) {
             cells.push(bind_entry_cell(target, entry, cell, overriding)?);
         }
-        rows.push(fold_cells(b, target, used, &attnums, &cells)?);
+        slots.push(cells);
+    }
+    // One row plans as a target list over its expressions, which PG also evaluates column by column.
+    if slots.len() > 1 && parts_interleaved(used) {
+        if let Some(source) = evaluate_then_fold(b, target, used, &slots, overriding)? {
+            return Ok(source);
+        }
+    }
+    let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(slots.len());
+    for cells in &slots {
+        rows.push(fold_cells(b, target, used, &attnums, cells)?);
     }
     Ok((InsertSource::Values(rows), attnums))
+}
+
+/// Whether another column is named between two parts of one column, as in `(a[1], b, a[2])`.
+fn parts_interleaved(used: &[InsertCol]) -> bool {
+    used.iter().enumerate().any(|(i, entry)| {
+        used[..i].iter().rposition(|p| p.attnum == entry.attnum).is_some_and(|prev| prev + 1 != i)
+    })
+}
+
+/// VALUES lists as a derived table with one output per entry, under the folding projection: every
+/// row's cells are then evaluated in list order before its columns are assembled (PG plans the
+/// lists as a VALUES range table entry). `None` when a DEFAULT cell is left to the view rewriter.
+fn evaluate_then_fold(
+    b: &mut Binder,
+    target: &TargetTable,
+    used: &[InsertCol],
+    slots: &[Vec<BoundExpr>],
+    overriding: Option<Overriding>,
+) -> Result<Option<(InsertSource, Vec<i16>)>> {
+    // Columns the write computes itself (their cells can only mean DEFAULT) stay out of the source.
+    let mut kept: Vec<usize> = Vec::with_capacity(used.len());
+    for (i, entry) in used.iter().enumerate() {
+        let col = col_of(target, entry.attnum)?;
+        let computed = col.generated.is_some()
+            || match col.identity {
+                Some(IdentityKind::Always) => overriding != Some(Overriding::System),
+                Some(IdentityKind::ByDefault) => overriding == Some(Overriding::User),
+                None => false,
+            };
+        if !computed {
+            kept.push(i);
+        }
+    }
+    let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(slots.len());
+    for cells in slots {
+        let mut row = Vec::with_capacity(kept.len());
+        for &i in &kept {
+            let mut cell = cells[i].clone();
+            if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
+                let col = col_of(target, used[i].attnum)?;
+                cell = match &col.default {
+                    Some(default) => default.clone(),
+                    None if target.kind == RelKind::View => return Ok(None),
+                    // A domain still checks the NULL.
+                    None => {
+                        let base = TypeId::of(registry::base_type(b.env, col.ty.oid));
+                        coerce::coerce_assignment(b, &BoundArg::new(BoundExpr::null(base), None), &col.name, col.ty)?
+                    }
+                };
+            }
+            // Two levels down: under the projection, inside its derived table.
+            row.push(rule_rewrite::deepen(cell, 2)?);
+        }
+        rows.push(row);
+    }
+    let types: Vec<TypeId> = rows.first().map(|r| r.iter().map(|c| c.ty).collect()).unwrap_or_default();
+    let output = types.iter().map(|ty| OutputColumn { name: "column".into(), ty: *ty, origin: None }).collect();
+    let inner = rule_rewrite::query_of(QueryBody::Values(BoundValues { rows, types }), output);
+    let entries: Vec<InsertCol> = kept.iter().map(|&i| used[i].clone()).collect();
+    let attnums = insert_target::distinct_attnums(&entries);
+    let q = coercing_projection(b, inner, target, &entries, &attnums, &vec![None; entries.len()])?;
+    Ok(Some((InsertSource::Query(Box::new(q)), attnums)))
 }
 
 /// One source cell of an entry. A whole column takes the usual identity and generated rules; a part
