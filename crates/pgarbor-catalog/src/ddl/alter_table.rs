@@ -498,8 +498,19 @@ impl<'a> CatalogTxn<'a> {
         }
         if composite {
             self.queue_composite_conform(&rel)?;
+            // Typed tables follow their type (the statement required CASCADE).
+            for typed in self.typed_tables(&rel)? {
+                self.add_column(typed, column, if_not_exists)?;
+            }
         }
         Ok(Some(attnum))
+    }
+
+    /// Tables created `OF` the composite type behind `composite`.
+    fn typed_tables(&mut self, composite: &Relation) -> Result<Vec<Oid>> {
+        let snap = self.snapshot()?;
+        let typed = snap.user_relations().filter(|r| r.of_type == Some(composite.rowtype));
+        Ok(typed.map(|r| r.oid).collect())
     }
 
     /// ALTER TABLE DROP COLUMN (module docs). `Ok(false)` when skipped by `missing_ok`.
@@ -525,6 +536,11 @@ impl<'a> CatalogTxn<'a> {
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
         if rel.kind == RelKind::CompositeType {
             self.queue_composite_conform(&rel)?;
+        }
+        if rel.kind == RelKind::CompositeType {
+            for typed in self.typed_tables(&rel)? {
+                self.drop_column(typed, column, behavior, missing_ok)?;
+            }
         }
         Ok(true)
     }
@@ -739,6 +755,8 @@ impl<'a> CatalogTxn<'a> {
         needs_rewrite: bool,
     ) -> Result<()> {
         let rel = self.alterable_relation(table, "ALTER COLUMN TYPE")?;
+        // Kept for the typed tables that follow a composite type.
+        let typed_default = new_default.clone();
         let attnum = match rel.column_by_name(column) {
             Some(c) => c.attnum,
             None => {
@@ -924,11 +942,15 @@ impl<'a> CatalogTxn<'a> {
         for (ix_oid, positions) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
+            let old_collation = old_col.collation;
             self.update_index(ix_oid, move |ix| {
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {
                         k.type_id = tid;
-                        k.collation = collation;
+                        // A key written with its own COLLATE keeps it.
+                        if k.collation == old_collation || collation == 0 {
+                            k.collation = collation;
+                        }
                         if let Some((_, o)) = classes.iter().find(|(at, _)| *at == p) {
                             k.opclass = *o;
                         }
@@ -982,6 +1004,11 @@ impl<'a> CatalogTxn<'a> {
             }
         } else if needs_rewrite && rel.kind.has_storage() {
             self.follow_up(FollowUp::RewriteTable { table });
+        }
+        if rel.kind == RelKind::CompositeType {
+            for typed in self.typed_tables(&rel)? {
+                self.alter_column_type(typed, column, new_type, new_collation, new_ndims, typed_default.clone(), true)?;
+            }
         }
         Ok(())
     }

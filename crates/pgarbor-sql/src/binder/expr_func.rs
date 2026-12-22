@@ -93,7 +93,7 @@ use crate::ir::{ArrayExpr, BoolExpr, BoolOp, BoundExpr, CoercionForm, ExprKind, 
 /// `pg_catalog` schema name (builtin procedures and the special-syntax rewrites).
 const PG_CATALOG: &str = "pg_catalog";
 /// First OID of user-defined objects; builtin procs are below it.
-const FIRST_USER_OID: Oid = 16384;
+pub(super) const FIRST_USER_OID: Oid = 16384;
 /// `DEFAULT_SLOT` of `ResolvedFunc::arg_order` (a declared parameter filled from its default).
 const DEFAULT_SLOT: usize = usize::MAX;
 /// Maximum precision of `TIME` / `TIMESTAMP` (PG `MAX_TIME_PRECISION`, `MAX_TIMESTAMP_PRECISION`).
@@ -1216,7 +1216,10 @@ fn resolve_with(
     pos: Option<u32>,
 ) -> Result<ResolvedFunc> {
     let call = FuncCall { name: name.to_string(), arg_types, arg_names, variadic_keyword: variadic_kw };
-    func::resolve_function(b.env, &call, cands).map_err(|e| diag::with_position(e, pos))
+    func::resolve_function(b.env, &call, cands).map_err(|e| {
+        // PG `enforce_generic_type_consistency` reports no error position.
+        if e.sqlstate == SqlState::DATATYPE_MISMATCH { e } else { diag::with_position(e, pos) }
+    })
 }
 
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].

@@ -240,7 +240,7 @@ pub fn exec_maintenance(
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex => reindex(cx, targets, false),
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false),
         MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
     }
 }
@@ -256,14 +256,28 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid]) -> Result<ExecResult> {
         crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     if let &[table, index] = targets {
-        let changes: Vec<(Oid, bool)> = cx
-            .se
-            .env
-            .snapshot()
-            .indexes_of(table)
-            .into_iter()
-            .filter(|i| i.clustered != (i.oid == index))
-            .map(|i| (i.oid, i.oid == index))
+        // A partitioned table keeps no flag of its own: each leaf partition marks its part of `index`.
+        let snap = cx.se.env.snapshot();
+        let mut marks = Vec::new();
+        if snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+            let mut leaves = Vec::new();
+            partition_items(snap, table, Some(index), &mut leaves)?;
+            marks.extend(leaves.iter().filter_map(|l| Some((l.table, *l.indexes.first()?))));
+        } else {
+            marks.push((table, index));
+        }
+        for &(leaf, _) in marks.iter().filter(|m| m.0 != table) {
+            crate::rel_locks::lock_relation(cx, leaf, CoreLockMode::AccessExclusive)?;
+        }
+        let snap = cx.se.env.snapshot();
+        let changes: Vec<(Oid, bool)> = marks
+            .iter()
+            .flat_map(|&(table, index)| {
+                snap.indexes_of(table)
+                    .into_iter()
+                    .filter(move |i| i.clustered != (i.oid == index))
+                    .map(move |i| (i.oid, i.oid == index))
+            })
             .collect();
         if !changes.is_empty() {
             run_ddl(cx, move |d| {

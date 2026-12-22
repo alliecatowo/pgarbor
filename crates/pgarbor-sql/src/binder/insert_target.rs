@@ -9,10 +9,10 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
-use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart};
+use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart, Subscript};
 
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr_misc::bind_subscripts;
+use super::expr_misc::{bind_jsonb_assign_subscripts, bind_subscripts};
 use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
@@ -92,7 +92,7 @@ pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName)
     let text = match obj.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => match id.value.strip_prefix(INSERT_TARGET_MARKER) {
             Some(text) => text,
-            None => return bind_path(b, target, id.clone(), std::iter::empty(), pos),
+            None => return bind_path(b, target, id.clone(), std::iter::empty(), pos, false),
         },
         _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
     };
@@ -111,23 +111,25 @@ pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName)
                     let mut it = ids.into_iter();
                     let first = it.next().ok_or_else(|| PgError::internal("empty INSERT column entry"))?;
                     let rest: Vec<AccessExpr> = it.map(|id| AccessExpr::Dot(Expr::Identifier(id))).collect();
-                    return bind_path(b, target, first, rest.into_iter().chain(access_chain), pos);
+                    return bind_path(b, target, first, rest.into_iter().chain(access_chain), pos, false);
                 }
                 _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
             };
-            return bind_path(b, target, root, access_chain.into_iter(), pos);
+            return bind_path(b, target, root, access_chain.into_iter(), pos, false);
         }
         _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
     };
-    bind_path(b, target, root, chain.into_iter(), pos)
+    bind_path(b, target, root, chain.into_iter(), pos, false)
 }
 
-fn bind_path(
+/// Bind an indirection path below column `root`, for an INSERT column entry or an UPDATE `SET` target.
+pub(super) fn bind_path(
     b: &mut Binder,
     target: &TargetTable,
     root: Ident,
     chain: impl Iterator<Item = AccessExpr>,
     pos: Option<u32>,
+    update: bool,
 ) -> Result<InsertCol> {
     let name = b.ident(&root);
     let col = match target.live_columns().find(|c| c.name == name) {
@@ -147,6 +149,7 @@ fn bind_path(
     while i < pieces.len() {
         match &pieces[i] {
             Piece::Field(id) => {
+                require_not_nested_domain(b, cur, update && !path.is_empty())?;
                 let step = field_step(b, cur, id, &col.name, pos)?;
                 cur = step.ty();
                 path.push(step);
@@ -164,13 +167,23 @@ fn bind_path(
                         Piece::Field(_) => None,
                     })
                     .collect();
-                let step = subscript_step(b, cur, &run, pos)?;
+                require_not_nested_domain(b, cur, update && !path.is_empty())?;
+                let step = subscript_step(b, cur, &run, pos, update)?;
                 cur = step.ty();
                 path.push(step);
             }
         }
     }
     Ok(InsertCol { attnum: col.attnum, pos, path })
+}
+
+/// A part of a domain-typed field or element would have to be checked against the domain again, which
+/// [`compose`] does not do. The column's own domain is checked on the finished value.
+fn require_not_nested_domain(b: &Binder, cur: TypeId, nested: bool) -> Result<()> {
+    if nested && registry::base_type(b.env, cur.oid) != cur.oid {
+        return Err(PgError::unimplemented("SQL-28", "assignment into a part of a domain-typed field or element"));
+    }
+    Ok(())
 }
 
 /// A `.field` step on a value of type `cur` (PG `transformAssignmentIndirection`, the field case).
@@ -206,10 +219,24 @@ fn field_step(b: &mut Binder, cur: TypeId, id: &Ident, column: &str, pos: Option
 
 /// A run of subscripts on a value of type `cur`. The subscripts bind as in a read (`bind_subscripts`),
 /// so a slice anywhere makes every subscript a slice and an index then reads `[1:idx]`.
-fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u32>) -> Result<Step> {
+fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u32>, update: bool) -> Result<Step> {
     let base = registry::base_type(b.env, cur.oid);
-    if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
+    let fixed_length = matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX);
+    if fixed_length && !update {
         return Err(PgError::unimplemented("SQL-28", "subscript assignment into a fixed-length geometric column in INSERT"));
+    }
+    if !fixed_length && base != oids::JSONB && registry::element_type_of(b.env, base).is_none() {
+        let msg = format!("cannot subscript type {} because it does not support subscripting", b.type_name(TypeId::of(base)));
+        return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
+    }
+    if fixed_length && run.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. }))) {
+        let msg = "updates on slices of fixed-length arrays not implemented";
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+    }
+    if update && base == oids::JSONB {
+        // Each subscript is one key or index of the path; the assigned value is jsonb.
+        let items = bind_jsonb_assign_subscripts(b, run, ExprCtx::update_set())?;
+        return Ok(Step::Subscript { items, is_slice: false, ty: TypeId::of(oids::JSONB) });
     }
     let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
     let bound = bind_subscripts(b, arg, run, ExprCtx::update_set())?;
@@ -232,7 +259,7 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
 /// Each step's old part is read back with `FieldSelect` / `SubscriptExpr` only when more steps follow.
-fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
+pub(super) fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
     let Some((step, rest)) = path.split_first() else { return value };
     let container_ty = container.ty;
     match step {

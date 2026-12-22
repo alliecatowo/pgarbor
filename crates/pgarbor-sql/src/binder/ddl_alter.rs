@@ -53,6 +53,7 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
+use crate::parser::ALTER_CONSTRAINT_MARKER;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
@@ -105,6 +106,24 @@ fn dropped_placeholder(attnum: i16) -> String {
 }
 
 /// Columns that exist on every table but cannot be altered or dropped (PG `SystemAttributeDefinition`).
+/// Decode the item `parser::mark_alter_constraint` wrote.
+fn alter_constraint_cmd(b: &mut Binder, marked: &Ident) -> Result<AlterTableCmd> {
+    let (flags, name) = marked
+        .value
+        .strip_prefix(ALTER_CONSTRAINT_MARKER)
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or_else(|| PgError::internal("malformed ALTER CONSTRAINT marker"))?;
+    let mut flags = flags.chars().map(|c| match c {
+        'y' => Some(true),
+        'n' => Some(false),
+        _ => None,
+    });
+    let mut next = || flags.next().flatten();
+    let (deferrable, initially_deferred, enforced, quoted) = (next(), next(), next(), next());
+    let written = Ident { value: name.to_string(), quote_style: (quoted == Some(true)).then_some('"'), span: marked.span };
+    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced })
+}
+
 fn is_system_column(name: &str) -> bool {
     matches!(
         name,
@@ -369,6 +388,9 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::AddConstraint { .. } => "ADD CONSTRAINT",
         AlterTableOperation::DropConstraint { .. } => "DROP CONSTRAINT",
         AlterTableOperation::RenameConstraint { .. } => "RENAME CONSTRAINT",
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
+            "ALTER CONSTRAINT"
+        }
         AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
         AlterTableOperation::AlterColumn { op, .. } => match op {
             AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN TYPE",
@@ -1025,6 +1047,11 @@ fn cmd_alter_column_type(
     }
     let new_ty = rt.id;
     let scope = ev.scope_cols();
+    let (collate, using) = split_type_collation(using);
+    let new_collation = match &collate {
+        Some(name) => Some(bind_collation(b, name, new_ty)?),
+        None => None,
+    };
 
     // The USING expression (bound against the table) or the implicit conversion of the old value.
     let (using_bound, plain): (Option<BoundExpr>, bool) = match using {
@@ -1110,7 +1137,7 @@ fn cmd_alter_column_type(
     out.push(AlterTableCmd::AlterColumnType {
         column: col.to_string(),
         new_type: new_ty,
-        new_collation: None,
+        new_collation,
         new_ndims: rt.ndims,
         using: Some(coerced),
         new_default,
@@ -1118,6 +1145,29 @@ fn cmd_alter_column_type(
         needs_rewrite,
     });
     Ok(new_ty)
+}
+
+/// Separate the `COLLATE` name the parser folded into USING (`parser::ALTER_TYPE_COLLATE_MARKER`)
+/// from the written USING expression.
+fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Expr>) {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let Some(Expr::Function(f)) = using else { return (None, using) };
+    let marked = f.name.0.len() == 1
+        && f.name.0[0].as_ident().is_some_and(|i| i.value == crate::parser::ALTER_TYPE_COLLATE_MARKER);
+    let FunctionArguments::List(list) = &f.args else { return (None, using) };
+    if !marked {
+        return (None, using);
+    }
+    let mut args = list.args.iter().filter_map(|a| match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    });
+    let name = args.next().and_then(|e| match e {
+        Expr::Identifier(i) => Some(ObjectName::from(vec![i.clone()])),
+        Expr::CompoundIdentifier(parts) => Some(ObjectName::from(parts.clone())),
+        _ => None,
+    });
+    (name, args.next())
 }
 
 /// The stored default `stored` of `table`, coerced to the new type of its column.
@@ -1513,6 +1563,10 @@ fn bind_op(
             out.push(AlterTableCmd::RenameConstraint { old, new });
             Ok(())
         }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
+            out.push(alter_constraint_cmd(b, name)?);
+            Ok(())
+        }
         AlterTableOperation::ValidateConstraint { name } => {
             let cname = b.ident(name);
             out.push(AlterTableCmd::ValidateConstraint { name: cname });
@@ -1657,6 +1711,15 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     if kind != RelKind::CompositeType {
         return Err(errors::not_a(&qn.name, "composite type"));
     }
+    let snapshot = b.env.snapshot();
+    let rowtype = snapshot.relation(oid).map(|r| r.rowtype);
+    if actions.iter().any(|a| !a.cascade) && snapshot.user_relations().any(|r| r.of_type.is_some() && r.of_type == rowtype) {
+        return Err(PgError::new(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot alter type \"{}\" because it is the type of a typed table", qn.name),
+        )
+        .with_hint("Use ALTER ... CASCADE to alter the typed tables too."));
+    }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
 
     let mut retypes: Vec<AlterTableCmd> = Vec::new();
@@ -1716,6 +1779,82 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
         relation: oid,
         keyword: AlterRelKeyword::Type,
         commands: cmds,
+        only: false,
+    })))
+}
+
+/// ALTER TABLE ... ATTACH PARTITION.
+pub fn bind_attach_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+    for_values: &sqlparser::ast::ForValues,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+        if if_exists {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            });
+        }
+        return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
+    };
+    if kind != RelKind::PartitionedTable {
+        return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind)));
+    }
+    let child = qualify(b, partition)?;
+    let Some((child_oid, child_kind)) = lookup_target(b, &child)? else {
+        return Err(b.env.missing_relation(child.schema_str(), &child.name));
+    };
+    match child_kind {
+        RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::Index | RelKind::PartitionedIndex | RelKind::CompositeType => {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", child.name))
+                .with_detail(format!("This operation is not supported for {}.", kind_plural(child_kind))));
+        }
+        other => return Err(errors::alter_action_not_supported("ATTACH PARTITION", &child.name, kind_plural(other))),
+    }
+    let parent = b
+        .env
+        .snapshot()
+        .relation(oid)
+        .cloned()
+        .ok_or_else(|| PgError::internal("partitioned table vanished"))?;
+    let after = super::ddl_partition::after_parent_name(b, partition);
+    let of = super::ddl_partition::bind_partition_bound(b, &parent, for_values, after)?;
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::AttachPartition { child: child_oid, of: Box::new(of) }],
+        only: false,
+    })))
+}
+
+/// ALTER INDEX ... ATTACH PARTITION.
+pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition: &ObjectName) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+        return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
+    };
+    match kind {
+        RelKind::PartitionedIndex => {}
+        RelKind::Index => return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind))),
+        _ => return Err(errors::not_a(&qn.name, "index")),
+    }
+    let child = qualify(b, partition)?;
+    let index = match lookup_target(b, &child)? {
+        Some((index, RelKind::Index | RelKind::PartitionedIndex)) => index,
+        Some(_) => {
+            return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("\"{}\" is not an index", child.name)))
+        }
+        None => return Err(b.env.missing_relation(child.schema_str(), &child.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Index,
+        commands: vec![AlterTableCmd::AttachIndexPartition { index }],
         only: false,
     })))
 }
@@ -1964,6 +2103,29 @@ pub fn bind_alter_index_column_options(
     }
 }
 
+/// `ExtraStatement::AlterIndexColumnStatistics`.
+pub fn bind_alter_index_column_statistics(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    column: &pgarbor_catalog::ddl::spec::IndexColumnSpec,
+    target: i32,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let index = match lookup_target(b, &qn)? {
+        Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
+        Some(_) => return Err(errors::not_a(&qn.name, "index")),
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER INDEX".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    Ok(BoundStatement::Alter(Box::new(AlterAction::IndexStatistics { index, column: column.clone(), target })))
+}
+
 /// `ExtraStatement::AlterIndex`: `ALTER INDEX [IF EXISTS] i SET (..) | RESET (..) | SET TABLESPACE t`,
 /// comma-separated. PG applies the subcommands in order; the catalog takes one reset list and one set
 /// list and applies the resets first, so a RESET after a SET in the same statement is 0A000 here.
@@ -2092,6 +2254,70 @@ pub fn bind_alter_table_cluster(
         relation: oid,
         keyword: AlterRelKeyword::Table,
         commands: vec![AlterTableCmd::ClusterOn { index: target }],
+        only: false,
+    })))
+}
+
+/// `ExtraStatement::AlterTableInherit`: `ALTER TABLE [IF EXISTS] t [NO] INHERIT parent`. The catalog
+/// makes every compatibility check.
+pub fn bind_alter_table_inherit(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    parent: &ObjectName,
+    inherit: bool,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let oid = match lookup_target(b, &qn)? {
+        Some((oid, _)) => oid,
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, parent)?;
+    let parent = match lookup_target(b, &pn)? {
+        Some((p, _)) => p,
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::Inherit { parent, inherit }],
+        only: false,
+    })))
+}
+
+/// `ExtraStatement::DetachPartition`.
+pub fn bind_detach_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let oid = match lookup_target(b, &qn)? {
+        Some((oid, _)) => oid,
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    let pn = qualify(b, partition)?;
+    let child = match lookup_target(b, &pn)? {
+        Some((p, _)) => p,
+        None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::DetachPartition { partition: child }],
         only: false,
     })))
 }

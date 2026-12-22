@@ -154,7 +154,41 @@ fn invoke_collated(
             ));
         }
     }
-    with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, &FuncCtx { collation, ..*ctx }))
+    let out = with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, &FuncCtx { collation, ..*ctx }))?;
+    match proc.name {
+        "pg_input_is_valid" if out == Datum::Bool(true) => {
+            Ok(Datum::Bool(input_constraint_error(ex, args)?.is_none()))
+        }
+        "pg_input_error_info" if matches!(&out, Datum::Record(f) if f.iter().all(Datum::is_null)) => {
+            Ok(match input_constraint_error(ex, args)? {
+                Some(e) => Datum::Record(vec![
+                    Datum::Text(e.message.clone()),
+                    e.detail.clone().map_or(Datum::Null, Datum::Text),
+                    e.hint.clone().map_or(Datum::Null, Datum::Text),
+                    Datum::text(e.sqlstate.code()),
+                ]),
+                None => out,
+            })
+        }
+        _ => Ok(out),
+    }
+}
+
+/// The domain constraint `value` breaks as input of `type_name`, given that the type's own input
+/// function already accepted it. Catalog functions cannot evaluate CHECK expressions.
+fn input_constraint_error(ex: &mut Executor, args: &[Datum]) -> Result<Option<PgError>> {
+    let ty = pgarbor_types::names::parse_type_string(&ex.cx.se.env, text_arg(args, 1)?)?;
+    let value = {
+        let mut io = pgarbor_types::IoCtx::new(&ex.cx.se.env, &ex.cx.se.io);
+        use pgarbor_types::context::SessionContext;
+        io.now = Some(crate::exec_session::ExecSessionContext::new(&ex.cx.se, &*ex.cx.txn).transaction_timestamp());
+        pgarbor_types::io::input(&io, ty, text_arg(args, 0)?)?
+    };
+    match crate::eval_cast::check_domain_input(ex, ty, &value) {
+        Ok(()) => Ok(None),
+        Err(e) if matches!(e.sqlstate.class(), "XX" | "53" | "54" | "57" | "58" | "0A") => Err(e),
+        Err(e) => Ok(Some(e)),
+    }
 }
 
 /// A text argument of a strict function.

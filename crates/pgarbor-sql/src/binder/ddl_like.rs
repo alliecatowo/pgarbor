@@ -256,6 +256,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         options: ix.options.clone(),
         if_not_exists: false,
         concurrently: false,
+        only: false,
     }))
 }
 
