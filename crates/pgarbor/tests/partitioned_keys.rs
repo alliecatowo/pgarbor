@@ -273,3 +273,14 @@ fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
     );
     assert_eq!(rows(&mut s, "SELECT id, a, b FROM l"), row("A", "AB2"));
 }
+
+#[test]
+fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE a (i int NOT NULL)");
+    execute(s, "CREATE UNIQUE INDEX a_i ON a (i) NULLS NOT DISTINCT");
+    fails(s, "ALTER TABLE a ADD PRIMARY KEY USING INDEX a_i", "42P16", "primary keys cannot use NULLS NOT DISTINCT indexes");
+    execute(s, "ALTER TABLE a ADD UNIQUE USING INDEX a_i");
+}

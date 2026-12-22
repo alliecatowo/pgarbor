@@ -463,6 +463,13 @@ impl<'a> CatalogTxn<'a> {
         if primary && self.data.constraints.values().any(|c| c.table == table && c.kind == ConstraintKind::PrimaryKey) {
             return Err(errors::multiple_primary_keys(&rel.name));
         }
+        // PG `index_check_primary_key`: only an adopted index can carry the flag.
+        if primary && nulls_not_distinct {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                "primary keys cannot use NULLS NOT DISTINCT indexes",
+            ));
+        }
         if columns.is_empty() {
             return Err(PgError::syntax(format!("{what} requires at least one column"), None));
         }
