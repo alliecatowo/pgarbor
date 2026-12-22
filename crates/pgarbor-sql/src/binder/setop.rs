@@ -407,16 +407,18 @@ pub fn bind_recursive_union(
             .map(|col| col.ty)
             .ok_or_else(|| PgError::internal("recursive union: missing non-recursive column"))?;
         let rrep = column_rep(&mut rec, i)?;
+        // PG `select_common_typmod`: a typmod holds only if both terms have this type and typmod.
+        let same_typmod = rrep.type_id() == ntype;
         let args = vec![BoundArg::new(BoundExpr::null(ntype), None), BoundArg::new(rrep, positions.get(i).copied().flatten())];
         let (mut exprs, common) = coerce::coerce_to_common(b, args, "UNION")?;
-        if common.oid != ntype.oid {
+        if common.oid != ntype.oid || (ntype.typmod >= 0 && !same_typmod) {
             return Err(PgError::new(
                 SqlState::DATATYPE_MISMATCH,
                 format!(
                     "recursive query \"{cte_name}\" column {} has type {} in non-recursive term but type {} overall",
                     i + 1,
-                    b.type_name(ntype),
-                    b.type_name(common)
+                    b.type_name_typmod(ntype),
+                    b.type_name(if same_typmod { common } else { TypeId::of(common.oid) })
                 ),
             )
             .with_hint("Cast the output of the non-recursive term to the correct type."));
