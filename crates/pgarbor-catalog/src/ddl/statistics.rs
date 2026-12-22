@@ -647,7 +647,8 @@ pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> 
         items.push(quote_identifier(name)?);
     }
     for e in &s.exprs {
-        items.push(expression_item(&env.print_stored(TextOwner::Relation(s.relation), e, PrintStyle::default())?));
+        // PG prints a statistics definition without redundant parentheses.
+        items.push(expression_item(&env.print_stored(TextOwner::Relation(s.relation), e, PrintStyle::new(true))?));
     }
     let items = items.join(", ");
     if columns_only {
