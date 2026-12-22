@@ -342,7 +342,7 @@ impl ModifyTableOp {
                         dml_update::update_one(ex, &p.td, &self.target, spec, &self.policy, input_row, rowid)?
                             .map(|(old, new)| (oid, old, oid, new))
                     } else {
-                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid)?
+                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid, None)?
                     };
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
@@ -372,7 +372,7 @@ impl ModifyTableOp {
                     let deleted = if member == oid {
                         dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
                     } else {
-                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid)?
+                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid, None)?
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
@@ -537,8 +537,7 @@ fn run_merge(
                         }
                         if member != td.oid {
                             touched.insert((member, rowid));
-                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid)? {
-                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
+                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate))? {
                                 count += 1;
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
@@ -576,8 +575,7 @@ fn run_merge(
                         }
                         if member != td.oid {
                             touched.insert((member, rowid));
-                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid)? {
-                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
+                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete))? {
                                 count += 1;
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
