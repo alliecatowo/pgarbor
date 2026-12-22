@@ -218,7 +218,7 @@ pub enum ExtDdl {
     CreateExtension { if_not_exists: bool, name: String, schema: Option<String>, version: Option<String>, cascade: bool },
     AlterExtensionUpdate { name: String, version: Option<String> },
     AlterExtensionSchema { name: String, schema: String },
-    AlterExtensionMember { name: String, add: bool, object: ExtObjRef, kind_word: String },
+    AlterExtensionMember { name: String, add: bool, object: ExtObjRef },
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     CreateLanguage {

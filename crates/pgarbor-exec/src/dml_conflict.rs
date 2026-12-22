@@ -2,7 +2,7 @@
 //! `ExecCheckIndexConstraints`), `execIndexing.c` (`ExecCheckIndexConstraints`). Spec: plan.rs
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
-//! ## `insert_or_resolve(ex, td, conflict, full_row, state)`
+//! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
 //! 1. Loop (at most 8 attempts; a concurrent inserter can win the race between probe and write):
 //!    `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
@@ -18,16 +18,18 @@
 //!      = the row proposed for insertion (`full_row`);
 //!    * `where_` (if any) FALSE/NULL -> `Skipped` (row neither inserted nor updated, locks kept);
 //!    * new row = existing row with `assignments` (`(attnum, expr)` evaluated over the evaluation row)
-//!      applied, then stored generated columns recomputed (`dml_update::recompute_generated`);
+//!      applied, then stored generated columns recomputed;
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
-use pgarbor_types::Datum;
+use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::{Datum, TypeId};
 use std::collections::HashSet;
 
 use crate::dml_insert;
+use crate::partition;
 use crate::dml_update;
 use crate::error;
 use crate::eval;
@@ -59,6 +61,7 @@ pub enum ConflictOutcome {
 pub fn insert_or_resolve(
     ex: &mut Executor,
     td: &TableDesc,
+    root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
     state: &mut ConflictState,
@@ -67,7 +70,7 @@ pub fn insert_or_resolve(
     let mut last_violation: Option<PgError> = None;
     for _ in 0..MAX_ATTEMPTS {
         if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, conflict, &full_row, found, state);
+            return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
@@ -87,6 +90,7 @@ pub fn insert_or_resolve(
 fn resolve_conflict(
     ex: &mut Executor,
     td: &TableDesc,
+    root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
@@ -108,21 +112,30 @@ fn resolve_conflict(
             full_row.len()
         )));
     }
-    let eval_row = build_eval_row(&existing, full_row);
+    // The action's expressions number the columns of the INSERT target (`root`), whose layout a routed
+    // partition (`td`) need not share: evaluate in that layout and convert the result back.
+    let target = partition::convert_row(td, root, &existing);
+    let eval_row = build_eval_row(&target, &partition::convert_row(td, root, full_row));
     if let Some(w) = where_ {
         if !eval::eval_qual(ex, w, &eval_row)? {
             return Ok(ConflictOutcome::Skipped);
         }
     }
     crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
-    let mut new_row = existing.clone();
-    let mut modified: Vec<i16> = Vec::with_capacity(assignments.len());
+    let mut new_row = target;
     for (attnum, expr) in assignments.iter() {
         let value = eval::eval(ex, expr, &eval_row)?;
-        let slot = slot_index(ncols, *attnum)?;
+        let slot = slot_index(root.ncols(), *attnum)?;
         new_row[slot] = value;
-        modified.push(*attnum);
     }
+    let new_row = partition::convert_row(root, td, &new_row);
+    // The assigned columns under the target's own numbering (index maintenance hint).
+    let modified: Vec<i16> = assignments
+        .iter()
+        .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
+        .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
+        .collect();
+    // `apply_update` fires BEFORE ROW triggers and then recomputes the stored generated columns.
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };

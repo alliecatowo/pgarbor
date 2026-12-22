@@ -12,8 +12,8 @@
 //!
 //! `bind_do(b, ..)`: `DO [LANGUAGE l] 'code'` -> `BoundStatement::Do(BoundDo{language, code})`
 //! (`language` defaults to `plpgsql`; unknown language 42704).
-use pgarbor_catalog::builtin::{self, BuiltinLanguage};
-use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+use pgarbor_catalog::ext::LanguageEngine;
+use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{CastContext, ProcKind};
@@ -31,7 +31,7 @@ use sqlparser::ast::{
 };
 
 use super::coerce::{coerce_strict, coerce_to_specific};
-use super::routine::{find_language, reject_user_language, BodySource};
+use super::routine::{find_language, BodySource};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_expr};
 use super::params::ParamTable;
@@ -64,8 +64,7 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
         Some(id) => b.ident(id),
         None => "plpgsql".to_string(),
     };
-    reject_user_language(b, &name)?;
-    let lang = find_language(&name)?;
+    let lang = find_language(b.env, &name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
         return Err(PgError::new(
@@ -888,8 +887,8 @@ fn plpgsql_unterminated_comment(text: &str) -> Option<usize> {
 /// PL/pgSQL compile of a body (`check_plpgsql_compile`), after the lexical check of PG scan.l: an unterminated block
 /// comment is raised when the scanner reaches it, so only the text before it is compiled first, and the comment's
 /// `unterminated /* comment` 42601 error follows if none of those checks fail.
-pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource, lang: &BuiltinLanguage) -> Result<()> {
-    if lang.name != "plpgsql" {
+pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource, lang: &Language) -> Result<()> {
+    if lang.engine() != LanguageEngine::PlPgSql {
         return Ok(());
     }
     let text = src.text.as_str();

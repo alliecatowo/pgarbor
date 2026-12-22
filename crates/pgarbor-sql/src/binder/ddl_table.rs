@@ -749,9 +749,16 @@ fn scope_name(scope: &[(String, TypeId)], attnum: i16) -> Option<String> {
 fn bind_default(b: &mut Binder, expr: &Expr, column: &mut ColumnSpec, scope: &[(String, TypeId)]) -> Result<()> {
     let mut refs: Vec<i16> = Vec::new();
     let names = |a: i16| scope_name(scope, a);
-    let ctx = ExprCtx::column_default();
-    let (bound, stored_default) =
-        stored::bind_ddl_expr_with_source(b, expr, ctx, Some(column.type_id), None, &mut refs, &names)?;
+    let (bound, stored_default) = stored::bind_ddl_column_default(
+        b,
+        expr,
+        column.type_id.clone(),
+        None,
+        &column.name,
+        &mut refs,
+        &names,
+        false,
+    )?;
     stored::reject_regrole_constants(&bound)?;
     column.default = Some(stored_default);
     Ok(())
@@ -893,6 +900,18 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &aliases)?;
+    // PG checks the target name after analysis and before the query runs. A relation that exists is
+    // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
+    // (e.g. `1 / 0`) for a statement that creates nothing.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        if ct.if_not_exists {
+            return Ok(BoundStatement::Noop {
+                tag: "CREATE TABLE AS".to_string(),
+                notices: vec![pgarbor_catalog::errors::relation_already_exists_skipping(&qn.name)],
+            });
+        }
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let with_data = ct.with_data.as_ref().map_or(true, |w| w.data);
     let persistence = if ct.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
@@ -950,6 +969,10 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &[])?;
+    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let persistence = if into.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
         namespace,
@@ -1011,25 +1034,45 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
 fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
     match opts {
         CreateTableOptions::None => Ok(Vec::new()),
-        CreateTableOptions::With(list) => list.iter().map(storage_option).collect(),
+        CreateTableOptions::With(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for opt in list {
+                out.extend(storage_option(opt)?);
+            }
+            Ok(out)
+        }
         _ => Err(diag::unsupported_construct("table options other than WITH (...)", None)),
     }
 }
 
 /// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
 /// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
-fn storage_option(opt: &SqlOption) -> Result<String> {
+pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
     let SqlOption::KeyValue { key, value } = opt else {
         return Err(syntax_near(&opt.to_string(), None));
     };
     let name = fold_ident(key);
+    if name == "oids" {
+        // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
+        // rejected. The value is a Boolean (defGetBoolean: 42601 `oids requires a Boolean value`).
+        let text = value.to_string();
+        let on = match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "on" | "yes" | "y" | "1" => true,
+            "false" | "f" | "off" | "no" | "n" | "0" => false,
+            _ => return Err(diag::syntax("\"oids\" requires a Boolean value", None)),
+        };
+        if on {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
+        }
+        return Ok(None);
+    }
     let raw = value.to_string();
     if name != "fillfactor" {
         // Other heap parameters (autovacuum_*, vacuum_*, parallel_workers, ...) are checked by the catalog.
         // A quoted value ('off') is the same value as the bare word.
         let text = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or(raw.as_str(), |t| t).replace("''", "'");
         pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
-        return Ok(format!("{name}={text}"));
+        return Ok(Some(format!("{name}={text}")));
     }
     let text = raw;
     let n: i64 = match text.trim().parse() {
@@ -1048,7 +1091,7 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
         )
         .with_detail("Valid values are between \"10\" and \"100\"."));
     }
-    Ok(format!("fillfactor={n}"))
+    Ok(Some(format!("fillfactor={n}")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1229,7 +1272,7 @@ mod tests {
 
     #[test]
     fn fillfactor_option_is_range_checked() {
-        assert_eq!(storage_option(&kv("fillfactor", "70")).ok().as_deref(), Some("fillfactor=70"));
+        assert_eq!(storage_option(&kv("fillfactor", "70")).ok().flatten().as_deref(), Some("fillfactor=70"));
         let err = storage_option(&kv("fillfactor", "5")).err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(SqlState::INVALID_PARAMETER_VALUE));
         assert_eq!(err.map(|e| e.message).as_deref(), Some("value 5 out of bounds for option \"fillfactor\""));

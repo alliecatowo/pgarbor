@@ -68,7 +68,12 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
 /// `DO` (PG `ExecuteDoStmt`): run the block with the PL/pgSQL interpreter. Transaction control is
 /// allowed when the session marked the statement non-atomic (`cx.stmt.nonatomic`).
 pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
-    if d.language != "plpgsql" {
+    // PG ExecuteDoStmt calls the language's inline handler; PL/pgSQL's is the only one with an engine.
+    let runs_plpgsql = cx.se.env.snapshot().language_by_name(&d.language).is_some_and(|l| {
+        l.engine() == pgarbor_catalog::ext::LanguageEngine::PlPgSql
+            && l.inline_handler == pgarbor_catalog::builtin::PLPGSQL_INLINE_HANDLER
+    });
+    if !runs_plpgsql {
         return Err(PgError::unimplemented("EXE-39", format!("DO blocks in language {}", d.language)));
     }
     let nonatomic = std::mem::take(&mut cx.stmt.nonatomic);

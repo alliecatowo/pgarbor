@@ -90,7 +90,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -1176,14 +1176,15 @@ fn cmd_alter_column(
             let oid = ev.oid;
             let scope = ev.scope_cols();
             let (bound, stored) = with_table_scope(b, &ev.rel_name, &scope, |b| {
-                bind_ddl_expr(
+                bind_ddl_column_default(
                     b,
                     value,
-                    ExprCtx::column_default(),
-                    Some(ty),
+                    ty,
                     Some(oid),
+                    &col,
                     &mut Vec::new(),
                     &no_names,
+                    true,
                 )
             })?;
             reject_regrole_constants(&bound)?;
