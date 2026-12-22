@@ -37,7 +37,7 @@
 //! Every object whose owner is in `old_roles` gets `new_owner`, in this order: schemas, relations
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
-//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or member of both `old_roles` and `new_owner`
+//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or the privileges of both `old_roles` and `new_owner`
 //! (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role "r"
 //! may reassign objects owned by it.`). Roles that own nothing are skipped. Pinned/builtin objects
 //! are never reassigned (owner `postgres` rows of system catalogs are not persisted).
@@ -520,7 +520,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): superuser, or the
-    /// current role has the privileges of every old role and is a member of the new owner.
+    /// current role has the privileges of every old role and of the new owner.
     fn check_reassign_permission(&mut self, old_roles: &[Oid], new_owner: Option<Oid>) -> Result<()> {
         let env = self.env()?;
         let snap = env.snapshot();
@@ -532,14 +532,16 @@ impl<'a> CatalogTxn<'a> {
         for &old in old_roles {
             if !graph.has_privs_of_role(cur, old)? {
                 let name = role_name(snap, old)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects owned by it.")));
+                let verb = if new_owner.is_some() { "reassign" } else { "drop" };
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects"))
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it.")));
             }
         }
         if let Some(new) = new_owner {
-            if !graph.is_member_of_role(cur, new)? {
+            if !graph.has_privs_of_role(cur, new)? {
                 let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be member of role \"{name}\"")));
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects to it.")));
             }
         }
         Ok(())
