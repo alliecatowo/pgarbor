@@ -479,6 +479,17 @@ pub(crate) fn generated_exprs(st: &mut PlannerState, target: &TargetTable) -> Re
         if let Some((GeneratedKind::Stored, expr)) = &col.generated {
             let e = simplify::simplify_expr(st, expr.clone())?;
             note_expr_deps(st, &e);
+            // `tableoid` in a generation expression is the target relation's OID (PG stores the OID of
+            // the table the row is written to); it is not a column of the row being computed.
+            let target_oid = target.oid;
+            let e = e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+                let is_tableoid = matches!(&x.kind, ExprKind::Column(c)
+                    if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM);
+                if is_tableoid {
+                    return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(target_oid)), TypeId::OID));
+                }
+                Ok(x)
+            })?;
             let e = remap_columns(e, &|c: &ColumnRef| target_slot(c, 1, ncols))?;
             out.push((col.attnum, e));
         }
