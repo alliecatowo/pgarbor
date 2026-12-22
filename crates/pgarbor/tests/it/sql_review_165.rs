@@ -100,3 +100,24 @@ fn on_conflict_update_computes_generated_columns_once() {
     assert_eq!(notices, ["gen 5", "gen 7"]);
     assert_eq!(rows(&mut s, "SELECT a, c FROM t"), vec![vec![Datum::Int4(7), Datum::Int4(14)]]);
 }
+
+#[test]
+fn an_enforced_check_does_not_merge_into_a_not_enforced_child_check() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int)");
+    execute(&mut s, "CREATE TABLE c(a int, CONSTRAINT k CHECK (a > 0) NOT ENFORCED) INHERITS (p)");
+    for sql in [
+        "ALTER TABLE p ADD CONSTRAINT k CHECK (a > 0)",
+        "ALTER TABLE p ADD CONSTRAINT k CHECK (a > 0) NOT VALID",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "42P17", "{sql}");
+        assert_eq!(error.message, "constraint \"k\" conflicts with NOT ENFORCED constraint on relation \"c\"", "{sql}");
+    }
+    execute(&mut s, "ALTER TABLE p ADD CONSTRAINT k CHECK (a > 0) NOT ENFORCED");
+    assert_eq!(
+        rows(&mut s, "SELECT conenforced, coninhcount FROM pg_constraint WHERE conname = 'k' AND conrelid = 'c'::regclass"),
+        vec![vec![Datum::Bool(false), Datum::Int2(1)]]
+    );
+}
