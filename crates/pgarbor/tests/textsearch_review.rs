@@ -156,3 +156,25 @@ fn headline_merges_or_matches_instead_of_expanding_them() {
     let expected = "<b>alpha</b> one two three four ... five six <b>beta</b> ... <b>gamma</b>";
     assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(expected)]]);
 }
+
+#[test]
+fn headline_positions_the_lexemes_of_a_thesaurus_replacement() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEXT SEARCH DICTIONARY th (template=thesaurus, dictfile=thesaurus_sample, dictionary=simple)");
+    execute(&mut s, "CREATE TEXT SEARCH CONFIGURATION c (copy=simple)");
+    execute(&mut s, "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword WITH th, simple");
+    // PostgreSQL 18.6 answers: "booking tickets" is replaced by "order invitation cards".
+    let marked = "<b>booking</b><b> </b><b>tickets</b>";
+    for (query, expected) in [
+        ("order <-> invitation", "<b> </b><b>tickets</b>".to_string()),
+        ("cards <-> eta", format!("{marked} <b>eta</b>")),
+        ("order <-> invitation <-> eta", marked.to_string()),
+        ("invitation <-> cards", "zz".to_string()),
+    ] {
+        let sql = format!(
+            "SELECT ts_headline('c', 'zz zeta booking tickets eta yy', '{query}'::tsquery, 'MaxWords=3, MinWords=1')"
+        );
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(&expected)]], "{query}");
+    }
+}

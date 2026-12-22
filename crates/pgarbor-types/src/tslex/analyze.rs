@@ -34,6 +34,11 @@ pub struct Analysis {
 }
 
 impl Analyzer {
+    /// Whether tokens of this type have any dictionary.
+    pub fn maps(&self, kind: u8) -> bool {
+        self.chains.get(&i32::from(kind)).is_some_and(|c| !c.is_empty())
+    }
+
     fn chain(&self, token: &Token) -> Option<&[Arc<Dictionary>]> {
         self.chains.get(&i32::from(token.kind)).map(Vec::as_slice).filter(|c| !c.is_empty())
     }
@@ -70,7 +75,7 @@ impl Analyzer {
 
     /// Recognize the token (or, for a thesaurus, the phrase) at the start of `tokens`; returns
     /// how many tokens it used.
-    fn lexize_at(&self, tokens: &[Token]) -> (usize, Option<Vec<Lexeme>>) {
+    pub fn lexize_at(&self, tokens: &[Token]) -> (usize, Option<Vec<Lexeme>>) {
         let Some((first, chain)) = tokens.first().and_then(|t| Some((t, self.chain(t)?))) else {
             return (1, None);
         };

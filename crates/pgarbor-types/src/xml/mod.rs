@@ -148,6 +148,11 @@ pub struct Parsed {
     pub decl: Decl,
 }
 
+/// A libxml2 warning as PostgreSQL reports it.
+pub fn warning(message: String) -> PgError {
+    PgError::new(SqlState::WARNING, message).with_severity(pgarbor_common::Severity::Warning)
+}
+
 /// PG `xml_parse`: check `text` as a document or as content.
 pub fn parse_value(text: &str, document: bool, drop_blanks: bool) -> Result<Parsed> {
     let (code, message) = if document {

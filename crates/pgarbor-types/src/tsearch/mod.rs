@@ -11,7 +11,7 @@ pub mod rank;
 pub mod rewrite;
 pub mod vector;
 
-pub use config::{ConfigDef, DictDef};
+pub use config::ConfigDef;
 pub use query::TsQuery;
 pub use vector::TsVector;
 

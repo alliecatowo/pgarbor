@@ -409,5 +409,7 @@ pub const PUBLIC_NAMESPACE: Oid = 2200;
 pub const PG_TOAST_NAMESPACE: Oid = 99;
 /// Default collation OID (`default`).
 pub const DEFAULT_COLLATION: Oid = 100;
+/// Not a catalog OID: marks a call whose inputs have conflicting implicit collations.
+pub const INDETERMINATE_COLLATION: Oid = Oid::MAX;
 /// `C` collation OID.
 pub const C_COLLATION: Oid = 950;

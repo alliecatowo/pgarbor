@@ -286,3 +286,11 @@ fn anonymous_records_order_enum_fields_by_enum_order() {
         vec![text("(sad)"), text("(ok)"), text("(happy)")]
     );
 }
+
+#[test]
+fn a_parenthesized_empty_array_takes_the_type_of_its_cast() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SELECT (ARRAY[])::int[], ((ARRAY[]))::int[], CAST((ARRAY[]) AS int[])");
+    execute(&mut s, "SELECT 1 = 1 AND (ARRAY[])::int[] = '{}', coalesce((ARRAY[])::int[])");
+}

@@ -96,7 +96,8 @@ enum Flavor {
 fn make_query(args: &[Datum], ctx: &FuncCtx, flavor: Flavor) -> TsResult<Datum> {
     let (config, rest) = configured(args, explicit_config(ctx), ctx)?;
     let input = text(arg(rest, 0)?)?;
-    let mut morph = Morph { ctx, config: &config, total: 0 };
+    let analyzer = build::analyzer(ctx, &config)?;
+    let mut morph = Morph { ctx, analyzer: &analyzer, total: 0 };
     let whole = || super::query::Operand { word: input.to_string(), weight: 0, prefix: false };
     let draft: Option<Draft> = match flavor {
         Flavor::Full => TsQuery::parse(input)?.root.map(|root| morph.tree(&root)).transpose()?,
@@ -471,12 +472,8 @@ fn ts_debug(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
 }
 
 fn ts_lexize(args: &[Datum], ctx: &FuncCtx) -> TsResult<Datum> {
-    let id = oid(&args[0])?;
-    let dictionary = ctx
-        .env
-        .ts_dictionary(id)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for text search dictionary {id}")))?;
-    Ok(build::lexize(&dictionary, text(&args[1])?)?.map_or(Datum::Null, text_array))
+    let dictionary = build::dictionary_of(ctx, oid(&args[0])?)?;
+    Ok(build::lexize(&dictionary, text(&args[1])?).map_or(Datum::Null, text_array))
 }
 
 // --- statistics and rewriting from a query ---------------------------------------------------
@@ -613,7 +610,8 @@ fn scalar(proc: &BuiltinProc) -> Option<ScalarFn> {
             let config = config_of(ctx, ctx.session.default_ts_config()?)?;
             let document = build::to_tsvector(ctx, &config, [text(&a[0])?])?;
             let input = text(&a[1])?;
-            let mut morph = Morph { ctx, config: &config, total: 0 };
+            let analyzer = build::analyzer(ctx, &config)?;
+    let mut morph = Morph { ctx, analyzer: &analyzer, total: 0 };
             let whole = super::query::Operand { word: input.to_string(), weight: 0, prefix: false };
             let draft = (!input.is_empty()).then(|| morph.operand(&whole, Op::And)).transpose()?;
             let q = build::finish_query(ctx, input, draft)?;

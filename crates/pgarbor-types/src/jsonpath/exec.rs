@@ -707,12 +707,13 @@ impl<'v, 'a> Walker<'v, 'a> {
             },
             Method::KeyValue => self.keyvalue(item),
             Method::Datetime(template) => {
-                if template.is_some() {
-                    return Err(PgError::unimplemented("TYP-36", "jsonpath .datetime() with a template").into());
-                }
                 let s = item.string().ok_or_else(|| {
                     soft(b"22031", format!("jsonpath item method .{name}() can only be applied to a string"))
                 })?;
+                if let Some(template) = template {
+                    let dt = Dt::parse_template(s, template).map_err(Fail::Soft)?;
+                    return Ok(vec![Item::Datetime(dt)]);
+                }
                 let dt = Dt::parse(s).ok_or_else(|| {
                     Fail::Soft(
                         PgError::new(SqlState(*b"22007"), format!("datetime format is not recognized: \"{s}\""))

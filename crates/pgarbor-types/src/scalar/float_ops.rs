@@ -1327,13 +1327,13 @@ fn drandom(_a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Float8(ctx.session.random_f64()))
 }
 
-/// PG `drandom_normal(mean, stddev)`: Box-Muller from two uniform draws in (0, 1] and [0, 1).
+/// PG `drandom_normal(mean, stddev)`: Box-Muller from two uniform draws in (0, 1].
 fn drandom_normal(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let mean = arg_f8(a, 0)?;
     let stddev = arg_f8(a, 1)?;
     let u1 = 1.0 - ctx.session.random_f64();
-    let u2 = ctx.session.random_f64();
-    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * M_PI * u2).cos();
+    let u2 = 1.0 - ctx.session.random_f64();
+    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * M_PI * u2).sin();
     Ok(Datum::Float8((stddev * z) + mean))
 }
 

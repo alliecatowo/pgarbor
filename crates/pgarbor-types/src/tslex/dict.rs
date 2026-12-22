@@ -167,6 +167,11 @@ pub(super) fn lower(text: &str) -> String {
     text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
 }
 
+/// Whether PostgreSQL ships a stop word file of this name.
+pub fn has_stop_words(name: &str) -> bool {
+    files::read(name, "stop", "stop-word").is_ok()
+}
+
 fn stop_words(name: &str) -> Result<BTreeSet<String>> {
     let text = files::read(name, "stop", "stop-word")?;
     Ok(text.lines().filter_map(|line| line.split_whitespace().next()).map(lower).collect())
@@ -227,15 +232,30 @@ fn algorithm(language: &str) -> Option<Algorithm> {
     LANGUAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)).map(|(_, a)| *a)
 }
 
-/// Stem a lower-cased word with the Snowball stemmer of `language`; `None` if there is none.
-pub(crate) fn snowball_stem(language: &str, word: &str) -> Option<String> {
-    algorithm(language).map(|algorithm| stem(algorithm, word))
+/// Snowball 2.2, which PostgreSQL ships, keeps the double consonant of short stems such as
+/// "added" and "egging"; the Rust port predates that rule.
+fn keep_short_double(word: &str, stem: &mut String) {
+    if let [first @ (b'a' | b'e' | b'o'), second] = stem.as_bytes() {
+        let (first, second) = (*first, *second);
+        if b"bdfgmnprt".contains(&second)
+            && word.as_bytes().starts_with(&[first, second, second])
+            && ["ed", "ing", "edly", "ingly"].iter().any(|s| word.get(3..) == Some(*s))
+        {
+            stem.push(char::from(second));
+        }
+    }
 }
 
 /// Stem a lower-cased word. An empty stem leaves the word as it was.
 fn stem(algorithm: Algorithm, word: &str) -> String {
     let stemmed = match algorithm {
-        Algorithm::Old(old) => rust_stemmers::Stemmer::create(old).stem(word).into_owned(),
+        Algorithm::Old(old) => {
+            let mut stem = rust_stemmers::Stemmer::create(old).stem(word).into_owned();
+            if matches!(old, rust_stemmers::Algorithm::English) {
+                keep_short_double(word, &mut stem);
+            }
+            stem
+        }
         Algorithm::New(new) => {
             let stemmer = frostem::Stemmer::new(new);
             match new {

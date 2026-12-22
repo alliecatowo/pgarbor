@@ -1,5 +1,6 @@
 //! `ts_headline`: the excerpt of a document that shows the query matches.
-use super::build::{lexize_token, oversized};
+use crate::tslex;
+use super::build::{analyzer, oversized};
 use super::config::ConfigDef;
 use super::matching::{evaluate, phrase, Matches, Source, Tri};
 use super::parser as p;
@@ -146,6 +147,8 @@ fn document<'a>(
 ) -> TsResult<Vec<Word<'a>>> {
     let mut out: Vec<Word> = Vec::new();
     let mut position = 0i32;
+    let analyzer = analyzer(ctx, config)?;
+    let (mut mapped, mut places) = (Vec::new(), Vec::new());
     for token in p::parse(text) {
         if oversized(ctx, token.text) {
             continue;
@@ -161,33 +164,76 @@ fn document<'a>(
             replace: false,
             skip: false,
         };
+        if analyzer.maps(token.kind) {
+            mapped.push(tslex::Token { kind: token.kind, text: token.text });
+            places.push(out.len());
+        }
         out.push(word);
-        let Some((_, lexemes)) = lexize_token(ctx, config, token.kind, token.text)? else { continue };
+    }
+    // Every token a dictionary consumed, including the unmapped ones in between, is marked with
+    // each lexeme. A token matching several operands is repeated once per operand.
+    let mut copies: Vec<(usize, Word)> = Vec::new();
+    let mut index = 0;
+    while index < mapped.len() {
+        let (used, found) = analyzer.lexize_at(&mapped[index..]);
+        let consumed = places[index]..=places[index + used - 1];
+        index += used;
+        let Some(lexemes) = found else { continue };
         position = position.saturating_add(1);
-        let base = out.len() - 1;
-        for lexeme in lexemes {
-            for (i, operand) in operands.iter().enumerate() {
-                let found = if operand.prefix {
-                    lexeme.starts_with(&operand.word)
-                } else {
-                    lexeme == operand.word
-                };
-                if !found {
-                    continue;
+        for place in consumed {
+            let mut at = position;
+            let mut copied: Option<usize> = None;
+            for lexeme in &lexemes {
+                if lexeme.add_position {
+                    at = at.saturating_add(1);
                 }
-                if out[base].item.is_some() {
-                    let mut copy = out[base].clone();
-                    copy.item = Some(i);
-                    copy.repeated = true;
-                    out.push(copy);
-                } else {
-                    out[base].item = Some(i);
-                    out[base].position = position;
+                // As in PostgreSQL's `hlfinditem`, each lexeme moves the token's latest entry to
+                // its position, whether it matches an operand or not.
+                let word = match copied {
+                    Some(k) => &mut copies[k].1,
+                    None => &mut out[place],
+                };
+                word.position = at;
+                let word = word.clone();
+                let mut taken = word.item.is_some();
+                for (i, operand) in operands.iter().enumerate() {
+                    let found = if operand.prefix {
+                        lexeme.text.starts_with(&operand.word)
+                    } else {
+                        lexeme.text == operand.word
+                    };
+                    if !found {
+                        continue;
+                    }
+                    if taken {
+                        copied = Some(copies.len());
+                        copies.push((place, Word { item: Some(i), repeated: true, ..word.clone() }));
+                    } else {
+                        taken = true;
+                        match copied {
+                            Some(k) => copies[k].1.item = Some(i),
+                            None => out[place].item = Some(i),
+                        }
+                    }
                 }
             }
         }
+        for lexeme in &lexemes {
+            if lexeme.add_position {
+                position = position.saturating_add(1);
+            }
+        }
     }
-    Ok(out)
+    // Each copy follows its own token.
+    let mut marked: Vec<Word> = Vec::with_capacity(out.len() + copies.len());
+    let mut copies = copies.into_iter().peekable();
+    for (place, word) in out.into_iter().enumerate() {
+        marked.push(word);
+        while let Some((_, copy)) = copies.next_if(|c| c.0 == place) {
+            marked.push(copy);
+        }
+    }
+    Ok(marked)
 }
 
 struct Span<'w, 'a, 'q> {
@@ -204,6 +250,7 @@ impl Source for Span<'_, '_, '_> {
         }
         if let Some(out) = positions {
             out.extend(found.map(|w| w.position));
+            out.sort_unstable();
             out.dedup();
         }
         Tri::Yes
