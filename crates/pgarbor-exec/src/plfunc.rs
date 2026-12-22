@@ -498,16 +498,15 @@ pub fn call_sql_function(
     if result_type.oid == oids::VOID || (f.kind == FuncKind::Procedure && result_type.oid != oids::RECORD) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
-    let last = last.ok_or_else(|| {
+    // PG checks the final statement's shape when the function starts, so these are `during startup`.
+    let final_stmt_mismatch = || {
         PgError::new(SqlState(*b"42P13"), format!("return type mismatch in function declared to return {}", type_name(cx, result_type)))
             .with_detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.")
-    })?;
+            .with_context_line(format!("SQL function \"{}\" during startup", f.name))
+    };
+    let last = last.ok_or_else(final_stmt_mismatch)?;
     if !last.returns_rows {
-        return Err(PgError::new(
-            SqlState(*b"42P13"),
-            format!("return type mismatch in function declared to return {}", type_name(cx, result_type)),
-        )
-        .with_detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING."));
+        return Err(final_stmt_mismatch());
     }
     let fields = result_fields(cx, f, result_type, arg_types);
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
