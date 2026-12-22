@@ -441,8 +441,10 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults) {text.push_str(&ddl);}}
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
-    if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     // Foreign keys go last so forward, self and mutual references find their target unique index.
     if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys) {text.push_str(&ddl);}}
+    // Positions are restored after everything else: validating a CHECK constraint may call
+    // nextval, which must neither move a restored sequence nor exhaust it first.
+    if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
     Ok((text,tables.len(),rows))
 }

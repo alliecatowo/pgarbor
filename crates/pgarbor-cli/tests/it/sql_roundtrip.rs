@@ -259,3 +259,19 @@ fn dump_creates_tables_whole_so_generated_columns_can_read_later_columns() {
     let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
     assert_eq!(rows("SELECT g,b FROM a_uses"),json!([[7,7]]));
 }
+
+#[test]
+fn dump_restores_sequence_positions_after_constraint_validation() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main", concat!(
+        "CREATE SEQUENCE s MAXVALUE 2;",
+        "CREATE TABLE t(x int CHECK (nextval('s') > 0));",
+        "INSERT INTO t VALUES (1),(2);"
+    )));
+    let dump=c.dir.path().join("check_sequence.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT last_value,is_called FROM s"),json!([[2,true]]));
+}
