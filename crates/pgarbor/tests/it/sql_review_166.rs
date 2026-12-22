@@ -1019,3 +1019,13 @@ fn xml_keyword_aliases_an_item_named_by_a_keyword() {
     // A construct after `IS DISTINCT FROM NOT` is still an expression.
     assert_eq!(rows(&mut s,"SELECT true IS DISTINCT FROM NOT xmlexists('/a' PASSING xml '<a/>')"),vec![vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn xmltable_is_the_first_source_of_delete_using_and_merge_using() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(id int)");
+    execute(&mut s,"INSERT INTO t VALUES (1),(2),(3)");
+    assert_eq!(rows(&mut s,"DELETE FROM t USING XMLTABLE('/r' PASSING xml '<r><id>2</id></r>' COLUMNS id int) AS x WHERE t.id = x.id RETURNING t.id"),vec![vec![Datum::Int4(2)]]);
+    execute(&mut s,"MERGE INTO t USING XMLTABLE('/r' PASSING xml '<r><id>1</id></r>' COLUMNS id int) AS x ON t.id = x.id WHEN MATCHED THEN DELETE");
+    assert_eq!(rows(&mut s,"SELECT id FROM t"),vec![vec![Datum::Int4(3)]]);
+}

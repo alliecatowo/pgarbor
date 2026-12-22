@@ -141,6 +141,9 @@ fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
     if matches!(word(prev).as_deref(), Some("FROM" | "JOIN" | "LATERAL")) {
         return true;
     }
+    if word(prev).as_deref() == Some("USING") {
+        return opens_using_sources(&toks[..index - 1]);
+    }
     if prev.token != Token::Comma { return false; }
     let mut depth = 0usize;
     for t in toks[..index - 1].iter().rev() {
@@ -153,6 +156,28 @@ fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
                 Some("SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "RETURNING" | "VALUES") => return false,
                 _ => {}
             },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a `USING` after `toks` starts the sources of `DELETE FROM` or `MERGE INTO`, rather than
+/// being that of a join or an expression.
+fn opens_using_sources(toks: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    for (k, t) in toks.iter().enumerate().rev() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return false,
+            Token::LParen => depth -= 1,
+            _ if depth == 0 => {
+                let next = toks.get(k + 1).and_then(word);
+                match (word(t).as_deref(), next.as_deref()) {
+                    (Some("DELETE"), Some("FROM")) | (Some("MERGE"), Some("INTO")) => return true,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
