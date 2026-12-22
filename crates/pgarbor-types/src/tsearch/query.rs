@@ -301,7 +301,29 @@ impl TsQuery {
         if root.as_ref().is_some_and(|n| n.count() > MAX_NODES) {
             return Err(too_long("tsquery is too large".into()));
         }
-        Ok(TsQuery { root })
+        let query = TsQuery { root };
+        for operand in query.operands() {
+            super::check_no_nul(&operand.word)?;
+        }
+        Ok(query)
+    }
+
+    /// Reject a value that [`TsQuery::recv`] could not read back. The fields are public, so a
+    /// value need not have come from [`TsQuery::checked`].
+    pub(crate) fn check_storable(&self) -> Result<()> {
+        if self.numnode() > MAX_NODES {
+            return Err(too_long("tsquery is too large".into()));
+        }
+        for operand in self.operands() {
+            super::check_no_nul(&operand.word)?;
+            if operand.word.len() > super::vector::MAX_LEXEME {
+                return Err(too_long("word is too long in tsquery".into()));
+            }
+            if operand.weight > 15 {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid tsquery weight"));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {

@@ -80,3 +80,33 @@ fn tsvector_concat_stops_appending_at_the_limits() {
     let joined = concat(&format!("a:{}", full.join(",")), "a:1A,2,3");
     assert_eq!(joined, TsVector::parse(&format!("a:{},256A", full.join(","))).unwrap());
 }
+
+#[test]
+fn unreadable_text_search_values_are_refused_before_storage() {
+    use pgarbor_types::tsearch::query::{Node, Operand};
+    use pgarbor_types::tsearch::vector::Lexeme;
+    use pgarbor_types::tsearch::{TsQuery, TsVector};
+    use pgarbor_common::SqlState;
+    use pgarbor_types::{tuple, Datum};
+
+    let nul = SqlState::CHARACTER_NOT_IN_REPERTOIRE;
+    assert_eq!(TsVector::parse("a\0b").unwrap_err().sqlstate, nul);
+    assert_eq!(TsVector::parse("'a\0b':1").unwrap_err().sqlstate, nul);
+    assert_eq!(TsQuery::parse("x & a\0b").unwrap_err().sqlstate, nul);
+    let lexeme = |word: &str, positions| Lexeme { word: word.into(), positions };
+    assert_eq!(TsVector::from_lexemes(vec![lexeme("a\0b", vec![])]).unwrap_err().sqlstate, nul);
+    assert!(TsVector::from_lexemes(vec![lexeme("a", vec![0])]).is_err());
+
+    let query = |word: String, weight| {
+        let root = Some(Node::Val(Operand { word, weight, prefix: false }));
+        Datum::TsQuery(Box::new(TsQuery { root }))
+    };
+    let mut out = vec![7];
+    assert_eq!(tuple::encode_value(&query("a\0b".into(), 0), &mut out).unwrap_err().sqlstate, nul);
+    assert!(tuple::encode_value(&query("a".into(), 16), &mut out).is_err());
+    assert!(tuple::encode_value(&query("a".repeat(2048), 0), &mut out).is_err());
+    assert_eq!(out, [7]);
+    assert!(tuple::encode_row(&[query("a\0b".into(), 0)]).is_err());
+    let stored = query("a".into(), 15);
+    assert_eq!(tuple::decode_row(&tuple::encode_row(std::slice::from_ref(&stored)).unwrap()).unwrap(), [stored]);
+}

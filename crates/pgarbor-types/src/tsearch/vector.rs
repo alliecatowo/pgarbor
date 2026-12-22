@@ -68,6 +68,10 @@ impl TsVector {
         lexemes.sort_by(|a, b| a.word.cmp(&b.word));
         let mut out: Vec<Lexeme> = Vec::with_capacity(lexemes.len());
         for mut l in lexemes {
+            super::check_no_nul(&l.word)?;
+            if l.positions.iter().any(|p| pos_of(*p) == 0) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "wrong position info in tsvector"));
+            }
             match out.last_mut() {
                 Some(last) if last.word == l.word => last.positions.append(&mut l.positions),
                 _ => out.push(l),
