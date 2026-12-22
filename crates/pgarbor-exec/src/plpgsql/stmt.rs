@@ -960,6 +960,9 @@ impl Interp {
             };
         }
         if rt.oid == oids::RECORD {
+            if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
+                check_record_value(cx, vals, t, desc)?;
+            }
             return Ok(v);
         }
         plfunc::coerce_value(cx, v, t, rt)
@@ -975,7 +978,7 @@ impl Interp {
                 v.map(|v| (v.name, v.ty)).unwrap_or_else(|| (String::new(), TypeId::UNKNOWN))
             }).collect())
         } else {
-            plfunc::composite_fields(cx, self.ret_type.oid)
+            plfunc::composite_fields(cx, self.ret_type.oid).or_else(|| self.record_desc.clone())
         };
         for row in r.rows {
             match &expect {
@@ -1315,4 +1318,46 @@ fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
         Some(d) => e.with_detail(d),
         None => e,
     }
+}
+
+/// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
+/// type for type. An anonymous record does not carry its field types, so they are read from the
+/// values; a value that only reads as text may be of any string-like type and is compared only with
+/// types that are never text.
+fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
+    let mismatch = |detail: String| {
+        Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
+            .with_detail(detail))
+    };
+    if vals.len() != desc.len() {
+        return mismatch(format!(
+            "Number of returned columns ({}) does not match expected column count ({}).",
+            vals.len(),
+            desc.len()
+        ));
+    }
+    let named = plfunc::composite_fields(cx, from.oid);
+    let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
+    for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
+        let got = match named.as_ref().and_then(|f| f.get(k)) {
+            Some((_, ty)) => *ty,
+            None if matches!(value, Datum::Null) => continue,
+            None => {
+                let guess = super::state::datum_type(value);
+                if guess == oids::TEXT && !fixed.contains(&to.oid) {
+                    continue;
+                }
+                TypeId::of(guess)
+            }
+        };
+        if got.oid != to.oid {
+            return mismatch(format!(
+                "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
+                plfunc::type_name(cx, got),
+                plfunc::type_name(cx, *to),
+                k + 1
+            ));
+        }
+    }
+    Ok(())
 }

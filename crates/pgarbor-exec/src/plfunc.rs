@@ -531,8 +531,9 @@ pub fn call_sql_function(
         None if result_type.oid == oids::RECORD => match record_desc {
             // A single composite column is the result row itself.
             Some(desc) if !(col_types.len() == 1 && is_row_type(cx, col_types[0].oid)) => {
-                check_record_columns(cx, f, n, &col_types, &desc)?;
-                Some(desc.into_iter().map(|ty| (String::new(), ty)).collect())
+                let types: Vec<TypeId> = desc.iter().map(|(_, ty)| *ty).collect();
+                check_record_columns(cx, f, n, &col_types, &types)?;
+                Some(desc)
             }
             _ => None,
         },

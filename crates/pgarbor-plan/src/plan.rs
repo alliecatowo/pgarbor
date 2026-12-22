@@ -542,6 +542,8 @@ pub struct FunctionItem {
     pub expr: BoundExpr,
     /// Types of the columns this function contributes (1 for scalar SRFs; N for composite/OUT).
     pub columns: Vec<TypeId>,
+    /// Names of those columns (errors about a column definition list name them).
+    pub names: Vec<String>,
 }
 
 /// `FROM f(...)` / `ROWS FROM(f(), g())` / `unnest(...)` / `WITH ORDINALITY`. Several functions are

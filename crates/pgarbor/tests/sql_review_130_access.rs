@@ -124,3 +124,19 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
         assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
     }
 }
+
+#[test]
+fn a_record_function_must_return_its_column_definition_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS record LANGUAGE plpgsql AS 'begin return row(1,2); end'");
+    for (columns, ty) in [("a int, b bigint", "bigint"), ("a int, b text", "text")] {
+        let sql = format!("SELECT * FROM f() AS x({columns})");
+        let error = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!(error.message, "returned record type does not match expected record type");
+        let detail = format!("Returned type integer does not match expected type {ty} in column \"b\" (position 2).");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()));
+    }
+    let got = rows(&mut s, "SELECT * FROM f() AS x(a int, b int)");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}

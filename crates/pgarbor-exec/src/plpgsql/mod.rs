@@ -155,6 +155,8 @@ pub fn call_function(
     arg_types: Vec<TypeId>,
     result_type: TypeId,
 ) -> Result<CallOutput> {
+    // Taken before any statement of the body runs, which may call other functions.
+    let record_desc = cx.stmt.record_desc.take();
     let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     let is_procedure = f.kind == FuncKind::Procedure;
@@ -166,6 +168,7 @@ pub fn call_function(
     interp.retset = f.retset;
     interp.is_procedure = f.kind == FuncKind::Procedure;
     interp.ret_type = result_type;
+    interp.record_desc = record_desc;
     interp.atomic = true;
     if result_type.oid == oids::TRIGGER || result_type.oid == oids::EVENT_TRIGGER {
         return Err(PgError::new(

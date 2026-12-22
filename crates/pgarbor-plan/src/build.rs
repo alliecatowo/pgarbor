@@ -318,6 +318,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 items.push(FunctionItem {
                     expr: f.expr.clone(),
                     columns: f.columns.iter().map(|c| c.ty).collect(),
+                    names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });
             }
             ScanSource::Function {
