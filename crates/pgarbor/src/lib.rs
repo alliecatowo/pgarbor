@@ -34,6 +34,7 @@ pub mod engine_info;
 pub mod extended;
 pub mod ffi;
 pub mod guc;
+pub use pgarbor_sql::lex;
 pub mod guc_def;
 pub mod guc_derive;
 pub mod guc_table;

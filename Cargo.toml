@@ -47,6 +47,7 @@ crc32c = "=0.6.8"
 uuid = { version = "=1.28.0", features = ["v4"] }
 fs2 = "=0.4.3"
 clap = { version = "=4.6.7", features = ["derive"] }
+rustyline = { version = "=19.0.0", default-features = false, features = ["with-file-history"] }
 proptest = "=1.12.0"
 rand = "0.9"
 sha2 = "0.10"

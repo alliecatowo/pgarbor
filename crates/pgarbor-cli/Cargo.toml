@@ -17,6 +17,7 @@ pgarbor-branches = { workspace = true }
 pgarbor = { workspace = true }
 pgarbor-wire = { workspace = true }
 clap = { workspace = true }
+rustyline = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
