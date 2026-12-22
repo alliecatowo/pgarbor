@@ -14,7 +14,7 @@ use super::rule_ddl::{bind_action, bind_qual, NEW_RT, OLD_RT};
 use super::rule_walk::{walk_expr, walk_stmt};
 use super::target_table::DmlKind;
 use crate::ir::{
-    AccessNeeded, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
+    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
     BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, ExprKind, FromItem, InsertSource,
     MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RulePrivilege,
     TargetEntry, TargetTable,
@@ -540,6 +540,24 @@ struct Source {
     entry: RangeEntry,
     /// Attribute slots of the target; NEW column `a` is source column `width + a`.
     width: i16,
+    /// Columns an UPDATE sets together from one sub-SELECT: a rule cannot read their NEW values.
+    set_together: Vec<i16>,
+}
+
+/// The value an UPDATE assigns to column `attnum`; `None` when a sub-SELECT yields it with other columns.
+fn assigned_value(a: &Assignment, attnum: i16) -> Option<&BoundExpr> {
+    match &a.value.kind {
+        _ if a.targets.len() == 1 => Some(&a.value),
+        ExprKind::Row(row) => a.targets.iter().position(|t| t.attnum == attnum).and_then(|i| row.args.get(i)),
+        _ => None,
+    }
+}
+
+fn set_together_error() -> PgError {
+    feature(
+        "NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the \
+         subject UPDATE command",
+    )
 }
 
 impl Source {
@@ -555,6 +573,9 @@ impl Source {
                         return Err(unsupported("OLD or NEW in this part of a rule action"));
                     }
                     if c.rt_index == NEW_MARK {
+                        if self.set_together.contains(&c.attnum) {
+                            return Err(set_together_error());
+                        }
                         c.attnum += self.width;
                     }
                     c.rt_index = rt;
@@ -571,6 +592,7 @@ impl Source {
             rel.columns.iter().map(|c| output(BoundExpr::null(c.type_id), format!("{prefix}.{}", c.name))).collect()
         };
         let mut sel = BoundSelect::empty();
+        let mut set_together = Vec::new();
         match stmt {
             BoundStatement::Insert(ins) => {
                 sel.target_list = nulls("old");
@@ -587,12 +609,15 @@ impl Source {
                         .iter()
                         .find_map(|a| a.targets.iter().any(|t| t.attnum == c.attnum).then_some(a));
                     let expr = match assigned {
-                        Some(a) if a.targets.len() > 1 => {
-                            return Err(unsupported("a multiple-column assignment on a table with rules"))
-                        }
-                        Some(a) => match a.value.kind {
-                            ExprKind::SetToDefault { .. } => column_default(&upd.target, c.attnum, c.type_id),
-                            _ => a.value.clone(),
+                        Some(a) => match assigned_value(a, c.attnum) {
+                            Some(v) if matches!(v.kind, ExprKind::SetToDefault { .. }) => {
+                                column_default(&upd.target, c.attnum, c.type_id)
+                            }
+                            Some(v) => v.clone(),
+                            None => {
+                                set_together.push(c.attnum);
+                                BoundExpr::null(c.type_id)
+                            }
                         },
                         None if c.dropped => BoundExpr::null(c.type_id),
                         None => BoundExpr::column(0, upd.target_rt, c.attnum, c.type_id),
@@ -624,7 +649,7 @@ impl Source {
             visible: false,
             access: AccessNeeded::default(),
         };
-        Ok(Source { entry, width })
+        Ok(Source { entry, width, set_together })
     }
 }
 
@@ -933,9 +958,10 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                     if new {
                         let value = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == attnum));
                         if let Some(a) = value {
-                            let replacement = match (&a.value.kind, &target) {
+                            let value = assigned_value(a, attnum).ok_or_else(set_together_error)?;
+                            let replacement = match (&value.kind, &target) {
                                 (ExprKind::SetToDefault { .. }, Some(t)) => column_default(t, attnum, e.ty),
-                                _ => a.value.clone(),
+                                _ => value.clone(),
                             };
                             *e = deepen(replacement, depth)?;
                             return Ok(true);

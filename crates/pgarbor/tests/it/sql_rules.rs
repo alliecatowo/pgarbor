@@ -423,3 +423,34 @@ fn rules_of_a_view_underneath_replace_the_statement() {
     assert_eq!((error.sqlstate.code(), error.message.as_str()), ("55000", "cannot insert into view \"w1\""));
     assert_eq!(rows(&mut s, "SELECT string_agg(a::text, ',' ORDER BY a) FROM t"), text("9,20,42"));
 }
+
+#[test]
+fn rules_read_the_values_of_a_multiple_column_assignment() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m (a int, b int)");
+    execute(&mut s, "CREATE VIEW mv AS SELECT a, b FROM m");
+    execute(&mut s, "CREATE TABLE ml (x int, y int)");
+    execute(&mut s, "INSERT INTO m VALUES (1, 2)");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO mv DO ALSO INSERT INTO ml VALUES (new.a, new.b)");
+    execute(&mut s, "UPDATE mv SET (a, b) = (3, 4)");
+    execute(&mut s, "UPDATE mv SET (a, b) = ROW(5, 6)");
+    let message = "NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command";
+    let error = s.simple_query("UPDATE mv SET (a, b) = (SELECT 7, 8)").expect_err("NEW of a sub-SELECT");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", message));
+    // A rule that reads only OLD does not mind.
+    execute(&mut s, "DROP RULE u ON mv");
+    execute(&mut s, "CREATE RULE u AS ON UPDATE TO mv DO ALSO INSERT INTO ml (x) VALUES (old.a)");
+    execute(&mut s, "UPDATE mv SET (a, b) = (SELECT 7, 8)");
+    let int = Datum::Int4;
+    assert_eq!(
+        rows(&mut s, "SELECT x, y FROM ml ORDER BY x, y"),
+        vec![vec![int(3), int(4)], vec![int(5), int(6)], vec![int(5), Datum::Null]]
+    );
+    assert_eq!(rows(&mut s, "SELECT a, b FROM m"), vec![vec![int(7), int(8)]]);
+    execute(&mut s, "CREATE RULE c AS ON UPDATE TO m WHERE new.a > 8 DO INSTEAD NOTHING");
+    let error = s.simple_query("UPDATE m SET (a, b) = (SELECT 9, 9)").expect_err("NEW in a condition");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", message));
+    execute(&mut s, "UPDATE m SET (a, b) = (9, 9)");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM m"), vec![vec![int(7), int(8)]]);
+}
