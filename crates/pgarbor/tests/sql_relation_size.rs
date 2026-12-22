@@ -78,3 +78,32 @@ fn an_unlogged_relation_has_init_forks() {
     let difference = sizes(&mut s, "SELECT pg_indexes_size('u') - (SELECT sum(pg_relation_size(i::regclass)) FROM unnest('{u_pkey,uh,ugin,ugist,uspg,ubrin}'::text[]) i)::bigint");
     assert_eq!(difference, [12 * 8192]);
 }
+
+#[test]
+fn measuring_an_index_reads_its_entries_and_runs_none_of_its_functions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE FUNCTION f(text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END';
+         CREATE TABLE t(a int, b text, c int[]);
+         INSERT INTO t SELECT g, repeat('x', g % 50), ARRAY[g] FROM generate_series(1, 2000) g;
+         INSERT INTO t VALUES (NULL, NULL, NULL);
+         CREATE INDEX plain ON t(a, b); CREATE INDEX expr ON t(a, f(b));
+         CREATE INDEX descending ON t(f(b) DESC, a) INCLUDE (b);
+         CREATE INDEX plain_included ON t(b DESC, a) INCLUDE (b);
+         CREATE INDEX partial ON t(a) WHERE f(b) > 'xx'; CREATE INDEX half ON t(a) WHERE length(b) > 2;
+         CREATE INDEX hashed ON t USING hash(f(b)); CREATE INDEX gin ON t USING gin((c || a));
+         CREATE INDEX brin ON t USING brin(f(b))",
+    )
+    .expect("setup");
+    let all = "SELECT pg_relation_size('plain'), pg_relation_size('expr'), pg_relation_size('plain_included'),
+               pg_relation_size('descending'), pg_relation_size('partial'), pg_relation_size('half'),
+               pg_relation_size('hashed'), pg_relation_size('gin'), pg_relation_size('brin'), pg_indexes_size('t')";
+    let before = sizes(&mut s, all);
+    assert_eq!(before[0], before[1]);
+    assert_eq!(before[2], before[3]);
+    assert_eq!(before[4], before[5]);
+    s.simple_query("CREATE OR REPLACE FUNCTION f(text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RAISE ''changed''; END'")
+        .expect("replace");
+    assert_eq!(sizes(&mut s, all), before);
+}

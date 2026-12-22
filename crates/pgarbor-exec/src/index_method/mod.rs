@@ -130,7 +130,7 @@ pub(crate) fn rule(idx: &IndexDesc, column: usize) -> Result<KeyRule> {
 }
 
 /// Range scan of index data as the running query sees it (`StmtState::view`).
-fn query_scan(ex: &Executor, lower: Bound<&[u8]>, upper: Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(crate) fn query_scan(ex: &Executor, lower: Bound<&[u8]>, upper: Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     match ex.cx.stmt.view.as_ref() {
         Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, limit),
         None => kv_scan_vec(&*ex.cx.txn, lower, upper, limit),

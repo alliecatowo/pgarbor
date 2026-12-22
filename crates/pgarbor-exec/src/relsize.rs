@@ -8,27 +8,35 @@
 //! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
 //! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
 //! materialized.
+use std::collections::HashMap;
+use std::ops::Bound;
+
 use pgarbor_catalog::errors::database_does_not_exist;
+use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::{IndexMethod, Persistence, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
+use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::physical::{
     btree_pages, needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout,
     StoredColumn, PAGE_SIZE,
 };
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{oids, Datum, TypeId};
 
-use crate::eval;
 use crate::exec_session::ExecSessionInfo;
+use crate::index_key::{index_prefix, rowid_of_entry_value};
+use crate::index_method::query_scan;
 use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
-use crate::tabledesc::{self, TableDesc};
+use crate::tabledesc::{self, IndexDesc, TableDesc};
 
 pub(crate) const NAMES: &[&str] =
     &["pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size"];
 
-/// The indexes a size includes. Only those are measured: that evaluates their expressions and predicates.
+/// The indexes a size includes. Only those are measured: each has its entries counted.
 #[derive(Clone, Copy)]
 enum Indexes {
     None,
@@ -179,16 +187,21 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
         .collect();
     // Entries and total key bytes of each measured index.
     let mut keys = vec![(0u64, 0u64); measured.len()];
+    let stored = measured.iter().map(|&i| stored_entries(ex, &td.indexes[i])).collect::<Result<Vec<_>>>()?;
     let mut cursor = HeapCursor::new(oid);
     let mut ticks = 0u32;
-    while let Some((_, row)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;
         layout.place(tuple_size(&ex.se().env, &columns, &row)?);
         if has_toast {
             chunks += toast_chunks(&ex.se().env, &columns, &row)?;
         }
-        for (&i, total) in measured.iter().zip(&mut keys) {
-            if let Some(size) = entry_size(ex, &td, i, &row)? {
+        for ((&i, total), stored) in measured.iter().zip(&mut keys).zip(&stored) {
+            let idx = &td.indexes[i];
+            let entries = stored.as_ref().and_then(|s| s.get(&rowid));
+            // A partial index has the rows that have an entry. BRIN has no entry per row.
+            if idx.predicate.is_none() || stored.is_none() || entries.is_some() {
+                let size = entry_size(&ex.se().env, idx, &row, entries.map_or(&[], Vec::as_slice))?;
                 *total = (total.0 + 1, total.1 + size);
             }
         }
@@ -204,28 +217,115 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     })
 }
 
-/// Bytes of the values `row` contributes to index `i` of `td`, or `None` when a partial index leaves it out.
-fn entry_size(ex: &mut Executor, td: &TableDesc, i: usize, row: &[Datum]) -> Result<Option<u64>> {
-    let idx = &td.indexes[i];
-    if let Some(p) = &idx.predicate {
-        if eval::eval(ex, p, row)? != Datum::Bool(true) {
-            return Ok(None);
-        }
+/// The entries of one index by rowid, each without the index OID.
+type Entries = HashMap<u64, Vec<Vec<u8>>>;
+
+/// The stored entries of an index with an expression or a predicate. Measuring must not run either:
+/// the functions they call may have been replaced since the entries were made.
+fn stored_entries(ex: &mut Executor, idx: &IndexDesc) -> Result<Option<Entries>> {
+    let computed = idx.predicate.is_some() || idx.keys.iter().any(|k| k.expr.is_some());
+    if !computed || idx.method == IndexMethod::Brin {
+        return Ok(None);
     }
+    let prefix = index_prefix(idx.oid);
+    let end = prefix_upper_bound(&prefix);
+    let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let mut entries = Entries::new();
+    for (key, value) in query_scan(ex, Bound::Included(&prefix), upper, usize::MAX)? {
+        let key = key.get(prefix.len()..).unwrap_or_default().to_vec();
+        entries.entry(rowid_of_entry_value(&value)?).or_default().push(key);
+    }
+    Ok(Some(entries))
+}
+
+/// Bytes of the values `row` contributes to `idx`. A column is read from the row, an expression's
+/// value from the row's `entries`.
+fn entry_size(env: &CatalogEnv, idx: &IndexDesc, row: &[Datum], entries: &[Vec<u8>]) -> Result<u64> {
+    let column = |attnum: Option<i16>| {
+        let at = attnum.and_then(|a| usize::try_from(a - 1).ok());
+        at.and_then(|i| row.get(i)).unwrap_or(&Datum::Null)
+    };
     let mut size = 0;
-    for key in idx.keys.iter().chain(&idx.include) {
-        let value = match (&key.expr, key.column) {
-            (Some(e), _) => eval::eval(ex, e, row)?,
-            (None, Some(attnum)) => {
-                usize::try_from(attnum - 1).ok().and_then(|i| row.get(i)).cloned().unwrap_or(Datum::Null)
-            }
-            (None, None) => Datum::Null,
-        };
+    for key in &idx.include {
+        let value = column(key.column);
         if !value.is_null() {
-            size += value_size(&ex.se().env, key.ty.oid, &value)? as u64;
+            size += value_size(env, key.ty.oid, value)? as u64;
         }
     }
-    Ok(Some(size))
+    // A btree entry holds the key columns one after another (`index_key`).
+    let mut rest = entries.first().map_or(&[][..], Vec::as_slice);
+    for (i, (key, col)) in idx.keys.iter().zip(&idx.key_cols).enumerate() {
+        let value = key.expr.is_none().then(|| column(key.column));
+        if let Some(value) = value.filter(|v| !v.is_null()) {
+            size += value_size(env, key.ty.oid, value)? as u64;
+        }
+        if idx.method == IndexMethod::Btree {
+            match value {
+                Some(value) => {
+                    let mut encoded = Vec::new();
+                    if !entries.is_empty() {
+                        keycodec::encode_value(env, col, value, &mut encoded)?;
+                    }
+                    rest = rest.get(encoded.len()..).unwrap_or_default();
+                }
+                None => {
+                    let suffix = if idx.unique { 0 } else { 8 };
+                    let (bytes, encoded) = stored_value_size(env, col, rest, suffix);
+                    size += bytes;
+                    rest = rest.get(encoded..).unwrap_or_default();
+                }
+            }
+        } else if value.is_none() {
+            // Other methods keep items: `[column][item][rowid]`. GiST, SP-GiST and BRIN keep none that
+            // tells the size, so the type's own width stands for it.
+            size += if matches!(idx.rules.get(i), Some(KeyRule::Scan) | None) || idx.method == IndexMethod::Brin {
+                env.type_info(key.ty.oid).and_then(|t| u64::try_from(t.len).ok()).unwrap_or(32)
+            } else {
+                let items = entries.iter().filter(|e| e.first().is_some_and(|&c| usize::from(c) == i));
+                items.map(|e| e.len().saturating_sub(9) as u64).sum()
+            };
+        }
+    }
+    Ok(size)
+}
+
+/// Size of the value a btree entry starts with, and the bytes its encoding takes (`keycodec`). Exact for
+/// fixed-width types and strings. Another type's encoding does not say where it ends: it is taken to
+/// reach the rowid `suffix`, and to be about as long as the value.
+fn stored_value_size(env: &CatalogEnv, col: &KeyColumn, entry: &[u8], suffix: usize) -> (u64, usize) {
+    // The NULL tags are never inverted and hold no bytes.
+    if entry.first() != Some(&0x80) {
+        return (0, entry.len().min(1));
+    }
+    let mut oid = col.ty.oid;
+    while let Some(domain) = env.type_info(oid).filter(|t| t.is_domain() && t.basetype != oid) {
+        oid = domain.basetype;
+    }
+    if matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR | oids::BYTEA | oids::NAME | oids::UNKNOWN) {
+        let invert = if col.desc { 0xFF } else { 0 };
+        let (mut at, mut len) = (1, 0u64);
+        while let Some(byte) = entry.get(at).map(|b| b ^ invert) {
+            if byte == 0 {
+                // `00 01` ends the string, `00 FF` is a zero byte of it.
+                let escaped = entry.get(at + 1).map(|b| b ^ invert) == Some(0xFF);
+                at += 2;
+                if !escaped {
+                    break;
+                }
+            } else {
+                at += 1;
+            }
+            len += 1;
+        }
+        return (if oid == oids::NAME { 64 } else { len + 4 }, at);
+    }
+    match env.type_info(oid).and_then(|t| usize::try_from(t.len).ok()) {
+        Some(width) => (width as u64, 1 + width),
+        None => {
+            let body = entry.len().saturating_sub(1 + suffix);
+            (body as u64, 1 + body)
+        }
+    }
 }
 
 fn fillfactor(options: &[String]) -> u32 {
