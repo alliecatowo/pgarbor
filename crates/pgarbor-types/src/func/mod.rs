@@ -179,6 +179,10 @@ const RECOVERY_PROCS: &[&str] = &[
     "pg_promote",
 ];
 
+/// The positions of the write-ahead log, which the executor reads from the transaction's database file.
+pub const WAL_POSITION_PROCS: &[&str] =
+    &["pg_current_wal_lsn", "pg_current_wal_insert_lsn", "pg_current_wal_flush_lsn"];
+
 /// The functions over the server's data and log directories; `pgarbor_catalog::sysfuncs::server_files`
 /// implements them.
 pub const SERVER_FILE_PROCS: &[&str] = &[
@@ -288,6 +292,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))

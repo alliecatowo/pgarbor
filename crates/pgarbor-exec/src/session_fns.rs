@@ -15,6 +15,7 @@
 //! | `pg_sleep(float8)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)` | sleep in slices of <= 10 ms calling `ex.check_interrupts()` between slices (cancel/statement_timeout must interrupt); returns void (`Null`). |
 //! | `txid_current()`, `pg_current_xact_id()` | `Int8(txn_id)`, assigning the id (`ExecTxn::request_xid`); the `_if_assigned` forms return NULL until a write or an earlier `txid_current()` assigned one (`ExecTxn::xid_assigned`). |
 //! | `txid_status(bigint)`, `pg_xact_status(xid8)` | 0 -> NULL; ids >= `ExecTxn::next_txn_id` -> 22023 `transaction ID N is in the future` (N unsigned); `committed` below the current id, `in progress` for it, NULL otherwise (v1 approximation). |
+//! | `pg_current_wal_lsn()`, `pg_current_wal_insert_lsn()`, `pg_current_wal_flush_lsn()` | `ExecTxn::commit_position`: the durable end of the commit log. |
 //! | `pg_last_committed_xact()` | 0A000 (`track_commit_timestamp` is off in PG by default: `could not get commit timestamp data`, 55000, HINT `Make sure the configuration parameter "track_commit_timestamp" is set.`). |
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
 //! | `pg_notification_queue_usage()` | 0: there is no bounded queue to fill. |
@@ -117,6 +118,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || crate::relsize::NAMES.contains(&proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
+        || pgarbor_types::func::WAL_POSITION_PROCS.contains(&proc.name)
         || matches!(proc.prosrc, "xid_age" | "mxid_age")
 }
 
@@ -496,6 +498,13 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             };
             Ok(Datum::text(status))
         }
+        // A commit is written and made durable in one step and nothing of it is written earlier, so the
+        // insert, write and flush positions are the same (amendment storage-wal-positions).
+        "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" => ex
+            .txn()
+            .commit_position()
+            .map(|position| Datum::Int8(position as i64))
+            .ok_or_else(|| PgError::unimplemented("EXE-10", format!("{name} without a database file"))),
         "pg_last_committed_xact" => Err(PgError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "could not get commit timestamp data",
