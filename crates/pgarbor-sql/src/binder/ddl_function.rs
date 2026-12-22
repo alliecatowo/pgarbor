@@ -78,7 +78,7 @@ use super::expr::{bind_arg, bind_expr};
 use super::params::ParamTable;
 use super::select::{bind_query, QueryCtx};
 use super::stored::{bind_ddl_expr, store_expr, table_expr_scope};
-use super::types::resolve_data_type;
+use super::types::lookup_data_type;
 use crate::diag::{syntax_error_near, ExprClause};
 use crate::ir::{BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
@@ -173,8 +173,19 @@ fn map_mode(m: Option<&SqlArgMode>) -> ArgMode {
 
 /// Parameter type of an argument or a procedure parameter. PG prints an unknown argument type
 /// unquoted (`type nosuch does not exist`), unlike RETURNS (quoted); `resolve_data_type` quotes.
+/// The RETURNS type of a routine: a shell type is accepted with the NOTICE 42809 `return type t is only a shell`.
+fn return_type_oid(b: &mut Binder<'_>, dt: &DataType) -> Result<Oid> {
+    let resolved = lookup_data_type(b, dt, None)?;
+    if pgarbor_types::TypeEnv::type_info(b.env, resolved.id.oid).is_some_and(|t| t.is_shell()) {
+        let mut n = PgError::notice(format!("return type {dt} is only a shell"));
+        n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+        b.notice(n);
+    }
+    Ok(resolved.id.oid)
+}
+
 fn arg_type(b: &mut Binder<'_>, dt: &DataType) -> Result<Oid> {
-    match resolve_data_type(b, dt, None) {
+    match lookup_data_type(b, dt, None) {
         Ok(r) => Ok(r.id.oid),
         Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => {
             Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("type {dt} does not exist")))
@@ -1678,10 +1689,12 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
     let lang = resolve_language(&lang_name)?;
 
     // Result type: RETURNS, else the OUT parameters' type.
+    // PG `compute_return_type` looks the RETURNS type up without the shell check and only notices when it
+    // is a shell; the function is then created with it.
     let declared_ret: Option<(Oid, bool)> = match &cf.return_type {
         None => None,
-        Some(FunctionReturnType::DataType(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, false)),
-        Some(FunctionReturnType::SetOf(dt)) => Some((resolve_data_type(b, dt, None)?.id.oid, true)),
+        Some(FunctionReturnType::DataType(dt)) => Some((return_type_oid(b, dt)?, false)),
+        Some(FunctionReturnType::SetOf(dt)) => Some((return_type_oid(b, dt)?, true)),
     };
     let (ret, retset) = match (required, declared_ret) {
         (Some(req), Some((r, set))) => {
