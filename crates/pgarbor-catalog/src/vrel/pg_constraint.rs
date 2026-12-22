@@ -168,12 +168,12 @@ fn constraint_rows(snap: &CatalogSnapshot, rel: &'static SystemRel, req: &ScanRe
         {
             continue;
         }
-        rows.push(constraint_row(rel, c)?);
+        rows.push(constraint_row(snap, rel, c)?);
     }
     Ok(rows)
 }
 
-fn constraint_row(rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
+fn constraint_row(snap: &CatalogSnapshot, rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
     let fk = c.fk.as_ref();
     let (upd, del, mat) = match fk {
         Some(f) => (f.on_update.as_char(), f.on_delete.as_char(), f.match_type.as_char()),
@@ -183,7 +183,10 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
     let no_inherit = c.no_inherit
         || match c.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0,
-            ConstraintKind::ForeignKey => true,
+            // A key of a partitioned table, and the ones derived from it, are inheritable.
+            ConstraintKind::ForeignKey => {
+                c.parent == 0 && snap.relation(c.table).is_none_or(|r| r.kind != crate::model::RelKind::PartitionedTable)
+            }
             _ => false,
         };
     let confkey = fk.map_or(Datum::Null, |f| nonempty(f.ref_columns.as_slice(), d::int2_array));

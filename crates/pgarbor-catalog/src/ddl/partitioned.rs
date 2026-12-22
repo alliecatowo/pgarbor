@@ -145,6 +145,7 @@ impl<'a> CatalogTxn<'a> {
         self.check_partitioned_indexes(table)?;
         if let Some(p) = &spec.extra.partition_of {
             self.clone_parent_indexes(p.parent, table, true)?;
+            self.clone_parent_foreign_keys(p.parent, table, true)?;
         }
         Ok(())
     }
@@ -282,13 +283,6 @@ impl<'a> CatalogTxn<'a> {
                 _ => {}
             }
         }
-        // Foreign keys of (or referencing) a partitioned table would have to be cloned or validated.
-        if self.data().constraints.values().any(|c| {
-            c.kind == ConstraintKind::ForeignKey
-                && (c.table == parent || c.fk.as_ref().is_some_and(|f| f.ref_table == parent))
-        }) {
-            return Err(PgError::unimplemented("SQL-14", "ATTACH PARTITION to a table with foreign keys"));
-        }
         // Every inheritable CHECK and NOT NULL constraint of the parent must exist on the child.
         let mut merged: Vec<Oid> = Vec::new();
         let mut parent_cons: Vec<Constraint> = self
@@ -353,7 +347,128 @@ impl<'a> CatalogTxn<'a> {
         }
         self.clone_parent_indexes(parent, child, false)?;
         self.clone_row_triggers_to_partition(parent, child)?;
+        self.clone_parent_foreign_keys(parent, child, false)?;
         self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false });
+        Ok(())
+    }
+
+    /// Give `partition` (and everything below it) a derived copy of every foreign key of `parent`.
+    fn clone_parent_foreign_keys(&mut self, parent: Oid, partition: Oid, creating: bool) -> Result<()> {
+        let mut keys: Vec<Constraint> = self
+            .data()
+            .constraints
+            .values()
+            .filter(|c| c.table == parent && c.kind == ConstraintKind::ForeignKey)
+            .cloned()
+            .collect();
+        keys.sort_by_key(|c| c.oid);
+        for key in keys {
+            // A new table is empty; an attached one has rows to check.
+            self.clone_foreign_key(&key, partition, creating, !creating)?;
+        }
+        Ok(())
+    }
+
+    /// The partitions of `key.table` each get a row derived from `key` (`conparentid`). Enforcement
+    /// stays with the topmost constraint; the derived one takes over when its table is detached.
+    pub(crate) fn clone_foreign_key_to_partitions(&mut self, key: Oid) -> Result<()> {
+        let Some(key) = self.data().constraints.get(&key).cloned() else { return Ok(()) };
+        let snap = self.snapshot()?;
+        for (partition, _) in partition::partitions_of(&snap, key.table)? {
+            // The statement adding `key` already checks the rows of the whole tree.
+            self.clone_foreign_key(&key, partition, false, false)?;
+        }
+        Ok(())
+    }
+
+    /// Derive `key` onto `partition`. Unless the partition is being created, an equivalent foreign
+    /// key it already has becomes the derived one (PG `tryAttachPartitionForeignKey`).
+    fn clone_foreign_key(&mut self, key: &Constraint, partition: Oid, creating: bool, validate: bool) -> Result<()> {
+        let snap = self.snapshot()?;
+        let from = snap.relation(key.table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", key.table))?;
+        let to = snap.relation(partition).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", partition))?;
+        let remap = |attnums: &[i16]| -> Result<Vec<i16>> {
+            attnums
+                .iter()
+                .map(|a| {
+                    from.column(*a)
+                        .and_then(|c| to.column_by_name(&c.name))
+                        .map(|c| c.attnum)
+                        .ok_or_else(|| PgError::internal(format!("partition {partition} lacks a foreign key column")))
+                })
+                .collect()
+        };
+        let columns = remap(&key.columns)?;
+        let Some(mut fk) = key.fk.clone() else { return Ok(()) };
+        fk.delete_set_columns = remap(&fk.delete_set_columns)?;
+        let same = |c: &Constraint| {
+            c.table == partition
+                && c.kind == ConstraintKind::ForeignKey
+                && c.parent == 0
+                && c.columns == columns
+                && c.deferrable == key.deferrable
+                && c.initially_deferred == key.initially_deferred
+                && c.enforced == key.enforced
+                && c.period == key.period
+                && c.fk.as_ref().is_some_and(|f| {
+                    f.ref_table == fk.ref_table
+                        && f.ref_columns == fk.ref_columns
+                        && f.on_update == fk.on_update
+                        && f.on_delete == fk.on_delete
+                        && f.match_type == fk.match_type
+                        && f.delete_set_columns == fk.delete_set_columns
+                })
+        };
+        let existing = if creating { None } else { self.data().constraints.values().find(|c| same(c)).cloned() };
+        let oid = match existing {
+            Some(old) => {
+                self.update_constraint(old.oid, |c| {
+                    c.parent = key.oid;
+                    c.is_local = false;
+                    c.inh_count = 1;
+                    Ok(())
+                })?;
+                if key.validated && !old.validated {
+                    self.update_constraint(old.oid, |c| {
+                        c.validated = true;
+                        Ok(())
+                    })?;
+                    if validate {
+                        self.follow_up(FollowUp::ValidateForeignKey { table: partition, constraint: old.oid });
+                    }
+                }
+                old.oid
+            }
+            None => {
+                let oid = self.new_oid()?;
+                let mut name = key.name.clone();
+                let mut n = 0;
+                while self.data().constraints.values().any(|c| c.table == partition && c.name == name) {
+                    n += 1;
+                    name = format!("{}_{n}", key.name);
+                }
+                let mut derived = key.clone();
+                derived.oid = oid;
+                derived.name = name;
+                derived.namespace = to.namespace;
+                derived.table = partition;
+                derived.columns = columns;
+                derived.fk = Some(fk);
+                derived.parent = key.oid;
+                derived.is_local = false;
+                derived.inh_count = 1;
+                self.put(CatalogObject::Constraint(derived))?;
+                self.record_created(ObjectAddress::constraint(oid));
+                if validate && key.validated {
+                    self.follow_up(FollowUp::ValidateForeignKey { table: partition, constraint: oid });
+                }
+                oid
+            }
+        };
+        let Some(derived) = self.data().constraints.get(&oid).cloned() else { return Ok(()) };
+        for (below, _) in partition::partitions_of(&self.snapshot()?, partition)? {
+            self.clone_foreign_key(&derived, below, creating, validate)?;
+        }
         Ok(())
     }
 
@@ -391,6 +506,7 @@ impl<'a> CatalogTxn<'a> {
             self.update_constraint(oid, |k| {
                 k.inh_count = 0;
                 k.is_local = true;
+                k.parent = 0;
                 Ok(())
             })?;
         }

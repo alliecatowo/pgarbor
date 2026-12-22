@@ -71,3 +71,22 @@ fn referenced_partitioned_table() {
         );
     }
 }
+
+/// Partitions carry a `pg_constraint` row derived from the partitioned table's key, which cannot
+/// be altered or dropped by itself and becomes the partition's own key on DETACH.
+#[test]
+fn partitions_hold_derived_constraints() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
+    execute(s, "CREATE TABLE p(a int, CONSTRAINT fk FOREIGN KEY (a) REFERENCES r) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    fails(s, "ALTER TABLE c ALTER CONSTRAINT fk DEFERRABLE", "55000", "cannot alter constraint \"fk\" on relation \"c\"");
+    fails(s, "ALTER TABLE c DROP CONSTRAINT fk", "42P16", "cannot drop inherited constraint \"fk\" of relation \"c\"");
+    execute(s, "ALTER TABLE p DETACH PARTITION c");
+    fails(s, "INSERT INTO c VALUES (1)", "23503", "insert or update on table \"c\" violates foreign key constraint \"fk\"");
+    execute(s, "ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)");
+    execute(s, "ALTER TABLE p DROP CONSTRAINT fk");
+    execute(s, "INSERT INTO c VALUES (1)");
+}
