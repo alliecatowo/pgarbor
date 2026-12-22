@@ -52,6 +52,22 @@ const LANG_SQL: Oid = 14;
 /// SQLSTATE 42P13 `invalid_function_definition`.
 pub(super) const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
 
+/// The position of a `VARIADIC` argument. PG places `ARRAY[..]` at its keyword, which the parser's
+/// span of the constructor leaves out.
+fn variadic_pos(b: &Binder, e: &Expr) -> Option<u32> {
+    let pos = b.pos(e)?;
+    if !matches!(e, Expr::Array(a) if a.named) {
+        return Some(pos);
+    }
+    let head: String = b.src.text().chars().take(pos.saturating_sub(1) as usize).collect();
+    let head = head.trim_end().strip_suffix('[').map(str::trim_end).unwrap_or(&head);
+    let keyword = head.len().checked_sub("ARRAY".len()).and_then(|at| head.get(at..).map(|word| (at, word)));
+    match keyword {
+        Some((at, word)) if word.eq_ignore_ascii_case("ARRAY") => u32::try_from(head[..at].chars().count() + 1).ok(),
+        _ => Some(pos),
+    }
+}
+
 /// CALL.
 pub fn bind_call(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let Statement::Call(func) = stmt else {
@@ -1152,6 +1168,9 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             else {
                 return Err(unsupported("this CALL argument form"));
             };
+            if seen_named {
+                return Err(diag::syntax("positional argument cannot follow named argument", variadic_pos(b, e)));
+            }
             args.push(bind_arg(b, e, ctx)?);
             names.push(None);
             continue;

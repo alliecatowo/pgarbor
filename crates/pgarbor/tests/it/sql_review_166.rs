@@ -277,3 +277,14 @@ fn locking_a_view_locks_the_children_of_the_sources_it_reads_with_them() {
         execute(&mut b, "ROLLBACK");
     }
 }
+
+#[test]
+fn call_rejects_a_variadic_argument_after_a_named_one() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE PROCEDURE p(a int, VARIADIC b int[]) LANGUAGE sql AS ''");
+    for sql in ["CALL p(a => 1, VARIADIC ARRAY[2])", "CALL nosuch(a => 1, VARIADIC ARRAY[2])"] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "positional argument cannot follow named argument"));
+        assert_eq!(e.position, Some(sql.find("ARRAY").expect("array") as u32 + 1), "{sql}");
+    }
+}
