@@ -42,7 +42,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 
 use super::context::Binder;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_casts, query_dependencies};
+use crate::deparse::query::{deparse_viewdef, query_casts, query_dependencies_through_views};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -180,7 +180,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
     let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
 
-    let mut deps = query_dependencies(&bq)?;
+    let mut deps = query_dependencies_through_views(&bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {
             deps.push(dep);

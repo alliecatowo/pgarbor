@@ -68,7 +68,7 @@ pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
 ) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
-    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), fields: Vec::new(), outer_table: None };
+    let mut d = DepCollector { views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), fields: Vec::new(), outer_table: None };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
     for (type_oid, field) in std::mem::take(&mut d.fields) {
         if let Some(dep) = crate::binder::expr_misc::field_dependency(env, type_oid, field) {

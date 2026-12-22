@@ -1538,6 +1538,8 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 
 /// Accumulates dependency addresses in first-occurrence order without duplicates.
 struct DepCollector {
+    /// Views the binder expanded into subqueries: the query depends on the view, not on what it reads.
+    views: Vec<Oid>,
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
@@ -1564,6 +1566,21 @@ impl DepCollector {
 /// occurrence, de-duplicated.
 pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
     Ok(collect_references(q)?.out)
+}
+
+/// [`query_dependencies`] as written: what an expanded view (one of `views`) reads is reached
+/// through the view, as in PG's parse tree before rewriting.
+pub fn query_dependencies_through_views(q: &BoundQuery, views: &[Oid]) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    let mut d = DepCollector {
+        views: views.to_vec(),
+        outer_table: None,
+        out: Vec::new(),
+        seen: HashSet::new(),
+        casts: Vec::new(),
+        fields: Vec::new(),
+    };
+    collect_query(q, &mut Vec::new(), &mut d)?;
+    Ok(d.out)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).
@@ -1593,6 +1610,7 @@ pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAd
 /// query level around it has that relation as its only entry.
 pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result<Vec<ObjAddr>> {
     let mut d = DepCollector {
+        views: Vec::new(),
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
@@ -1605,6 +1623,7 @@ pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result
 
 fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
     let mut d = DepCollector {
+        views: Vec::new(),
         outer_table: None,
         out: Vec::new(),
         seen: HashSet::new(),
@@ -1668,6 +1687,22 @@ fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut
     }
 }
 
+/// The view `query` is the expansion of: every output column is the view's own and no subquery
+/// inside it is (that would make `query` a plain subquery reading the view).
+fn expanded_view_owner(query: &BoundQuery, views: &[Oid]) -> Option<Oid> {
+    let owner = |q: &BoundQuery| {
+        let first = q.output.first()?.origin.as_ref()?.table;
+        q.output.iter().all(|c| c.origin.as_ref().is_some_and(|o| o.table == first)).then_some(first)
+    };
+    let view = owner(query).filter(|v| views.contains(v))?;
+    if let QueryBody::Select(sel) = &query.body {
+        if sel.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Subquery { query } if owner(query) == Some(view))) {
+            return None;
+        }
+    }
+    Some(view)
+}
+
 fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
     match &entry.kind {
         RangeKind::Relation { oid, sample, .. } => {
@@ -1680,7 +1715,13 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             Ok(())
         }
-        RangeKind::Subquery { query } => collect_query(query, stack, d),
+        RangeKind::Subquery { query } => match expanded_view_owner(query, &d.views) {
+            Some(view) => {
+                d.add(ObjAddr::new(ObjClass::Relation, view));
+                Ok(())
+            }
+            None => collect_query(query, stack, d),
+        },
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
