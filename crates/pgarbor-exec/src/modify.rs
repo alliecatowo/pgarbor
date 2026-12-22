@@ -143,6 +143,11 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if mode != 0 {
         perm::require_relation_privilege_as(&b.cx.se, oid, mode, &columns, as_user)?;
     }
+    let read = &n.target.table.select_cols;
+    if !read.is_empty() {
+        let whole = read.iter().any(|a| *a <= 0);
+        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::SELECT, if whole { &[] } else { read }, as_user)?;
+    }
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
@@ -288,6 +293,9 @@ impl ModifyTableOp {
         let oid = self.target.table.oid;
         let want_returning = !self.returning.is_empty();
         let extra_from = self.returning_extra_from.map(|v| v as usize);
+        if p.td.kind == pgarbor_catalog::model::RelKind::View && matches!(self.op, ModifyOp::Update | ModifyOp::Delete) {
+            return self.apply_to_view(ex, p, input_row);
+        }
         match self.op {
             ModifyOp::Merge => Err(PgError::internal("MERGE runs as a whole")),
             ModifyOp::Insert => {
@@ -387,6 +395,38 @@ impl ModifyTableOp {
                 Ok(None)
             }
         }
+    }
+
+    /// UPDATE or DELETE of one row of a view, which its INSTEAD OF triggers carry out (PG
+    /// `ExecIRUpdateTriggers`, `ExecIRDeleteTriggers`). A row the join finds twice fires them twice.
+    fn apply_to_view(&self, ex: &mut Executor, p: &mut Progress, input_row: &Row) -> Result<Option<Row>> {
+        let (td, view) = (&p.td, self.target.table.oid);
+        let old = input_row
+            .get(..td.ncols())
+            .ok_or_else(|| PgError::internal("view row is narrower than the view"))?
+            .to_vec();
+        let new = match &self.update {
+            Some(spec) => Some(dml_update::build_new_row(ex, td, &self.target, spec, &old, input_row)?),
+            None => None,
+        };
+        let updates = new.is_some();
+        let Some(image) = crate::triggers::instead_of_row(ex.cx, td, Some(&old), new)? else { return Ok(None) };
+        if updates {
+            // The check options of auto-updatable views over this one.
+            crate::constraints::check_rls_wco(ex, td, &image, pgarbor_sql::ir::WcoKind::ViewCheck)?;
+        }
+        p.count += 1;
+        ex.cx.stmt.rows_modified += 1;
+        if self.returning.is_empty() {
+            return Ok(None);
+        }
+        let mut r = returning_input(image.clone(), input_row, self.returning_extra_from.map(|v| v as usize));
+        r.push(Datum::Oid(view));
+        if self.returning_versions {
+            push_version(&mut r, Some((&old, view)), td.ncols());
+            push_version(&mut r, updates.then_some((image.as_slice(), view)), td.ncols());
+        }
+        Ok(Some(r))
     }
 
     fn finish(&mut self, ex: &mut Executor, p: &Progress) -> Result<()> {

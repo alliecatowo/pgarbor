@@ -288,22 +288,30 @@ pub(crate) fn before_row(
     Ok(Some(row))
 }
 
-/// Fire the INSTEAD OF INSERT triggers of a view, each receiving the row the previous one returned.
-/// `None`: a trigger returned NULL, so the row does not count.
-pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    let event = TriggerEvent::Insert;
-    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
-    for trigger in &triggers {
-        match run_trigger(cx, trigger, td, event, None, Some(&row), &[], TransitionTables::default())? {
-            None => return Ok(None),
-            Some(values) => {
-                for (slot, value) in row.iter_mut().zip(values) {
-                    *slot = value;
-                }
+/// Fire the INSTEAD OF triggers of a view for one row (`old` None = INSERT, `new` None = DELETE), each
+/// receiving the row the previous one returned. The result is the row RETURNING reports, the old one for
+/// a DELETE; `None`: a trigger returned NULL, so the row does not count.
+pub(crate) fn instead_of_row(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    old: Option<&[Datum]>,
+    mut new: Option<Vec<Datum>>,
+) -> Result<Option<Vec<Datum>>> {
+    let event = match (old, &new) {
+        (None, _) => TriggerEvent::Insert,
+        (_, None) => TriggerEvent::Delete,
+        _ => TriggerEvent::Update,
+    };
+    for trigger in &select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]) {
+        let returned = run_trigger(cx, trigger, td, event, old, new.as_deref(), &[], TransitionTables::default())?;
+        let Some(values) = returned else { return Ok(None) };
+        if let Some(row) = &mut new {
+            for (slot, value) in row.iter_mut().zip(values) {
+                *slot = value;
             }
         }
     }
-    Ok(Some(row))
+    Ok(new.or_else(|| old.map(<[Datum]>::to_vec)))
 }
 
 /// Fire the BEFORE STATEMENT triggers of one event.

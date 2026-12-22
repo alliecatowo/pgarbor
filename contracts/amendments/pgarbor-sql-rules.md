@@ -18,3 +18,11 @@ MERGE is refused on a relation with rules, and COPY FROM does not consult them, 
 A statement on an updatable view is bound once per relation it reaches (`rule_rewrite::Levels`) when a
 view on the way has rules, and the rules of each apply in turn. CREATE RULE stores an action with the view
 it names. The base table's privileges are still checked as the current user, not as the view's owner.
+
+## INSTEAD OF triggers
+
+UPDATE and DELETE of a view with a matching INSTEAD OF trigger, named directly or reached through
+auto-updatable views, keep the view as `target`; the target's range-table entry becomes the view's query
+(`RangeKind::Subquery`). The planner projects a NULL rowid for it and records the columns read in
+`ModifyTarget::table.select_cols`. MERGE into such a view, and a view that also has rules for the
+statement, are still 0A000 (`SQL-04`, `SQL-25`).

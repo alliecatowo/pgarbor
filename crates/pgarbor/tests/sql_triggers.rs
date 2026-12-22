@@ -87,17 +87,72 @@ fn truncate_fires_statement_triggers() {
     assert_eq!(log(&mut s), ["t BEFORE STATEMENT TRUNCATE", "t AFTER STATEMENT TRUNCATE"]);
 }
 
+/// View `v` over `base`, whose INSTEAD OF triggers log each row, mark NEW and refuse to delete id 3.
+fn setup_view(s: &mut Session) {
+    execute(
+        s,
+        "CREATE TABLE base(id int PRIMARY KEY, label text);
+         INSERT INTO base VALUES (1, 'a'), (2, 'b'), (3, 'c');
+         CREATE VIEW v AS SELECT id, label, length(label) AS n FROM base WHERE id < 100;
+         CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO log(m) VALUES (TG_TABLE_NAME || ' ' || TG_OP || ' ' || coalesce(OLD::text, '-') || ' ' || coalesce(NEW::text, '-'));
+           IF TG_OP = 'DELETE' THEN
+             IF OLD.id = 3 THEN RETURN NULL; END IF;
+             RETURN OLD;
+           END IF;
+           NEW.label := NEW.label || '!';
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER t INSTEAD OF INSERT OR UPDATE OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION io()",
+    );
+}
+
+fn texts(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql)
+        .into_iter()
+        .map(|r| match &r[0] {
+            Datum::Text(t) => t.to_string(),
+            other => panic!("not text: {other:?}"),
+        })
+        .collect()
+}
+
 #[test]
-fn update_through_a_view_with_instead_of_trigger_does_not_touch_the_base_table() {
+fn instead_of_triggers_replace_update_and_delete_of_a_view() {
     let (_db, mut s) = setup();
+    setup_view(&mut s);
+    let changed = texts(&mut s, "UPDATE v SET label = 'z' WHERE id = 1 RETURNING concat_ws(',', id, label, n, old.label)");
+    assert_eq!(changed, ["1,z!,1,a"]);
+    assert_eq!(log(&mut s), ["v UPDATE (1,a,1) (1,z,1)"]);
+    // Every joined row fires the trigger, and a computed column can be assigned.
+    let joined = texts(
+        &mut s,
+        "UPDATE v SET n = 9 FROM base b WHERE b.id >= v.id AND v.id = 2 RETURNING concat_ws(',', v.id, v.n, b.id)",
+    );
+    assert_eq!(joined.len(), 2, "{joined:?}");
+    assert_eq!(log(&mut s), ["v UPDATE (2,b,1) (2,b,9)", "v UPDATE (2,b,1) (2,b,9)"]);
+    // A trigger that returns NULL leaves its row out.
+    assert_eq!(texts(&mut s, "DELETE FROM v WHERE id > 1 RETURNING label"), ["b"]);
+    assert_eq!(rows(&mut s, "SELECT id FROM base").len(), 3);
+}
+
+#[test]
+fn instead_of_triggers_fire_through_an_outer_view() {
+    let (_db, mut s) = setup();
+    setup_view(&mut s);
     execute(
         &mut s,
-        "CREATE TABLE base(id int); INSERT INTO base VALUES (1);
-         CREATE VIEW v AS SELECT id FROM base;
-         CREATE TRIGGER vu INSTEAD OF UPDATE ON v FOR EACH ROW EXECUTE FUNCTION note()",
+        "CREATE VIEW ov AS SELECT id AS key, label FROM v WHERE id > 1;
+         CREATE VIEW cv AS SELECT * FROM v WHERE id < 50 WITH CASCADED CHECK OPTION",
     );
-    assert!(s.simple_query("UPDATE v SET id = 2").is_err());
-    assert_eq!(rows(&mut s, "SELECT id FROM base"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(texts(&mut s, "UPDATE ov SET label = 'q' WHERE key = 2 RETURNING label"), ["q!"]);
+    execute(&mut s, "DELETE FROM ov WHERE key = 2; INSERT INTO ov VALUES (7, 'x')");
+    assert_eq!(log(&mut s), ["v UPDATE (2,b,1) (2,q,1)", "v DELETE (2,b,1) -", "v INSERT - (7,x,)"]);
+    for sql in ["INSERT INTO cv VALUES (77, 'x')", "UPDATE cv SET id = 77 WHERE id = 1"] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!(e.message, "new row violates check option for view \"cv\"");
+    }
 }
 
 #[test]

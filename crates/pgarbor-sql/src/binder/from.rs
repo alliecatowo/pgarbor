@@ -491,6 +491,24 @@ fn expand_view(
     alias: Option<&TableAlias>,
     pos: Option<u32>,
 ) -> Result<FromItem> {
+    let bound = bind_view_query(b, rel, pos)?;
+    let columns = range_columns(&bound.output);
+    let mut entry = RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new(bound) },
+        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
+        columns,
+        lateral: false,
+        visible: true,
+        access: select_access(),
+    };
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
+    }
+    register_entry(b, entry)
+}
+
+/// Bind the stored definition of view `rel`; its output has the names of the view's columns.
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) -> Result<crate::ir::BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -539,20 +557,7 @@ fn expand_view(
     for (i, col) in bound.output.iter_mut().enumerate() {
         col.origin = Some(crate::ir::ColumnOrigin { table: rel.oid, attnum: i16::try_from(i + 1).unwrap_or(i16::MAX) });
     }
-
-    let columns = range_columns(&bound.output);
-    let mut entry = RangeEntry {
-        kind: RangeKind::Subquery { query: Box::new(bound) },
-        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
-        columns,
-        lateral: false,
-        visible: true,
-        access: select_access(),
-    };
-    if let Some(a) = alias {
-        apply_column_aliases(b, &mut entry, a)?;
-    }
-    register_entry(b, entry)
+    Ok(bound)
 }
 
 /// A derived table: `(SELECT ...)`, `(VALUES ...)` or `LATERAL (...)`.

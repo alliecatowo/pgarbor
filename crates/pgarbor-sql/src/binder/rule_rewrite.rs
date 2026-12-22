@@ -65,7 +65,7 @@ pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
     b.plain_view == Some(rel.oid)
         || has_instead_rule(rel, kind)
-        || (kind == DmlKind::Insert && has_instead_of_trigger(b, rel.oid, kind))
+        || (!b.merge_target && has_instead_of_trigger(b, rel.oid, kind))
 }
 
 /// Whether `view` has a row-level INSTEAD OF trigger for this kind of change.
@@ -81,9 +81,34 @@ pub(super) fn has_instead_of_trigger(b: &Binder, view: Oid, kind: DmlKind) -> bo
         .any(|t| t.timing == TriggerTiming::InsteadOf && t.events.contains(&event))
 }
 
-/// The executor fires INSTEAD OF triggers only for an INSERT that names their view.
+/// An UPDATE or DELETE that `view`'s INSTEAD OF triggers handle finds its rows by running the view: make
+/// the target's range-table entry the view's query. Other targets are left alone.
+pub(super) fn read_triggered_view(
+    b: &mut Binder,
+    view: Oid,
+    kind: DmlKind,
+    range_table: &mut [RangeEntry],
+    target_rt: u32,
+) -> Result<()> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
+    if !has_instead_of_trigger(b, view, kind) || has_instead_rule(rel, kind) {
+        return Ok(());
+    }
+    if !firing(rel, kind).is_empty() {
+        return Err(unsupported("INSTEAD OF triggers on a view that also has rules for the statement"));
+    }
+    let query = super::from::bind_view_query(b, rel, None)?;
+    let entry = (target_rt as usize)
+        .checked_sub(1)
+        .and_then(|i| range_table.get_mut(i))
+        .ok_or_else(|| PgError::internal("target of a view statement is not in its range table"))?;
+    entry.kind = RangeKind::Subquery { query: Box::new(query) };
+    Ok(())
+}
+
 pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "INSTEAD OF triggers for UPDATE, DELETE, MERGE or through an outer view")
+    PgError::unimplemented("SQL-04", "MERGE into a view with INSTEAD OF triggers")
 }
 
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
@@ -91,9 +116,6 @@ pub(super) fn unsupported_instead_of() -> PgError {
 /// [`bind_levels`].
 pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) -> Result<()> {
     let env = b.env;
-    if info.levels.iter().any(|l| has_instead_of_trigger(b, l.view_oid, kind)) {
-        return Err(unsupported_instead_of());
-    }
     let mut ruled = false;
     for level in &info.levels {
         let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind)).unwrap_or_default();
@@ -102,7 +124,10 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
         }
         ruled |= rules.iter().any(|r| !r.actions.is_empty());
     }
-    let stops_at_view = info.base.and_then(|o| env.snapshot().relation(o)).is_some_and(|r| r.kind == RelKind::View);
+    let stops_at_view = info
+        .base
+        .and_then(|o| env.snapshot().relation(o))
+        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind).is_empty());
     if ruled || stops_at_view {
         b.ruled_views = info.levels.iter().map(|l| l.view_oid).collect();
     }

@@ -59,7 +59,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{
     CaseArm, CaseExpr, NullTest, RowExpr,
     Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
-    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, TargetColumn,
+    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, TargetColumn,
     TargetEntry, TargetTable,
 };
 use pgarbor_types::{Datum, TypeId};
@@ -189,6 +189,23 @@ pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
         ncols: target.columns.len() as u32,
         col_types: target.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.ty }).collect(),
     }
+}
+
+/// Whether the target entry `rt` is a view whose INSTEAD OF triggers do the work: its rows come from the
+/// view's query and have no rowid.
+fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
+    let entry = (rt as usize).checked_sub(1).and_then(|i| entries.get(i));
+    entry.is_some_and(|e| matches!(e.kind, RangeKind::Subquery { .. }))
+}
+
+/// The columns the statement reads of a target view, for its SELECT privilege: no scan of the view
+/// itself checks that. 0 stands for the whole row.
+fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
+    if !is_triggered_view(entries, rt) {
+        return Vec::new();
+    }
+    let access = &entries[rt as usize - 1].access;
+    if access.select && access.select_cols.is_empty() { vec![0] } else { access.select_cols.clone() }
 }
 
 /// Alias of range-table entry `rt` (1-based), or `fallback` when the entry is missing.
@@ -612,13 +629,22 @@ fn dml_input(
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
     let scan = build::build_range_scan(st, entries, target_rt, true)?;
     let target_lp = build::scan_to_plan(st, entries, scan)?;
+    // A view whose INSTEAD OF triggers do the work: its rows have no rowid, the slot is NULL.
+    let from_view = is_triggered_view(entries, target_rt);
+    let rowid = if from_view { BoundExpr::null(TypeId::INT8) } else { BoundExpr::column(0, target_rt, -1, TypeId::INT8) };
     let quals = match where_ {
         Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
         None => Vec::new(),
     };
     if from.is_empty() {
+        let (mut expected, mut out) = (target_lp.vars.clone(), target_lp.out.clone());
         let lp = pushdown::push_down_quals(st, target_lp, quals)?;
-        let node = planner::plan_logical(st, &lp)?;
+        let mut node = planner::plan_logical(st, &lp)?;
+        if from_view {
+            expected.push(rowid);
+            out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+            node = project_input(st, node, expected, out);
+        }
         return Ok((node, Vec::new()));
     }
     let mut items = Vec::with_capacity(from.len());
@@ -654,24 +680,29 @@ fn dml_input(
     let node = planner::plan_logical(st, &lp)?;
     // The join planner may put the FROM side first: restore `target row ++ rowid ++ FROM columns`.
     let mut expected = target_vars;
-    expected.push(BoundExpr::column(0, target_rt, -1, TypeId::INT8));
+    expected.push(rowid);
     expected.extend(from_vars.iter().cloned());
-    if node.vars != expected && expected.iter().all(|e| node.vars.contains(e)) {
+    if from_view || (node.vars != expected && expected.iter().all(|e| node.vars.contains(e))) {
         let mut out = target_out;
         out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
         for v in &from_vars {
             let i = node.vars.iter().position(|x| x == v).unwrap_or(0);
             out.push(node.out.get(i).cloned().unwrap_or(OutCol { name: "?column?".to_string(), ty: v.ty }));
         }
-        let est = node.est;
-        let ordering = node.ordering.clone();
-        let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs: expected.clone() })), out);
-        projected.vars = expected;
-        projected.est = est;
-        projected.ordering = ordering;
-        return Ok((projected, from_vars));
+        return Ok((project_input(st, node, expected, out), from_vars));
     }
     Ok((node, from_vars))
+}
+
+/// Put `exprs` over the input of an UPDATE / DELETE.
+fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, out: Vec<OutCol>) -> PlanNode {
+    let est = input.est;
+    let ordering = input.ordering.clone();
+    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input, exprs: exprs.clone() })), out);
+    projected.vars = exprs;
+    projected.est = est;
+    projected.ordering = ordering;
+    projected
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -874,7 +905,8 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let entries = expand_whole_rows(&upd.returning, target, &rows)?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
+    let mut table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
+    table.select_cols = view_columns_read(&upd.range_table, upd.target_rt);
     let node = ModifyTableNode {
         op: ModifyOp::Update,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
@@ -906,7 +938,8 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let entries = expand_whole_rows(&del.returning, target, &rows)?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
+    let mut table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
+    table.select_cols = view_columns_read(&del.range_table, del.target_rt);
     let node = ModifyTableNode {
         op: ModifyOp::Delete,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
