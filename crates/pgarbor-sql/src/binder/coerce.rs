@@ -40,7 +40,7 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::io;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{base_type_and_typmod, contains_domain, is_polymorphic};
-use pgarbor_types::resolve::coerce::{select_common_type, select_common_typmod, verify_common_type};
+use pgarbor_types::resolve::coerce::{select_common_type_at, select_common_typmod, verify_common_type};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use super::context::{Binder, BoundArg};

@@ -74,7 +74,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
 use pgarbor_types::{oids, registry, TypeEnv, TypeId};
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, ObjectNamePart, UnaryOperator, Value};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -476,6 +476,19 @@ fn bind_connective(
     ))
 }
 
+/// A row constructor written as `(a, b)` or as the unquoted function `ROW(a, b)` (sqlparser keeps
+/// the latter as a function call named `row`).
+fn is_row_constructor(e: &Expr) -> bool {
+    match strip_nested(e) {
+        Expr::Tuple(_) => true,
+        Expr::Function(f) => matches!(
+            f.name.0.as_slice(),
+            [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("row")
+        ),
+        _ => false,
+    }
+}
+
 /// Binary operator with both operands bound; rows take the row-comparison forms.
 fn bind_plain_binary(
     b: &mut Binder,
@@ -487,12 +500,12 @@ fn bind_plain_binary(
 ) -> Result<BoundExpr> {
     let row_cmp = matches!(name, "=" | "<>" | "<" | "<=" | ">" | ">=");
     let (l, r) = match (strip_nested(left), strip_nested(right)) {
-        (Expr::Tuple(_), Expr::Subquery(q)) if row_cmp => {
+        (_, Expr::Subquery(q)) if row_cmp && is_row_constructor(left) => {
             let l = bind_operand(b, left, ec)?;
             let pos = b.pos(right);
             (l, BoundArg::new(expr_sublink::bind_row_operand_subquery(b, q, ec)?, pos))
         }
-        (Expr::Subquery(q), Expr::Tuple(_)) if row_cmp => {
+        (Expr::Subquery(q), _) if row_cmp && is_row_constructor(right) => {
             let pos = b.pos(left);
             let l = BoundArg::new(expr_sublink::bind_row_operand_subquery(b, q, ec)?, pos);
             (l, bind_operand(b, right, ec)?)
