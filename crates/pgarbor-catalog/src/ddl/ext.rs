@@ -74,7 +74,7 @@ impl<'a> CatalogTxn<'a> {
             None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => snap.privilege_type(oid),
             _ => oid,
         };
-        let name = pgarbor_types::names::format_type(&self.env()?, shown, -1)?;
+        let name = pgarbor_types::names::display_name(&self.env()?, shown);
         self.require_acl(&snap, AclObject::Type, owner, acl, acl_mode::USAGE, &name)
     }
 

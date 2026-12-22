@@ -12,13 +12,13 @@ use std::cell::{Cell, RefCell};
 use pgarbor_catalog::ddl::event_trigger::tag_fires_event_triggers;
 use pgarbor_catalog::ddl::ext_spec::{ExtDdl, ExtObjRef};
 use pgarbor_catalog::ddl::spec::GrantTarget;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
 use pgarbor_catalog::sysfuncs::info::{object_identity, ObjectIdentity};
 use pgarbor_catalog::{CatalogEnv, DdlOutcome};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::stmt::BoundStatement;
 use pgarbor_types::array::Array;
-use pgarbor_types::{oids, Datum};
+use pgarbor_types::{oids, Datum, TypeEnv};
 
 use pgarbor_catalog::builtin::system_rels::relid;
 
@@ -156,6 +156,10 @@ fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident:
 /// PG names the session's temporary schema by its `pg_temp` alias in `schema_name`.
 fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Result<Option<(ObjectIdentity, bool)>> {
     let Some(mut ident) = object_identity(env, addr)? else { return Ok(None) };
+    // PG names only whole objects here; `pg_identify_object` also names a column after its relation.
+    if addr.sub_id != 0 {
+        ident.name = None;
+    }
     // PG `EventTriggerSQLDropAddObject`: a dropped trigger, policy or column default reports the schema
     // of its table, which leads its address names.
     if dropped && matches!(addr.class, ObjClass::Trigger | ObjClass::Policy | ObjClass::AttrDefault) {
@@ -166,6 +170,50 @@ fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Res
         ident.schema = Some("pg_temp".to_string());
     }
     Ok(Some((ident, temporary)))
+}
+
+fn return_rule(before: &CatalogEnv, addr: &ObjectAddress) -> Option<ObjectAddress> {
+    let is_view = addr.class == ObjClass::Relation
+        && addr.sub_id == 0
+        && before.snapshot().relation(addr.oid).is_some_and(|r| matches!(r.kind, RelKind::View | RelKind::MatView));
+    is_view.then(|| ObjectAddress::new(ObjClass::Rewrite, addr.oid))
+}
+
+/// Where the row types of `view` begin in `dropped` (its end if they are not there).
+fn view_types_start(dropped: &[Listed], before: &CatalogEnv, view: pgarbor_common::Oid) -> usize {
+    let row_type = before.snapshot().relation(view).map(|r| r.rowtype);
+    let is_row_type = |l: &Listed| {
+        l.addr.class == ObjClass::Type
+            && before.type_info(l.addr.oid).is_some_and(|t| Some(t.oid) == row_type || Some(t.elem) == row_type)
+    };
+    dropped.iter().position(is_row_type).unwrap_or(dropped.len())
+}
+
+/// PG's composite type is the `pg_type` entry, which its relation depends on: the type is the object
+/// a command names, and the listing reports it first.
+fn lead_with_composite_types(before: &CatalogEnv, dropped: &mut [Listed]) {
+    for i in 0..dropped.len() {
+        let Some(rel) = dropped.get(i).filter(|l| l.addr.class == ObjClass::Relation && l.addr.sub_id == 0) else { continue };
+        let rowtype = before
+            .snapshot()
+            .relation(rel.addr.oid)
+            .filter(|r| r.kind == RelKind::CompositeType)
+            .map(|r| r.rowtype);
+        let Some(j) = dropped.iter().position(|l| l.addr.class == ObjClass::Type && Some(l.addr.oid) == rowtype) else {
+            continue;
+        };
+        if j < i {
+            let original = dropped.get(i).is_some_and(|l| l.original) || dropped.get(j).is_some_and(|l| l.original);
+            let normal = dropped.get(i).is_some_and(|l| l.normal) || dropped.get(j).is_some_and(|l| l.normal);
+            if let Some(l) = dropped.get_mut(i) {
+                (l.original, l.normal) = (false, false);
+            }
+            if let Some(l) = dropped.get_mut(j) {
+                (l.original, l.normal) = (original, normal);
+            }
+            dropped.swap(i, j);
+        }
+    }
 }
 
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
@@ -181,9 +229,18 @@ pub(crate) fn record_ddl(before: &CatalogEnv, outcome: &DdlOutcome) -> Result<()
         if let Some((ident, temporary)) = listed_identity(before, addr, true)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
+            // A view's `_RETURN` rule goes with it: it is no object of its own in this catalog, and
+            // shares the view's OID. PG removes it ahead of the view's row types.
+            if let Some(rule) = return_rule(before, addr) {
+                if let Some((ident, temporary)) = listed_identity(before, &rule, true)? {
+                    let at = view_types_start(&dropped, before, addr.oid);
+                    dropped.insert(at, Listed { addr: rule, ident, original: false, normal, temporary });
+                }
+            }
             dropped.push(Listed { addr: *addr, ident, original, normal, temporary });
         }
     }
+    lead_with_composite_types(before, &mut dropped);
     FRAME.with(|f| {
         let mut frame = f.borrow_mut();
         let Some(frame) = frame.as_mut() else { return };
@@ -401,7 +458,8 @@ pub(crate) fn listing_rows(name: &str) -> Result<Vec<Datum>> {
                     format!("{name}() can only be called in a sql_drop event trigger function"),
                 ));
             };
-            return Ok(listing.dropped.iter().map(dropped_row).collect());
+            // PG prepends each object as it removes it, so the listing runs against the removal order.
+            return Ok(listing.dropped.iter().rev().map(dropped_row).collect());
         }
         let Some((_, listing)) = firing.as_ref() else {
             return Err(PgError::new(

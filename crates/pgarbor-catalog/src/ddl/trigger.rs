@@ -149,6 +149,7 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: None,
             exclusion_ops: Vec::new(),
+            detached: false,
             parent: 0,
             triggers: Vec::new(),
         }))?;

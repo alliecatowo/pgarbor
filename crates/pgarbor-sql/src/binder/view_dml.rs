@@ -201,19 +201,27 @@ pub fn view_updatable_events(ctx: &BindContext, view: Oid, include_triggers: boo
     };
     let src = crate::source::SourceMap::new("");
     let mut b = Binder::new(ctx, &src);
-    let chain = view_chain(&mut b, &rel, None)?;
+    let chain = match view_chain(&mut b, &rel, None) {
+        Ok(chain) => chain,
+        // A view that reads itself (`CREATE OR REPLACE VIEW`) is auto-updatable through nothing
+        // (PG `relation_is_updatable`, `outer_reloids`); only its own rules and triggers count.
+        Err(e) if e.sqlstate == SqlState::INVALID_OBJECT_DEFINITION => {
+            return Ok(declared_events(ctx, view, include_triggers))
+        }
+        Err(e) => return Err(e),
+    };
     Ok(level_events(ctx, &chain, 0, include_triggers, column.map(Some)))
 }
 
-/// `column`: `None` = no column restriction, `Some(None)` = an empty set of columns.
-fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers: bool, column: Option<Option<i16>>) -> i32 {
+/// The events `view` handles itself, through unconditional `INSTEAD` rules and, if asked,
+/// `INSTEAD OF` triggers.
+fn declared_events(ctx: &BindContext, view: Oid, include_triggers: bool) -> i32 {
     const UPDATE: i32 = 1 << 2;
     const INSERT: i32 = 1 << 3;
     const DELETE: i32 = 1 << 4;
-    let Some(level) = chain.levels.get(i) else { return 0 };
     let snap = ctx.env.snapshot();
     let mut events = 0;
-    if let Some(rel) = snap.relation(level.view_oid) {
+    if let Some(rel) = snap.relation(view) {
         for rule in rel.rules.iter().filter(|r| r.instead && r.qual.is_none()) {
             events |= match rule.event {
                 b'2' => UPDATE,
@@ -224,7 +232,7 @@ fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers
         }
     }
     if include_triggers {
-        for t in snap.triggers_of(level.view_oid).filter(|t| t.timing == TriggerTiming::InsteadOf) {
+        for t in snap.triggers_of(view).filter(|t| t.timing == TriggerTiming::InsteadOf) {
             for (event, bit) in [(TriggerEvent::Update, UPDATE), (TriggerEvent::Insert, INSERT), (TriggerEvent::Delete, DELETE)] {
                 if t.events.contains(&event) {
                     events |= bit;
@@ -232,6 +240,16 @@ fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers
             }
         }
     }
+    events
+}
+
+/// `column`: `None` = no column restriction, `Some(None)` = an empty set of columns.
+fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers: bool, column: Option<Option<i16>>) -> i32 {
+    const UPDATE: i32 = 1 << 2;
+    const INSERT: i32 = 1 << 3;
+    const DELETE: i32 = 1 << 4;
+    let Some(level) = chain.levels.get(i) else { return 0 };
+    let mut events = declared_events(ctx, level.view_oid, include_triggers);
     if level.stmt_detail.is_some() {
         return events;
     }
