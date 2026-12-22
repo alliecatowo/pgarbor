@@ -54,7 +54,7 @@
 //! (for the equality-prefix columns the remaining order columns) so `sort_limit` can skip a Sort.
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::predicate::{implied_by, strip_relabel};
 use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpExpr, OpRef};
 use pgarbor_types::cast::{plan_cast, CastPlan};
@@ -248,6 +248,10 @@ fn prefix_bounds(quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Opt
             return None;
         }
         let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(r).kind else { return None };
+        // Only PostgreSQL's own operators mean what their names say.
+        if o.op.op >= FIRST_NORMAL_OID {
+            return None;
+        }
         let (prefix, exact) = pattern_prefix(&o.op.name, pattern)?;
         Some(PrefixBounds { key: l.clone(), prefix, exact })
     })
