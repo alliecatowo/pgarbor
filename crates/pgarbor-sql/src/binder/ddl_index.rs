@@ -249,6 +249,12 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
     let _ = collation;
     let names = |a: i16| column_name_for_attnum(rel, a);
     let mut refs: Vec<i16> = Vec::new();
+    if let Expr::Subquery(_) = &ic.column.expr {
+        // PG's index_elem takes an a_expr, which cannot start with a sub-select: the key is a syntax
+        // error at the query's first keyword.
+        let (word, at) = subquery_key_keyword(b, &ic.column.expr);
+        return Err(diag::syntax_error_near(&word, at));
+    }
     reject_system_expr(b, &ic.column.expr, ExprCtx::index_expr())?;
     let (bound, stored_expr) =
         stored::bind_ddl_expr(b, &ic.column.expr, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
@@ -306,7 +312,9 @@ fn check_sort_options(oe: &OrderByExpr, method: IndexMethod) -> Result<()> {
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).
 fn resolve_collation(b: &mut Binder, n: &ObjectName) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
-    let oid = b.env.collation_oid(qn.schema_str(), &qn.name).map_err(|e| at(e, qn.pos))?;
+    // A key column's COLLATE is looked up by ComputeIndexAttrs without a parse state, so an unknown
+    // collation carries no position (only the expression form `(x COLLATE c)` is parsed in context).
+    let oid = b.env.collation_oid(qn.schema_str(), &qn.name)?;
     if b.env.collation_info(oid).is_some_and(|c| !c.deterministic) {
         return Err(at(PgError::unimplemented("SQL-32", "indexes with a nondeterministic collation"), qn.pos));
     }
@@ -421,6 +429,19 @@ fn system_column_index_error() -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "index creation on system columns is not supported")
 }
 
+/// The first keyword of a parenthesized sub-select used as an index key, and its 1-based position
+/// (the `(` that wraps the query is skipped). Position is `None` when the span is unknown.
+fn subquery_key_keyword(b: &Binder, e: &Expr) -> (String, Option<u32>) {
+    let Some(start) = b.pos(e) else { return ("SELECT".to_string(), None) };
+    let chars: Vec<char> = b.src.text().chars().collect();
+    let mut i = (start as usize).saturating_sub(1);
+    while chars.get(i).is_some_and(|c| *c == '(' || c.is_whitespace()) {
+        i += 1;
+    }
+    let word: String = chars[i.min(chars.len())..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+    (word, Some(i as u32 + 1))
+}
+
 fn reject_system_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<()> {
     // Reject before storing/deparsing; the stored-expression namer only accepts user attributes. A system
     // column the expression binder does not read yet (0A000 "not supported by PGArbor yet") is the same
@@ -470,6 +491,14 @@ mod tests {
         assert!(is_system_column("xmin"));
         assert!(is_system_column("ctid"));
         assert!(!is_system_column("a"));
+    }
+
+    #[test]
+    fn bare_subquery_key_is_a_subquery_node() {
+        // The parenthesized key `((SELECT 1))` must reach the binder as a sub-select so the syntax
+        // error check in `bind_key` applies.
+        let ci = parse_index("CREATE INDEX t_bad ON t ((SELECT 1))");
+        assert!(matches!(&ci.columns[0].column.expr, Expr::Subquery(_)));
     }
 
     #[test]
