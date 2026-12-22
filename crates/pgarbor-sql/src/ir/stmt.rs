@@ -1058,8 +1058,9 @@ pub struct BoundCall {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceKind {
     Reindex,
-    /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
-    ReindexConcurrently,
+    /// `REINDEX ... CONCURRENTLY`: copies of the indexes are built and then replace them. Forbidden inside a
+    /// transaction block. `multiple`: of a schema or the database.
+    ReindexConcurrently { multiple: bool },
     /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
     /// block under the given command name.
     ReindexMultiple(&'static str),
@@ -1286,7 +1287,7 @@ impl BoundStatement {
             BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
                 MaintenanceKind::Reindex
-                | MaintenanceKind::ReindexConcurrently
+                | MaintenanceKind::ReindexConcurrently { .. }
                 | MaintenanceKind::ReindexMultiple(_)
                 | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
                 MaintenanceKind::Cluster { .. } => "CLUSTER",

@@ -363,7 +363,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             SqlState::ACTIVE_SQL_TRANSACTION,
             format!("{command} cannot be executed from a function"),
         )),
-        S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently, .. } => {
+        S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently { .. }, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
         }
         S::SetSessionAuthorization { .. } => {

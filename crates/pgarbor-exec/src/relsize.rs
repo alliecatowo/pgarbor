@@ -83,9 +83,13 @@ fn bytes(pages: u64) -> Datum {
 }
 
 fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
-    let Some(table) = ex.cx.se.env.snapshot().index(oid).map(|i| i.table) else {
+    let Some((table, valid)) = ex.cx.se.env.snapshot().index(oid).map(|i| (i.table, i.valid)) else {
         return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
     };
+    if !valid {
+        // A failed concurrent build leaves an empty file.
+        return Ok(0);
+    }
     let pages = table_pages(ex, table)?;
     pages
         .indexes
