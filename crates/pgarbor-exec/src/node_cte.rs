@@ -20,13 +20,12 @@
 //!   (de-duplicate against `result` and itself when `!union_all`), append to `result`,
 //!   `worktable = new_rows`. Check `ex.check_interrupts()` per iteration and per 1024 rows. Finally
 //!   `rows = result`.
-//! * `CteBodyRt::Modify(op)`: data-modifying CTE; normally executed by [`run_modify_ctes`]; if reached
-//!   here `Pending` it is executed the same way.
+//! * `CteBodyRt::Modify(op)`: data-modifying CTE; executed to completion, buffering its RETURNING
+//!   rows, by the first reader or else by [`run_modify_ctes`].
 //!
 //! ## [`run_modify_ctes`]
-//! Called once by `build::open_plan`: for every CTE whose body is `Modify`, run `ensure_cte`
-//! (executes the INSERT/UPDATE/DELETE ... RETURNING to completion and buffers its RETURNING rows),
-//! in `id` order, BEFORE the main query starts.
+//! Called once, after the main query has run to its end: every data-modifying CTE still pending
+//! runs then, the last one first (PG `ExecPostprocessPlan`).
 //!
 //! ## CteScan / WorkTableScan operators
 //! * `CteScan{cte_id, filter}`: on first `next` after (re)start call `ensure_cte`, then iterate a
@@ -345,7 +344,7 @@ pub fn ensure_cte(ex: &mut Executor, id: u32) -> Result<()> {
     }
 }
 
-/// Run all data-modifying CTEs to completion (module docs).
+/// Run the data-modifying CTEs nothing has read (module docs).
 pub fn run_modify_ctes(ex: &mut Executor) -> Result<()> {
     let mut ids: Vec<u32> = ex
         .rt
@@ -354,7 +353,7 @@ pub fn run_modify_ctes(ex: &mut Executor) -> Result<()> {
         .filter(|c| matches!(c.body, CteBodyRt::Modify(_)))
         .map(|c| c.id)
         .collect();
-    ids.sort_unstable();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
     for id in ids {
         ensure_cte(ex, id)?;
     }
