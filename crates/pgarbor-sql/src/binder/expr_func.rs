@@ -371,13 +371,6 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)
         }
         ProcKind::Aggregate => {
-            if f.over.is_none() && !ec.aggs_ok {
-                return Err(if b.agg_depth > 0 {
-                    diag::nested_aggregate(pos)
-                } else {
-                    diag::agg_not_allowed(ec.clause, pos)
-                });
-            }
             match &f.over {
                 Some(over) => {
                     if !ec.windows_ok {

@@ -47,16 +47,24 @@ use crate::diag::{self, ExprClause};
 use crate::ir::{BoundExpr, BoundQuery, CoercionForm, ExprKind, OpRef, QueryBody, RowExpr, SubLink, SubLinkKind};
 
 /// Bind a nested query as an expression sub-link body (opens/closes its scope; result type checks
-/// are the callers').
-pub fn bind_nested_query(b: &mut Binder, q: &Query) -> Result<BoundQuery> {
-    select::bind_query(b, q, &QueryCtx::default())
+/// are the callers'). `ec` is the context of the expression that holds the sub-link: it decides whether
+/// an aggregate of the enclosing level may be written inside the sub-select.
+pub fn bind_nested_query(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<BoundQuery> {
+    let depth = std::mem::replace(&mut b.agg_depth, 0);
+    let outer = b.scopes.last_mut().map(|s| s.sublink_ctx.replace((ec, depth)));
+    let bound = select::bind_query(b, q, &QueryCtx::default());
+    b.agg_depth = depth;
+    if let (Some(scope), Some(outer)) = (b.scopes.last_mut(), outer) {
+        scope.sublink_ctx = outer;
+    }
+    bound
 }
 
 /// `Expr::Exists { subquery, negated }`.
 pub fn bind_exists(b: &mut Binder, q: &Query, negated: bool, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(q);
     check_sublinks_allowed(ec, pos)?;
-    let sub = bind_nested_query(b, q)?;
+    let sub = bind_nested_query(b, q, ec)?;
     b.scope_mut()?.has_sublinks = true;
     let link = sub_link_expr(SubLinkKind::Exists, sub, TypeId::BOOL);
     Ok(if negated { BoundExpr::not(link) } else { link })
@@ -67,7 +75,7 @@ pub fn bind_scalar_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<Bo
     let pos = b.pos(q);
     // PG reports a scalar sub-link at its opening parenthesis (`SubLink.location`).
     check_sublinks_allowed(ec, open_paren_pos(b, pos))?;
-    let mut sub = bind_nested_query(b, q)?;
+    let mut sub = bind_nested_query(b, q, ec)?;
     if sub.width() != 1 {
         return Err(diag::subquery_one_column(open_paren_pos(b, pos)));
     }
@@ -90,7 +98,7 @@ pub fn bind_row_operand_subquery(
     ec: ExprCtx,
 ) -> Result<Vec<BoundExpr>> {
     check_sublinks_allowed(ec, op_pos)?;
-    let mut sub = bind_nested_query(b, q)?;
+    let mut sub = bind_nested_query(b, q, ec)?;
     if sub.width() != width {
         return Err(diag::subquery_column_count(width < sub.width(), op_pos));
     }
@@ -114,7 +122,7 @@ pub fn bind_row_operand_subquery(
 /// `Expr::InSubquery { expr, subquery, negated }`; `op_pos` is the position of `IN` (or `NOT`).
 pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, op_pos)?;
-    let mut sub = bind_nested_query(b, q)?;
+    let mut sub = bind_nested_query(b, q, ec)?;
     let left = bind_test_side(b, e, ec)?;
     let test = compare_to_subquery(b, left, "=", &mut sub, op_pos)?;
     b.scope_mut()?.has_sublinks = true;
@@ -139,7 +147,7 @@ pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q
         Some(name) => name,
         None => operator_name(op, op_pos)?,
     };
-    let mut sub = bind_nested_query(b, q)?;
+    let mut sub = bind_nested_query(b, q, ec)?;
     let left = bind_test_side(b, left, ec)?;
     let test = compare_to_subquery(b, left, &op_name, &mut sub, op_pos)?;
     b.scope_mut()?.has_sublinks = true;
@@ -165,7 +173,7 @@ pub(super) fn open_paren_pos(b: &Binder, pos: Option<u32>) -> Option<u32> {
 /// `ARRAY(select ...)`; `pos` is the position of `ARRAY`.
 pub fn bind_array_subquery(b: &mut Binder, q: &Query, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, pos)?;
-    let mut sub = bind_nested_query(b, q)?;
+    let mut sub = bind_nested_query(b, q, ec)?;
     if sub.width() != 1 {
         return Err(diag::subquery_one_column(pos));
     }

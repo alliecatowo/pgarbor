@@ -95,7 +95,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
-use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_expr_scope};
+use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_row_scope};
 use super::types::{is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -229,7 +229,7 @@ fn with_table_scope<T>(
     cols: &[(String, TypeId)],
     f: impl FnOnce(&mut Binder) -> Result<T>,
 ) -> Result<T> {
-    table_expr_scope(b, name, cols)?;
+    table_row_scope(b, name, cols, None)?;
     let out = f(b);
     b.scopes.pop();
     out
@@ -1098,6 +1098,8 @@ fn cmd_alter_column_type(
                 b.scratch.insert(super::scope::INHERITED_USING, String::new());
             }
             let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
+                // The rewrite reads old rows under the new row type (PG refuses that at run time, 42804).
+                b.scope_mut()?.row_type = None;
                 bind_expr(b, e, transform_ctx())
             });
             b.scratch.remove(super::scope::INHERITED_USING);

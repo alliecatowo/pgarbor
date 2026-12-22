@@ -56,10 +56,11 @@
 //! * `Plan::deps` includes the target table, referenced sequences (from defaults) and functions.
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::stored::spell_out_row;
 use pgarbor_sql::ir::{
     CaseArm, CaseExpr, NullTest, RowExpr,
-    Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
-    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, TargetColumn,
+    AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
+    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn,
     TargetEntry, TargetTable,
 };
 use pgarbor_types::{Datum, TypeId};
@@ -453,6 +454,11 @@ fn check_query_insert(target: &TargetTable, columns: &[i16], overriding: Option<
 /// Lower one assignment into `(attnum, value)` pairs (values still bind-time). A multi-column SET takes
 /// a row constructor (one value per column) or a row sub-link (one field selection per column).
 pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &Assignment) -> Result<Vec<(i16, BoundExpr)>> {
+    if row_source(a).is_some() {
+        // One sub-plan evaluates the row; each target column selects its field from that row.
+        let whole = plan_row_source(st, a)?;
+        return Ok(assign_fields(a, &whole));
+    }
     if let [only] = a.targets.as_slice() {
         let v = lower_value(st, a.value.clone(), target, only.attnum)?;
         return Ok(vec![(only.attnum, v)]);
@@ -469,20 +475,33 @@ pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &
             }
             Ok(out)
         }
-        ExprKind::SubLink(_) => {
-            // One sub-plan evaluates the row; each target column selects its field from that row.
-            let whole = simplify::simplify_expr(st, a.value.clone())?;
-            let whole = subplan::process_sublinks(st, whole)?;
-            reject_default(&whole)?;
-            let mut out = Vec::with_capacity(a.targets.len());
-            for (i, t) in a.targets.iter().enumerate() {
-                let sel = FieldSelect { arg: whole.clone(), field: (i + 1) as i16, field_name: t.name.clone() };
-                out.push((t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty)));
-            }
-            Ok(out)
-        }
         _ => Err(PgError::internal("multi-column assignment value is neither a row nor a sub-link")),
     }
+}
+
+/// The sub-select of `(a, b) = (SELECT ..)` (PG `MULTIEXPR_SUBLINK`); `None` for any other assignment.
+pub(crate) fn row_source(a: &Assignment) -> Option<&SubLink> {
+    match &a.value.kind {
+        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Some(link),
+        _ => None,
+    }
+}
+
+/// Plan the sub-select of [`row_source`].
+pub(crate) fn plan_row_source(st: &mut PlannerState, a: &Assignment) -> Result<BoundExpr> {
+    let whole = simplify::simplify_expr(st, a.value.clone())?;
+    let whole = subplan::process_sublinks(st, whole)?;
+    reject_default(&whole)?;
+    Ok(whole)
+}
+
+/// Each target column of `a` takes its field of the planned row `whole`.
+pub(crate) fn assign_fields(a: &Assignment, whole: &BoundExpr) -> Vec<(i16, BoundExpr)> {
+    let field = |(t, field): (&AssignTarget, i16)| {
+        let sel = FieldSelect { arg: whole.clone(), field, field_name: t.name.clone() };
+        (t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty))
+    };
+    a.targets.iter().zip(1i16..).map(field).collect()
 }
 
 /// Rewrite the stored generated columns of the target as expressions over the NEW row (`InputRef(attnum-1)`).
@@ -514,12 +533,18 @@ pub(crate) fn generated_exprs(st: &mut PlannerState, target: &TargetTable) -> Re
     Ok(out)
 }
 
+/// Whole-row and `tableoid` references of an expression over the new row, spelled out.
+fn target_row(e: BoundExpr, target: &TargetTable) -> Result<BoundExpr> {
+    spell_out_row(e, target.oid, target.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped)))
+}
+
 /// CHECK constraints over the NEW row (`InputRef(attnum-1)`).
 pub(crate) fn target_checks(target: &TargetTable) -> Result<Vec<(Oid, String, BoundExpr)>> {
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.checks.len());
     for c in target.checks.iter() {
-        let e = remap_columns(c.expr.clone(), &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
+        let e = target_row(c.expr.clone(), target)?;
+        let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push((c.constraint, c.name.clone(), e));
     }
     Ok(out)
@@ -531,7 +556,7 @@ pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
         let e = simplify::simplify_expr(st, w.expr.clone())?;
-        let e = subplan::process_sublinks(st, e)?;
+        let e = target_row(subplan::process_sublinks(st, e)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
     }

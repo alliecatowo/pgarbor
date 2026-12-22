@@ -22,6 +22,7 @@
 //!
 //! ## Physical choice (`plan_aggregate`)
 //! * No `group_exprs` and no sets -> `AggStrategy::Plain`.
+//! * Over a scan of a stored table `Sorted` with a `Sort` when PG's costs favor it (`sorts_to_group`).
 //! * Otherwise `Hashed` if `enable_hashagg`, every group key type is hashable (`compare::hash_datum`
 //!   supports it) and there are no sets requiring sorted input; `Sorted` if the input is already ordered
 //!   by the group keys (`PlanNode::ordering` prefix match), or hashing is disabled/impossible (insert a
@@ -34,17 +35,21 @@
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
-use crate::context::PlannerState;
+use crate::context::{PlannerState, OUTER_AGG_RT};
+use crate::cte::declares_ctes;
 use crate::cost;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
 use crate::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
 use crate::pushdown;
-use crate::simplify::{make_and, split_conjuncts};
+use crate::relstats::RelEstimate;
+use crate::scan_cost::{self, Cost};
+use crate::simplify::{make_and, simplify_expr, split_conjuncts};
 
 /// Distinct `Aggref` (level 0) expressions found in `exprs`, in first-appearance order.
 pub fn collect_aggrefs(exprs: &[&BoundExpr]) -> Result<Vec<BoundExpr>> {
@@ -66,8 +71,82 @@ pub fn collect_aggrefs(exprs: &[&BoundExpr]) -> Result<Vec<BoundExpr>> {
     Ok(found)
 }
 
-/// Wrap `input` in a `LogicalAggregate` for `sel` (module docs "Logical build").
-pub fn build_aggregate(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
+/// Take the aggregates that `sel` evaluates but that are written inside its sub-selects (PG
+/// `SS_replace_correlation_vars` on an `Aggref` with `agglevelsup > 0`). Each call becomes a reference
+/// to a column of this level ([`OUTER_AGG_RT`]), so it reaches the sub-plan as a parameter like any
+/// correlated column; the returned calls, in this level's terms, belong on the level's Aggregate node.
+pub fn lift_outer_aggregates(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<Vec<BoundExpr>> {
+    let mut lifted: Vec<(u32, BoundExpr)> = Vec::new();
+    let mut with_inside = false;
+    let mut visit = |e: &mut BoundExpr, depth: u32| -> Result<bool> {
+        match &e.kind {
+            ExprKind::SubLink(link) if depth == 0 => with_inside = declares_ctes(&link.subquery),
+            ExprKind::Aggref(a) if depth > 0 && a.levels_up == depth => {
+                let ty = e.ty;
+                let call = std::mem::replace(e, BoundExpr::null(ty));
+                let call = simplify_expr(st, move_out(call, depth, with_inside)?)?;
+                let index = match lifted.iter().find(|(_, known)| *known == call) {
+                    Some((index, _)) => *index,
+                    None => {
+                        let index = u32::try_from(st.outer_aggs.len())
+                            .map_err(|_| PgError::internal("too many aggregates of enclosing queries"))?;
+                        st.outer_aggs.push(call.clone());
+                        lifted.push((index, call));
+                        index
+                    }
+                };
+                *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, ty);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    };
+    for t in &mut sel.target_list {
+        walk_expr(&mut t.expr, 0, &mut visit)?;
+    }
+    if let Some(h) = &mut sel.having {
+        walk_expr(h, 0, &mut visit)?;
+    }
+    for w in &mut sel.windows {
+        for e in &mut w.partition_by {
+            walk_expr(e, 0, &mut visit)?;
+        }
+        for k in &mut w.order_by {
+            walk_expr(&mut k.expr, 0, &mut visit)?;
+        }
+    }
+    Ok(lifted.into_iter().map(|(_, call)| call).collect())
+}
+
+/// Rewrite an aggregate call for the level `by` levels out, where all its outside references point.
+fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr> {
+    walk_expr(&mut call, 0, &mut |n: &mut BoundExpr, inner: u32| {
+        match &mut n.kind {
+            ExprKind::Column(c) if c.levels_up >= inner + by => c.levels_up -= by,
+            ExprKind::Aggref(a) if a.levels_up >= inner + by => a.levels_up -= by,
+            // A reference to a WITH query counts the WITH clauses in between, which the move may cross.
+            ExprKind::SubLink(_) if with_inside => {
+                return Err(PgError::unimplemented(
+                    "SQL-13",
+                    "sub-select in the arguments of an outer query's aggregate below a WITH clause",
+                ));
+            }
+            _ => {}
+        }
+        Ok(false)
+    })?;
+    Ok(call)
+}
+
+/// Wrap `input` in a `LogicalAggregate` for `sel` (module docs "Logical build"). `lifted` are the
+/// level's aggregates found by [`lift_outer_aggregates`].
+pub fn build_aggregate(
+    st: &mut PlannerState,
+    input: LogicalPlan,
+    sel: &BoundSelect,
+    lifted: Vec<BoundExpr>,
+) -> Result<LogicalPlan> {
     let mut group_exprs: Vec<BoundExpr> = Vec::with_capacity(sel.group_by.exprs.len());
     for &idx in &sel.group_by.exprs {
         let entry = sel
@@ -111,7 +190,12 @@ pub fn build_aggregate(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSel
         exprs.extend(w.partition_by.iter());
         exprs.extend(w.order_by.iter().map(|k| &k.expr));
     }
-    let aggrefs = collect_aggrefs(&exprs)?;
+    let mut aggrefs = collect_aggrefs(&exprs)?;
+    for call in lifted {
+        if !aggrefs.contains(&call) {
+            aggrefs.push(call);
+        }
+    }
 
     // Columns referenced outside aggregates that are not grouping expressions were accepted by the
     // binder because they are functionally dependent on the grouping columns (primary key). PG
@@ -134,6 +218,19 @@ pub fn build_aggregate(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSel
                 }
                 true
             });
+            // Sub-selects read them too.
+            walk_expr(&mut root.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
+                if let ExprKind::Column(c) = &n.kind {
+                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < OUTER_AGG_RT {
+                        let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
+                        if !group_exprs.contains(&own) && !extra.contains(&own) {
+                            extra.push(own);
+                        }
+                    }
+                }
+                // This level's aggregates read the input rows, not the groups.
+                Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth))
+            })?;
         }
         if let Some(sets) = &mut grouping_sets {
             for set in sets {
@@ -237,7 +334,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Input already grouped: consecutive groups, no Sort node.
             let ord: Vec<SortKeySpec> = child.ordering.iter().take(n).cloned().collect();
             (AggStrategy::Sorted, child, ord)
-        } else if st.ctx.options.enable_hashagg {
+        } else if st.ctx.options.enable_hashagg && !sorts_to_group(st, &child, a) {
             (AggStrategy::Hashed, child, Vec::new())
         } else {
             let keys = group_sort_keys(&a.group_exprs);
@@ -278,6 +375,36 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
+/// have costs that follow PG's; any other input is hashed.
+fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> bool {
+    let table = match &child.kind {
+        NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
+        NodeKind::IndexScan(s) => s.table.oid,
+        NodeKind::BitmapHeapScan(s) => s.table.oid,
+        _ => return false,
+    };
+    let Some(rel) = RelEstimate::of(st, table) else { return false };
+    let mut cols: Vec<ColumnRef> = Vec::new();
+    for g in &a.group_exprs {
+        g.collect_columns(0, &mut cols);
+    }
+    let mut attnums: Vec<i16> = cols.iter().map(|c| c.attnum).collect();
+    attnums.sort_unstable();
+    attnums.dedup();
+    let transitions: f64 = a
+        .aggrefs
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ExprKind::Aggref(agg) => Some(1.0 + agg.args.iter().map(scan_cost::operators).sum::<f64>()),
+            _ => None,
+        })
+        .sum();
+    let input = Cost { startup: child.est.startup_cost, total: child.est.total_cost };
+    let rows = child.est.rows;
+    scan_cost::sorts_to_group(input, rows, rel.groups(&attnums, rows), a.group_exprs.len(), transitions)
+}
 
 /// Can this HAVING conjunct be evaluated on the input rows? It must contain no aggregate of this
 /// level, no window function, grouping call, sub-link or volatile call, and every local column must be
@@ -536,7 +663,7 @@ mod tests {
                 None,
             );
             sel.group_by.sets = Some(vec![vec![0, 1], vec![0], vec![]]);
-            let err = build_aggregate(&mut st, input_plan(), &sel)
+            let err = build_aggregate(&mut st, input_plan(), &sel, Vec::new())
                 .err()
                 .expect("mixed rollup must fail");
             assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
@@ -547,7 +674,7 @@ mod tests {
             );
 
             sel.group_by.sets = Some(vec![vec![0], vec![1], vec![]]);
-            build_aggregate(&mut st, input_plan(), &sel)?;
+            build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
         }
         Ok(())
     }
@@ -584,7 +711,7 @@ mod tests {
             BoundExpr::not(col(2)),
         ]);
         let sel = select(vec![col(2), agg("sum", vec![col(3)], false)], vec![0], Some(having));
-        let plan = build_aggregate(&mut st, input_plan(), &sel)?;
+        let plan = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
 
         assert_eq!(plan.vars.len(), 2);
         assert_eq!(plan.out[0].name, "b");
@@ -616,7 +743,7 @@ mod tests {
         st.enter_level(names());
 
         let sel = select(vec![agg("count", Vec::new(), true), agg("count", Vec::new(), true)], Vec::new(), None);
-        let plan = build_aggregate(&mut st, input_plan(), &sel)?;
+        let plan = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
         match &plan.node {
             LogicalNode::Aggregate(a) => {
                 assert!(a.group_exprs.is_empty());
@@ -645,7 +772,7 @@ mod tests {
 
         // SELECT b FROM t GROUP BY b HAVING NOT sum(c): the aggregate conjunct is not pushed down.
         let sel = select(vec![col(2)], vec![0], Some(BoundExpr::not(agg("sum", vec![col(3)], false))));
-        let plan = build_aggregate(&mut st, input_plan(), &sel)?;
+        let plan = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
         match &plan.node {
             LogicalNode::Aggregate(a) => {
                 assert!(matches!(a.input.node, LogicalNode::Scan(_)));
@@ -671,7 +798,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
         let sel = select(vec![agg("count", Vec::new(), true)], Vec::new(), None);
-        let logical = build_aggregate(&mut st, input_plan(), &sel)?;
+        let logical = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
         let agg_logical = match &logical.node {
             LogicalNode::Aggregate(a) => a.as_ref().clone(),
             other => panic!("expected aggregate node, got {other:?}"),
@@ -702,7 +829,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         st.enter_level(names());
         let sel = select(vec![col(2), agg("sum", vec![col(3)], false)], vec![0], None);
-        let logical = build_aggregate(&mut st, input_plan(), &sel)?;
+        let logical = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
         let agg_logical = match &logical.node {
             LogicalNode::Aggregate(a) => a.as_ref().clone(),
             other => panic!("expected aggregate node, got {other:?}"),

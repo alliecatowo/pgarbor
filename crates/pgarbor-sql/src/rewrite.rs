@@ -68,7 +68,7 @@ use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
 use crate::binder::ddl_policy::policy_ctx;
-use crate::binder::stored::{bind_stored_expr, store_expr, table_expr_scope};
+use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -556,12 +556,13 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
     let bound = with_binder(&stored_names_env(&new_sql, env, depends_on), &new_sql, |b| {
-        table_expr_scope(b, &owner_name, &scope)?;
+        let row = owner.and_then(|oid| row_type_of(b, oid));
+        table_row_scope(b, &owner_name, &scope, row)?;
         let bound = bind_expr(b, &ast, ExprCtx::check());
         b.scopes.pop();
         bound
     })?;
-    let namer = TableColumns { names: post_names };
+    let namer = TableColumns { names: post_names, table: owner_name };
     let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
     deparse_expr(&dctx, &bound)
 }
