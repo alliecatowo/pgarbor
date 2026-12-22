@@ -539,10 +539,17 @@ pub fn bind_alter_type_rename_attribute(
 pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseAction) -> Result<BoundStatement> {
     let env = b.env;
     let db = b.ident(name);
-    if env.snapshot().database_by_name(&db).is_none() {
+    // SET TABLESPACE checks the transaction block before the database lookup (executor), so it is
+    // bound without the lookup here.
+    if !matches!(action, AlterDatabaseAction::SetTablespace(_)) && env.snapshot().database_by_name(&db).is_none() {
         return Err(errors::database_does_not_exist(&db));
     }
     match action {
+        AlterDatabaseAction::SetTablespace(id) => {
+            let tablespace = b.ident(id);
+            Ok(alter(AlterAction::DatabaseTablespace { name: db, tablespace }))
+        }
+        AlterDatabaseAction::ResetAll => Ok(alter(AlterAction::DatabaseResetAll { name: db })),
         AlterDatabaseAction::RenameTo(id) => {
             let new_name = b.ident(id);
             if db == b.ctx.session.database {
@@ -576,7 +583,7 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
                 return Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }));
             }
             match value {
-                None => Err(unsupported("ALTER DATABASE ... SET ... FROM CURRENT")),
+                None => Ok(alter(AlterAction::DatabaseConfigFromCurrent { name: db, guc })),
                 // `TO DEFAULT` removes the setting, as RESET does.
                 Some(vals) if vals.len() == 1 && vals[0].eq_ignore_ascii_case("default") => {
                     Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }))

@@ -201,6 +201,10 @@ pub enum AlterDatabaseAction {
     Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
     /// `SET guc { TO | = } value | FROM CURRENT` (`value` None) or `RESET guc` (`reset = true`).
     Set { name: String, value: Option<Vec<String>>, reset: bool },
+    /// `RESET ALL`: drops every database-level setting of the database.
+    ResetAll,
+    /// `SET TABLESPACE name`: moves the database; parsed so its syntax and transaction checks run first.
+    SetTablespace(Ident),
 }
 
 /// The action of a large-object statement.
