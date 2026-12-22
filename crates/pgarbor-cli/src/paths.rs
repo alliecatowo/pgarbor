@@ -153,7 +153,11 @@ pub(crate) fn check_handle_database(origin: &HandleOrigin, db_uuid: &str) -> Cli
 pub(crate) fn select_branch(branches: &[BranchInfo], name: Option<&str>, handle: Option<(&str, &str)>) -> CliResult<String> {
     if let Some((id, hint)) = handle {
         let current = branches.iter().find(|b| b.id == id)
-            .ok_or_else(|| CliError::not_found(format!("branch \"{hint}\" no longer exists")))?;
+            .ok_or_else(|| {
+                CliError::not_found(format!("branch \"{hint}\" no longer exists")).with_hint(format!(
+                    "restore it with: pgarbor branch restore {id}, or link the handle to another branch with: pgarbor branch link"
+                ))
+            })?;
         return Ok(name.unwrap_or(&current.name).to_string());
     }
     if let Some(name) = name { return Ok(name.to_string()); }

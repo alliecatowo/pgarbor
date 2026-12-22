@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 
 use pgarbor::Database;
 use pgarbor_wire::{Server, ServerConfig};
+use crate::cmd::branch::hints::explain;
 use crate::cli::BranchExecArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -84,6 +85,9 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
         Ok(db) => {
             cleanup.db = Some(db.clone());
             branch = paths::bind_branch(&db, &target)?;
+            if !db.list_branches(false).map_err(CliError::from)?.iter().any(|b| b.name == branch) {
+                return Err(explain(&db)(pgarbor_branches::error::branch_not_found(&branch)));
+            }
             let server = Server::start(db.clone(), ServerConfig::loopback(&branch)).map_err(CliError::from)?;
             let addr = server.tcp_addr().ok_or_else(|| CliError::internal("wire server started without a TCP listener"))?;
             host = addr.ip().to_string();

@@ -1,52 +1,101 @@
 //! What-to-do-next facts for branch-name errors (contract: `contracts/amendments/pgarbor-cli-branch-errors.md`).
 //!
-//! The engine's messages stay unchanged (they are the PostgreSQL-shaped facts). The CLI adds a `hint`
-//! to two of them, so the human output and `--json` carry the same text:
-//! * 42704 `branch "x" does not exist`: `did you mean "y"?` for the live branch name closest to `x`
-//!   (edit distance at most `max(2, len/3)`, ties broken by name), else `see the branches with: pgarbor branch list`.
-//! * 42710 `branch "x" already exists`: `choose another name, or see the branches with: pgarbor branch list`.
+//! The engine's messages stay unchanged (they are the PostgreSQL-shaped facts). The CLI adds a `hint`,
+//! so the human output and `--json` carry the same text:
+//! * unknown branch: the closest live name (`restore`: the closest deleted name), the way to restore a
+//!   deleted branch of exactly that name, or else `see the branches with: pgarbor branch list`;
+//! * unknown snapshot: the closest label of that branch, or how to list them;
+//! * taken names, deleted or not-deleted branches, and branches other sessions use: the next command.
 //!
-//! Exit codes are not changed here (`Exit::NOT_FOUND` / `Exit::EXISTS` come from the SQLSTATE).
-use pgarbor::Database;
+//! Edit distance is at most `max(2, len/3)`, ties broken by name. Exit codes are not changed here
+//! (`Exit::NOT_FOUND` / `Exit::EXISTS` / `Exit::LOCKED` come from the SQLSTATE).
+use pgarbor::{BranchInfo, Database, PgError};
 
 use crate::ctx::CliError;
 
-/// Add a hint to a branch-name error when it has none. Errors that are not branch-name errors, or that
-/// already carry a hint, pass through unchanged. Reading the branch list can fail; then the error is
-/// returned without the closest-name hint rather than masking the original error.
-pub fn explain_branch_error(err: CliError, db: &Database) -> CliError {
-    if err.hint.is_some() {
-        return err;
-    }
-    match (err.sqlstate.as_deref(), branch_name_in(&err.message)) {
-        (Some("42704"), Some(name)) => {
-            let hint = match db.list_branches(false) {
-                Ok(branches) => {
-                    let names: Vec<String> = branches.into_iter().map(|b| b.name).collect();
-                    match closest(&name, &names) {
-                        Some(near) => format!("did you mean \"{near}\"?"),
-                        None => "see the branches with: pgarbor branch list".to_string(),
-                    }
-                }
-                Err(_) => "see the branches with: pgarbor branch list".to_string(),
-            };
-            err.with_hint(hint)
+const SEE_BRANCHES: &str = "see the branches with: pgarbor branch list";
+
+/// A branch-name problem read back from an engine message.
+#[derive(Debug, PartialEq)]
+enum Problem<'a> {
+    UnknownBranch(&'a str),
+    TakenBranch(&'a str),
+    DeletedBranch(&'a str),
+    NotDeleted(&'a str),
+    BusyBranch,
+    UnknownSnapshot { branch: &'a str, label: &'a str },
+    TakenSnapshot { branch: &'a str, label: &'a str },
+}
+
+fn parse(message: &str) -> Option<Problem<'_>> {
+    if let Some(rest) = message.strip_prefix("snapshot \"") {
+        if let Some(rest) = rest.strip_suffix("\" does not exist") {
+            let (label, branch) = rest.split_once("\" of branch \"")?;
+            return Some(Problem::UnknownSnapshot { branch, label });
         }
-        (Some("42710"), Some(_)) => err.with_hint("choose another name, or see the branches with: pgarbor branch list"),
-        _ => err,
+        let (label, branch) = rest.strip_suffix('"')?.split_once("\" already exists on branch \"")?;
+        return Some(Problem::TakenSnapshot { branch, label });
+    }
+    let rest = message.strip_prefix("branch \"")?;
+    let end = rest.rfind('"')?;
+    let name = &rest[..end];
+    match &rest[end + 1..] {
+        " does not exist" => Some(Problem::UnknownBranch(name)),
+        " already exists" => Some(Problem::TakenBranch(name)),
+        " has been deleted" => Some(Problem::DeletedBranch(name)),
+        " is not deleted" => Some(Problem::NotDeleted(name)),
+        " is being accessed by other sessions" => Some(Problem::BusyBranch),
+        _ => None,
     }
 }
 
-/// The quoted name in `branch "<name>" does not exist` or `branch "<name>" already exists`.
-fn branch_name_in(message: &str) -> Option<String> {
-    let rest = message.strip_prefix("branch \"")?;
-    let end = rest.rfind('"')?;
-    let tail = &rest[end + 1..];
-    if tail == " does not exist" || tail == " already exists" {
-        Some(rest[..end].to_string())
-    } else {
-        None
+/// The next step for `problem`, given every branch including deleted ones (`None`: unreadable).
+fn next_step(problem: &Problem<'_>, branches: Option<&[BranchInfo]>, restoring: bool) -> String {
+    let all = branches.unwrap_or_default();
+    match *problem {
+        Problem::UnknownBranch(name) => {
+            if !restoring && all.iter().any(|b| b.deleted && b.name == name) {
+                return format!("it was deleted; restore it with: pgarbor branch restore {name}");
+            }
+            let names: Vec<String> = all.iter().filter(|b| b.deleted == restoring).map(|b| b.name.clone()).collect();
+            match closest(name, &names) {
+                Some(near) => format!("did you mean \"{near}\"?"),
+                None if restoring => "see the deleted branches with: pgarbor branch list --all".to_string(),
+                None => SEE_BRANCHES.to_string(),
+            }
+        }
+        Problem::TakenBranch(_) => format!("choose another name, or {SEE_BRANCHES}"),
+        Problem::DeletedBranch(name) => format!("restore it with: pgarbor branch restore {name}"),
+        Problem::NotDeleted(_) => "see the deleted branches with: pgarbor branch list --all".to_string(),
+        Problem::BusyBranch => "close those sessions and run the command again".to_string(),
+        Problem::UnknownSnapshot { branch, label } => {
+            let labels = all.iter().find(|b| !b.deleted && b.name == branch).map(|b| b.snapshots.as_slice());
+            match closest(label, labels.unwrap_or_default()) {
+                Some(near) => format!("did you mean \"{near}\"?"),
+                None => format!("see the snapshots with: pgarbor branch snapshot list {branch}"),
+            }
+        }
+        Problem::TakenSnapshot { branch, label } => {
+            format!("choose another name, or drop it first with: pgarbor branch snapshot drop {branch} {label}")
+        }
     }
+}
+
+/// Add a hint to a branch-name error when it has none. Other errors, and errors that already carry a
+/// hint, pass through unchanged. `restoring` makes suggestions come from deleted branches. Reading the
+/// branch list can fail; then the hint names no branch rather than masking the original error.
+pub fn explain_branch_error(mut err: CliError, db: &Database, restoring: bool) -> CliError {
+    if err.hint.is_some() {
+        return err;
+    }
+    let hint = parse(&err.message).map(|problem| next_step(&problem, db.list_branches(true).ok().as_deref(), restoring));
+    err.hint = hint;
+    err
+}
+
+/// `map_err` adapter for commands that open the database themselves.
+pub fn explain(db: &Database) -> impl Fn(PgError) -> CliError + '_ {
+    move |error| explain_branch_error(CliError::from(error), db, false)
 }
 
 /// The candidate closest to `name` within `max(2, len/3)` edits; exact matches are not suggestions.
@@ -81,10 +130,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_branch_names_from_engine_messages() {
-        assert_eq!(branch_name_in("branch \"mian\" does not exist").as_deref(), Some("mian"));
-        assert_eq!(branch_name_in("branch \"a\"b\" already exists").as_deref(), Some("a\"b"));
-        assert_eq!(branch_name_in("snapshot \"s\" of branch \"main\" does not exist"), None);
+    fn parses_branch_and_snapshot_problems() {
+        assert_eq!(parse("branch \"mian\" does not exist"), Some(Problem::UnknownBranch("mian")));
+        assert_eq!(parse("branch \"a\"b\" already exists"), Some(Problem::TakenBranch("a\"b")));
+        assert_eq!(
+            parse("snapshot \"s\" of branch \"main\" does not exist"),
+            Some(Problem::UnknownSnapshot { branch: "main", label: "s" })
+        );
+        assert_eq!(
+            parse("snapshot \"s\" already exists on branch \"main\""),
+            Some(Problem::TakenSnapshot { branch: "main", label: "s" })
+        );
+        assert_eq!(parse("relation \"t\" does not exist"), None);
     }
 
     #[test]

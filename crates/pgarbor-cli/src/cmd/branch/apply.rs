@@ -1,6 +1,7 @@
 //! `pgarbor branch apply`: carry a branch's row changes to the branch it was forked from.
 use serde::Serialize;
 
+use crate::cmd::branch::hints::explain;
 use crate::cli::BranchApplyArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -22,7 +23,7 @@ struct Report {
 pub fn apply(ctx: &mut Ctx, args: &BranchApplyArgs) -> CliResult<Exit> {
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::existing())?;
-    let report = db.apply_branch(&args.name, args.dry_run).map_err(CliError::from)?;
+    let report = db.apply_branch(&args.name, args.dry_run).map_err(explain(&db))?;
     db.close().map_err(CliError::from)?;
     let exit = if report.conflicts.is_empty() { Exit::OK } else { Exit::REFUSED };
 

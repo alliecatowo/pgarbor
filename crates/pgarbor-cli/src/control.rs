@@ -82,6 +82,20 @@ fn error_response(message: &str, exit: u8) -> serde_json::Value {
     serde_json::json!({"ok":false,"error":message,"exit":exit})
 }
 
+/// `error_response` carrying everything the client prints: hint, detail and SQLSTATE.
+#[cfg(unix)]
+fn failure_response(error: &CliError) -> serde_json::Value {
+    let mut response = error_response(&error.message, error.exit.code());
+    if let Some(object) = response.as_object_mut() {
+        for (key, value) in [("hint", &error.hint), ("detail", &error.detail), ("sqlstate", &error.sqlstate)] {
+            if let Some(value) = value {
+                object.insert(key.into(), value.as_str().into());
+            }
+        }
+    }
+    response
+}
+
 #[cfg(unix)]
 fn parse_request(line: &str) -> Option<Request> {
     serde_json::from_str(line).ok()
@@ -108,7 +122,8 @@ fn resolve_listen_branch(db: &Database, name: Option<&str>, id: Option<&str>) ->
     let hint = name.or(id).unwrap_or_default();
     let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
     if !branches.iter().any(|b| b.name == branch) {
-        return Err(CliError::not_found(format!("branch \"{branch}\" does not exist")));
+        let error = pgarbor_branches::error::branch_not_found(&branch);
+        return Err(crate::cmd::branch::hints::explain(db)(error));
     }
     Ok(branch)
 }
@@ -440,7 +455,7 @@ fn serve_connection(
             let branch = match resolve_listen_branch(&state.db, requested, req.branch_id.as_deref()) {
                 Ok(branch) => branch,
                 Err(e) => {
-                    let _ = writeln!(stream, "{}", error_response(&e.message, e.exit.code()));
+                    let _ = writeln!(stream, "{}", failure_response(&e));
                     let _ = stream.flush();
                     return;
                 }
@@ -476,7 +491,7 @@ fn serve_connection(
                             error_response("listener did not bind TCP", 1)
                         }
                     },
-                    Err(e) => error_response(&e.message, crate::exit::classify(&e).code()),
+                    Err(e) => failure_response(&CliError::from(e)),
                 }
             }
         }
