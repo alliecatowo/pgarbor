@@ -315,9 +315,10 @@ fn correct(
     locked: &BTreeSet<u64>,
 ) -> Result<(Vec<Suspect>, Option<Vec<u8>>)> {
     let owner = cx.se.env.snapshot().relation(table).ok_or_else(|| error::relation_vanished(table))?.owner;
-    let td = tabledesc::build_table_desc(&cx.se, table)?;
-    let idx = tabledesc::any_index(&cx.se, index)?;
     crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        // Built here: the key names that errors show depend on the search path.
+        let td = tabledesc::build_table_desc(&cx.se, table)?;
+        let idx = tabledesc::any_index(&cx.se, index)?;
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
         let (mut again, mut wait_for) = (Vec::new(), None);

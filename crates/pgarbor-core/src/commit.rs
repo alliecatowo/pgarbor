@@ -216,15 +216,12 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     let old_root = root_of(db)?;
     // Shared rows go to their own tree; both roots move in this one storage transaction.
-    let (local, shared) = if db == SHARED_DATABASE_OID {
-        (txn.overlay.to_batch()?, None)
-    } else {
-        let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
-        local.extend(guarded_writes(txn, &w.tree(old_root))?);
-        let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
-        (WriteBatch::from_map(local), shared)
-    };
+    // A session of the shared database keeps every key in that one tree.
+    let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        txn.overlay.as_map().clone().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
+    local.extend(guarded_writes(txn, &w.tree(old_root))?);
+    let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+    let local = WriteBatch::from_map(local);
     let new_root = w.apply(old_root, &local)?;
     let mut changed = Vec::with_capacity(2);
     if new_root != old_root {

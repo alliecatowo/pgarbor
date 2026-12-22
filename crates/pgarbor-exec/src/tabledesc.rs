@@ -608,7 +608,11 @@ fn support_function(se: &SessionEnv, opclass: Oid, index: &str) -> Result<OpRef>
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
-        Some(stored) => (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&stored.sql)),
+        Some(stored) => {
+            // Errors name the functions of a key as the current search path needs them (PG `pg_get_indexdef_columns`).
+            let shown = se.env.list_stored(pgarbor_catalog::printer::TextOwner::Relation(table), stored);
+            (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&shown))
+        }
         None => (None, pgarbor_types::text::format::quote_identifier(&k.name)?),
     };
     Ok(IdxKeyDesc { column: k.column, expr, ty: k.type_id, descending: k.descending, nulls_first: k.nulls_first, label })
