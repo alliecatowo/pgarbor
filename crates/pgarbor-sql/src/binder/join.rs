@@ -411,7 +411,8 @@ fn find_common(cols: &[NsColumn], name: &str, side: &str, pos: Option<u32>) -> R
     }
     match (count, found) {
         (1, Some(i)) => Ok(i),
-        (0, _) => Err(diag::using_column_missing(name, side, pos)),
+        // PostgreSQL raises this from the join's transformation without a cursor position.
+        (0, _) => Err(diag::using_column_missing(name, side, None)),
         _ => Err(diag::using_column_ambiguous(name, side, pos)),
     }
 }
