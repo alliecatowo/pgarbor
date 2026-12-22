@@ -378,7 +378,10 @@ fn index_stats(
     let rows = &data.rows;
     let mut out = Vec::new();
     for idx in &td.indexes {
-        if !analyze || rows.is_empty() || (target.is_none() && (idx.predicate.is_some() || idx.keys.iter().any(|k| k.expr.is_some()))) {
+        let has_expr = idx.keys.iter().any(|k| k.expr.is_some());
+        // ANALYZE evaluates a partial index's predicate whether or not it collects expression
+        // statistics (PG `compute_index_stats`); without one it has nothing to count.
+        if !analyze || (idx.predicate.is_none() && (rows.is_empty() || (target.is_none() && has_expr))) {
             out.push(vacuum_index_stats(cx, td.oid, idx, data.total)?);
             continue;
         }
@@ -390,7 +393,14 @@ fn index_stats(
             }
             None => kept.extend_from_slice(rows),
         }
-        let entries = (kept.len() as f64 * data.total as f64 / rows.len() as f64).round() as usize;
+        let entries = (kept.len() as f64 * data.total as f64 / rows.len().max(1) as f64).ceil() as usize;
+        // No rows, or expression keys that are not to be evaluated: only the count is new.
+        if rows.is_empty() || (target.is_none() && has_expr) {
+            let mut stats = vacuum_index_stats(cx, td.oid, idx, data.total)?;
+            stats.tuples = entries as f32;
+            out.push(stats);
+            continue;
+        }
         let mut columns = Vec::new();
         let mut key_size = 0;
         for (i, key) in idx.keys.iter().enumerate() {
@@ -493,7 +503,10 @@ fn process_as_owner(cx: &mut ExecContext, v: &BoundVacuum, work: &Work, snap: &C
     // Expression statistics are collected only when the whole table is analyzed.
     let expression_target = (v.analyze && work.columns.is_empty() && td.indexes.iter().any(|idx| idx.keys.iter().any(|key| key.expr.is_some())))
         .then(|| default_statistics_target(cx)).filter(|target| *target > 0);
-    let own_want = if v.analyze { sample_size(cx, &td, &specs, expression_target) } else { 0 };
+    // Partial index predicates need a sample even with no column to analyze: PG never samples
+    // fewer than 100 rows.
+    let predicate_want = if td.indexes.iter().any(|idx| idx.predicate.is_some()) { 100 } else { 0 };
+    let own_want = if v.analyze { sample_size(cx, &td, &specs, expression_target).max(predicate_want) } else { 0 };
     let tree_want = if v.analyze { sample_size(cx, &td, &inherited_specs, None) } else { 0 };
     let (own, tree) = {
         let mut rt = Runtime::default();

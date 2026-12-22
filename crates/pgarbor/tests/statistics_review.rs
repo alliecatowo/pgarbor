@@ -252,3 +252,44 @@ fn analyze_measures_range_multirange_and_inet_columns() {
     let want: Vec<_> = want.into_iter().map(|(name, width)| vec![Datum::Text(name.into()), Datum::Int4(width)]).collect();
     assert_eq!(rows(&mut s, "SELECT attname::text, avg_width FROM pg_stats WHERE tablename = 'r' ORDER BY 1"), want);
 }
+
+#[test]
+fn analyze_evaluates_partial_index_predicates_without_expression_statistics() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t(a int, b int[])",
+        "CREATE INDEX br ON t USING brin(a) WHERE a > 5",
+        "CREATE INDEX gi ON t USING gin(b) WHERE a > 5",
+        "CREATE INDEX bt ON t (a) WHERE a > 5",
+    ] {
+        execute(&mut s, sql);
+    }
+    // PostgreSQL 18.6 `pg_class.reltuples`.
+    let mut check = |changes: &[&str], names: &[&str], tuples: f32| {
+        for sql in changes {
+            execute(&mut s, sql);
+        }
+        let want: Vec<_> = names.iter().map(|n| vec![Datum::Text((*n).into()), Datum::Float4(tuples)]).collect();
+        let got = "SELECT relname::text, reltuples FROM pg_class WHERE relname IN ('br', 'bt', 'ex', 'gi') ORDER BY 1";
+        assert_eq!(rows(&mut s, got), want, "{changes:?}");
+    };
+    let plain = ["br", "bt", "gi"];
+    check(&["INSERT INTO t SELECT g, ARRAY[g] FROM generate_series(1,20) g", "ANALYZE t"], &plain, 15.0);
+    check(&["INSERT INTO t SELECT g, ARRAY[g] FROM generate_series(21,30) g", "ANALYZE t(b)"], &plain, 25.0);
+    check(&[
+        "ALTER TABLE t ALTER a SET STATISTICS 0",
+        "ALTER TABLE t ALTER b SET STATISTICS 0",
+        "INSERT INTO t SELECT g, ARRAY[g] FROM generate_series(31,40) g",
+        "ANALYZE t",
+    ], &plain, 35.0);
+    check(&["DELETE FROM t", "ANALYZE t"], &plain, 0.0);
+    // A column list leaves index expressions unevaluated, but not the predicate.
+    check(&[
+        "CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'",
+        "CREATE INDEX ex ON t USING brin((f(a))) WHERE a > 5",
+        "INSERT INTO t SELECT g, ARRAY[g] FROM generate_series(1,10) g",
+        "CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN i / 0; END'",
+        "ANALYZE t(a)",
+    ], &["br", "bt", "ex", "gi"], 5.0);
+}

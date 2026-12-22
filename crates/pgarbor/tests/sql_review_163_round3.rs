@@ -17,10 +17,16 @@ fn column_list_analyze_does_not_evaluate_unrelated_index_expression() {
     let mut s=session(&db,"main");
     execute(&mut s,"CREATE TABLE t(a int,b int); INSERT INTO t VALUES(1,1),(2,2)");
     execute(&mut s,"CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'");
-    execute(&mut s,"CREATE INDEX i ON t(f(a)) WHERE f(a)>0");
+    execute(&mut s,"CREATE INDEX i ON t(f(a)) WHERE a>0");
     execute(&mut s,"CREATE OR REPLACE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i/(i-i)'");
     execute(&mut s,"ANALYZE t(b)");
     assert_eq!(s.simple_query("ANALYZE t").unwrap_err().sqlstate.code(), "22012");
+    // The predicate is evaluated even under a column list.
+    execute(&mut s,"CREATE TABLE u(a int,b int); INSERT INTO u VALUES(1,1)");
+    execute(&mut s,"CREATE FUNCTION g(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'");
+    execute(&mut s,"CREATE INDEX j ON u(a) WHERE g(a)>0");
+    execute(&mut s,"CREATE OR REPLACE FUNCTION g(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i/(i-i)'");
+    assert_eq!(s.simple_query("ANALYZE u(b)").unwrap_err().sqlstate.code(), "22012");
 }
 
 #[test]
