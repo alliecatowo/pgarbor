@@ -73,6 +73,7 @@ enum ObjType {
     Schema,
     Function,
     Procedure,
+    Language,
 }
 
 impl ObjType {
@@ -84,6 +85,7 @@ impl ObjType {
             ObjType::Database => acl_mode::ALL_DATABASE,
             ObjType::Schema => acl_mode::ALL_SCHEMA,
             ObjType::Function | ObjType::Procedure => acl_mode::ALL_FUNCTION,
+            ObjType::Language => acl_mode::ALL_LANGUAGE,
         }
     }
 
@@ -96,6 +98,7 @@ impl ObjType {
             ObjType::Schema => "schema",
             ObjType::Function => "function",
             ObjType::Procedure => "procedure",
+            ObjType::Language => "language",
         }
     }
 }
@@ -632,6 +635,13 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
             }
             ObjType::Sequence
         }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("language") => {
+            for name in names {
+                let language = single_name(b, name)?;
+                out.push(language_target(env, language)?);
+            }
+            ObjType::Language
+        }
         GrantObjects::Schemas(names) => {
             for name in names {
                 let schema = single_name(b, name)?;
@@ -713,6 +723,23 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         other => return Err(diag::syntax_error_near(&objects_token(other), None)),
     };
     Ok((kind, out))
+}
+
+/// A language named in `ON LANGUAGE` (PG `ExecGrant_Language`: only trusted languages have privileges).
+fn language_target(env: &CatalogEnv, name: String) -> Result<Resolved> {
+    let Some(language) = env.snapshot().language_by_name(&name) else {
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")));
+    };
+    if !language.trusted {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("language \"{name}\" is not trusted"))
+            .with_detail("GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages."));
+    }
+    Ok(Resolved {
+        target: GrantTarget::Object(ObjectAddress::new(ObjClass::Language, language.oid)),
+        name,
+        is_sequence: false,
+        relation: None,
+    })
 }
 
 /// A table, view, matview or sequence named in `ON [TABLE|SEQUENCE]`. Index and composite type names

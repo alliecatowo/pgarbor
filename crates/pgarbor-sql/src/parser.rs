@@ -2114,6 +2114,9 @@ fn routine_grant_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, text).tokenize_with_location().ok()?;
+    if language_privilege_statement(&toks).is_some() {
+        return Some("language");
+    }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
@@ -5071,6 +5074,16 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
     Some(Ok(()))
 }
 
+/// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
+/// the statement text ([`grant_routine_text`]).
+fn language_grant_as_schema(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let keyword = toks.iter_mut().find(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LANGUAGE")));
+    if let Some(t) = keyword {
+        t.token = Token::make_keyword("SCHEMA");
+    }
+    toks
+}
+
 /// Is `word` the tail of a PostgreSQL octal or binary integer literal after its `0`: `o`/`b` (either case),
 /// then digits of that radix with single underscores between digits (scan.l `octinteger`, `bininteger`:
 /// `0[oO](_?{octdigit})+`). sqlparser reads `0o273` as the number `0` followed by the word `o273`.
@@ -5804,11 +5817,11 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
             format!("invalid privilege type {name} for column"),
         ));
     }
-    match language_privilege_statement(&toks) {
+    let toks = match language_privilege_statement(&toks) {
         Some(Err(e)) => return Err(e),
-        Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
-        None => {}
-    }
+        Some(Ok(())) => language_grant_as_schema(toks),
+        None => toks,
+    };
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
