@@ -93,3 +93,11 @@ fn ceil_and_position_are_named_as_the_grammar_reads_them() {
         ("SELECT position('a' IN 'ba')", "2"),
     ]);
 }
+
+#[test]
+fn a_third_numeric_modifier_is_an_invalid_modifier() {
+    check(&[
+        ("SELECT 1::numeric(4,2,1)", "22023 invalid NUMERIC type modifier"),
+        ("CREATE TABLE t(a decimal(4, -2, 1))", "22023 invalid NUMERIC type modifier"),
+    ]);
+}

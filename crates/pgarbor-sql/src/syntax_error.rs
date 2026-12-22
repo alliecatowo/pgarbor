@@ -112,11 +112,41 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
             tokens[at + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)))
         });
     }
+    if let Some(error) = found.and_then(|t| extra_numeric_modifier(t, src, tokens)) {
+        return error;
+    }
     match found {
         Some(t) => token_problem(t, src),
         // No token starts here: fall back to the character at the location (EOF when past the text).
         None => error_at_location(loc, src),
     }
+}
+
+/// sqlparser reads at most a precision and a scale after `numeric`. PG reads any list there and
+/// refuses it as a type modifier, so a second comma is 22023 at the type name.
+fn extra_numeric_modifier(found: &TokenWithSpan, src: &SourceMap, tokens: &[TokenWithSpan]) -> Option<PgError> {
+    if found.token != Token::Comma {
+        return None;
+    }
+    let at = tokens.iter().position(|t| std::ptr::eq(t, found))?;
+    let mut before = tokens[..at]
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .rev()
+        .filter(|t| t.token != Token::Minus);
+    let mut next = || before.next();
+    let (scale, comma, precision, paren, name) = (next()?, next()?, next()?, next()?, next()?);
+    let number = |t: &TokenWithSpan| matches!(t.token, Token::Number(..));
+    let numeric = matches!(&name.token, Token::Word(w) if w.quote_style.is_none()
+        && ["numeric", "decimal", "dec"].iter().any(|n| w.value.eq_ignore_ascii_case(n)));
+    if !(numeric && number(scale) && comma.token == Token::Comma && number(precision) && paren.token == Token::LParen) {
+        return None;
+    }
+    let error = PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid NUMERIC type modifier");
+    Some(match src.char_pos(name.span.start) {
+        Some(pos) => error.with_position(pos),
+        None => error,
+    })
 }
 
 /// An error found at the chunk's EOF. When the chunk was closed by `;`, stage_statement gives the EOF
