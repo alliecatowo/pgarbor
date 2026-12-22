@@ -48,7 +48,7 @@ use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
-use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
+use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
@@ -76,6 +76,8 @@ pub struct PreparedStatement {
     pub text: String,
     /// `None` for an empty query.
     pub raw: Option<RawStatement>,
+    /// A cursor command as read at Parse time, under the lexing settings of that moment.
+    pub(crate) cursor: Option<Rc<SimpleStatement>>,
     /// Parameter types declared by the client (`unknown` / OID 0 entries are inferred).
     pub declared: Vec<TypeId>,
     /// Final parameter types.
@@ -195,11 +197,11 @@ fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) 
 
 /// The cursor command `text` consists of (DECLARE, FETCH, MOVE, CLOSE), which the session runs itself
 /// rather than through the binder.
-pub(crate) fn cursor_command(text: &str) -> Result<Option<SimpleStatement>> {
+pub(crate) fn cursor_command(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Option<SimpleStatement>> {
     if !starts_cursor_command(text) {
         return Ok(None);
     }
-    let mut statements = parse_simple(text)?;
+    let mut statements = parse_simple_client(text, lexing, warnings)?;
     if statements.len() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
     }
@@ -303,10 +305,14 @@ impl Session {
         if !name.is_empty() && self.prepared.get(name).is_some() {
             return Err(duplicate_statement(name));
         }
-        if let Some(command) = cursor_command(text)? {
-            return self.prepare_cursor_command(name, text, &command, declared, from_sql);
-        }
         let mut warnings = Vec::new();
+        let command = cursor_command(text, self.lexing(), &mut warnings);
+        if !from_sql {
+            self.pending_notices.append(&mut warnings);
+        }
+        if let Some(command) = command? {
+            return self.prepare_cursor_command(name, text, command, declared, from_sql);
+        }
         let raw = parse_prepared_text(text, self.lexing(), &mut warnings);
         // SQL PREPARE's text was already lexed, and warned about, with its query string.
         if !from_sql {
@@ -345,6 +351,7 @@ impl Session {
             name: name.to_string(),
             text: text.to_string(),
             raw,
+            cursor: None,
             declared: declared.to_vec(),
             param_types,
             columns,
@@ -368,7 +375,7 @@ impl Session {
         &mut self,
         name: &str,
         text: &str,
-        command: &SimpleStatement,
+        command: SimpleStatement,
         declared: &[TypeId],
         from_sql: bool,
     ) -> Result<()> {
@@ -377,7 +384,7 @@ impl Session {
         }
         let mut param_types = declared.to_vec();
         let mut columns = None;
-        match command {
+        match &command {
             SimpleStatement::Declare { query, .. } => {
                 if let Some(txn) = self.txn.as_mut() {
                     txn.begin_statement()?;
@@ -395,6 +402,7 @@ impl Session {
             name: name.to_string(),
             text: text.to_string(),
             raw: None,
+            cursor: Some(Rc::new(command)),
             declared: declared.to_vec(),
             param_types,
             columns,
@@ -587,6 +595,7 @@ impl Session {
             name: p.name.clone(),
             text: p.query_string.clone(),
             raw: Some(raw),
+            cursor: None,
             declared: p.param_types.clone(),
             param_types: p.param_types.clone(),
             columns,
@@ -670,7 +679,7 @@ impl Session {
                 ),
             ));
         }
-        if let Some(command) = cursor_command(&ps.text)? {
+        if let Some(command) = ps.cursor.clone() {
             let out = self.run_cursor_with(&command, &params)?;
             self.pending_notices.extend(out.notices);
             return Ok(out.result);
@@ -757,6 +766,7 @@ mod tests {
             name: name.to_string(),
             text: format!("SELECT {name}"),
             raw: None,
+            cursor: None,
             declared: Vec::new(),
             param_types: Vec::new(),
             columns: None,
@@ -854,7 +864,20 @@ mod tests {
         let described = s.prepare("f", "-- next\nfetch c", &[]).unwrap();
         assert_eq!(described.columns.map(|c| c.len()), Some(1));
         assert_eq!(s.execute_prepared("f", &[]).unwrap().rows().len(), 1);
-        assert!(cursor_command("SELECT 1").unwrap().is_none());
+        assert!(cursor_command("SELECT 1", Lexing::default(), &mut Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn cursor_commands_are_lexed_once_under_the_settings_at_parse_time() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("SET standard_conforming_strings = off; SET escape_string_warning = off; BEGIN").unwrap();
+        s.prepare("d", r"DECLARE c CURSOR FOR SELECT 'a\'b'", &[]).unwrap();
+        // Bind and Execute run what Parse read, whatever the settings are by then.
+        s.simple_query("SET standard_conforming_strings = on").unwrap();
+        s.execute_prepared("d", &[]).unwrap();
+        s.prepare("f", "FETCH c", &[]).unwrap();
+        assert_eq!(s.execute_prepared("f", &[]).unwrap().rows()[0][0], Datum::text("a'b"));
     }
 
     #[test]
