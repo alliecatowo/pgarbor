@@ -63,7 +63,7 @@ pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: E
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }
 
-/// [`bind_stored_expr`] for a column or domain DEFAULT, then the assignment coercion to the column type
+/// [`bind_stored_expr`] for a DEFAULT or generation expression, then the assignment coercion to the column type
 /// (PG `build_column_default`). The stored text leaves that implicit cast out, so it too is looked up
 /// among the casts recorded with the expression.
 pub fn bind_stored_default(
@@ -161,8 +161,7 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
     };
     let mut out = Vec::with_capacity(virtual_cols.len());
     for (slot, name, ty, stored) in virtual_cols {
-        let bound = bind_stored_expr(b, &stored, rel_oid, ExprCtx::generated())?;
-        let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &name, ty)?;
+        let coerced = bind_stored_default(b, &stored, rel_oid, ExprCtx::generated(), &name, ty)?;
         let relocated = coerced.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
             if let ExprKind::Column(c) = &mut e.kind {
                 if c.levels_up == 0 && c.rt_index == 1 {
