@@ -449,12 +449,13 @@ impl Session {
         }
     }
 
-    /// SQL `PREPARE`.
-    pub(crate) fn exec_sql_prepare(&mut self, p: &BoundPrepare) -> Result<StatementResult> {
+    /// SQL `PREPARE`. `raw` is the PREPARE statement as parsed when its query string arrived: its text
+    /// is not lexed again, so a later `SET standard_conforming_strings` does not reread it.
+    pub(crate) fn exec_sql_prepare(&mut self, p: &BoundPrepare, raw: Option<&RawStatement>) -> Result<StatementResult> {
         if self.prepared.get(&p.name).is_some() {
             return Err(duplicate_statement(&p.name));
         }
-        let raw = parse_prepared_text(&p.text, self.lexing(), &mut Vec::new())?;
+        let raw = raw.cloned().ok_or_else(|| PgError::internal("PREPARE run without its parsed statement"))?;
         let env = self.refresh_env()?;
         // The binder already bound the inner statement with the final parameter types: reuse it.
         let columns = self.describe_columns(&env, &p.statement)?;
@@ -465,7 +466,7 @@ impl Session {
         self.prepared.put(PreparedStatement {
             name: p.name.clone(),
             text: p.query_string.clone(),
-            raw,
+            raw: Some(raw),
             declared: p.param_types.clone(),
             param_types: p.param_types.clone(),
             columns,
@@ -552,7 +553,7 @@ impl Session {
             Some(s) => s,
             None => return Ok(StatementResult::Empty),
         };
-        if let Some(result) = self.exec_session_statement(stmt)? {
+        if let Some(result) = self.exec_session_statement(stmt, ps.raw.as_ref())? {
             return Ok(result);
         }
         let plan = self.plan_for(&ps, &params.values)?;
