@@ -1,7 +1,7 @@
 //! PostgreSQL 18.6 behavior around set-returning functions, PL/pgSQL and triggers.
 mod support;
-use pgarbor::Database;
-use support::{execute, session};
+use pgarbor::{Database, StatementResult};
+use support::{execute, rows, session};
 
 #[test]
 fn conditional_expressions_refuse_set_returning_arguments() {
@@ -88,4 +88,26 @@ fn dropped_objects_of_a_view_are_listed_as_postgresql_orders_them() {
         let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
         assert_eq!(notices, listed, "{sql}");
     }
+}
+
+#[test]
+fn rules_leave_the_tag_and_on_conflict_of_the_statement_as_postgresql_does() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (k int PRIMARY KEY)");
+    execute(&mut s, "CREATE TABLE lg (k int)");
+    execute(&mut s, "CREATE RULE r AS ON DELETE TO t DO INSTEAD INSERT INTO lg VALUES (old.k) RETURNING k");
+    execute(&mut s, "CREATE VIEW vw AS SELECT * FROM t");
+    execute(&mut s, "CREATE RULE r2 AS ON INSERT TO vw DO ALSO INSERT INTO lg VALUES (new.k)");
+    execute(&mut s, "INSERT INTO vw VALUES (7) ON CONFLICT (k) DO NOTHING");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), vec![vec![pgarbor_types::Datum::Int8(1)]]);
+    let out = s.simple_query("DELETE FROM t RETURNING *").unwrap();
+    let tags: Vec<_> = out
+        .iter()
+        .filter_map(|st| match &st.result {
+            StatementResult::Rows { tag, .. } => Some(tag.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, ["DELETE 0"]);
 }
