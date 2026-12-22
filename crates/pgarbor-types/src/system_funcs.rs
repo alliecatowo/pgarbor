@@ -31,7 +31,7 @@
 //!   domains via `_pg_truetypid` — callers pass the true type already).
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
-use crate::context::{FuncCtx, TimeZoneSetting};
+use crate::context::{FuncCtx, RegKind, TimeZoneSetting};
 use crate::datum::{type_mismatch, Datum};
 use crate::func::FuncImpl;
 use crate::names;
@@ -39,6 +39,7 @@ use crate::numeric::arith;
 use crate::numeric::io as numeric_io;
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::scalar::oid_types::reg_literal;
 use crate::text::encoding::name_of;
 use crate::tuple;
 use bigdecimal::{RoundingMode, ToPrimitive};
@@ -651,6 +652,10 @@ fn size_bytes_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// `to_regtype(text)`: NULL when the type does not exist (42704), other errors propagate.
 fn to_regtype_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let text = text_at(args, 0)?;
+    if let Some(oid) = reg_literal(RegKind::Type, text) {
+        // Out of range is a soft input error.
+        return Ok(oid.unwrap_or(Datum::Null));
+    }
     match names::parse_type_string(ctx.env, text) {
         Ok(tid) => Ok(Datum::Oid(tid.oid)),
         Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(Datum::Null),

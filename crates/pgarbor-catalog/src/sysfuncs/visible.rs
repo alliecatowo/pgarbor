@@ -26,6 +26,7 @@ use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
 use pgarbor_types::context::{RegKind, TypeEnv};
 use pgarbor_types::oids;
+use pgarbor_types::scalar::oid_types::reg_literal;
 use pgarbor_types::{Array, Datum};
 
 /// Procs handled here.
@@ -244,6 +245,10 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
     let Some(name) = text_arg(args, 0)? else {
         return Ok(Datum::Null);
     };
+    if let Some(oid) = reg_literal(kind, name) {
+        // Out of range is a soft input error.
+        return Ok(oid.unwrap_or(Datum::Null));
+    }
     match ctx.env.reg_lookup_impl(kind, name) {
         Ok(Some(oid)) => Ok(Datum::Oid(oid)),
         Ok(None) => Ok(Datum::Null),
@@ -414,6 +419,16 @@ mod tests {
 
     fn text(s: &str) -> Datum {
         Datum::Text(s.to_string())
+    }
+
+    #[test]
+    fn to_reg_functions_take_numeric_oids_and_dash() -> Result<()> {
+        let env = TestEnv::new()?;
+        assert_eq!(call_named(&env, "to_regclass", &[text("1259")])?, Datum::Oid(1259));
+        assert_eq!(call_named(&env, "to_regclass", &[text("-")])?, Datum::Oid(0));
+        assert_eq!(call_named(&env, "to_regclass", &[text("99999999999")])?, Datum::Null);
+        assert_eq!(call_named(&env, "to_regoper", &[text("5")])?, Datum::Oid(5));
+        Ok(())
     }
 
     #[test]
