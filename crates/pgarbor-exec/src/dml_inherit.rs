@@ -10,7 +10,7 @@
 //!   partitioned table the row is deleted from the member and routed again from the target
 //!   (`ExecCrossPartitionUpdate`); otherwise 23514 `new row for relation "p" violates partition
 //!   constraint`;
-//! * to the foreign keys referencing the target, a moved row is updated, not deleted (`fk::take_moved_actions`);
+//! * to the foreign keys referencing the target, a moved row is updated, not deleted (`fk::queue_moved_actions`);
 //! * RETURNING images are converted back to the target's layout.
 use std::rc::Rc;
 
@@ -130,13 +130,13 @@ pub(crate) fn update_or_move(
         if !dml_delete::apply_delete(ex, mtd, rowid, old)? {
             return Ok(None);
         }
-        let taken = crate::fk::take_moved_actions(ex, td.oid, mtd.oid, queued);
+        crate::fk::drop_moved_actions(ex, td.oid, mtd.oid, queued);
         let root = table_desc(&*ex.cx, td.oid)?;
         let routed = partition::convert_row(mtd, &root, &new);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
-        crate::fk::queue_moved_actions(ex, td, mtd, &leaf, old, &leaf_row, taken)?;
+        crate::fk::queue_moved_actions(ex, td, mtd, &leaf, old, &leaf_row)?;
         return Ok(Some((Some(leaf), leaf_row)));
     }
     let mut written = modified.to_vec();

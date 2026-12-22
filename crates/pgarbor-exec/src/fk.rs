@@ -101,30 +101,25 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
 
 /// An UPDATE moving a row between partitions deletes it from `source` and inserts it elsewhere, but
 /// to the keys referencing the statement's table `td` it is one UPDATE (PG `ExecDelete` skips their
-/// triggers). Take back the ON DELETE actions the delete queued since `start` for those keys, as
-/// `(constraint, old key)`. A key declared on `source` itself still sees a DELETE.
-pub(crate) fn take_moved_actions(ex: &mut Executor, td: Oid, source: Oid, start: usize) -> Vec<(Oid, Vec<Datum>)> {
+/// triggers). Drop the ON DELETE actions the delete queued since `start` for those keys;
+/// [`queue_moved_actions`] queues the UPDATE. A key declared on `source` itself still sees a DELETE.
+pub(crate) fn drop_moved_actions(ex: &mut Executor, td: Oid, source: Oid, start: usize) {
     let snap = ex.cx.se.env.snapshot().clone();
     let mut top = snap.partition_ancestors(td);
     top.push(td);
-    let mut taken = Vec::new();
     for event in ex.cx.stmt.after.split_off(start) {
         match event {
-            AfterEvent::FkAction { fk, table, old_key, new_key: None }
+            AfterEvent::FkAction { fk, table, new_key: None, .. }
                 if table == source
-                    && snap.constraint(fk).and_then(|c| c.fk.as_ref()).is_some_and(|f| top.contains(&f.ref_table)) =>
-            {
-                taken.push((fk, old_key));
-            }
+                    && snap.constraint(fk).and_then(|c| c.fk.as_ref()).is_some_and(|f| top.contains(&f.ref_table)) => {}
             other => ex.cx.stmt.after.push(other),
         }
     }
-    taken
 }
 
-/// Once the moved row is stored in `dest`: queue the ON UPDATE actions of the keys taken by
-/// [`take_moved_actions`] that changed (PG `ExecCrossPartitionUpdateForeignKey`, which refuses a key
-/// declared between `source` and the statement's table).
+/// Once the moved row is stored in `dest`: queue the ON UPDATE actions of the keys referencing the
+/// statement's table `td` that changed (PG `ExecCrossPartitionUpdateForeignKey`, which refuses a key
+/// declared between `source` and `td`). `td`'s triggers decide which fire, not those of the partitions.
 pub(crate) fn queue_moved_actions(
     ex: &mut Executor,
     td: &TableDesc,
@@ -132,7 +127,6 @@ pub(crate) fn queue_moved_actions(
     dest: &TableDesc,
     old: &[Datum],
     new: &[Datum],
-    taken: Vec<(Oid, Vec<Datum>)>,
 ) -> Result<()> {
     let snap = ex.cx.se.env.snapshot().clone();
     for ancestor in snap.partition_ancestors(source.oid) {
@@ -156,12 +150,20 @@ pub(crate) fn queue_moved_actions(
             .with_hint(format!("Consider defining the foreign key on table \"{}\".", td.name)));
         }
     }
-    for (fk, old_key) in taken {
+    for (i, fk) in td.fks_in.iter().enumerate() {
+        let fk = fk.oid;
+        if td.fks_in.iter().take(i).any(|f| f.oid == fk) || !triggers_fire(ex, fk, td.oid, false) {
+            continue;
+        }
         let columns = |table: &TableDesc| {
             let found = table.fks_in.iter().find(|f| f.oid == fk).map(|f| f.ref_cols.clone());
             found.ok_or_else(|| PgError::internal("foreign key is missing from the referenced partition"))
         };
         let from = columns(source)?;
+        let old_key = key_vals(old, &from)?;
+        if old_key.iter().any(Datum::is_null) {
+            continue;
+        }
         let new_key = key_vals(new, &columns(dest)?)?;
         // The partitions may order their columns differently: compare in the source's layout.
         let mut moved = old.to_vec();

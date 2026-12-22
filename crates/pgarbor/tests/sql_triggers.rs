@@ -127,6 +127,29 @@ fn disabling_the_triggers_of_a_referenced_partition_stops_only_its_actions() {
 }
 
 #[test]
+fn a_moved_referenced_key_follows_the_triggers_of_the_updated_table() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE r(id int PRIMARY KEY) PARTITION BY RANGE (id);
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10);
+         CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20);
+         CREATE TABLE f(x int REFERENCES r ON UPDATE CASCADE ON DELETE CASCADE);
+         INSERT INTO r VALUES (1), (2), (3);
+         INSERT INTO f VALUES (1), (2), (3);
+         ALTER TABLE r1 DISABLE TRIGGER ALL;
+         UPDATE r SET id = 11 WHERE id = 1;
+         ALTER TABLE r1 ENABLE TRIGGER ALL;
+         ALTER TABLE ONLY r DISABLE TRIGGER ALL;
+         UPDATE r SET id = 12 WHERE id = 2;
+         ALTER TABLE ONLY r ENABLE TRIGGER ALL;
+         SET session_replication_role = replica;
+         UPDATE r SET id = 13 WHERE id = 3",
+    );
+    assert_eq!(rows(&mut s, "SELECT x FROM f ORDER BY x"), [[Datum::Int4(2)], [Datum::Int4(3)], [Datum::Int4(11)]]);
+}
+
+#[test]
 fn truncate_fires_statement_triggers() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE t(a int)");
