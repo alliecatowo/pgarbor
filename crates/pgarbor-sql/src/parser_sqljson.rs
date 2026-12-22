@@ -264,7 +264,8 @@ impl Rewriter<'_> {
                     "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
                         let inner = self.expand(inner)?;
                         let mut call = vec![t.clone(), toks[i + 1].clone()];
-                        call.extend(format_as_cast(&inner));
+                        let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
+                        call.extend(format_as_cast(&inner, object));
                         call.push(toks[end].clone());
                         Some(call)
                     }
@@ -647,22 +648,41 @@ impl Rewriter<'_> {
     }
 }
 
-/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `value::json`.
-fn format_as_cast(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(toks.len());
+/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `CAST(value AS json)`, where
+/// `value` is the whole argument. `object` says that `:` and `VALUE` separate a key from its value.
+fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut c = Cursor { toks, at: 0 };
+    let mut depth = 0usize;
+    // Where the current argument starts in `out`.
+    let mut start = 0;
     while let Some(t) = toks.get(c.at) {
         // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
         let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
-        if eat_format(&mut c) {
+        if depth == 0 && eat_format(&mut c) {
             if !after_returning {
-                out.push(synth(Token::DoubleColon, t));
-                out.push(keyword("JSON", t));
+                let value = out.split_off(start);
+                out.extend([keyword("CAST", t), synth(Token::LParen, t)]);
+                out.extend(value);
+                out.extend([keyword("AS", t), keyword("JSON", t), synth(Token::RParen, t)]);
             }
             continue;
         }
+        let value_keyword = object
+            && out.len() > start
+            && word(t).as_deref() == Some("VALUE")
+            && !matches!(toks[c.at - 1].token, Token::Period)
+            && !c.is(1, "FORMAT");
         out.push(t.clone());
         c.at += 1;
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => start = out.len(),
+            Token::Colon if depth == 0 && object => start = out.len(),
+            _ if depth == 0 && value_keyword => start = out.len(),
+            _ => {}
+        }
     }
     out
 }
