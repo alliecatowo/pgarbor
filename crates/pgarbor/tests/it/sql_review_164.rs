@@ -427,3 +427,23 @@ fn drop_owned_cascades_table_grants_without_cascade() {
     let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
     assert_eq!(rows, &[[pgarbor_types::Datum::Text("{dox_o=arwdDxtm/dox_o,dox_k=r/dox_o}".into())]]);
 }
+
+#[test]
+fn a_user_operator_named_like_a_comparison_bounds_no_index_scan() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO t VALUES ('abc'), ('xyz')");
+    execute(&mut s, "CREATE INDEX ON t(a)");
+    execute(&mut s, "CREATE SCHEMA own");
+    execute(&mut s, "CREATE FUNCTION own.yes(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select true'");
+    execute(&mut s, "CREATE OPERATOR own.< (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "CREATE OPERATOR own.= (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "SET enable_seqscan = off");
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.<) 'b'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) 'abc'").len(), 2);
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.=) ANY (ARRAY['abc'])").len(), 2);
+}
+ #[test]
+ fn arbiter_predicate_need_only_imply_the_index_predicate() {
+     let db = Database::in_memory().expect("create");
+}
