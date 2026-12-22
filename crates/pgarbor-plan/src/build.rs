@@ -65,7 +65,8 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
+use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalStarts, Policy, ScanReads, ScanSource};
+use crate::row_marks;
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
@@ -85,12 +86,17 @@ fn internal(message: impl Into<String>) -> PgError {
 /// Build the logical plan of a complete query (module docs).
 pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     pgarbor_common::stack::check()?;
+    let locked;
+    let q = if q.locking.is_empty() {
+        q
+    } else {
+        locked = row_marks::spread(st, q)?;
+        &locked
+    };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();
-    if has_with {
-        cte::register_ctes(st, &q.ctes)?;
-    }
+    let starts = if has_with { cte::register_ctes(st, &q.ctes)? } else { Vec::new() };
     let result = match &q.body {
         QueryBody::Select(sel) => build_select_block(st, sel, q),
         QueryBody::Values(bv) => build_values_block(st, bv, q),
@@ -99,7 +105,13 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     if has_with {
         cte::unregister_ctes(st);
     }
-    result
+    let plan = result?;
+    if starts.is_empty() {
+        return Ok(plan);
+    }
+    let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
+    let node = LogicalNode::Starts(Box::new(LogicalStarts { input: plan, starts }));
+    Ok(LogicalPlan { node, vars, out, rels, level })
 }
 
 /// Build the part of a SELECT block below ORDER BY/LIMIT (steps 1-6). Runs inside the query level
@@ -117,11 +129,9 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let locked = rowid_range_indexes(sel, q);
-    let (refs, extras) = row_identity_refs(sel)?;
-    let extras = ScanExtras { rowid: locked.clone(), columns_known: true, ..extras };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..select_extras(sel)? };
     let mut plan = build_from_clause(st, sel, &extras)?;
-    add_table_identity(&mut plan, sel, &refs, &locked, false)?;
+    add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -129,6 +139,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         }
         note_columns_only_tested(st, &mut plan, sel)?;
     }
+    row_marks::check_outer_joins(&plan, &q.locking)?;
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -155,28 +166,18 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     project_targets(st, plan, sel)
 }
 
-/// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
-/// `(rt_index, attnum, from a sub-query)`, and those to the system columns of a row version, as
-/// `(rt_index, attnum)`. Sublinks and LATERAL items see the same rows as the level itself, so their
+/// What `sel` reads of its range entries. Sublinks and LATERAL items see the same rows as the level itself, so their
 /// outer references count too.
-///
-/// The second part lists those system columns, and every column `sel` reads.
-fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanExtras)> {
-    let mut refs = Vec::new();
+fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
     let mut extras = ScanExtras::default();
     if sel.from.is_empty() {
-        return Ok((refs, extras));
+        return Ok(extras);
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
-        if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
-                refs.push((c.rt_index, c.attnum, depth > 0));
-            }
-        }
         extras.note(e, depth);
         Ok(false)
     })?;
-    Ok((refs, extras))
+    Ok(extras)
 }
 
 /// For a query of one table, all of whose conditions its scan `plan` tests: note which columns nothing
@@ -188,7 +189,7 @@ fn note_columns_only_tested(st: &PlannerState, plan: &mut LogicalPlan, sel: &Bou
     if !st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| i.predicate.is_some()) {
         return Ok(());
     }
-    let (_, elsewhere) = row_identity_refs(&BoundSelect { where_: None, ..sel.clone() })?;
+    let elsewhere = select_extras(&BoundSelect { where_: None, ..sel.clone() })?;
     let elsewhere = elsewhere.columns_of(scan.rt_index);
     reads.only_tested = reads.columns.iter().copied().filter(|c| !elsewhere.contains(c)).collect();
     reads.tested_by = scan.quals.clone();
@@ -202,6 +203,8 @@ pub struct ScanExtras {
     pub rowid: Vec<u32>,
     /// System columns the statement reads.
     pub system: Vec<(u32, i16)>,
+    /// Whole rows (attnum 0) and `tableoid` it reads, for [`add_table_identity`].
+    pub identity: Vec<(u32, i16)>,
     /// All columns the statement reads. Complete if `columns_known`.
     pub columns: Vec<(u32, i16)>,
     pub columns_known: bool,
@@ -225,6 +228,9 @@ impl ScanExtras {
             && c.levels_up == depth
         {
             self.columns.push((c.rt_index, c.attnum));
+            if matches!(c.attnum, 0 | -6) {
+                self.identity.push((c.rt_index, c.attnum));
+            }
         }
         if let ExprKind::Column(c) = &e.kind
             && c.levels_up == depth
@@ -330,31 +336,17 @@ pub(crate) fn dml_extras(entries: &[RangeEntry], from: &[FromItem], exprs: &[&Bo
 /// Whole-row references use the same slot to distinguish an absent tuple from an all-NULL tuple.
 /// Other row sources have no identity: where an outer join can null-extend one (`nullable`), a
 /// constant projected beside its columns stands in for it.
-fn add_table_identity(
-    plan: &mut LogicalPlan,
-    sel: &BoundSelect,
-    refs: &[(u32, i16, bool)],
-    locked: &[u32],
-    nullable: bool,
-) -> Result<()> {
+pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nullable: bool) {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
-                if nullable && rt != 0 && refs.iter().any(|&(r, attnum, _)| r == rt && attnum == 0) {
+                if nullable && rt != 0 && refs.iter().any(|&(r, attnum)| r == rt && attnum == 0) {
                     add_presence_marker(plan, rt);
                 }
-                return Ok(());
+                return;
             }
-            if refs.iter().any(|&(r, ..)| r == rt) {
-                if scan.with_rowid && locked.contains(&rt) {
-                    // Sub-queries can build the row from its columns; only a direct reference needs
-                    // the identity slot.
-                    if refs.iter().all(|&(r, _, nested)| r != rt || nested) {
-                        return Ok(());
-                    }
-                    return Err(PgError::unimplemented("PLN-01", "whole-row/tableoid references with row locking"));
-                }
+            if refs.iter().any(|&(r, _)| r == rt) {
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
                 plan.out.push(OutCol { name: "tableoid".into(), ty: TypeId::OID });
             }
@@ -362,14 +354,13 @@ fn add_table_identity(
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, refs, locked, left_nullable)?;
-            add_table_identity(&mut j.right, sel, refs, locked, right_nullable)?;
+            add_table_identity(&mut j.left, refs, left_nullable);
+            add_table_identity(&mut j.right, refs, right_nullable);
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// Project a non-null constant under the identity column of range entry `rt`.
@@ -484,7 +475,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
-                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as, locked: entry.access.update });
             }
             ScanSource::Subquery(build_query(st, query)?)
         }
@@ -791,12 +782,12 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
 
 /// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
 /// below the aggregate: a `ProjectSet` appends the keys to the input row, and the aggregate then
-/// finds each key there by structural equality.
+/// finds each key there by structural equality. A key with a sub-select is computed there too, once for each row.
 fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
     let mut keys: Vec<BoundExpr> = Vec::new();
     for &idx in &sel.group_by.exprs {
         if let Some(entry) = sel.target_list.get(idx) {
-            if entry.expr.contains_srf() {
+            if entry.expr.contains_srf() || entry.expr.contains_sublink() {
                 keys.push(entry.expr.clone());
             }
         }
@@ -804,18 +795,19 @@ fn expand_grouped_srfs(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSel
     if keys.is_empty() {
         return Ok(input);
     }
-    let mut exprs = input.vars.clone();
-    exprs.extend(keys);
-    let rels = input.rels.clone();
-    let level = input.level;
-    let n_visible = exprs.len();
-    Ok(LogicalPlan {
-        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf: true })),
-        vars: exprs,
-        out: Vec::new(),
-        rels,
-        level,
-    })
+    Ok(append_columns(input, keys))
+}
+
+/// `input` with the values of `exprs` after its own columns.
+pub(crate) fn append_columns(input: LogicalPlan, exprs: Vec<BoundExpr>) -> LogicalPlan {
+    let has_srf = exprs.iter().any(|e| e.contains_srf());
+    let mut all = input.vars.clone();
+    let mut out = input.out.clone();
+    out.extend(exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }));
+    all.extend(exprs);
+    let (rels, level, n_visible) = (input.rels.clone(), input.level, all.len());
+    let node = LogicalNode::Project(Box::new(LogicalProject { input, exprs: all.clone(), n_visible, has_srf }));
+    LogicalPlan { node, vars: all, out, rels, level }
 }
 
 /// Step 6: `LogicalProject` over every target entry (junk entries last).
@@ -865,64 +857,38 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Range-table indexes that must carry a row-id slot: the scans named by the locking clauses
-/// (`of` empty = every base table of the block).
+/// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
+/// ([`row_marks::spread`]).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
-    for clause in &q.locking {
-        if clause.of.is_empty() {
-            for (i, entry) in sel.range_table.iter().enumerate() {
-                if matches!(entry.kind, RangeKind::Relation { .. }) || entry.access.rls_wrapper {
-                    out.push((i + 1) as u32);
-                }
-            }
-        } else {
-            out.extend(clause.of.iter().copied());
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
+    let is_table = |rt: &u32| {
+        entry_at(&sel.range_table, *rt).is_ok_and(|e| matches!(e.kind, RangeKind::Relation { .. }) || e.access.rls_wrapper)
+    };
+    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
 }
 
-fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+/// Lock the tables that the locking clauses name; a sub-select has clauses of its own.
+fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let mut tables: Vec<LockedTable> = Vec::new();
     for clause in &q.locking {
-        let mut tables: Vec<(Oid, u32)> = Vec::new();
-        let indexes: Vec<u32> = if clause.of.is_empty() {
-            (1..=sel.range_table.len() as u32).collect()
-        } else {
-            clause.of.clone()
-        };
-        for rt_index in indexes {
+        for &rt_index in &clause.of {
             let entry = entry_at(&sel.range_table, rt_index)?;
             let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
-            match &secured.as_ref().unwrap_or(entry).kind {
-                RangeKind::Relation { oid, .. } => tables.push((*oid, rt_index)),
-                _ if clause.of.is_empty() => {}
-                _ => return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a subquery or function in FROM")),
+            let entry = secured.as_ref().unwrap_or(entry);
+            if let RangeKind::Relation { oid, .. } = &entry.kind {
+                if *oid < FIRST_NORMAL_OID {
+                    return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a system catalog"));
+                }
+                let (strength, wait, check_as) = (clause.strength, clause.wait, entry.access.check_as);
+                tables.push(LockedTable { table: *oid, rt_index, strength, wait, check_as });
             }
         }
-        if tables.is_empty() {
-            continue;
-        }
-        let vars = plan.vars.clone();
-        let out = plan.out.clone();
-        let rels = plan.rels.clone();
-        let level = plan.level;
-        plan = LogicalPlan {
-            node: LogicalNode::LockRows(Box::new(LogicalLockRows {
-                input: plan,
-                strength: clause.strength,
-                wait: clause.wait,
-                tables,
-            })),
-            vars,
-            out,
-            rels,
-            level,
-        };
     }
-    Ok(plan)
+    if tables.is_empty() {
+        return Ok(plan);
+    }
+    let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
+    let node = LogicalNode::LockRows(Box::new(LogicalLockRows { input: plan, tables }));
+    Ok(LogicalPlan { node, vars, out, rels, level })
 }
 
 /// The range entry for a 1-based range-table index.

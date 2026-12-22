@@ -58,6 +58,7 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
     };
     // Uncorrelated, non-volatile sub-plans (PG InitPlan) are executed once per execution.
     let cacheable = is_initplan && !volatile;
+    outdate_cache(ex, idx)?;
 
     let mut args: Vec<Datum> = Vec::with_capacity(sp.args.len());
     for a in &sp.args {
@@ -73,6 +74,19 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, true),
     }
+}
+
+/// Drop the cached result of sub-plan `idx` if a WITH query it read has started again since.
+fn outdate_cache(ex: &mut Executor, idx: usize) -> Result<()> {
+    for i in 0..ex.rt.subplans[idx].reads.len() {
+        let (id, seen) = ex.rt.subplans[idx].reads[i];
+        let now = crate::node_cte::generation(ex, id)?;
+        if seen != now {
+            ex.rt.subplans[idx].reads[i].1 = now;
+            ex.rt.subplans[idx].cache = None;
+        }
+    }
+    Ok(())
 }
 
 /// Cached result of sub-plan `idx`, if any.
@@ -535,6 +549,7 @@ mod tests {
             out: vec![OutCol { name: "c".to_string(), ty: TypeId::INT4 }],
             op: Some(op),
             cache: None,
+            reads: Vec::new(),
         }
     }
 

@@ -63,6 +63,8 @@ pub enum LogicalNode {
     Distinct(Box<LogicalDistinct>),
     SetOp(Box<LogicalSetOp>),
     LockRows(Box<LogicalLockRows>),
+    /// The root of a query that starts WITH queries when it starts.
+    Starts(Box<LogicalStarts>),
 }
 
 /// What a leaf scan reads.
@@ -254,15 +256,31 @@ pub enum LogicalSetKind {
     Setop(SetOpCmd),
 }
 
+/// See [`crate::plan::PlanNode::starts`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalStarts {
+    pub input: LogicalPlan,
+    pub starts: Vec<crate::plan::CteStart>,
+}
+
 /// Row locking above a join tree (`FOR UPDATE`).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogicalLockRows {
     pub input: LogicalPlan,
+    /// The tables to lock, in this order; the scan of each has `with_rowid`.
+    pub tables: Vec<LockedTable>,
+}
+
+/// One table of [`LogicalLockRows`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockedTable {
+    pub table: Oid,
+    pub rt_index: u32,
     pub strength: LockStrength,
     pub wait: LockWait,
-    /// (table oid, rt_index) pairs to lock; each rt_index's scan has `with_rowid`.
-    pub tables: Vec<(Oid, u32)>,
+    /// Whose privilege to lock it counts, if not that of the current user.
+    pub check_as: Option<Oid>,
 }
 
 /// Convenience: the type list of a plan's output.

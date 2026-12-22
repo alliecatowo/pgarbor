@@ -764,9 +764,9 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
                 match s.range_table.iter().position(|entry| entry.alias == name) {
                     Some(idx) => {
                         let what = match s.range_table[idx].kind {
-                            RangeKind::Values { .. } => Some("VALUES"),
                             RangeKind::Cte { .. } => Some("a WITH query"),
                             RangeKind::Transition { .. } => Some("a named tuplestore"),
+                            RangeKind::Function { .. } => Some("a function"),
                             _ => None,
                         };
                         if let Some(what) = what {
@@ -781,6 +781,7 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
         }
         if let LockSite::Select(s) = &site {
             check_lockable_relations(&s.range_table, &of)?;
+            check_sub_selects_lockable(s, &of, clause, false)?;
         }
         out.push(LockingClause { strength, wait, of });
     }
@@ -806,6 +807,34 @@ fn check_lockable_relations(range_table: &[RangeEntry], of: &[u32]) -> Result<()
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("cannot lock rows in {what} \"{name}\""),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// `FOR UPDATE` and `FOR SHARE` lock the rows of the sub-selects named by `of` (empty: all) too, so what does not go
+/// together with a locking clause must not be in them either (PG `transformLockingClause`). A view may contain it as
+/// long as no table is next to it (`markQueryForLocking`); `in_view` says that `s` is the query of one.
+fn check_sub_selects_lockable(s: &BoundSelect, of: &[u32], clause: &str, in_view: bool) -> Result<()> {
+    for (i, entry) in s.range_table.iter().enumerate() {
+        let RangeKind::Subquery { query } = &entry.kind else { continue };
+        if entry.access.rls_wrapper || !of.is_empty() && !of.contains(&(i as u32 + 1)) {
+            continue;
+        }
+        let in_view = in_view || entry.access.view.is_some();
+        match &query.body {
+            QueryBody::Select(sub) => {
+                let locks_rows = |e: &RangeEntry| matches!(e.kind, RangeKind::Relation { .. } | RangeKind::Subquery { .. });
+                if !in_view || sub.range_table.iter().any(locks_rows) {
+                    check_select_lockable(sub, clause)?;
+                }
+                check_lockable_relations(&sub.range_table, &[])?;
+                check_sub_selects_lockable(sub, &[], clause, in_view)?;
+            }
+            QueryBody::SetOp(_) if !in_view => {
+                return Err(diag::locking_not_allowed(clause, "UNION/INTERSECT/EXCEPT", None));
+            }
+            QueryBody::SetOp(_) | QueryBody::Values(_) => {}
         }
     }
     Ok(())

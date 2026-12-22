@@ -125,8 +125,11 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
         if !matches!(node.kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Limit(_) | NodeKind::Sort(_)) {
             self.rewinds = false;
         }
-        let op = build_node(self, node)?;
+        let mut op = build_node(self, node)?;
         self.rewinds = false;
+        if !node.starts.is_empty() {
+            op = node_cte::start_with(op, &node.starts);
+        }
         Ok(match &self.stats {
             Some(s) => Box::new(Instrumented::new(op, idx, Rc::clone(s))),
             None => op,
@@ -201,6 +204,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     }
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
+        if v.locked {
+            crate::perm::require_row_locks(&cx.se, v.view, v.check_as)?;
+        }
     }
     let (root, mut rt, locks_rows) = {
         let mut b = BuildCtx::new(plan, cx);
@@ -217,6 +223,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
                 out: def.plan.out.clone(),
                 op: Some(op),
                 cache: None,
+                reads: def.reads.iter().map(|id| (*id, 0)).collect(),
             });
         }
         for def in &plan.ctes {

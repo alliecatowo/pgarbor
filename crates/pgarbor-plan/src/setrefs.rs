@@ -645,6 +645,13 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
     }
 }
 
+/// The expressions of `node` itself.
+pub(crate) fn node_exprs(node: &PlanNode) -> Vec<&BoundExpr> {
+    let mut exprs = Vec::new();
+    collect_exprs(&node.kind, &mut exprs);
+    exprs
+}
+
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
@@ -976,16 +983,18 @@ fn elide_identity_project(node: &mut PlanNode) {
     }
     let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new());
     let old = std::mem::replace(node, placeholder);
-    let PlanNode { kind, out, est, props, vars, ordering, level } = old;
+    let PlanNode { kind, out, est, props, vars, ordering, level, mut starts } = old;
     match kind {
         NodeKind::Project(p) => {
             let ProjectNode { mut input, .. } = *p;
             input.out = out;
             input.est = est;
+            starts.append(&mut input.starts);
+            input.starts = starts;
             *node = input;
         }
         other => {
-            *node = PlanNode { kind: other, out, est, props, vars, ordering, level };
+            *node = PlanNode { kind: other, out, est, props, vars, ordering, level, starts };
         }
     }
 }
@@ -998,9 +1007,7 @@ fn verify_tree(node: &PlanNode) -> Result<()> {
     if !node.vars.is_empty() || !node.ordering.is_empty() {
         return Err(PgError::internal("planner scratch fields left in executable plan node"));
     }
-    let mut exprs: Vec<&BoundExpr> = Vec::new();
-    collect_exprs(&node.kind, &mut exprs);
-    for e in exprs {
+    for e in node_exprs(node).into_iter().chain(node.starts.iter().flat_map(|s| &s.args)) {
         verify_expr(e)?;
     }
     for child in node.children() {
@@ -1332,6 +1339,7 @@ mod tests {
             n_params: 1,
             is_initplan: false,
             volatility: Volatility::Volatile,
+            reads: Vec::new(),
         });
         finalize(&mut plan).expect("finalize");
         let NodeKind::Filter(f) = &plan.root.kind else {

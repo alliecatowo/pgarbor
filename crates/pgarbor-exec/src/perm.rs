@@ -107,7 +107,7 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
-            // No grant names a system column.
+            // No grant names a system column: the privilege has to be on the table.
             if attnum < 0 {
                 return Err(permission_denied_for(relation_word(r.kind), &r.name));
             }
@@ -140,6 +140,11 @@ pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<(
 /// `SELECT` on `rel` for the referenced `columns` (empty: the table or any one column).
 pub(crate) fn require_select(se: &SessionEnv, rel: Oid, columns: &[i16], check_as: Option<Oid>) -> Result<()> {
     require_columns(se, rel, acl_mode::SELECT, columns, check_as)
+}
+
+/// `UPDATE` on a table whose rows a query locks, or on any one of its columns.
+pub(crate) fn require_row_locks(se: &SessionEnv, rel: Oid, check_as: Option<Oid>) -> Result<()> {
+    require_columns(se, rel, acl_mode::UPDATE, &[], check_as)
 }
 
 /// A privilege a statement recorded while it was bound.

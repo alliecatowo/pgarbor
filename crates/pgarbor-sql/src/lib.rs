@@ -30,7 +30,7 @@ pub mod fk_set_opts;
 pub mod identity_opts;
 mod legacy_strings;
 pub mod ir;
-mod locking;
+pub mod locking;
 mod nesting;
 pub mod names;
 mod operator_cuts;
