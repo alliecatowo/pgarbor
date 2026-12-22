@@ -13,10 +13,6 @@ on:
     types: [created]
 
 permissions: {}
-concurrency:
-  group: approvabot-owner-${{ github.event.workflow_run.pull_requests[0].number || github.event.pull_request.number || github.event.issue.number || inputs.pr }}
-  cancel-in-progress: false
-
 jobs:
   review:
     if: >-
@@ -36,6 +32,9 @@ jobs:
         github.event.workflow_run.pull_requests[0].base.sha == github.sha &&
         github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
         !github.event.workflow_run.pull_requests[1]))
+    concurrency:
+      group: approvabot-${{ github.event_name == 'workflow_dispatch' && 'preview' || 'publish' }}-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     permissions:
@@ -48,7 +47,7 @@ jobs:
           # The installed App owns counted reviews. Dispatch tests the same order without publishing.
           dry-run: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
           providers: ${{ vars.APPROVABOT_ORDER || 'claude:wif,codex:wif' }}
-          pr: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
+          pr: ${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
         env:
           CLAUDE_AUTH: wif
           ANTHROPIC_AUDIENCE: https://api.anthropic.com
