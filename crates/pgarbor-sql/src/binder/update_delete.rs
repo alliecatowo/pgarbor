@@ -364,6 +364,8 @@ pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt
     if !has_indirection {
         return match target.live_columns().find(|c| c.name == col) {
             Some(c) => Ok(SetCol::from_target(c)),
+            // A system column is a real attribute of the relation, so PG reports it as unassignable
+            // (`transformAssignedExpr`) rather than as a missing column.
             None if pgarbor_catalog::ddl::common::is_system_column_name(&col) => Err(diag::with_position(
                 PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot assign to system column \"{col}\"")),
                 pos,

@@ -465,6 +465,13 @@ fn check_polymorphic_result(ret: Oid, in_types: &[Oid]) -> Result<()> {
     }
 }
 
+/// PG `format_procedure` as the CREATE OR REPLACE hint prints it: argument types joined by `,`
+/// with no space (`add2(integer,integer)`), unlike the `, `-separated `signature_string` form.
+fn procedure_identity(env: &CatalogEnv, name: &str, in_types: &[Oid]) -> String {
+    let args: Vec<String> = in_types.iter().map(|t| pgarbor_types::names::display_name(env, *t)).collect();
+    format!("{name}({})", args.join(","))
+}
+
 /// PG `ProcedureCreate` checks for `CREATE OR REPLACE` of an existing routine with the same identity.
 fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()> {
     let name = &new.name;
@@ -478,7 +485,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if new.kind == FuncKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-    let hint = format!("Use DROP {drop_word} {} first.", pgarbor_catalog::ddl::function::format_signature(env, old.namespace, name, &new.in_arg_types(), false)?);
+    let hint = format!("Use DROP {drop_word} {} first.", procedure_identity(env, name, &new.in_arg_types()));
     let fail = |msg: String| Err(invalid_fn_def(msg).with_hint(hint.clone()));
     if old.ret != new.ret || old.retset != new.retset {
         return fail(if new.kind == FuncKind::Procedure {

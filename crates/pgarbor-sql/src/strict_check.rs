@@ -11,7 +11,7 @@
 //! * `ALTER SCHEMA name {RENAME TO | OWNER TO}`.
 //! `ColId` is an identifier, an unreserved keyword or a column-name keyword; reserved and
 //! type-or-function-name keywords (`kwlist.h`) must be quoted.
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 use crate::diag;
@@ -449,6 +449,7 @@ fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
 mod tests {
     use crate::parser::parse;
 
+    /// PG 18 `ProcessCopyOptions` and `transformCopyStmt` errors that sqlparser cannot report itself.
     /// PG error text and position for input that must be rejected.
     fn reject(sql: &str) -> (String, Option<u32>) {
         let e = parse(sql).expect_err(sql);
