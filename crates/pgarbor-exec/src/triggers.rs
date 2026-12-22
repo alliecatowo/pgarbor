@@ -207,6 +207,24 @@ pub(crate) fn before_row(
     Ok(Some(row))
 }
 
+/// Fire the INSTEAD OF INSERT triggers of a view, each receiving the row the previous one returned.
+/// `None`: a trigger returned NULL, so the row does not count.
+pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    let event = TriggerEvent::Insert;
+    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
+    for trigger in &triggers {
+        match run_trigger(cx, trigger, td, event, None, Some(&row), &[])? {
+            None => return Ok(None),
+            Some(values) => {
+                for (slot, value) in row.iter_mut().zip(values) {
+                    *slot = value;
+                }
+            }
+        }
+    }
+    Ok(Some(row))
+}
+
 /// Fire the BEFORE STATEMENT triggers of one event.
 pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
     let triggers = select(cx, relation, TriggerTiming::Before, false, event, updated);

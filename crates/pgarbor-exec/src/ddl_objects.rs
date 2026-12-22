@@ -395,9 +395,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
         TriggerCommand::Create(spec) => {
             let t = &spec.trigger;
             // Accepted by the catalog, but the executor cannot fire these yet.
-            if t.timing == TriggerTiming::InsteadOf {
-                return Err(unsupported_trigger("INSTEAD OF triggers"));
-            }
             if t.old_table.is_some() || t.new_table.is_some() {
                 return Err(unsupported_trigger("trigger transition tables"));
             }
@@ -408,7 +405,7 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
                     // They must see the pre-statement snapshot and may not write, which plpgsql does
                     // not enforce yet.
                     if f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile
-                        && !(t.row && t.timing == TriggerTiming::Before)
+                        && !(t.row && t.timing != TriggerTiming::After)
                     {
                         return Err(unsupported_trigger("non-volatile trigger functions"));
                     }

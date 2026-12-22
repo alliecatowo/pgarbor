@@ -651,6 +651,11 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
             MergeActionKind::DoNothing => {}
         }
     }
+    for level in &info.levels {
+        if kinds.iter().any(|k| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k)) {
+            return Err(super::rule_rewrite::unsupported_instead_of());
+        }
+    }
     // PG reports the first action kind whose view support is missing; DELETE needs no columns.
     for level in &info.levels {
         if let Some(d) = level.stmt_detail {
