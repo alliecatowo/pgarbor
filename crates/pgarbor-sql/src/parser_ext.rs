@@ -64,6 +64,13 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
             return true;
         }
     }
+    // CREATE [OR REPLACE] TRANSFORM FOR ...
+    if at(0, "CREATE") {
+        let i = if at(1, "OR") && at(2, "REPLACE") { 3 } else { 1 };
+        if at(i, "TRANSFORM") {
+            return true;
+        }
+    }
     if (at(0, "ALTER") || at(0, "DROP")) && (at(1, "LANGUAGE") || (at(1, "PROCEDURAL") && at(2, "LANGUAGE"))) {
         return true;
     }
@@ -128,6 +135,8 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         if !or_replace && !trusted && cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             parse_create_event_trigger(cx)?
+        } else if !trusted && at_word(cx, "TRANSFORM") {
+            parse_create_transform(cx, or_replace)?
         } else if trusted || at_word(cx, "PROCEDURAL") || at_word(cx, "LANGUAGE") {
             cx.word("PROCEDURAL");
             parse_create_language(cx, or_replace, trusted)?
@@ -1020,6 +1029,55 @@ fn parse_alter_opfamily(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     }
     let action = alter_act(cx, true, true, true)?;
     Ok(ExtStmt::AlterOpFamily { name, method, action })
+}
+
+/// `CREATE [OR REPLACE] TRANSFORM FOR type LANGUAGE lang ( element [, element] )` (gram.y
+/// `CreateTransformStmt`). The grammar accepts `FROM` then `TO`, or `TO` then `FROM`, and each side
+/// only once; a repeated side is a syntax error at its keyword.
+fn parse_create_transform(cx: &mut Cx<'_>, or_replace: bool) -> Result<ExtStmt> {
+    cx.expect_word("TRANSFORM")?;
+    cx.expect_word("FOR")?;
+    let for_type = cx.data_type()?;
+    cx.expect_word("LANGUAGE")?;
+    let language = cx.ident()?;
+    cx.expect_token(&Token::LParen)?;
+    let mut from_sql = None;
+    let mut to_sql = None;
+    loop {
+        let keyword = cx.peek();
+        let is_from = if cx.word("FROM") {
+            true
+        } else if cx.word("TO") {
+            false
+        } else {
+            return Err(cx.fail_at(&keyword));
+        };
+        let slot = if is_from { &mut from_sql } else { &mut to_sql };
+        if slot.is_some() {
+            return Err(cx.fail_at(&keyword));
+        }
+        cx.expect_word("SQL")?;
+        cx.expect_word("WITH")?;
+        cx.expect_word("FUNCTION")?;
+        let name = cx.object_name()?;
+        let args = if cx.token(&Token::LParen) {
+            if cx.token(&Token::RParen) {
+                Some(Vec::new())
+            } else {
+                let l = cx.comma_list(func_arg)?;
+                cx.expect_token(&Token::RParen)?;
+                Some(l)
+            }
+        } else {
+            None
+        };
+        *slot = Some(TransformFuncAst { name, args });
+        if !cx.token(&Token::Comma) {
+            break;
+        }
+    }
+    cx.expect_token(&Token::RParen)?;
+    Ok(ExtStmt::CreateTransform { or_replace, for_type, language, from_sql, to_sql })
 }
 
 fn parse_create_cast(cx: &mut Cx<'_>) -> Result<ExtStmt> {

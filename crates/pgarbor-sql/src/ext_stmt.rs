@@ -101,6 +101,13 @@ pub struct OpFamilyDropItem {
     pub pos: Option<u32>,
 }
 
+/// One side of CREATE TRANSFORM: `FROM|TO SQL WITH FUNCTION name [(argtypes)]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformFuncAst {
+    pub name: ObjectName,
+    pub args: Option<Vec<OperateFunctionArg>>,
+}
+
 /// CREATE CAST method.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CastMethodAst {
@@ -169,6 +176,16 @@ pub enum ExtStmt {
 
     CreateCast { source: DataType, target: DataType, method: CastMethodAst, context: u8 },
     DropCast { if_exists: bool, source: DataType, target: DataType, cascade: bool },
+
+    /// gram.y `CreateTransformStmt`: `FOR type LANGUAGE lang ( FROM SQL WITH FUNCTION .. [, TO SQL ..] )`
+    /// or the same elements with `TO` first. At least one side is present; each side at most once.
+    CreateTransform {
+        or_replace: bool,
+        for_type: DataType,
+        language: Ident,
+        from_sql: Option<TransformFuncAst>,
+        to_sql: Option<TransformFuncAst>,
+    },
 
     /// gram.y `CreatePLangStmt`. `handler` is `None` for the form without `HANDLER`.
     CreateLanguage {

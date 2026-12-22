@@ -435,6 +435,18 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             };
             Ok(ext(ExtDdl::CreateCast { source, target, func, inout, context: *context }))
         }
+        ExtStmt::CreateTransform { or_replace, for_type, language, from_sql, to_sql } => {
+            let for_type = tn(b, for_type)?;
+            let from_sql = match from_sql {
+                Some(f) => Some(func_ref(b, &f.name, &f.args)?),
+                None => None,
+            };
+            let to_sql = match to_sql {
+                Some(f) => Some(func_ref(b, &f.name, &f.args)?),
+                None => None,
+            };
+            Ok(ext(ExtDdl::CreateTransform { or_replace: *or_replace, for_type, language: b.ident(language), from_sql, to_sql }))
+        }
         ExtStmt::CreateEventTrigger { name, event, filters, function } => {
             let filters = filters.iter().map(|(v, vals)| (b.ident(v), vals.clone())).collect();
             Ok(ext(ExtDdl::CreateEventTrigger { name: b.ident(name), event: b.ident(event), filters, function: qname(b, function)? }))
