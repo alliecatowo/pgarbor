@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn to_reg_functions_take_numeric_oids_and_dash() -> Result<()> {
-        let env = TestEnv::new()?;
+        let (_kv, env) = testing::bootstrapped()?;
         assert_eq!(call_named(&env, "to_regclass", &[text("1259")])?, Datum::Oid(1259));
         assert_eq!(call_named(&env, "to_regclass", &[text("-")])?, Datum::Oid(0));
         assert_eq!(call_named(&env, "to_regclass", &[text("99999999999")])?, Datum::Null);
