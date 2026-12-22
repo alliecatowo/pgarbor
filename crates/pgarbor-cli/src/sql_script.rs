@@ -497,4 +497,22 @@ mod atomic_body_tests {
         assert_eq!(super::lex(sql).0.len(), 2);
         assert_eq!(super::lex("begin; select 1; end;").0.len(), 3);
     }
+
+    #[test]
+    fn atomic_routine_bodies_keep_their_semicolons() {
+        use super::{CliError, ScriptSplitter};
+        let split_script = |text: &str| {
+            let mut splitter = ScriptSplitter::new();
+            let mut items = Vec::new();
+            for line in text.split_inclusive('\n') {
+                items.extend(splitter.push_line(line)?);
+            }
+            items.extend(splitter.finish()?);
+            Ok::<_, CliError>(items)
+        };
+        let items = split_script("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n SELECT CASE WHEN true THEN 1 END;\n SELECT 2;\nEND;\nBEGIN; SELECT 3; END;").expect("script");
+        assert_eq!(items.len(), 4);
+        assert!(items[0].text.ends_with("SELECT 2;\nEND"), "{}", items[0].text);
+        assert_eq!(items[1].text, "BEGIN");
+    }
 }

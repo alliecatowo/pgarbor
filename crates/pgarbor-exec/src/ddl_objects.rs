@@ -280,6 +280,9 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         made = ddl.create_function(&function, f.or_replace)?;
         Ok(made)
     })?;
+    if f.or_replace {
+        cx.se.services.forget_plpgsql_analyses(made);
+    }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
     }

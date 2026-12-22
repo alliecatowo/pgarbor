@@ -58,9 +58,29 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
     if merge.target.kind == RelKind::View {
         // Checked here because the rewrite below retargets the statement at the base table.
         super::rule_rewrite::reject_merge(b, merge.target.oid)?;
-        super::view_dml::rewrite_merge(b, &mut merge)?;
+        let kinds = change_kinds(m);
+        let oid = merge.target.oid;
+        match kinds.first() {
+            Some(kind) if super::rule_rewrite::triggers_handle_merge(b, oid, &kinds) => {
+                super::rule_rewrite::read_triggered_view(b, oid, *kind, &mut merge.range_table, merge.target_rt)?;
+            }
+            _ => super::view_dml::rewrite_merge(b, &mut merge)?,
+        }
     }
     Ok(BoundStatement::Merge(Box::new(merge)))
+}
+
+/// The kinds of change the WHEN clauses make.
+fn change_kinds(m: &Merge) -> Vec<DmlKind> {
+    m.clauses
+        .iter()
+        .filter_map(|c| match &c.action {
+            MergeAction::Insert(_) => Some(DmlKind::Insert),
+            MergeAction::Update(_) => Some(DmlKind::Update),
+            MergeAction::Delete { .. } => Some(DmlKind::Delete),
+            MergeAction::DoNothing { .. } => None,
+        })
+        .collect()
 }
 
 /// PG grammar and `transformMergeStmt` sanity checks on the WHEN list.
@@ -142,9 +162,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     let wants_delete = has(|a| matches!(a, MergeAction::Delete { .. }));
     let wants_nothing = has(|a| matches!(a, MergeAction::DoNothing { .. }));
 
-    b.merge_target = true;
+    b.merge_kinds = Some(change_kinds(m));
     let opened = open_target_table(b, name, alias, DmlKind::Update, true);
-    b.merge_target = false;
+    b.merge_kinds = None;
     let (target, target_rt) = opened?;
     {
         let entry = entry_mut(b, target_rt)?;

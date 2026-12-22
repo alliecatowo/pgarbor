@@ -322,8 +322,8 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit } => {
             ddl_alter::bind_alter_table_inherit(b, *if_exists, name, parent, *inherit)
         }
-        ExtraStatement::DetachPartition { if_exists, name, partition } => {
-            ddl_alter::bind_detach_partition(b, *if_exists, name, partition)
+        ExtraStatement::DetachPartition { if_exists, name, partition, mode } => {
+            ddl_alter::bind_detach_partition(b, *if_exists, name, partition, *mode)
         }
         ExtraStatement::AlterTypeOwner { name, role } => ddl_alter_other::bind_alter_type_owner(b, name, role),
         ExtraStatement::AlterViewOwner { if_exists, name, role } => {

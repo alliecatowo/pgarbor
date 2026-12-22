@@ -79,6 +79,29 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         }
     }
+    // gram.y: every parenthesized list after WITH (`reloptions`, `definition`, COPY options) has at
+    // least one item.
+    for i in 0..sig.len().saturating_sub(2) {
+        if word(i) == "WITH" && matches!(sig[i + 1].token, Token::LParen) && matches!(sig[i + 2].token, Token::RParen) {
+            return Err(at_token(sig[i + 2], src));
+        }
+    }
+    // gram.y `relation_expr`: `ONLY` takes a relation name, never a function call.
+    for i in 0..sig.len() {
+        if !matches!(word(i).as_str(), "FROM" | "JOIN") || word(i + 1) != "ONLY" {
+            continue;
+        }
+        let mut k = i + 2;
+        while matches!(sig.get(k).map(|t| &t.token), Some(Token::Word(_))) {
+            if !matches!(sig.get(k + 1).map(|t| &t.token), Some(Token::Period)) {
+                if let Some(paren) = sig.get(k + 1).filter(|t| matches!(t.token, Token::LParen)) {
+                    return Err(at_token(paren, src));
+                }
+                break;
+            }
+            k += 2;
+        }
+    }
     // gram.y `into_clause` / `insert_target`: the relation name after `INTO [TEMP] [TABLE]` is a
     // qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
     for i in 0..sig.len() {

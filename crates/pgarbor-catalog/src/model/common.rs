@@ -99,6 +99,8 @@ pub enum ObjClass {
     UserMapping,
     /// pg_parameter_acl (amendment pgarbor-catalog-parameter-acl).
     ParameterAcl,
+    /// pg_default_acl (amendment pgarbor-catalog-default-acl-address).
+    DefaultAcl,
 }
 
 impl ObjClass {
@@ -138,6 +140,7 @@ impl ObjClass {
             ObjClass::ForeignServer => PG_FOREIGN_SERVER,
             ObjClass::UserMapping => PG_USER_MAPPING,
             ObjClass::ParameterAcl => PG_PARAMETER_ACL,
+            ObjClass::DefaultAcl => crate::builtin::relid::PG_DEFAULT_ACL,
         }
     }
 
@@ -177,6 +180,7 @@ impl ObjClass {
             PG_FOREIGN_SERVER => ObjClass::ForeignServer,
             PG_USER_MAPPING => ObjClass::UserMapping,
             PG_PARAMETER_ACL => ObjClass::ParameterAcl,
+            crate::builtin::relid::PG_DEFAULT_ACL => ObjClass::DefaultAcl,
             _ => return None,
         })
     }

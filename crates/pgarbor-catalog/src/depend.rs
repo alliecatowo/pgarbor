@@ -254,6 +254,12 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::UserMapping(m) if m.user == 0 => continue,
             ExtObject::UserMapping(m) => (ObjClass::UserMapping, m.oid, m.user, None),
             ExtObject::DroppedBuiltin(_) => continue,
+            // Still the bootstrap superuser's unless ALTER OWNER changed it.
+            ExtObject::BuiltinNamed(b) if b.owner == crate::builtin::BOOTSTRAP_SUPERUSER => continue,
+            ExtObject::BuiltinNamed(b) => {
+                let class = if b.family { ObjClass::OpFamily } else { ObjClass::OpClass };
+                (class, b.oid, b.owner, None)
+            }
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
             | ExtObject::RoleSetting(_) => continue,
@@ -727,7 +733,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, proc(t.func), DepType::Normal);
         }
         // A built-in routine depends on nothing that can be dropped.
-        ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) => {}
+        ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) | ExtObject::BuiltinNamed(_) => {}
         // Removed with the relation (`CatalogTxn::remove`).
         ExtObject::TypeAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
@@ -865,6 +871,7 @@ mod derive_tests {
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.into(),
             namespace: NS,

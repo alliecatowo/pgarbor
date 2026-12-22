@@ -840,7 +840,12 @@ impl Interp {
 
     /// `print_strict_params`: the DETAIL of a failed INTO (STRICT, or DML returning too many rows), listing parameter values.
     fn strict_params_detail(&self, cx: &ExecContext, params: &[(String, TypeId, Datum)]) -> Result<Option<String>> {
-        if self.options.print_strict_params != Some(true) || params.is_empty() {
+        // The function's `#print_strict_params` option wins over the setting.
+        let print = self.options.print_strict_params.unwrap_or_else(|| {
+            let setting = cx.se.guc.get("plpgsql.print_strict_params");
+            setting.is_some_and(|v| matches!(pgarbor_types::scalar::bool::parse_bool(&v), Ok(Some(true))))
+        });
+        if !print || params.is_empty() {
             return Ok(None);
         }
         let mut parts = Vec::with_capacity(params.len());

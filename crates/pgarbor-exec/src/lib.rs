@@ -34,6 +34,7 @@ mod triggers;
 mod tsvector_trigger;
 pub mod build;
 mod heap_space;
+mod catalog_update;
 pub mod constraints;
 pub mod context;
 pub mod copy;

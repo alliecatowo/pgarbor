@@ -140,11 +140,11 @@ use pgarbor_types::text::format::quote_identifier;
 
 use pgarbor_types::{TypeEnv, TypeId};
 
-use super::expr::{deparse_expr, sort_key};
+use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{XmlOp,
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
@@ -451,6 +451,64 @@ pub(super) fn layout() -> Option<i32> {
     INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
 }
 
+/// The line break of `appendContextKeyword`: a new line indented for `level`.
+fn break_line(out: &mut String, level: i32, plus: i32) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\n');
+    let amount = if level < PRETTYINDENT_LIMIT {
+        level.max(0) + plus
+    } else {
+        let wrapped = PRETTYINDENT_LIMIT + (level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
+        wrapped % PRETTYINDENT_LIMIT + plus
+    };
+    for _ in 0..amount.max(0) {
+        out.push(' ');
+    }
+}
+
+/// `CASE` in pretty output: each of its keywords starts a line, and what stands between them is
+/// indented one step further. In single-line output it appends the keywords verbatim.
+pub(super) struct CaseLayout {
+    level: Option<i32>,
+    _pop: Option<InlinePop>,
+}
+
+impl CaseLayout {
+    pub(super) fn open(out: &mut String) -> CaseLayout {
+        let frame = INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).cloned());
+        let Some(mut frame) = frame else {
+            out.push_str("CASE");
+            return CaseLayout { level: None, _pop: None };
+        };
+        let level = frame.level;
+        break_line(out, level, 0);
+        out.push_str("CASE");
+        frame.level += PRETTYINDENT_VAR;
+        INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
+        CaseLayout { level: Some(level), _pop: Some(InlinePop) }
+    }
+
+    /// `WHEN` or `ELSE`.
+    pub(super) fn branch(&self, out: &mut String, word: &str) {
+        match self.level {
+            Some(level) => break_line(out, level + PRETTYINDENT_VAR, 0),
+            None => out.push(' '),
+        }
+        out.push_str(word);
+        out.push(' ');
+    }
+
+    pub(super) fn end(self, out: &mut String) {
+        match self.level {
+            Some(level) => break_line(out, level, 0),
+            None => out.push(' '),
+        }
+        out.push_str("END");
+    }
+}
+
 /// Pretty-printer state for one deparse (PG `deparse_context` + the `StringInfo` buffer).
 struct Printer<'e> {
     env: &'e pgarbor_catalog::CatalogEnv,
@@ -501,18 +559,7 @@ impl<'e> Printer<'e> {
             return;
         }
         self.level += before;
-        self.strip_trailing_spaces();
-        self.buf.push('\n');
-        let amount = if self.level < PRETTYINDENT_LIMIT {
-            self.level.max(0) + plus
-        } else {
-            let wrapped =
-                PRETTYINDENT_LIMIT + (self.level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
-            wrapped % PRETTYINDENT_LIMIT + plus
-        };
-        for _ in 0..amount.max(0) {
-            self.buf.push(' ');
-        }
+        break_line(&mut self.buf, self.level, plus);
         self.buf.push_str(s);
         self.level += after;
         if self.level < 0 {
@@ -543,52 +590,6 @@ impl<'e> Printer<'e> {
             opts: self.opts,
         };
         f(&ctx)
-    }
-
-    /// `CASE` in a target list (PG `get_rule_expr`, `T_CaseExpr`, pretty mode): one keyword per line.
-    /// Rendered here because the expression deparser has no indent level.
-    fn case_text(&mut self, c: &CaseExpr, ty: TypeId, scope: &ScopeNamer<'_>) -> Result<String> {
-        let saved_buf = std::mem::take(&mut self.buf);
-        let saved_level = self.level;
-        let result = self.case_body(c, ty, scope);
-        let text = std::mem::replace(&mut self.buf, saved_buf);
-        self.level = saved_level;
-        result.map(|()| text)
-    }
-
-    fn case_body(&mut self, c: &CaseExpr, ty: TypeId, scope: &ScopeNamer<'_>) -> Result<()> {
-        self.keyword("CASE", 0, PRETTYINDENT_VAR, 0);
-        if let Some(arg) = &c.arg {
-            self.buf.push(' ');
-            let t = self.expr(scope, arg)?;
-            self.buf.push_str(&t);
-        }
-        for arm in &c.arms {
-            // Simple form: the condition is `CaseTestValue = value`; only the value is printed.
-            let cond_text = match &arm.cond.kind {
-                ExprKind::Op(o)
-                    if c.arg.is_some()
-                        && o.args.len() == 2
-                        && matches!(o.args[0].kind, ExprKind::CaseTestValue) =>
-                {
-                    self.expr(scope, &o.args[1])?
-                }
-                _ => self.expr(scope, &arm.cond)?,
-            };
-            self.keyword("WHEN ", 0, 0, 0);
-            self.buf.push_str(&cond_text);
-            self.buf.push_str(" THEN ");
-            let r = self.expr(scope, &arm.result)?;
-            self.buf.push_str(&r);
-        }
-        self.keyword("ELSE ", 0, 0, 0);
-        let default_text = match &c.default {
-            Some(d) => self.expr(scope, d)?,
-            None => self.expr(scope, &BoundExpr::null(ty))?,
-        };
-        self.buf.push_str(&default_text);
-        self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
-        Ok(())
     }
 
     fn push_alias(&mut self, refname: &str) -> Result<()> {
@@ -773,19 +774,30 @@ impl<'e> Printer<'e> {
             self.buf.push_str(sep);
             let qname = quote_identifier(&cte.name)?;
             self.buf.push_str(&qname);
-            let needs_list = match &cte.body {
-                CteBody::Query(bq) => {
+            let written = match (&cte.body, &cte.search_cycle) {
+                (CteBody::Query(bq), Some(spec)) => Some(without_search_cycle(bq, spec)?),
+                _ => None,
+            };
+            let body = match (&written, &cte.body) {
+                (Some(w), _) => Some(&w.query),
+                (None, CteBody::Query(bq)) => Some(bq.as_ref()),
+                _ => None,
+            };
+            let needs_list = match body {
+                Some(bq) => {
                     // The binder renames `bq.output` with the alias list, so compare against the
                     // names the body itself produces.
                     let natural = natural_output_names(bq);
-                    !cte.columns.is_empty()
-                        && (cte.columns.len() != natural.len()
-                            || cte.columns.iter().zip(natural.iter()).any(|(a, b)| a.name != *b))
+                    let own = &cte.columns[..cte.columns.len().min(natural.len())];
+                    !own.is_empty()
+                        && (own.len() != natural.len() || own.iter().zip(natural.iter()).any(|(a, b)| a.name != *b))
                 }
-                CteBody::Modify(_) => false,
+                None => false,
             };
             if needs_list {
-                let names: Vec<String> = cte.columns.iter().map(|c| c.name.clone()).collect();
+                let added = written.as_ref().map_or(0, |w| w.added);
+                let own = cte.columns.len().saturating_sub(added);
+                let names: Vec<String> = cte.columns.iter().take(own).map(|c| c.name.clone()).collect();
                 self.push_col_list(&names)?;
             }
             self.buf.push_str(" AS ");
@@ -798,14 +810,18 @@ impl<'e> Printer<'e> {
             if self.pretty {
                 self.keyword("", 0, 0, 0);
             }
-            match &cte.body {
-                CteBody::Query(bq) => self.query_def(bq, outer, enc, true, None, true)?,
-                CteBody::Modify(stmt) => self.statement(stmt, outer, enc)?,
+            match (body, &cte.body) {
+                (Some(bq), _) => self.query_def(bq, outer, enc, true, None, true)?,
+                (None, CteBody::Modify(stmt)) => self.statement(stmt, outer, enc)?,
+                (None, CteBody::Query(_)) => {}
             }
             if self.pretty {
                 self.keyword("", 0, 0, 0);
             }
             self.buf.push(')');
+            if let (Some(w), Some(spec)) = (&written, &cte.search_cycle) {
+                self.search_cycle_clauses(spec, w, outer)?;
+            }
             sep = ", ";
         }
         if self.pretty {
@@ -813,6 +829,46 @@ impl<'e> Printer<'e> {
             self.keyword("", 0, 0, 0);
         } else {
             self.buf.push(' ');
+        }
+        Ok(())
+    }
+
+    /// The `SEARCH` and `CYCLE` clauses after a WITH item's body.
+    fn search_cycle_clauses(
+        &mut self,
+        spec: &SearchCycle,
+        written: &WrittenCte,
+        outer: Option<&dyn ColumnNamer>,
+    ) -> Result<()> {
+        let list = |names: &[String]| -> Result<String> {
+            Ok(names.iter().map(|n| quote_identifier(n)).collect::<Result<Vec<_>>>()?.join(", "))
+        };
+        if let Some(s) = &spec.search {
+            let order = if s.breadth { "BREADTH" } else { "DEPTH" };
+            self.buf.push_str(&format!(
+                " SEARCH {order} FIRST BY {} SET {}",
+                list(&s.columns)?,
+                quote_identifier(&s.sequence)?
+            ));
+        }
+        if let Some(c) = &spec.cycle {
+            self.buf.push_str(&format!(" CYCLE {} SET {}", list(&c.columns)?, quote_identifier(&c.mark)?));
+            if let Some((to, default)) = &written.mark_values {
+                let booleans = matches!(to.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true)))
+                    && matches!(default.kind, ExprKind::Const(pgarbor_types::Datum::Bool(false)));
+                if !booleans {
+                    let namer = RangeColumns::default();
+                    let ctx = DeparseCtx {
+                        env: self.env,
+                        catalog: self.env,
+                        namer: outer.unwrap_or(&namer),
+                        opts: self.opts,
+                    };
+                    let (to, default) = (deparse_expr(&ctx, to)?, deparse_expr(&ctx, default)?);
+                    self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));
+                }
+            }
+            self.buf.push_str(&format!(" USING {}", quote_identifier(&c.path)?));
         }
         Ok(())
     }
@@ -892,6 +948,18 @@ impl<'e> Printer<'e> {
     }
 
     /// Target-list entry text and its unqualified attribute name (PG `get_target_list` helper).
+    /// PG `get_variable` with `istoplevel`: a whole row standing alone in a target or VALUES list
+    /// prints as `alias.*::rowtype`, so that reading it back does not expand it into columns.
+    fn toplevel_expr(&mut self, scope: &ScopeNamer<'_>, e: &BoundExpr) -> Result<String> {
+        let mut text = self.expr(scope, e)?;
+        if matches!(&e.kind, ExprKind::Column(c) if c.attnum == 0) {
+            let ty = self.with_ctx(scope, |ctx| type_display_name(ctx, e.ty))?;
+            text.push_str("::");
+            text.push_str(&ty);
+        }
+        Ok(text)
+    }
+
     fn target_text(
         &mut self,
         scope: &ScopeNamer<'_>,
@@ -899,6 +967,10 @@ impl<'e> Printer<'e> {
         col_names_visible: bool,
     ) -> Result<(String, Option<String>)> {
         if let ExprKind::Column(c) = &e.kind {
+            if c.attnum == 0 {
+                // A whole row has no column name of its own.
+                return Ok((self.toplevel_expr(scope, e)?, None));
+            }
             if let Some(text) = scope.column(c) {
                 return Ok((text, scope.attname(c)));
             }
@@ -908,10 +980,6 @@ impl<'e> Printer<'e> {
         } else {
             Some("?column?".to_string())
         };
-        if let (true, ExprKind::Case(c)) = (self.pretty, &e.kind) {
-            let text = self.case_text(c, e.ty, scope)?;
-            return Ok((text, non_var_attname));
-        }
         let text = self.expr(scope, e)?;
         Ok((text, non_var_attname))
     }
@@ -1297,7 +1365,7 @@ impl<'e> Printer<'e> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                let t = self.expr(scope, cell)?;
+                let t = self.toplevel_expr(scope, cell)?;
                 self.buf.push_str(&t);
             }
             self.buf.push(')');
@@ -1943,6 +2011,66 @@ fn collect_query_parts<'q>(
     Ok(())
 }
 
+/// A recursive WITH item as written, recovered from its `SEARCH` / `CYCLE` rewrite.
+struct WrittenCte {
+    query: BoundQuery,
+    /// Columns the clauses added after the item's own.
+    added: usize,
+    /// The `TO` and `DEFAULT` values of the cycle mark.
+    mark_values: Option<(BoundExpr, BoundExpr)>,
+}
+
+/// Undoes `binder::cte_search::Clauses::rewrite`: each term is the sub-query of its wrapper, and the
+/// recursive one loses the passed-out previous values and the cycle condition.
+fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCte> {
+    fn shape() -> PgError {
+        PgError::internal("unexpected shape of a SEARCH or CYCLE query")
+    }
+    fn term(wrapper: &BoundQuery) -> Result<&BoundQuery> {
+        let QueryBody::Select(sel) = &wrapper.body else { return Err(shape()) };
+        match sel.range_table.first().map(|r| &r.kind) {
+            Some(RangeKind::Subquery { query }) => Ok(query),
+            _ => Err(shape()),
+        }
+    }
+    let mut query = bq.clone();
+    let QueryBody::SetOp(set) = &mut query.body else { return Err(shape()) };
+    let added = usize::from(spec.search.is_some()) + 2 * usize::from(spec.cycle.is_some());
+    let mut mark_values = None;
+    if spec.cycle.is_some() {
+        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`.
+        let QueryBody::Select(sel) = &set.right.body else { return Err(shape()) };
+        let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
+        let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
+        let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
+        mark_values = Some((arm.result.clone(), (**default).clone()));
+    }
+    let left = term(&set.left)?.clone();
+    let mut right = term(&set.right)?.clone();
+    let QueryBody::Select(sel) = &mut right.body else { return Err(shape()) };
+    let own = sel.target_list.len().checked_sub(added).ok_or_else(shape)?;
+    sel.target_list.truncate(own);
+    right.output.truncate(own);
+    if spec.cycle.is_some() {
+        sel.where_ = match sel.where_.take() {
+            Some(mut cond) if matches!(&cond.kind, ExprKind::Bool(b) if b.op == crate::ir::BoolOp::And) => {
+                let ExprKind::Bool(and) = &mut cond.kind else { return Err(shape()) };
+                and.args.pop();
+                if and.args.len() > 1 {
+                    Some(cond)
+                } else {
+                    and.args.pop()
+                }
+            }
+            _ => None,
+        };
+    }
+    set.left = Box::new(left);
+    set.right = Box::new(right);
+    query.output.truncate(query.output.len().saturating_sub(added));
+    Ok(WrittenCte { query, added, mark_values })
+}
+
 fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
     match &cte.body {
         CteBody::Query(bq) => collect_query(bq, stack, d),
@@ -2466,6 +2594,7 @@ mod tests {
                 origin: None,
             }],
             body: CteBody::Query(Box::new(cte_query)),
+            search_cycle: None,
             recursive: false,
             materialized: None,
             ref_count: 1,

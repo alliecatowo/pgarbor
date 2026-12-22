@@ -1562,10 +1562,23 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         let idx_oids: Vec<Oid> = snap.indexes_of(table).iter().map(|i| i.oid).collect();
+        // Sequences owned by a column (identity, serial, OWNED BY) follow their table.
+        let seq_oids: Vec<Oid> = rel
+            .columns
+            .iter()
+            .flat_map(|c| snap.sequences_owned_by(table, c.attnum))
+            .map(|s| s.oid)
+            .collect();
         self.update_relation(table, |r| {
             r.persistence = persistence;
             Ok(())
         })?;
+        for oid in seq_oids {
+            self.update_sequence(oid, |s| {
+                s.persistence = persistence;
+                Ok(())
+            })?;
+        }
         for oid in idx_oids {
             self.update_index(oid, |i| {
                 i.persistence = persistence;

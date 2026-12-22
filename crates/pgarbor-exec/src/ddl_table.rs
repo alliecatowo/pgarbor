@@ -504,8 +504,12 @@ fn apply_command(
                 ddl.drop_inherit(table, *parent)?;
             }
         }
-        AlterTableCmd::DetachPartition { partition } => {
-            ddl.detach_partition(table, *partition)?;
+        AlterTableCmd::DetachPartition { partition, mode } => {
+            match mode {
+                pgarbor_sql::ir::DetachMode::Plain => ddl.detach_partition(table, *partition)?,
+                pgarbor_sql::ir::DetachMode::Concurrently => ddl.detach_partition_concurrently(table, *partition)?,
+                pgarbor_sql::ir::DetachMode::Finalize => ddl.finalize_detach_partition(table, *partition)?,
+            }
         }
         AlterTableCmd::OnTypedTable { table, cmd } => apply_command(ddl, *table, cmd, only, rewrites)?,
         AlterTableCmd::ClusterOn { index } => {

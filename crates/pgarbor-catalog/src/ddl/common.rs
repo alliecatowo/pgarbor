@@ -178,6 +178,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
         ObjClass::ParameterAcl => "parameter ACL",
+        ObjClass::DefaultAcl => "default acl",
     }
 }
 

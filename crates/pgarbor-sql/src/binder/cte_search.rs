@@ -12,6 +12,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use super::context::Binder;
+use crate::ir::{CycleClause, SearchClause, SearchCycle};
 use crate::parser::CTE_SEARCH_CYCLE_MARKER;
 
 struct Search {
@@ -105,6 +106,22 @@ pub(super) fn is_placeholder(cte: &Cte) -> bool {
 }
 
 impl Clauses {
+    /// What the deparser needs to print the clauses again.
+    pub(super) fn bound(&self) -> SearchCycle {
+        SearchCycle {
+            search: self.search.as_ref().map(|s| SearchClause {
+                breadth: s.breadth,
+                columns: s.columns.clone(),
+                sequence: s.sequence.clone(),
+            }),
+            cycle: self.cycle.as_ref().map(|c| CycleClause {
+                columns: c.columns.clone(),
+                mark: c.mark.clone(),
+                path: c.path.clone(),
+            }),
+        }
+    }
+
     /// The clauses `parser::mark_cte_search_cycle` recorded on the item.
     pub(super) fn of(cte: &Cte) -> Result<Option<Clauses>> {
         let Some(marked) = cte.from.as_ref().and_then(|f| f.value.strip_prefix(CTE_SEARCH_CYCLE_MARKER)) else {
@@ -211,7 +228,6 @@ impl Clauses {
             return Err(unsupported_side("right"));
         };
         let mut select = select.clone();
-
         // The alias the recursive term knows the item by.
         let mut alias = None;
         for twj in &select.from {
@@ -234,17 +250,30 @@ impl Clauses {
             );
             return Err(error(SqlState::FEATURE_NOT_SUPPORTED, m, position));
         };
-        // A wildcard over the self reference would also expand the added columns.
-        let expands_self = select.projection.iter().any(|item| match item {
-            SelectItem::Wildcard(_) => true,
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
-                n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias)
+        // A wildcard over the self reference would also expand the added columns, so it is expanded
+        // to the item's own columns first.
+        let self_columns = || -> Result<Vec<SelectItem>> {
+            let list = columns.iter().map(|c| format!("{}.{}", quote(&alias), quote(c))).collect::<Vec<_>>();
+            let mut q = parse_query(&format!("SELECT {}", list.join(", ")))?;
+            Ok(std::mem::take(&mut select_of(&mut q)?.projection))
+        };
+        let single_self = select.from.len() == 1 && select.from.iter().all(|t| t.joins.is_empty());
+        let mut projection = Vec::with_capacity(select.projection.len());
+        for item in std::mem::take(&mut select.projection) {
+            match &item {
+                SelectItem::Wildcard(_) if single_self => projection.extend(self_columns()?),
+                SelectItem::Wildcard(_) => {
+                    return Err(PgError::unimplemented("SQL-01", "SELECT * over a join with SEARCH or CYCLE"));
+                }
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
+                    if n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
+                {
+                    projection.extend(self_columns()?)
+                }
+                _ => projection.push(item),
             }
-            _ => false,
-        });
-        if expands_self {
-            return Err(PgError::unimplemented("SQL-01", "SELECT * of the recursive reference with SEARCH or CYCLE"));
         }
+        select.projection = projection;
 
         let w = |c: &String| format!("\"*w*\".{}", quote(c));
         let row = |names: &[String]| format!("ROW({})", names.iter().map(w).collect::<Vec<_>>().join(", "));

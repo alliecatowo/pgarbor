@@ -104,17 +104,25 @@ pub struct BoundPart<T> {
 /// `levels_up = 0`.
 pub fn bind_qual(ctx: &BindContext, rel: &Relation, event: Option<RuleEvent>, text: &str) -> Result<BoundPart<BoundExpr>> {
     // The padding in front of the condition leaves room for the keyword without moving a position.
+    // A select list item ends at `old.*`, so a condition holding one is parsed as a parenthesised
+    // expression, where operators may follow it.
+    let (keyword, close) = if text.contains(".*") { ("SELECT (", "\n)") } else { ("SELECT ", "") };
     let mut sql = text.to_string();
-    let room = sql.char_indices().nth(7).map(|(i, _)| i).filter(|_| sql.chars().take(7).all(char::is_whitespace));
+    let width = keyword.len();
+    let room = sql.char_indices().nth(width).map(|(i, _)| i).filter(|_| sql.chars().take(width).all(char::is_whitespace));
     match room {
-        Some(end) => sql.replace_range(..end, "SELECT "),
-        None => sql = format!("SELECT {sql}"),
+        Some(end) => sql.replace_range(..end, keyword),
+        None => sql = format!("{keyword}{sql}"),
     }
+    sql.push_str(close);
     let raw = parser::parse_one(&sql)?;
     let expr = match raw.as_ast() {
         Some(Statement::Query(q)) => match q.body.as_ref() {
             SetExpr::Select(s) => match s.projection.as_slice() {
-                [SelectItem::UnnamedExpr(e)] if s.from.is_empty() && s.selection.is_none() => Some(e.clone()),
+                [SelectItem::UnnamedExpr(e)] if s.from.is_empty() && s.selection.is_none() => match e {
+                    sqlparser::ast::Expr::Nested(inner) if !close.is_empty() => Some(inner.as_ref().clone()),
+                    e => Some(e.clone()),
+                },
                 _ => None,
             },
             _ => None,

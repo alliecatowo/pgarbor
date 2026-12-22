@@ -26,6 +26,9 @@ fn ext(d: ExtDdl) -> BoundStatement {
 /// Folded `[schema.]name`.
 fn qname(b: &mut Binder, name: &ObjectName) -> Result<QName> {
     let q = b.qual(name)?;
+    if let Some(catalog) = q.catalog.as_ref().filter(|c| **c != b.ctx.session.database) {
+        return Err(crate::diag::cross_database(&format!("{catalog}.{}", q.display()), None));
+    }
     Ok(QName { schema: q.schema, name: q.name })
 }
 

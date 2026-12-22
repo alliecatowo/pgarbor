@@ -446,6 +446,7 @@ mod tests {
 
     fn query_cte(ref_count: u32, materialized: Option<bool>) -> BoundCte {
         BoundCte {
+            search_cycle: None,
             name: "c".to_string(),
             columns: Vec::<OutputColumn>::new(),
             body: CteBody::Query(Box::new(empty_query())),

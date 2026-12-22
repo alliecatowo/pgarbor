@@ -58,6 +58,9 @@ pub struct SessionRequest {
     /// `pg_stat_activity.client_addr` (None = local/embedded).
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
+    /// The address this session was reached on (None = embedded or Unix socket).
+    pub server_addr: Option<String>,
+    pub server_port: Option<i32>,
     /// Cancel secret length: 4 for protocol 3.0, up to 256 bytes for 3.2 (PG18 uses 32).
     pub cancel_key_len: usize,
     /// A session serving another session's statement, not a client connection: visible like any
@@ -76,6 +79,8 @@ impl SessionRequest {
             application_name: String::new(),
             client_addr: None,
             client_port: None,
+            server_addr: None,
+            server_port: None,
             cancel_key_len: 4,
             internal: false,
         }

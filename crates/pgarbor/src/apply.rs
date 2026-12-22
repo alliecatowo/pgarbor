@@ -231,7 +231,7 @@ impl Database {
         if listed != current {
             return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent relation set changed during branch apply"));
         }
-        let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
+        let theirs = diff_schemas(&base_catalog, &with_fork_role_names(&base_catalog, &parent_catalog)?)?;
         schema_conflicts(&ours, &theirs, &changed, &base_catalog, &parent_catalog, &mut report.conflicts);
         let theirs_other = other_changes(&base_catalog, &parent_catalog)?;
         for name in &ours_other {
@@ -696,6 +696,22 @@ fn keeps_meaning(base: &CatalogSnapshot, parent: &CatalogSnapshot, type_oid: Oid
     }
 }
 
+/// The parent's catalog with each role that was renamed since the fork under its old name. An owner
+/// or grantee is the same role whatever it is called, so the objects naming it did not change. A role
+/// whose old name another role has taken keeps its new one.
+fn with_fork_role_names(base: &CatalogSnapshot, parent: &CatalogSnapshot) -> Result<CatalogSnapshot> {
+    let mut data = parent.data().clone();
+    let mut taken: BTreeSet<String> = data.roles.values().map(|r| r.name.clone()).collect();
+    for (oid, role) in data.roles.iter_mut() {
+        if let Some(old) = base.role(*oid) {
+            if old.name != role.name && taken.insert(old.name.clone()) {
+                role.name = old.name.clone();
+            }
+        }
+    }
+    CatalogSnapshot::build(parent.version(), data)
+}
+
 fn branch_change(both_sides: bool) -> &'static str {
     match both_sides {
         true => "changed on both sides",
@@ -772,6 +788,8 @@ fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
         ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
         ExtObject::TypeAcl(_) => ObjClass::Type,
         ExtObject::OpFamily(_) => ObjClass::OpFamily,
+        ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,
+        ExtObject::BuiltinNamed(_) => ObjClass::OpClass,
         ExtObject::OpClass(_) => ObjClass::OpClass,
         ExtObject::Cast(_) => ObjClass::Cast,
         ExtObject::Conversion(_) => ObjClass::Conversion,
@@ -1432,5 +1450,22 @@ mod tests {
             let expected = format!("type of column v of table {table} changed on the parent");
             assert!(report.conflicts.iter().any(|c| c.starts_with(&expected)), "{:?}", report.conflicts);
         }
+    }
+
+    #[test]
+    fn a_role_renamed_on_the_parent_does_not_change_the_tables_it_owns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("owner.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            let mut session = db.session(branch, Default::default()).expect("session");
+            session.simple_query(sql).expect("query");
+        };
+        run("main", "CREATE ROLE app; CREATE TABLE t(id int PRIMARY KEY); ALTER TABLE t OWNER TO app");
+        db.create_branch("work", "main").expect("branch");
+        run("work", "INSERT INTO t VALUES (1)");
+        run("main", "ALTER ROLE app RENAME TO service");
+        let report = db.apply_branch("work", false).expect("apply");
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert!(report.applied);
     }
 }

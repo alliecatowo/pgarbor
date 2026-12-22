@@ -420,6 +420,14 @@ pub struct BoundTruncate {
 // ALTER
 // ---------------------------------------------------------------------------------------------
 
+/// The option of `DETACH PARTITION` (amendment pgarbor-sql-detach-mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachMode {
+    Plain,
+    Concurrently,
+    Finalize,
+}
+
 /// One ALTER TABLE sub-command, in written order. Each variant maps to exactly one `CatalogTxn`
 /// method (named in the variant docs). Sub-commands are bound sequentially against an evolving
 /// in-memory copy of the relation (see `binder::ddl_alter`), so
@@ -493,7 +501,7 @@ pub enum AlterTableCmd {
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
     Inherit { parent: Oid, inherit: bool },
     /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
-    DetachPartition { partition: Oid },
+    DetachPartition { partition: Oid, mode: DetachMode },
     /// `set_row_security(table, enable, force)`.
     RowSecurity { enable: Option<bool>, force: Option<bool> },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`): sets or clears `indisclustered`.

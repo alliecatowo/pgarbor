@@ -53,3 +53,6 @@ and nothing is written:
 - While `pgarbor serve` holds the file, the command runs inside the serving process.
 - A dry run does everything except setting the sequences and COMMIT. A dry run still creates the temporary
   branches, so it needs a writable file.
+
+A role renamed on the parent since the fork is compared under its old name, so the objects that
+name it as owner or grantee do not count as changed.

@@ -158,6 +158,7 @@ impl Session {
         pgarbor_sql::Lexing {
             standard_conforming_strings: on("standard_conforming_strings"),
             escape_string_warning: on("escape_string_warning"),
+            backslash_quote: on("backslash_quote"),
         }
     }
 
@@ -353,6 +354,10 @@ impl Session {
             }
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
                 self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
+            }
+            BoundStatement::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
+                pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) => {
+                self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,

@@ -34,6 +34,7 @@
 //!   within the same command have duplicate constrained values.`
 use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
+use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
 
@@ -60,6 +61,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
     let _ = columns;
     match &oc.action {
         OnConflictAction::DoNothing => {
+            reject_catalog_target(b, target)?;
             // PG transformOnConflictArbiter: arbiter first, then the (absent) action.
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, false)?;
             select_arbiter_columns(b, &arbiter)?;
@@ -354,6 +356,18 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// The element text was parsed on its own, so the positions inside it count from 1 at its start. Move
 /// them to the query: `start` is the element's position in the query (an error without a position is
 /// reported at the element).
+/// PG `transformOnConflictArbiter`: a system catalog cannot take ON CONFLICT.
+fn reject_catalog_target(b: &Binder, target: &TargetTable) -> Result<()> {
+    if target.oid != relid::PG_COLLATION {
+        return Ok(());
+    }
+    let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not supported with system catalog tables");
+    Err(match on_conflict_position(b) {
+        Some(pos) => err.with_position(pos),
+        None => err,
+    })
+}
+
 /// Position of the `ON` of `ON CONFLICT DO ...` (PG's clause location). sqlparser keeps no span for the
 /// clause, so the source is searched for the last `on conflict` (word-bounded) followed by `do`.
 fn on_conflict_position(b: &Binder) -> Option<u32> {

@@ -86,6 +86,18 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_export_snapshot",
 ];
 
+const FIRST_NORMAL_XID: u32 = 3;
+const FIRST_MULTIXACT_ID: u32 = 1;
+
+/// Distance from `id` to `now` in the 32-bit id space; ids below `first_valid` give `INT_MAX`.
+fn id_age(now: u32, id: u32, first_valid: u32) -> i32 {
+    if id < first_valid {
+        i32::MAX
+    } else {
+        now.wrapping_sub(id) as i32
+    }
+}
+
 /// Longest sleep slice between two interrupt checks (PG sleeps on its latch; we poll every 10 ms).
 const SLEEP_SLICE: Duration = Duration::from_millis(10);
 /// `NAMEDATALEN`: a channel name must be strictly shorter (async.c `Async_Notify`).
@@ -105,11 +117,23 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || crate::relsize::NAMES.contains(&proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
+        || matches!(proc.prosrc, "xid_age" | "mxid_age")
 }
 
 /// Evaluate an exec-owned scalar function (module docs).
 pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[TypeId]) -> Result<Datum> {
     let _ = arg_types;
+    if matches!(proc.prosrc, "xid_age" | "mxid_age") {
+        let xid = args.first().and_then(Datum::as_oid).ok_or_else(|| bad_arg(0))?;
+        return Ok(Datum::Int4(if proc.prosrc == "xid_age" {
+            // PG `xid_age`: permanent ids are infinitely old; reading the age assigns no id.
+            let now = if ex.txn().xid_assigned() { ex.txn().txn_id() } else { ex.txn().next_txn_id() };
+            id_age(now as u32, xid, FIRST_NORMAL_XID)
+        } else {
+            // No multixact is ever created, so the next one is still the first.
+            id_age(FIRST_MULTIXACT_ID, xid, FIRST_MULTIXACT_ID)
+        }));
+    }
     if crate::xml_map::handles(proc.name) {
         return crate::xml_map::call(ex, proc, args);
     }

@@ -44,6 +44,9 @@ pub struct ActivityRow {
     pub client_hostname: Option<String>,
     /// -1 for Unix-socket/embedded, like PG.
     pub client_port: Option<i32>,
+    /// The address this session was reached on (None = embedded or Unix socket).
+    pub server_addr: Option<String>,
+    pub server_port: Option<i32>,
     pub backend_start_ms: u64,
     pub xact_start_ms: Option<u64>,
     pub query_start_ms: Option<u64>,
@@ -109,6 +112,8 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             client_addr: s.client_addr.clone(),
             client_hostname: None,
             client_port: s.client_port,
+            server_addr: s.server_addr.clone(),
+            server_port: s.server_port,
             backend_start_ms: s.backend_start_ms,
             xact_start_ms: a.xact_start_ms,
             query_start_ms: a.query_start_ms,

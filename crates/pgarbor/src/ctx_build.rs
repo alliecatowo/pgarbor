@@ -257,6 +257,13 @@ impl Session {
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
         let done = self.run_exec(command, env, params, param_types, f);
+        // `PREPARE` is not transactional: what a function prepared stays even if it then failed.
+        let queued = self.prepared.queued.take();
+        let mut stored = Ok(());
+        for prepare in &queued {
+            stored = stored.and(self.exec_sql_prepare(prepare).map(drop));
+        }
+        let done = done.and_then(|out| stored.map(|()| out));
         // The statement may have changed the role, even if it then failed. It has run either way, so
         // a failure here only drops the cached env: the next statement builds a fresh one.
         if self.adopt_role_change().is_err() {

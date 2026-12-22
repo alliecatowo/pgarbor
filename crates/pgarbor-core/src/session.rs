@@ -171,6 +171,9 @@ pub struct SessionShared {
     pub application_name: Mutex<String>,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
+    /// The address this session was reached on (None = embedded or Unix socket).
+    pub server_addr: Option<String>,
+    pub server_port: Option<i32>,
     pub backend_start_ms: u64,
     /// Secret for CancelRequest (length per `SessionRequest::cancel_key_len`).
     pub cancel_key: Vec<u8>,
@@ -259,6 +262,8 @@ impl SessionRegistry {
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
             client_port: req.client_port,
+            server_addr: req.server_addr.clone(),
+            server_port: req.server_port,
             backend_start_ms: now_ms,
             cancel_key,
             interrupts: Interrupts::new(),

@@ -98,6 +98,14 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         ObjClass::ParameterAcl => {
             Ok(snap.data().parameter_acls.get(&addr.oid).map(|p| format!("parameter {}", p.name)))
         }
+        ObjClass::DefaultAcl => Ok(snap.default_acls().find(|d| d.oid == addr.oid).map(|d| {
+            let role = snap.role_name(d.role).unwrap_or_default();
+            let kind = default_acl_objects(d.objtype);
+            match snap.namespace(d.namespace) {
+                Some(ns) => format!("default privileges on new {kind} belonging to role {role} in schema {}", ns.name),
+                None => format!("default privileges on new {kind} belonging to role {role}"),
+            }
+        })),
         ObjClass::Collation | ObjClass::Operator | ObjClass::Cast | ObjClass::OpClass | ObjClass::OpFamily
         | ObjClass::AmOp | ObjClass::AmProc | ObjClass::Conversion => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
@@ -206,6 +214,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         .then_some("rule"),
         ObjClass::Trigger => snap.trigger(addr.oid).map(|_| "trigger"),
         ObjClass::ParameterAcl => snap.data().parameter_acls.get(&addr.oid).map(|_| "parameter ACL"),
+        ObjClass::DefaultAcl => snap.default_acls().find(|d| d.oid == addr.oid).map(|_| "default acl"),
         ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
         ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
     };
@@ -358,6 +367,18 @@ fn proc_info(env: &CatalogEnv, oid: Oid) -> Option<ProcInfo> {
         arg_types: p.arg_types.to_vec(),
         kind: p.kind,
     })
+}
+
+/// The object kind of a `pg_default_acl.defaclobjtype`, in the plural.
+pub(crate) fn default_acl_objects(objtype: u8) -> &'static str {
+    match objtype {
+        b'r' => "relations",
+        b'S' => "sequences",
+        b'f' => "functions",
+        b'T' => "types",
+        b'n' => "schemas",
+        _ => "large objects",
+    }
 }
 
 #[cfg(test)]
