@@ -321,7 +321,7 @@ fn escape_encode(src: &[u8]) -> String {
     out
 }
 
-fn base64_encode(src: &[u8]) -> String {
+pub(crate) fn base64_encode(src: &[u8]) -> String {
     // Mirrors pg_base64_encode: a newline follows every 76 output characters, emitted only after
     // a complete 3-byte group (the padded final group never triggers one).
     let mut out: Vec<u8> = Vec::with_capacity(src.len() / 3 * 4 + 4 + src.len() / 57 + 1);

@@ -191,7 +191,7 @@ impl Session {
     /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
     /// anything else can fail.
     fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
-        let checked = if commit { self.run_deferred() } else { Ok(()) };
+        let checked = if commit { self.run_deferred().and_then(|()| self.run_on_commit()) } else { Ok(()) };
         let ended = self.end_core_transaction(commit && checked.is_ok());
         checked?;
         ended
@@ -216,6 +216,49 @@ impl Session {
                 }
                 Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => continue,
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `ON COMMIT` actions of temporary tables, after the deferred triggers (PG
+    /// `PreCommit_on_commit_actions`). A transaction that wrote nothing has nothing to act on.
+    fn run_on_commit(&mut self) -> Result<()> {
+        if self.block == BlockState::Failed || !self.txn.as_ref().is_some_and(|t| t.has_written()) {
+            return Ok(());
+        }
+        self.run_temp_action("COMMIT", pgarbor_exec::temp::on_commit)
+    }
+
+    /// Run `action` on this session's temporary objects inside the open transaction. Nothing to do
+    /// until the temporary namespace exists.
+    pub(crate) fn run_temp_action(
+        &mut self,
+        tag: &'static str,
+        action: fn(&mut pgarbor_exec::context::ExecContext) -> Result<()>,
+    ) -> Result<()> {
+        self.current_txn_mut()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        if env.existing_temp_namespace().is_none() {
+            return Ok(());
+        }
+        let ((), side) = self.with_exec(tag, &env, Vec::new(), Vec::new(), action)?;
+        self.pending_notices.extend(side.notices);
+        Ok(())
+    }
+
+    /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
+    /// for this backend: at session end, and at session start for one a dead process left behind.
+    pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
+        let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+        if snapshot.namespace(self.temp_namespace_oid()).is_none() {
+            return Ok(());
+        }
+        self.ensure_txn()?;
+        match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
+            Ok(()) => self.end_core_transaction(true).map(drop),
+            Err(e) => {
+                self.end_core_transaction(false)?;
+                Err(e)
             }
         }
     }

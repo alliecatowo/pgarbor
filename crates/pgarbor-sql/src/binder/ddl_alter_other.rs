@@ -287,7 +287,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let check_name = cname.as_ref().map(|id| b.ident(id));
             // Like CREATE DOMAIN, ADD CHECK is cooked without source text: no error position.
-            let (bound, stored_check) = bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)
+            let (bound, mut stored_check) = bind_domain_expr(b, &qn.name, expr, ExprCtx::check(), None, &value_col)
                 .map_err(|mut err| {
                     err.position = None;
                     err
@@ -296,6 +296,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
                 let actual = b.type_name(bound.ty.clone());
                 return Err(diag::not_boolean("CHECK", &actual, None));
             }
+            stored_check.sql = stored::deparse_domain_check(b, &bound)?;
             Ok(alter(AlterAction::AddDomainConstraint {
                 domain: ty,
                 spec: DomainConstraintSpec { name: check_name, expr: stored_check, not_valid: *not_valid },

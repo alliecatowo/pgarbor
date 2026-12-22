@@ -131,6 +131,26 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     Ok(ExecResult::command(tag))
 }
 
+/// Empties the heap and indexes of each of `rels`.
+pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rels: &[Oid]) -> Result<()> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, &mut *cx);
+    for &oid in rels {
+        delete_relation_data(&mut ex, oid)?;
+        for idx in snap.indexes_of(oid) {
+            delete_relation_data(&mut ex, idx.oid)?;
+            // An empty BRIN index still knows the size of its ranges.
+            if idx.method == IndexMethod::Brin && idx.valid {
+                let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
+                if let Some(i) = td.index(idx.oid) {
+                    crate::index_maint::build_index(&mut ex, &td, i)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
     const TAG: &str = "TRUNCATE TABLE";
     cx.txn.check_writable(TAG)?;
@@ -200,23 +220,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
     }
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
-    {
-        let mut rt = Runtime::default();
-        let mut ex = Executor::new(&mut rt, &mut *cx);
-        for &oid in &rels {
-            delete_relation_data(&mut ex, oid)?;
-            for idx in snap.indexes_of(oid) {
-                delete_relation_data(&mut ex, idx.oid)?;
-                // An empty BRIN index still knows the size of its ranges.
-                if idx.method == IndexMethod::Brin && idx.valid {
-                    let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
-                    if let Some(i) = td.index(idx.oid) {
-                        crate::index_maint::build_index(&mut ex, &td, i)?;
-                    }
-                }
-            }
-        }
-    }
+    truncate_storage(cx, snap, &rels)?;
     for &oid in &rels {
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }

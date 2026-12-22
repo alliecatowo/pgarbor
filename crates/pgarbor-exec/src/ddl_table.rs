@@ -51,6 +51,7 @@ use crate::result::ExecResult;
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
+    crate::temp::check_temp_creation(cx, spec.persistence)?;
     crate::rel_locks::lock_create_table(cx, spec)?;
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;

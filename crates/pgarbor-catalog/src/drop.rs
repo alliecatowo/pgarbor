@@ -424,6 +424,15 @@ fn col_mut(r: &mut Relation, attnum: i16) -> Option<&mut Column> {
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// [`Self::drop_objects`] with CASCADE and without the cascade NOTICEs: the implicit drops of
+    /// `ON COMMIT DROP` and temporary-object cleanup (PG `PERFORM_DELETION_QUIETLY`).
+    pub fn drop_quietly(&mut self, targets: &[ObjectAddress]) -> Result<()> {
+        let kept = self.outcome.notices.len();
+        self.drop_objects(targets, DropBehavior::Cascade)?;
+        self.outcome.notices.truncate(kept);
+        Ok(())
+    }
+
     /// Plan and apply a drop (module docs). Requires nothing about ownership: callers
     /// (`drop_stmt`, `alter_*`) check permissions first.
     // CONTRACT
@@ -741,6 +750,7 @@ mod tests {
             kind,
             owner: 10,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns,
             rowtype: oid + 1,
             array_type: oid + 2,

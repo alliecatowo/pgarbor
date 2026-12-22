@@ -43,6 +43,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
     let bytea_output = parse_bytea_output(&g.show("bytea_output")?)?;
     let time_zone = time_zone_setting(&g.show("TimeZone")?);
     let xml_option_document = g.show("xmloption")?.eq_ignore_ascii_case("document");
+    let xml_binary_hex = g.show("xmlbinary")?.eq_ignore_ascii_case("hex");
     Ok(IoConfig {
         date_style,
         date_order,
@@ -51,6 +52,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         bytea_output,
         time_zone,
         xml_option_document,
+        xml_binary_hex,
     })
 }
 

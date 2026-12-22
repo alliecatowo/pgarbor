@@ -225,6 +225,8 @@ pub struct IoConfig {
     pub time_zone: TimeZoneSetting,
     /// `xmloption = document` (true) or `content` (false, the default).
     pub xml_option_document: bool,
+    /// `xmlbinary = hex` (true) or `base64` (false, the default).
+    pub xml_binary_hex: bool,
 }
 
 impl Default for IoConfig {
@@ -237,6 +239,7 @@ impl Default for IoConfig {
             bytea_output: ByteaOutput::Hex,
             time_zone: TimeZoneSetting::Utc,
             xml_option_document: false,
+            xml_binary_hex: false,
         }
     }
 }

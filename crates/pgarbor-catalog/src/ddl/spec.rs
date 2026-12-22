@@ -244,7 +244,7 @@ pub struct CreateTableSpec {
 
 /// `ON COMMIT` action of a temporary table (PG `OnCommitAction`).
 // CONTRACT
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OnCommitAction {
     /// No ON COMMIT clause.
     #[default]

@@ -247,6 +247,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     if let Some(found) = crate::jsonpath::funcs::lookup(proc) {
         return Some(found);
     }
+    if let Some(found) = crate::xml::funcs::lookup(proc) {
+        return Some(found);
+    }
     if let Some(found) = geometry::lookup(proc) {
         return Some(found);
     }

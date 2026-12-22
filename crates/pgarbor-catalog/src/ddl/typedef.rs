@@ -936,6 +936,7 @@ impl<'a> CatalogTxn<'a> {
             kind: RelKind::CompositeType,
             owner: spec.owner,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns,
             rowtype,
             array_type,

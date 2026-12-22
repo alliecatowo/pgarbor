@@ -29,7 +29,7 @@
 use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::registry::{self, TypeInfo};
-use crate::{array, bytea, datetime, enum_type, extra_types, json, numeric, range, record, scalar, text, uuid};
+use crate::{array, bytea, datetime, enum_type, extra_types, json, numeric, range, record, scalar, text, uuid, xml};
 use crate::catalog_data::{BuiltinType, TYPES};
 use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
 
@@ -49,6 +49,7 @@ pub enum IoFamily {
     Timestamp,
     Interval,
     Json,
+    Xml,
     Array,
     Record,
     Enum,
@@ -79,6 +80,7 @@ pub fn family_of(info: &TypeInfo) -> IoFamily {
         "timestamp_in" | "timestamptz_in" => IoFamily::Timestamp,
         "interval_in" => IoFamily::Interval,
         "json_in" | "jsonb_in" => IoFamily::Json,
+        "xml_in" => IoFamily::Xml,
         "array_in" => IoFamily::Array,
         "record_in" => IoFamily::Record,
         "enum_in" => IoFamily::Enum,
@@ -145,6 +147,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         IoFamily::Timestamp => datetime::timestamp::input(ctx, ty, s),
         IoFamily::Interval => datetime::interval::input(ctx, ty, s),
         IoFamily::Json => json::io::input(ctx, ty, s),
+        IoFamily::Xml => xml::input(ctx, ty, s),
         IoFamily::Array => array::io::input(ctx, ty, s),
         IoFamily::Record => record::input(ctx, ty, s),
         IoFamily::Enum => enum_type::input(ctx, ty, s),
@@ -176,6 +179,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         IoFamily::Timestamp => datetime::timestamp::output(ctx, ty, d),
         IoFamily::Interval => datetime::interval::output(ctx, ty, d),
         IoFamily::Json => json::io::output(ctx, ty, d),
+        IoFamily::Xml => xml::text_output(ctx, ty, d),
         IoFamily::Array => array::io::output(ctx, ty, d),
         IoFamily::Record => record::output(ctx, ty, d),
         IoFamily::Enum => enum_type::output(ctx, ty, d),
@@ -207,6 +211,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         IoFamily::Timestamp => datetime::timestamp::recv(ctx, ty, buf),
         IoFamily::Interval => datetime::interval::recv(ctx, ty, buf),
         IoFamily::Json => json::io::recv(ctx, ty, buf),
+        IoFamily::Xml => xml::recv(ctx, ty, buf),
         IoFamily::Array => array::io::recv(ctx, ty, buf),
         IoFamily::Record => record::recv(ctx, ty, buf),
         IoFamily::Enum => enum_type::recv(ctx, ty, buf),
@@ -241,6 +246,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         IoFamily::Timestamp => datetime::timestamp::send(ctx, ty, d),
         IoFamily::Interval => datetime::interval::send(ctx, ty, d),
         IoFamily::Json => json::io::send(ctx, ty, d),
+        IoFamily::Xml => xml::send(ctx, ty, d),
         IoFamily::Array => array::io::send(ctx, ty, d),
         IoFamily::Record => record::send(ctx, ty, d),
         IoFamily::Enum => enum_type::send(ctx, ty, d),
