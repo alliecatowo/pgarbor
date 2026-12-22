@@ -23,6 +23,7 @@ mod sql_analyze_statistics;
 mod sql_branch_admin;
 mod sql_branch_contract;
 mod sql_branch_listing;
+mod sql_builtin_object_changes;
 mod sql_cluster_semantics;
 mod sql_compaction;
 mod sql_concurrency_contract;

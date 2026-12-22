@@ -233,6 +233,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::BuiltinRoutineAcl(a) => {
+                note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
+                continue;
+            }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_) => continue,
@@ -651,6 +655,8 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
             push(out, me, proc(t.func), DepType::Normal);
         }
+        // A built-in routine depends on nothing that can be dropped.
+        ExtObject::BuiltinRoutineAcl(_) => {}
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
             push(out, me, proc(a.handler), DepType::Normal);

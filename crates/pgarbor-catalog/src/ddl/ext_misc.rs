@@ -583,7 +583,7 @@ impl<'a> CatalogTxn<'a> {
         // CollationCreate: name clash (same encoding, then the any-encoding / database-encoding shadow).
         let env = self.env()?;
         let clash = |enc: i32| -> bool {
-            (ns == builtin::PG_CATALOG_NAMESPACE && builtin::COLLATIONS.iter().any(|c| c.name == name.name && c.encoding == enc))
+            (ns == builtin::PG_CATALOG_NAMESPACE && env.snapshot().builtin_collations().any(|c| c.name == name.name && c.encoding == enc))
                 || env.snapshot().user_collations().any(|c| c.namespace == ns && c.name == name.name && c.encoding == enc)
         };
         let enc_name = encoding_name(encoding);

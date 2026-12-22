@@ -293,7 +293,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
-                    | ExtObject::AccessMethod(_) => return false,
+                    | ExtObject::AccessMethod(_)
+                    | ExtObject::BuiltinRoutineAcl(_) => return false,
                 };
                 old_roles.contains(&owner)
             })
@@ -547,10 +548,14 @@ impl<'a> CatalogTxn<'a> {
                 let t = d.types.get(&addr.oid)?;
                 (t.owner, AclObject::Type, t.name.clone(), t.acl.clone())
             }
-            ObjClass::Proc => {
-                let f = d.functions.get(&addr.oid)?;
-                (f.owner, AclObject::Function, f.name.clone(), f.acl.clone())
-            }
+            ObjClass::Proc => match d.functions.get(&addr.oid) {
+                Some(f) => (f.owner, AclObject::Function, f.name.clone(), f.acl.clone()),
+                None => {
+                    let Some(ExtObject::BuiltinRoutineAcl(a)) = d.ext.get(&addr.oid) else { return None };
+                    let p = pgarbor_types::catalog_data::builtin_proc(addr.oid)?;
+                    (builtin::BOOTSTRAP_SUPERUSER, AclObject::Function, p.name.to_string(), a.acl.clone())
+                }
+            },
             ObjClass::Database => {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
@@ -584,6 +589,9 @@ impl<'a> CatalogTxn<'a> {
                 t.acl = acl;
                 Ok(())
             }),
+            ObjClass::Proc if pgarbor_types::catalog_data::builtin_proc(addr.oid).is_some() => {
+                self.put_ext(ExtObject::BuiltinRoutineAcl(BuiltinRoutineAcl { oid: addr.oid, acl }))
+            }
             ObjClass::Proc => self.update_function(addr.oid, |f| {
                 f.acl = acl;
                 Ok(())

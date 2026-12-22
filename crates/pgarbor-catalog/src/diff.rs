@@ -316,9 +316,9 @@ fn relation_word(kind: RelKind) -> &'static str {
     }
 }
 
-fn collation_name(oid: Oid) -> String {
-    match crate::builtin::builtin_collation(oid) {
-        Some(c) => c.name.to_string(),
+fn collation_name(env: &CatalogEnv, oid: Oid) -> String {
+    match env.collation_info(oid) {
+        Some(c) => c.name,
         None => oid.to_string(),
     }
 }
@@ -619,7 +619,7 @@ fn column_details(sa: Side, x: &Column, sb: Side, y: &Column) -> Result<Vec<Stri
     change(&mut d, "default", expr_text(x.default.as_ref().map(|c| &c.expr)), expr_text(y.default.as_ref().map(|c| &c.expr)));
     change(&mut d, "identity", identity_word(x.identity.as_ref().map(|i| i.kind)), identity_word(y.identity.as_ref().map(|i| i.kind)));
     change(&mut d, "generated", generated_word(x.generated), generated_word(y.generated));
-    change(&mut d, "collation", collation_name(x.collation), collation_name(y.collation));
+    change(&mut d, "collation", collation_name(sa.env, x.collation), collation_name(sb.env, y.collation));
     Ok(d)
 }
 
