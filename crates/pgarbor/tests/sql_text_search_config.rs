@@ -169,3 +169,39 @@ fn text_search_configuration_moves_with_its_mappings_and_schema_dependency() {
         0
     );
 }
+
+fn value(session: &mut Session, sql: &str) -> Datum {
+    let result = session.simple_query(sql).expect(sql);
+    match &result[0].result {
+        StatementResult::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("expected rows: {other:?}"),
+    }
+}
+
+#[test]
+fn user_dictionaries_and_configurations_resolve_by_name() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE SCHEMA app").unwrap();
+    s.simple_query("CREATE TEXT SEARCH DICTIONARY app.stem (template = snowball, language = english, stopwords = english)")
+        .unwrap();
+    s.simple_query("CREATE TEXT SEARCH CONFIGURATION app.\"Docs\" (COPY = english)").unwrap();
+
+    assert_eq!(
+        value(&mut s, "SELECT ts_lexize('app.stem', 'Running')::text"),
+        Datum::Text("{run}".to_string())
+    );
+    // Not on the search path: invisible until the schema is added.
+    let invisible = "SELECT pg_ts_dict_is_visible(oid) FROM pg_ts_dict WHERE dictname = 'stem'";
+    assert_eq!(value(&mut s, invisible), Datum::Bool(false));
+    s.simple_query("SET search_path = app, public").unwrap();
+    assert_eq!(value(&mut s, invisible), Datum::Bool(true));
+
+    s.simple_query("SET default_text_search_config = '\"Docs\"'").unwrap();
+    assert_eq!(value(&mut s, "SELECT current_setting('default_text_search_config')"), Datum::Text("app.\"Docs\"".to_string()));
+    s.simple_query("RESET default_text_search_config").unwrap();
+    assert_eq!(
+        value(&mut s, "SELECT current_setting('default_text_search_config')"),
+        Datum::Text("pg_catalog.english".to_string())
+    );
+}

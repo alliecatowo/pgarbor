@@ -889,8 +889,12 @@ fn in_array_test(
     let op = op_ref(b, resolved.oid)?;
     let left_expr = coerce_operand(b, left.clone(), resolved.left.unwrap_or(left.ty().oid))?;
     let mut coerced = Vec::with_capacity(elements.len());
+    // As in PG, the items take the common type before the operator's input type: `varchar_col IN ($1, $2)`
+    // types the parameters as varchar even though the operator that compares them takes text.
     for element in elements {
-        coerced.push(coerce_operand(b, element, resolved.right)?);
+        let pos = element.pos;
+        let expr = coerce_operand(b, element, common)?;
+        coerced.push(coerce_operand(b, BoundArg::new(expr, pos), resolved.right)?);
     }
     let array = BoundExpr::new(
         ExprKind::Array(Box::new(ArrayExpr { elements: coerced, elem_type: resolved.right, multidims: false })),

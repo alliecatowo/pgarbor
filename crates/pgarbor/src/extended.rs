@@ -44,13 +44,12 @@
 //! ## Execute
 //! `run_portal(portal, max_rows)`; unknown portal 34000 `portal "x" does not exist`.
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundStatement, TransactionStmt};
 
 use crate::portal::PortalState;
 use crate::prepared::PreparedStatement;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
-use crate::txn_block::BlockState;
+use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, Datum, FormatCode, PortalOutput, StatementDescription, TxnStatus, TypeId};
 
 /// `prepared statement "x" does not exist` (26000).
@@ -106,12 +105,6 @@ fn param_format(formats: &[FormatCode], index: usize) -> FormatCode {
     formats.get(index).copied().unwrap_or(FormatCode::Text)
 }
 
-/// PG `IsTransactionExitStmt`: COMMIT / END / ROLLBACK / ABORT (the statements a failed block still runs
-/// from a portal).
-fn is_exit_stmt(stmt: &BoundStatement) -> bool {
-    matches!(stmt, BoundStatement::Transaction(TransactionStmt::Commit { .. } | TransactionStmt::Rollback { .. }))
-}
-
 impl Session {
     /// Run one extended-protocol message body: `ensure_txn()` first, and on any error roll back per the
     /// transaction state (`abort_after_error`) and mark `error_since_sync` (module docs). A failure of the
@@ -147,7 +140,7 @@ impl Session {
     ) -> Result<()> {
         let (required, exit_stmt) = {
             let ps = self.statement_ref(statement)?;
-            (ps.param_types.len(), ps.bound.as_ref().map_or(false, is_exit_stmt))
+            (ps.param_types.len(), ps.bound.as_ref().map_or(false, allowed_in_failed_block))
         };
         // PG `exec_bind_message` order: parameter formats, parameter count, failed-block check, portal.
         check_param_formats(param_formats.len(), params.len())?;
@@ -406,5 +399,50 @@ mod tests {
         assert!(s.in_error_state());
         assert_eq!(s.sync().unwrap(), TxnStatus::Idle);
         assert!(!s.in_error_state());
+    }
+
+    /// Parse of a non-exit statement in a failed block is 25P02 before analysis; COMMIT, ROLLBACK and
+    /// ROLLBACK TO SAVEPOINT parse there and leave the block (PG `exec_parse_message`/`exec_bind_message`).
+    #[test]
+    fn parse_in_failed_block_accepts_only_exit_statements() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.parse("", "BEGIN", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        s.parse("", "SAVEPOINT a", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        assert_eq!(s.simple_query("SELECT 1/0").unwrap_err().sqlstate.code(), "22012");
+        // Syntax errors still come first; analysis errors (unknown table) do not.
+        assert_eq!(s.parse("", "SELECT 1 +", &[]).unwrap_err().sqlstate.code(), "42601");
+        assert_eq!(s.parse("", "SELECT * FROM no_such_table", &[]).unwrap_err().sqlstate.code(), "25P02");
+        assert_eq!(s.parse("p", "SELECT 1", &[]).unwrap_err().sqlstate.code(), "25P02");
+        s.parse("rb", "ROLLBACK TO SAVEPOINT a", &[]).unwrap();
+        s.bind("", "rb", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        s.sync().unwrap();
+        s.parse("", "ROLLBACK", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        assert_eq!(s.sync().unwrap(), TxnStatus::Idle);
+    }
+
+    /// Parse of SET TRANSACTION after BEGIN takes no snapshot, so it can execute (PG: FirstSnapshotSet).
+    #[test]
+    fn parse_set_transaction_after_begin_executes() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.parse("", "BEGIN", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        s.parse("", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        s.sync().unwrap();
+        s.parse("", "ROLLBACK", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        s.execute("", 0).unwrap();
+        assert_eq!(s.sync().unwrap(), TxnStatus::Idle);
     }
 }

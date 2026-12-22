@@ -211,6 +211,9 @@ pub struct BoundInsert {
     pub overriding: Option<Overriding>,
     pub on_conflict: Option<BoundOnConflict>,
     pub returning: Vec<TargetEntry>,
+    /// Range entries of the `old` and `new` rows; 0 unless `returning` reads one of them. Never scanned.
+    pub old_rt: u32,
+    pub new_rt: u32,
 }
 
 /// A rule command (`binder::rule_ddl`), executed by the catalog writer.
@@ -246,6 +249,9 @@ pub struct BoundUpdate {
     pub assignments: Vec<Assignment>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
+    /// As in [`BoundInsert`].
+    pub old_rt: u32,
+    pub new_rt: u32,
 }
 
 /// Bound DELETE.
@@ -260,6 +266,9 @@ pub struct BoundDelete {
     pub using: Vec<FromItem>,
     pub where_: Option<BoundExpr>,
     pub returning: Vec<TargetEntry>,
+    /// As in [`BoundInsert`].
+    pub old_rt: u32,
+    pub new_rt: u32,
 }
 
 /// `WHEN [NOT] MATCHED [BY SOURCE|BY TARGET]` of a MERGE clause (amendment pgarbor-sql-rewrite-rls-merge).
@@ -294,9 +303,8 @@ pub struct BoundMergeWhen {
 }
 
 /// Bound MERGE (PG `transformMergeStmt`). `range_table[target_rt - 1]` is the target; the source FROM
-/// item follows. Three pseudo entries (never scanned) back the RETURNING-only references:
-/// `merge_action()` = `Column{action_rt, 1}` (text), `old.c` = `Column{old_rt, attnum}`, `new.c` =
-/// `Column{new_rt, attnum}`.
+/// item follows. Pseudo entries (never scanned) back the RETURNING-only references: `merge_action()` =
+/// `Column{action_rt, 1}` (text), `old_rt` and `new_rt` as in [`BoundInsert`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundMerge {
     pub target: TargetTable,
@@ -874,6 +882,15 @@ pub struct BoundLock {
     pub nowait: bool,
 }
 
+/// `SET CONSTRAINTS { ALL | names } { DEFERRED | IMMEDIATE }`. The executor looks the names up.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintsSet {
+    /// `None` = `ALL`.
+    pub names: Option<Vec<crate::names::QualName>>,
+    pub deferred: bool,
+}
+
 /// `DO [LANGUAGE x] 'code'` (execution of procedural languages is later work).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -996,6 +1013,7 @@ pub enum BoundStatement {
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
     Lock(BoundLock),
+    SetConstraints(ConstraintsSet),
     Do(BoundDo),
     Call(Box<BoundCall>),
 }
@@ -1107,6 +1125,7 @@ impl BoundStatement {
                 DiscardKind::Temp => "DISCARD TEMP".into(),
             },
             BoundStatement::Lock(_) => "LOCK TABLE".into(),
+            BoundStatement::SetConstraints(_) => "SET CONSTRAINTS".into(),
             BoundStatement::Do(_) => "DO".into(),
             BoundStatement::Call(_) => "CALL".into(),
         }

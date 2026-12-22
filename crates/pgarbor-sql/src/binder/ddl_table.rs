@@ -140,6 +140,7 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
     let namespace = creation_namespace(b, &qn)?;
+    remember_identity_table(b, namespace, &qn.name);
     let options = bind_table_options(&ct.table_options)?;
     if ct.columns.len() > MAX_TABLE_COLUMNS {
         return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
@@ -210,8 +211,17 @@ pub(super) fn identity_option_list(
 ) -> Result<(Vec<AstSequenceOption>, Option<String>)> {
     match b.identity_groups.pop_front() {
         Some(g) => {
-            if g.sequence_name_qualified {
-                return Err(PgError::unimplemented("SQL-30", "SEQUENCE NAME with a schema-qualified name"));
+            if g.sequence_name_multipart {
+                return Err(PgError::unimplemented("SQL-30", "SEQUENCE NAME with a catalog-qualified name"));
+            }
+            // PG 18 resolves the table by its name in the sequence's schema, so a schema that is not
+            // the table's own fails as an unknown relation (42P01), not as a schema mismatch.
+            if let Some(schema) = &g.sequence_schema {
+                let table_schema = b.scratch.get("identity_schema").map(String::as_str);
+                if table_schema != Some(schema.as_str()) {
+                    let table = b.scratch.get("identity_relname").cloned().unwrap_or_default();
+                    return Err(pgarbor_catalog::errors::relation_does_not_exist(Some(schema), &table));
+                }
             }
             Ok((g.options, g.sequence_name))
         }
@@ -457,6 +467,15 @@ fn creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
     Ok(ns)
 }
 
+/// The table whose identity `SEQUENCE NAME` options are about to bind (`identity_option_list`).
+pub(super) fn remember_identity_table(b: &mut Binder, namespace: Oid, relname: &str) {
+    if let Some(ns) = b.env.snapshot().namespace(namespace) {
+        let schema = ns.name.clone();
+        b.scratch.insert("identity_schema", schema);
+    }
+    b.scratch.insert("identity_relname", relname.to_string());
+}
+
 fn ctas_creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
     let ns = b.env.creation_namespace_for(qn.schema.as_deref(), &qn.name)?;
     b.env.check_schema_create(ns)?;
@@ -510,8 +529,17 @@ fn bind_column_defs(b: &mut Binder, defs: &[ColumnDef], partition_parent: Option
             columns.push(column);
             continue;
         }
-        let pos = b.pos_span(def.name.span.clone());
-        let resolved = types::resolve_data_type(b, &def.data_type, pos)?;
+        // Type errors (42704, typmod 22023) point at the type name (PG's `typeName->location`), which
+        // is the first token after the column name.
+        let type_pos = b.src.byte_offset(def.name.span.end).map(|start| {
+            let bytes = b.src.text().as_bytes();
+            let mut i = start;
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            b.src.pos_of_byte(i)
+        });
+        let resolved = types::resolve_data_type(b, &def.data_type, type_pos)?;
         if types::is_pseudo_type(resolved.id.oid) {
             let tn = b.type_name(resolved.id.clone());
             return Err(PgError::new(

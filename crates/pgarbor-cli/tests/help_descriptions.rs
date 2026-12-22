@@ -1,0 +1,67 @@
+//! Every subcommand has its own one-line description in `--help`, and no two
+//! sibling subcommands share one (a shared description means a doc comment
+//! on a flattened argument struct leaked into the help text).
+
+use clap::{Command, CommandFactory};
+use pgarbor_cli::cli::Cli;
+use std::collections::BTreeMap;
+
+fn check(cmd: &Command, path: &str, problems: &mut Vec<String>) {
+    let subs: Vec<&Command> = cmd
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help")
+        .collect();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for sub in &subs {
+        let name = format!("{path} {}", sub.get_name());
+        match sub.get_about().map(|a| a.to_string()) {
+            None => problems.push(format!("`{name}` has no description")),
+            Some(about) if about.trim().is_empty() => {
+                problems.push(format!("`{name}` has an empty description"))
+            }
+            Some(about) => {
+                if let Some(first) = seen.get(&about) {
+                    problems.push(format!(
+                        "`{name}` and `{first}` share the description {about:?}"
+                    ));
+                } else {
+                    seen.insert(about, name.clone());
+                }
+            }
+        }
+        check(sub, &name, problems);
+    }
+}
+
+#[test]
+fn every_subcommand_has_a_unique_description() {
+    let mut problems = Vec::new();
+    check(&Cli::command(), "pgarbor", &mut problems);
+    assert!(
+        problems.is_empty(),
+        "help descriptions are wrong:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn branch_subcommands_describe_themselves() {
+    let root = Cli::command();
+    let branch = root
+        .find_subcommand("branch")
+        .expect("branch subcommand exists");
+    for name in ["create", "list", "rename", "delete", "reset", "compare", "set-default"] {
+        let sub = branch
+            .find_subcommand(name)
+            .unwrap_or_else(|| panic!("branch {name} exists"));
+        let about = sub
+            .get_about()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        assert!(
+            !about.contains("--db"),
+            "branch {name} description leaks flag docs: {about:?}"
+        );
+        assert!(!about.is_empty(), "branch {name} has no description");
+    }
+}
