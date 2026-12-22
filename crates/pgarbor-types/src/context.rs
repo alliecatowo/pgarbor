@@ -10,7 +10,7 @@
 //! - `IoCtx` / `FuncCtx`: cheap borrowed bundles passed to I/O and function implementations.
 //!
 //! CONTRACT: all items in this file are frozen (v1).
-use crate::catalog_data::{BuiltinCast, BuiltinProc};
+use crate::catalog_data::{BuiltinCast, BuiltinProc, Volatility};
 use crate::datum::{Datum, TypeId};
 use crate::func::SetIter;
 use crate::registry::TypeInfo;
@@ -86,6 +86,10 @@ pub trait TypeEnv {
     }
     /// User-defined (`CREATE CAST`) casts; builtin pg_cast rows are consulted separately.
     fn user_cast(&self, _source: Oid, _target: Oid) -> Option<BuiltinCast> {
+        None
+    }
+    /// Argument count (1 to 3) and volatility of the user function `func` behind a user cast.
+    fn user_cast_function(&self, _func: Oid) -> Option<(u8, Volatility)> {
         None
     }
     /// Resolve a reg* input name (`'pg_class'::regclass`). `Ok(None)` = not found (the caller raises
@@ -193,6 +197,8 @@ pub struct IoConfig {
     pub extra_float_digits: i32,
     pub bytea_output: ByteaOutput,
     pub time_zone: TimeZoneSetting,
+    /// `xmloption = document` (true) or `content` (false, the default).
+    pub xml_option_document: bool,
 }
 
 impl Default for IoConfig {
@@ -204,6 +210,7 @@ impl Default for IoConfig {
             extra_float_digits: 1,
             bytea_output: ByteaOutput::Hex,
             time_zone: TimeZoneSetting::Utc,
+            xml_option_document: false,
         }
     }
 }

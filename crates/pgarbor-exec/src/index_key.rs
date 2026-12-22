@@ -178,11 +178,29 @@ pub const MAX_INDEX_TUPLE_SIZE: usize = 8191;
 /// bound for compressible payloads.
 fn check_tuple_size(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum], includes: &[Datum]) -> Result<()> {
     let types: Vec<TypeId> = idx.keys.iter().chain(idx.include.iter()).map(|k| k.ty).collect();
-    let mut has_null = false;
+    let has_null = keys.iter().chain(includes).any(|v| v.is_null());
+    let data = tuple_data_size(env, &types, keys.iter().chain(includes))?;
+    let header = if has_null { align_up(8 + types.len().div_ceil(8), 8) } else { 8 };
+    let size = align_up(header + data, 8);
+    if size > MAX_INDEX_TUPLE_SIZE {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("index row requires {size} bytes, maximum size is {MAX_INDEX_TUPLE_SIZE}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Bytes the non-NULL values take in a PostgreSQL tuple, alignment padding included and the tuple
+/// header not (PG `heap_compute_data_size`).
+pub(crate) fn tuple_data_size<'a>(
+    env: &dyn TypeEnv,
+    types: &[TypeId],
+    values: impl IntoIterator<Item = &'a Datum>,
+) -> Result<usize> {
     let mut data = 0usize;
-    for (ty, v) in types.iter().zip(keys.iter().chain(includes.iter())) {
+    for (ty, v) in types.iter().zip(values) {
         if v.is_null() {
-            has_null = true;
             continue;
         }
         let info = type_info(env, ty.oid)?;
@@ -203,15 +221,7 @@ fn check_tuple_size(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum], includes
             data = align_up(data, align) + usize::try_from(info.len).unwrap_or(0);
         }
     }
-    let header = if has_null { align_up(8 + types.len().div_ceil(8), 8) } else { 8 };
-    let size = align_up(header + data, 8);
-    if size > MAX_INDEX_TUPLE_SIZE {
-        return Err(PgError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            format!("index row requires {size} bytes, maximum size is {MAX_INDEX_TUPLE_SIZE}"),
-        ));
-    }
-    Ok(())
+    Ok(data)
 }
 
 /// Round `n` up to a multiple of `to` (a power of two).
@@ -584,6 +594,9 @@ mod tests {
             key_cols: vec![KeyColumn::asc(TypeId::INT4)],
             predicate: None,
             constraint: None,
+            method: pgarbor_catalog::model::IndexMethod::Btree,
+            rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            options: Vec::new(),
         }
     }
 

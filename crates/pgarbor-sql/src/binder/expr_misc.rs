@@ -614,7 +614,7 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg
 }
 
 /// One subscript position as an int4 expression (PG transformContainerSubscripts, COERCION_ASSIGNMENT).
-fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+pub(super) fn bind_index(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
     match coerce::try_coerce(b, &arg, TypeId::INT4, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(expr) => Ok(expr),
@@ -633,7 +633,13 @@ fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: Expr
     if base == oids::JSONB {
         return Err(diag::unsupported_construct("jsonb subscripting", pos));
     }
-    let elem = match registry::element_type_of(env, base) {
+    // `point`, `line`, `lseg` and `box` subscript like fixed-length arrays (pg_type.typelem).
+    let fixed_length = match base {
+        oids::POINT | oids::LINE => Some(oids::FLOAT8),
+        oids::LSEG | oids::BOX => Some(oids::POINT),
+        _ => None,
+    };
+    let elem = match fixed_length.or_else(|| registry::element_type_of(env, base)) {
         Some(elem) => elem,
         None => {
             let msg = format!(
@@ -645,6 +651,9 @@ fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: Expr
     };
     // A slice anywhere makes every subscript a slice; a plain index then becomes [1:idx].
     let is_slice = chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. })));
+    if is_slice && fixed_length.is_some() {
+        return Err(diag::unsupported_construct("slices of fixed-length arrays", pos));
+    }
     let mut items: Vec<SubscriptItem> = Vec::with_capacity(chain.len());
     for access in chain {
         let AccessExpr::Subscript(sub) = access else {

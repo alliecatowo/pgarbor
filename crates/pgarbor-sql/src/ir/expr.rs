@@ -283,6 +283,126 @@ pub struct ArrayExpr {
     pub multidims: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlJsonOp {
+    Exists,
+    Query,
+    Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonWrapper {
+    None,
+    Conditional,
+    Unconditional,
+}
+
+/// `behavior ON EMPTY | ON ERROR`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonBehavior {
+    Error,
+    Null,
+    True,
+    False,
+    Unknown,
+    EmptyArray,
+    EmptyObject,
+    /// Already coerced to the returning type.
+    Default(Box<BoundExpr>),
+}
+
+/// An SQL/JSON query function. The node's type is the RETURNING type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlJsonExpr {
+    pub op: SqlJsonOp,
+    /// The context item as `jsonb` (`CaseTestValue` for a `JSON_TABLE` column).
+    pub context: BoundExpr,
+    /// The path as `jsonpath`.
+    pub path: BoundExpr,
+    pub passing: Vec<(String, BoundExpr)>,
+    /// Converts the selected item to the returning type, with its typmod and domain constraints.
+    /// It reads `CaseTestValue` of type `coerce_from`.
+    pub coercion: Option<BoundExpr>,
+    /// Type of the coercion's input: `text`, `jsonb`, or `bool` for EXISTS.
+    pub coerce_from: TypeId,
+    pub wrapper: JsonWrapper,
+    pub omit_quotes: bool,
+    /// `None` when the clause was not written.
+    pub on_empty: Option<JsonBehavior>,
+    pub on_error: Option<JsonBehavior>,
+    /// Set on `JSON_TABLE` columns, for errors and deparse.
+    pub column: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonTableColumn {
+    Ordinality { name: String },
+    /// `format_json` marks `FORMAT JSON` columns; `expr.column` names the column.
+    Value { expr: Box<SqlJsonExpr>, ty: TypeId, format_json: bool },
+    Nested(Box<JsonTableLevel>),
+}
+
+/// One `COLUMNS` list and the path that produces its rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonTableLevel {
+    /// Canonical jsonpath text.
+    pub path: String,
+    pub path_name: String,
+    pub columns: Vec<JsonTableColumn>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonTableExpr {
+    pub context: BoundExpr,
+    pub passing: Vec<(String, BoundExpr)>,
+    pub root: JsonTableLevel,
+    /// `ERROR ON ERROR` (the default is `EMPTY`).
+    pub error_on_error: Option<JsonBehavior>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsJsonKind {
+    Value,
+    Scalar,
+    Array,
+    Object,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IsJsonExpr {
+    pub arg: BoundExpr,
+    pub negated: bool,
+    pub kind: IsJsonKind,
+    pub unique_keys: bool,
+}
+
+/// Which SQL/JSON constructor a [`JsonCtorExpr`] is.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonCtorKind {
+    /// `JSON_OBJECT`: `args` alternate keys and values.
+    Object,
+    /// `JSON_ARRAY(value, ..)`.
+    Array,
+    /// `JSON_ARRAY(query)`: the one argument is `ARRAY(query)`.
+    ArrayQuery,
+    /// `JSON(x WITH UNIQUE KEYS)`.
+    UniqueKeys,
+    /// `JSON_SERIALIZE(x RETURNING bytea)`: the UTF-8 bytes of the json text.
+    Encode,
+    /// `JSON(x)` over `bytea`: the json text the UTF-8 bytes hold.
+    Decode,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonCtorExpr {
+    pub kind: JsonCtorKind,
+    pub args: Vec<BoundExpr>,
+    pub absent_on_null: bool,
+    pub unique_keys: bool,
+}
+
 /// `ROW(a, b)` / `(a, b)` / composite construction. `ty` is `record` (oid 2249) or the composite
 /// type the row was coerced to.
 // CONTRACT
@@ -322,6 +442,16 @@ pub struct SubscriptExpr {
     pub array: BoundExpr,
     pub subscripts: Vec<SubscriptItem>,
     pub is_slice: bool,
+}
+
+/// `SET c[i] = value` (PG `SubscriptingRef` with `refassgnexpr`): `container` with one element
+/// replaced. `ty` = the container's base type. Only the fixed-length geometric types bind to this yet.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptAssignExpr {
+    pub container: BoundExpr,
+    pub subscripts: Vec<BoundExpr>,
+    pub value: BoundExpr,
 }
 
 /// `left op ANY|ALL (array)` (PG `ScalarArrayOpExpr`). `x IN (1,2,3)` binds to
@@ -530,6 +660,7 @@ pub enum ExprKind {
     Row(Box<RowExpr>),
     FieldSelect(Box<FieldSelect>),
     Subscript(Box<SubscriptExpr>),
+    SubscriptAssign(Box<SubscriptAssignExpr>),
     ScalarArrayOp(Box<ScalarArrayOp>),
     RowCompare(Box<RowCompare>),
     SubLink(Box<SubLink>),
@@ -538,6 +669,14 @@ pub enum ExprKind {
     WindowFunc(Box<WindowFunc>),
     Grouping(Box<GroupingExpr>),
     SqlValue(SqlValueOp),
+    /// `JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY` (amendment sql-sqljson-ir).
+    SqlJson(Box<SqlJsonExpr>),
+    /// `JSON_TABLE`, the set-returning expression of a function FROM item; yields one record per row.
+    JsonTable(Box<JsonTableExpr>),
+    /// `x IS [NOT] JSON`
+    IsJson(Box<IsJsonExpr>),
+    /// `JSON_ARRAY` and the forms of `JSON_OBJECT` no builtin function expresses.
+    JsonCtor(Box<JsonCtorExpr>),
     /// The `DEFAULT` keyword in INSERT VALUES / UPDATE SET: replaced by the column default during
     /// planning (`pgarbor_plan::dml`). `attnum` is filled by the binder.
     SetToDefault { attnum: i16 },

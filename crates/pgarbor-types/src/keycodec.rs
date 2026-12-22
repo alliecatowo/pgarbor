@@ -233,6 +233,29 @@ fn unorderable(env: &dyn TypeEnv, oid: Oid) -> PgError {
     )
 }
 
+/// Whether every value of type `oid` has a key encoding (so an index on it can store its rows).
+pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    match base {
+        oids::JSON | oids::XML | oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE
+        | oids::CIRCLE | oids::RECORD => false,
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::XID8 | oids::PG_LSN | oids::CHAR | oids::FLOAT4
+        | oids::FLOAT8 | oids::NUMERIC | oids::TEXT | oids::VARCHAR | oids::NAME | oids::ACLITEM | oids::BPCHAR
+        | oids::BYTEA | oids::BIT | oids::VARBIT | oids::UUID | oids::DATE | oids::TIME | oids::TIMETZ
+        | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::INTERVAL | oids::JSONB | oids::OID | oids::REGPROC
+        | oids::REGPROCEDURE | oids::REGOPER | oids::REGOPERATOR | oids::REGCLASS | oids::REGTYPE | oids::REGROLE
+        | oids::REGNAMESPACE | oids::REGCOLLATION | oids::REGCONFIG | oids::REGDICTIONARY | oids::XID | oids::CID => true,
+        _ => match env.type_info(base) {
+            Some(info) if info.is_enum() => true,
+            Some(info) if info.is_array() => can_encode(env, info.elem),
+            Some(info) if info.is_composite() => env
+                .composite_fields(base)
+                .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
+            _ => false,
+        },
+    }
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Result<()> {
     let base = registry::base_type(env, oid);
@@ -296,6 +319,18 @@ fn encode_body(env: &dyn TypeEnv, oid: Oid, d: &Datum, out: &mut Vec<u8>) -> Res
         oids::UUID => match d {
             Datum::Uuid(u) => out.extend_from_slice(u),
             _ => return Err(type_mismatch("uuid", d)),
+        },
+        oids::INET | oids::CIDR => match d {
+            Datum::Inet(v) => v.sort_key(out),
+            _ => return Err(type_mismatch("inet", d)),
+        },
+        oids::MACADDR => match d {
+            Datum::MacAddr(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr", d)),
+        },
+        oids::MACADDR8 => match d {
+            Datum::MacAddr8(v) => out.extend_from_slice(v),
+            _ => return Err(type_mismatch("macaddr8", d)),
         },
         oids::DATE => match d {
             Datum::Date(v) => put_i32(out, *v),

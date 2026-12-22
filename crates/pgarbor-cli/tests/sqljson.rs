@@ -1,0 +1,39 @@
+//! SQL/JSON behavior the recorded cases do not cover: stored expressions are deparsed and parsed
+//! again, so views and constraints must survive the round trip.
+#[path = "process_support/mod.rs"]
+mod support;
+use serde_json::json;
+use support::*;
+
+#[test]
+fn views_over_query_functions_and_json_table_survive_reopening() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(id int, j jsonb); INSERT INTO t VALUES (1, '{\"a\": 2}')"));
+    json_ok(c.sql(
+        "main",
+        "CREATE VIEW v AS SELECT json_value(j, '$.zz' RETURNING int DEFAULT 5 ON EMPTY) AS d, \
+         json_exists(j, '$.a ? (@ > $x)' PASSING 1 AS x) AS e, j IS NOT JSON ARRAY AS n, \
+         json_array(id, j) AS arr, json_object('k' : id ABSENT ON NULL) AS o FROM t",
+    ));
+    json_ok(c.sql(
+        "main",
+        "CREATE VIEW w AS SELECT x.* FROM t, json_table(t.j, '$' PASSING 1 AS p COLUMNS \
+         (n FOR ORDINALITY, a int PATH '$.a', NESTED PATH '$.a' COLUMNS (z text PATH '$'))) x",
+    ));
+    assert_eq!(
+        c.rows("main", "SELECT d, e, n, arr::text, o::text FROM v"),
+        json!([[5, true, true, "[1, {\"a\": 2}]", "{\"k\" : 1}"]])
+    );
+    assert_eq!(c.rows("main", "SELECT * FROM w"), json!([[1, 2, "2"]]));
+}
+
+#[test]
+fn is_json_check_constraint_is_enforced() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(k text CHECK (k IS JSON OBJECT WITH UNIQUE KEYS))"));
+    json_ok(c.sql("main", "INSERT INTO t VALUES ('{\"a\": 1}')"));
+    sqlstate(c.sql("main", "INSERT INTO t VALUES ('{\"a\": 1, \"a\": 2}')"), "23514");
+    sqlstate(c.sql("main", "INSERT INTO t VALUES ('[1]')"), "23514");
+}

@@ -1,6 +1,6 @@
 # pgarbor-wire — crate contract v1
 
-Status: RATIFIED skeleton (contract freeze). Leases: `contracts/leases/pgarbor-wire.json` (WIR-01..WIR-21; seed tasks
+Status: RATIFIED skeleton (contract freeze). Feature ids: (WIR-01..WIR-21; seed tasks
 WIRE-01..WIRE-13). Amendments: `pgarbor-wire-01-copy-channel-and-streaming`, `pgarbor-wire-02-protocol-3-2-native`.
 Depends on: pgarbor-common, pgarbor-types, pgarbor (embedded API) + sha2/hmac/base64/md-5/pbkdf2/rand. Consumed by pgarbor-cli.
 

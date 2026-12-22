@@ -78,7 +78,7 @@ impl ViewInfo {
 }
 
 /// Bind the stored definition of view `rel` (PG `ApplyRetrieveRule`).
-fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -98,6 +98,7 @@ fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQuery> {
         _ => return Err(PgError::internal(format!("stored definition of view \"{}\" is not a query", rel.name))),
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+    let _casts = b.env.enter_stored_casts(&view.query.casts);
     b.expanding_views.push(rel.oid);
     let bound = select::bind_subselect(b, &query, &names);
     b.expanding_views.pop();

@@ -1,0 +1,507 @@
+//! SQL/JSON query functions, `JSON_TABLE`, `IS JSON` and the constructors (PG `ExecEvalJsonExpr`,
+//! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
+use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_sql::ir::{
+    BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
+    JsonWrapper, SqlJsonExpr, SqlJsonOp,
+};
+use pgarbor_types::json::parse::{self, JsonValue};
+use pgarbor_types::json::Jsonb;
+use pgarbor_types::jsonpath::datetime::{Dt, Zone};
+use pgarbor_types::jsonpath::exec::{execute, Found};
+use pgarbor_types::jsonpath::{self, Item, JsonPath, Vars};
+use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
+use std::borrow::Cow;
+
+use crate::eval::eval;
+use crate::eval_call::with_func_ctx;
+use crate::runtime::Executor;
+
+/// Evaluate `e` with `value` as the value of its `CaseTestValue`.
+fn eval_with(ex: &mut Executor, e: &BoundExpr, value: Datum, row: &[Datum]) -> Result<Datum> {
+    ex.rt.case_stack.push(value);
+    let out = eval(ex, e, row);
+    ex.rt.case_stack.pop();
+    out
+}
+
+/// Evaluated `PASSING` values.
+type Passing = Vec<(String, Item<'static>)>;
+
+fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Result<Passing> {
+    let mut out = Vec::with_capacity(list.len());
+    for (name, e) in list {
+        let value = eval(ex, e, row)?;
+        let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+        let item = match &value {
+            Datum::Null => Item::owned(Jsonb::Null),
+            Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
+            Datum::Jsonb(j) => Item::owned(j.clone()),
+            Datum::Json(s) => Item::owned(parse::parse_jsonb(s)?),
+            Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
+            other => match Dt::from_datum(other, &zone)? {
+                Some(dt) => Item::Datetime(dt),
+                None => {
+                    let number = match other {
+                        Datum::Int2(v) => Some(i64::from(*v).to_string()),
+                        Datum::Int4(v) => Some(i64::from(*v).to_string()),
+                        Datum::Int8(v) => Some(v.to_string()),
+                        Datum::Numeric(n) => Some(pgarbor_types::numeric::io::format_numeric(n)?),
+                        Datum::Float4(v) => Some(v.to_string()),
+                        Datum::Float8(v) => Some(v.to_string()),
+                        _ => None,
+                    };
+                    let Some(number) = number else {
+                        let name = pgarbor_types::registry::type_info(&ex.cx.se.env, e.ty.oid)?.name.into_owned();
+                        return Err(PgError::new(
+                            SqlState::INVALID_PARAMETER_VALUE,
+                            format!("could not convert value of type {name} to jsonpath"),
+                        ));
+                    };
+                    Item::owned(Jsonb::Number(pgarbor_types::numeric::io::parse_numeric(&number)?))
+                }
+            },
+        };
+        out.push((name.clone(), item));
+    }
+    Ok(out)
+}
+
+fn path_of(value: &Datum) -> Result<JsonPath> {
+    match value {
+        Datum::Text(p) => jsonpath::parse(p),
+        other => Err(PgError::internal(format!("jsonpath value expected, got {other:?}"))),
+    }
+}
+
+/// Errors `ON ERROR` catches: data exceptions and constraint violations, not engine failures.
+fn catchable(e: &PgError) -> bool {
+    matches!(&e.sqlstate.code().get(..2), Some("22" | "23"))
+}
+
+pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+    let context = eval(ex, &e.context, row)?;
+    let path = eval(ex, &e.path, row)?;
+    if context.is_null() || path.is_null() {
+        return Ok(Datum::Null);
+    }
+    let Datum::Jsonb(context) = context else {
+        return Err(PgError::internal("SQL/JSON context item is not jsonb"));
+    };
+    let path = path_of(&path)?;
+    let vars = passing(ex, &e.passing, row)?;
+    check_exists_type(ex, e, ty)?;
+    apply(ex, e, ty, &context, &path, &vars, row)
+}
+
+/// An `EXISTS` column of a type other than boolean or integer must be able to hold the `ON ERROR`
+/// value, which PG converts before it runs anything.
+fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId) -> Result<()> {
+    if e.op != SqlJsonOp::Exists || matches!(e.coerce_from.oid, oids::BOOL | oids::INT4) {
+        return Ok(());
+    }
+    let value = match e.on_error {
+        None | Some(JsonBehavior::False) => "false",
+        Some(JsonBehavior::True) => "true",
+        _ => return Ok(()),
+    };
+    coerce_text(ex, e, value, &[]).map(drop).map_err(|err| {
+        if !catchable(&err) {
+            return err;
+        }
+        PgError::new(
+            SqlState(*b"42804"),
+            format!("could not coerce ON ERROR expression ({}) to the RETURNING type", value.to_ascii_uppercase()),
+        )
+        .with_detail(err.message)
+    })
+}
+
+fn apply(
+    ex: &mut Executor,
+    e: &SqlJsonExpr,
+    ty: TypeId,
+    context: &Jsonb,
+    path: &JsonPath,
+    vars: &Passing,
+    row: &[Datum],
+) -> Result<Datum> {
+    let raise = matches!(e.on_error, Some(JsonBehavior::Error));
+    let selected = {
+        let vars = Vars { named: vars.clone() };
+        let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+        execute(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
+    };
+    let result = match selected {
+        Ok(Selected::Value(item)) => coerce_item(ex, e, ty, item, row),
+        Ok(Selected::Exists(found)) => coerce_bool(ex, e, ty, found, row),
+        Ok(Selected::Empty) => return on_empty(ex, e, ty, row),
+        Ok(Selected::Suppressed) => return on_behavior(ex, e, ty, &e.on_error, None, row),
+        Err(err) => Err(err),
+    };
+    match result {
+        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, ty, &e.on_error, Some(err), row),
+        other => other,
+    }
+}
+
+enum Selected {
+    Value(Option<Item<'static>>),
+    Exists(bool),
+    Empty,
+    Suppressed,
+}
+
+fn select(e: &SqlJsonExpr, strict: bool, found: Found) -> Result<Selected> {
+    let owned = |item: &Item| -> Item<'static> {
+        match item {
+            Item::Json(j) => Item::owned(j.as_ref().clone()),
+            Item::Datetime(d) => Item::Datetime(*d),
+        }
+    };
+    if e.op == SqlJsonOp::Exists {
+        // Lax mode stops at the first item, so a later error does not count.
+        return Ok(if found.suppressed && (strict || found.items.is_empty()) {
+            Selected::Suppressed
+        } else {
+            Selected::Exists(!found.items.is_empty())
+        });
+    }
+    if found.suppressed {
+        return Ok(Selected::Suppressed);
+    }
+    let items = &found.items;
+    if items.is_empty() {
+        return Ok(Selected::Empty);
+    }
+    let of_column = e.column.as_ref().map(|c| format!(" for column \"{c}\"")).unwrap_or_default();
+    let many = items.len() > 1;
+    if e.op == SqlJsonOp::Query {
+        let wrap = match e.wrapper {
+            JsonWrapper::None => false,
+            JsonWrapper::Conditional => many,
+            JsonWrapper::Unconditional => true,
+        };
+        if wrap {
+            let array = items.iter().map(Item::to_jsonb).collect::<Result<Vec<_>>>()?;
+            return Ok(Selected::Value(Some(Item::owned(Jsonb::Array(array)))));
+        }
+        if many {
+            return Err(PgError::new(
+                SqlState(*b"22034"),
+                format!("JSON path expression in JSON_QUERY must return single item when no wrapper is requested{of_column}"),
+            )
+            .with_hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array."));
+        }
+        return Ok(Selected::Value(items.first().map(owned)));
+    }
+    let single = |code: &[u8; 5]| {
+        PgError::new(SqlState(*code), format!("JSON path expression in JSON_VALUE must return single scalar item{of_column}"))
+    };
+    if many {
+        return Err(single(b"22034"));
+    }
+    match items.first() {
+        Some(Item::Json(j)) if matches!(j.as_ref(), Jsonb::Array(_) | Jsonb::Object(_)) => Err(single(b"2203F")),
+        Some(Item::Json(j)) if **j == Jsonb::Null => Ok(Selected::Value(None)),
+        item => Ok(Selected::Value(item.map(owned))),
+    }
+}
+
+/// Run the coercion expression over an input value of type `e.coerce_from`.
+fn finish(ex: &mut Executor, e: &SqlJsonExpr, value: Datum, row: &[Datum]) -> Result<Datum> {
+    match &e.coercion {
+        Some(c) => eval_with(ex, c, value, row),
+        None => Ok(value),
+    }
+}
+
+/// Text input of the returning type's base type, then its typmod and domain checks.
+fn coerce_text(ex: &mut Executor, e: &SqlJsonExpr, text: &str, row: &[Datum]) -> Result<Datum> {
+    let value = match e.coerce_from.oid {
+        oids::TEXT => Datum::Text(text.to_string()),
+        _ => pgarbor_types::io::input(&ex.cx.se.io_ctx(), e.coerce_from, text)?,
+    };
+    finish(ex, e, value, row)
+}
+
+fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, item: Option<Item>, row: &[Datum]) -> Result<Datum> {
+    let Some(item) = item else {
+        return finish(ex, e, Datum::Null, row);
+    };
+    let target = e.coerce_from.oid;
+    if target == oids::JSONB && e.omit_quotes {
+        // The unquoted string is the text of the result, read by the jsonb input function.
+        if let Item::Json(j) = &item {
+            if let Jsonb::String(s) = j.as_ref() {
+                return coerce_text(ex, e, s, row);
+            }
+        }
+    }
+    if target == oids::JSONB {
+        return finish(ex, e, Datum::Jsonb(item.to_jsonb()?), row);
+    }
+    let text = match &item {
+        Item::Datetime(d) => d.format()?,
+        Item::Json(j) => match j.as_ref() {
+            Jsonb::String(s) if e.op == SqlJsonOp::Value || e.omit_quotes => s.clone(),
+            Jsonb::Bool(b) if e.op == SqlJsonOp::Value => String::from(if *b { "t" } else { "f" }),
+            other => {
+                let structured = matches!(other, Jsonb::Array(_) | Jsonb::Object(_) | Jsonb::String(_));
+                let env: &dyn TypeEnv = &ex.cx.se.env;
+                let populated = env.composite_fields(target).is_some()
+                    || pgarbor_types::registry::is_array_type(env, target);
+                let text = pgarbor_types::json::io::format_jsonb(other)?;
+                if structured && populated && !matches!(other, Jsonb::String(_)) {
+                    let value = with_func_ctx(&*ex.cx, &[], e.coerce_from, |f| {
+                        pgarbor_types::json::srf::populate_value(f, e.coerce_from, &text)
+                    })?;
+                    return finish(ex, e, value, row);
+                }
+                text
+            }
+        },
+    };
+    coerce_text(ex, e, &text, row)
+}
+
+fn coerce_bool(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, value: bool, row: &[Datum]) -> Result<Datum> {
+    match e.coerce_from.oid {
+        oids::BOOL => finish(ex, e, Datum::Bool(value), row),
+        oids::INT4 => finish(ex, e, Datum::Int4(i32::from(value)), row),
+        _ => coerce_text(ex, e, if value { "true" } else { "false" }, row),
+    }
+}
+
+fn no_item(e: &SqlJsonExpr) -> PgError {
+    let of_column = e.column.as_ref().map(|c| format!(" of column \"{c}\"")).unwrap_or_default();
+    PgError::new(SqlState(*b"22035"), format!("no SQL/JSON item found for specified path{of_column}"))
+}
+
+fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+    match &e.on_empty {
+        Some(JsonBehavior::Error) => Err(no_item(e)),
+        Some(behavior) => on_behavior(ex, e, ty, &Some(behavior.clone()), None, row),
+        None => on_behavior(ex, e, ty, &Some(JsonBehavior::Null), None, row),
+    }
+}
+
+/// The value of an `ON EMPTY` / `ON ERROR` behavior. `cause` is the error being handled.
+fn on_behavior(
+    ex: &mut Executor,
+    e: &SqlJsonExpr,
+    ty: TypeId,
+    behavior: &Option<JsonBehavior>,
+    cause: Option<PgError>,
+    row: &[Datum],
+) -> Result<Datum> {
+    let container = |ex: &mut Executor, j: Jsonb| {
+        if e.coerce_from.oid == oids::JSONB {
+            finish(ex, e, Datum::Jsonb(j), row)
+        } else {
+            let text = pgarbor_types::json::io::format_jsonb(&j)?;
+            coerce_text(ex, e, &text, row)
+        }
+    };
+    match behavior {
+        None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, ty, false, row),
+        None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),
+        Some(JsonBehavior::Error) => Err(cause.unwrap_or_else(|| no_item(e))),
+        Some(JsonBehavior::True) => coerce_bool(ex, e, ty, true, row),
+        Some(JsonBehavior::False) => coerce_bool(ex, e, ty, false, row),
+        Some(JsonBehavior::Unknown) => finish(ex, e, Datum::Null, row),
+        Some(JsonBehavior::EmptyArray) => container(ex, Jsonb::Array(Vec::new())),
+        Some(JsonBehavior::EmptyObject) => container(ex, Jsonb::Object(Vec::new())),
+        Some(JsonBehavior::Default(d)) => eval(ex, d, row),
+    }
+}
+
+const MAX_TABLE_ROWS: usize = 10_000_000;
+
+/// All rows of a `JSON_TABLE`, each with one value per column in declaration order.
+pub fn json_table_rows(ex: &mut Executor, t: &JsonTableExpr, row: &[Datum]) -> Result<Vec<Vec<Datum>>> {
+    let context = eval(ex, &t.context, row)?;
+    let vars = passing(ex, &t.passing, row)?;
+    let context = match context {
+        Datum::Null => return Ok(Vec::new()),
+        Datum::Jsonb(j) => j,
+        _ => return Err(PgError::internal("JSON_TABLE context item is not jsonb")),
+    };
+    let raise = matches!(t.error_on_error, Some(JsonBehavior::Error));
+    let mut out = Vec::new();
+    for (i, item) in path_items(ex, &t.root, &context, &vars, raise)?.iter().enumerate() {
+        level_rows(ex, &t.root, item, i, &vars, raise, row, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: &Passing, raise: bool) -> Result<Vec<Jsonb>> {
+    let path = jsonpath::parse(&level.path)?;
+    let vars = Vars { named: vars.clone() };
+    let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise)?;
+    if found.suppressed {
+        return Ok(Vec::new());
+    }
+    found.items.iter().map(Item::to_jsonb).collect()
+}
+
+fn width(level: &JsonTableLevel) -> usize {
+    level.columns.iter().map(|c| if let JsonTableColumn::Nested(n) = c { width(n) } else { 1 }).sum()
+}
+
+/// The rows one item of `level` produces: its own columns joined (outer) with the union of the
+/// rows of its nested paths.
+#[allow(clippy::too_many_arguments)]
+fn level_rows(
+    ex: &mut Executor,
+    level: &JsonTableLevel,
+    item: &Jsonb,
+    ordinal: usize,
+    vars: &Passing,
+    raise: bool,
+    row: &[Datum],
+    out: &mut Vec<Vec<Datum>>,
+) -> Result<()> {
+    let total = width(level);
+    let mut own = vec![Datum::Null; total];
+    let mut nested = Vec::new();
+    let mut at = 0;
+    for column in &level.columns {
+        match column {
+            JsonTableColumn::Ordinality { .. } => {
+                own[at] = Datum::Int4(i32::try_from(ordinal + 1).unwrap_or(i32::MAX));
+                at += 1;
+            }
+            JsonTableColumn::Value { expr, ty, .. } => {
+                let path = eval(ex, &expr.path, row)?;
+                let path = path_of(&path)?;
+                check_exists_type(ex, expr, *ty)?;
+                own[at] = apply(ex, expr, *ty, item, &path, vars, row)?;
+                at += 1;
+            }
+            JsonTableColumn::Nested(n) => {
+                nested.push((at, n));
+                at += width(n);
+            }
+        }
+    }
+    let before = out.len();
+    for (offset, n) in nested {
+        for (i, child) in path_items(ex, n, item, vars, raise)?.iter().enumerate() {
+            let mut rows = Vec::new();
+            level_rows(ex, n, child, i, vars, raise, row, &mut rows)?;
+            for r in rows {
+                let mut full = own.clone();
+                for (k, v) in r.into_iter().enumerate() {
+                    full[offset + k] = v;
+                }
+                out.push(full);
+            }
+        }
+    }
+    if out.len() == before {
+        out.push(own);
+    }
+    if out.len() > MAX_TABLE_ROWS {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "JSON_TABLE produces too many rows"));
+    }
+    Ok(())
+}
+
+fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\""))
+}
+
+pub fn eval_is_json(ex: &mut Executor, e: &IsJsonExpr, row: &[Datum]) -> Result<Datum> {
+    let value = match eval(ex, &e.arg, row)? {
+        Datum::Bytea(bytes) => Datum::Text(utf8(bytes)?),
+        other => other,
+    };
+    let parsed = match &value {
+        Datum::Null => return Ok(Datum::Null),
+        Datum::Jsonb(j) => {
+            let kind = match j {
+                Jsonb::Array(_) => IsJsonKind::Array,
+                Jsonb::Object(_) => IsJsonKind::Object,
+                _ => IsJsonKind::Scalar,
+            };
+            Some((kind, false))
+        }
+        Datum::Json(s) | Datum::Text(s) => match parse::parse_json_value(s) {
+            Ok(v) => {
+                let kind = match &v {
+                    JsonValue::Array(_) => IsJsonKind::Array,
+                    JsonValue::Object(_) => IsJsonKind::Object,
+                    _ => IsJsonKind::Scalar,
+                };
+                Some((kind, e.unique_keys && parse::has_duplicate_keys(&v)))
+            }
+            Err(err) if catchable(&err) => None,
+            Err(err) => return Err(err),
+        },
+        other => return Err(PgError::internal(format!("IS JSON over {other:?}"))),
+    };
+    let is = parsed.is_some_and(|(kind, duplicated)| (e.kind == IsJsonKind::Value || e.kind == kind) && !duplicated);
+    Ok(Datum::Bool(is != e.negated))
+}
+
+pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+    let mut args = Vec::with_capacity(e.args.len());
+    let mut types = Vec::with_capacity(e.args.len());
+    for a in &e.args {
+        args.push(eval(ex, a, row)?);
+        types.push(a.ty);
+    }
+    match e.kind {
+        JsonCtorKind::Object | JsonCtorKind::Array => {}
+        JsonCtorKind::ArrayQuery => {
+            let Some(Datum::Array(array)) = args.pop() else { return Ok(Datum::Null) };
+            if array.items.is_empty() {
+                return Ok(Datum::Null);
+            }
+            if array.dims.len() > 1 {
+                return Err(PgError::unimplemented("SQL-10", "JSON_ARRAY over a query returning arrays"));
+            }
+            types = vec![TypeId::of(array.elem); array.items.len()];
+            args = array.items;
+        }
+        JsonCtorKind::UniqueKeys => {
+            return match args.pop() {
+                Some(Datum::Json(s)) => {
+                    if parse::has_duplicate_keys(&parse::parse_json_value(&s)?) {
+                        return Err(PgError::new(SqlState(*b"22030"), "duplicate JSON object key value"));
+                    }
+                    Ok(Datum::Json(s))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
+        JsonCtorKind::Encode => {
+            return match args.pop() {
+                Some(Datum::Json(s)) => Ok(Datum::Bytea(s.into_bytes())),
+                // PG 18 returns the leading bytes of its binary `jsonb` here, which has no
+                // counterpart in this representation.
+                Some(Datum::Jsonb(_)) => {
+                    Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of jsonb returning bytea"))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
+        JsonCtorKind::Decode => {
+            return match args.pop() {
+                Some(Datum::Bytea(bytes)) => {
+                    let text = utf8(bytes)?;
+                    parse::validate_json(&text)?;
+                    Ok(Datum::Json(text))
+                }
+                _ => Ok(Datum::Null),
+            };
+        }
+    }
+    let jsonb = ty.oid == oids::JSONB;
+    with_func_ctx(&*ex.cx, &types, ty, |f| {
+        let object = e.kind == JsonCtorKind::Object;
+        pgarbor_types::json::build::sql_json_constructor(&args, f, object, e.absent_on_null, e.unique_keys, jsonb)
+    })
+}
