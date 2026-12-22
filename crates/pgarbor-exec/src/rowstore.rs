@@ -389,7 +389,8 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
     order.sort_unstable();
     start_storage(ex, relid)?;
     let slots = ex.txn().alloc_slots(relid, order.len() as u64)?;
-    let td = crate::tabledesc::build_table_desc(ex.se(), relid)?;
+    // Read when the first row long enough to have values out of line comes.
+    let mut described = None;
     let in_place = row_order::in_place(order.iter().map(|(_, rowid)| *rowid));
     for ((slot, (_, rowid)), in_place) in slots.zip(order).zip(in_place) {
         if slot % 1024 == 0 {
@@ -402,7 +403,13 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
         let values = if tuple.len() < toast::MAYBE_LONG {
             Vec::new()
         } else {
-            toast::moved_values(ex, &td, &decode_tuple(&td, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?
+            let td = match described.take() {
+                Some(td) => td,
+                None => crate::tabledesc::build_table_desc(ex.se(), relid)?,
+            };
+            let values = toast::moved_values(ex, &td, &decode_tuple(&td, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
+            described = Some(td);
+            values
         };
         if new != old || !values.is_empty() {
             ex.txn().put(&key, &stored(&new, rowid, &values, tuple))?;
