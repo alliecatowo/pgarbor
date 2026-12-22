@@ -1,5 +1,5 @@
 //! Stored enum labels are text in the engine; rename must update rows atomically and durably.
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};

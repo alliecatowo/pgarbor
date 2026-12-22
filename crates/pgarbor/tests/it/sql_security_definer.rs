@@ -1,6 +1,6 @@
 //! `SECURITY DEFINER` routines act as their owner; `session_user` and `role` do not change.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;

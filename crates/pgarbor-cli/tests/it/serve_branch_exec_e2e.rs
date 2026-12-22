@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
-#[path = "process_support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
@@ -176,6 +175,9 @@ fn serve_and_branch_exec_reuse_primary_and_on_demand_branches() {
 
     let exe = std::env::current_exe().expect("current test executable");
     let exe_str = path(&exe);
+    // The libtest filter is the helper's path inside the binary (module_path without the crate).
+    let module = module_path!().split_once("::").expect("test module").1;
+    let probe = format!("{module}::helper_verify_database_url_probe");
 
     // Primary branch: reuses primary serve listener while serve holds the container lock.
     let main_url_file = c.dir.path().join("main-url.txt");
@@ -194,7 +196,7 @@ fn serve_and_branch_exec_reuse_primary_and_on_demand_branches() {
             "--",
             exe_str,
             "--exact",
-            "helper_verify_database_url_probe",
+            &probe,
             "--nocapture",
         ])
         .output()
@@ -220,7 +222,7 @@ fn serve_and_branch_exec_reuse_primary_and_on_demand_branches() {
             "--",
             exe_str,
             "--exact",
-            "helper_verify_database_url_probe",
+            &probe,
             "--nocapture",
         ])
         .output()

@@ -1,7 +1,7 @@
 //! Issue #24: `reset_branch_with_recovery` creates the recovery snapshot and resets the branch in one
 //! validated write. A failed reset (missing target, duplicate recovery label, busy branch) must leave
 //! the snapshot list and the branch head unchanged, so the same recovery label can be retried.
-mod support;
+use crate::support;
 use pgarbor::{BranchInfo, Database};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use support::*;

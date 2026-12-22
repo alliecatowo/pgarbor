@@ -1,5 +1,5 @@
 //! Large-object behavior the recorded cases do not reach. Expected behavior is PostgreSQL 18's.
-mod support;
+use crate::support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};

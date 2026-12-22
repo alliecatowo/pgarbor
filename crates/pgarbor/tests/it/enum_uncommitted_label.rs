@@ -1,6 +1,6 @@
 //! A label added to an existing enum is unusable until its transaction commits (issue #74).
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;

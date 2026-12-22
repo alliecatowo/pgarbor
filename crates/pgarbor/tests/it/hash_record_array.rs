@@ -1,5 +1,5 @@
 //! `hash_record` over records with array fields. Expected values were taken from PostgreSQL 18.
-mod support;
+use crate::support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::{rows, session};

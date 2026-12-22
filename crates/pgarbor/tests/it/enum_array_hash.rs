@@ -1,6 +1,6 @@
 //! `hash_array` over enum (and domain) arrays, and PostgreSQL's operator, grouping and sorting rules for
 //! domains over enums.
-mod support;
+use crate::support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};

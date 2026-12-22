@@ -1,7 +1,6 @@
 //! SQL/JSON behavior the recorded cases do not cover: stored expressions are deparsed and parsed
 //! again, so views and constraints must survive the round trip.
-#[path = "process_support/mod.rs"]
-mod support;
+use crate::support;
 use serde_json::json;
 use support::*;
 

@@ -2,7 +2,7 @@
 //! stored expressions, which keep the cast they were bound with after DROP CAST. Results were read
 //! from PostgreSQL 18.6.
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, OpenOptions, Session};
 use pgarbor_types::Datum;

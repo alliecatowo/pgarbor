@@ -1,6 +1,6 @@
 //! SET ROLE / SET SESSION AUTHORIZATION follow transaction and savepoint boundaries (issue #84).
 
-mod support;
+use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;

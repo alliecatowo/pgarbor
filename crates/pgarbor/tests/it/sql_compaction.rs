@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use pgarbor::{Database, OpenOptions};
 use pgarbor_branches::ResetTarget;
 use support::*;

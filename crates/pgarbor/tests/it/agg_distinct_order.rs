@@ -1,6 +1,6 @@
 //! PostgreSQL implements `agg(DISTINCT ...)` by sorting, so order-sensitive aggregates see their
 //! distinct inputs ascending with NULLS LAST. Expected values were taken from PostgreSQL 18.
-mod support;
+use crate::support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
