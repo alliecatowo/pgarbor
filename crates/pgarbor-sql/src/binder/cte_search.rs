@@ -85,6 +85,39 @@ fn select_of(query: &mut Query) -> Result<&mut Select> {
     }
 }
 
+/// The name under which `factor` exposes the columns of the WITH item `name`, if it holds a reference
+/// to it at this query level: in parentheses too (PG `rewriteSearchCycle` searches the level's range
+/// table), but not in a sub-query. An alias of a join hides the names inside it.
+fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<String>> {
+    match factor {
+        TableFactor::Table { name: table, alias, .. } => {
+            let [part] = table.0.as_slice() else { return Ok(None) };
+            if part.as_ident().is_none_or(|i| b.ident(i) != name) {
+                return Ok(None);
+            }
+            Ok(Some(alias.as_ref().map_or_else(|| name.to_string(), |a| b.ident(&a.name))))
+        }
+        TableFactor::NestedJoin { table_with_joins: twj, alias } => {
+            let mut found = None;
+            for inner in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+                if let Some(inner) = self_reference(b, inner, name)? {
+                    found = Some(inner);
+                }
+            }
+            match alias {
+                // A column list would also rename the columns this rewrite adds to the reference.
+                Some(a) if found.is_some() && !a.columns.is_empty() => Err(PgError::unimplemented(
+                    "SQL-01",
+                    "a column alias list on a join holding the recursive reference with SEARCH or CYCLE",
+                )),
+                Some(a) => Ok(found.map(|_| b.ident(&a.name))),
+                None => Ok(found),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// `SELECT items FROM (term) AS w(columns)`.
 fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Result<Query> {
     let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
@@ -236,15 +269,8 @@ impl Clauses {
         let mut alias = None;
         for twj in &select.from {
             for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
-                if let TableFactor::Table { name: table, alias: as_name, .. } = factor {
-                    if let [part] = table.0.as_slice() {
-                        if part.as_ident().is_some_and(|i| b.ident(i) == name) {
-                            alias = Some(match as_name {
-                                Some(a) => b.ident(&a.name),
-                                None => name.to_string(),
-                            });
-                        }
-                    }
+                if let Some(found) = self_reference(b, factor, name)? {
+                    alias = Some(found);
                 }
             }
         }

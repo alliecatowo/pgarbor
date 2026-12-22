@@ -171,3 +171,31 @@ fn cycle_ignores_a_record_equality_operator_that_shadows_the_built_in() {
         .collect();
     assert_eq!(rows(&mut s, walk), expected);
 }
+
+#[test]
+fn search_and_cycle_find_the_self_reference_inside_a_parenthesized_join() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for from in [
+        "(t CROSS JOIN (VALUES (1)) AS v(x)) WHERE t.n < 3",
+        "((t CROSS JOIN (VALUES (1)) AS v(x)) CROSS JOIN (VALUES (2)) AS w(y)) WHERE t.n < 3",
+        "((t CROSS JOIN (VALUES (1)) AS v(x)) AS i CROSS JOIN (VALUES (2)) AS w(y)) AS j WHERE j.n < 3",
+    ] {
+        let target = if from.ends_with("j.n < 3") { "j.n" } else { "t.n" };
+        for clause in ["SEARCH DEPTH FIRST BY n SET o", "CYCLE n SET c USING p"] {
+            let sql = format!(
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT {target} + 1 FROM {from}) {clause} \
+                 SELECT n FROM t ORDER BY n"
+            );
+            assert_eq!(rows(&mut s, &sql), [[Datum::Int4(1)], [Datum::Int4(2)], [Datum::Int4(3)]], "{sql}");
+        }
+    }
+    // A sub-query is a query level of its own.
+    let error = s
+        .simple_query(
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT q.n + 1 FROM (SELECT * FROM t) AS q WHERE q.n < 3) \
+             SEARCH DEPTH FIRST BY n SET o SELECT n FROM t",
+        )
+        .expect_err("self reference in a sub-query");
+    assert_eq!(error.sqlstate.code(), "0A000");
+}
