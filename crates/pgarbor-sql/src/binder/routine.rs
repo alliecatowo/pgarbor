@@ -37,7 +37,7 @@ use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, 
 use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, PlConflict, PlVarHook};
 use super::stored::store_expr;
-use super::types::resolve_data_type;
+use super::types::{lookup_data_type, resolve_data_type};
 use crate::deparse::query::{deparse_routine_body, statement_references};
 use crate::diag;
 use crate::extra_stmt::{
@@ -314,7 +314,8 @@ fn def_error(msg: impl Into<String>, pos: Option<u32>) -> PgError {
 /// The type of a parameter. PG prints an unknown parameter type unquoted, unlike a result type, and points at
 /// it.
 fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid> {
-    resolve_data_type(b, dt, None).map(|r| r.id.oid).map_err(|mut e| {
+    // PG looks parameter types up with `LookupTypeName`, which accepts a shell type.
+    lookup_data_type(b, dt, None).map(|r| r.id.oid).map_err(|mut e| {
         if e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"") {
             e.message = format!("type {} does not exist", type_name_text(dt));
         }
@@ -424,13 +425,19 @@ fn interpret_params(
 fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) -> Result<(Oid, bool)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
-            let ret = resolve_data_type(b, data_type, None)
+            // PG `compute_return_type`: a shell type is accepted with a notice.
+            let ret = lookup_data_type(b, data_type, None)
                 .map_err(|mut e| {
                     e.position = None;
                     e
                 })?
                 .id
                 .oid;
+            if pgarbor_types::TypeEnv::type_info(b.env, ret).is_some_and(|t| t.is_shell()) {
+                let mut n = PgError::notice(format!("return type {data_type} is only a shell"));
+                n.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+                b.notice(n);
+            }
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",

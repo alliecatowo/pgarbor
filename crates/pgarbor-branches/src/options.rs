@@ -51,6 +51,9 @@ pub enum CreateSource {
     Branch(BranchRef),
     /// A named snapshot of a branch. `parent` = that branch's id.
     Snapshot { branch: BranchRef, label: String },
+    /// The retained fork point of a branch: the state it was forked or last reset from (55000 when
+    /// there is none). `parent` = that branch's id.
+    ForkPoint(BranchRef),
 }
 
 impl CreateSource {

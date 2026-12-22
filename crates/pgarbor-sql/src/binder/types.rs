@@ -28,8 +28,8 @@
 use pgarbor_catalog::errors as catalog_errors;
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::datetime::interval_fields as ivf;
-use pgarbor_types::names::{resolve_type_name, TypeName};
-use pgarbor_types::TypeId;
+use pgarbor_types::names::{lookup_type_name, resolve_type_name, TypeName};
+use pgarbor_types::{TypeEnv, TypeId};
 use sqlparser::ast::{
     ArrayElemTypeDef, CharLengthUnits, CharacterLength, DataType, ExactNumberInfo, IntervalFields, ObjectName,
     ObjectNamePart, TimezoneInfo,
@@ -281,6 +281,21 @@ fn array_element_name(b: &mut Binder, elem: &ArrayElemTypeDef, pos: Option<u32>)
 /// have none. A multi-dimensional array type resolves to the 1-D array type of the element
 /// (`int[][]` is `_int4`, `ndims = 2`).
 pub fn resolve_data_type(b: &mut Binder, dt: &DataType, pos: Option<u32>) -> Result<ResolvedType> {
+    resolve_data_type_with(b, dt, pos, resolve_type_name)
+}
+
+/// [`resolve_data_type`] for the places PG resolves a type with `LookupTypeName` (routine parameter
+/// and RETURNS types): a shell type is accepted and comes back as its own OID.
+pub fn lookup_data_type(b: &mut Binder, dt: &DataType, pos: Option<u32>) -> Result<ResolvedType> {
+    resolve_data_type_with(b, dt, pos, lookup_type_name)
+}
+
+fn resolve_data_type_with(
+    b: &mut Binder,
+    dt: &DataType,
+    pos: Option<u32>,
+    resolve: fn(&dyn TypeEnv, &TypeName) -> Result<TypeId>,
+) -> Result<ResolvedType> {
     if let DataType::Custom(name, _) = dt {
         if let Some(parts) = pct_type_parts(name) {
             return resolve_pct_type(b, &parts, pos);
@@ -288,8 +303,23 @@ pub fn resolve_data_type(b: &mut Binder, dt: &DataType, pos: Option<u32>) -> Res
     }
     let tn = data_type_to_type_name(b, dt, pos)?;
     let ndims = tn.array_dims as i32;
-    let id = resolve_type_name(b.env, &tn).map_err(|e| diag::with_position(e, pos))?;
+    // PG (gram.y `opt_float`) reports a bad `float(p)` precision at the precision literal.
+    let error_pos = match dt {
+        DataType::Float(ExactNumberInfo::Precision(_)) => float_precision_position(b.src, pos).or(pos),
+        _ => pos,
+    };
+    let id = resolve(b.env, &tn).map_err(|e| diag::with_position(e, error_pos))?;
     Ok(ResolvedType { id, ndims })
+}
+
+/// Position of the precision literal in `float(p)` whose `float` keyword starts at `pos`.
+fn float_precision_position(src: &crate::source::SourceMap, pos: Option<u32>) -> Option<u32> {
+    let text = src.text();
+    let start = text.char_indices().nth(pos?.checked_sub(1)? as usize).map(|(byte, _)| byte)?;
+    let open = start + text[start..].find('(')?;
+    let rest = &text[open + 1..];
+    let blanks = rest.len() - rest.trim_start().len();
+    Some(src.pos_of_byte(open + 1 + blanks))
 }
 
 /// The parts of a `rel.col%TYPE` reference (`parser::pct_type_refs` writes it as one marker identifier).

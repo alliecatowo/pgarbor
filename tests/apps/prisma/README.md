@@ -27,3 +27,8 @@ JSON path queries, count/aggregate/groupBy, update/updateMany/upsert/@updatedAt,
 commit and rollback, unique (P2002) / FK (P2003) violations, invalid enum at DB level, cascade deletes, raw queries.
 
 Validated against PostgreSQL 18.6 (26 steps pass).
+
+## Against PGArbor
+
+`bash scripts/app-fixtures.sh prisma` (from the repository root) starts `pgarbor serve` on a fresh file, runs this
+fixture against its `postgres` database, and prints the `FIXTURE_RESULT` line.

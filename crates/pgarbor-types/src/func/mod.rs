@@ -51,6 +51,7 @@ use crate::typmod;
 use crate::uuid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
+mod io_procs;
 pub mod series;
 
 /// Scalar implementation: `args.len() == proc.nargs` (after default/variadic processing).
@@ -211,7 +212,8 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::External => Some(FuncImpl::External),
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
-            .or_else(|| extra_types::lookup(p)),
+            .or_else(|| extra_types::lookup(p))
+            .or_else(|| io_procs::lookup(p)),
     }
 }
 

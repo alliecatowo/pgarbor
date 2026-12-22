@@ -62,10 +62,14 @@ use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, FIRST_NORMAL_OID};
 pub struct CatalogVersion {
     pub counter: u64,
     pub stamp: u64,
+    /// The same pair for the shared catalogs (`cat:shared_version`), which every database sees.
+    pub shared_counter: u64,
+    pub shared_stamp: u64,
 }
 
 impl CatalogVersion {
-    pub const ZERO: CatalogVersion = CatalogVersion { counter: 0, stamp: 0 };
+    pub const ZERO: CatalogVersion =
+        CatalogVersion { counter: 0, stamp: 0, shared_counter: 0, shared_stamp: 0 };
 
     /// 16-byte stored form.
     pub fn encode(&self) -> [u8; 16] {
@@ -84,14 +88,20 @@ impl CatalogVersion {
         let mut s = [0u8; 8];
         c.copy_from_slice(&b[..8]);
         s.copy_from_slice(&b[8..]);
-        Ok(CatalogVersion { counter: u64::from_be_bytes(c), stamp: u64::from_be_bytes(s) })
+        Ok(CatalogVersion { counter: u64::from_be_bytes(c), stamp: u64::from_be_bytes(s), ..CatalogVersion::ZERO })
     }
 }
 
 /// Read the catalog version (absent → `CatalogVersion::ZERO`). Cheap: one point read. The engine
 /// calls this at every statement start to decide whether its cached snapshot is stale.
 pub fn read_version(kv: &dyn KvRead) -> Result<CatalogVersion> {
-    match kv.get(&keys::version_key())? {
+    let local = read_version_at(kv, &keys::version_key())?;
+    let shared = read_version_at(kv, &keys::shared_version_key())?;
+    Ok(CatalogVersion { shared_counter: shared.counter, shared_stamp: shared.stamp, ..local })
+}
+
+fn read_version_at(kv: &dyn KvRead, key: &[u8]) -> Result<CatalogVersion> {
+    match kv.get(key)? {
         Some(b) => CatalogVersion::decode(&b),
         None => Ok(CatalogVersion::ZERO),
     }
@@ -100,9 +110,17 @@ pub fn read_version(kv: &dyn KvRead) -> Result<CatalogVersion> {
 /// Write `counter + 1` with the given stamp and return the new version.
 pub fn bump_version(kv: &mut dyn KvWrite, stamp: u64) -> Result<CatalogVersion> {
     let cur = read_version(kv)?;
-    let next = CatalogVersion { counter: cur.counter.wrapping_add(1), stamp };
+    let next = CatalogVersion { counter: cur.counter.wrapping_add(1), stamp, ..cur };
     kv.put(&keys::version_key(), &next.encode())?;
     Ok(next)
+}
+
+/// Record that a shared catalog row changed; sessions of every database reload.
+pub fn bump_shared_version(kv: &mut dyn KvWrite, stamp: u64) -> Result<()> {
+    let cur = read_version_at(kv, &keys::shared_version_key())?;
+    let next = CatalogVersion { counter: cur.counter.wrapping_add(1), stamp, ..CatalogVersion::ZERO };
+    kv.put(&keys::shared_version_key(), &next.encode())?;
+    Ok(())
 }
 
 /// True once `bootstrap` has run on this branch state.
@@ -336,7 +354,7 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
     )?;
 
     kv.put(&keys::next_oid_key(), &FIRST_NORMAL_OID.to_be_bytes())?;
-    kv.put(&keys::version_key(), &CatalogVersion { counter: 1, stamp: 0 }.encode())?;
+    kv.put(&keys::version_key(), &CatalogVersion { counter: 1, ..CatalogVersion::ZERO }.encode())?;
     kv.put(&keys::bootstrap_key(), &1u32.to_be_bytes())?;
     Ok(true)
 }
@@ -371,6 +389,16 @@ mod tests {
     use crate::model::common::AclItem;
     use crate::snapshot::CatalogSnapshot;
     use pgarbor_common::MemKv;
+
+    #[test]
+    fn shared_change_moves_the_version_every_database_reads() {
+        let mut kv = pgarbor_common::MemKv::default();
+        let before = read_version(&kv).unwrap();
+        bump_shared_version(&mut kv, 7).unwrap();
+        let after = read_version(&kv).unwrap();
+        assert_ne!(before, after);
+        assert_eq!((after.counter, after.shared_counter, after.shared_stamp), (before.counter, 1, 7));
+    }
 
     #[test]
     fn bootstrap_writes_once() {
@@ -428,8 +456,8 @@ mod tests {
             snap.description(&DescriptionKey { objoid: 5, classoid: 1262, objsubid: 0 }),
             Some("default administrative connection database")
         );
-        assert_eq!(snap.version(), CatalogVersion { counter: 1, stamp: 0 });
-        assert_eq!(read_version(&kv).unwrap(), CatalogVersion { counter: 1, stamp: 0 });
+        assert_eq!(snap.version(), CatalogVersion { counter: 1, ..CatalogVersion::ZERO });
+        assert_eq!(read_version(&kv).unwrap(), CatalogVersion { counter: 1, ..CatalogVersion::ZERO });
     }
 
     #[test]
@@ -458,7 +486,7 @@ mod tests {
 
     #[test]
     fn version_roundtrip() {
-        let v = CatalogVersion { counter: 7, stamp: 0xdead_beef };
+        let v = CatalogVersion { counter: 7, stamp: 0xdead_beef, ..CatalogVersion::ZERO };
         assert_eq!(CatalogVersion::decode(&v.encode()).unwrap(), v);
         assert!(CatalogVersion::decode(&[0u8; 15]).is_err());
     }
