@@ -69,3 +69,18 @@ fn exclusion_elements_take_expressions_and_collations() {
     let err = s.simple_query("INSERT INTO x VALUES ('A')").unwrap_err();
     assert_eq!(err.sqlstate, pgarbor_common::SqlState::EXCLUSION_VIOLATION);
 }
+
+#[test]
+fn large_objects_move_to_and_from_server_files() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let path = std::env::temp_dir().join(format!("pgarbor-lo-{}", std::process::id()));
+    let path = path.display();
+    execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
+    execute(&mut s, &format!("SELECT lo_export(9100, '{path}')"));
+    execute(&mut s, &format!("SELECT lo_import('{path}', 9101)"));
+    assert_eq!(rows(&mut s, "SELECT lo_get(9101) = 'abc'"), vec![vec![Datum::Bool(true)]]);
+    let _ = std::fs::remove_file(path.to_string());
+    let err = s.simple_query("SELECT lo_import('/nonexistent/x')").unwrap_err();
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::UNDEFINED_FILE);
+}
