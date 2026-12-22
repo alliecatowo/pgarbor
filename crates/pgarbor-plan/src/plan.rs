@@ -43,8 +43,8 @@
 //! row (same width, `InputRef(0..n)`). The executor therefore never sees "subquery scan" nodes.
 //!
 //! ## Row identity
-//! Scans with `with_rowid = true` append one trailing slot: the row id (`Datum::Int8`, the u64 rowid
-//! of the storage key `[relid][rowid BE]` stored bit-for-bit). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
+//! Scans with `with_rowid = true` append one trailing slot: the row's `ctid` (`tid::from_rowid` of the storage key's
+//! rowid; amendment plan-ctid-slot). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
 //! Dropped columns appear as `Null` in the table-row part (slot = attnum - 1). `needed[i] == false`
 //! tells the scan it may leave slot `i` as `Null` without decoding.
 use pgarbor_catalog::invalidation::PlanDeps;

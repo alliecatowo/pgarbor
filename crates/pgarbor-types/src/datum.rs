@@ -85,6 +85,7 @@ impl TypeId {
     pub const JSON: TypeId = TypeId::of(oids::JSON);
     pub const JSONB: TypeId = TypeId::of(oids::JSONB);
     pub const OID: TypeId = TypeId::of(oids::OID);
+    pub const TID: TypeId = TypeId::of(oids::TID);
     pub const REGCLASS: TypeId = TypeId::of(oids::REGCLASS);
     pub const REGTYPE: TypeId = TypeId::of(oids::REGTYPE);
     pub const UNKNOWN: TypeId = TypeId::of(oids::UNKNOWN);

@@ -1,0 +1,63 @@
+//! The `ctid` system column and the `tid` type in the statements that locate rows by it. Expected
+//! values were taken from PostgreSQL 18.
+use crate::support;
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn text(s: &mut Session, sql: &str) -> String {
+    match &rows(s, sql)[0][0] {
+        Datum::Text(t) => t.clone(),
+        Datum::Null => "NULL".to_string(),
+        other => panic!("expected text from {sql}: {other:?}"),
+    }
+}
+
+fn ids(s: &mut Session) -> String {
+    text(s, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t")
+}
+
+fn table(s: &mut Session) {
+    execute(s, "CREATE TABLE t (id int, v text)");
+    execute(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, 'c')");
+}
+
+#[test]
+fn ctid_is_readable_in_queries() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    table(&mut s);
+    for (sql, want) in [
+        ("SELECT string_agg(ctid::text, ' ' ORDER BY id) FROM t", "(0,1) (0,2) (0,3) (0,4)"),
+        ("SELECT id::text FROM t WHERE ctid = '(0,2)'", "2"),
+        ("SELECT (min(ctid), max(ctid))::text FROM t", "(\"(0,1)\",\"(0,4)\")"),
+        ("SELECT string_agg(id::text, ',' ORDER BY ctid DESC) FROM t WHERE ctid > '(0,1)'", "4,3,2"),
+        ("SELECT ctid::text || ' ' || tableoid::regclass::text FROM t WHERE id = 3", "(0,3) t"),
+        ("SELECT (SELECT u.id FROM t u WHERE u.ctid = t.ctid)::text FROM t WHERE id = 4", "4"),
+        ("SELECT b.ctid::text FROM t a LEFT JOIN t b ON b.id = a.id + 10 WHERE a.id = 1", "NULL"),
+        ("SELECT count(*)::text FROM t a JOIN t b ON a.ctid = b.ctid", "4"),
+        ("SELECT (t.*)::text FROM t WHERE ctid = '(0,4)'", "(4,c)"),
+        ("SELECT ctid::text FROM t WHERE id = 2 FOR UPDATE", "(0,2)"),
+    ] {
+        assert_eq!(text(&mut s, sql), want, "{sql}");
+    }
+    // The column does not widen `*`.
+    assert_eq!(rows(&mut s, "SELECT * FROM t WHERE ctid = '(0,1)'")[0].len(), 2);
+}
+
+#[test]
+fn dml_locates_rows_by_ctid() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    table(&mut s);
+    execute(&mut s, "DELETE FROM t a USING t b WHERE a.v = b.v AND a.ctid > b.ctid");
+    assert_eq!(ids(&mut s), "1,2,4");
+    execute(&mut s, "DELETE FROM t WHERE ctid IN (SELECT ctid FROM t ORDER BY id DESC LIMIT 1)");
+    assert_eq!(ids(&mut s), "1,2");
+    execute(
+        &mut s,
+        "WITH batch AS (SELECT ctid FROM t ORDER BY id FOR UPDATE LIMIT 1) \
+         UPDATE t SET id = 10 FROM batch WHERE t.ctid = batch.ctid",
+    );
+    assert_eq!(ids(&mut s), "2,10");
+}

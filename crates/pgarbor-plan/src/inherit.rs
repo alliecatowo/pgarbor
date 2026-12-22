@@ -68,8 +68,8 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
     let mut out_vars: Vec<BoundExpr> = lp.vars.clone();
     let mut out_cols: Vec<OutCol> = lp.out.clone();
     if scan.with_rowid {
-        out_vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::INT8));
-        out_cols.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+        out_vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID));
+        out_cols.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
     }
     let mut children: Vec<PlanNode> = Vec::new();
     for member in snap.inheritance_tree(parent.oid) {
@@ -116,8 +116,8 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             .map(|c| OutCol { name: c.name.clone(), ty: if c.dropped { TypeId::of(0) } else { c.type_id } })
             .collect();
         if scan.with_rowid {
-            node.vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::INT8));
-            node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+            node.vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID));
+            node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
         }
         let mut exprs: Vec<BoundExpr> = Vec::with_capacity(out_vars.len());
         for (i, v) in lp.vars[..width].iter().enumerate() {
@@ -135,7 +135,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             exprs.push(BoundExpr::constant(Datum::Oid(member), TypeId::OID));
         }
         if scan.with_rowid {
-            let rowid = BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::INT8);
+            let rowid = BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID);
             if member == parent.oid {
                 exprs.push(rowid);
             } else {

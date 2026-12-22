@@ -27,7 +27,7 @@ pub fn walk_expr(e: &mut BoundExpr, depth: u32, f: &mut Visit<'_>) -> Result<()>
     Ok(())
 }
 
-fn walk_from(item: &mut FromItem, depth: u32, f: &mut Visit<'_>) -> Result<()> {
+pub fn walk_from(item: &mut FromItem, depth: u32, f: &mut Visit<'_>) -> Result<()> {
     if let FromItem::Join(j) = item {
         walk_from(&mut j.left, depth, f)?;
         walk_from(&mut j.right, depth, f)?;
@@ -38,7 +38,7 @@ fn walk_from(item: &mut FromItem, depth: u32, f: &mut Visit<'_>) -> Result<()> {
     Ok(())
 }
 
-fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Visit<'_>) -> Result<()> {
+pub fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Visit<'_>) -> Result<()> {
     for entry in entries {
         match &mut entry.kind {
             RangeKind::Subquery { query } => walk_query(query, depth + 1, f)?,

@@ -181,7 +181,7 @@ impl BitmapHeapSource {
                 continue;
             };
             if self.with_rowid {
-                row.push(Datum::Int8(rowid as i64));
+                row.push(pgarbor_types::tid::from_rowid(rowid)?);
             }
             if !recheck || passes(ex, &self.recheck, &row)? {
                 return Ok(Some(row));

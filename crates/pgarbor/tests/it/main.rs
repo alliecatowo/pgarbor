@@ -11,6 +11,7 @@ mod branch_live_contract;
 mod branch_reset_recovery;
 mod branch_since_fork;
 mod create_table_like;
+mod ctid;
 mod cte_scope_contract;
 mod enum_array_hash;
 mod enum_rename_persistence;
