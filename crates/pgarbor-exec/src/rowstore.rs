@@ -194,9 +194,18 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Overwrite an existing row's value in place (UPDATE keeps the rowid). Plain `put` (takes the key
 /// lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate)
+}
+
+/// Store a row using the mode selected by the current UPDATE.
+pub(crate) fn write_row_locked(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum], mode: LockMode) -> Result<()> {
     let value = encode_row(td, row)?;
     let key = row_key(td.oid, rowid);
-    ex.txn().put(&key, &value)
+    if mode == LockMode::ForNoKeyUpdate {
+        ex.txn().put_no_key_update(&key, &value)
+    } else {
+        ex.txn().put(&key, &value)
+    }
 }
 
 /// Delete a row's heap key. Returns whether it existed in the transaction view.

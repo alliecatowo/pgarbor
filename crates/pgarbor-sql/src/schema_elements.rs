@@ -41,20 +41,25 @@ pub(crate) fn split(toks: &[TokenWithSpan]) -> Vec<(usize, usize)> {
     }
     let mut starts: Vec<usize> = Vec::new();
     let mut depth = 0usize;
+    let mut grant_privileges = false;
     for k in 2..sig.len() {
         match toks[sig[k]].token {
             Token::LParen | Token::LBracket => depth += 1,
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             _ => {}
         }
+        if depth == 0 && matches!(at(k).as_deref(), Some("ON" | "TO")) {
+            grant_privileges = false;
+        }
         let starts_element = match at(k).as_deref() {
-            Some("CREATE") => true,
+            Some("CREATE") => !grant_privileges,
             Some("GRANT") => at(k - 1).as_deref() != Some("WITH"),
             _ => false,
         };
         let is_name = matches!(toks[sig[k - 1]].token, Token::Period) || at(k - 1).as_deref() == Some("AS");
         if depth == 0 && starts_element && !is_name {
             starts.push(k);
+            grant_privileges = at(k).as_deref() == Some("GRANT");
         }
     }
     let ends = starts.iter().skip(1).copied().chain(std::iter::once(sig.len()));
@@ -93,14 +98,19 @@ pub(crate) fn check_element(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(
     })
 }
 
-/// `CREATE TABLE ... AS` is not a schema element either: a syntax error at its `AS`.
-pub(crate) fn reject_table_as(parsed: &Parsed, toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let Parsed::Ast(stmt) = parsed else { return Ok(()) };
-    if !matches!(&**stmt, Statement::CreateTable(ct) if ct.query.is_some()) {
-        return Ok(());
-    }
-    let pos = significant(toks).into_iter().find(|&i| word(toks, i).as_deref() == Some("AS"));
-    Err(diag::syntax_error_near("AS", pos.and_then(|i| src.char_pos(toks[i].span.start))))
+/// The parsed element must be one of the forms allowed by `schema_stmt`. `CREATE TABLE ... AS`
+/// and role-membership grants are separate grammar productions outside this list.
+pub(crate) fn check_parsed_element(parsed: &Parsed, toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let invalid_keyword = match parsed {
+        Parsed::Ast(stmt) if matches!(&**stmt, Statement::CreateTable(ct) if ct.query.is_some()) => "AS",
+        Parsed::Extra(ExtraStatement::GrantRole { .. }) => "TO",
+        _ => return Ok(()),
+    };
+    let pos = significant(toks).into_iter().find(|&i| word(toks, i).as_deref() == Some(invalid_keyword));
+    Err(match pos {
+        Some(i) => crate::syntax_error::token_problem(&toks[i], src),
+        None => diag::syntax_error_eof(src.end_pos()),
+    })
 }
 
 /// The name an element is created under (its table's name for indexes and triggers).
@@ -194,6 +204,8 @@ mod tests {
             ("CREATE SCHEMA s CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'", "FUNCTION", 24),
             ("CREATE SCHEMA s CREATE MATERIALIZED VIEW m AS SELECT 1", "MATERIALIZED", 24),
             ("CREATE SCHEMA s CREATE TABLE t AS SELECT 1", "AS", 32),
+            ("CREATE SCHEMA s GRANT existing_role TO existing_member", "TO", 37),
+            ("create schema s grant existing_role to existing_member", "to", 37),
         ] {
             let e = parse(sql).expect_err("not a schema element");
             assert_eq!(e.message, format!("syntax error at or near \"{near}\""));

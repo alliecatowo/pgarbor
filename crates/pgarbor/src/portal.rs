@@ -49,6 +49,7 @@ use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
 use pgarbor_sql::parse_client;
 use pgarbor_types::io;
+use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
@@ -356,6 +357,28 @@ impl Session {
         encode_datum(&ctx, ty, value, format)
     }
 
+    /// Text output of a non-NULL `value`, with the OIDs of the relations and of the types that
+    /// its `reg*` output names, at any depth: `(text, relations, types)`.
+    pub fn encode_text_naming(&self, ty: TypeId, value: &Datum) -> Result<(Option<Vec<u8>>, Vec<u32>, Vec<u32>)> {
+        let seen = pgarbor_catalog::env::RegSeen::default();
+        let env = self.env.clone().map(|env| env.with_reg_seen(seen.clone()));
+        let cfg = guc_derive::io_config(&self.guc)?;
+        let mut ctx = self.io_ctx(&cfg);
+        if let Some(env) = env.as_ref() {
+            ctx.env = env;
+        }
+        let text = if value.is_null() { None } else { encode_datum(&ctx, ty, value, FormatCode::Text)? };
+        let (mut relations, mut types) = (Vec::new(), Vec::new());
+        for &(kind, oid) in seen.lock().map_err(|_| PgError::internal("reg* recorder poisoned"))?.iter() {
+            match kind {
+                RegKind::Class => relations.push(oid),
+                RegKind::Type => types.push(oid),
+                _ => {}
+            }
+        }
+        Ok((text, relations, types))
+    }
+
     /// Encode a whole row (module docs).
     pub fn encode_row(&self, columns: &[ColumnInfo], formats: &[FormatCode], row: &[Datum]) -> Result<EncodedRow> {
         let per_column = column_formats(columns.len(), formats)?;
@@ -412,36 +435,82 @@ impl Session {
             PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(plan), Some(BoundStatement::Query(_))) => {
-                    let plan: Rc<Plan> = Rc::clone(plan);
-                    let txn = self
-                        .txn
-                        .as_mut()
-                        .ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
-                    txn.begin_statement()?;
-                    let env = self.refresh_env()?;
-                    let cmd = plan_command(plan.kind);
-                    let plan_ref: &Plan = &plan;
-                    let (stream, side) = self.with_exec(
-                        cmd,
-                        &env,
-                        portal.params.values.clone(),
-                        portal.params.types.clone(),
-                        |cx| {
-                            let mut stream = open_plan(plan_ref, cx)?;
-                            // A row limit may leave the portal suspended across other statements.
-                            if limit.is_some() {
-                                stream.pin_snapshot(cx)?;
-                            }
-                            Ok(stream)
-                        },
-                    )?;
                     let mut notices = notices;
-                    notices.extend(side.notices);
+                    let stream = self.open_stream(portal, plan, limit.is_some(), &mut notices)?;
                     self.fetch_stream(portal, stream, limit, notices, Vec::new())
                 }
                 _ => self.run_once(portal, limit, notices),
             },
         }
+    }
+
+    /// Start the plan of `portal`. `suspendable`: other statements may run before its last row is read.
+    fn open_stream(
+        &mut self,
+        portal: &Portal,
+        plan: &Plan,
+        suspendable: bool,
+        notices: &mut Vec<PgError>,
+    ) -> Result<PlanStream> {
+        let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
+        txn.begin_statement()?;
+        let env = self.refresh_env()?;
+        let (stream, side) = self.with_exec(
+            plan_command(plan.kind),
+            &env,
+            portal.params.values.clone(),
+            portal.params.types.clone(),
+            |cx| {
+                let mut stream = open_plan(plan, cx)?;
+                if suspendable {
+                    stream.pin_snapshot(cx)?;
+                }
+                Ok(stream)
+            },
+        )?;
+        notices.extend(side.notices);
+        Ok(stream)
+    }
+
+    fn pull_stream(
+        &mut self,
+        portal: &Portal,
+        stream: &mut PlanStream,
+        limit: Option<usize>,
+        notices: &mut Vec<PgError>,
+    ) -> Result<Vec<Row>> {
+        let env = self.refresh_env()?;
+        let (rows, side) = self.with_exec(
+            plan_command(stream.kind),
+            &env,
+            portal.params.values.clone(),
+            portal.params.types.clone(),
+            |cx| stream.fetch(cx, limit),
+        )?;
+        notices.extend(side.notices);
+        Ok(rows)
+    }
+
+    /// Up to `limit` further rows of a query's portal as values, and whether it has ended: what an
+    /// internal session reads. Notices are dropped.
+    pub(crate) fn portal_rows(&mut self, name: &str, limit: usize) -> Result<(Vec<Row>, bool)> {
+        let mut portal = self.portals.remove(name).ok_or_else(|| PgError::internal("the portal is gone"))?;
+        let mut notices = Vec::new();
+        let mut stream = match std::mem::replace(&mut portal.state, PortalState::Ready) {
+            PortalState::Streaming(stream) => stream,
+            PortalState::Ready => {
+                let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
+                self.open_stream(&portal, &plan, false, &mut notices)?
+            }
+            _ => return Err(PgError::internal("the portal does not stream rows")),
+        };
+        let rows = self.pull_stream(&portal, &mut stream, Some(limit), &mut notices)?;
+        let done = stream.is_done();
+        if !done {
+            portal.state = PortalState::Streaming(stream);
+            self.portals.insert(portal);
+        }
+        Ok((rows, done))
     }
 
     /// Pull up to `limit` rows from a running plan (PG `PortalRunSelect`: the portal is at its end only
@@ -454,16 +523,7 @@ impl Session {
         mut notices: Vec<PgError>,
         param_status: Vec<(String, String)>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let cmd = plan_command(stream.kind);
-        let env = self.refresh_env()?;
-        let (rows, side) = self.with_exec(
-            cmd,
-            &env,
-            portal.params.values.clone(),
-            portal.params.types.clone(),
-            |cx| stream.fetch(cx, limit),
-        )?;
-        notices.extend(side.notices);
+        let rows = self.pull_stream(portal, &mut stream, limit, &mut notices)?;
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
             // PG `PortalRunSelect`: a SELECT is tagged with the rows of this Execute only, and running

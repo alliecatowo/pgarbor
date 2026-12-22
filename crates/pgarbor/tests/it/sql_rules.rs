@@ -290,25 +290,6 @@ fn ddl_that_postgres_refuses_is_refused() {
 }
 
 #[test]
-fn pretty_rule_text_qualifies_a_shadowed_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    for sql in [
-        "CREATE SCHEMA s1",
-        "CREATE SCHEMA s2",
-        "CREATE TABLE s1.t (a int)",
-        "CREATE TABLE s2.t (a int)",
-        "CREATE RULE r AS ON INSERT TO s2.t DO INSTEAD NOTHING",
-        "SET search_path = s1, s2",
-    ] {
-        execute(&mut s, sql);
-    }
-    let def = rows(&mut s, "SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r'");
-    let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
-    assert!(def.contains("ON INSERT TO s2.t"), "{def}");
-}
-
-#[test]
 fn an_update_rule_alone_blocks_on_conflict() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
@@ -507,4 +488,24 @@ fn explain_shows_every_query_the_rules_produce() {
     assert_eq!(rows(&mut s, "SELECT b FROM t WHERE a = 1"), vec![vec![Datum::Int4(3)]]);
     execute(&mut s, "CREATE RULE n AS ON INSERT TO l DO INSTEAD NOTHING");
     assert_eq!(rows(&mut s, "EXPLAIN INSERT INTO l VALUES (1)"), vec![line("Query rewrites to nothing")]);
+}
+
+
+#[test]
+fn pretty_rule_text_qualifies_a_shadowed_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s1.t (a int)",
+        "CREATE TABLE s2.t (a int)",
+        "CREATE RULE r AS ON INSERT TO s2.t DO INSTEAD NOTHING",
+        "SET search_path = s1, s2",
+    ] {
+        execute(&mut s, sql);
+    }
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r'");
+    let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
+    assert!(def.contains("ON INSERT TO s2.t"), "{def}");
 }

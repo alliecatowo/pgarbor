@@ -12,7 +12,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::physical::value_size;
 use pgarbor_types::Datum;
 
-use super::{index_stats, own_rows, process, slot, Work};
+use super::{index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
 use crate::context::ExecContext;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
@@ -151,9 +151,9 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid) -> Result<()> 
         }
         let own = {
             let mut rt = Runtime::default();
-            own_rows(&mut Executor::new(&mut rt, cx), &td)?
+            own_rows(&mut Executor::new(&mut rt, cx), &td, Scope::rebuilt_want(&td))?
         };
-        let mut indexes = index_stats(cx, &td, &own.rows, None)?;
+        let mut indexes = index_stats(cx, &td, &own, None, Scope::Rebuilt)?;
         as_rebuilt(&td, own.pages, &mut indexes);
         Ok(indexes)
     })?;
@@ -207,5 +207,5 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         verbose: None,
         targets: Vec::new(),
     };
-    process(cx, &full, &Work { relation: table, columns: Vec::new(), inherited: false })
+    vacuum_relation(cx, &full, &VacuumWork { relation: table, columns: Vec::new(), inherited: false })
 }

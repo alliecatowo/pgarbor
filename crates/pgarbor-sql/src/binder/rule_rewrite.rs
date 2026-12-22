@@ -176,6 +176,8 @@ pub(super) fn bind_levels<'a>(
     b: &mut Binder<'a>,
     mut bind: impl FnMut(&mut Binder<'a>) -> Result<BoundStatement>,
 ) -> Result<Levels> {
+    // Binding an INSERT takes its OVERRIDING clause; each further binding needs it too.
+    let overriding = b.overriding;
     let last = bind(b)?;
     let views = std::mem::take(&mut b.ruled_views);
     if views.is_empty() || !is_dml(&last) {
@@ -184,6 +186,7 @@ pub(super) fn bind_levels<'a>(
     let notices = b.notices.len();
     let mut bound = Vec::with_capacity(views.len());
     for view in views {
+        b.overriding = overriding;
         let outer = b.plain_view.replace(view);
         let stmt = bind(b);
         b.plain_view = outer;
@@ -277,16 +280,16 @@ type Queries = (Vec<BoundStatement>, Option<usize>);
 
 /// Rewrite the DML of `COPY (query) TO`. COPY runs exactly one query (PG `BeginCopyTo`), so rules that
 /// leave none, add to it or depend on a condition are rejected.
-pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
+pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
     let mut rules = levels.rules(b);
     rules.retain(|r| !r.actions.is_empty());
-    let mut queries = match rewrite(b, levels)? {
-        BoundStatement::Rewritten(rewritten) => rewritten.queries,
-        stmt => return Ok(stmt),
+    let (mut queries, requires) = match rewrite(b, levels)? {
+        BoundStatement::Rewritten(rewritten) => (rewritten.queries, rewritten.requires),
+        stmt => return Ok((stmt, Vec::new())),
     };
     match (queries.pop(), queries.is_empty()) {
         (Some(BoundStatement::Notify { .. }), true) => Err(feature("COPY query must not be a utility command")),
-        (Some(query), true) => Ok(query),
+        (Some(query), true) => Ok((query, requires)),
         (None, _) => Err(feature("DO INSTEAD NOTHING rules are not supported for COPY")),
         (Some(_), false) => Err(feature(
             match rules.iter().find(|r| !r.instead || r.qual.is_some()) {
@@ -709,7 +712,7 @@ impl Source {
     }
 }
 
-fn query_of(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery {
+pub(super) fn query_of(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery {
     BoundQuery {
         ctes: Vec::new(),
         body,
@@ -932,7 +935,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
 }
 
 /// `expr` moved `by` query levels deeper.
-fn deepen(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
+pub(super) fn deepen(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
     if by > 0 {
         walk_expr(&mut expr, 0, &mut |e, depth| {
             if let ExprKind::Column(c) = &mut e.kind {

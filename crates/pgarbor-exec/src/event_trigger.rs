@@ -36,6 +36,7 @@ struct Listed {
     /// The `original` and `normal` columns of a dropped object.
     original: bool,
     normal: bool,
+    temporary: bool,
 }
 
 /// What a command or an event exposes through the listing functions.
@@ -132,6 +133,31 @@ fn commands_listable(tag: &str, none_created: bool) -> bool {
     }
 }
 
+fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident: &ObjectIdentity) -> bool {
+    before.existing_temp_namespace().is_some_and(|temp| {
+        ident.schema.as_deref().and_then(|name| before.explicit_namespace(name)) == Some(temp)
+            || (addr.class == ObjClass::Namespace && addr.oid == temp)
+            || (addr.class == ObjClass::Relation
+                && before.snapshot().class_identity(addr.oid).is_some_and(|(ns, _, _)| ns == temp))
+    })
+}
+
+/// The identity of `addr` as a listing reports it, and whether it is the session's temporary object.
+/// PG names the session's temporary schema by its `pg_temp` alias in `schema_name`.
+fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Result<Option<(ObjectIdentity, bool)>> {
+    let Some(mut ident) = object_identity(env, addr)? else { return Ok(None) };
+    // PG `EventTriggerSQLDropAddObject`: a dropped trigger, policy or column default reports the schema
+    // of its table, which leads its address names.
+    if dropped && matches!(addr.class, ObjClass::Trigger | ObjClass::Policy | ObjClass::AttrDefault) {
+        ident.schema = ident.names.first().cloned();
+    }
+    let temporary = ident.schema.as_deref() == Some("pg_temp") || dropped_object_is_temporary(env, addr, &ident);
+    if temporary && ident.schema.is_some() {
+        ident.schema = Some("pg_temp".to_string());
+    }
+    Ok(Some((ident, temporary)))
+}
+
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
 /// catalog the statement started from (dropped objects are described there) and `after` the one it
 /// left (created objects are described there). Does nothing outside a command under event triggers.
@@ -142,20 +168,15 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     let mut dropped = Vec::new();
     for addr in &outcome.dropped {
         // Objects without a PG identity in this catalog are not listed.
-        if let Some(mut ident) = object_identity(before, addr)? {
-            // PG `EventTriggerSQLDropAddObject`: a trigger, policy or column default reports the
-            // schema of its table, which leads its address names.
-            if matches!(addr.class, ObjClass::Trigger | ObjClass::Policy | ObjClass::AttrDefault) {
-                ident.schema = ident.names.first().cloned();
-            }
+        if let Some((ident, temporary)) = listed_identity(before, addr, true)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
-            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal });
+            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
         }
     }
     let mut created = Vec::new();
     for addr in outcome.created.iter().filter(|a| is_command(a)) {
-        if let Some(ident) = object_identity(after, addr)? {
+        if let Some((ident, _)) = listed_identity(after, addr, false)? {
             created.push((*addr, ident));
         }
     }
@@ -171,7 +192,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
             } else {
                 command_tag_for(ident.type_word, &frame.tag)
             };
-            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false });
+            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false, temporary: false });
         }
     });
     Ok(())
@@ -267,14 +288,13 @@ fn text_array(items: Vec<String>) -> Datum {
 
 /// One `pg_event_trigger_dropped_objects()` row (PG column order).
 fn dropped_row(l: &Listed) -> Datum {
-    let temporary = l.ident.schema.as_deref().is_some_and(|s| s.starts_with("pg_temp"));
     Datum::Record(vec![
         Datum::Oid(l.addr.class.classid()),
         Datum::Oid(l.addr.oid),
         Datum::Int4(l.addr.sub_id),
         Datum::Bool(l.original),
         Datum::Bool(l.normal),
-        Datum::Bool(temporary),
+        Datum::Bool(l.temporary),
         Datum::text(l.ident.type_word),
         opt_text(l.ident.schema.clone()),
         opt_text(l.ident.name.clone()),
@@ -344,6 +364,38 @@ mod tests {
         assert!(!commands_listable("ALTER TABLE", true));
         assert!(!commands_listable("GRANT", true));
         assert!(!commands_listable("CREATE FUNCTION", true));
+    }
+
+    #[test]
+    fn event_drop_listing_uses_actual_temp_namespace() -> Result<()> {
+        use pgarbor_catalog::model::{CatalogObject, Namespace};
+        use pgarbor_catalog::{CatalogSnapshot, SearchPath};
+        let (env, oids) = pgarbor_catalog::testing::with_tables(&[
+            ("temporary", &[("a", oids::INT4)]), ("ordinary", &[("a", oids::INT4)]),
+        ])?;
+        let mut data = env.snapshot().data().clone();
+        for (oid, name) in [(50000, "pg_temp_3"), (50001, "pg_template")] {
+            data.insert(CatalogObject::Namespace(Namespace { oid, name: name.into(), owner: 10, acl: None }));
+        }
+        for (table, ns) in oids.iter().zip([50000, 50001]) {
+            let rel = data.relations.get_mut(table).expect("table");
+            rel.namespace = ns;
+        }
+        let snap = CatalogSnapshot::build(env.snapshot().version(), data)?;
+        let env = env.with_snapshot(snap).with_temp_namespace(50000, &SearchPath::default())?;
+        for (oid, expected) in oids.into_iter().zip([true, false]) {
+            let addr = ObjectAddress::relation(oid);
+            let ident = object_identity(&env, &addr)?.expect("identity");
+            assert_eq!(dropped_object_is_temporary(&env, &addr, &ident), expected);
+            let (listed, temporary) = listed_identity(&env, &addr, true)?.expect("identity");
+            assert_eq!(temporary, expected);
+            let (schema, qualified) =
+                if expected { ("pg_temp", "pg_temp.temporary") } else { ("pg_template", "pg_template.ordinary") };
+            assert_eq!(listed.schema.as_deref(), Some(schema));
+            assert_eq!(listed.identity, qualified);
+            assert_eq!(listed.names.first().map(String::as_str), Some(schema));
+        }
+        Ok(())
     }
 
     #[test]

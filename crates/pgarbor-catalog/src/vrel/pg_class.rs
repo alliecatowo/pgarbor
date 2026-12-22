@@ -232,7 +232,7 @@ fn pg_namespace_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         b.set("oid", d::oid(ns.oid));
         b.set("nspname", d::name(&ns.name));
         b.set("nspowner", d::oid(ns.owner));
-        b.set("nspacl", d::acl_array(ns.acl.as_ref(), snap));
+        b.set("nspacl", d::acl_array(ns.acl.as_ref()));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -489,7 +489,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;
     }
-    c.relacl = d::acl_array(rel.acl.as_ref(), snap);
+    c.relacl = d::acl_array(rel.acl.as_ref());
     c.reloptions = text_or_null(&rel.options);
     c.reloftype = rel.of_type.unwrap_or(0);
     c.relpartbound = match &rel.partition_of {
@@ -524,14 +524,14 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
 }
 
 /// Columns of a sequence (fixed relnatts 3: last_value, log_cnt, is_called).
-fn sequence_class_cols(snap: &CatalogSnapshot, seq: &Sequence) -> ClassCols {
+fn sequence_class_cols(seq: &Sequence) -> ClassCols {
     let mut c = ClassCols::new(seq.oid, &seq.name, seq.namespace, seq.owner, RelKind::Sequence.as_char());
     c.relfilenode = seq.oid;
     c.relpages = 1;
     c.reltuples = 1.0;
     c.relnatts = 3;
     c.relpersistence = seq.persistence.as_char();
-    c.relacl = d::acl_array(seq.acl.as_ref(), snap);
+    c.relacl = d::acl_array(seq.acl.as_ref());
     c
 }
 
@@ -541,7 +541,7 @@ fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static Sy
         ClassEntry::System(r) => system_class_cols(r),
         ClassEntry::Relation(rel) => relation_class_cols(snap, rel),
         ClassEntry::Index(idx) => index_class_cols(snap, idx),
-        ClassEntry::Sequence(seq) => sequence_class_cols(snap, seq),
+        ClassEntry::Sequence(seq) => sequence_class_cols(seq),
     };
     cols.into_row(schema)
 }

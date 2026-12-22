@@ -47,7 +47,7 @@ use super::update_delete::bind_assignments;
 use crate::diag;
 use super::scope::{mark_access, AccessKind};
 use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_WHERE_MARKER};
+use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
 /// target first, so it is always entry 1).
@@ -147,6 +147,10 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut exprs: Vec<BoundExpr> = Vec::new();
     let mut predicate: Option<BoundExpr> = None;
     let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
+    let (pos, idents) = match idents.split_first() {
+        Some((marker, rest)) if marker.value == CONFLICT_TARGET_MARKER => (b.pos_span(marker.span), rest),
+        _ => (None, idents),
+    };
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
             predicate = Some(bind_inference_expr(b, text, id, target)?);
@@ -175,7 +179,6 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             continue;
         }
         let name = b.ident(id);
-        let pos = conflict_target_paren(b, b.pos_span(id.span));
         let attnum = match target.live_columns().find(|c| c.name == name) {
             Some(c) => {
                 elements.push(BoundExpr::column(0, TARGET_RT, c.attnum, c.ty));
@@ -191,11 +194,16 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
     // PG picks the arbiter indexes when the statement is planned. Over a view they are those of its base
     // table, which `view_dml::rewrite_insert` matches once the view is expanded.
-    if b.storing_definition || target.kind == pgarbor_catalog::model::RelKind::View {
+    if planned_later(b) || target.kind == pgarbor_catalog::model::RelKind::View {
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }
     let indexes = match_arbiters(b, target, &attnums, &exprs, predicate.as_ref())?;
     Ok(Arbiter { indexes, any_unique: false, index_predicate: None, spec })
+}
+
+/// Whether the statement is only analyzed here: a definition to be stored, or a routine body to validate.
+fn planned_later(b: &Binder) -> bool {
+    b.storing_definition || super::plhook::defer_arbiter_inference(b.src)
 }
 
 /// The unique indexes of `target` over exactly the columns `attnums` (sorted) and expressions `exprs`.
@@ -252,6 +260,12 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
             ))
         }
     };
+    let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
+    if planned_later(b) {
+        // PG looks only the name up at parse analysis; `infer_arbiter_indexes` and the executor
+        // check the index itself.
+        return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
     if constraint.index == 0 {
         return Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
@@ -269,7 +283,6 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         ));
     }
     check_arbiters_immediate(&[idx], target)?;
-    let spec = ArbiterSpec::Constraint(constraint.name.clone());
     Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
 }
 
@@ -372,17 +385,6 @@ fn on_conflict_position(b: &Binder) -> Option<u32> {
         }
     }
     found.map(|start| b.src.pos_of_byte(start))
-}
-
-/// Position of the `(` that opens a conflict target. PG reports an unknown column at the target's
-/// location, not at the column: the nearest `(` before the identifier at char position `ident_pos`.
-fn conflict_target_paren(b: &Binder, ident_pos: Option<u32>) -> Option<u32> {
-    let text = b.src.text();
-    let end = match ident_pos {
-        Some(p) => text.char_indices().nth((p as usize).saturating_sub(1)).map_or(text.len(), |(i, _)| i),
-        None => return None,
-    };
-    text[..end].rfind('(').map(|i| b.src.pos_of_byte(i))
 }
 
 fn rebase_position(e: PgError, start: Option<u32>) -> PgError {

@@ -423,6 +423,22 @@ mod mcv_list_tests {
     }
 
     #[test]
+    fn mcv_list_round_trips_nonfinite_floats() {
+        let items = vec![McvItem {
+            values: vec![Datum::Float8(f64::NAN), Datum::Float8(f64::INFINITY), Datum::Float8(f64::NEG_INFINITY)],
+            frequency: 0.25,
+            base_frequency: 0.5,
+        }];
+        let bytes = encode_mcv_list(&[701, 701, 701], &items).expect("encode");
+        let (types, back) = decode_mcv_list(&bytes).expect("decode");
+        assert_eq!(types, vec![701, 701, 701]);
+        for (a, b) in items[0].values.iter().zip(&back[0].values) {
+            let (Datum::Float8(a), Datum::Float8(b)) = (a, b) else { panic!("expected float8") };
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
     fn corrupt_mcv_bytes_are_an_error_not_a_panic() {
         assert!(decode_mcv_list(b"\x00not an mcv list").is_err());
     }

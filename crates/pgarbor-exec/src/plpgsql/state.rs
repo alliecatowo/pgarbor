@@ -81,6 +81,8 @@ pub struct Interp {
     pub fn_oid: Oid,
     /// The function is STABLE or IMMUTABLE: its statements may not write.
     pub read_only: bool,
+    /// The trigger this call runs for, else 0.
+    pub trigger_oid: Oid,
     pub options: PlOptions,
     pub vars: Rc<RefCell<Vec<Var>>>,
     pub scopes: Rc<RefCell<Vec<Scope>>>,
@@ -150,6 +152,7 @@ impl Interp {
             fname,
             fn_oid,
             read_only: false,
+            trigger_oid: 0,
             options,
             vars: Rc::new(RefCell::new(Vec::new())),
             scopes: Rc::new(RefCell::new(Vec::new())),

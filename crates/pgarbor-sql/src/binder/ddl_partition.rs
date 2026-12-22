@@ -346,9 +346,8 @@ fn bind_partition_expr(
     if bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < 0)) {
         return Err(invalid("partition key expressions cannot contain system column references"));
     }
-    let mut refs: Vec<i16> = Vec::new();
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
-    let (bound, stored_expr) = stored::bind_ddl_expr(b, e, partition_expr_ctx(), None, table, &mut refs, &names)?;
+    let stored_expr = stored::store_expr(b, &bound, table, &names)?;
     // A collated column is a column key carrying that collation (PG strips top-level CollateExprs).
     let (mut inner, mut collation) = (&bound, None);
     while let ExprKind::Collate(c) = &inner.kind {
@@ -357,10 +356,17 @@ fn bind_partition_expr(
     }
     if let ExprKind::Column(c) = &inner.kind {
         if let Some(name) = names(c.attnum) {
-            return Ok(PartitionKeyItemSpec::column(name));
+            return Ok(PartitionKeyItemSpec { collation, ..PartitionKeyItemSpec::column(name) });
         }
     }
-    let Some(expr_collation) = super::order::table_expr_collation(b, &bound, collation_of) else {
+    let collation = super::order::table_expr_collation(b, &bound, collation_of)?;
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
+        return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
+    }
+    if matches!(bound.kind, ExprKind::Const(_)) {
+        return Err(invalid("cannot use constant expression as partition key"));
+    }
+    let Some(expr_collation) = collation else {
         return Err(PgError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             format!(
@@ -370,12 +376,6 @@ fn bind_partition_expr(
         )
         .with_hint("Use the COLLATE clause to set the collation explicitly."));
     };
-    if inlined_volatility(b, &bound)? != Volatility::Immutable {
-        return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
-    }
-    if matches!(bound.kind, ExprKind::Const(_)) {
-        return Err(invalid("cannot use constant expression as partition key"));
-    }
     Ok(PartitionKeyItemSpec {
         column: None,
         expr: Some(stored_expr),

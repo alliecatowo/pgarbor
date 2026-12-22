@@ -203,3 +203,64 @@ fn only_adds_an_invalid_constraint_to_the_parent() {
     fails(s, "INSERT INTO o VALUES (11, 2)", "23505", "duplicate key value violates unique constraint \"o2_pkey\"");
     execute(s, "ALTER TABLE ONLY o DROP CONSTRAINT ou");
 }
+
+#[test]
+fn adopting_a_partitioned_index_keeps_its_existing_leaf_index() {
+    use pgarbor_types::Datum;
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (x int, y int) PARTITION BY LIST(x)");
+    execute(&mut s, "CREATE TABLE m PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST(y)");
+    execute(&mut s, "CREATE TABLE c PARTITION OF m FOR VALUES IN (2)");
+    execute(&mut s, "CREATE INDEX ON m (x)");
+    execute(&mut s, "CREATE INDEX ON p (x)");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE indrelid = 'c'::regclass"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 'I' AND relname IN ('p_x_idx', 'm_x_idx') AND relfilenode = 0 AND relpages = 0"), vec![vec![Datum::Int8(2)]]);
+}
+
+#[test]
+fn unique_partition_index_must_use_the_partition_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(x text COLLATE \"C\") PARTITION BY LIST(x)");
+    fails(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"POSIX\")", "0A000", "unique constraint on partitioned table must include all partitioning columns");
+    execute(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"C\")");
+}
+
+#[test]
+fn root_index_adopts_existing_leaf_with_different_sort_order() {
+    use pgarbor_types::Datum;
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int) PARTITION BY LIST(a)");
+    execute(&mut s, "CREATE TABLE c PARTITION OF p FOR VALUES IN(1)");
+    execute(&mut s, "CREATE INDEX child_idx ON c(a DESC NULLS LAST)");
+    execute(&mut s, "CREATE INDEX root_idx ON p(a ASC NULLS FIRST)");
+    assert_eq!(rows(&mut s,"SELECT count(*) FROM pg_index WHERE indrelid='c'::regclass"),vec![vec![Datum::Int8(1)]]);
+}
+
+#[test]
+fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE p (gone int, id int, a text, b text) PARTITION BY RANGE (id)",
+        "ALTER TABLE p DROP COLUMN gone",
+        // The partition has no dropped slot, so its column numbers differ from the parent's.
+        "CREATE TABLE l PARTITION OF p FOR VALUES FROM (0) TO (100)",
+        "CREATE UNIQUE INDEX ON p (id)",
+        "INSERT INTO p VALUES (1, 'a', 'b')",
+    ] {
+        execute(&mut s, sql);
+    }
+    let row = |a: &str, b: &str| vec![vec![pgarbor_types::Datum::Int4(1), pgarbor_types::Datum::Text(a.into()), pgarbor_types::Datum::Text(b.into())]];
+    assert_eq!(rows(&mut s, "INSERT INTO p VALUES (1, 'A', 'B') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING *"), row("A", "b"));
+    assert_eq!(
+        rows(&mut s,
+            "INSERT INTO p VALUES (1, 'A2', 'B2') ON CONFLICT (id) DO UPDATE SET b = p.a || EXCLUDED.b \
+             WHERE p.b = 'b' AND EXCLUDED.a = 'A2' RETURNING *"
+        ),
+        row("A", "AB2")
+    );
+    assert_eq!(rows(&mut s, "SELECT id, a, b FROM l"), row("A", "AB2"));
+}

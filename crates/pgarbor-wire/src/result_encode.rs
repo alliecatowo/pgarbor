@@ -66,20 +66,31 @@ pub fn send_statement_output(
 ) -> WireResult<()> {
     send_notices(io, &out.notices)?;
 
-    // Prepare every row before queuing this result. That way a failed conversion cannot leave a
-    // RowDescription or partial set of DataRows on the wire (printtup.c sends each tuple only
-    // after its output functions have completed).
-    let encoded_rows = match &out.result {
-        StatementResult::Rows { columns, rows, .. } => {
-            let mut encoded = Vec::with_capacity(rows.len());
-            for row in rows {
-                encoded.push(session.encode_row(columns, &out.result_formats, row).map_err(WireError::Pg)?);
-            }
-            encoded
-        }
-        _ => Vec::new(),
-    };
+    let encoded_rows = prepare_statement_rows(session, out).map_err(WireError::Pg)?;
+    send_prepared_result(io, reporter, out, encoded_rows)
+}
 
+pub type EncodedRows = Vec<Vec<Option<Vec<u8>>>>;
+
+/// Convert the rows of a result before the statement commits. No protocol messages are sent at this point:
+/// a failed conversion leaves no RowDescription or partial set of DataRows on the wire (printtup.c sends
+/// each tuple only after its output functions have completed).
+pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarbor::Result<EncodedRows> {
+    match &out.result {
+        StatementResult::Rows { columns, rows, .. } => {
+            rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Publish a result checked earlier, after the statement has committed.
+pub fn send_prepared_statement_output(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
+    send_notices(io, &out.notices)?;
+    send_prepared_result(io, reporter, out, encoded_rows)
+}
+
+fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
     match &out.result {
         StatementResult::Empty => io.send(&Backend::EmptyQueryResponse)?,
         StatementResult::Command { tag } => {

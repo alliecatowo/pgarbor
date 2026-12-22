@@ -60,14 +60,10 @@ use pgarbor_types::resolve::func::FuncCandidate;
 const ANY_OID: Oid = 2276;
 
 impl CatalogEnv {
-    /// Schema OID by name, or None.
+    /// Schema OID by name, or None (PG `get_namespace_oid`: `pg_temp` is no schema's name; see
+    /// `explicit_namespace` for references to objects inside one).
     // CONTRACT
     pub fn lookup_namespace(&self, name: &str) -> Option<Oid> {
-        if name == "pg_temp" {
-            if let Some(t) = self.path().temp_namespace {
-                return Some(t);
-            }
-        }
         self.snapshot().namespace_by_name(name).map(|n| n.oid)
     }
 
@@ -75,6 +71,11 @@ impl CatalogEnv {
     // CONTRACT
     pub fn namespace_oid(&self, name: &str) -> Result<Oid> {
         self.lookup_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))
+    }
+
+    /// [`Self::explicit_namespace`], or 3F000 `schema "x" does not exist`.
+    pub fn explicit_namespace_oid(&self, name: &str) -> Result<Oid> {
+        self.explicit_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))
     }
 
     /// pg_class object by possibly-qualified name (see module docs), `Ok(None)` when not found.
@@ -515,8 +516,14 @@ impl CatalogEnv {
 
     // ------------------------------------------------------------------ private helpers
 
-    /// Schema by name, with `pg_temp` meaning the session's temp schema when one exists.
-    pub(crate) fn explicit_namespace(&self, name: &str) -> Option<Oid> {
+    /// Schema named in a reference to an object inside it or as a creation target (PG
+    /// `LookupNamespaceNoError`): `pg_temp` means the session's temporary namespace.
+    pub fn explicit_namespace(&self, name: &str) -> Option<Oid> {
+        if name == "pg_temp" {
+            if let Some(t) = self.path().temp_namespace {
+                return Some(t);
+            }
+        }
         self.lookup_namespace(name)
     }
 

@@ -662,8 +662,18 @@ fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
     after > 0 && c <= ranges[after - 1].1
 }
 
-fn is_alpha(c: char) -> bool {
+/// Printable ASCII other than the characters RFC 3986 disallows.
+pub(crate) fn is_url_char(c: char) -> bool {
+    c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c)
+}
+
+pub(crate) fn is_alpha(c: char) -> bool {
     c.is_ascii_alphabetic() || (!c.is_ascii() && in_ranges(c, ALPHA))
+}
+
+/// A non-ASCII character that continues a word but cannot start one.
+pub(crate) fn is_mark(c: char) -> bool {
+    !c.is_ascii() && in_ranges(c, MARKS)
 }
 
 fn is_blank(c: char) -> bool {
@@ -738,9 +748,8 @@ impl<'a> Machine<'a> {
             (When::Ascii, Some(c)) => c.is_ascii_alphabetic(),
             (When::XDigit, Some(c)) => c.is_ascii_hexdigit(),
             (When::Blank, Some(c)) => is_blank(c),
-            (When::Mark, Some(c)) => !c.is_ascii() && in_ranges(c, MARKS),
-            // Printable ASCII other than the characters RFC 3986 disallows.
-            (When::UrlChar, Some(c)) => c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c),
+            (When::Mark, Some(c)) => is_mark(c),
+            (When::UrlChar, Some(c)) => is_url_char(c),
         })
     }
 

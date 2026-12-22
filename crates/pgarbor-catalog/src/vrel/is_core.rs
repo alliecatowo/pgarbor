@@ -455,8 +455,7 @@ impl<'a> Session<'a> {
         for (group, name, t, rel, event) in found {
             order = if previous == Some(group) { order + 1 } else { 1 };
             previous = Some(group);
-            let definition = deparse::triggerdef(self.env, t.oid, false)?.unwrap_or_default();
-            let statement = definition.rfind("EXECUTE FUNCTION").map(|i| &definition[i..]);
+            let statement = deparse::trigger_action_statement(self.env, t)?;
             let condition = match &t.when {
                 Some(w) if self.has_role_usage(rel.owner)? => Some(w.sql.as_str()),
                 _ => None,
@@ -471,7 +470,7 @@ impl<'a> Session<'a> {
                 .set("event_object_table", d::text(&rel.name))
                 .set("action_order", d::int4(order))
                 .set("action_condition", d::opt_text(condition))
-                .set("action_statement", d::opt_text(statement))
+                .set("action_statement", d::text(&statement))
                 .set("action_orientation", d::text(if t.row { "ROW" } else { "STATEMENT" }))
                 .set("action_timing", d::text(t.timing.sql()))
                 .set("action_reference_old_table", d::opt_text(t.old_table.as_deref()))

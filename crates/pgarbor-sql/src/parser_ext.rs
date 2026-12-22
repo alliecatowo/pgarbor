@@ -102,8 +102,49 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
 /// `ALTER ... DEPENDS ON EXTENSION`, for every object kind that has it.
 fn is_depends_on_extension(tokens: &[TokenWithSpan]) -> bool {
     let words: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    words.first().is_some_and(|t| is_word(t, "ALTER"))
-        && words.windows(3).any(|w| is_word(w[0], "DEPENDS") && is_word(w[1], "ON") && is_word(w[2], "EXTENSION"))
+    let at = |i: usize, w: &str| words.get(i).is_some_and(|t| is_word(*t, w));
+    let skip_name = |mut i: usize| {
+        if !matches!(words.get(i).map(|t| &t.token), Some(Token::Word(_))) {
+            return None;
+        }
+        i += 1;
+        while matches!(words.get(i).map(|t| &t.token), Some(Token::Period)) {
+            if !matches!(words.get(i + 1).map(|t| &t.token), Some(Token::Word(_))) {
+                return None;
+            }
+            i += 2;
+        }
+        Some(i)
+    };
+    if !at(0, "ALTER") {
+        return false;
+    }
+    let routine = at(1, "FUNCTION") || at(1, "PROCEDURE") || at(1, "ROUTINE");
+    let trigger = at(1, "TRIGGER");
+    let name = if at(1, "MATERIALIZED") && at(2, "VIEW") { 3 }
+        else if routine || trigger || at(1, "INDEX") { 2 }
+        else { return false };
+    let Some(mut i) = skip_name(name) else { return false };
+    if routine && matches!(words.get(i).map(|t| &t.token), Some(Token::LParen)) {
+        let mut depth = 1usize;
+        i += 1;
+        while let Some(t) = words.get(i) {
+            i += 1;
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => { depth -= 1; if depth == 0 { break; } }
+                _ => {}
+            }
+        }
+        if depth != 0 { return false; }
+    }
+    if trigger {
+        if !at(i, "ON") { return false; }
+        let Some(after) = skip_name(i + 1) else { return false };
+        i = after;
+    }
+    if at(i, "NO") { i += 1; }
+    at(i, "DEPENDS") && at(i + 1, "ON") && at(i + 2, "EXTENSION")
 }
 
 fn parse_depends_on_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
@@ -189,12 +230,22 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.expect_word("ACCESS")?;
         cx.expect_word("METHOD")?;
         let if_exists = parse_if_exists(cx)?;
-        let name = cx.ident()?;
+        let names = cx.comma_list(|cx| cx.ident())?;
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
-        return Ok(ExtStmt::DropAccessMethod { if_exists, name, cascade });
+        return Ok(ExtStmt::DropAccessMethod { if_exists, names, cascade });
     }
     if let Some(v) = drop_enum_value_at(&cx.tokens) {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("TYPE")?;
+        cx.object_name()?;
+        cx.expect_word("DROP")?;
+        cx.expect_word("VALUE")?;
+        if cx.string_const().is_none() {
+            return Err(cx.fail_here());
+        }
+        // PostgreSQL raises 0A000 as soon as the DROP VALUE production reduces, even if another
+        // token follows the label. Missing or non-string labels do not reach that production.
         let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
         return Err(match cx.src.pos_of_span(cx.tokens[v].span.clone()) {
             Some(p) => e.with_position(p),
@@ -1605,23 +1656,40 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
         let name = p.parse_object_name(false)?;
         if parens {
             p.expect_token(&Token::RParen)?;
-        } else {
+        }
+        // `name *` and `ONLY name` are separate productions: stop at a `*` following ONLY.
+        if only && p.peek_token().token == Token::Mul {
+            return Ok(None);
+        }
+        if !only {
             p.consume_token(&Token::Mul);
         }
         let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
-        let alias = match &p.peek_token().token {
-            Token::Word(w) if explicit || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
-                Some(p.parse_identifier()?)
+        let alias = if explicit {
+            Some(p.parse_identifier()?)
+        } else {
+            match &p.peek_token().token {
+                Token::Word(w) if w.quote_style.is_some() || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
+                    Some(p.parse_identifier()?)
+                }
+                _ => None,
             }
-            _ => None,
         };
+        // Column aliases do not change which relation is named; PG ignores them here.
+        if alias.is_some() && p.consume_token(&Token::LParen) {
+            p.parse_comma_separated(|p| p.parse_identifier())?;
+            p.expect_token(&Token::RParen)?;
+        }
         match p.peek_token().token {
-            Token::Comma | Token::EOF => Ok((name, alias)),
+            Token::Comma | Token::EOF => Ok(Some((name, alias))),
             _ => p.expected("end of the relation", p.peek_token()),
         }
     });
-    if let Some((name, alias)) = cx.lift(simple)? {
-        return Ok(StatsFromAst::Relation { name, alias });
+    match cx.lift(simple)? {
+        Some(Some((name, alias))) => return Ok(StatsFromAst::Relation { name, alias }),
+        // The parser stands on the offending `*`.
+        Some(None) => return Err(cx.fail_here()),
+        None => {}
     }
     let r = cx.p.parse_table_and_joins();
     cx.lift(r)?;

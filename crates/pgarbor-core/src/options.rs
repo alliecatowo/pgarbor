@@ -60,6 +60,9 @@ pub struct SessionRequest {
     pub client_port: Option<i32>,
     /// Cancel secret length: 4 for protocol 3.0, up to 256 bytes for 3.2 (PG18 uses 32).
     pub cancel_key_len: usize,
+    /// A session serving another session's statement, not a client connection: visible like any
+    /// backend, but outside the role and database connection limits.
+    pub internal: bool,
 }
 
 impl SessionRequest {
@@ -74,6 +77,7 @@ impl SessionRequest {
             client_addr: None,
             client_port: None,
             cancel_key_len: 4,
+            internal: false,
         }
     }
 }

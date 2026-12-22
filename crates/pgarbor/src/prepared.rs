@@ -34,12 +34,14 @@
 //! expressions via `pgarbor_exec::eval::eval_standalone` in a `with_exec` context), then run through
 //! the common path (`run_prepared`) and return its `StatementResult` with the INNER statement's tag
 //! (`EXECUTE` itself has no tag of its own: PG returns the inner command's tag, e.g. `SELECT 1`).
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
+use pgarbor_exec::context::{PlSearchPath, PlStatementKey};
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
@@ -91,6 +93,8 @@ pub struct PreparedStore {
     /// The catalog snapshot changed since the statements were last validated (set by
     /// `ctx_build::refresh_env`, cleared by `ensure_current` after revalidation).
     pub(crate) invalidated: bool,
+    /// PL/pgSQL statements analysed so far: the `search_path` and `transform_null_equals` then.
+    pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, (PlSearchPath, bool)>>,
 }
 
 impl PreparedStore {
@@ -126,6 +130,7 @@ impl PreparedStore {
     pub fn clear(&mut self) {
         self.named.clear();
         self.unnamed = None;
+        self.plpgsql.get_mut().clear();
     }
     /// Names of named statements, sorted.
     pub fn names(&self) -> Vec<String> {
@@ -144,6 +149,7 @@ impl PreparedStore {
     }
     /// Drop cached generic plans (DISCARD PLANS, DDL invalidation).
     pub fn drop_plans(&mut self) {
+        self.plpgsql.get_mut().clear();
         for ps in self.named.values_mut() {
             ps.generic_plan = None;
         }

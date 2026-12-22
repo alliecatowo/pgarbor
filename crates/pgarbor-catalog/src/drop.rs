@@ -1042,6 +1042,8 @@ mod tests {
                 ff_eq_ops: vec![96],
                 check_triggers: TriggerEnabled::Origin,
                 action_triggers: TriggerEnabled::Origin,
+                partition_check_triggers: Default::default(),
+                partition_action_triggers: Default::default(),
             });
             t.put(CatalogObject::Relation(parent))?;
             t.put(CatalogObject::Relation(rel(T2, "child", RelKind::Table, 1)))?;

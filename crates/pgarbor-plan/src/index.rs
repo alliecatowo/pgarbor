@@ -120,15 +120,21 @@ impl Cmp {
     }
 }
 
-/// One conjunct that can be used as an index condition on a column of the scanned relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyIdentity {
+    Column(i16),
+    Expression(usize),
+}
+
+/// One conjunct that can be used as an index condition on a key of the scanned relation.
 #[derive(Clone, Debug)]
 struct QualInfo {
     /// Position of the conjunct in the quals it was taken from.
     pos: usize,
-    /// Attribute number of the key column.
-    attnum: i16,
+    key: KeyIdentity,
     /// Type of the key column.
     key_ty: TypeId,
+    operator: Oid,
     cmp: Cmp,
     /// The value side (for `AnyEq`: the array expression), not yet coerced to the key type.
     value: BoundExpr,
@@ -275,9 +281,8 @@ fn family(oid: Oid) -> Option<Family> {
     }
 }
 
-/// Recognizes a key of the index being matched: `(key id, type)`. A column key's id is its attribute
-/// number; expression key `i` has the id `-(i + 1)`.
-type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(i16, TypeId)> + 'a;
+/// Recognizes a key of the index being matched by column or expression position.
+type KeyOf<'a> = dyn Fn(&BoundExpr) -> Option<(KeyIdentity, TypeId)> + 'a;
 
 /// `(attnum, type)` when `e` is a plain attribute of this scan (level 0, range-table index `rt`).
 fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
@@ -334,29 +339,32 @@ fn classify(
 ) -> Option<QualInfo> {
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
+            pgarbor_types::catalog_data::builtin_operator(o.op.op)?;
             let cmp = Cmp::from_op(&o.op.name)?;
             let l = &o.args[0];
             let r = &o.args[1];
-            if let Some((attnum, key_ty)) = key_of(l) {
+            if let Some((key, key_ty)) = key_of(l) {
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
                 let pattern_op = o.op.name.starts_with('~');
                 let collation = explicit_collation(r);
-                return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone(), pattern_op, collation });
+                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp, value: r.clone(), pattern_op, collation });
             }
-            if let Some((attnum, key_ty)) = key_of(r) {
+            if let Some((key, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
+                let (operator, cmp) = (o.op.op, cmp.commute());
                 let pattern_op = o.op.name.starts_with('~');
                 let collation = explicit_collation(l);
-                return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone(), pattern_op, collation });
+                return Some(QualInfo { pos, key, key_ty, operator, cmp, value: l.clone(), pattern_op, collation });
             }
             None
         }
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
-            let (attnum, key_ty) = key_of(&s.left)?;
+            pgarbor_types::catalog_data::builtin_operator(s.op.op)?;
+            let (key, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
                 ExprKind::Array(arr) => arr.elem_type,
@@ -368,13 +376,13 @@ fn classify(
                 return None;
             }
             let collation = explicit_collation(&s.right);
-            let value = s.right.clone();
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value, pattern_op: false, collation })
+            let (operator, value) = (s.op.op, s.right.clone());
+            Some(QualInfo { pos, key, key_ty, operator, cmp: Cmp::AnyEq, value, pattern_op: false, collation })
         }
         ExprKind::NullTest(t) if t.is_null && !t.row_semantics => {
-            let (attnum, key_ty) = key_of(&t.arg)?;
+            let (key, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::IsNull, value, pattern_op: false, collation: None })
+            Some(QualInfo { pos, key, key_ty, operator: 0, cmp: Cmp::IsNull, value, pattern_op: false, collation: None })
         }
         _ => None,
     }
@@ -382,7 +390,7 @@ fn classify(
 
 /// All classifiable conjuncts of `quals`, keeping their positions.
 fn collect_infos(env: &CatalogEnv, quals: &[BoundExpr], rt: u32, allow_other_rels: bool) -> Vec<QualInfo> {
-    let column = |e: &BoundExpr| scan_column(e, rt);
+    let column = |e: &BoundExpr| scan_column(e, rt).map(|(attnum, ty)| (KeyIdentity::Column(attnum), ty));
     quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &column)).collect()
 }
 
@@ -516,7 +524,7 @@ fn build_match(
     allow_other_rels: bool,
 ) -> Option<IndexMatch> {
     let keys = &idx.key_columns()[..usable.exprs.len()];
-    let ids: Vec<i16> = keys.iter().zip(1i16..).map(|(k, n)| k.column.unwrap_or(-n)).collect();
+    let ids: Vec<KeyIdentity> = keys.iter().enumerate().map(|(i, k)| k.column.map_or(KeyIdentity::Expression(i), KeyIdentity::Column)).collect();
     let mut infos = column_infos.to_vec();
     for (expr, id) in usable.exprs.iter().zip(&ids) {
         let Some(expr) = expr else { continue };
@@ -526,24 +534,25 @@ fn build_match(
         };
         infos.extend(quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)));
     }
-    let column_collation = |attnum: i16| {
+    let column_collation = |key: KeyIdentity| {
+        let KeyIdentity::Column(attnum) = key else { return None };
         let rel = env.snapshot().relation(idx.table)?;
         rel.columns.get(usize::try_from(attnum - 1).ok()?).map(|c| c.collation)
     };
     infos.retain(|q| {
         ids.iter()
-            .position(|id| *id == q.attnum)
-            .is_some_and(|k| key_serves(q, &keys[k], column_collation(q.attnum)))
+            .position(|id| *id == q.key)
+            .is_some_and(|k| key_serves(q, &keys[k], column_collation(q.key)))
     });
     let prefix_of = |k: usize| {
-        let attnum = ids[k];
+        let identity = ids[k];
         match &usable.exprs[k] {
             Some(expr) => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
                 let inner = strip_relabel(e);
-                (inner == strip_relabel(expr)).then_some((attnum, inner.ty))
+                (inner == strip_relabel(expr)).then_some((identity, inner.ty))
             }),
             None => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
-                scan_column(e, rt).filter(|(a, _)| *a == attnum)
+                scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == identity)
             }),
         }
     };
@@ -552,10 +561,10 @@ fn build_match(
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for (k, &attnum) in ids.iter().enumerate() {
+    for (k, (&identity, key)) in ids.iter().zip(keys).enumerate() {
         let mut hit: Option<(usize, KeyEq)> = None;
         for q in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match q.cmp {
@@ -570,8 +579,11 @@ fn build_match(
                     break;
                 }
                 Cmp::AnyEq => {
-                    hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
-                    break;
+                    let family = env.opclass_info(key.opclass)?.family;
+                    if env.family_operators(family).iter().any(|m| m.operator == q.operator && m.strategy == 3 && m.purpose == b's') {
+                        hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -594,9 +606,9 @@ fn build_match(
 
     let mut lower: Option<RangeEnd> = None;
     let mut upper: Option<RangeEnd> = None;
-    if let Some(&attnum) = ids.get(eq.len()) {
+    if let Some(&identity) = ids.get(eq.len()) {
         for q in &infos {
-            if q.attnum != attnum || used.contains(&q.pos) {
+            if q.key != identity || used.contains(&q.pos) {
                 continue;
             }
             match q.cmp {
@@ -815,7 +827,10 @@ fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i1
     collect_infos(env, quals, rt, false)
         .into_iter()
         .filter(|q| q.cmp == Cmp::Eq && q.value.ty.oid == q.key_ty.oid && !q.value.is_null_const())
-        .map(|q| (q.attnum, q.value))
+        .filter_map(|q| match q.key {
+            KeyIdentity::Column(attnum) => Some((attnum, q.value)),
+            KeyIdentity::Expression(_) => None,
+        })
         .collect()
 }
 
@@ -1342,14 +1357,23 @@ mod tests {
         BoundExpr::column(0, 1, attnum, ty)
     }
 
+    #[test]
+    fn expression_key_identity_is_distinct_from_system_attributes() {
+        assert_ne!(KeyIdentity::Expression(0), KeyIdentity::Column(-1));
+        assert!(scan_column(&col(-1, TypeId::of(oids::TID)), 1).is_none());
+    }
+
     fn int4(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)
     }
 
     fn op(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let operator = pgarbor_types::catalog_data::operators_named(name)
+            .find(|o| o.left == l.ty.oid && o.right == r.ty.oid)
+            .expect("builtin comparison in test fixture");
         BoundExpr::new(
             ExprKind::Op(Box::new(OpExpr {
-                op: OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true },
+                op: OpRef { op: operator.oid, proc: operator.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true },
                 args: vec![l, r],
             })),
             TypeId::BOOL,

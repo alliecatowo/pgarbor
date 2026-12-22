@@ -6,4 +6,4 @@ pub mod state;
 pub mod store;
 
 pub use state::{seq_key, SequenceParams, SequenceState, SessionSequences, SEQ_LOG_VALS};
-pub use store::SequenceStore;
+pub use store::{SequenceMerge, SequenceStore};

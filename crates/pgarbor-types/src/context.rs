@@ -126,6 +126,16 @@ pub trait TypeEnv {
     fn reg_name(&self, _kind: RegKind, _oid: Oid) -> Option<String> {
         None
     }
+    /// Whether `reg*` output writes the OID rather than the object's name, so that a value read
+    /// back as input still denotes the same object after a rename.
+    fn reg_as_oid(&self) -> bool {
+        false
+    }
+    /// Whether `aclitem` input reads the role OIDs written under [`TypeEnv::reg_as_oid`]. SQL from
+    /// users names roles.
+    fn reads_role_oids(&self) -> bool {
+        false
+    }
     /// The text search configuration with this OID. The default knows the builtin ones.
     fn ts_config(&self, oid: Oid) -> Option<crate::tsearch::ConfigDef> {
         crate::tsearch::config::builtin_config(oid)

@@ -945,7 +945,7 @@ fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName,
 /// Schema for an `ALL ... IN SCHEMA` target: (name, OID), 3F000 when missing.
 fn schema_target(b: &mut Binder, env: &CatalogEnv, name: &ObjectName) -> Result<(String, Oid)> {
     let schema = single_name(b, name)?;
-    let oid = env.namespace_oid(&schema)?;
+    let oid = env.explicit_namespace_oid(&schema)?;
     Ok((schema, oid))
 }
 

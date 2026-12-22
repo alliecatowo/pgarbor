@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 /// Largest position stored; larger values are clamped to it.
 pub const MAX_POSITION: u16 = (1 << 14) - 1;
 /// Positions kept per lexeme.
-pub const MAX_POSITIONS: usize = 255;
+pub const MAX_POSITIONS: usize = 256;
 /// Largest lexeme in bytes.
 pub const MAX_LEXEME: usize = (1 << 11) - 1;
 /// Largest total of lexeme bytes and position data in one vector.
@@ -68,6 +68,10 @@ impl TsVector {
         lexemes.sort_by(|a, b| a.word.cmp(&b.word));
         let mut out: Vec<Lexeme> = Vec::with_capacity(lexemes.len());
         for mut l in lexemes {
+            super::check_no_nul(&l.word)?;
+            if l.positions.iter().any(|p| pos_of(*p) == 0) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "wrong position info in tsvector"));
+            }
             match out.last_mut() {
                 Some(last) if last.word == l.word => last.positions.append(&mut l.positions),
                 _ => out.push(l),
@@ -177,7 +181,11 @@ impl TsVector {
             }
             let mut positions = Vec::with_capacity(npos);
             for _ in 0..npos {
-                positions.push(r.u16()?);
+                let packed = r.u16()?;
+                if pos_of(packed) == 0 {
+                    return None;
+                }
+                positions.push(packed);
             }
             lexemes.push(Lexeme { word, positions });
         }
@@ -287,13 +295,20 @@ impl TsVector {
     pub fn concat(&self, other: &TsVector) -> Result<TsVector> {
         let shift = self.lexemes.iter().flat_map(|l| &l.positions).map(|p| pos_of(*p)).max().unwrap_or(0);
         let mut lexemes = self.lexemes.clone();
-        lexemes.extend(other.lexemes.iter().map(|l| Lexeme {
-            word: l.word.clone(),
-            positions: l
-                .positions
-                .iter()
-                .map(|p| entry(clamp_position(u64::from(pos_of(*p)) + u64::from(shift)), weight_of(*p)))
-                .collect(),
+        // A lexeme stops taking positions once it is full or holds the last representable one.
+        lexemes.extend(other.lexemes.iter().map(|l| {
+            let kept = self.find(&l.word).map_or(&[][..], |own| own.positions.as_slice());
+            let (mut count, mut last) = (kept.len(), kept.last().map(|p| pos_of(*p)));
+            let mut positions = Vec::new();
+            for p in &l.positions {
+                if count >= MAX_POSITIONS || last == Some(MAX_POSITION) {
+                    break;
+                }
+                let position = clamp_position(u64::from(pos_of(*p)) + u64::from(shift));
+                positions.push(entry(position, weight_of(*p)));
+                (count, last) = (count + 1, Some(position));
+            }
+            Lexeme { word: l.word.clone(), positions }
         }));
         TsVector::from_lexemes(lexemes)
     }

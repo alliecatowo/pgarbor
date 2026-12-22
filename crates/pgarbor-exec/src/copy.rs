@@ -59,7 +59,7 @@
 use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::{acl_mode, GeneratedKind};
+use pgarbor_catalog::model::acl_mode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{InsertSpec, Plan};
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
@@ -136,6 +136,9 @@ pub fn execute_copy(
     plan: Option<&Plan>,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    for need in &c.requires {
+        perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)?;
+    }
     match c.direction {
         CopyDirection::To => exec_copy_to(cx, c, plan, chan),
         CopyDirection::From => exec_copy_from(cx, c, chan),
@@ -218,9 +221,40 @@ fn need_more(eof: bool) -> Result<Parse> {
 }
 
 fn utf8_error(bytes: &[u8], e: std::str::Utf8Error) -> PgError {
-    let at = e.valid_up_to();
-    let b = bytes.get(at).copied().unwrap_or(0);
-    PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": 0x{b:02x}"))
+    encoding_error(bytes.get(e.valid_up_to()..).unwrap_or_default())
+}
+
+/// PG `report_invalid_encoding`: the bytes of the offending character, as far as they are there.
+fn encoding_error(at: &[u8]) -> PgError {
+    let len = match at.first() {
+        Some(0xc0..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(0xf0..=0xf7) => 4,
+        _ => 1,
+    };
+    let shown: Vec<String> = at.iter().take(len).map(|b| format!("0x{b:02x}")).collect();
+    PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" ")))
+}
+
+/// PG `pg_verifymbstr`: valid UTF-8 without NUL bytes.
+fn verify_encoding(bytes: &[u8]) -> Result<()> {
+    let (valid, bad) = match std::str::from_utf8(bytes) {
+        Ok(_) => (bytes.len(), None),
+        Err(e) => (e.valid_up_to(), Some(e)),
+    };
+    if let Some(nul) = bytes.iter().take(valid).position(|b| *b == 0) {
+        return Err(encoding_error(bytes.get(nul..).unwrap_or_default()));
+    }
+    bad.map_or(Ok(()), |e| Err(utf8_error(bytes, e)))
+}
+
+/// Text escapes can produce any byte, so decoded fields are verified again (PG
+/// `CopyReadAttributesText`). Such an error aborts COPY even under `ON_ERROR ignore`.
+fn verify_fields(fmt: &Fmt, fields: &[RawField]) -> Result<()> {
+    if fmt.format != CopyFormat::Text {
+        return Ok(());
+    }
+    fields.iter().filter(|f| !f.null_candidate && !f.default_marker).try_for_each(|f| verify_encoding(&f.bytes))
 }
 
 /// Column of a table by attnum; dropped or missing columns are an executor bug.
@@ -410,7 +444,11 @@ impl Reader {
                     let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
                     let text = self.buf[self.pos..self.pos + used - ending].to_vec();
                     // Line breaks inside quoted CSV fields count as lines.
-                    self.line += text.iter().filter(|b| **b == b'\n').count() as u64;
+                    // The input itself must be valid before it is split into fields (PG converts it
+                    // first, so the error carries no line data).
+                    verify_encoding(&text)?;
+                    let newline = if self.eol == Some(Eol::Cr) { b'\r' } else { b'\n' };
+                    self.line += text.iter().filter(|b| **b == newline).count() as u64;
                     self.record = Some(text);
                 }
                 self.pos += used;
@@ -1106,7 +1144,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         return Err(crate::error::relation_lock_not_available(&table.name));
     }
 
-    let spec = build_spec(table, &attnums)?;
+    let spec = build_spec(table, &td, &attnums)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {
         Some(w) => Some(columns_to_input_refs(w.clone())?),
         None => None,
@@ -1142,25 +1180,23 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     };
     // A COPY run by a function is not part of the query that called it.
     let outer_changes = std::mem::take(&mut cx.stmt.changes);
+    let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
     let copied = copy.run(cx, input, !matches!(c.endpoint, CopyEndpoint::File(_)));
     cx.stmt.changes = outer_changes;
+    cx.stmt.requeued_after = outer_requeued;
     let count = copied?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }
 
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.
 /// Columns without a default stay NULL (`dml_insert::assemble_row`).
-fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
+fn build_spec(table: &TargetTable, td: &TableDesc, attnums: &[i16]) -> Result<InsertSpec> {
     let mut defaults = Vec::new();
-    let mut generated = Vec::new();
     for tc in table.columns.iter() {
         if tc.dropped {
             continue;
         }
-        if let Some((kind, expr)) = &tc.generated {
-            if matches!(kind, GeneratedKind::Stored) {
-                generated.push((tc.attnum, columns_to_input_refs(expr.clone())?));
-            }
+        if tc.generated.is_some() {
             continue;
         }
         if attnums.contains(&tc.attnum) {
@@ -1170,7 +1206,7 @@ fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
             defaults.push((tc.attnum, columns_to_input_refs(expr.clone())?));
         }
     }
-    Ok(InsertSpec { columns: attnums.to_vec(), defaults, supplied_checks: Vec::new(), generated, on_conflict: None })
+    Ok(InsertSpec { columns: attnums.to_vec(), defaults, supplied_checks: Vec::new(), generated: td.stored_generated.clone(), on_conflict: None })
 }
 
 /// Is this field NULL (the null string, unless the FORCE options say otherwise)?
@@ -1253,7 +1289,7 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
     for (i, (f, a)) in fields.iter().zip(attnums).enumerate() {
         let expected = &col_of(td, *a)?.name;
         let n = i + 1;
-        if field_is_null(fmt, *a, f) {
+        if f.null_candidate && !f.quoted {
             return Err(bad_format(format!(
                 "column name mismatch in header line field {n}: got null value (\"{}\"), expected \"{expected}\"",
                 fmt.opts.null_string
@@ -1308,12 +1344,13 @@ impl CopyFrom<'_> {
             let raw = if is_null { Ok(Datum::Null) } else { field_datum(&ex.se().io_ctx(), self.fmt, col.ty, f) };
             let converted = match raw {
                 Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
-                Err(e) => Err(e),
+                Err(e) if is_soft_input_error(&e) => Err(eval_cast::DomainCheckError::Soft(e)),
+                Err(e) => Err(eval_cast::DomainCheckError::Hard(e)),
             };
             place.note_notices(ex.se(), &self.td.name, self.fmt.format == CopyFormat::Binary);
             match converted {
                 Ok(v) => values.push(v),
-                Err(e) if opts.on_error_ignore && is_soft_input_error(&e) => {
+                Err(eval_cast::DomainCheckError::Soft(_)) if opts.on_error_ignore => {
                     self.skipped += 1;
                     if opts.log_verbosity == CopyLogVerbosity::Verbose {
                         let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&f.bytes)) };
@@ -1333,7 +1370,7 @@ impl CopyFrom<'_> {
                     }
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
             place.column = None;
         }
@@ -1367,7 +1404,7 @@ impl CopyFrom<'_> {
             crate::triggers::record_change(ex.cx, self.td, event, None, Some(&stored));
             return Ok(true);
         }
-        let Some(row) = crate::triggers::before_row(ex.cx, self.td, event, None, row, &[])? else { return Ok(false) };
+        let Some(row) = dml_insert::before_insert(ex, self.td, row)? else { return Ok(false) };
         crate::triggers::record_change(ex.cx, self.td, event, None, Some(&row));
         dml_insert::insert_row(ex, self.td, row)?;
         Ok(true)
@@ -1403,14 +1440,16 @@ impl CopyFrom<'_> {
                 Ok(Some(Parsed::Row(fields))) if header => {
                     header = false;
                     if self.fmt.opts.header_match {
-                        check_header(self.td, self.attnums, self.fmt, &fields).map(|()| false)
+                        verify_fields(self.fmt, &fields)
+                            .and_then(|()| check_header(self.td, self.attnums, self.fmt, &fields))
+                            .map(|()| false)
                     } else {
                         Ok(false)
                     }
                 }
                 Ok(Some(Parsed::Row(fields))) => {
                     ex.tick(&mut ticks)?;
-                    let copied = self.copy_row(&mut ex, &fields, &mut place);
+                    let copied = verify_fields(self.fmt, &fields).and_then(|()| self.copy_row(&mut ex, &fields, &mut place));
                     place.note_notices(ex.se(), &self.td.name, binary);
                     copied.map(|inserted| {
                         count += u64::from(inserted);

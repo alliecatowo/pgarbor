@@ -229,9 +229,11 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let mut value = value.clone();
             if let Some(guc) = guc {
                 if *from_current {
-                    value = Some(cx.se.guc.get(guc).ok_or_else(|| {
+                    let current = cx.se.guc.get(guc).ok_or_else(|| {
                         PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
-                    })?);
+                    })?;
+                    cx.se.guc.check_setting(guc, &current)?;
+                    value = Some(current);
                 } else if let Some(v) = &value {
                     cx.se.guc.check_setting(guc, v)?;
                     cx.se.guc.define_placeholder(guc)?;
@@ -244,7 +246,12 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                     }
                 }
             }
-            run_plain(cx, |d| d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref()))?;
+            let settings = cx.se.guc;
+            run_plain(cx, |d| {
+                d.alter_role_setting(role, database.as_deref(), guc.as_deref(), value.as_deref(), |setting| {
+                    settings.check_reset(setting).is_ok()
+                })
+            })?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
             run_plain(cx, |d| d.rename_database(name, new_name))?;
@@ -261,6 +268,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                 cx.se.guc.check_reset(guc)?;
             }
             run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
+            if value.is_some() {
+                cx.se.guc.define_placeholder(guc)?;
+            }
         }
         AlterAction::DatabaseConfigFromCurrent { name, guc } => {
             // PG stores the session's current value (GetConfigOptionByName) as the database default.
@@ -271,10 +281,11 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
         }
         AlterAction::DatabaseResetAll { name } => {
-            run_plain(cx, |d| d.reset_database_config_all(name))?;
+            let guc = cx.se.guc;
+            run_plain(cx, |d| d.reset_database_config_all(name, |setting| guc.check_reset(setting).is_ok()))?;
         }
-        AlterAction::DatabaseTablespace { name, .. } => {
-            run_plain(cx, |d| d.alter_database_tablespace(name))?;
+        AlterAction::DatabaseTablespace { name, tablespace } => {
+            run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
         }
         AlterAction::DatabaseOptions { name, allow_conn, conn_limit, is_template } => {
             let (allow_conn, conn_limit, is_template) = (*allow_conn, *conn_limit, *is_template);

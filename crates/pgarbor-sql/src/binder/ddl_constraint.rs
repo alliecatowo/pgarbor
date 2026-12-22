@@ -173,7 +173,7 @@ fn exclusion_parts(
         };
         let op_name = match &element.operator {
             ExcludeConstraintOperator::Token(t) => t.clone(),
-            ExcludeConstraintOperator::PGOperator(parts) => parts.last().cloned().unwrap_or_default(),
+            ExcludeConstraintOperator::PGOperator(parts) => parts.join("."),
         };
         let left = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);
         let right = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);

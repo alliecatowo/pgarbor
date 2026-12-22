@@ -158,6 +158,12 @@ impl CatalogSnapshot {
 
     // ----------------------------------------------------------- pg_class objects
 
+    /// The tables made with `CREATE TABLE ... OF` from the composite type relation `composite`.
+    pub fn typed_tables_of(&self, composite: Oid) -> Vec<Oid> {
+        let Some(rowtype) = self.relation(composite).map(|r| r.rowtype) else { return Vec::new() };
+        self.user_relations().filter(|r| r.of_type == Some(rowtype)).map(|r| r.oid).collect()
+    }
+
     /// User relation or builtin system table/view.
     pub fn relation(&self, oid: Oid) -> Option<&Relation> {
         self.inner.data.relations.get(&oid).or_else(|| builtin::builtin_relation(oid))

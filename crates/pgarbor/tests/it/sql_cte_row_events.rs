@@ -1,10 +1,9 @@
 //! Row events of data-modifying CTEs: foreign keys, referential actions and deferrable keys, however
 //! the statement is run or read. Expected results are PostgreSQL 18.6's.
-mod support;
 
 use pgarbor::{Database, PortalStatus, Session, TxnStatus};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use crate::support::{execute, rows, session};
 
 fn setup() -> (Database, Session) {
     let db = Database::in_memory().expect("database");
@@ -155,6 +154,22 @@ fn cursors_do_not_leave_unchecked_writes() {
     assert_eq!(ints(&mut s, "SELECT id FROM c ORDER BY id"), [1, 2, 3]);
 }
 
+
+#[test]
+fn unread_modifying_ctes_run_after_the_statement_last_first() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE log(n serial, v text); CREATE TABLE k(v int PRIMARY KEY, c int CHECK (c > 0))");
+    // The outer statement's error is the one reported.
+    assert_eq!(code(&mut s, "WITH a AS (INSERT INTO k VALUES (1, 0)) INSERT INTO c VALUES (1 / 0, 1)"), "22012");
+    execute(
+        &mut s,
+        "WITH a AS (INSERT INTO log(v) VALUES ('a')), b AS (INSERT INTO log(v) VALUES ('b'))
+         INSERT INTO log(v) VALUES ('main')",
+    );
+    let order = rows(&mut s, "SELECT string_agg(v, ',' ORDER BY n) FROM log");
+    assert_eq!(order, vec![vec![Datum::Text("main,b,a".to_string())]]);
+}
+
 #[test]
 fn after_triggers_of_a_cte_fire_once() {
     let db = Database::in_memory().expect("database");
@@ -189,21 +204,6 @@ fn after_triggers_of_a_cte_fire_once() {
     assert_eq!(s.execute("", 1).unwrap().status, PortalStatus::Suspended);
     s.sync().unwrap();
     assert_eq!(logged(&mut s), [0, 0, 4, 5]);
-}
-
-#[test]
-fn unread_modifying_ctes_run_after_the_statement_last_first() {
-    let (_db, mut s) = setup();
-    execute(&mut s, "CREATE TABLE log(n serial, v text); CREATE TABLE k(v int PRIMARY KEY, c int CHECK (c > 0))");
-    // The outer statement's error is the one reported.
-    assert_eq!(code(&mut s, "WITH a AS (INSERT INTO k VALUES (1, 0)) INSERT INTO c VALUES (1 / 0, 1)"), "22012");
-    execute(
-        &mut s,
-        "WITH a AS (INSERT INTO log(v) VALUES ('a')), b AS (INSERT INTO log(v) VALUES ('b'))
-         INSERT INTO log(v) VALUES ('main')",
-    );
-    let order = rows(&mut s, "SELECT string_agg(v, ',' ORDER BY n) FROM log");
-    assert_eq!(order, vec![vec![Datum::Text("main,b,a".to_string())]]);
 }
 
 #[test]

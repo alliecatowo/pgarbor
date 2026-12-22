@@ -165,4 +165,3 @@ pub(super) static CITEXT: Script = Script {
         cast("inet", "citext", "citext", b'a', b'f'),
     ],
 };
-

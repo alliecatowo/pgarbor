@@ -179,7 +179,11 @@ impl CopyParser<'_> {
         self.at = close + 1;
         self.expect("TO")?;
         match staged.parsed {
-            Parsed::Ast(statement) => Ok(CopySourceAst::Query { statement, overriding: staged.overriding }),
+            Parsed::Ast(statement) => Ok(CopySourceAst::Query {
+                statement,
+                overriding: staged.overriding,
+                cte_overriding: staged.cte_overriding,
+            }),
             Parsed::Extra(ExtraStatement::Unsupported { feature }) => Err(diag::unsupported_construct(&feature, None)),
             Parsed::Extra(_) => Err(PgError::internal("COPY query parsed as a utility statement")),
         }
@@ -193,19 +197,34 @@ impl CopyParser<'_> {
         e
     }
 
+    /// `ColId`.
     fn name_part(&mut self) -> Result<sqlparser::ast::Ident> {
         let Some(t) = self.token_at(self.at) else { return Err(self.error()) };
         strict_check::colid(&[t], 0, self.src)?;
+        self.ident()
+    }
+
+    /// `attr_name`, a `ColLabel`: after a dot every keyword is a name, reserved ones included.
+    fn attr_name(&mut self) -> Result<sqlparser::ast::Ident> {
+        if !matches!(self.peek(), Some(Token::Word(w)) if !w.value.is_empty()) {
+            return Err(self.error());
+        }
+        self.ident()
+    }
+
+    fn ident(&mut self) -> Result<sqlparser::ast::Ident> {
+        let Some(t) = self.token_at(self.at) else { return Err(self.error()) };
         let Token::Word(w) = &t.token else { return Err(self.error()) };
         let ident = sqlparser::ast::Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span };
         self.at += 1;
         Ok(ident)
     }
 
+    /// `ColId ('.' ColLabel)*`.
     fn qualified_name(&mut self) -> Result<sqlparser::ast::ObjectName> {
         let mut parts = vec![self.name_part()?];
         while self.eat_token(&Token::Period) {
-            parts.push(self.name_part()?);
+            parts.push(self.attr_name()?);
         }
         Ok(sqlparser::ast::ObjectName(parts.into_iter().map(sqlparser::ast::ObjectNamePart::Identifier).collect()))
     }
@@ -393,8 +412,15 @@ impl CopyParser<'_> {
         let Some(&first) = self.sig.get(self.at) else { return Err(self.error()) };
         let last = self.sig[self.sig.len() - 1];
         let start = self.tokens[first].span.start;
-        let mut toks = vec![TokenWithSpan::new(Token::make_keyword("SELECT"), Span::new(start, start))];
+        let end = self.tokens[last].span.end;
+        // Parenthesize the whole expression. Query-only clauses such as WHERE,
+        // ORDER BY and aliases are invalid inside that expression.
+        let mut toks = vec![
+            TokenWithSpan::new(Token::make_keyword("SELECT"), Span::new(start, start)),
+            TokenWithSpan::new(Token::LParen, Span::new(start, start)),
+        ];
         toks.extend(self.tokens[first..=last].iter().cloned());
+        toks.push(TokenWithSpan::new(Token::RParen, Span::new(end, end)));
         let staged = stage_statement(self.src, &toks, 0, toks.len())?;
         let mut parsed = None;
         if let Parsed::Ast(stmt) = staged.parsed {
@@ -402,8 +428,8 @@ impl CopyParser<'_> {
                 if let sqlparser::ast::SetExpr::Select(s) = *q.body {
                     let mut items = s.projection;
                     if items.len() == 1 && s.from.is_empty() {
-                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(e)) = items.pop() {
-                            parsed = Some(e);
+                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(Expr::Nested(e))) = items.pop() {
+                            parsed = Some(*e);
                         }
                     }
                 }
@@ -450,6 +476,8 @@ mod tests {
     #[test]
     fn where_and_nested_statements() {
         assert!(copy("COPY t FROM STDIN WHERE a > 1 AND b LIKE 'x%'").where_.is_some());
+        assert!(copy("COPY U&\"d\\0061t\" TO STDOUT").where_.is_none());
+        assert!(fail("COPY t FROM STDIN WHERE true WHERE false").0.contains("syntax error"));
         let c = copy("COPY (INSERT INTO t VALUES (1) RETURNING a) TO STDOUT (FORMAT csv)");
         assert!(matches!(c.source, CopySourceAst::Query { .. }));
         assert_eq!(fail("COPY t TO STDOUT WHERE a > 1"), ("WHERE clause not allowed with COPY TO".into(), Some(18)));
@@ -464,5 +492,16 @@ mod tests {
         assert_eq!(fail("COPY t TO STDOUT (format csv"), ("syntax error at end of input".into(), Some(29)));
         assert_eq!(fail("COPY t TO STDOUT ()"), ("syntax error at or near \")\"".into(), Some(19)));
         assert_eq!(fail("COPY t TO STDOUT CSV bogus"), ("syntax error at or near \"bogus\"".into(), Some(22)));
+    }
+
+    #[test]
+    fn reserved_words_are_names_only_after_a_dot() {
+        for sql in ["COPY public.select TO STDOUT", "COPY public . user (a) FROM STDIN", "COPY db.where.table TO STDOUT"] {
+            super::super::parse(sql).expect(sql);
+            copy(sql);
+        }
+        assert_eq!(fail("COPY select TO STDOUT"), ("syntax error at or near \"select\"".into(), Some(6)));
+        assert_eq!(fail("COPY public.t (user) TO STDOUT"), ("syntax error at or near \"user\"".into(), Some(16)));
+        assert_eq!(fail("COPY public.\"\" TO STDOUT").0, "zero-length delimited identifier at or near \"\"\"\"");
     }
 }

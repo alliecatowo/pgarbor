@@ -519,24 +519,41 @@ pub fn ts_stat(types: &[u32], rows: &[Vec<Datum>], weights: Option<&str>) -> TsR
         .collect())
 }
 
-/// `ts_rewrite(query, sql)` over the result of its query of (target, substitute) rows.
-pub fn ts_rewrite_rows(base: &Datum, types: &[u32], rows: &[Vec<Datum>]) -> TsResult<Datum> {
-    if types != [oids::TSQUERY, oids::TSQUERY] {
-        return Err(invalid("ts_rewrite query must return two tsquery columns"));
+/// `ts_rewrite(query, sql)`: the (target, substitute) rows of its query, applied as they are read.
+pub struct TsRewriteRows(rewrite::Rewriter);
+
+impl TsRewriteRows {
+    /// `types` are the result column types of the rule query.
+    pub fn new(base: &Datum, types: &[u32]) -> TsResult<Self> {
+        if types != [oids::TSQUERY, oids::TSQUERY] {
+            return Err(invalid("ts_rewrite query must return two tsquery columns"));
+        }
+        Ok(Self(rewrite::Rewriter::new(query(base)?)))
     }
-    let rules: Vec<(TsQuery, TsQuery)> = rows
-        .iter()
-        .filter_map(|row| match row.as_slice() {
-            [Datum::TsQuery(a), Datum::TsQuery(b)] => Some(((**a).clone(), (**b).clone())),
-            _ => None,
-        })
-        .collect();
-    Ok(new_query(rewrite::rewrite(query(base)?, &rules, true)?))
+
+    /// Nothing is left to rewrite, so no further rows are needed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn apply(&mut self, rows: &[Vec<Datum>]) -> TsResult<()> {
+        for row in rows {
+            if let [Datum::TsQuery(target), Datum::TsQuery(substitute)] = row.as_slice() {
+                self.0.apply(target, substitute, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> TsResult<Datum> {
+        Ok(new_query(self.0.finish()?))
+    }
 }
 
 fn ts_rewrite(args: &[Datum], _: &FuncCtx) -> TsResult<Datum> {
-    let rule = (query(&args[1])?.clone(), query(&args[2])?.clone());
-    Ok(new_query(rewrite::rewrite(query(&args[0])?, &[rule], false)?))
+    let mut rewriter = rewrite::Rewriter::new(query(&args[0])?);
+    rewriter.apply(query(&args[1])?, query(&args[2])?, false)?;
+    Ok(new_query(rewriter.finish()?))
 }
 
 // --- queries ---------------------------------------------------------------------------------

@@ -272,14 +272,16 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     let mut effs: Vec<Eff> = candidates.iter().enumerate().filter_map(|(i, c)| layout_candidate(i, c, call)).collect();
     // Identical effective signatures: the one earlier in the search path hides the others. A
     // variadic candidate expanded to the same types as a non-variadic one (`f(int4range)` vs
-    // `f(VARIADIC int4range[])` called with one range) is hidden by the non-variadic one.
+    // `f(VARIADIC int4range[])` called with one range) is hidden by the non-variadic one
+    // only when both are at the same search-path position.
     let hidden: Vec<bool> = (0..effs.len())
         .map(|i| {
             effs.iter().enumerate().any(|(j, o)| {
                 j != i
                     && o.args == effs[i].args
                     && (candidates[o.cand].path_pos < candidates[effs[i].cand].path_pos
-                        || (effs[i].nvariadic > 0 && o.nvariadic == 0))
+                        || (candidates[o.cand].path_pos == candidates[effs[i].cand].path_pos
+                            && effs[i].nvariadic > 0 && o.nvariadic == 0))
             })
         })
         .collect();
@@ -555,6 +557,25 @@ mod tests {
         let env = registry::builtin_env();
         let cands = builtin_candidates(name)?;
         resolve_function(env, &call(name, args), &cands)
+    }
+
+    #[test]
+    fn exact_variadic_expansion_obeys_search_path() {
+        let env = registry::builtin_env();
+        let earlier = FuncCandidate {
+            oid: 16384, name: "f".into(), arg_types: vec![3905], arg_names: vec![String::new()],
+            variadic: 3904, ndefaults: 0, ret: oids::INT4, retset: false, kind: ProcKind::Function, path_pos: 1,
+        };
+        let later = FuncCandidate {
+            oid: 16385, arg_types: vec![3904], variadic: 0, path_pos: 2, ..earlier.clone()
+        };
+        let resolved = resolve_function(env, &call("f", &[3904]), &[earlier.clone(), later.clone()]).expect("resolve");
+        assert_eq!(resolved.oid, 16384);
+        let resolved = resolve_function(env, &call("f", &[3904]), &[later.clone(), earlier.clone()]).expect("resolve");
+        assert_eq!(resolved.oid, 16384);
+        let same_schema = FuncCandidate { path_pos: earlier.path_pos, ..later };
+        let resolved = resolve_function(env, &call("f", &[3904]), &[earlier, same_schema]).expect("resolve");
+        assert_eq!(resolved.oid, 16385);
     }
 
     #[test]

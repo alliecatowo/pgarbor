@@ -51,6 +51,10 @@ pub trait PlVarHook {
     fn transition_table(&self, _name: &str) -> Option<TransitionTable> {
         None
     }
+    /// Routine definition validation is parse analysis, not arbiter index planning.
+    fn defer_arbiter_inference(&self) -> bool {
+        self.storing_definition()
+    }
 }
 
 struct Active {
@@ -150,6 +154,11 @@ pub fn param_limit(src: &SourceMap) -> Option<u32> {
 /// Whether the statement with source `src` is bound to be stored ([`PlVarHook::storing_definition`]).
 pub fn is_storing(src: &SourceMap) -> bool {
     matches!(with_hook(src, |h| Ok(Some(h.storing_definition()))), Ok(Some(true)))
+}
+
+/// Whether SQL routine validation should defer arbiter inference until execution.
+pub fn defer_arbiter_inference(src: &SourceMap) -> bool {
+    matches!(with_hook(src, |h| Ok(Some(h.defer_arbiter_inference()))), Ok(Some(true)))
 }
 
 /// True when a hook is active for the statement with source `src`.

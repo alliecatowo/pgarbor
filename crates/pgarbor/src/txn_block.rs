@@ -190,11 +190,22 @@ impl Session {
     /// LISTEN/NOTIFY applied (commit) or discarded (abort), GUC level ended. A commit first runs the
     /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
     /// anything else can fail.
-    fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
+    pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         let checked = if commit { self.run_deferred().and_then(|()| self.run_on_commit()) } else { Ok(()) };
-        let ended = self.end_core_transaction(commit && checked.is_ok());
+        let ended = self.end_core_transaction(commit && checked.is_ok(), &[]);
         checked?;
-        ended
+        ended.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn commit_branch_apply(&mut self, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<u64> {
+        let checked = self.run_deferred().and_then(|()| self.run_on_commit());
+        let ended = self.end_core_transaction(checked.is_ok(), merges);
+        checked?;
+        let (outcome, merged) = ended?;
+        match outcome {
+            CommitOutcome::Committed { .. } => Ok(merged),
+            CommitOutcome::RolledBack => Err(PgError::internal("branch apply transaction rolled back")),
+        }
     }
 
     /// Fire the events the transaction postponed to its commit (xact.c `CommitTransaction`,
@@ -255,29 +266,29 @@ impl Session {
         }
         self.ensure_txn()?;
         match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
-            Ok(()) => self.end_core_transaction(true).map(drop),
+            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
             Err(e) => {
-                self.end_core_transaction(false)?;
+                self.end_core_transaction(false, &[])?;
                 Err(e)
             }
         }
     }
 
-    fn end_core_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
+    fn end_core_transaction(&mut self, commit: bool, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<(CommitOutcome, u64)> {
         self.block = BlockState::Idle;
         self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
             Some(txn) => {
                 if commit {
-                    txn.commit()
+                    txn.commit_with_sequence_merges(merges)
                 } else {
-                    txn.rollback().map(|()| CommitOutcome::RolledBack)
+                    txn.rollback().map(|()| (CommitOutcome::RolledBack, 0))
                 }
             }
-            None => Ok(CommitOutcome::RolledBack),
+            None => Ok((CommitOutcome::RolledBack, 0)),
         };
-        let committed = matches!(result, Ok(CommitOutcome::Committed { .. }));
+        let committed = matches!(result, Ok((CommitOutcome::Committed { .. }, _)));
         let cleanup = self.finish_transaction(committed, wrote);
         let outcome = result?;
         cleanup?;

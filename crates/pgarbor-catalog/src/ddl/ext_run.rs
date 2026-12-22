@@ -98,7 +98,7 @@ impl<'a> CatalogTxn<'a> {
             DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
-            DropAccessMethod { if_exists, name, cascade } => self.drop_access_method(*if_exists, name, *cascade),
+            DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),
@@ -192,6 +192,22 @@ fn no_label_provider(provider: Option<&str>) -> PgError {
 pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> Result<Option<ObjectAddress>> {
     match r {
         ExtObjRef::Address(a) => Ok(Some(*a)),
+        ExtObjRef::Unresolved(e) => Err((**e).clone()),
+        ExtObjRef::Domain(tn) => {
+            let oid = resolve_tn(env, tn)?;
+            if !env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain()) {
+                // PG `TypeNameToString`: a grammar spelling (`int`) is named `pg_catalog.int4`.
+                let element = resolve_tn(env, &pgarbor_types::names::TypeName { array_dims: 0, ..tn.clone() })?;
+                let name = match (&tn.schema, pgarbor_types::TypeEnv::type_info(env, element)) {
+                    (Some(schema), _) => format!("{schema}.{}", tn.name),
+                    (None, Some(info)) if info.name != tn.name => format!("pg_catalog.{}", info.name),
+                    (None, _) => tn.name.clone(),
+                };
+                let written = format!("{name}{}", "[]".repeat(tn.array_dims as usize));
+                return Err(crate::errors::drop_not_a_domain(&written));
+            }
+            Ok(Some(ObjectAddress::type_(oid)))
+        }
         ExtObjRef::Relation { keyword, name } => resolve_relation_member(env, keyword, name).map(Some),
         ExtObjRef::Type { domain, name } => {
             let oid = crate::ddl::ext_operator::resolve_tn(env, name)?;
@@ -329,13 +345,25 @@ fn resolve_routine_member(env: &CatalogEnv, keyword: &str, func: &FuncRef) -> Re
         None => None,
     };
     let cands = env.function_candidates(func.name.schema.as_deref(), &func.name.name)?;
-    let mut found = cands.iter().filter(|c| types.as_ref().is_none_or(|t| c.arg_types == *t));
+    // PG names the signature whenever an argument list was written, even an empty one.
+    let signature = types.as_ref().map(|t| crate::ddl::ext_operator::func_signature(env, &func.name, t));
+    let written = signature.as_deref().unwrap_or(&shown);
+    let mut found = cands.iter().filter(|c| match &types {
+        Some(t) => c.arg_types == *t,
+        None => !procedure || c.kind == ProcKind::Procedure,
+    });
     match (found.next(), found.next()) {
-        (Some(c), None) if procedure && c.kind != ProcKind::Procedure => {
-            Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{shown} is not a procedure")))
-        }
+        (Some(c), None) if procedure && c.kind != ProcKind::Procedure => Err(errors::wrong_routine_kind(written, "procedure")),
         (Some(c), None) => Ok(ObjectAddress::proc(c.oid)),
         (Some(_), Some(_)) => Err(errors::function_name_not_unique(&shown)),
-        _ => Err(errors::no_function_named(if procedure { "procedure" } else { "routine" }, &shown)),
+        _ => {
+            // PG words a missing ROUTINE as a missing function.
+            let kind = if procedure { "procedure" } else { "function" };
+            Err(match &signature {
+                Some(s) if procedure => errors::procedure_does_not_exist(s),
+                Some(s) => errors::function_does_not_exist(s),
+                None => errors::no_function_named(kind, &shown),
+            })
+        }
     }
 }

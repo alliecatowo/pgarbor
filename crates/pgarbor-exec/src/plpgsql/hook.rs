@@ -2,7 +2,9 @@
 //! of expressions and statements through [`crate::spi`] with PG's error decoration
 //! (`_SPI_error_callback`, `exec_eval_expr`).
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use pgarbor_catalog::env::BindingContext;
@@ -14,7 +16,7 @@ use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
-use crate::context::ExecContext;
+use crate::context::{ExecContext, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use crate::triggers::TransitionTables;
 
@@ -41,13 +43,15 @@ pub fn parse_cached(text: &str) -> Result<Rc<Vec<RawStatement>>> {
 /// A statement bound by an earlier execution and what that binding relied on.
 pub struct KeptStatement {
     context: BindingContext,
+    /// The `transform_null_equals` of the analysis.
+    transform: bool,
     params: Vec<TypeId>,
     lookups: Vec<Lookup>,
     bound: Rc<BindOutput>,
 }
 
-/// The bound statements of one function by line and text.
-pub type KeptStatements = RefCell<HashMap<u32, HashMap<String, Rc<KeptStatement>>>>;
+/// The bound statements of one function by their place in its body and text.
+pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
 
 thread_local! {
     /// By session (backend pid) and function.
@@ -68,8 +72,8 @@ pub struct VarHook {
     base: u32,
     /// Values of the variable references made so far (slot `base + i + 1`).
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
-    /// The variable each entry of `extra` refers to (same order).
-    refs: RefCell<Vec<VarRef>>,
+    /// The variable each entry of `extra` refers to and where the text names it (same order).
+    refs: RefCell<Vec<(VarRef, Option<u32>)>>,
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
@@ -79,23 +83,40 @@ pub struct VarHook {
 struct Lookup {
     qualifier: Vec<String>,
     name: String,
+    pos: Option<u32>,
     ty: Option<TypeId>,
 }
 
 impl VarHook {
-    /// The distinct variables referenced by the statement bound last, in declaration order.
+    /// The distinct variables and record fields referenced by the statement bound last: variables in
+    /// declaration order, then fields (by their field name alone, as PG names them) as written.
     pub fn referenced(&self) -> Vec<(String, TypeId, Datum)> {
         let vars = self.vars.borrow();
-        let mut out: Vec<(usize, String, TypeId, Datum)> = Vec::new();
-        for (r, (t, v)) in self.refs.borrow().iter().zip(self.extra.borrow().iter()) {
-            if let VarRef::Var(i) = r {
-                if !out.iter().any(|e| e.0 == *i) {
-                    out.push((*i, vars[*i].name.clone(), *t, v.clone()));
-                }
-            }
-        }
-        out.sort_by_key(|e| e.0);
-        out.into_iter().map(|(_, n, t, v)| (n, t, v)).collect()
+        let refs = self.refs.borrow();
+        let extra = self.extra.borrow();
+        let mut found: Vec<_> = refs.iter().zip(extra.iter()).collect();
+        // The binder does not resolve references in text order.
+        found.sort_by_key(|((r, pos), _)| match r {
+            VarRef::Var(i) => (false, *i, None),
+            VarRef::Field(..) => (true, 0, *pos),
+        });
+        let mut seen = HashSet::new();
+        found
+            .into_iter()
+            .filter(|((r, _), _)| {
+                seen.insert(match r {
+                    VarRef::Var(i) => (*i, None),
+                    VarRef::Field(i, f) => (*i, Some(f.as_str())),
+                })
+            })
+            .map(|((r, _), (t, v))| {
+                let name = match r {
+                    VarRef::Var(i) => vars[*i].name.clone(),
+                    VarRef::Field(_, f) => f.clone(),
+                };
+                (name, *t, v.clone())
+            })
+            .collect()
     }
 }
 
@@ -103,13 +124,13 @@ impl VarHook {
     /// Look the names of an earlier bind up again, in the same order. True when each means what it
     /// meant then, which leaves this hook as a new bind would have.
     fn replay(&self, lookups: &[Lookup]) -> bool {
-        lookups.iter().all(|l| match self.reference(&l.qualifier, &l.name) {
+        lookups.iter().all(|l| match self.reference(&l.qualifier, &l.name, l.pos) {
             Ok(found) => found.map(|e| e.ty) == l.ty,
             Err(_) => false,
         })
     }
 
-    fn reference(&self, qualifier: &[String], name: &str) -> Result<Option<BoundExpr>> {
+    fn reference(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
         let r = {
@@ -133,7 +154,7 @@ impl VarHook {
         };
         let mut extra = self.extra.borrow_mut();
         extra.push((ty, value));
-        self.refs.borrow_mut().push(r.clone());
+        self.refs.borrow_mut().push((r.clone(), pos));
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
     }
 }
@@ -142,10 +163,10 @@ impl PlVarHook for VarHook {
     fn transition_table(&self, name: &str) -> Option<TransitionTable> {
         self.tables.get(name)
     }
-    fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
-        let found = self.reference(qualifier, name)?;
+    fn resolve(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        let found = self.reference(qualifier, name, pos)?;
         let ty = found.as_ref().map(|e| e.ty);
-        self.lookups.borrow_mut().push(Lookup { qualifier: qualifier.to_vec(), name: name.to_string(), ty });
+        self.lookups.borrow_mut().push(Lookup { qualifier: qualifier.to_vec(), name: name.to_string(), pos, ty });
         Ok(found)
     }
     fn conflict(&self) -> PlConflict {
@@ -200,7 +221,7 @@ impl Interp {
         })
     }
 
-    /// Types and values of `$1..$n` (the input parameters).
+    /// Types and values of `$1..$n` (the routine's parameters).
     pub fn param_values(&self) -> (Vec<TypeId>, Vec<Datum>) {
         let vars = self.vars.borrow();
         let mut t = Vec::with_capacity(self.param_slots.len());
@@ -239,39 +260,84 @@ impl Interp {
 
     /// Bind one statement of the body, or reuse its earlier binding while that still holds: PG keeps
     /// the analyzed statement for the session (`plancache.c`), so a constant such as `'now'` keeps
-    /// the value of the first execution. Only queries and data changes are kept.
-    fn bind_kept(&self, cx: &ExecContext, raw: &RawStatement, text: &str, ptypes: &[TypeId]) -> Result<(Rc<BindOutput>, Rc<VarHook>)> {
-        let line = match &self.err_site {
-            ErrSite::Stmt { line, .. } => *line,
-            _ => 0,
-        };
+    /// the value of the first execution. Only queries and data changes are kept. `site` tells equal
+    /// texts at different places of the body apart.
+    fn bind_kept(
+        &self,
+        cx: &mut ExecContext,
+        raw: &RawStatement,
+        text: &str,
+        site: usize,
+        ptypes: &[TypeId],
+    ) -> Result<(Rc<BindOutput>, Rc<VarHook>)> {
+        let (transform, first) = self.null_equals(cx, text, site, ptypes)?;
         // A bound transition table holds the rows of one firing, and its name may hide a table: such
         // a trigger function binds afresh every time.
         let keep = self.transition_tables.is_empty();
         let kept = self.statements(cx);
-        let earlier = keep.then(|| kept.borrow().get(&line).and_then(|m| m.get(text)).cloned()).flatten();
+        let earlier = keep.then(|| kept.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
-            if cx.se.env.binds_like(&k.context) && k.params == ptypes {
+            if cx.se.env.binds_like(&k.context) && k.transform == transform && k.params == ptypes {
                 let hook = self.make_hook();
                 if hook.replay(&k.lookups) {
+                    spi::lock_views(cx, &k.bound)?;
                     return Ok((Rc::clone(&k.bound), hook));
                 }
             }
         }
         let hook = self.make_hook();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let (bound, other_branch) = spi::bind_tracking_branches(cx, raw, ptypes, dynhook)?;
+        let (bound, other_branch) = spi::analyze_tracking_branches(cx, raw, ptypes, dynhook, transform)?;
+        // An analysis that failed is done afresh, under the setting of that time.
+        if let Some((key, search_path)) = first {
+            cx.se.services.plpgsql_analyzed(key, search_path, transform);
+        }
         let bound = Rc::new(bound);
         if keep && bound.statement.is_plannable() && !other_branch {
             let statement = Rc::new(KeptStatement {
                 context: cx.se.env.binding_context(),
+                transform,
                 params: ptypes.to_vec(),
                 lookups: hook.lookups.take(),
                 bound: Rc::clone(&bound),
             });
-            kept.borrow_mut().entry(line).or_default().insert(text.to_string(), statement);
+            kept.borrow_mut().entry(site).or_default().insert(text.to_string(), statement);
         }
+        spi::lock_views(cx, &bound)?;
         Ok((bound, hook))
+    }
+
+    /// The `transform_null_equals` to analyse a statement of the body under. PG analyses it once per
+    /// session and keeps the plan, so the setting stays as it was then, until the resolved search path
+    /// changes or the plans are discarded. As in PostgreSQL's function cache, each set of input types
+    /// and each trigger has its own plans. Also returns what to remember a first analysis by.
+    fn null_equals(
+        &self,
+        cx: &ExecContext,
+        text: &str,
+        site: usize,
+        ptypes: &[TypeId],
+    ) -> Result<(bool, Option<(PlStatementKey, PlSearchPath)>)> {
+        // Only a `= NULL` can tell the two settings apart. A DO block is compiled anew each time.
+        if self.fn_oid == Oid::default() || !text.to_ascii_lowercase().contains("null") {
+            return Ok((spi::transform_null_equals(cx), None));
+        }
+        let mut body = DefaultHasher::new();
+        crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
+        let key = PlStatementKey {
+            function: self.fn_oid,
+            body: body.finish(),
+            arg_types: ptypes.to_vec(),
+            trigger: self.trigger_oid,
+            site,
+            text: text.to_string(),
+        };
+        let path = cx.se.env.path();
+        let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
+        Ok(match cx.se.services.plpgsql_analysis(&key, &search_path) {
+            Some(analyzed) => (analyzed, None),
+            None => (spi::transform_null_equals(cx), Some((key, search_path))),
+        })
     }
 
     /// The kept statements of this function; those of a DO block last as long as its run.
@@ -291,6 +357,7 @@ impl Interp {
         &mut self,
         cx: &mut ExecContext,
         text: &str,
+        site: usize,
         decorate: &dyn Fn(PgError, bool) -> PgError,
         check: &dyn Fn(&BoundStatement) -> Result<()>,
     ) -> Result<(SpiResult, bool)> {
@@ -300,7 +367,7 @@ impl Interp {
             return Err(decorate(e, true));
         }
         let (ptypes, pvalues) = self.param_values();
-        let (bound, hook) = self.bind_kept(cx, &raws[0], text, &ptypes).map_err(|e| decorate(e, true))?;
+        let (bound, hook) = self.bind_kept(cx, &raws[0], text, site, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
@@ -362,7 +429,7 @@ impl Interp {
             }
         };
         let mark = cx.se.notices.borrow().len();
-        let res = self.run_bound_text(cx, &text, &decorate, &|stmt| {
+        let res = self.run_bound_text(cx, &text, e.offset, &decorate, &|stmt| {
             if !matches!(stmt, BoundStatement::Query(_)) {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "query is not a SELECT"));
             }
@@ -410,7 +477,7 @@ impl Interp {
 
     /// Run a static SQL statement of the body (variables bound); errors and notices get the
     /// `SQL statement "<text>"` line (or `internal_query` when positioned).
-    pub fn run_sql(&mut self, cx: &mut ExecContext, text: &str, check: &dyn Fn(&BoundStatement) -> Result<()>) -> Result<SpiResult> {
+    pub fn run_sql(&mut self, cx: &mut ExecContext, text: &str, site: usize, check: &dyn Fn(&BoundStatement) -> Result<()>) -> Result<SpiResult> {
         let qt = text.to_string();
         let decorate = move |mut err: PgError, _add: bool| -> PgError {
             if let Some(p) = err.position.take() {
@@ -421,7 +488,7 @@ impl Interp {
             err.with_context_line(format!("SQL statement \"{}\"", qt))
         };
         let mark = cx.se.notices.borrow().len();
-        let r = self.run_bound_text(cx, text, &decorate, check);
+        let r = self.run_bound_text(cx, text, site, &decorate, check);
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         Ok(r?.0)
     }
@@ -429,7 +496,8 @@ impl Interp {
     /// CALL inside PL/pgSQL: bind the statement and return, in declared order, the variable that
     /// receives each OUT / INOUT argument. An argument that is not a variable is 42601 (PG
     /// `make_callstmt_target`); this is checked before the procedure runs.
-    pub fn call_targets(&mut self, cx: &mut ExecContext, text: &str) -> Result<Vec<VarRef>> {
+    pub fn call_targets(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Vec<VarRef>> {
+        let text = sql.text.as_str();
         let qt = text.to_string();
         let decorate = move |mut err: PgError| -> PgError {
             if let Some(p) = err.position.take() {
@@ -443,10 +511,8 @@ impl Interp {
         let [raw] = raws.as_slice() else {
             return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
         };
-        let hook = self.make_hook();
         let (ptypes, _) = self.param_values();
-        let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let bound = spi::bind(cx, raw, &ptypes, Some(dynhook)).map_err(&decorate)?;
+        let (bound, hook) = self.bind_kept(cx, raw, text, sql.offset, &ptypes).map_err(&decorate)?;
         let BoundStatement::Call(call) = &bound.statement else {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };
@@ -463,8 +529,12 @@ impl Interp {
         let vars = self.vars.borrow();
         let mut targets = Vec::with_capacity(call.outputs.len());
         for (label, arg) in labels.iter().zip(call.outputs.iter()) {
+            // `$1..$base` name the routine's own parameters; higher slots are the hook's variables.
             let var = match arg.kind {
-                pgarbor_sql::ir::ExprKind::Param(p) => p.checked_sub(hook.base + 1).and_then(|i| refs.get(i as usize)).cloned(),
+                pgarbor_sql::ir::ExprKind::Param(p) => match p.checked_sub(hook.base + 1) {
+                    Some(i) => refs.get(i as usize).map(|(r, _)| r.clone()),
+                    None => p.checked_sub(1).and_then(|i| self.param_slots.get(i as usize)).map(|&i| VarRef::Var(i)),
+                },
                 _ => None,
             };
             let Some(v) = var else {

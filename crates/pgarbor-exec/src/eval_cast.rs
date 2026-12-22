@@ -58,7 +58,7 @@ use pgarbor_sql::binder::context::{Binder, BindContext, BindSession, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::ir::{
-    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
+    ArrayExpr, BoundExpr, CastExpr, CoerceToDomain, ExprKind, FieldAssignExpr, FieldSelect, RowExpr, SubscriptAssignExpr,
     SubscriptExpr, SubscriptItem,
 };
 use pgarbor_sql::{parse_expr_text, SourceMap};
@@ -83,18 +83,23 @@ const MAX_DOMAIN_DEPTH: usize = 64;
 /// `Cast(c)`: NULL input -> NULL, otherwise the planned cast applied with the cast's own errors.
 pub fn eval_cast(ex: &mut Executor, c: &CastExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let value = eval(ex, &c.arg, row)?;
+    cast_evaluated(ex, c, result_type, value)
+}
+
+fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: Datum) -> Result<Datum> {
     if value.is_null() && c.plan.user_functions().is_empty() {
         return Ok(Datum::Null);
     }
     let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type)?;
-    check_cast_domains(ex, &c.plan.steps, &out)?;
     // An I/O conversion builds its result as the target's input function does, which checks every
-    // domain inside the value.
+    // domain inside the value. The outer domain's check is already in the cast plan.
     if c.plan.steps.iter().any(|s| matches!(s, CastStep::ViaIo { .. }))
         && registry::contains_domain(&ex.se().env, result_type.oid)
     {
-        check_value_domains(ex, result_type.oid, &out)?;
+        let base = registry::base_type(&ex.se().env, result_type.oid);
+        check_container_parts(ex, base, &out)?;
     }
+    check_cast_domains(ex, &c.plan.steps, &out)?;
     Ok(out)
 }
 
@@ -198,23 +203,44 @@ pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type:
     let _ = result_type;
     let value = eval(ex, &c.arg, row)?;
     // A literal of a container type reports the error at the literal, as PG's input function does.
-    check_value_domains(ex, c.domain, &value).map_err(|e| match c.pos {
+    check_value_domains(ex, c.domain, &value).map_err(PgError::from).map_err(|e| match c.pos {
         Some(p) => e.with_position(p),
         None => e,
     })?;
     Ok(value)
 }
 
+/// Input conversion may report a failed domain constraint softly; an error
+/// raised by an expression evaluating the constraint remains a hard error.
+pub(crate) enum DomainCheckError {
+    Soft(PgError),
+    Hard(PgError),
+}
+
+impl From<PgError> for DomainCheckError {
+    fn from(error: PgError) -> Self { Self::Hard(error) }
+}
+
+impl From<DomainCheckError> for PgError {
+    fn from(error: DomainCheckError) -> Self {
+        match error {
+            DomainCheckError::Soft(e) | DomainCheckError::Hard(e) => e,
+        }
+    }
+}
+
+type DomainCheckResult = std::result::Result<(), DomainCheckError>;
+
 /// The domain constraints an input function applies to its result (PG `domain_in`): `value` was read as
 /// type `ty`, which may be a domain or hold domains in array elements or composite fields.
-pub fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> Result<()> {
+pub(crate) fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> DomainCheckResult {
     check_value_domains(ex, ty.oid, value)
 }
 
 /// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
 /// constraints, then the base type's parts), and the elements and fields of arrays and composites at
 /// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
-fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
     let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
     if info.is_domain() {
         check_domain_value(ex, ty, value)?;
@@ -225,7 +251,7 @@ fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> 
 }
 
 /// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
-fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()> {
+fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
     if value.is_null() {
         return Ok(());
     }
@@ -257,7 +283,7 @@ fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> Result<()
 }
 
 /// The bounds of a range are values of its subtype, which may be or hold a domain.
-fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> Result<()> {
+fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> DomainCheckResult {
     if let Some(subtype) = pgarbor_types::range::range_subtype_of(&ex.se().env, ty) {
         for bound in range.values() {
             check_value_domains(ex, subtype, bound)?;
@@ -268,7 +294,7 @@ fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> Result<()> {
 
 /// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
 /// violations and CHECK results of FALSE are errors; a NULL check result passes.
-fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<()> {
+fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> DomainCheckResult {
     let rt = domain_rt(ex, domain)?;
     if rt.not_null && value.is_null() {
         let name = domain_name(ex, domain)?;
@@ -276,7 +302,7 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
         let msg = format!("domain {shown} does not allow null values");
         let mut err = PgError::new(SqlState::NOT_NULL_VIOLATION, msg).with_datatype(name);
         err.schema = domain_schema(ex, domain);
-        return Err(err);
+        return Err(DomainCheckError::Soft(err));
     }
     for check in &rt.checks {
         let result = eval(ex, &check.expr, std::slice::from_ref(value))?;
@@ -288,7 +314,7 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
                 .with_datatype(name)
                 .with_constraint(check.name.clone());
             err.schema = domain_schema(ex, domain);
-            return Err(err);
+            return Err(DomainCheckError::Soft(err));
         }
     }
     Ok(())
@@ -341,15 +367,31 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, row: &[Datum]) -> R
 pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let _ = result_type;
     let array = eval(ex, &s.array, row)?;
+    // PG's subscript fetch is strict in the container: the subscripts of a NULL one are not evaluated.
+    if array.is_null() {
+        return Ok(Datum::Null);
+    }
+    if let Datum::Jsonb(j) = &array {
+        let mut keys = Vec::with_capacity(s.subscripts.len());
+        for item in &s.subscripts {
+            let key = item.lower.as_ref().ok_or_else(|| PgError::internal("jsonb subscript without a key"))?;
+            keys.push(eval(ex, key, row)?);
+        }
+        return pgarbor_types::json::ops::jsonb_subscript(j, &keys);
+    }
+    // Every subscript is evaluated, even after one that is NULL.
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
+    let mut any_null = false;
     for item in &s.subscripts {
         match subscript_position(ex, item, s.is_slice, row)? {
             Some(sub) => subs.push(Some(sub)),
-            None => return Ok(Datum::Null),
+            None => any_null = true,
         }
     }
+    if any_null {
+        return Ok(Datum::Null);
+    }
     let arr = match array {
-        Datum::Null => return Ok(Datum::Null),
         Datum::Array(a) => a,
         // Fixed-length geometric arrays take exactly one zero-based subscript.
         Datum::Geo(geo) => {
@@ -369,6 +411,10 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
 /// subscript is an error.
 pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &s.container, row)?;
+    assign_subscript(ex, s, row, container)
+}
+
+fn assign_subscript(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
     if registry::base_type(&ex.se().env, s.container.ty.oid) == oids::JSONB {
         return assign_jsonb(ex, s, container, row);
     }
@@ -376,7 +422,16 @@ pub fn eval_subscript_assign(ex: &mut Executor, s: &SubscriptAssignExpr, row: &[
     for item in &s.subscripts {
         subs.push(Some(eval_assign_subscript(ex, item, s.is_slice, row)?));
     }
-    let value = eval(ex, &s.value, row)?;
+    let value = if s.nested {
+        let old = match &container {
+            Datum::Array(a) => subscript::fetch(a, &subs)?,
+            Datum::Null => Datum::Null,
+            other => return Err(type_mismatch("array", other)),
+        };
+        assign_nested(ex, &s.value, row, old)?
+    } else {
+        eval(ex, &s.value, row)?
+    };
     let env: &dyn TypeEnv = &ex.se().env;
     let base = registry::base_type(env, s.container.ty.oid);
     if matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX) {
@@ -476,7 +531,10 @@ fn assign_geometric(container: Datum, value: Datum, subs: &[Option<Subscript>]) 
 /// fields, so the result is never NULL.
 pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) -> Result<Datum> {
     let container = eval(ex, &f.container, row)?;
-    let value = eval(ex, &f.value, row)?;
+    assign_field(ex, f, row, container)
+}
+
+fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
     let index = usize::try_from(i64::from(f.field) - 1).map_err(|_| PgError::internal("invalid composite field number"))?;
     let mut fields = match container {
         Datum::Record(fields) => fields,
@@ -491,8 +549,31 @@ pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) 
     if fields.len() <= index {
         fields.resize(index + 1, Datum::Null);
     }
-    fields[index] = value;
+    fields[index] = if f.nested {
+        let old = std::mem::replace(&mut fields[index], Datum::Null);
+        assign_nested(ex, &f.value, row, old)?
+    } else {
+        eval(ex, &f.value, row)?
+    };
     Ok(Datum::Record(fields))
+}
+
+/// Evaluate the next step of an assignment using the selected field or element of the parent.
+fn assign_nested(ex: &mut Executor, expr: &BoundExpr, row: &[Datum], old: Datum) -> Result<Datum> {
+    match &expr.kind {
+        ExprKind::FieldAssign(f) => assign_field(ex, f, row, old),
+        ExprKind::SubscriptAssign(s) => assign_subscript(ex, s, row, old),
+        ExprKind::Cast(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            cast_evaluated(ex, c, expr.ty, value)
+        }
+        ExprKind::CoerceToDomain(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            check_value_domains(ex, c.domain, &value)?;
+            Ok(value)
+        }
+        _ => Err(PgError::internal("invalid nested assignment expression")),
+    }
 }
 
 /// Helper shared with `eval_srf`/`dml_*`: apply an assignment-context cast of `value` from `from` to

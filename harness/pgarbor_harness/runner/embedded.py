@@ -1,6 +1,6 @@
 """Recorded-corpus campaign against PGArbor; preserves the recorded comparator policy.
 
-Cases made of SQL and reconnect steps run socket-free, one fresh Rust process/database per case.
+Single-session cases made of SQL and reconnect steps run socket-free, one fresh Rust process/database per case.
 Protocol, multi-session, restart and capability-dependent cases run over the wire against a fresh
 ``pgarbor serve`` when the ``pgarbor`` binary is built beside the example, else they are BLOCKED.
 Only those records (``transport: server``) say anything about wire behavior.
@@ -24,7 +24,7 @@ from ..compare.typed import compare_transcripts
 from ..config import DIFFERENTIAL_SESSION_GUCS
 from ..model import ExpectedFile, Outcome, Transcript, expected_path
 from .differential import run_case as run_over_wire
-from .targets import PgarborCommand, PgarborTarget
+from .targets import PgarborCommand, PgarborTarget, TargetStartError
 
 
 _VALID_RESULT_KINDS = frozenset({"rows", "command", "error", "empty", "description", "copy_out"})
@@ -203,7 +203,17 @@ def _validate_raw_transcript(case, raw_transcript: dict) -> None:
                         raise TypeError(f"notice.{opt_field} must be a string or null")
 
 
-def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None):
+def _wire_requirement(case):
+    if any(s.is_async or s.kind not in ("sql", "reconnect") for s in case.steps):
+        return "embedded_step_capability"
+    if len({s.session for s in case.steps}) > 1:
+        return "embedded_multi_session"
+    if missing := set(case.required_capabilities) & {"server-restart", "extended-protocol", "wire-protocol"}:
+        return "embedded_required_capability:" + sorted(missing)[0]
+    return None
+
+
+def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None, server_error=None):
     record = {"case_id": case.id, "family": case.family, "selected": 1,
               "reference_valid": False, "executed": False, "transport": "embedded"}
     def verdict(outcome, reason):
@@ -219,15 +229,15 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=N
     if has_legacy_oid_values(expected.transcript):
         return verdict("BLOCKED", "reference_normalization_stale")
     record["reference_valid"] = True
-    blocked = None
-    if any(s.is_async or s.kind not in ("sql", "reconnect") for s in case.steps):
-        blocked = "embedded_step_capability"
-    elif missing := set(case.required_capabilities) & {"server-restart", "extended-protocol", "wire-protocol"}:
-        blocked = "embedded_required_capability:" + sorted(missing)[0]
-    if blocked:
+    if blocked := _wire_requirement(case):
+        if server_error is not None:
+            return dict(verdict("HARNESS_ERROR", "server_start_failed"), transport="server",
+                        bridge_error=server_error)
         if server is None:
             return verdict("BLOCKED", blocked)
-        result = run_over_wire(case, server, root / "tests/expected", out / "server", reruns=0).to_json()
+        record["timeout_seconds"] = timeout
+        result = run_over_wire(case, server, root / "tests/expected", out / "server",
+                               reruns=0, timeout=timeout).to_json()
         return dict(record, transport="server", executed=result["outcome"] not in ("BLOCKED", "HARNESS_ERROR"),
                     outcome=result["outcome"], reason=result["reason"], signature=result["signature"],
                     diffs=result["diffs"][:10], duration_ms=result["duration_ms"])
@@ -476,28 +486,38 @@ def main(argv=None):
     records = []
     server = None
     server_binary = binary.parent.parent / "pgarbor"
-    if server_binary.is_file():
+    over_wire = {}
+    if server_binary.is_file() and any(_wire_requirement(c) for c in cases):
         server = PgarborTarget(out / "server", command=PgarborCommand(binary=str(server_binary)))
-        server.start()
-    over_wire = {"server": server} if server else {}
-    with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        def execute(c):
-            try:
-                return run_case(c, binary, root, out, args.timeout, **over_wire)
-            except Exception as e:
-                return dict(case_id=c.id, family=c.family, selected=1, executed=False,
-                            reference_valid=False, outcome="HARNESS_ERROR", reason=repr(e))
-        for i, record in enumerate(pool.map(execute, cases), 1):
-            log.write(json.dumps(record) + "\n"); log.flush()
-            f = families[record["family"]]
-            f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
-                      "executed": int(record["executed"]), record["outcome"]: 1})
-            if human:
-                records.append({key: record[key] for key in ("case_id", "outcome", "reason", "executed")})
-            elif i % 250 == 0:
-                print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
-    if server:
-        server.stop()
+        try:
+            server.start()
+        except TargetStartError as e:
+            over_wire = {"server_error": str(e)}
+            server = None
+        else:
+            over_wire = {"server": server}
+    # PgarborTarget provisions a distinct database file, listener and process per
+    # case. Workers may share the target while independently restarting their env.
+    try:
+        with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            def execute(c):
+                try:
+                    return run_case(c, binary, root, out, args.timeout, **over_wire)
+                except Exception as e:
+                    return dict(case_id=c.id, family=c.family, selected=1, executed=False,
+                                reference_valid=False, outcome="HARNESS_ERROR", reason=repr(e))
+            for i, record in enumerate(pool.map(execute, cases), 1):
+                log.write(json.dumps(record) + "\n"); log.flush()
+                f = families[record["family"]]
+                f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
+                          "executed": int(record["executed"]), record["outcome"]: 1})
+                if human:
+                    records.append({key: record[key] for key in ("case_id", "outcome", "reason", "executed")})
+                elif i % 250 == 0:
+                    print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
+    finally:
+        if server:
+            server.stop()
     summary = dict(transport="embedded API; protocol and multi-session cases over the wire" if server
                              else "embedded API, no wire", binary=str(binary),
                    binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),

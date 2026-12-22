@@ -492,8 +492,8 @@ pub fn call_sql_function(
     }
     .map_err(|e| sql_fn_context(e, f, 0, None))?;
     // PG evaluates an IMMUTABLE call with constant arguments at plan time through the SQL executor, so its
-    // errors carry the `statement N` CONTEXT; any other call with constant arguments is inlined and its
-    // folded constants fail `during inlining`.
+    // errors carry the `statement N` CONTEXT; any other call is inlined, where constant arguments are
+    // folded into the body and only that folding fails `during inlining`.
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let inline = !folded && inlinable(f, &stmts);
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
@@ -502,8 +502,8 @@ pub fn call_sql_function(
     let n = stmts.len();
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
-        // Analysis errors (bind, checks, plan) of an inlinable body are raised while PG inlines it into the
-        // caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
+        // Analysis and folding errors (bind, checks, plan) of an inlinable body are raised while PG inlines
+        // it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
         let analysis = |e: PgError| if early_analysis { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
             let bound = {
@@ -512,18 +512,19 @@ pub fn call_sql_function(
                 let _stored = f.sql_body.as_ref().map(|body| {
                     (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body.casts))
                 });
-                spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook))).map_err(analysis)?
+                let transform = spi::transform_null_equals(cx);
+                spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };
+            spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(analysis)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
-            let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(analysis)?;
+            let folded_args = (inline && const_args).then_some(args);
+            let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args).map_err(analysis)?;
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
-                if !inline {
-                    sql_fn_context(e, f, i + 1, Some(&raw.text))
-                } else if const_args {
-                    inlining_context(e, f)
-                } else {
+                if inline {
                     e
+                } else {
+                    sql_fn_context(e, f, i + 1, Some(&raw.text))
                 }
             })
         })();

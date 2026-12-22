@@ -16,7 +16,7 @@
 //! A savepoint level records the queue length, the modes and the firing counter. Rolling back to it
 //! drops newer events, restores the modes, and makes events that fired since then pending again, so an
 //! event stays in the queue, marked, until no level can bring it back.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use pgarbor_catalog::model::{Constraint, FkAction, TriggerEvent};
 use pgarbor_catalog::CatalogSnapshot;
@@ -256,19 +256,29 @@ pub fn queue_row_events(
     rechecks: &[Oid],
     updated: &[i16],
 ) -> Result<()> {
-    queue_rechecks(ex, td, rowid, rechecks, true);
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, true)?;
+    let start = ex.cx.stmt.after.len();
+    queue_rechecks(ex, td, rowid, rechecks);
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated)?;
     fk::queue_events(ex, td, rowid, old, new)?;
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, false)?;
-    queue_rechecks(ex, td, rowid, rechecks, false);
+    let snap = ex.cx.se.env.snapshot();
+    // Only sort this row's events, leaving earlier rows and statements ordered.
+    ex.cx.stmt.after[start..].sort_by_cached_key(|event| match event {
+        AfterEvent::Trigger { trigger, .. } => snap.trigger(*trigger).map(|t| t.name.clone()).unwrap_or_default(),
+        AfterEvent::FkAction { fk, .. } => format!("RI_ConstraintTrigger_a_{fk}"),
+        AfterEvent::FkCheck { fk, .. } => format!("RI_ConstraintTrigger_c_{fk}"),
+        AfterEvent::UniqueRecheck { constraint, index, .. } => {
+            let prefix = if td.indexes.iter().any(|i| i.primary && i.oid == *index) { "PK" } else { "Unique" };
+            format!("{prefix}_ConstraintTrigger_{constraint}")
+        }
+    });
     Ok(())
 }
 
-fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid], primary: bool) {
+fn queue_rechecks(ex: &mut Executor, td: &TableDesc, rowid: u64, rechecks: &[Oid]) {
     if rechecks.is_empty() {
         return;
     }
-    for idx in td.indexes.iter().filter(|i| i.primary == primary && rechecks.contains(&i.oid)) {
+    for idx in td.indexes.iter().filter(|i| rechecks.contains(&i.oid)) {
         if let Some((constraint, _)) = &idx.constraint {
             ex.cx.stmt.after.push(AfterEvent::UniqueRecheck {
                 constraint: *constraint,
@@ -337,18 +347,24 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
     let mut ticks = 0;
     while !cx.stmt.after.is_empty() {
         let batch = std::mem::take(&mut cx.stmt.after);
-        let mut due = Vec::with_capacity(batch.len());
+        let mut due = VecDeque::with_capacity(batch.len());
         for event in batch {
             if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event) {
                 cx.stmt.deferred.defer(event);
             } else {
-                due.push(event);
+                due.push_back(event);
             }
         }
-        for event in due {
+        // What the query itself queued is all in `due`.
+        cx.stmt.requeued_after.clear();
+        while let Some(event) = due.pop_front() {
             let mut ex = Executor::new(&mut rt, &mut *cx);
             ex.tick(&mut ticks)?;
             fire(&mut ex, event)?;
+            // A referential action writing the same table again cancels the calls not yet fired.
+            for (table, kind) in std::mem::take(&mut cx.stmt.requeued_after) {
+                due.retain(|queued| !crate::triggers::is_after_statement(queued, table, kind));
+            }
         }
     }
     Ok(())

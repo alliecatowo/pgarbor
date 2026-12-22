@@ -371,7 +371,7 @@ impl<'a> CatalogTxn<'a> {
         let mut targets = Vec::new();
         for n in names {
             if let Some(s) = &n.schema {
-                if env.lookup_namespace(s).is_none() {
+                if env.explicit_namespace(s).is_none() {
                     if if_exists {
                         self.notice(PgError::notice(format!("schema \"{s}\" does not exist, skipping")));
                         continue;
@@ -752,10 +752,13 @@ impl<'a> CatalogTxn<'a> {
         let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
         // Errors and the built-in plpgsql are the general path's.
         let Some(mut extension) = found else { return self.alter_extension(name, None, Some(schema)) };
+        // PG `LookupCreationNamespace` checks CREATE on the destination before ownership, and even
+        // when no member has to move or the extension already is there.
+        let target = env.namespace_oid(schema)?;
+        self.require_schema_create(target)?;
         if self.require_owner(&ObjectAddress::new(ObjClass::Extension, extension.oid)).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let target = env.namespace_oid(schema)?;
         let source = extension.namespace;
         if target == source {
             return Ok(());
@@ -783,7 +786,7 @@ impl<'a> CatalogTxn<'a> {
                 ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Conversion | ObjClass::Collation => {
                     Some(self.ext_ns_owner(&member)?.0)
                 }
-                ObjClass::Cast => None,
+                ObjClass::Cast | ObjClass::Namespace => None,
                 _ => return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA with this member kind")),
             };
             let Some(current) = current else { continue };
@@ -891,40 +894,54 @@ impl<'a> CatalogTxn<'a> {
         if self.require_owner(&ext_addr).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
-            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
-        };
         let addr = match resolve_ext_object(&env, object, false)? {
             Some(a) => a,
             None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
         };
-        self.require_owner(&addr)?;
-        let desc = crate::describe::describe_existing(&env, &addr)?;
-        let member = addr.whole();
-        let current = env.snapshot().extension_member_of(&addr);
-        if add {
-            if let Some(other) = current {
-                let other_name = env.extension_name(other).unwrap_or_default();
-                return Err(PgError::new(
-                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("{desc} is already a member of extension \"{other_name}\""),
-                ));
+        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
+            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
+        };
+        match addr.class {
+            ObjClass::Cast => {
+                let cast = env.cast_info(addr.oid).ok_or_else(|| errors::cache_lookup_failed("cast", addr.oid))?;
+                self.require_cast_owner(cast.source, cast.target)?;
             }
-            if member == ObjectAddress::new(ObjClass::Namespace, ext.namespace) {
-                return Err(PgError::new(
-                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("cannot add {desc} to extension \"{name}\" because the schema contains the extension"),
-                ));
+            ObjClass::Transform => {
+                let transform = env.snapshot().transform(addr.oid).ok_or_else(|| errors::cache_lookup_failed("transform", addr.oid))?;
+                self.require_owner(&ObjectAddress::type_(transform.type_oid))?;
             }
-            ext.members.push(member);
-        } else {
-            if current != Some(oid) {
-                return Err(PgError::new(
-                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("{desc} is not a member of extension \"{name}\""),
-                ));
+            _ => self.require_owner(&addr)?,
+        }
+        // The array, row and multirange types created with the object follow it (PG
+        // `ExecAlterExtensionContentsRecurse`). All are checked before the member list changes.
+        for addr in with_subsidiary_types(&env, addr) {
+            let desc = crate::describe::describe_existing(&env, &addr)?;
+            let member = addr.whole();
+            let current = env.snapshot().extension_member_of(&addr);
+            if add {
+                if let Some(other) = current {
+                    let other_name = env.extension_name(other).unwrap_or_default();
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("{desc} is already a member of extension \"{other_name}\""),
+                    ));
+                }
+                if member == ObjectAddress::new(ObjClass::Namespace, ext.namespace) {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("cannot add {desc} to extension \"{name}\" because the schema contains the extension"),
+                    ));
+                }
+                ext.members.push(member);
+            } else {
+                if current != Some(oid) {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("{desc} is not a member of extension \"{name}\""),
+                    ));
+                }
+                ext.members.retain(|m| *m != member);
             }
-            ext.members.retain(|m| *m != member);
         }
         self.put_ext(ExtObject::Extension(ext))
     }
@@ -971,7 +988,155 @@ impl<'a> CatalogTxn<'a> {
     }
 }
 
+/// `object` followed by the types that exist because of it: a relation's row type, a range's
+/// multirange, and the array type of each.
+fn with_subsidiary_types(env: &CatalogEnv, object: ObjectAddress) -> Vec<ObjectAddress> {
+    let mut objects = vec![object];
+    let mut next = 0;
+    while let Some(&current) = objects.get(next) {
+        next += 1;
+        let mut types = Vec::new();
+        match current.class {
+            ObjClass::Relation => types.extend(env.snapshot().relation(current.oid).map(|r| r.rowtype)),
+            ObjClass::Type => {
+                types.extend(env.type_info(current.oid).map(|t| t.array));
+                types.extend(env.range_info(current.oid).map(|r| r.multirange));
+            }
+            _ => {}
+        }
+        objects.extend(types.into_iter().filter(|&t| t != 0).map(ObjectAddress::type_));
+    }
+    objects
+}
+
 /// `IsBinaryCoercibleWithCast`: binary-coercible, ignoring the cast OID.
 fn binary_coercible_with_cast(env: &CatalogEnv, s: Oid, t: Oid) -> Result<bool> {
     pgarbor_types::cast::lookup::is_binary_coercible(env, s, t)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::ddl::spec::{ColumnSpec, CreateRoleSpec, CreateTableSpec, NoRewrite};
+    use crate::model::{Persistence, RelKind};
+    use crate::search_path::SearchPath;
+    use crate::testing;
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn extension_cannot_adopt_its_own_schema() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner: 10,
+                version: "1".into(), relocatable: true, members: Vec::new(),
+                auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let schema = ObjectAddress::new(ObjClass::Namespace, 2200);
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(schema)).expect_err("extension's schema");
+        assert_eq!(error.sqlstate.code(), "55000");
+        assert!(txn.env()?.snapshot().extension_member_of(&schema).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_membership_follows_row_and_array_types() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let spec = CreateTableSpec {
+            namespace: 2200, name: "member_table".into(), owner: 10,
+            kind: RelKind::Table, persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4)], constraints: Vec::new(),
+            options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let table = env.resolve_relation(None, "member_table")?.oid;
+        let (rowtype, array) = env.snapshot().relation(table).map(|r| (r.rowtype, r.array_type)).expect("table");
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner: 10, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let object = ExtObjRef::Address(ObjectAddress::relation(table));
+        let members = [ObjectAddress::relation(table), ObjectAddress::type_(rowtype), ObjectAddress::type_(array)];
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", true, &object))?;
+        assert!(members.iter().all(|m| env.snapshot().extension_member_of(m).is_some()));
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", false, &object))?;
+        assert!(members.iter().all(|m| env.snapshot().extension_member_of(m).is_none()));
+
+        // A subsidiary type that is already a member refuses the whole change.
+        let array_object = ExtObjRef::Address(ObjectAddress::type_(array));
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", true, &array_object))?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &object).expect_err("array type is a member");
+        assert_eq!(error.sqlstate.code(), "55000");
+        assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        drop(txn);
+
+        // DROP EXTENSION takes the member and its types with it.
+        let (_, dropped) = testing::run(&mut kv, &env, |t| {
+            t.alter_extension_member("test_ext", false, &array_object)?;
+            t.alter_extension_member("test_ext", true, &object)?;
+            t.drop_extensions(false, &["test_ext".into()], false)
+        })?;
+        assert!(dropped.snapshot().relation(table).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_owner_cannot_adopt_another_roles_table() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&CreateRoleSpec::new("ext_owner"))?;
+            Ok(())
+        })?;
+        let spec = CreateTableSpec {
+            namespace: 2200, name: "other_table".into(), owner: 10,
+            kind: RelKind::Table, persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4)], constraints: Vec::new(),
+            options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let table = env.resolve_relation(None, "other_table")?.oid;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let env = env.with_current_user(owner, &SearchPath::default())?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(ObjectAddress::relation(table))).expect_err("must own member");
+        assert_eq!(error.sqlstate.code(), "42501");
+        assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_set_schema_requires_create_on_the_destination_without_members() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&CreateRoleSpec::new("ext_owner"))?;
+            let oid = t.new_oid()?;
+            // Nothing to move, so no member move can check the destination for us.
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 11, owner, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let env = env.with_current_user(owner, &SearchPath::default())?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        for schema in ["public", "pg_catalog"] {
+            let error = txn.alter_extension_schema("test_ext", schema, &NoRewrite).expect_err("no CREATE");
+            assert_eq!(error.sqlstate.code(), "42501", "{schema}");
+        }
+        Ok(())
+    }
 }

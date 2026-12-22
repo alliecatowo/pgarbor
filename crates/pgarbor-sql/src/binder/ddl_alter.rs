@@ -54,6 +54,7 @@
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `SET TABLESPACE` (0A000), `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
 use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER};
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, GeneratedSpec, IdentitySpec, SeqBound,
@@ -1720,13 +1721,13 @@ fn bind_collation(b: &mut Binder, cname: &ObjectName, type_id: TypeId) -> Result
 
 /// `ALTER TYPE t {ADD | DROP | ALTER} ATTRIBUTE ..., ...`. PG looks `t` up as a relation and runs
 /// the actions in passes (drops, then type changes, then additions); a type change is prepared
-/// against the attributes that exist before the statement. CASCADE only matters for typed tables,
-/// which PGArbor does not have.
+/// against the attributes that exist before the statement. CASCADE only matters for typed tables:
+/// the executor carries the change on to them.
 pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[AttributeAction]) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
     if let Some(schema) = qn.schema_str() {
-        b.env.namespace_oid(schema)?;
+        b.env.explicit_namespace_oid(schema)?;
     }
     let (oid, kind) = match lookup_target(b, &qn)? {
         Some(found) => found,
@@ -1735,16 +1736,22 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     if kind != RelKind::CompositeType {
         return Err(errors::not_a(&qn.name, "composite type"));
     }
-    let snapshot = b.env.snapshot();
-    let rowtype = snapshot.relation(oid).map(|r| r.rowtype);
-    if actions.iter().any(|a| !a.cascade) && snapshot.user_relations().any(|r| r.of_type.is_some() && r.of_type == rowtype) {
-        return Err(PgError::new(
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot alter type \"{}\" because it is the type of a typed table", qn.name),
-        )
-        .with_hint("Use ALTER ... CASCADE to alter the typed tables too."));
-    }
     let mut ev = Evolving::load(b.env, oid, &qn.name);
+    // PG prepares the actions in the order written. A type change looks up its column and type
+    // before the typed tables are checked; a drop or an addition does not.
+    let typed_tables = b.env.snapshot().typed_tables_of(oid);
+    if !typed_tables.is_empty() {
+        for action in actions {
+            if let AttributeChange::AlterType { name, data_type, .. } = &action.kind {
+                let column = b.ident(name);
+                if ev.find(&column).is_none() {
+                    return Err(errors::column_of_relation_does_not_exist(&column, &qn.name));
+                }
+                resolve_data_type(b, data_type, None)?;
+            }
+            check_typed_tables(b, oid, &qn.name, action.cascade)?;
+        }
+    }
 
     let mut retypes: Vec<AlterTableCmd> = Vec::new();
     for action in actions {
@@ -1765,7 +1772,7 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
             None => None,
         };
         retypes.push(AlterTableCmd::AlterColumnType {
-            column,
+            column: column.clone(),
             new_type: rt.id,
             new_collation,
             new_ndims: rt.ndims,
@@ -1774,6 +1781,19 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
             inheritor_defaults: Vec::new(),
             needs_rewrite: false,
         });
+        // A typed table converts its rows and default like ALTER TABLE does.
+        for &table in &typed_tables {
+            let typed = Evolving::load(b.env, table, b.env.snapshot().relation(table).map_or("", |r| r.name.as_str()));
+            let Some(idx) = typed.find(&column) else { continue };
+            let mut own = Vec::new();
+            cmd_alter_column_type(b, &typed, idx, &column, data_type, None, &mut own)?;
+            for mut cmd in own {
+                if let AlterTableCmd::AlterColumnType { new_collation: collation, .. } = &mut cmd {
+                    *collation = new_collation;
+                }
+                retypes.push(AlterTableCmd::OnTypedTable { table, cmd: Box::new(cmd) });
+            }
+        }
     }
 
     let mut cmds: Vec<AlterTableCmd> = Vec::new();
@@ -1886,6 +1906,27 @@ pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition:
         commands: vec![AlterTableCmd::AttachIndexPartition { index }],
         only: false,
     })))
+}
+
+/// PG `find_typed_table_dependencies`: without CASCADE, a composite type that typed tables were made
+/// from cannot change. A caller who does not own the type is left to the ownership error that
+/// execution raises, which PG reports first.
+pub(super) fn check_typed_tables(b: &Binder, composite: Oid, name: &str, cascade: bool) -> Result<()> {
+    let snap = b.env.snapshot();
+    if cascade || snap.typed_tables_of(composite).is_empty() {
+        return Ok(());
+    }
+    let Some(owner) = snap.relation(composite).map(|r| r.owner) else { return Ok(()) };
+    let roles = RoleGraph::build(snap, b.env.database())?;
+    let user = b.env.current_user();
+    if !roles.is_superuser(user) && !roles.has_privs_of_role(user, owner)? {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot alter type \"{name}\" because it is the type of a typed table"),
+    )
+    .with_hint("Use ALTER ... CASCADE to alter the typed tables too."))
 }
 
 /// ALTER TABLE.

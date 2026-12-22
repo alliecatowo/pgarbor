@@ -2,16 +2,10 @@
 //! `protocol.sgml` "Simple Query".
 //!
 //! [`handle`] runs one `Q` message:
-//! 1. `let out = session.simple_query_raw(sql)` (never fails; semantics - whole-string parse, implicit
-//!    transaction block for multi-statement strings, error handling - live in `pgarbor`);
-//!    COPY: if `ctx.copy` is `Some(h)`, call `h.finish_statement(true)` right after `simple_query_raw`
-//!    returns and BEFORE step 2 (queues `CopyDone` when a COPY TO STDOUT streamed data; nothing
-//!    otherwise); on a failing statement call `h.finish_statement(false)` (no CopyDone, PG sends the
-//!    ErrorResponse straight after the last CopyData);
-//! 2. for each `out.statements[i]`: `result_encode::send_statement_output(io, session, reporter, st)`.
-//!    If it fails with a row-encoding error `e`: queue `send_error_cycle(.., &[], &e, &[])` and treat the
-//!    remaining statements as skipped (the statement's effects already happened; PG would have raised
-//!    the error during execution - documented gap);
+//! 1. `simple_query_streaming_checked` encodes result rows while the statement still belongs to
+//!    its transaction. A row-encoding error rolls back the statement.
+//! 2. On successful statement completion, finish COPY and send the prepared rows and command tag.
+//!    On failure, do not emit CopyDone or CommandComplete.
 //! 3. if `out.error` is `Some(e)`: `send_error_cycle(io, reporter, &out.error_notices, e,
 //!    &out.error_param_status)`. A FATAL error (severity Fatal/Panic, e.g. 57P01 from
 //!    `CancelToken::terminate`) is returned as `Err(WireError::Pg(e))`: the connection sends it and
@@ -38,16 +32,21 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let copy = ctx.copy.clone();
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
-    let out = session.simple_query_streaming(sql, |session, statement| {
+    let prepared = std::cell::RefCell::new(None);
+    let out = session.simple_query_streaming_checked(sql, |session, output| {
+        *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, output)?);
+        Ok(())
+    }, |_, statement| {
         let sent = (|| {
             if let Some(copy) = &copy {
                 copy.finish_statement(true, &io)?;
             }
-            crate::result_encode::send_statement_output(&mut io.borrow_mut(), session, reporter, &statement)
+            let rows = prepared.borrow_mut().take().ok_or_else(|| WireError::Pg(PgError::internal("missing checked result")))?;
+            crate::result_encode::send_prepared_statement_output(&mut io.borrow_mut(), reporter, &statement, rows)
         })();
         match sent {
             Ok(()) => Ok(()),
-            // A value that cannot be encoded is the statement's error.
+            // A protocol-level error stops the query string.
             Err(WireError::Pg(e)) => Err(e),
             // The connection is unusable: stop the string; the transport error is returned below.
             Err(e) => {

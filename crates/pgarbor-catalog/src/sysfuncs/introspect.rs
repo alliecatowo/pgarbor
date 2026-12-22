@@ -29,6 +29,7 @@ use crate::ddl::grant::PRIV_NAMES;
 use crate::model::AclItem;
 use crate::errors;
 use crate::snapshot::build::parse_acl_item;
+use pgarbor_types::extra_types::ACL_ROLE_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{io, names, registry, Array, Datum, IoCtx};
@@ -591,18 +592,14 @@ fn keyword_rows() -> Result<Vec<Datum>> {
         .collect())
 }
 
-/// Text form of one aclitem (`aclitemout`): an OID that names no role prints as its number.
-fn aclitem_text(ctx: &CatalogCallCtx, item: &AclItem) -> String {
-    item.to_text(&|oid| match ctx.env.snapshot().role_name(oid) {
-        Some(n) if !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => format!("\"{}\"", n.replace('"', "\"\"")),
-        Some(n) => n.to_string(),
-        None => oid.to_string(),
-    })
+/// One item as an `aclitem` value holds it, with its roles as OIDs.
+fn aclitem_text(item: &AclItem) -> String {
+    item.to_text(&|oid| format!("{ACL_ROLE_OID}{oid}"))
 }
 
 /// `makeaclitem(grantee, grantor, privileges, is_grantable)`; the list is comma separated and
 /// case-insensitive (PG `convert_any_priv_string`).
-fn makeaclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+fn makeaclitem(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(grantee), Some(grantor), Some(list), Some(Datum::Bool(grantable))) =
         (oid_arg(args, 0), oid_arg(args, 1), text_arg(args, 2), args.get(3))
     else {
@@ -621,11 +618,11 @@ fn makeaclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         privileges |= 1u32 << bit;
     }
     let grant_options = if *grantable { privileges } else { 0 };
-    Ok(Datum::Text(aclitem_text(ctx, &AclItem { grantee, grantor, privileges, grant_options })))
+    Ok(Datum::Text(aclitem_text(&AclItem { grantee, grantor, privileges, grant_options })))
 }
 
 /// `acldefault(objtype, owner)`: the built-in default ACL of an object kind.
-fn acldefault_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(kind), Some(owner)) = (args.first().filter(|d| !d.is_null()), oid_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
@@ -648,7 +645,7 @@ fn acldefault_fn(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         'p' | 'F' | 'S' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
-    let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(ctx, i))).collect();
+    let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();
     Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)))
 }
 
@@ -676,8 +673,10 @@ fn acl_item_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option
 fn acl_item(ctx: &CatalogCallCtx, d: &Datum) -> Result<AclItem> {
     let text =
         d.as_str().ok_or_else(|| PgError::internal(format!("expected aclitem, got {}", d.variant_name())))?;
-    // `aclitemout` prints an OID without a role as its number; read it back the same way.
-    let role_oid = |name: &str| ctx.env.role_oid(name).ok().or_else(|| name.parse().ok());
+    let role_oid = |name: &str| match name.strip_prefix(ACL_ROLE_OID) {
+        Some(oid) => oid.parse().ok(),
+        None => ctx.env.role_oid(name).ok(),
+    };
     parse_acl_item(text, text, &role_oid)
 }
 
@@ -832,7 +831,7 @@ mod tests {
         let holds = |item: &str| call_named(&env, "aclcontains", &[acl(&["=r*w/postgres"]), Datum::text(item)]);
         assert_eq!(holds("=r*/postgres")?, Datum::Bool(true));
         assert_eq!(holds("=w*/postgres")?, Datum::Bool(false));
-        assert_eq!(holds("=r/0")?, Datum::Bool(false));
+        assert_eq!(holds(&format!("=r/{ACL_ROLE_OID}0"))?, Datum::Bool(false));
         let empty = call_named(&env, "aclcontains", &[acl(&[]), Datum::text("=r/postgres")]).unwrap_err();
         assert_eq!(empty.message, "ACL arrays must be one-dimensional");
         // PostgreSQL 18.6: hash_aclitem(makeaclitem(0, 10, 'SELECT,INSERT', true)) = 13

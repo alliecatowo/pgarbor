@@ -97,24 +97,37 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
             row[slot] = Datum::Null;
         }
     }
-    // Stored generated columns see the full row built so far (attnum order).
-    for (attnum, expr) in spec.generated.iter() {
-        let slot = slot_index(td, *attnum)?;
-        let value = eval::eval(ex, expr, &row)?;
-        row[slot] = value;
+    // Stored generated columns see the full row built so far (attnum order). BEFORE ROW triggers run
+    // first and may change it, so with those they wait for [`before_insert`].
+    if td.kind != pgarbor_catalog::model::RelKind::PartitionedTable
+        && !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert)
+    {
+        for (attnum, expr) in spec.generated.iter() {
+            let slot = slot_index(td, *attnum)?;
+            let value = eval::eval(ex, expr, &row)?;
+            row[slot] = value;
+        }
     }
     Ok(row)
 }
 
-/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it.
-pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    if !crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert) {
+/// The BEFORE ROW INSERT triggers of `td`, then the stored generated columns of the row they return.
+/// `None`: a trigger skipped the row. Without such triggers [`assemble_row`] completed the row.
+pub(crate) fn before_insert(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    if !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert) {
         return Ok(Some(row));
     }
-    let Some(row) = crate::triggers::before_row(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])? else {
-        return Ok(None);
-    };
-    if !crate::partition::check_partition_constraint(ex, leaf, &row)? {
+    crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, row, &[])
+}
+
+/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it, then its
+/// stored generated columns, by the partition's own expressions.
+pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
+    let row = crate::triggers::before_row_computing(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])?;
+    let Some(row) = row else { return Ok(None) };
+    if crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert)
+        && !crate::partition::check_partition_constraint(ex, leaf, &row)?
+    {
         return Err(PgError::new(
             pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
             "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
@@ -184,7 +197,6 @@ pub fn insert_input_row(
                 td,
                 &leaf_conflict(ex, &leaf, conflict),
                 leaf_row,
-                &leaf.stored_generated,
                 conflict_state,
             )? {
                 ConflictOutcome::Inserted { rowid, row } => {
@@ -213,17 +225,13 @@ pub fn insert_input_row(
         ex.cx.stmt.rows_modified += 1;
         return Ok(Some(InsertedRow { table: td.oid, rowid: 0, old: None, row }));
     }
-    let Some(row) =
-        crate::triggers::before_row(ex.cx, td, TriggerEvent::Insert, None, row, &[])?
-    else {
-        return Ok(None);
-    };
+    let Some(row) = before_insert(ex, td, row)? else { return Ok(None) };
     if spec.on_conflict.is_some() {
         // PG checks row-security WITH CHECKs before the speculative insertion.
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
     }
     match &spec.on_conflict {
-        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, td, conflict, row, &spec.generated, conflict_state)? {
+        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, td, conflict, row, conflict_state)? {
             ConflictOutcome::Inserted { rowid, row } => Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row })),
             ConflictOutcome::Updated { rowid, old, row } => {
                 Ok(Some(InsertedRow { table: td.oid, rowid, old: Some(old), row }))

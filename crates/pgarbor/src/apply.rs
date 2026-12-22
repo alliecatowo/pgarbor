@@ -5,17 +5,23 @@
 //! transaction on the parent, which holds EXCLUSIVE locks on its tables, and are committed only if
 //! the tables of the parent then hold exactly their previous rows plus the changes of the branch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pgarbor_branches::{BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind};
+use pgarbor_branches::{
+    BranchRecord, BranchRef, CompareOptions, CreateOptions, CreateSource, DeleteOptions, ForkStatus,
+    SpaceKind, POSTGRES_DATABASE_OID,
+};
 use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::describe::describe;
-use pgarbor_catalog::diff::{diff_schemas, SchemaChange};
-use pgarbor_catalog::model::ExtObject;
-use pgarbor_catalog::{CatalogData, CatalogEnv, CatalogSnapshot, ObjClass, ObjectAddress, SearchPath};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::Datum;
+use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
+use pgarbor_catalog::model::{ExtObject, ObjClass, Persistence, RelKind, TypeDef};
+use pgarbor_catalog::snapshot::UserTypeRef;
+use pgarbor_catalog::{CatalogData, CatalogEnv, CatalogSnapshot, ObjectAddress, SearchPath};
+use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
+use pgarbor_types::{Datum, IoCtx, TypeId};
+use pgarbor_types::keycodec::{self, KeyColumn};
 
 use crate::database::Database;
 use crate::session::Session;
@@ -41,75 +47,94 @@ pub struct ApplyReport {
 
 /// A row as the text output of its columns.
 type Row = Vec<Option<String>>;
-/// Rows by identity (primary key values, or the whole row) with the rows sharing that identity.
-type Rows = BTreeMap<Row, Vec<Row>>;
+/// Pair primary keys by the same typed encoding the unique index uses. Tables without a key
+/// still compare whole rows, as their changes cannot be replayed safely.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RowIdentity {
+    Primary(Vec<u8>),
+    WholeRow(Row),
+}
+type Rows = BTreeMap<RowIdentity, Vec<Row>>;
 
 #[derive(Clone, Debug)]
 struct Table {
-    oid: String,
+    oid: u32,
     /// `schema.name` as in the schema diff.
     name: String,
     /// Quoted and schema-qualified.
     sql: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Shape {
     columns: Vec<String>,
+    /// Whether a column can be written directly (generated columns are read but not assigned).
+    writable: Vec<bool>,
     /// Positions of the primary key columns in `columns`; empty without a primary key.
     key: Vec<usize>,
-    identity: bool,
+    /// Positions of the columns of each other unique index over plain columns and all rows.
+    unique: Vec<Vec<usize>>,
+    /// Whether a column is `GENERATED ALWAYS AS IDENTITY`: an INSERT can supply its value with
+    /// OVERRIDING SYSTEM VALUE, but no UPDATE can assign it.
+    identity_always: Vec<bool>,
+    /// Foreign keys from this table to itself: referencing and referenced positions in `columns`.
+    self_references: Vec<(Vec<usize>, Vec<usize>)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RowChange {
-    key: Row,
+    key: RowIdentity,
+    key_values: Row,
     before: Option<Row>,
     after: Option<Row>,
 }
 
+#[derive(Clone)]
 struct TableChanges {
     table: Table,
     shape: Shape,
     changes: Vec<RowChange>,
 }
 
-/// `last_value` and `is_called` of a sequence.
-type Position = (i64, bool);
-
-struct SequenceChange {
-    name: String,
-    sql: String,
-    increment: i64,
-    /// Where the parent's sequence was when the change was worked out.
-    seen: Position,
-    target: Position,
-}
-
 /// Temporary branches, deleted on drop.
 struct Frozen<'a> {
     db: &'a Database,
-    names: Vec<String>,
+    ids: Vec<BranchId>,
 }
 
 impl Frozen<'_> {
-    fn create(&mut self, source: CreateSource) -> Result<String> {
+    /// The fork point and the head of the branch `record` describes. Both are taken by id, so a
+    /// branch that took over its name is never read, and a reset since `record` was read (which may
+    /// have moved the fork point to another parent) is a serialization failure.
+    fn fork_and_head(&mut self, record: &BranchRecord) -> Result<(BranchRef, BranchRef)> {
+        let branch = BranchRef::Id(record.id);
+        let base = self.create(CreateSource::ForkPoint(branch.clone()))?;
+        let head = self.create(CreateSource::Branch(branch.clone()))?;
+        if self.db.inner.engine.branches().get(&branch)?.fork_status() != record.fork_status() {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "branch was reset during branch apply"));
+        }
+        Ok((base, head))
+    }
+
+    /// A new temporary branch. It is known by its id from here on, so renaming it or reusing its
+    /// name redirects nothing.
+    fn create(&mut self, source: CreateSource) -> Result<BranchRef> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("pgarbor_apply_{nanos}_{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-        self.db.inner.engine.create_branch(&name, &source, &CreateOptions::default())?;
-        self.names.push(name.clone());
-        Ok(name)
+        let record = self.db.inner.engine.create_branch(&name, &source, &CreateOptions::default())?;
+        self.ids.push(record.id);
+        Ok(BranchRef::Id(record.id))
     }
 }
 
 impl Drop for Frozen<'_> {
     fn drop(&mut self) {
-        for name in &self.names {
+        for id in &self.ids {
             // A branch left behind holds pages but changes nothing; it can be deleted by hand.
-            let _ = self.db.delete_branch(name, false);
+            let _ = self.db.inner.engine.delete_branch(&BranchRef::Id(*id), &DeleteOptions::default(), &Default::default());
         }
     }
 }
@@ -140,14 +165,15 @@ impl Database {
             return Err(PgError::unimplemented("BR-06", "applying branches with several databases"));
         }
 
-        let mut frozen = Frozen { db: self, names: Vec::new() };
-        let base = frozen.create(CreateSource::ForkPoint(BranchRef::name(name)))?;
-        let head = frozen.create(CreateSource::branch(name))?;
+        let mut frozen = Frozen { db: self, ids: Vec::new() };
+        let (base, head) = frozen.fork_and_head(&record)?;
+        // From here on the parent is the one with the recorded id, whatever it or others are named.
+        let parent_ref = BranchRef::Id(parent.id);
         let mut report =
             ApplyReport { branch: name.to_string(), parent: parent.name.clone(), ..ApplyReport::default() };
 
-        let base_catalog = crate::bootstrap::read_catalog(self, &base)?.1;
-        let head_catalog = crate::bootstrap::read_catalog(self, &head)?.1;
+        let base_catalog = crate::bootstrap::read_catalog_of(self, &base, POSTGRES_DATABASE_OID)?.1;
+        let head_catalog = crate::bootstrap::read_catalog_of(self, &head, POSTGRES_DATABASE_OID)?.1;
         let ours = diff_schemas(&base_catalog, &head_catalog)?;
         let ours_other = other_changes(&base_catalog, &head_catalog)?;
         if ours.is_empty() && ours_other.is_empty() && !same_schema(base_catalog.data(), head_catalog.data()) {
@@ -160,15 +186,16 @@ impl Database {
 
         let mut changed = Vec::new();
         let mut sequences = Vec::new();
+        let mut sequence_changes = Vec::new();
         for table in &tables {
             // A table the branch redefined is a conflict already, and its rows may not be comparable.
-            if !stored.contains(&table.oid) || ours.iter().any(|c| on_table(c, &table.name)) {
+            if !stored.contains(&table.oid) || ours.iter().any(|c| on_table(c, table.oid, &base_catalog, &head_catalog)) {
                 continue;
             }
             let shape = shape(&mut head_session, table)?;
             let before = read(&mut base_session, table, &shape)?;
             let after = read(&mut head_session, table, &shape)?;
-            let changes = changes(&before, &after);
+            let changes = changes(&before, &after, &shape);
             if !changes.is_empty() {
                 if shape.key.is_empty() {
                     report.conflicts.push(format!("table {} has no primary key to identify its rows", table.name));
@@ -177,16 +204,35 @@ impl Database {
             }
         }
 
-        let mut target = open(self, &parent.name)?;
+        let mut target = open(self, &parent_ref)?;
+        // The rows it replays hold `aclitem` values written with role OIDs (`read`).
+        target.reads_role_oids = true;
+        target.env = None;
         // LOCK comes before anything that takes the transaction's snapshot.
         let locked = self::tables(&mut target, "'r'")?;
         target.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
         for table in &locked {
             target.simple_query(&format!("LOCK TABLE ONLY {} IN EXCLUSIVE MODE", table.sql))?;
         }
-        let parent_catalog = crate::bootstrap::read_catalog(self, &parent.name)?.1;
+        // Keep schema changes out while validating row shapes and sequence definitions.
+        let txn = target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?;
+        let ddl_key = pgarbor_catalog::ddl_lock_key();
+        let locked_ddl = txn.lock_key(&ddl_key, pgarbor_core::locks::LockMode::ForUpdate, pgarbor_core::WaitPolicy::Block)?;
+        if !matches!(locked_ddl, pgarbor_core::LockOutcome::Unchanged) {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent schema changed during branch apply"));
+        }
+        let parent_catalog = crate::bootstrap::read_catalog_of(self, &parent_ref, POSTGRES_DATABASE_OID)?.1;
+        // Table discovery preceded locking. Under the DDL lock revalidate the set before replay;
+        // a newly created referencing table must never be omitted from the final comparison.
+        let listed: BTreeSet<_> = locked.iter().map(|t| t.oid).collect();
+        let current: BTreeSet<_> = parent_catalog.user_relations()
+            .filter(|r| r.kind == RelKind::Table && r.persistence != Persistence::Temp)
+            .map(|r| r.oid).collect();
+        if listed != current {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent relation set changed during branch apply"));
+        }
         let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
-        schema_conflicts(&ours, &theirs, &changed, &mut report.conflicts);
+        schema_conflicts(&ours, &theirs, &changed, &base_catalog, &parent_catalog, &mut report.conflicts);
         let theirs_other = other_changes(&base_catalog, &parent_catalog)?;
         for name in &ours_other {
             report.conflicts.push(format!("{name} {}", branch_change(theirs_other.contains(name))));
@@ -194,50 +240,59 @@ impl Database {
 
         // Sequences have no transactional history: compare their three states.
         for seq in self::tables(&mut head_session, "'S'")? {
+            let altered = |c: &SchemaChange| c.address.class == ObjClass::Relation && c.address.oid == seq.oid;
             // A sequence the branch created or altered is a conflict already.
-            if ours.iter().any(|c| c.name == seq.name) {
+            if ours.iter().any(altered) {
                 continue;
             }
-            let after = sequence(&mut head_session, &seq.sql)?;
-            let before = sequence(&mut base_session, &seq.sql)?;
-            if before == after || theirs.iter().any(|c| c.name == seq.name) {
-                if before != after {
-                    report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
-                }
+            let after = sequence(&mut head_session, &seq)?;
+            let before = sequence(&mut base_session, &seq)?;
+            if before == after {
                 continue;
             }
-            let seen = sequence(&mut target, &seq.sql)?;
-            let (increment, cycle) = sequence_options(&mut target, &seq)?;
-            let mut position = after;
-            if seen != before && seen != after {
-                // Both sides handed out values: never go back over either.
-                if cycle {
-                    report.conflicts.push(format!("cycling sequence {} advanced on both sides", seq.name));
-                    continue;
-                }
-                if further_along(increment, seen, after) {
-                    position = seen;
-                }
+            if theirs.iter().any(altered) {
+                report.conflicts.push(format!("sequence {} changed on both sides", seq.name));
+                continue;
             }
-            if position != seen {
-                sequences.push(SequenceChange { name: seq.name, sql: seq.sql, increment, seen, target: position });
+            let current = sequence(&mut target, &seq)?;
+            let params = parent_catalog.sequence(seq.oid).ok_or_else(|| PgError::internal("sequence not listed"))?;
+            let merge = SequenceMerge {
+                relid: seq.oid,
+                params: SequenceParams {
+                    name: seq.name.clone(), increment: params.increment, min_value: params.min,
+                    max_value: params.max, start: params.start, cache: params.cache, cycle: params.cycle,
+                },
+                before,
+                after,
+            };
+            match merge.resolve(current) {
+                Ok(next) => {
+                    sequence_changes.extend(next.map(|state| {
+                        let name = literal(&Some(seq.sql.clone()));
+                        format!("SELECT pg_catalog.setval({name}, {}, {})", state.last_value, state.is_called)
+                    }));
+                    // Recompute even when the parent's state currently needs no change.
+                    sequences.push(merge);
+                }
+                Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.message),
+                Err(e) => return Err(e),
             }
         }
 
         // Rows changed on both sides since the fork.
-        let mut expected: BTreeMap<String, (Table, Shape, Rows)> = BTreeMap::new();
+        let mut expected: BTreeMap<u32, (Table, Shape, Rows)> = BTreeMap::new();
         for table in &locked {
             let shape = shape(&mut target, table)?;
-            let rows = match theirs.iter().any(|c| on_table(c, &table.name)) {
+            let rows = match theirs.iter().any(|c| on_table(c, table.oid, &base_catalog, &parent_catalog)) {
                 // Its columns may differ; a change of the branch to it is already a conflict.
-                true if changed.iter().any(|t| t.table.name == table.name) => continue,
+                true if changed.iter().any(|t| t.table.oid == table.oid) => continue,
                 _ => read(&mut target, table, &shape)?,
             };
-            expected.insert(table.name.clone(), (table.clone(), shape, rows));
+            expected.insert(table.oid, (table.clone(), shape, rows));
         }
         for t in &changed {
-            let Some((_, _, current)) = expected.get_mut(&t.table.name) else {
-                if !theirs.iter().any(|c| on_table(c, &t.table.name)) {
+            let Some((_, _, current)) = expected.get_mut(&t.table.oid) else {
+                if !theirs.iter().any(|c| on_table(c, t.table.oid, &base_catalog, &parent_catalog)) {
                     report.conflicts.push(format!("table {} is not on the parent", t.table.name));
                 }
                 continue;
@@ -250,7 +305,7 @@ impl Database {
                 if current.get(&change.key) != before_fork.get(&change.key) {
                     report.conflicts.push(format!(
                         "row ({}) of table {} changed on both sides",
-                        describe_key(&t.shape, &change.key),
+                        describe_key(&t.shape, &change.key_values),
                         t.table.name
                     ));
                     continue;
@@ -265,7 +320,7 @@ impl Database {
                 &format!(
                     "SELECT ((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = {0} AND NOT tgisinternal \
                      AND tgenabled <> 'D') + (SELECT count(*) FROM pg_catalog.pg_rewrite WHERE ev_class = {0}))::text",
-                    lookup_oid(&locked, &t.table.name)?
+                    t.table.oid
                 ),
             )?;
             if hooks != "0" {
@@ -281,36 +336,17 @@ impl Database {
             return Ok(report);
         }
 
-        write(&mut target, &changed, &mut report)?;
-        // Deferred constraints are checked now: a dry run has no COMMIT to report them, and a COMMIT
-        // that failed on them would leave the sequences set, because setval cannot be rolled back.
-        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
-        for (table, shape, rows) in expected.values() {
-            if read(&mut target, table, shape)? != *rows {
-                report.conflicts.push(format!(
-                    "applying the changes would also change other rows of table {} (a referential action, for example)",
-                    table.name
-                ));
-            }
-        }
-        report.sequences = sequences.len() as u64;
-        report.changes.extend(sequences.iter().map(setval));
+        // The branch already made its sequence calls, which are merged below. Replaying its rows can
+        // evaluate defaults again (ON DELETE SET DEFAULT, for one), which must not move the parent's.
+        target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?.detach_sequences();
+        replay(&mut target, &changed, &expected, &mut report)?;
+        report.sequences = sequence_changes.len() as u64;
+        report.changes.append(&mut sequence_changes);
         if dry_run || !report.conflicts.is_empty() {
             target.simple_query("ROLLBACK")?;
             return Ok(report);
         }
-        // setval is not transactional, so it runs last.
-        for seq in &sequences {
-            // nextval() does not wait for the table locks, so the parent may have moved on.
-            let now = sequence(&mut target, &seq.sql)?;
-            if now != seq.seen && further_along(seq.increment, now, seq.target) {
-                continue;
-            }
-            target
-                .simple_query(&setval(seq))
-                .map_err(|e| e.with_detail(format!("While setting sequence {}.", seq.name)))?;
-        }
-        target.simple_query("COMMIT")?;
+        report.sequences = target.commit_branch_apply(&sequences)?;
         report.applied = true;
         Ok(report)
     }
@@ -319,25 +355,25 @@ impl Database {
     /// table rows, indexes, sequences or branch metadata are added to `conflicts`.
     fn stored_changes(
         &self,
-        base: &str,
-        head: &str,
+        base: &BranchRef,
+        head: &BranchRef,
         session: &mut Session,
         tables: &[Table],
         conflicts: &mut Vec<String>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeSet<u32>> {
         let options = CompareOptions { max_differences: u64::MAX, samples_per_space: 0, include_pages: false };
         let report =
-            self.inner.engine.branches().compare(&BranchRef::name(base), &BranchRef::name(head), &options)?;
-        let indexes: BTreeSet<String> = self::tables(session, "'i', 'I'")?.into_iter().map(|t| t.oid).collect();
+            self.inner.engine.branches().compare(base, head, &options)?;
+        let indexes: BTreeSet<u32> = self::tables(session, "'i', 'I'")?.into_iter().map(|t| t.oid).collect();
         let mut changed = BTreeSet::new();
         for space in report.spaces {
             match space.space {
                 // The catalogs are compared object by object.
                 SpaceKind::Catalog | SpaceKind::Sequences | SpaceKind::BranchMeta => {}
-                SpaceKind::Relation(oid) if tables.iter().any(|t| t.oid == oid.to_string()) => {
-                    changed.insert(oid.to_string());
+                SpaceKind::Relation(oid) if tables.iter().any(|t| t.oid == oid) => {
+                    changed.insert(oid);
                 }
-                SpaceKind::Relation(oid) if indexes.contains(&oid.to_string()) => {}
+                SpaceKind::Relation(oid) if indexes.contains(&oid) => {}
                 other => conflicts.push(format!("the branch changed data that cannot be applied ({other:?})")),
             }
         }
@@ -345,7 +381,7 @@ impl Database {
     }
 }
 
-fn open(db: &Database, branch: &str) -> Result<Session> {
+fn open(db: &Database, branch: &BranchRef) -> Result<Session> {
     let guc = |name: &str, value: &str| (name.to_string(), value.to_string());
     let startup_gucs = vec![
         guc("search_path", ""),
@@ -355,7 +391,10 @@ fn open(db: &Database, branch: &str) -> Result<Session> {
         guc("extra_float_digits", "1"),
         guc("bytea_output", "hex"),
     ];
-    crate::bootstrap::connect_internal(db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() })
+    crate::bootstrap::connect_internal_as(
+        db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() },
+        pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER,
+    )
 }
 
 fn query(session: &mut Session, sql: &str) -> Result<Vec<Row>> {
@@ -409,7 +448,7 @@ fn tables(session: &mut Session, kinds: &str) -> Result<Vec<Table>> {
     rows.into_iter()
         .map(|row| match <[Option<String>; 3]>::try_from(row) {
             Ok([Some(oid), Some(schema), Some(name)]) => Ok(Table {
-                oid,
+                oid: oid.parse().map_err(|_| PgError::internal("invalid relation OID"))?,
                 sql: format!("{}.{}", quote(&schema), quote(&name)),
                 name: format!("{schema}.{name}"),
             }),
@@ -418,18 +457,14 @@ fn tables(session: &mut Session, kinds: &str) -> Result<Vec<Table>> {
         .collect()
 }
 
-fn lookup_oid<'a>(tables: &'a [Table], name: &str) -> Result<&'a str> {
-    tables.iter().find(|t| t.name == name).map(|t| t.oid.as_str()).ok_or_else(|| PgError::internal("table not listed"))
-}
-
-/// Stored columns (generated ones follow from the others) and the primary key of `table`.
+/// Read columns including generated keys, and identify which can be assigned directly.
 fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
     let oid = scalar(session, &format!("SELECT {}::pg_catalog.regclass::oid::text", literal(&Some(table.sql.clone()))))?;
     let attributes = query(
         session,
         &format!(
-            "SELECT attname::text, attnum::text, attidentity::text FROM pg_catalog.pg_attribute \
-             WHERE attrelid = {oid} AND attnum > 0 AND NOT attisdropped AND attgenerated = '' ORDER BY attnum"
+            "SELECT attname::text, attnum::text, attidentity::text, attgenerated::text FROM pg_catalog.pg_attribute \
+             WHERE attrelid = {oid} AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
         ),
     )?;
     let primary = query(
@@ -445,32 +480,95 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
         }
         _ => Vec::new(),
     };
-    let mut shape = Shape { columns: Vec::new(), key: Vec::new(), identity: false };
+    let unique = query(
+        session,
+        &format!(
+            "SELECT indnkeyatts::text, indkey::text FROM pg_catalog.pg_index WHERE indrelid = {oid} \
+             AND indisunique AND NOT indisprimary AND indpred IS NULL AND indexprs IS NULL"
+        ),
+    )?;
+    let foreign = query(
+        session,
+        &format!(
+            "SELECT conkey::text, confkey::text FROM pg_catalog.pg_constraint \
+             WHERE contype = 'f' AND conrelid = {oid} AND confrelid = {oid}"
+        ),
+    )?;
+    let mut shape = Shape {
+        columns: Vec::new(),
+        writable: Vec::new(),
+        key: Vec::new(),
+        unique: Vec::new(),
+        identity_always: Vec::new(),
+        self_references: Vec::new(),
+    };
+    let mut numbers = Vec::new();
     for row in attributes {
-        let [Some(name), Some(number), identity] = row.as_slice() else {
+        let [Some(name), Some(number), identity, generated] = row.as_slice() else {
             return Err(PgError::internal("incomplete pg_attribute row"));
         };
         if key_numbers.contains(number) {
             shape.key.push(shape.columns.len());
         }
-        shape.identity |= identity.as_deref() == Some("a");
+        numbers.push(number.clone());
+        shape.identity_always.push(identity.as_deref() == Some("a"));
         shape.columns.push(quote(name));
+        shape.writable.push(generated.as_deref() == Some(""));
+    }
+    let positions = |array: &str| -> Result<Vec<usize>> {
+        array.trim_matches(['{', '}']).split(',')
+            .map(|number| numbers.iter().position(|n| n == number))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| PgError::internal("foreign key names an unknown column"))
+    };
+    for row in unique {
+        let [Some(count), Some(columns)] = row.as_slice() else {
+            return Err(PgError::internal("incomplete pg_index row"));
+        };
+        let count = count.parse().map_err(|_| PgError::internal("indnkeyatts is not a number"))?;
+        let columns: Vec<&str> = columns.split_whitespace().take(count).collect();
+        shape.unique.push(positions(&columns.join(","))?);
+    }
+    for row in foreign {
+        let [Some(from), Some(to)] = row.as_slice() else {
+            return Err(PgError::internal("incomplete pg_constraint row"));
+        };
+        shape.self_references.push((positions(from)?, positions(to)?));
     }
     Ok(shape)
 }
 
 fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
-    // format() uses the type's output function; num_nulls sees only a null value itself.
-    let columns: Vec<String> = shape
-        .columns
-        .iter()
-        .map(|c| format!("CASE WHEN pg_catalog.num_nulls({c}) = 0 THEN pg_catalog.format('%s', {c}) END"))
-        .collect();
+    // The typed values are written as text here, for faithfully replaying them, alongside the
+    // original PK datums for identity.
+    let mut columns = shape.columns.clone();
+    columns.extend(shape.key.iter().map(|i| shape.columns[*i].clone()));
+    let sql = format!("SELECT {} FROM ONLY {}", columns.join(", "), table.sql);
+    let Some(StatementResult::Rows { rows: result, columns: desc, .. }) = session.simple_query(&sql)?.pop().map(|o| o.result) else {
+        return Err(PgError::internal("query returned no rows result"));
+    };
+    let key_cols: Vec<KeyColumn> = desc.iter().skip(shape.columns.len())
+        .map(|c| KeyColumn::asc(TypeId::new(c.type_oid, c.type_mod))).collect();
+    let env = session.env.as_ref().ok_or_else(|| PgError::internal("branch apply query has no catalog environment"))?;
+    // A name would be looked up again on the parent, where it can mean another object.
+    let values_env = env.clone().with_reg_as_oid();
+    let config = crate::guc_derive::io_config(&session.guc)?;
+    let io = IoCtx { env: &values_env, config: &config, now: None };
+    let types: Vec<TypeId> = desc.iter().map(|c| TypeId::new(c.type_oid, c.type_mod)).collect();
     let mut rows = Rows::new();
-    for row in query(session, &format!("SELECT {} FROM ONLY {}", columns.join(", "), table.sql))? {
-        let key = match shape.key.is_empty() {
-            true => row.clone(),
-            false => shape.key.iter().filter_map(|&i| row.get(i).cloned()).collect(),
+    for mut data in result {
+        if data.len() != shape.columns.len() + shape.key.len() {
+            return Err(PgError::internal("branch apply query has unexpected row width"));
+        }
+        let keys = data.split_off(shape.columns.len());
+        let row: Row = data.iter().zip(&types).map(|(value, &ty)| match value {
+            Datum::Null => Ok(None),
+            value => pgarbor_types::io::output(&io, ty, value).map(Some),
+        }).collect::<Result<_>>()?;
+        let key = if shape.key.is_empty() {
+            RowIdentity::WholeRow(row.clone())
+        } else {
+            RowIdentity::Primary(keycodec::encode_key_vec(env, &key_cols, &keys)?)
         };
         rows.entry(key).or_default().push(row);
     }
@@ -478,16 +576,65 @@ fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
     Ok(rows)
 }
 
-fn changes(before: &Rows, after: &Rows) -> Vec<RowChange> {
-    let keys: BTreeSet<&Row> = before.keys().chain(after.keys()).collect();
-    keys.into_iter()
-        .filter(|key| before.get(*key) != after.get(*key))
-        .map(|key| RowChange {
-            key: key.clone(),
-            before: before.get(key).and_then(|rows| rows.first().cloned()),
-            after: after.get(key).and_then(|rows| rows.first().cloned()),
-        })
-        .collect()
+fn changes(before: &Rows, after: &Rows, shape: &Shape) -> Vec<RowChange> {
+    let keys: BTreeSet<&RowIdentity> = before.keys().chain(after.keys()).collect();
+    keys.into_iter().filter(|key| before.get(*key) != after.get(*key)).map(|key| {
+        let before = before.get(key).and_then(|rows| rows.first().cloned());
+        let after = after.get(key).and_then(|rows| rows.first().cloned());
+        let key_values = before.as_ref().or(after.as_ref()).map_or_else(Vec::new, |row| {
+            shape.key.iter().filter_map(|i| row.get(*i).cloned()).collect()
+        });
+        RowChange { key: key.clone(), key_values, before, after }
+    }).collect()
+}
+
+/// `changes` with rows paired by an unchanged, non-null unique key instead of the primary key, so
+/// that a changed primary key is replayed as an UPDATE and not as a delete, with its referential
+/// actions, and an insert. A row is only paired if every such key pairs it with the same one row.
+/// `None` if that pairs the rows as the primary key does.
+fn paired_by_unique(shape: &Shape, changes: &[RowChange]) -> Option<Vec<RowChange>> {
+    fn values<'a>(row: &'a Row, columns: &[usize]) -> Option<Vec<&'a str>> {
+        columns.iter().map(|&i| row.get(i)?.as_deref()).collect()
+    }
+    // For the old row of each change, the new rows matching it, and the reverse.
+    let mut new_rows = vec![BTreeSet::new(); changes.len()];
+    let mut old_rows = vec![BTreeSet::new(); changes.len()];
+    for columns in &shape.unique {
+        let new: HashMap<_, _> = changes.iter().enumerate()
+            .filter_map(|(j, c)| Some((values(c.after.as_ref()?, columns)?, j)))
+            .collect();
+        for (i, change) in changes.iter().enumerate() {
+            let found = change.before.as_ref().and_then(|row| values(row, columns));
+            if let Some(&j) = found.and_then(|v| new.get(&v)) {
+                new_rows[i].insert(j);
+                old_rows[j].insert(i);
+            }
+        }
+    }
+    let mut to: Vec<Option<usize>> = new_rows.iter()
+        .map(|found| found.first().copied().filter(|&j| found.len() == 1 && old_rows[j].len() == 1))
+        .collect();
+    if to.iter().enumerate().all(|(i, j)| j.is_none_or(|j| i == j)) {
+        return None;
+    }
+    let mut taken: BTreeSet<usize> = to.iter().flatten().copied().collect();
+    // The other rows keep the pairs of their primary keys, where both are still free.
+    for (i, change) in changes.iter().enumerate() {
+        if to[i].is_none() && change.before.is_some() && change.after.is_some() && taken.insert(i) {
+            to[i] = Some(i);
+        }
+    }
+    let mut paired = Vec::new();
+    for (i, change) in changes.iter().enumerate() {
+        if change.before.is_some() {
+            let after = to[i].and_then(|j| changes[j].after.clone());
+            paired.push(RowChange { after, ..change.clone() });
+        }
+        if change.after.is_some() && !taken.contains(&i) {
+            paired.push(RowChange { before: None, ..change.clone() });
+        }
+    }
+    Some(paired)
 }
 
 fn describe_key(shape: &Shape, key: &Row) -> String {
@@ -496,9 +643,57 @@ fn describe_key(shape: &Shape, key: &Row) -> String {
     format!("{}) = ({}", names.join(", "), values.join(", "))
 }
 
-/// Whether a schema change concerns the table `name` or something that belongs to it.
-fn on_table(change: &SchemaChange, name: &str) -> bool {
-    change.name.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+/// Whether a schema change concerns the table `oid`, one of its columns or one of its constraints.
+fn on_table(change: &SchemaChange, oid: u32, base: &CatalogSnapshot, parent: &CatalogSnapshot) -> bool {
+    let snap = if change.kind == ChangeKind::Removed { base } else { parent };
+    let addr = change.address;
+    match addr.class {
+        ObjClass::Relation => addr.oid == oid,
+        ObjClass::Constraint => snap.constraint(addr.oid).is_some_and(|c| c.table == oid),
+        _ => false,
+    }
+}
+
+/// Whether the text of a value of the type, as written at the fork, still denotes the same value on
+/// the parent. Replay goes through text, so a renamed enum label could otherwise name another value,
+/// and changed attributes of a composite type would shift its fields. A column keeps its type OID
+/// when only the type itself changes, so the table's own definition does not show this.
+fn keeps_meaning(base: &CatalogSnapshot, parent: &CatalogSnapshot, type_oid: Oid) -> bool {
+    match base.user_type(type_oid) {
+        // Built-in types cannot be altered.
+        None => true,
+        Some(UserTypeRef::TypeArray(element)) => keeps_meaning(base, parent, element),
+        Some(UserTypeRef::Type(oid)) => match (base.type_obj(oid), parent.type_obj(oid)) {
+            (Some(before), Some(after)) => match (&before.def, &after.def) {
+                // Values added on the parent leave the existing ones as they were.
+                (TypeDef::Enum { labels: before }, TypeDef::Enum { labels: after }) => {
+                    before.iter().all(|b| after.iter().any(|a| a.oid == b.oid && a.label == b.label))
+                }
+                (TypeDef::Domain { base: before, .. }, TypeDef::Domain { base: after, .. }) => {
+                    before == after && keeps_meaning(base, parent, before.oid)
+                }
+                (TypeDef::Range(before), TypeDef::Range(after)) => {
+                    before.subtype == after.subtype && keeps_meaning(base, parent, before.subtype)
+                }
+                (TypeDef::Multirange { range: before, .. }, TypeDef::Multirange { range: after, .. }) => {
+                    before == after && keeps_meaning(base, parent, *before)
+                }
+                (before, after) => before == after,
+            },
+            _ => false,
+        },
+        Some(UserTypeRef::RowType(relation) | UserTypeRef::RowTypeArray(relation)) => {
+            let attributes = |snapshot: &CatalogSnapshot| {
+                snapshot.relation(relation).map(|r| {
+                    r.columns.iter().filter(|c| !c.dropped).map(|c| (c.attnum, c.type_id)).collect::<Vec<_>>()
+                })
+            };
+            let before = attributes(base);
+            before.is_some()
+                && before == attributes(parent)
+                && before.into_iter().flatten().all(|(_, t)| keeps_meaning(base, parent, t.oid))
+        }
+    }
 }
 
 fn branch_change(both_sides: bool) -> &'static str {
@@ -597,6 +792,8 @@ fn schema_conflicts(
     ours: &[SchemaChange],
     theirs: &[SchemaChange],
     changed: &[TableChanges],
+    base: &CatalogSnapshot,
+    parent: &CatalogSnapshot,
     conflicts: &mut Vec<String>,
 ) {
     for change in ours {
@@ -604,7 +801,15 @@ fn schema_conflicts(
         conflicts.push(format!("{} {} {}", change.object_type, change.name, branch_change(both)));
     }
     for t in changed {
-        for change in theirs.iter().filter(|c| on_table(c, &t.table.name)) {
+        for column in base.relation(t.table.oid).into_iter().flat_map(|r| &r.columns).filter(|c| !c.dropped) {
+            if !keeps_meaning(base, parent, column.type_id.oid) {
+                conflicts.push(format!(
+                    "type of column {} of table {} changed on the parent while the branch changed its rows",
+                    column.name, t.table.name
+                ));
+            }
+        }
+        for change in theirs.iter().filter(|c| on_table(c, t.table.oid, base, parent)) {
             conflicts.push(format!(
                 "{} {} changed on the parent while the branch changed rows of table {}",
                 change.object_type, change.name, t.table.name
@@ -613,8 +818,8 @@ fn schema_conflicts(
     }
 }
 
-fn sequence(session: &mut Session, seq: &str) -> Result<Position> {
-    let row = query(session, &format!("SELECT last_value::text, is_called::text FROM {seq}"))?;
+fn sequence(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
+    let row = query(session, &format!("SELECT last_value::text, is_called::text FROM {}", seq.sql))?;
     match row.first().map(Vec::as_slice) {
         Some([Some(value), Some(called)]) => Ok((
             value.parse().map_err(|_| PgError::internal("last_value is not a number"))?,
@@ -624,151 +829,462 @@ fn sequence(session: &mut Session, seq: &str) -> Result<Position> {
     }
 }
 
-/// Whether a sequence at `a` has handed out more values than one at `b`.
-fn further_along(increment: i64, a: Position, b: Position) -> bool {
-    let by_value = if increment > 0 { a.0.cmp(&b.0) } else { b.0.cmp(&a.0) };
-    by_value.then(a.1.cmp(&b.1)).is_gt()
+/// INSERT rows together, so self-referencing foreign keys can see every inserted row.
+fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
+    let columns: Vec<_> = t.shape.columns.iter().zip(&t.shape.writable).filter_map(|(c, w)| w.then_some(c.as_str())).collect();
+    if columns.is_empty() {
+        return format!("INSERT INTO {} DEFAULT VALUES", t.table.sql);
+    }
+    let overriding = if t.shape.identity_always.contains(&true) { " OVERRIDING SYSTEM VALUE" } else { "" };
+    let values: Vec<_> = after.iter().map(|row| {
+        let values: Vec<_> = row.iter().zip(&t.shape.writable).filter_map(|(v, w)| w.then(|| literal(v))).collect();
+        format!("({})", values.join(", "))
+    }).collect();
+    format!("INSERT INTO {} ({}){overriding} VALUES {}", t.table.sql, columns.join(", "), values.join(", "))
 }
 
-/// Increment and CYCLE of a sequence.
-fn sequence_options(session: &mut Session, seq: &Table) -> Result<(i64, bool)> {
-    let row = query(
-        session,
-        &format!(
-            "SELECT seqincrement::text, seqcycle::text FROM pg_catalog.pg_sequence \
-             WHERE seqrelid = {}::pg_catalog.regclass",
-            literal(&Some(seq.sql.clone()))
-        ),
-    )?;
-    match row.first().map(Vec::as_slice) {
-        Some([Some(increment), Some(cycle)]) => Ok((
-            increment.parse().map_err(|_| PgError::internal("seqincrement is not a number"))?,
-            cycle.starts_with('t'),
-        )),
-        _ => Err(PgError::internal("sequence has no options")),
+/// The condition selecting the parent's row of a change by its primary key.
+fn matching(shape: &Shape, change: &RowChange) -> String {
+    let terms: Vec<String> = shape.key.iter().zip(&change.key_values)
+        .filter_map(|(&i, v)| shape.columns.get(i).map(|c| format!("{c} = {}", literal(v)))).collect();
+    terms.join(" AND ")
+}
+
+/// OR of the conditions, nested as a balanced tree so that many rows do not nest deeply.
+fn any_of(conditions: &[String]) -> String {
+    match conditions {
+        [one] => format!("({one})"),
+        _ => {
+            let (left, right) = conditions.split_at(conditions.len() / 2);
+            format!("({} OR {})", any_of(left), any_of(right))
+        }
     }
 }
 
-/// One INSERT, UPDATE or DELETE that carries a row change to the parent.
-fn statement(t: &TableChanges, change: &RowChange) -> String {
-    let columns = &t.shape.columns;
-    let matching = || {
-        let terms: Vec<String> = t
-            .shape
-            .key
-            .iter()
-            .zip(&change.key)
-            .filter_map(|(&i, v)| columns.get(i).map(|c| format!("{c} = {}", literal(v))))
-            .collect();
-        terms.join(" AND ")
+/// `rows` split into the smallest groups that have to be inserted together: the cycles of the
+/// table's references to itself (Tarjan's strongly connected components). A group comes after the
+/// groups it refers to.
+fn insert_groups<'a>(shape: &Shape, rows: &[&'a Row]) -> Vec<Vec<&'a Row>> {
+    let values = |row: &'a Row, columns: &[usize]| -> Option<Vec<&'a str>> {
+        columns.iter().map(|&i| row.get(i)?.as_deref()).collect()
     };
-    match (&change.before, &change.after) {
-        (_, None) => format!("DELETE FROM ONLY {} WHERE {}", t.table.sql, matching()),
-        (None, Some(row)) => {
-            let values: Vec<String> = row.iter().map(literal).collect();
-            let overriding = if t.shape.identity { " OVERRIDING SYSTEM VALUE" } else { "" };
-            match columns.is_empty() {
-                true => format!("INSERT INTO {} DEFAULT VALUES", t.table.sql),
-                false => format!(
-                    "INSERT INTO {} ({}){overriding} VALUES ({})",
-                    t.table.sql,
-                    columns.join(", "),
-                    values.join(", ")
-                ),
-            }
-        }
-        (Some(before), Some(after)) => {
-            let set: Vec<String> = columns
-                .iter()
-                .zip(before.iter().zip(after))
-                .filter(|(_, (old, new))| old != new)
-                .map(|(c, (_, new))| format!("{c} = {}", literal(new)))
-                .collect();
-            format!("UPDATE ONLY {} SET {} WHERE {}", t.table.sql, set.join(", "), matching())
-        }
-    }
-}
-
-fn setval(seq: &SequenceChange) -> String {
-    format!("SELECT pg_catalog.setval({}, {}, {})", literal(&Some(seq.sql.clone())), seq.target.0, seq.target.1)
-}
-
-/// Run all row changes, deletes last: ON DELETE CASCADE must not reach a row the branch moved to
-/// another parent row before it deleted the old one. A statement that violates a constraint is retried after the
-/// others, so that rows referring to each other can go in any order; the error is reported when a
-/// whole pass makes no progress.
-fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
-    let mut pending = Vec::new();
-    let order: [fn(&RowChange) -> bool; 3] =
-        [|c| c.before.is_none(), |c| c.before.is_some() && c.after.is_some(), |c| c.after.is_none()];
-    for (pass, wanted) in order.iter().enumerate() {
-        for t in changed {
-            for change in t.changes.iter().filter(|c| wanted(c)) {
-                report.changes.push(statement(t, change));
-                pending.push((t, change.key.clone(), change.before.clone(), change.after.clone()));
-                match pass {
-                    0 => report.inserted += 1,
-                    1 => report.updated += 1,
-                    _ => report.deleted += 1,
-                }
+    let mut references = vec![Vec::new(); rows.len()];
+    for (from, to) in &shape.self_references {
+        let targets: HashMap<_, _> =
+            rows.iter().enumerate().filter_map(|(i, row)| Some((values(row, to)?, i))).collect();
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(&target) = values(row, from).and_then(|v| targets.get(&v)) {
+                references[i].push(target);
             }
         }
     }
-    let mut first_error = None;
-    while !pending.is_empty() {
-        let before = pending.len();
-        let mut failed = Vec::new();
-        for (t, key, old, new) in pending {
-            let change = RowChange { key, before: old, after: new };
-            if let Some(error) = attempt(target, &statement(t, &change))? {
-                first_error.get_or_insert(error);
-                failed.push((t, change.key, change.before, change.after));
-            }
-        }
-        if failed.len() == before {
-            // Updates that exchange unique values block each other. Take the old rows out and put
-            // the new ones in as inserts; a referential action this sets off is found by the
-            // comparison of the parent's rows afterwards.
-            let mut replaced = false;
-            for (t, key, old, new) in &mut failed {
-                if old.is_none() || new.is_none() {
+    // Iterative, since a chain of rows can be arbitrarily long.
+    let mut index = vec![None; rows.len()];
+    let mut low = vec![0; rows.len()];
+    let mut open = vec![false; rows.len()];
+    let (mut stack, mut groups, mut next) = (Vec::new(), Vec::new(), 0);
+    for root in 0..rows.len() {
+        let mut visit = vec![(root, 0)];
+        while let Some((node, edge)) = visit.pop() {
+            if edge == 0 {
+                if index[node].is_some() {
                     continue;
                 }
-                let removal = RowChange { key: key.clone(), before: old.take(), after: None };
-                if let Some(error) = attempt(target, &statement(t, &removal))? {
-                    return Err(first_error.unwrap_or(error));
-                }
-                replaced = true;
+                index[node] = Some(next);
+                low[node] = next;
+                next += 1;
+                stack.push(node);
+                open[node] = true;
             }
-            if !replaced {
-                return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            if let Some(&target) = references[node].get(edge) {
+                visit.push((node, edge + 1));
+                match index[target] {
+                    None => visit.push((target, 0)),
+                    Some(at) if open[target] => low[node] = low[node].min(at),
+                    Some(_) => {}
+                }
+                continue;
+            }
+            if index[node] == Some(low[node]) {
+                let mut group = Vec::new();
+                while let Some(member) = stack.pop() {
+                    open[member] = false;
+                    group.push(rows[member]);
+                    if member == node {
+                        break;
+                    }
+                }
+                group.reverse();
+                groups.push(group);
+            }
+            if let Some(&(parent, _)) = visit.last() {
+                low[parent] = low[parent].min(low[node]);
             }
         }
-        pending = failed;
     }
-    Ok(())
+    groups
 }
 
-/// Run one row change; a constraint violation is undone and returned.
-fn attempt(target: &mut Session, sql: &str) -> Result<Option<PgError>> {
+/// Whether an UPDATE cannot carry `change`, as it gives an identity column a new value.
+fn reassigns_identity(shape: &Shape, change: &RowChange) -> bool {
+    let (Some(before), Some(after)) = (&change.before, &change.after) else { return false };
+    shape.identity_always.iter().zip(before.iter().zip(after)).any(|(always, (old, new))| *always && old != new)
+}
+
+/// One UPDATE or DELETE carrying a change to the parent.
+fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
+    let columns = &t.shape.columns;
+    let matching = || matching(&t.shape, change);
+    match (&change.before, &change.after) {
+        (_, None) => Ok(format!("DELETE FROM ONLY {} WHERE {}", t.table.sql, matching())),
+        (None, Some(row)) => Ok(insert_statement(t, &[row])),
+        (Some(before), Some(after)) => {
+            let set: Vec<String> = columns.iter().zip(&t.shape.writable).zip(before.iter().zip(after))
+                .filter(|((_, writable), (old, new))| **writable && old != new)
+                .map(|((c, _), (_, new))| format!("{c} = {}", literal(new))).collect();
+            if set.is_empty() {
+                return Err(PgError::internal("branch row differs with no writable column changes"));
+            }
+            Ok(format!("UPDATE ONLY {} SET {} WHERE {}", t.table.sql, set.join(", "), matching()))
+        }
+    }
+}
+
+/// One statement of the replay, with what it takes to run it together with others.
+struct Pending<'a> {
+    sql: String,
+    table: &'a TableChanges,
+    /// The change of a row the parent already has; `None` for inserted rows.
+    old: Option<&'a RowChange>,
+    /// The rows of an INSERT that can still be split into `insert_groups`.
+    rows: Vec<&'a Row>,
+}
+
+/// Run one statement under a savepoint. The inner error is an integrity constraint violation
+/// (class 23), after which the transaction is as it was before the statement.
+fn attempt(target: &mut Session, sql: &str) -> Result<std::result::Result<(), PgError>> {
     target.simple_query("SAVEPOINT pgarbor_apply")?;
-    let violation = match target.simple_query(sql) {
-        Ok(_) => None,
-        // Class 23: integrity constraint violation.
+    let outcome = match target.simple_query(sql) {
+        Ok(_) => Ok(()),
         Err(e) if e.sqlstate.0.starts_with(b"23") => {
             target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_apply")?;
-            Some(e)
+            Err(e)
         }
         Err(e) => return Err(e),
     };
     target.simple_query("RELEASE SAVEPOINT pgarbor_apply")?;
-    Ok(violation)
+    Ok(outcome)
+}
+
+/// A single statement reaching the final state of `pending`: it deletes the old row of every
+/// delete and update, then inserts the updated and inserted rows, possibly into several tables. Constraints checked at the end of
+/// a statement see only that state, as for rows referring to each other, and no unique value is
+/// taken while another row still holds it, as when rows swapped values. The caller's comparison
+/// of the parent's rows refuses any referential action the deletes may have fired.
+fn replace_together(pending: &[Pending]) -> Option<String> {
+    let mut old: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+    let mut updated: BTreeMap<u32, (&TableChanges, Vec<&Row>)> = BTreeMap::new();
+    let mut inserts = Vec::new();
+    for p in pending {
+        let Some(change) = p.old else {
+            inserts.push(p.sql.clone());
+            continue;
+        };
+        let oid = p.table.table.oid;
+        old.entry(oid).or_insert_with(|| (p.table, Vec::new())).1.push(matching(&p.table.shape, change));
+        if let Some(row) = &change.after {
+            updated.entry(oid).or_insert_with(|| (p.table, Vec::new())).1.push(row);
+        }
+    }
+    // A lone insert without deletes is the statement that already failed.
+    if old.is_empty() && inserts.len() < 2 {
+        return None;
+    }
+    inserts.extend(updated.values().map(|(t, rows)| insert_statement(t, rows)));
+    let mut ctes: Vec<String> = old.values().enumerate().map(|(n, (t, rows))| {
+        format!("d{n} AS (DELETE FROM ONLY {} WHERE {} RETURNING 1)", t.table.sql, any_of(rows))
+    }).collect();
+    // A data-modifying CTE runs when first read and the unread ones last, so reading every delete
+    // in the main query puts all of them before the inserts.
+    let counts: Vec<String> = (0..ctes.len()).map(|n| format!("(SELECT count(*) FROM d{n})")).collect();
+    ctes.extend(inserts.iter().enumerate().map(|(n, sql)| format!("i{n} AS ({sql} RETURNING 1)")));
+    let result = if counts.is_empty() { "1".to_owned() } else { counts.join(", ") };
+    Some(format!("WITH {} SELECT {result}", ctes.join(", ")))
+}
+
+/// Run all row changes, deletes first. A statement that violates a constraint is retried after the
+/// others, so that rows referring to each other can go in any order. When a whole pass makes no
+/// progress, each table's INSERT is split into `insert_groups`, so that a row waiting for another
+/// table does not hold back the rest; when nothing is left to split, the remaining changes run as
+/// one statement; if that fails too, the error is reported.
+/// Write the branch's changes to the parent and compare its rows with `expected`, adding a conflict
+/// for each table that differs. Deletes run first, freeing the values that other changes take. A
+/// delete's referential action can then remove or rewrite a row the branch had already moved away,
+/// so if that order fails, the changes are replayed with the deletes held back until the other
+/// changes are stuck, and then `release`d. If neither works, both orders are tried again with the
+/// rows `paired_by_unique`, which turns changes of primary keys into updates.
+fn replay(
+    target: &mut Session,
+    changed: &[TableChanges],
+    expected: &BTreeMap<u32, (Table, Shape, Rows)>,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let run = |target: &mut Session, changed: &[TableChanges], deletes_last| -> Result<ApplyReport> {
+        let mut outcome = report.clone();
+        write(target, changed, &mut outcome, deletes_last)?;
+        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
+        for (table, shape, rows) in expected.values() {
+            if read(target, table, shape)? != *rows {
+                outcome.conflicts.push(format!(
+                    "applying the changes would also change other rows of table {} (a referential action, for example)",
+                    table.name
+                ));
+            }
+        }
+        Ok(outcome)
+    };
+    target.simple_query("SAVEPOINT pgarbor_replay")?;
+    let mut outcome = run(target, changed, false);
+    let retry = match &outcome {
+        Ok(first) => !first.conflicts.is_empty(),
+        Err(e) => e.sqlstate.0.starts_with(b"23"),
+    };
+    if retry {
+        let mut any_paired = false;
+        let paired: Vec<TableChanges> = changed.iter().map(|t| {
+            let changes = paired_by_unique(&t.shape, &t.changes);
+            any_paired |= changes.is_some();
+            TableChanges { changes: changes.unwrap_or_else(|| t.changes.clone()), ..t.clone() }
+        }).collect();
+        let mut attempts = vec![(changed, true)];
+        if any_paired {
+            attempts.extend([(&paired[..], false), (&paired[..], true)]);
+        }
+        for (changes, deletes_last) in attempts {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_replay")?;
+            match run(target, changes, deletes_last) {
+                Ok(next) if next.conflicts.is_empty() => {
+                    outcome = Ok(next);
+                    break;
+                }
+                // Nothing works: report what the first order found.
+                Ok(_) => {}
+                Err(e) if e.sqlstate.0.starts_with(b"23") => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    *report = outcome?;
+    Ok(())
+}
+
+fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport, deletes_last: bool) -> Result<()> {
+    let mut pending = Vec::new();
+    // Deletes held back until nothing else makes progress.
+    let mut held = Vec::new();
+    let order: [fn(&RowChange) -> bool; 2] =
+        [|c| c.after.is_none(), |c| c.before.is_some() && c.after.is_some()];
+    for (pass, wanted) in order.iter().enumerate() {
+        for t in changed {
+            for change in t.changes.iter().filter(|c| wanted(c)) {
+                let mut p = Pending { sql: String::new(), table: t, old: Some(change), rows: Vec::new() };
+                p.sql = if reassigns_identity(&t.shape, change) {
+                    // Delete and insert the row in one statement, keeping references to it valid.
+                    replace_together(std::slice::from_ref(&p))
+                        .ok_or_else(|| PgError::internal("changed row cannot be replaced"))?
+                } else {
+                    statement(t, change)?
+                };
+                if pass == 0 {
+                    report.deleted += 1;
+                    if deletes_last { held.push(p) } else { pending.push(p) }
+                } else {
+                    report.updated += 1;
+                    pending.push(p);
+                }
+            }
+        }
+    }
+    for t in changed {
+        let inserted: Vec<_> = t.changes.iter().filter(|c| c.before.is_none()).filter_map(|c| c.after.as_ref()).collect();
+        report.inserted += inserted.len() as u64;
+        let insert = |sql| Pending { sql, table: t, old: None, rows: Vec::new() };
+        if t.shape.writable.iter().any(|w| *w) {
+            if !inserted.is_empty() {
+                pending.push(Pending { sql: insert_statement(t, &inserted), table: t, old: None, rows: inserted });
+            }
+        } else {
+            pending.extend(inserted.iter().map(|row| insert(insert_statement(t, &[*row]))));
+        }
+    }
+    report.changes.extend(pending.iter().chain(&held).map(|p| p.sql.clone()));
+    while !pending.is_empty() || !held.is_empty() {
+        if pending.is_empty() {
+            release(target, &mut held, &mut pending)?;
+            continue;
+        }
+        let before = pending.len();
+        let mut failed = Vec::new();
+        let mut first_error = None;
+        for p in pending {
+            if let Err(e) = attempt(target, &p.sql)? {
+                first_error.get_or_insert(e);
+                failed.push(p);
+            }
+        }
+        if failed.len() < before {
+            pending = failed;
+            continue;
+        }
+        let mut split = false;
+        pending = Vec::new();
+        for p in failed {
+            let groups = if p.rows.is_empty() { Vec::new() } else { insert_groups(&p.table.shape, &p.rows) };
+            if groups.len() > 1 {
+                split = true;
+                let table = p.table;
+                pending.extend(groups.into_iter().map(|rows| Pending {
+                    sql: insert_statement(table, &rows),
+                    table,
+                    old: None,
+                    rows: Vec::new(),
+                }));
+            } else {
+                pending.push(p);
+            }
+        }
+        if !split {
+            if !held.is_empty() {
+                release(target, &mut held, &mut pending)?;
+                continue;
+            }
+            let together = match replace_together(&pending) {
+                Some(sql) => attempt(target, &sql)?.is_ok(),
+                None => false,
+            };
+            if !together {
+                return Err(first_error.unwrap_or_else(|| PgError::internal("no row change could be applied")));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Let some of the `held` deletes run, as the `pending` statements are stuck or done. Only deletes
+/// whose referential actions leave every row still to be updated as it is run here: what they free
+/// can be enough for that row to move away before the other deletes run. They run as one statement
+/// if possible, so that no referential action can rewrite the key of a row another of them has yet
+/// to delete, and one by one otherwise. Without such a delete, all of the held ones join `pending`.
+fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut Vec<Pending<'a>>) -> Result<()> {
+    let mut waiting: BTreeMap<u32, (&TableChanges, Vec<String>)> = BTreeMap::new();
+    for p in pending.iter() {
+        if let Some(change) = p.old.filter(|c| c.after.is_some()) {
+            let rows = waiting.entry(p.table.table.oid).or_insert_with(|| (p.table, Vec::new()));
+            rows.1.push(matching(&p.table.shape, change));
+        }
+    }
+    // What the waiting rows hold now. A delete that changes any of it has removed or rewritten one.
+    let mut unmoved = Vec::new();
+    for (t, rows) in waiting.values() {
+        let read = format!(
+            "SELECT coalesce(string_agg(ROW(pgarbor_row.*)::text, ',' ORDER BY ROW(pgarbor_row.*)::text), '') \
+             FROM ONLY {} AS pgarbor_row WHERE {}",
+            t.table.sql, any_of(rows)
+        );
+        let held_values = scalar(target, &read)?;
+        unmoved.push((read, held_values));
+    }
+    // Run `sql`, and undo it unless it succeeds and leaves the waiting rows alone.
+    let run_safely = |target: &mut Session, sql: &str| -> Result<bool> {
+        target.simple_query("SAVEPOINT pgarbor_release")?;
+        let mut safe = attempt(target, sql)?.is_ok();
+        for (read, values) in &unmoved {
+            safe = safe && scalar(target, read)? == *values;
+        }
+        if !safe {
+            target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_release")?;
+        }
+        target.simple_query("RELEASE SAVEPOINT pgarbor_release")?;
+        Ok(safe)
+    };
+    if let Some(together) = replace_together(held) {
+        if run_safely(target, &together)? {
+            held.clear();
+            return Ok(());
+        }
+    }
+    let before = held.len();
+    let mut kept = Vec::new();
+    for delete in std::mem::take(held) {
+        if !run_safely(target, &delete.sql)? {
+            kept.push(delete);
+        }
+    }
+    if kept.len() == before {
+        pending.append(&mut kept);
+    }
+    *held = kept;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{open, scalar, BranchRef, CreateSource, Frozen, SqlState, StatementResult};
+    use pgarbor_types::Datum;
     use crate::database::Database;
     use crate::types::OpenOptions;
+
+    #[test]
+    fn freezing_and_the_target_session_follow_branch_ids_not_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("ids.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        let get = |name: &str| db.inner.engine.branches().get(&BranchRef::name(name)).expect("branch");
+        run("main", "CREATE TABLE t (id int PRIMARY KEY)");
+        db.create_branch("p", "main").expect("branch");
+        db.create_branch("other", "main").expect("branch");
+        run("other", "INSERT INTO t VALUES (2)");
+        let mut frozen = Frozen { db: &db, ids: Vec::new() };
+
+        // Deleted and recreated from another parent after its record was read.
+        db.create_branch("feat", "p").expect("branch");
+        let record = get("feat");
+        db.delete_branch("feat", false).expect("delete");
+        db.create_branch("feat", "other").expect("branch");
+        assert!(frozen.fork_and_head(&record).is_err());
+
+        // Reset onto another branch after its record was read.
+        let record = get("feat");
+        let target = pgarbor_branches::ResetTarget::Branch(BranchRef::name("p"));
+        db.reset_branch("feat", target, true).expect("reset");
+        let error = frozen.fork_and_head(&record).expect_err("reset");
+        assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+
+        // The parent is renamed and another branch takes its name.
+        let parent = get("p").id;
+        db.rename_branch("p", "renamed").expect("rename");
+        db.create_branch("p", "other").expect("branch");
+        let mut session = open(&db, &BranchRef::Id(parent)).expect("open");
+        assert_eq!(scalar(&mut session, "SELECT count(*)::text FROM public.t").expect("count"), "0");
+    }
+
+    #[test]
+    fn temporary_branches_are_cleaned_up_by_id_not_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("temp.pga"), OpenOptions::default()).expect("create");
+        let branches = db.inner.engine.branches();
+        let mut frozen = Frozen { db: &db, ids: Vec::new() };
+        let temporary = frozen.create(CreateSource::Branch(BranchRef::name("main"))).expect("branch");
+        let name = branches.get(&temporary).expect("temporary").name;
+        db.rename_branch(&name, "renamed").expect("rename");
+        db.create_branch(&name, "main").expect("replacement");
+        drop(frozen);
+        assert!(branches.get(&BranchRef::name(&name)).expect("replacement").is_active());
+        assert!(branches.get(&BranchRef::name("renamed")).is_err());
+    }
 
     #[test]
     fn applies_disjoint_changes_and_refuses_rows_changed_on_both_sides() {
@@ -827,5 +1343,84 @@ mod tests {
         run("main", "DELETE FROM p");
         let error = db.apply_branch("feat", true).expect_err("foreign key");
         assert_eq!(error.sqlstate.0, *b"23503");
+    }
+
+    #[test]
+    fn applies_aclitem_values_by_their_role_oids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("acl.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run")
+        };
+        run("main", "CREATE ROLE reader; CREATE TABLE t (id int PRIMARY KEY, a aclitem, l aclitem[])");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO t VALUES (1, 'reader=r/postgres', '{reader=r/postgres,=r/reader}')");
+        assert!(db.apply_branch("feat", false).expect("apply").applied);
+        let mut result = run("main", "SELECT a::text, l::text FROM t");
+        let Some(StatementResult::Rows { rows, .. }) = result.pop().map(|o| o.result) else { panic!("rows") };
+        assert_eq!(rows, vec![vec![Datum::text("reader=r/postgres"), Datum::text("{reader=r/postgres,=r/reader}")]]);
+    }
+
+    #[test]
+    fn applies_inserts_that_refer_to_each_other_across_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("cycle.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE a (id int PRIMARY KEY, b int); \
+            CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a); ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO a VALUES (1, NULL); INSERT INTO b VALUES (1, 1); UPDATE a SET b = 1");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!(report.inserted, 2);
+    }
+
+    #[test]
+    fn inserts_that_depend_on_another_table_do_not_hold_back_the_rest_of_their_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("order.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TABLE a (id int PRIMARY KEY, b int, peer int REFERENCES a); \
+            CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a); ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b");
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO a VALUES (1, NULL, NULL); INSERT INTO b VALUES (1, 1); INSERT INTO a VALUES (2, 1, NULL); \
+            INSERT INTO a VALUES (3, NULL, NULL), (4, NULL, 3); UPDATE a SET peer = 4 WHERE id = 3; \
+            INSERT INTO a VALUES (5, 1, 3)");
+        let report = db.apply_branch("feat", false).expect("apply");
+        assert!(report.applied, "{:?}", report.conflicts);
+        assert_eq!(report.inserted, 6);
+    }
+
+    #[test]
+    fn refuses_rows_whose_types_changed_their_meaning_on_the_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("types.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run("main", "CREATE TYPE e AS ENUM ('a', 'b'); CREATE DOMAIN d AS e[]; CREATE TYPE c AS (x d, y int); \
+            CREATE TABLE plain (id int PRIMARY KEY, v e); CREATE TABLE nested (id int PRIMARY KEY, v c[])");
+        db.create_branch("added", "main").expect("branch");
+        db.create_branch("swapped", "main").expect("branch");
+        for branch in ["added", "swapped"] {
+            run(branch, "INSERT INTO plain VALUES (1, 'a'); INSERT INTO nested VALUES (1, ARRAY[ROW('{a}', 1)::c])");
+        }
+        // A new value leaves the old ones alone.
+        run("main", "ALTER TYPE e ADD VALUE 'z'");
+        let report = db.apply_branch("added", true).expect("dry run");
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+
+        run("main", "ALTER TYPE e RENAME VALUE 'a' TO 't'; ALTER TYPE e RENAME VALUE 'b' TO 'a'; \
+            ALTER TYPE e RENAME VALUE 't' TO 'b'");
+        let report = db.apply_branch("swapped", false).expect("apply");
+        assert!(!report.applied);
+        for table in ["public.plain", "public.nested"] {
+            let expected = format!("type of column v of table {table} changed on the parent");
+            assert!(report.conflicts.iter().any(|c| c.starts_with(&expected)), "{:?}", report.conflicts);
+        }
     }
 }

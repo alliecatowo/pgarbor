@@ -17,6 +17,12 @@ pub(crate) fn table_rows(ex: &mut Executor, e: &XmlExpr, row: &[Datum]) -> Resul
         return Err(PgError::internal("not an XMLTABLE"));
     };
     let null_filter = |message: &str| PgError::new(SqlState(*b"22004"), message.to_string());
+    // The document is evaluated first. A NULL document has no rows, so no XPath or namespace
+    // expression should be evaluated for it.
+    let document = eval(ex, e.args.get(namespaces.len() + 1).ok_or_else(|| PgError::internal("XMLTABLE document missing"))?, row)?;
+    if document.is_null() {
+        return Ok(Vec::new());
+    }
     let mut args = e.args.iter();
     let mut next = || args.next().ok_or_else(|| PgError::internal("XMLTABLE argument missing"));
     let mut uris = Vec::with_capacity(namespaces.len());
@@ -28,10 +34,7 @@ pub(crate) fn table_rows(ex: &mut Executor, e: &XmlExpr, row: &[Datum]) -> Resul
         uris.push((name.clone(), text(&uri)?.to_string()));
     }
     let row_path = eval(ex, next()?, row)?;
-    let document = eval(ex, next()?, row)?;
-    if document.is_null() {
-        return Ok(Vec::new());
-    }
+    next()?;
     if row_path.is_null() {
         return Err(null_filter("row filter expression must not be null"));
     }
@@ -59,9 +62,22 @@ pub(crate) fn table_rows(ex: &mut Executor, e: &XmlExpr, row: &[Datum]) -> Resul
         for ((column, value), default) in columns.iter().zip(values).zip(&defaults) {
             let mut datum = match value {
                 _ if column.ordinality => Datum::Int4(number),
-                Some(value) => pgarbor_types::io::input(&ex.cx.se.io_ctx(), column.ty, &value)?,
+                Some(xml::TableValue::Text(value)) => pgarbor_types::io::input(&ex.cx.se.io_ctx(), column.ty, &value)?,
+                Some(xml::TableValue::Boolean(value)) => {
+                    let numeric = pgarbor_types::registry::type_category(&ex.cx.se.env, column.ty.oid) == b'N';
+                    let text = match (numeric, value) {
+                        (true, true) => "1", (true, false) => "0",
+                        (false, true) => "true", (false, false) => "false",
+                    };
+                    pgarbor_types::io::input(&ex.cx.se.io_ctx(), column.ty, text)?
+                }
                 None => Datum::Null,
             };
+            // PG `domain_in` checks what it reads. A missing value is not read, so only a DEFAULT
+            // (coerced by the binder) or NOT NULL applies to it.
+            if !datum.is_null() {
+                crate::eval_cast::check_domain_input(ex, column.ty, &datum)?;
+            }
             if datum.is_null() {
                 if let Some(default) = default {
                     datum = eval(ex, default, row)?;

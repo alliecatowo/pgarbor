@@ -503,6 +503,44 @@ pub fn key_names(rel: &Relation) -> Vec<String> {
         .collect()
 }
 
+/// A plain function call is already a tightly binding SQL operand. Compound expressions can end in
+/// a function call as well; check that the opening call parenthesis matches the very last token.
+fn is_function_call(sql: &str) -> bool {
+    let Some((name, args)) = sql.split_once('(') else { return false };
+    if !name.starts_with(|c: char| c.is_alphabetic())
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$'))
+    {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut chars = args.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+        } else {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1 == args.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// `pg_get_partition_constraintdef(rel)`: the implicit constraint of a partition, ancestors'
 /// terms first (PG `get_partition_qual_relid`). `None` for non-partitions and empty constraints.
 pub fn constraint_def(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
@@ -671,7 +709,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
             Some(column) => quote_identifier(&column.name)?,
             None => {
                 let sql = &exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?.sql;
-                if sql.ends_with(')') && sql.starts_with(|c: char| c.is_alphabetic()) {
+                if is_function_call(sql) {
                     sql.clone()
                 } else {
                     format!("({sql})")

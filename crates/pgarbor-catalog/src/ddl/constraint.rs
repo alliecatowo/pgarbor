@@ -1040,6 +1040,8 @@ impl<'a> CatalogTxn<'a> {
                 ff_eq_ops: ff_ops,
                 check_triggers: TriggerEnabled::Origin,
                 action_triggers: TriggerEnabled::Origin,
+                partition_check_triggers: Default::default(),
+                partition_action_triggers: Default::default(),
             }),
             check: None,
             parent: 0,

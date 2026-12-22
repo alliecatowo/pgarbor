@@ -14,4 +14,7 @@ Contract change: `SessionInfo::table_at`, `GucAccess::session_overrides`,
   statements, views) the statement fails (0A000) instead of returning other data.
 - Refused: the current branch (22023), a missing table (42P01), a column of a user type that differs
   between the branches, table row types, column definition lists, use outside FROM (0A000).
-- Rows are materialized before the first is returned. Snapshots cannot be read yet.
+- Rows are fetched as the outer plan pulls them (`SessionInfo::table_at` returns `BranchRows`), so a
+  row limit ends the read early. The read's transaction, and its locks on that branch, last until the
+  last row or until the outer plan is dropped, which for an open cursor or portal is when it closes.
+  Snapshots cannot be read yet.

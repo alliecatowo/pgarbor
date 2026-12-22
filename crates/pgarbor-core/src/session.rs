@@ -12,10 +12,10 @@ use crate::sequence::SessionSequences;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // CONTRACT
@@ -27,11 +27,16 @@ pub struct Interrupts {
     cancel: AtomicBool,
     terminate: AtomicBool,
     deadline: Mutex<Option<Instant>>,
+    parent: Mutex<Option<Weak<SessionShared>>>,
 }
 
 impl Interrupts {
     pub fn new() -> Interrupts {
         Interrupts::default()
+    }
+    /// A short-lived internal session also observes its calling statement's interrupts.
+    pub fn set_parent(&self, parent: &Arc<SessionShared>) {
+        *self.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(parent));
     }
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -59,6 +64,25 @@ impl Interrupts {
     /// (and clears the flag, like PG's QueryCancelPending); deadline passed → 57014
     /// `canceling statement due to statement timeout` (disarms it).
     pub fn check(&self) -> Result<()> {
+        let mut parent = self.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+        if parent.is_some() {
+            let mut seen = HashSet::from([self as *const Interrupts]);
+            let mut ancestors = Vec::new();
+            while let Some(shared) = parent {
+                if !seen.insert(&shared.interrupts as *const Interrupts) {
+                    break;
+                }
+                parent = shared.interrupts.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+                ancestors.push(shared);
+            }
+            for ancestor in ancestors.iter().rev() {
+                ancestor.interrupts.check_local()?;
+            }
+        }
+        self.check_local()
+    }
+
+    fn check_local(&self) -> Result<()> {
         if self.terminate.load(Ordering::SeqCst) {
             return Err(error::terminated_by_administrator());
         }
@@ -142,6 +166,8 @@ pub struct SessionShared {
     pub database_oid: Oid,
     pub database_name: String,
     pub user: String,
+    /// `SessionRequest::internal`.
+    pub internal: bool,
     pub application_name: Mutex<String>,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
@@ -229,6 +255,7 @@ impl SessionRegistry {
             database_oid: req.database_oid,
             database_name: req.database_name.clone(),
             user: req.user.clone(),
+            internal: req.internal,
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
             client_port: req.client_port,
@@ -387,6 +414,20 @@ mod tests {
             }
         }
         assert_eq!(reg.all().len(), 2);
+    }
+
+    #[test]
+    fn interrupt_parent_cycles_check_each_session_once() {
+        let reg = SessionRegistry::new();
+        let a = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        a.interrupts.set_parent(&a);
+        assert!(a.interrupts.check().is_ok());
+        a.interrupts.set_parent(&b);
+        b.interrupts.set_parent(&a);
+        b.interrupts.request_cancel();
+        assert_eq!(a.interrupts.check().unwrap_err().sqlstate, SqlState::QUERY_CANCELED);
+        assert!(a.interrupts.check().is_ok());
     }
 
     #[test]

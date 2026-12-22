@@ -125,7 +125,11 @@ impl<'a> CatalogTxn<'a> {
         self.check_partitioned_unique(rel, idx)?;
         let mut valid = true;
         for (child, _) in partition::partitions_of(&snap, table)? {
-            valid &= self.clone_index_to_partition(index, child, false)?;
+            let attached = snap.indexes_of(child).iter().find(|i| i.parent == index).map(|i| i.valid);
+            valid &= match attached {
+                Some(valid) => valid,
+                None => self.clone_index_to_partition(index, child, false)?,
+            };
         }
         if !valid {
             self.mark_index_invalid(index)?;

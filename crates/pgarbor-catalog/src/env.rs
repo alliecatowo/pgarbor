@@ -35,6 +35,12 @@ pub struct CatalogEnv {
     pub(crate) record_shapes: Arc<RecordShapes>,
     /// The table a CREATE TABLE is binding expressions for (`pending`).
     pub(crate) pending: crate::pending::PendingSlot,
+    /// `TypeEnv::reg_as_oid`.
+    pub(crate) reg_as_oid: bool,
+    /// `TypeEnv::reads_role_oids`.
+    pub(crate) reads_role_oids: bool,
+    /// The `reg*` values whose names have been looked up for output, when a caller asks.
+    pub(crate) reg_seen: Option<RegSeen>,
 }
 
 /// What decides how names in SQL text bind: two environments with the same context give the same
@@ -47,6 +53,9 @@ pub struct BindingContext {
     session_user: Oid,
     row_security: bool,
 }
+
+/// The kind and OID of each `reg*` value named while writing values.
+pub type RegSeen = Arc<std::sync::Mutex<Vec<(pgarbor_types::context::RegKind, pgarbor_common::Oid)>>>;
 
 impl CatalogEnv {
     /// The [`BindingContext`] of this environment.
@@ -111,6 +120,9 @@ impl CatalogEnv {
             committed: None,
             branch_catalogs: None,
             record_shapes: Arc::default(),
+            reg_as_oid: false,
+            reads_role_oids: false,
+            reg_seen: None,
         }
     }
 
@@ -170,6 +182,24 @@ impl CatalogEnv {
     /// Same env with the `row_security` setting.
     pub fn with_record_shapes(mut self, shapes: Arc<RecordShapes>) -> CatalogEnv {
         self.record_shapes = shapes;
+        self
+    }
+
+    /// Same env reading (or not) role OIDs in `aclitem` input (`TypeEnv::reads_role_oids`).
+    pub fn with_reads_role_oids(mut self, reads: bool) -> CatalogEnv {
+        self.reads_role_oids = reads;
+        self
+    }
+
+    /// Same env writing `reg*` values as OIDs (`TypeEnv::reg_as_oid`).
+    pub fn with_reg_as_oid(mut self) -> CatalogEnv {
+        self.reg_as_oid = true;
+        self
+    }
+
+    /// Same env noting in `seen` every `reg*` value it is asked to name.
+    pub fn with_reg_seen(mut self, seen: RegSeen) -> CatalogEnv {
+        self.reg_seen = Some(seen);
         self
     }
 

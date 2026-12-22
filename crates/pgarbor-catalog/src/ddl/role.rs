@@ -593,6 +593,7 @@ impl<'a> CatalogTxn<'a> {
             password,
             valid_until: spec.valid_until,
             config: Vec::new(),
+            superuser_config: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::new(ObjClass::Role, oid));
 
@@ -816,10 +817,15 @@ impl<'a> CatalogTxn<'a> {
 
         let matches =
             |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
+        let superuser = is_super(&self.data, cur);
         self.update_role(role, |r| {
+            r.superuser_config.retain(|e| !matches(e.as_str()));
             match value {
                 Some(v) => {
                     let item = format!("{guc}={v}");
+                    if superuser {
+                        r.superuser_config.push(item.clone());
+                    }
                     if let Some(slot) = r.config.iter_mut().find(|e| matches(e.as_str())) {
                         *slot = item;
                     } else {
@@ -835,14 +841,17 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER ROLE {name | ALL} [IN DATABASE db] SET / RESET (PG `AlterRoleSet` + `AlterSetting`).
     /// `role` 0 is ALL, `guc` None is RESET ALL. A role's cluster-wide settings live on the role and
     /// a database's settings for all roles on the database (as ALTER DATABASE SET writes them).
+    /// RESET ALL by anyone but a superuser removes only what `may_reset` allows (PG `GUCArrayReset`).
     pub fn alter_role_setting(
         &mut self,
         role: Oid,
         database: Option<&str>,
         guc: Option<&str>,
         value: Option<&str>,
+        may_reset: impl Fn(&str) -> bool,
     ) -> Result<()> {
         let cur = self.current_user();
+        let superuser = is_super(&self.data, cur);
         if role != 0 {
             let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
             if target.superuser {
@@ -878,8 +887,11 @@ impl<'a> CatalogTxn<'a> {
                 0
             }
         };
-        let apply = |config: &mut Vec<String>| {
-            let Some(guc) = guc else { return config.clear() };
+        // `value` as a parameter: only a superuser's settings are recorded in `superuser_config`.
+        let apply = |config: &mut Vec<String>, value: Option<&str>| {
+            let Some(guc) = guc else {
+                return config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc)));
+            };
             let matches = |entry: &str| entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(guc));
             match value {
                 Some(v) => {
@@ -892,19 +904,22 @@ impl<'a> CatalogTxn<'a> {
                 None => config.retain(|e| !matches(e.as_str())),
             }
         };
+        let authorized = value.filter(|_| superuser);
         if role != 0 && db == 0 {
             if !self.data.roles.contains_key(&role) {
                 let name = attrs(&self.data, role).map(|a| a.name.clone()).unwrap_or_default();
                 return Err(builtin_role_error("alter role", &name));
             }
             return self.update_role(role, |r| {
-                apply(&mut r.config);
+                apply(&mut r.config, value);
+                apply(&mut r.superuser_config, authorized);
                 Ok(())
             });
         }
         if role == 0 && db != 0 {
             return self.update_database(db, |d| {
-                apply(&mut d.config);
+                apply(&mut d.config, value);
+                apply(&mut d.superuser_config, authorized);
                 Ok(())
             });
         }
@@ -917,12 +932,22 @@ impl<'a> CatalogTxn<'a> {
             None if value.is_none() => return Ok(()),
             None => RoleSetting { oid: self.new_oid()?, role, database: db, config: Vec::new() },
         };
-        apply(&mut setting.config);
+        apply(&mut setting.config, value);
         if setting.config.is_empty() {
             self.remove(ObjKind::Ext, setting.oid)
         } else {
             self.put_ext(ExtObject::RoleSetting(setting))
         }
+    }
+
+    /// Check statement-level DROP ROLE authorization before any name lookup.
+    pub(crate) fn check_drop_role_attribute(&self) -> Result<()> {
+        if !has_createrole(&self.data, self.current_user()) {
+            return Err(errors::permission_denied_to("drop role").with_detail(
+                "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.",
+            ));
+        }
+        Ok(())
     }
 
     /// DROP ROLE `role` (already resolved): checks in PG order - not the current/session user
@@ -935,12 +960,8 @@ impl<'a> CatalogTxn<'a> {
     /// drop with `privileges for <object>` detail lines.
     // CONTRACT
     pub fn drop_role(&mut self, role: Oid) -> Result<()> {
+        self.check_drop_role_attribute()?;
         let cur = self.current_user();
-        if !has_createrole(&self.data, cur) {
-            return Err(errors::permission_denied_to("drop role").with_detail(
-                "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.",
-            ));
-        }
         let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
         if role == cur {
             return Err(errors::cannot_drop_current_user());

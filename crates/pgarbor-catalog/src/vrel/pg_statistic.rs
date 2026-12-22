@@ -139,9 +139,13 @@ fn owner_name(snap: &CatalogSnapshot, oid: Oid) -> String {
     snap.indexes().roles.get(&oid).map(|r| r.name.clone()).unwrap_or_else(|| format!("unknown (OID={oid})"))
 }
 
-/// Row-level security hides statistics from everyone but the owner's members.
+/// Match the effective row-security check of table reads, including FORCE and BYPASSRLS.
 fn hidden_by_row_security(ctx: &ScanContext, graph: &RoleGraph, table: &Relation) -> Result<bool> {
-    Ok(table.row_security && !graph.has_privs_of_role(ctx.env.current_user(), table.owner)?)
+    let user = ctx.env.current_user();
+    if !table.row_security || ctx.env.snapshot().role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    Ok(table.force_row_security || !graph.has_privs_of_role(user, table.owner)?)
 }
 
 fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
@@ -288,7 +292,7 @@ fn pg_statistic_ext_data(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result
     Ok(out)
 }
 
-/// The table of `s` when the current user may read every column the object covers.
+/// The table of `s` when the current user has the privileges of its owner.
 fn readable_table<'a>(
     ctx: &ScanContext<'a>,
     graph: &RoleGraph,
@@ -296,10 +300,8 @@ fn readable_table<'a>(
 ) -> Result<Option<&'a Relation>> {
     let env = ctx.env;
     let Some(table) = env.snapshot().relation(s.relation) else { return Ok(None) };
-    for &key in &s.keys {
-        if !can_select_column(env, graph, s.relation, key)? {
-            return Ok(None);
-        }
+    if !graph.has_privs_of_role(env.current_user(), table.owner)? {
+        return Ok(None);
     }
     Ok((!hidden_by_row_security(ctx, graph, table)?).then_some(table))
 }

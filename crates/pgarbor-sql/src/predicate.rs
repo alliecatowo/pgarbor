@@ -3,7 +3,7 @@
 //! proof, never parameter values, so the result holds for every execution of a generic plan.
 
 use crate::ir::{BoolOp, BoundExpr, ExprKind};
-use pgarbor_types::Datum;
+use pgarbor_types::{catalog_data, oids, Datum};
 
 
 /// Strip relabel-only casts (`CastPlan::is_noop`) around an expression.
@@ -81,7 +81,20 @@ fn int_comparison(e: &BoundExpr) -> Option<(&BoundExpr, &str, i64)> {
         ExprKind::Const(Datum::Int8(v)) => Some(*v),
         _ => None,
     };
-    let name = o.op.name.as_str();
+    // A same-named user operator may implement completely different semantics.
+    let builtin = catalog_data::builtin_operator(o.op.op)?;
+    let integer = |oid| matches!(oid, oids::INT2 | oids::INT4 | oids::INT8);
+    if builtin.proc != o.op.proc
+        || builtin.name != o.op.name
+        || builtin.left != l.ty.oid
+        || builtin.right != r.ty.oid
+        || !integer(builtin.left)
+        || !integer(builtin.right)
+        || !matches!(builtin.name, "=" | "<>" | "<" | "<=" | ">" | ">=")
+    {
+        return None;
+    }
+    let name = builtin.name;
     if let Some(c) = constant(r) {
         return Some((strip_relabel(l), name, c));
     }

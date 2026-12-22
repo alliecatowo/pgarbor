@@ -167,7 +167,7 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
         return Ok(Pages::default());
     };
     let types: Vec<TypeId> = rel.columns.iter().map(|c| TypeId::of(c.type_oid)).collect();
-    let rows = match crate::large_object::catalog_rows(&*ex.cx.txn, ex.cx.se.env.snapshot(), oid)? {
+    let rows = match crate::large_object::catalog_rows(&*ex.cx.txn, oid)? {
         Some(rows) => rows,
         None => {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);

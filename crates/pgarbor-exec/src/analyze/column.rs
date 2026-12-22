@@ -514,6 +514,20 @@ mod tests {
     }
 
     #[test]
+    fn wide_arrays_still_contribute_to_element_statistics() {
+        // PostgreSQL 18.6 skips the whole-array scalar MCV but records both elements.
+        let wide = Datum::text("x".repeat(2000));
+        let short = Datum::text("short");
+        let arr = |v: Datum| Datum::array(pgarbor_types::array::Array::from_vec(25, vec![v]));
+        let values = [arr(wide.clone()), arr(short.clone())];
+        let s = column_stats(&env(), &spec(TypeId::of(1009), 100), &values, 2.0).expect("stats");
+        assert!(s.slot(KIND_MCV).is_none());
+        let elems = s.slot(KIND_MCELEM).expect("elements");
+        assert_eq!(elems.values, vec![short, wide]);
+        assert_eq!(elems.numbers, vec![0.5, 0.5, 0.5, 0.5, 0.0]);
+    }
+
+    #[test]
     fn array_elements_are_counted_once_per_array() {
         let arr = |v: &[Option<i32>]| {
             Datum::array(pgarbor_types::array::Array::from_vec(

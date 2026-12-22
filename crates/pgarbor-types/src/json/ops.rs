@@ -1002,6 +1002,23 @@ fn f_jsonb_array_element_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
 }
 
+/// `j[k1][k2]...` read (PG `jsonb_subscript_fetch`): the text keys form one path. A NULL key, a
+/// missing member and a lookup of the wrong kind are all NULL.
+pub fn jsonb_subscript(j: &Jsonb, keys: &[Datum]) -> Result<Datum> {
+    let mut names = Vec::with_capacity(keys.len());
+    for key in keys {
+        match key {
+            Datum::Null => return Ok(Datum::Null),
+            Datum::Text(name) => names.push(&**name),
+            _ => return Err(bad_arg()),
+        }
+    }
+    Ok(match jsonb_path(j, &names) {
+        Some(v) => Datum::Jsonb(v.clone()),
+        None => Datum::Null,
+    })
+}
+
 fn f_jsonb_extract_path(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let j = jsonb_arg(&args[0])?;
     let path = text_elems(array_arg(&args[1])?)?;

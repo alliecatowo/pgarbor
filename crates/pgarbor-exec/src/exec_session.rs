@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_catalog::CatalogEnv;
@@ -196,7 +196,7 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn branches(&self) -> Result<Vec<BranchRow>> {
         self.se.services.branches()
     }
-    fn table_at(&self, read: BranchTable) -> Result<Vec<Datum>> {
+    fn table_at(&self, read: BranchTable) -> Result<BranchRows> {
         self.se.services.table_at(read, self.se.guc.session_overrides())
     }
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {

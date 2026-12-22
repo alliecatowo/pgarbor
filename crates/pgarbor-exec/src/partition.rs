@@ -264,8 +264,6 @@ pub fn route(ex: &mut Executor, td: Rc<TableDesc>, row: Vec<Datum>) -> Result<(R
         row = convert_row(&td, &ctd, &row);
         td = ctd;
     }
-    // A leaf may override the generation expression, so PG computes the stored columns after routing.
-    crate::triggers::recompute_stored(ex.cx, &td, &mut row)?;
     Ok((td, row))
 }
 

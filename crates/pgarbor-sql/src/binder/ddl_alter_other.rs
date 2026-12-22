@@ -266,7 +266,7 @@ pub fn bind_alter_sequence(
         }
         AlterSequenceAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel: oid, new_schema, keyword: AlterRelKeyword::Sequence }))
         }
     }
@@ -341,7 +341,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         }
         AlterDomainAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetDomainSchema { ty, new_schema }))
         }
     }
@@ -364,7 +364,7 @@ pub fn bind_alter_type_set_schema(b: &mut Binder, name: &ObjectName, schema: &Id
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     classify_alter_type(env, ty, &qn.display())?;
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetTypeSchema { ty, new_schema }))
 }
 
@@ -434,7 +434,7 @@ pub fn bind_alter_table_set_schema(
         None => return Err(env.missing_relation(rel_schema, &qn.name)),
     };
     let s = b.ident(schema);
-    let new_schema = env.namespace_oid(&s)?;
+    let new_schema = env.explicit_namespace_oid(&s)?;
     Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword: AlterRelKeyword::Table }))
 }
 
@@ -505,7 +505,7 @@ pub fn bind_alter_view_rename(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(_) => Err(unsupported("ALTER VIEW action")),
@@ -514,7 +514,7 @@ pub fn bind_alter_view_rename(
 
 /// `ExtraStatement::AlterTypeRenameAttribute`: `ALTER TYPE t RENAME ATTRIBUTE a TO b [CASCADE]`. PG
 /// looks `t` up as a relation, so an enum or domain is 42P01; a relation that is not a composite
-/// type is 42809. CASCADE only matters for typed tables, which PGArbor does not have.
+/// type is 42809. Typed tables of the type need CASCADE, and the executor renames their column too.
 pub fn bind_alter_type_rename_attribute(
     b: &mut Binder,
     name: &ObjectName,
@@ -522,7 +522,6 @@ pub fn bind_alter_type_rename_attribute(
     new: &Ident,
     cascade: bool,
 ) -> Result<BoundStatement> {
-    let _ = cascade;
     let env = b.env;
     let qn = bind_name(b, name)?;
     let schema = qn.schema_str();
@@ -537,6 +536,7 @@ pub fn bind_alter_type_rename_attribute(
         Some(_) => return Err(errors::not_a(&qn.name, "composite type")),
         None => return Err(env.missing_relation(schema, &qn.name)),
     };
+    super::ddl_alter::check_typed_tables(b, rel, &qn.name, cascade)?;
     let o = b.ident(old);
     let n = b.ident(new);
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
@@ -626,7 +626,7 @@ pub fn bind_alter_matview(
         }
         AlterMatViewAction::SetSchema(id) => {
             let s = b.ident(id);
-            let new_schema = env.namespace_oid(&s)?;
+            let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
         AlterMatViewAction::OwnerTo(id) => {

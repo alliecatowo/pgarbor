@@ -40,7 +40,7 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::io;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{base_type_and_typmod, contains_domain, is_polymorphic};
-use pgarbor_types::resolve::coerce::{select_common_type, select_common_typmod, verify_common_type};
+use pgarbor_types::resolve::coerce::{select_common_type_at, select_common_typmod, verify_common_type};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use super::context::{Binder, BoundArg};
@@ -202,8 +202,8 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)
-        .map_err(|e| diag::with_position(e, first_mismatch_pos(env, &args, context)))?;
+    let common = select_common_type_at(env, &oids_in, context)
+        .map_err(|(at, e)| diag::with_position(e, args.get(at).and_then(|a| a.pos)))?;
     let typmod = select_common_typmod(&types_in, common)?;
     for arg in &args {
         verify_common_type(env, &[arg.ty().oid], common, context).map_err(|e| diag::with_position(e, arg.pos))?;
@@ -225,19 +225,6 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
         }
     }
     Ok((out, target))
-}
-
-/// Position of the argument at which `select_common_type` gives up: the last one of the shortest
-/// failing prefix (PG scans the list left to right and reports the first argument that cannot match).
-fn first_mismatch_pos(env: &dyn TypeEnv, args: &[BoundArg], context: &str) -> Option<u32> {
-    let mut seen: Vec<Oid> = Vec::with_capacity(args.len());
-    for arg in args {
-        seen.push(arg.ty().oid);
-        if select_common_type(env, &seen, context).is_err() {
-            return arg.pos;
-        }
-    }
-    None
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare

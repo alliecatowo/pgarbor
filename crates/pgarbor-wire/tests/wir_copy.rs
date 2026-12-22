@@ -103,10 +103,12 @@ fn copy_from_stdin_reads_client_data_into_the_table() {
 fn copy_in_a_multi_statement_string_follows_earlier_results() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
-    client.send_raw(&query_frame("select 1; copy (select 2) to stdout; select 3")).expect("send");
-    let messages = read_cycle(&mut client);
-    assert_eq!(tags(&messages), b"TDCHdcCTDCZ".to_vec());
-    assert_eq!(messages[4].1, b"2\n".to_vec());
+    for sql in ["select 1; copy (select 2) to stdout; select 3", "select 1; copy/* comment */ (select 2) to stdout; select 3"] {
+        client.send_raw(&query_frame(sql)).expect("send");
+        let messages = read_cycle(&mut client);
+        assert_eq!(tags(&messages), b"TDCHdcCTDCZ".to_vec());
+        assert_eq!(messages[4].1, b"2\n".to_vec());
+    }
     server.shutdown().expect("shutdown");
 }
 
@@ -362,4 +364,116 @@ fn shutdown_ends_a_copy_that_waits_for_its_client() {
     assert_eq!(tags(&messages), b"E".to_vec());
     assert_eq!(field(&messages[0].1, b'C').as_deref(), Some("57P01"));
     assert_eq!(field(&messages[0].1, b'W').as_deref(), Some("COPY wire_wait, line 1"));
+}
+
+#[test]
+fn rejected_multi_statement_copy_aborts_explicit_transaction() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    client.simple_query("create table t (v int)").expect("create");
+    assert_eq!(client.simple_query("begin; insert into t values (1)").expect("begin").status, b'T');
+    let rejected = client.simple_query("insert into t values (2); copy/* comment */ absent_copy_source to stdout").expect("query");
+    assert_eq!(rejected.error.as_ref().expect("error").sqlstate(), "42P01");
+    assert_eq!(rejected.results.len(), 1);
+    assert_eq!(rejected.status, b'E');
+    let failed = client.simple_query("select 1").expect("query");
+    assert_eq!(failed.error.as_ref().expect("error").sqlstate(), "25P02");
+    client.simple_query("commit").expect("rollback");
+    let rows = client.simple_query("select v from t").expect("select");
+    assert!(rows.results[0].rows.is_empty());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_skips_routed_rows_suppressed_by_leaf_trigger() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table p(a int) partition by range(a);
+        create table leaf partition of p for values from (0) to (10);
+        create function keep() returns trigger language plpgsql as $$
+          begin if new.a = 1 then return null; end if; return new; end $$;
+        create trigger z before insert on leaf for each row execute function keep()").expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+
+    client.send_raw(&query_frame("copy p from stdin")).expect("send");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"1\n2\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    assert_eq!(messages[0].1, b"COPY 1\0".to_vec());
+    let read = client.simple_query("select a from p order by a").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"2"[..]));
+    assert_eq!(read.results[0].rows.len(), 1);
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_ignore_preserves_domain_check_expression_errors() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create domain danger as int check(1/value > 0);
+        create table d(a danger)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy d from stdin (on_error ignore)")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"0\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"EZ".to_vec());
+    assert!(messages[0].1.windows(5).any(|w| w == b"22012"));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_header_match_does_not_apply_force_null() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table h(id text)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy h from stdin (format csv, header match, null 'id', force_null (id))")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"\"id\"\nfoo\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    assert_eq!(messages[0].1, b"COPY 1\0".to_vec());
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_query_rule_requires_original_relation_privileges() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table t(a int); create table base(a int);
+        create rule i as on insert to t do instead insert into base values (new.a) returning a;
+        create role caller; grant insert, select on base to caller; set role caller").expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+    client.send_raw(&query_frame("copy (insert into t values(1) returning a) to stdout")).expect("query");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"EZ".to_vec());
+    assert!(messages[0].1.windows(5).any(|w| w == b"42501"));
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn copy_generates_tableoid_of_storage_partition() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table p(a int, gen oid generated always as (tableoid) stored) partition by range(a);
+        create table p1 partition of p for values from (0) to (10)").expect("create");
+    assert!(created.error.is_none());
+    client.send_raw(&query_frame("copy p(a) from stdin")).expect("query");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"3\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    let read = client.simple_query("select gen=tableoid from p").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"t"[..]));
+    server.shutdown().expect("shutdown");
 }

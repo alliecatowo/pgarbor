@@ -98,6 +98,8 @@ pub enum DropKind {
 pub struct DropTarget {
     pub schema: Option<String>,
     pub name: String,
+    /// Role names only: a special RoleSpec such as CURRENT_USER.
+    pub special_role: bool,
     /// Routines only: `Some(IN-argument types)` or `None` when the argument list was omitted.
     pub args: Option<Vec<Oid>>,
     /// Routines only: the written argument list has no parameter mode at all, so PG's second
@@ -111,7 +113,7 @@ pub struct DropTarget {
 
 impl DropTarget {
     pub fn simple(name: impl Into<String>) -> DropTarget {
-        DropTarget { schema: None, name: name.into(), args: None, all_args_lookup: false, arg_spellings: None }
+        DropTarget { schema: None, name: name.into(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None }
     }
 }
 
@@ -223,6 +225,22 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
 /// Whether a routine named without an argument list can be the target of a DROP of `kind`: DROP FUNCTION
 /// does not see procedures and DROP PROCEDURE sees only procedures; aggregates stay visible to DROP FUNCTION
 /// (which then reports them as aggregates).
+/// Validate a resolved DROP relation's kind before the executor takes a lock.
+pub fn check_drop_relation_kind(snap: &crate::CatalogSnapshot, kind: DropKind, class: ClassRef, name: &str) -> Result<Oid> {
+    let (oid, actual) = match class {
+        ClassRef::Relation(oid) => {
+            let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            (oid, rel.kind)
+        }
+        ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
+        ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
+    };
+    if !accepts_relation(kind, actual) {
+        return Err(errors::wrong_object_type_for_drop(name, relation_word(kind), actual));
+    }
+    Ok(oid)
+}
+
 fn bare_name_kind_matches(kind: DropKind, cand: &FuncCandidate) -> bool {
     match kind {
         DropKind::Function => !matches!(cand.kind, ProcKind::Procedure),
@@ -300,7 +318,7 @@ impl<'a> CatalogTxn<'a> {
     /// the NOTICE `schema "x" does not exist, skipping`. Returns `false` when the target is skipped.
     fn qualifier_exists(&mut self, env: &CatalogEnv, schema: Option<&str>, if_exists: bool) -> Result<bool> {
         match schema {
-            Some(s) if env.lookup_namespace(s).is_none() => {
+            Some(s) if env.explicit_namespace(s).is_none() => {
                 if if_exists {
                     self.notice(errors::schema_does_not_exist_skipping(s));
                     Ok(false)
@@ -337,17 +355,7 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let snap = env.snapshot();
-        let (oid, actual) = match class {
-            ClassRef::Relation(oid) => {
-                let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-                (oid, rel.kind)
-            }
-            ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
-            ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
-        };
-        if !accepts_relation(kind, actual) {
-            return Err(errors::wrong_object_type_for_drop(&t.name, word, actual));
-        }
+        let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
         self.require_owner(&addr)?;
         let (namespace, _, _) =
@@ -516,14 +524,20 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
+        let addr = ObjectAddress::proc(cand.oid);
+        self.require_owner(&addr).map_err(|e| {
+            if cand.oid < FIRST_NORMAL_OID && e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                errors::must_be_owner("function", &qualified)
+            } else {
+                e
+            }
+        })?;
         if cand.oid < FIRST_NORMAL_OID {
             // Built-in routines are pinned: PG's dependency check names the routine (format_procedure) and
             // refuses with 2BP01 before any other drop work.
             let desc = format_signature(env, PG_CATALOG_NAMESPACE, &cand.name, &cand.arg_types, false)?;
             return Err(errors::required_by_system(&format!("function {desc}")));
         }
-        let addr = ObjectAddress::proc(cand.oid);
-        self.require_owner(&addr)?;
         Ok(Some(addr))
     }
 
@@ -551,12 +565,17 @@ impl<'a> CatalogTxn<'a> {
 
     /// DROP ROLE: resolve every name first, then drop each role (`drop_role` checks the rest).
     fn drop_role_names(&mut self, env: &CatalogEnv, targets: &[DropTarget], if_exists: bool) -> Result<()> {
+        self.check_drop_role_attribute()?;
         let mut oids: Vec<Oid> = Vec::with_capacity(targets.len());
         for t in targets {
+            if t.special_role {
+                return Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"));
+            }
             match env.snapshot().role_by_name(&t.name) {
                 Some(role) => {
                     if !oids.contains(&role.oid) {
                         oids.push(role.oid);
+                        self.drop_role(role.oid)?;
                     }
                 }
                 None => {
@@ -567,9 +586,6 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-        }
-        for oid in oids {
-            self.drop_role(oid)?;
         }
         Ok(())
     }
@@ -632,7 +648,7 @@ mod tests {
     #[test]
     fn missing_schema_if_exists_is_notice() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
+        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None };
         let (res, _) = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], true, DropBehavior::Restrict)
         })?;
@@ -644,7 +660,7 @@ mod tests {
     #[test]
     fn missing_schema_without_if_exists_is_3f000() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
+        let target = DropTarget { schema: Some("zz_nos".to_string()), name: "a".to_string(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None };
         let err = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], false, DropBehavior::Restrict)
         })
@@ -661,7 +677,7 @@ mod tests {
             DropKind::MaterializedView, DropKind::ForeignTable];
         for kind in kinds {
             let (mut kv, env) = testing::bootstrapped()?;
-            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), args: None, all_args_lookup: false, arg_spellings: None };
+            let missing_schema = DropTarget { schema: Some("zz_nos".into()), name: "absent".into(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None };
             let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema.clone()], false, DropBehavior::Restrict))
                 .err().expect("missing schema must fail");
             assert_eq!(err.sqlstate.code(), "3F000");
@@ -670,7 +686,7 @@ mod tests {
             let (res, _) = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_schema], true, DropBehavior::Restrict))?;
             assert_eq!(res.outcome.notices[0].message, "schema \"zz_nos\" does not exist, skipping");
 
-            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), args: None, all_args_lookup: false, arg_spellings: None };
+            let missing_object = DropTarget { schema: Some("public".into()), name: "absent".into(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None };
             let err = testing::run(&mut kv, &env, |t| t.drop_by_names(kind, &[missing_object.clone()], false, DropBehavior::Restrict))
                 .err().expect("missing relation must fail");
             assert_eq!(err.sqlstate.code(), if kind == DropKind::Index { "42704" } else { "42P01" });
@@ -738,7 +754,7 @@ mod tests {
     #[test]
     fn routine_with_args_if_exists_notice_uses_internal_names() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: None, name: "nosuch".to_string(), args: Some(vec![oids::INT4]), all_args_lookup: false, arg_spellings: None };
+        let target = DropTarget { schema: None, name: "nosuch".to_string(), special_role: false, args: Some(vec![oids::INT4]), all_args_lookup: false, arg_spellings: None };
         let (res, _) = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Function, &[target], true, DropBehavior::Restrict)
         })?;
@@ -763,7 +779,7 @@ mod tests {
     #[test]
     fn system_relation_is_permission_denied() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let target = DropTarget { schema: Some("pg_catalog".to_string()), name: "pg_class".to_string(), args: None, all_args_lookup: false, arg_spellings: None };
+        let target = DropTarget { schema: Some("pg_catalog".to_string()), name: "pg_class".to_string(), special_role: false, args: None, all_args_lookup: false, arg_spellings: None };
         let err = testing::run(&mut kv, &env, |t| {
             t.drop_by_names(DropKind::Table, &[target], false, DropBehavior::Restrict)
         })

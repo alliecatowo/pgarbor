@@ -199,7 +199,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 impl ModifyTableOp {
     /// The events whose statement triggers this command fires, in BEFORE order (AFTER is reversed),
     /// with the columns each UPDATE assigns.
-    fn statement_events(&self, ex: &Executor, oid: pgarbor_common::Oid) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
+    fn statement_events(&self) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
         Ok(match self.op {
             ModifyOp::Insert => {
                 let mut events = vec![(TriggerEvent::Insert, Vec::new())];
@@ -210,7 +210,7 @@ impl ModifyTableOp {
                 events
             }
             ModifyOp::Update => {
-                let updated = self.update.as_ref().map(|u| dml_update::trigger_columns(ex.cx, oid, u)).unwrap_or_default();
+                let updated = self.update.as_ref().map(dml_update::trigger_columns).unwrap_or_default();
                 vec![(TriggerEvent::Update, updated)]
             }
             ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
@@ -226,7 +226,7 @@ impl ModifyTableOp {
                         MergePlanActionKind::Delete => has_delete = true,
                         MergePlanActionKind::Update(u) => {
                             has_update = true;
-                            for attnum in dml_update::trigger_columns(ex.cx, oid, u) {
+                            for attnum in dml_update::trigger_columns(u) {
                                 if !updated.contains(&attnum) {
                                     updated.push(attnum);
                                 }
@@ -260,7 +260,7 @@ impl ModifyTableOp {
         }
         let td = table_desc(&*ex.cx, oid)?;
 
-        let events = self.statement_events(ex, oid)?;
+        let events = self.statement_events()?;
         for (event, updated) in &events {
             crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }

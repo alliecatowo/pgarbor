@@ -91,7 +91,7 @@ pub(super) fn bind(
             container_column(b, &col, base, target_rt, pos)?
         }
     };
-    let value = insert_target::compose(container, &entry.path, value);
+    let value = insert_target::compose(b, container, &entry.path, value)?;
     match previous.and_then(|at| out.get_mut(at)) {
         Some(assignment) => assignment.value = value,
         None => {

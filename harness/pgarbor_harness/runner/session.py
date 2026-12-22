@@ -11,7 +11,7 @@ psycopg must be imported lazily *inside* functions (``from psycopg import pq``) 
 the harness imports with the stdlib + PyYAML only. API used (psycopg >= 3.2, ``psycopg.pq``;
 verify names against the installed package's ``psycopg/pq/abc.py`` after ``uv sync``):
 
-  PGconn.connect(conninfo: bytes) -> PGconn;   .status (pq.ConnStatus.OK / BAD)
+  PGconn.connect_start(conninfo: bytes) -> PGconn; .connect_poll() (pq.PollingStatus); .status
   .error_message (bytes) ; .socket (fd) ; .nonblocking = 1 ; .finish()
   .send_query(bytes) ; .send_query_params(cmd, values, param_types=, param_formats=,
       result_format=) ; .send_prepare(name, cmd, param_types=) ;
@@ -55,7 +55,7 @@ until the step's final result, in arrival order, into ``StepOutput.notices``. No
 arrive while no step is active (e.g. async NOTIFY, or after a step finished) are buffered and
 attached to the NEXT step of that session.
 
-Timeouts: every wait uses ``select.select([socket], [], [], remaining)`` + consume_input();
+Timeouts: every wait polls the socket for at most ``remaining`` seconds + consume_input();
 no blocking libpq call is ever made without a deadline. On deadline: send cancel, wait up to
 2 s for the cancelled result, then ``finish()`` the connection and mark
 ``timed_out=True``; the session object reconnects lazily on next use.
@@ -65,7 +65,7 @@ results collected so far are kept.
 
 from __future__ import annotations
 
-import select
+import selectors
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
@@ -267,6 +267,19 @@ def _sql_bytes(sql: str) -> bytes:
     return sql.encode("utf-8")
 
 
+# select() rejects descriptors >= FD_SETSIZE (1024); poll() has no such limit and, unlike
+# epoll/kqueue, needs no descriptor of its own.
+_Selector = getattr(selectors, "PollSelector", selectors.DefaultSelector)
+
+
+def _poll_socket(fd: int, events: int, timeout: float) -> int:
+    """Wait up to ``timeout`` seconds for ``fd``; return the ready event mask (0 = none)."""
+    with _Selector() as selector:
+        selector.register(fd, events)
+        ready = selector.select(timeout)
+    return ready[0][1] if ready else 0
+
+
 class Session:
     """One libpq connection = one case session. Not thread-safe (one owner thread).
 
@@ -294,17 +307,34 @@ class Session:
 
     # -- connection ---------------------------------------------------------------------------
     def connect(self) -> None:
-        """PGconn.connect(endpoint.conninfo().encode()); status BAD -> raise
-        ConnectionError(error_message). Install notice_handler; set nonblocking."""
+        """PQconnectStart + PQconnectPoll on endpoint.conninfo(), bounded by ``step_timeout_s``;
+        a failed or late connection raises ConnectionError. Install notice_handler; set
+        nonblocking."""
         from psycopg import pq  # lazy: harness imports with stdlib + PyYAML only
 
         self.close()
         info = self.endpoint.conninfo()
         if "client_encoding" not in info:
             info += " client_encoding=UTF8"
-        conn = pq.PGconn.connect(info.encode("utf-8"))
-        if int(conn.status) != 0:
-            msg = (_dec(conn.error_message) or "connection failed").strip()
+        deadline = time.monotonic() + self.step_timeout_s
+        conn = pq.PGconn.connect_start(info.encode("utf-8"))
+        state = pq.PollingStatus.WRITING  # what libpq asks of a connection just started
+        late = False
+        try:
+            while conn.status != pq.ConnStatus.BAD and state in (pq.PollingStatus.READING,
+                                                               pq.PollingStatus.WRITING):
+                events = (selectors.EVENT_READ if state == pq.PollingStatus.READING
+                          else selectors.EVENT_WRITE)
+                if not _poll_socket(conn.socket, events, max(0.0, deadline - time.monotonic())):
+                    late = True
+                    break
+                state = conn.connect_poll()
+        except BaseException:
+            conn.finish()
+            raise
+        if late or state != pq.PollingStatus.OK:
+            msg = ("connection timed out" if late
+                   else (_dec(conn.error_message) or "connection failed").strip())
             try:
                 conn.finish()
             except Exception:
@@ -366,16 +396,17 @@ class Session:
 
     # -- low-level driving --------------------------------------------------------------------
     def _wait(self, deadline: float, write: bool = False) -> bool:
-        """select() on the socket until ``deadline``; consume input when readable. Returns
+        """Wait on the socket until ``deadline``; consume input when readable. Returns
         False when the deadline has passed without the socket becoming ready."""
         conn = self._conn
         remaining = deadline - time.monotonic()
         fd = conn.socket
-        r, w, _ = select.select([fd], [fd] if write else [], [], max(0.0, remaining))
-        if r:
+        events = selectors.EVENT_READ | (selectors.EVENT_WRITE if write else 0)
+        ready = _poll_socket(fd, events, max(0.0, remaining))
+        if ready & selectors.EVENT_READ:
             conn.consume_input()
             return True
-        if w:
+        if ready:
             return True
         return remaining > 0
 

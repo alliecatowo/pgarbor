@@ -12,8 +12,8 @@ use super::*;
 use pgarbor_catalog::model::StoredCast;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
-    BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, PseudoRelation,
-    TargetEntry, TargetTable,
+    BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
+    TargetStep, TargetTable, WrittenTarget,
 };
 
 /// The outermost level of a routine body: parameters only.
@@ -68,13 +68,8 @@ pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
 ) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>)> {
-    let mut d = DepCollector { out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), fields: Vec::new(), outer_table: None, views: Vec::new() };
+    let mut d = DepCollector { env, views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), outer_table: None };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
-    for (type_oid, field) in std::mem::take(&mut d.fields) {
-        if let Some(dep) = crate::binder::expr_misc::field_dependency(env, type_oid, field) {
-            d.add(dep);
-        }
-    }
     let mut casts = Vec::new();
     for plan in &d.casts {
         record_casts(env, plan, &mut casts);
@@ -135,7 +130,7 @@ impl<'e> Printer<'e> {
         let saved_level = self.level;
         let scope = ScopeNamer {
             outer,
-            names: make_names(range_table.iter().map(|e| entry_alias(self.env, e)), enclosing),
+            names: make_names(range_table, |e| entry_alias(self.env, e), enclosing),
             cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
             qualify: true,
             transparent: false,
@@ -187,30 +182,34 @@ impl<'e> Printer<'e> {
         self.buf.push_str("INSERT INTO ");
         self.dml_target(&ins.range_table, 1, scope, true)?;
         self.buf.push(' ');
-        if !ins.columns.is_empty() {
+        if let Some(written) = &ins.written {
+            self.push_written_targets(&ins.target, &written.targets, scope)?;
+            self.buf.push(' ');
+        } else if !ins.columns.is_empty() {
             self.push_target_columns(&ins.target, &ins.columns)?;
             self.buf.push(' ');
         }
         self.push_overriding(ins.overriding);
         match &ins.source {
             InsertSource::DefaultValues => self.buf.push_str("DEFAULT VALUES"),
-            InsertSource::Values(rows) => match rows.as_slice() {
+            InsertSource::Values(folded) => match ins.written.as_ref().map_or(folded, |w| &w.rows).as_slice() {
                 [row] => {
                     self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
                     self.expr_list(row, scope)?;
                     self.buf.push(')');
                 }
-                _ => {
-                    let values = BoundValues { rows: rows.clone(), types: ins.columns.iter().map(|_| TypeId::UNKNOWN).collect() };
+                rows => {
+                    let width = rows.first().map_or(0, Vec::len);
+                    let values = BoundValues { rows: rows.to_vec(), types: vec![TypeId::UNKNOWN; width] };
                     self.values_rows(&values, scope)?;
                 }
             },
-            InsertSource::Query(q) => self.query_def(uncoerced_source(q), Some(scope), enc, true, None, false)?,
+            InsertSource::Query(q) => self.query_def(uncoerced_source(q, ins.source_coercion), Some(scope), enc, true, None, false)?,
         }
         if let Some(oc) = &ins.on_conflict {
             self.on_conflict(&ins.target, oc, scope)?;
         }
-        self.returning(&ins.range_table, &ins.returning, scope)
+        self.returning(&ins.range_table, [ins.old_rt, ins.new_rt], &ins.returning, scope)
     }
 
     fn update_def(&mut self, u: &BoundUpdate, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -220,7 +219,7 @@ impl<'e> Printer<'e> {
         self.assignments(&u.target, &u.assignments, scope)?;
         self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
         self.where_clause(u.where_.as_ref(), scope)?;
-        self.returning(&u.range_table, &u.returning, scope)
+        self.returning(&u.range_table, [u.old_rt, u.new_rt], &u.returning, scope)
     }
 
     fn delete_def(&mut self, d: &BoundDelete, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -228,7 +227,7 @@ impl<'e> Printer<'e> {
         self.dml_target(&d.range_table, d.target_rt, scope, false)?;
         self.dml_from(" USING ", &d.range_table, &d.using, scope, enc)?;
         self.where_clause(d.where_.as_ref(), scope)?;
-        self.returning(&d.range_table, &d.returning, scope)
+        self.returning(&d.range_table, [d.old_rt, d.new_rt], &d.returning, scope)
     }
 
     fn merge_def(&mut self, m: &BoundMerge, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
@@ -281,7 +280,7 @@ impl<'e> Printer<'e> {
                 }
             }
         }
-        self.returning(&m.range_table, &m.returning, scope)
+        self.returning(&m.range_table, [m.old_rt, m.new_rt], &m.returning, scope)
     }
 
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
@@ -290,6 +289,42 @@ impl<'e> Printer<'e> {
             .map(|a| Ok(current_column(self.env, target.oid, *a, &target_column(target, *a)?)))
             .collect::<Result<Vec<String>>>()?;
         self.push_col_list(&names)
+    }
+
+    /// PG `processIndirection`: each column name followed by its field and subscript selectors.
+    fn push_written_targets(&mut self, target: &TargetTable, entries: &[WrittenTarget], scope: &ScopeNamer<'_>) -> Result<()> {
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut name = quote_identifier(&target_column(target, entry.attnum)?)?;
+            for step in &entry.path {
+                match step {
+                    TargetStep::Field(field) => {
+                        name.push('.');
+                        name.push_str(&quote_identifier(field)?);
+                    }
+                    TargetStep::Subscript { items, is_slice } => {
+                        for item in items {
+                            name.push('[');
+                            if let Some(lower) = &item.lower {
+                                name.push_str(&self.expr(scope, lower)?);
+                            }
+                            if *is_slice {
+                                name.push(':');
+                                if let Some(upper) = &item.upper {
+                                    name.push_str(&self.expr(scope, upper)?);
+                                }
+                            }
+                            name.push(']');
+                        }
+                    }
+                }
+            }
+            names.push(name);
+        }
+        self.buf.push('(');
+        self.buf.push_str(&names.join(", "));
+        self.buf.push(')');
+        Ok(())
     }
 
     fn push_overriding(&mut self, overriding: Option<Overriding>) {
@@ -333,22 +368,32 @@ impl<'e> Printer<'e> {
         self.from_clause(prefix, &sel, scope, enc)
     }
 
-    fn returning(&mut self, range_table: &[RangeEntry], list: &[TargetEntry], scope: &ScopeNamer<'_>) -> Result<()> {
+    fn returning(
+        &mut self,
+        range_table: &[RangeEntry],
+        [old_rt, new_rt]: [u32; 2],
+        list: &[TargetEntry],
+        scope: &ScopeNamer<'_>,
+    ) -> Result<()> {
         if list.is_empty() {
             return Ok(());
         }
         self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
-        // `get_returning_clause`: row aliases other than the default `old` / `new` are declared.
-        let mut options = Vec::new();
-        for (which, keyword, default) in [(PseudoRelation::Old, "OLD", "old"), (PseudoRelation::New, "NEW", "new")] {
-            for (entry, name) in range_table.iter().zip(&scope.names) {
-                if matches!(&entry.kind, RangeKind::Relation { pseudo: Some(p), .. } if *p == which) && entry.alias != default {
-                    options.push(format!("{keyword} AS {}", quote_identifier(name)?));
-                }
+        // `get_returning_clause`: declare the row versions that go by other than their default names.
+        let mut declared = false;
+        for (rt, keyword, default) in [(old_rt, "OLD", "old"), (new_rt, "NEW", "new")] {
+            let Some(refname) = (rt as usize).checked_sub(1).and_then(|i| scope.names.get(i)) else { continue };
+            if refname == default {
+                continue;
             }
+            self.buf.push_str(if declared { ", " } else { " WITH (" });
+            self.buf.push_str(keyword);
+            self.buf.push_str(" AS");
+            self.push_alias(refname)?;
+            declared = true;
         }
-        if !options.is_empty() {
-            self.buf.push_str(&format!(" WITH ({})", options.join(", ")));
+        if declared {
+            self.buf.push(')');
         }
         let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
         self.target_list(&sel, scope, None, false)
@@ -394,7 +439,7 @@ impl<'e> Printer<'e> {
         self.buf.push_str(" ON CONFLICT");
         match &oc.arbiter.spec {
             ArbiterSpec::Any => {}
-            ArbiterSpec::Constraint(name) => {
+            ArbiterSpec::Constraint { name, .. } => {
                 let q = quote_identifier(name)?;
                 self.buf.push_str(&format!(" ON CONSTRAINT {q}"));
             }
@@ -429,10 +474,10 @@ impl<'e> Printer<'e> {
 
 /// The query of `INSERT ... query` as written: without the projection that the binder puts around it to
 /// convert its columns (`binder::insert::coercing_projection`).
-fn uncoerced_source(q: &BoundQuery) -> &BoundQuery {
-    if let QueryBody::Select(sel) = &q.body {
-        if let [RangeEntry { kind: RangeKind::Subquery { query }, alias, .. }] = sel.range_table.as_slice() {
-            if alias == crate::ir::COERCED_SOURCE_ALIAS {
+fn uncoerced_source(q: &BoundQuery, source_coercion: bool) -> &BoundQuery {
+    if source_coercion {
+        if let QueryBody::Select(sel) = &q.body {
+            if let [RangeEntry { kind: RangeKind::Subquery { query }, .. }] = sel.range_table.as_slice() {
                 return query;
             }
         }
@@ -503,20 +548,18 @@ fn collect_dml<'q>(
                         collect_expr(e, stack, d)?;
                     }
                 }
-                InsertSource::Query(q) => collect_query(uncoerced_source(q), stack, d)?,
+                InsertSource::Query(q) => collect_query(q, stack, d)?,
                 InsertSource::DefaultValues => {}
             }
             if let Some(oc) = &i.on_conflict {
                 match &oc.arbiter.spec {
-                    ArbiterSpec::Any | ArbiterSpec::Constraint(_) => {}
+                    ArbiterSpec::Any => {},
+                    ArbiterSpec::Constraint { oid, .. } => d.add(ObjAddr::new(ObjClass::Constraint, *oid)),
                     ArbiterSpec::Inferred { elements, predicate } => {
                         for e in elements.iter().chain(predicate) {
                             collect_expr(e, stack, d)?;
                         }
                     }
-                }
-                if let (ArbiterSpec::Constraint(_), [index]) = (&oc.arbiter.spec, oc.arbiter.indexes.as_slice()) {
-                    d.add(ObjAddr::new(ObjClass::Relation, *index));
                 }
                 if let ConflictAction::DoUpdate { assignments, where_ } = &oc.action {
                     collect_assignments(&i.target, assignments, stack, d)?;

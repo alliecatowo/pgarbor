@@ -4,39 +4,40 @@
 use std::sync::Arc;
 
 use pgarbor_catalog::branch_read::{relation_shape, resolve_on_branch, BranchCatalogs};
-use pgarbor_catalog::session::BranchTable;
+use pgarbor_catalog::session::{BranchRows, BranchTable};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
 use crate::database::Database;
 use crate::session::Session;
-use crate::types::{SessionOptions, StatementResult};
+use crate::types::SessionOptions;
 
 #[derive(Debug)]
 struct Catalogs {
     db: Database,
     search_path: SearchPath,
     user: Oid,
+    database: Oid,
 }
 
 impl BranchCatalogs for Catalogs {
-    fn env(&self, branch: &str) -> Result<CatalogEnv> {
-        CatalogEnv::new(crate::bootstrap::read_catalog(&self.db, branch)?.1, &self.search_path, self.user)
+    fn env(&self, branch: &str) -> Result<(BranchId, CatalogEnv)> {
+        let (id, snapshot) = crate::bootstrap::read_catalog_in(&self.db, branch, self.database)?;
+        let env = CatalogEnv::new(snapshot, &self.search_path, self.user)?;
+        Ok((id, env.with_session(self.user, self.database)))
     }
 }
-
-/// Rows fetched between checks for a cancel request.
-const BATCH: usize = 1000;
 
 pub(crate) fn read(
     db: &Database,
     settings: Vec<(String, String)>,
     current: &str,
-    check_interrupts: &dyn Fn() -> Result<()>,
+    caller: &Arc<pgarbor_core::SessionShared>,
     request: BranchTable,
-) -> Result<Vec<Datum>> {
+) -> Result<BranchRows> {
+    caller.interrupts.check()?;
     let branch = request.branch;
     // A second session on this branch could wait forever on locks this one holds.
     if branch == current {
@@ -46,29 +47,95 @@ pub(crate) fn read(
         )
         .with_hint("Query the table directly."));
     }
-    // A role of the same name created separately is a different role.
-    let theirs = crate::bootstrap::read_catalog(db, branch)?.1.role_by_name(request.role_name).map(|r| r.oid);
-    if theirs != Some(request.role) {
-        return Err(PgError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            format!("role \"{}\" does not exist on branch \"{branch}\"", request.role_name),
-        ));
-    }
+    // The attachment validates the expected role OID against the catalog used to connect.
     let mut startup_gucs = settings;
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
-    let opts = SessionOptions { user: request.role_name.to_string(), startup_gucs, ..SessionOptions::default() };
-    let mut reader = crate::bootstrap::connect_internal(db, branch, opts)?;
-    rows(&mut reader, check_interrupts, request)
+    startup_gucs.push(("role".to_string(), "none".to_string()));
+    let opts = SessionOptions { user: request.session_role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
+    let mut reader = crate::bootstrap::connect_internal(db, &pgarbor_branches::BranchRef::name(branch), opts, request.session_role)?;
+    reader.handle.shared().interrupts.set_parent(caller);
+    // The caller waits for the reader from here on, which a lock cycle may run through.
+    let serving = Serving::new(db, reader.handle.shared().id, caller.id);
+    declare(&mut reader, request)?;
+    Ok(Box::new(Rows { reader: Some(reader), _serving: serving, caller: Arc::clone(caller) }))
 }
 
-fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request: BranchTable) -> Result<Vec<Datum>> {
+/// Keeps the reader and its caller one process to deadlock detection while this lives.
+struct Serving {
+    db: Database,
+    reader: pgarbor_core::SessionId,
+}
+
+impl Serving {
+    fn new(db: &Database, reader: pgarbor_core::SessionId, caller: pgarbor_core::SessionId) -> Self {
+        db.inner.engine.locks().serve(reader, caller);
+        Serving { db: db.clone(), reader }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.db.inner.engine.locks().end_serving(self.reader);
+    }
+}
+
+/// The rows of an open read. The reader session, with its snapshot and locks, lasts until the last
+/// row is fetched or this is dropped.
+struct Rows {
+    reader: Option<Session>,
+    _serving: Serving,
+    caller: Arc<pgarbor_core::SessionShared>,
+}
+
+impl Rows {
+    /// Run the reader as far as its next row and no further (PG's demand-driven executor): an error,
+    /// a delay or any other effect of a later row waits until that row is asked for.
+    fn pull(&mut self) -> Result<Option<Vec<Datum>>> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(None) };
+        self.caller.interrupts.check()?;
+        let (rows, done) = reader.portal_rows("", 1)?;
+        if done {
+            self.reader = None;
+        }
+        Ok(rows.into_iter().next())
+    }
+}
+
+impl Iterator for Rows {
+    type Item = Result<Datum>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.pull() {
+            Ok(row) => row.map(|row| Ok(Datum::Record(row))),
+            Err(error) => {
+                self.reader = None;
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+/// Open the reader's unnamed portal on the table, in a transaction of its own.
+fn declare(reader: &mut Session, request: BranchTable) -> Result<()> {
     reader.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
     // Takes the transaction's snapshot, so the column check and the rows see one state.
     reader.simple_query("SELECT 1")?;
     let env = reader.env.clone().ok_or_else(|| PgError::internal("no catalog on the branch reader"))?;
+    for (role, name) in [(request.session_role, request.session_role_name), (request.role, request.role_name)] {
+        if env.snapshot().role_by_name(name).is_none_or(|r| r.oid != role) {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("role \"{name}\" does not exist on branch \"{}\"", request.branch)));
+        }
+    }
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    if request.role == request.session_role {
+        reader.simple_query("SET LOCAL ROLE NONE")?;
+    } else {
+        reader.simple_query(&format!("SET LOCAL ROLE {}", quote(request.role_name)))?;
+    }
+    let env = reader.env.clone().ok_or_else(|| PgError::internal("no catalog on the branch reader"))?;
     // Types were compared at planning; the column list below covers any change since.
     let rel = resolve_on_branch(&env, &env, request.branch, request.table)?;
-    if relation_shape(&rel) != request.shape {
+    if relation_shape(reader.handle.shared().branch, &rel) != request.shape {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("columns of \"{}\" on branch \"{}\" changed after the statement was planned", request.table, request.branch),
@@ -79,30 +146,14 @@ fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request
         .namespace(rel.namespace)
         .map(|n| n.name.clone())
         .ok_or_else(|| PgError::internal("namespace of the relation not found"))?;
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let columns: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| quote(&c.name)).collect();
-    reader.simple_query(&format!(
-        "DECLARE pgarbor_table_at NO SCROLL CURSOR FOR SELECT {} FROM {}.{}",
-        columns.join(", "),
-        quote(&schema),
-        quote(&rel.name)
-    ))?;
-    let fetch = format!("FETCH {BATCH} FROM pgarbor_table_at");
-    let mut out = Vec::new();
-    loop {
-        check_interrupts()?;
-        let Some(StatementResult::Rows { rows, .. }) = reader.simple_query(&fetch)?.pop().map(|o| o.result) else {
-            return Err(PgError::internal("FETCH returned no rows result"));
-        };
-        let last = rows.len() < BATCH;
-        out.extend(rows.into_iter().map(Datum::Record));
-        if last {
-            return Ok(out);
-        }
-    }
+    let select = format!("SELECT {} FROM {}.{}", columns.join(", "), quote(&schema), quote(&rel.name));
+    // A portal runs its plan as rows are asked for; a SQL cursor would collect them all first.
+    reader.parse("", &select, &[])?;
+    reader.bind("", "", &[], &[], &[])
 }
 
 /// The handle an environment carries.
-pub(crate) fn catalogs(db: &Database, search_path: &SearchPath, user: Oid) -> Arc<dyn BranchCatalogs> {
-    Arc::new(Catalogs { db: db.clone(), search_path: search_path.clone(), user })
+pub(crate) fn catalogs(db: &Database, search_path: &SearchPath, user: Oid, database: Oid) -> Arc<dyn BranchCatalogs> {
+    Arc::new(Catalogs { db: db.clone(), search_path: search_path.clone(), user, database })
 }

@@ -245,13 +245,14 @@ impl GucTable {
     }
 
     /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
-    /// these as superuser with WARNING elevel (`ProcessGUCArray`): the setter was privilege-checked
-    /// when it stored the entry, so a superuser-only parameter is accepted here, and an entry that
+    /// these as superuser with WARNING elevel (`ProcessGUCArray`). For PGArbor this requires
+    /// persisted proof of a superuser setter (legacy entries are treated as unprivileged). An entry that
     /// cannot be applied is skipped. Returns the WARNING notice for a skipped entry.
-    pub fn apply_stored(&self, name: &str, value: &str, source: GucSource) -> Option<PgError> {
+    pub fn apply_stored(&self, name: &str, value: &str, source: GucSource, authorized: bool) -> Option<PgError> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
-        apply_startup_as(inner, name, value, source, true).err().map(|e| e.with_severity(Severity::Warning))
+        let superuser = inner.superuser || authorized;
+        apply_startup_as(inner, name, value, source, superuser).err().map(|e| e.with_severity(Severity::Warning))
     }
 
     /// Current value in SHOW form; unknown -> 42704.
@@ -578,7 +579,10 @@ impl pgarbor_exec::GucAccess for GucTable {
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
             check_custom_name(name)?;
-            return Ok(format!("{name}={}", values.join(", ")));
+            let [value] = values else {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("SET {name} takes only one argument")));
+            };
+            return Ok(format!("{name}={value}"));
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
@@ -586,16 +590,6 @@ impl pgarbor_exec::GucAccess for GucTable {
         let text = guc_value::join_set_values(def, values)?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(format!("{}={text}", def.name))
-    }
-
-    fn check_reset(&self, name: &str) -> Result<()> {
-        let guard = self.inner.borrow();
-        let inner: &GucInner = &guard;
-        if is_placeholder_name(name) {
-            return check_custom_name(name);
-        }
-        let idx = lookup(inner, name)?;
-        check_settable(inner, inner.slots[idx].def, false)
     }
 
     fn define_placeholder(&self, name: &str) -> Result<()> {
@@ -612,7 +606,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
-            return check_custom_name(name);
+            return check_stored_placeholder(inner, name);
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
@@ -621,11 +615,30 @@ impl pgarbor_exec::GucAccess for GucTable {
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())
     }
+
+    fn check_reset(&self, name: &str) -> Result<()> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            return check_stored_placeholder(inner, name);
+        }
+        check_settable(inner, inner.slots[lookup(inner, name)?].def, false)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Lookup and validation helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Storing or removing a custom parameter with `ALTER ... SET`/`RESET`: any session may set one, but
+/// only a superuser may store it (PG `validate_option_array_item`).
+fn check_stored_placeholder(inner: &GucInner, name: &str) -> Result<()> {
+    check_custom_name(name)?;
+    if inner.superuser {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
+}
 
 /// A custom (placeholder) parameter name: contains a dot and is not a built-in.
 fn is_placeholder_name(name: &str) -> bool {
@@ -1572,14 +1585,32 @@ mod tests {
     #[test]
     fn stored_superuser_setting_applies_to_non_superuser() {
         let table = GucTable::new(false);
-        assert!(table.apply_stored("log_statement", "all", GucSource::User).is_none());
+        assert!(table.apply_stored("log_statement", "all", GucSource::User, true).is_none());
+        assert_eq!(table.show("log_statement").expect("known"), "all");
+    }
+
+    #[test]
+    fn legacy_stored_superuser_setting_is_skipped_with_warning() {
+        let table = GucTable::new(false);
+        let w = table.apply_stored("log_statement", "all", GucSource::User, false).expect("warning");
+        assert_eq!(w.sqlstate.code(), "42501");
+        assert_eq!(w.severity, Severity::Warning);
+        assert_eq!(table.show("log_statement").expect("known"), "none");
+        assert!(table.apply_stored("work_mem", "8MB", GucSource::User, false).is_none());
+        assert_eq!(table.show("work_mem").expect("known"), "8MB");
+    }
+
+    #[test]
+    fn legacy_stored_setting_applies_to_superuser_login() {
+        let table = GucTable::new(true);
+        assert!(table.apply_stored("log_statement", "all", GucSource::User, false).is_none());
         assert_eq!(table.show("log_statement").expect("known"), "all");
     }
 
     #[test]
     fn stored_unappliable_setting_is_skipped_with_warning() {
         let table = GucTable::new(false);
-        let w = table.apply_stored("no_such_param", "1", GucSource::Database).expect("warning");
+        let w = table.apply_stored("no_such_param", "1", GucSource::Database, false).expect("warning");
         assert_eq!(w.sqlstate.code(), "42704");
         assert_eq!(w.severity, Severity::Warning);
         assert_eq!(table.show("is_superuser").expect("known"), "off");

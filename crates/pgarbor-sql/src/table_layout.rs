@@ -220,7 +220,12 @@ fn is_operator(t: Option<&Token>) -> bool {
 
 /// `( name [= value], ... )` at `open` as `name=value` texts.
 fn definition_list(c: &Cur, open: usize) -> Result<Vec<String>> {
-    let close = c.after_group(open) - 1;
+    let after = c.after_group(open);
+    let close = after.saturating_sub(1);
+    // gram.y `definition` needs at least one element.
+    if !matches!(c.tok(close), Some(Token::RParen)) || close == open + 1 {
+        return Err(c.syntax_error(close));
+    }
     let mut out = Vec::new();
     let mut k = open + 1;
     while k < close {
@@ -305,7 +310,7 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
     let mut k = start + 1;
     if typed && k < end {
         e.type_pos = Some(c.pos(k));
-        k += 1;
+        k = c.name(k).map_or(k + 1, |(_, after)| after);
     }
     let mut named = false;
     while k < end {
@@ -318,12 +323,18 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
         let prev = prev.as_deref();
         let begins = match word.as_deref() {
             Some("STORAGE") if typed && e.clauses.is_empty() && !named && k + 1 < end => {
+                if e.storage.is_some() {
+                    return Err(c.syntax_error(k));
+                }
                 e.storage = Some(option_word(c, k + 1)?);
                 c.drop_range(k, k + 2);
                 k += 2;
                 continue;
             }
             Some("COMPRESSION") if typed && e.clauses.is_empty() && !named && k + 1 < end => {
+                if e.compression.is_some() {
+                    return Err(c.syntax_error(k));
+                }
                 e.compression = Some(option_word(c, k + 1)?);
                 c.drop_range(k, k + 2);
                 k += 2;
@@ -370,6 +381,11 @@ fn option_word(c: &Cur, k: usize) -> Result<String> {
 
 /// `LIKE name [INCLUDING|EXCLUDING option]...` at `start`.
 fn like_clause(c: &Cur, start: usize, end: usize, columns_before: usize) -> Result<LikeClause> {
+    if let Some(Token::Word(w)) = c.tok(start + 1) {
+        if w.quote_style.is_none() && crate::strict_check::NON_COLID_KEYWORDS.contains(&w.value.to_ascii_lowercase().as_str()) {
+            return Err(c.syntax_error(start + 1));
+        }
+    }
     let (source, mut k) = c.name(start + 1).ok_or_else(|| c.syntax_error(start + 1))?;
     let mut options = LikeOptions::default();
     while k < end {
@@ -532,9 +548,6 @@ fn element_list(
             }
             let like = like_clause(c, k, end, columns)?;
             layout.likes.push(like);
-            if has_comma && matches!(c.tok(end + 1), Some(Token::RParen)) {
-                return Err(c.syntax_error(end + 1));
-            }
             c.drop_range(k, end + usize::from(has_comma));
         } else {
             kept += 1;
@@ -556,6 +569,10 @@ fn element_list(
             };
             layout.elements.push(element);
             open_comma = has_comma.then_some(end);
+        }
+        // The grammar has no trailing comma; check before the cleanup below could remove it.
+        if has_comma && matches!(c.tok(end + 1), Some(Token::RParen)) {
+            return Err(c.syntax_error(end + 1));
         }
         k = end + usize::from(has_comma);
     }

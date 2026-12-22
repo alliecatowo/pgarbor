@@ -134,7 +134,11 @@ fn a_served_file_reports_the_same_next_steps() {
     assert_eq!((exit, &error["hint"]), (Some(5), &serde_json::json!("did you mean \"main\"?")), "{error}");
     assert_eq!(error["sqlstate"], "42704");
 
+    // The serving process answers `branch diff` itself.
     let (exit, error) = failed(&["--json", "branch", "diff", "main", "--db", &db]);
+    assert_eq!((exit, &error["sqlstate"]), (Some(1), &serde_json::json!("55000")), "{error}");
+
+    let (exit, error) = failed(&["--json", "branch", "compare", "main", "main", "--db", &db]);
     assert_eq!(exit, Some(4), "{error}");
     assert_eq!(error["hint"], "stop the process that has the file open, then run this command again");
 }

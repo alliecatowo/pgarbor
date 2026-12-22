@@ -1490,7 +1490,7 @@ fn language_name(cx: &mut Cx<'_>) -> Result<Ident> {
 
 /// PG `DropOwnedStmt`: `DROP OWNED BY role_list opt_drop_behavior`.
 /// PG `AlterDefaultPrivilegesStmt` (gram.y): `ALTER DEFAULT PRIVILEGES [DefACLOption ...] DefACLAction`.
-/// `DefACLOption` is `FOR {ROLE|USER} role_list` or `IN SCHEMA name_list` (repeatable). `DefACLAction`
+/// `DefACLOption` is `FOR {ROLE|USER} role_list` or `IN SCHEMA name_list` (each at most once). `DefACLAction`
 /// is `GRANT privileges ON target TO grantees [WITH GRANT OPTION]` or `REVOKE [GRANT OPTION FOR]
 /// privileges ON target FROM grantees [CASCADE|RESTRICT]`; `privileges` is `ALL [PRIVILEGES]` or a
 /// name list with optional column lists; `target` is `TABLES | FUNCTIONS | ROUTINES | SEQUENCES |
@@ -1506,9 +1506,15 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             if !(cx.word("ROLE") || cx.word("USER")) {
                 return Err(cx.fail_here());
             }
+            if !for_roles.is_empty() {
+                return Err(conflicting(cx, &cx.peek()));
+            }
             for_roles.extend(cx.comma_list(role_spec)?);
         } else if cx.word("IN") {
             cx.expect_word("SCHEMA")?;
+            if !schemas.is_empty() {
+                return Err(conflicting(cx, &cx.peek()));
+            }
             schemas.extend(cx.comma_list(|c| c.ident())?);
         } else {
             break;
@@ -1567,7 +1573,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     let mut cascade = false;
     if is_grant {
         cx.expect_word("TO")?;
-        grantees = cx.comma_list(role_spec)?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
         if cx.word("WITH") {
             cx.expect_word("GRANT")?;
             cx.expect_word("OPTION")?;
@@ -1575,7 +1581,7 @@ fn parse_alter_default_privileges(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         }
     } else {
         cx.expect_word("FROM")?;
-        grantees = cx.comma_list(role_spec)?;
+        grantees = cx.comma_list(|cx| { cx.word("GROUP"); role_spec(cx) })?;
         cascade = parse_drop_behavior(cx);
     }
     cx.finish()?;
@@ -3636,6 +3642,20 @@ mod tests {
 
     #[test]
     fn alter_default_privileges_parses_every_clause() {
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP readers",
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP readers",
+        ] {
+            assert!(matches!(ok(sql), ExtraStatement::AlterDefaultPrivileges(ref s)
+                if s.grantees == vec![ident("readers")]));
+        }
+        for sql in [
+            "ALTER DEFAULT PRIVILEGES FOR ROLE a FOR USER b GRANT SELECT ON TABLES TO r",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA a IN SCHEMA b GRANT SELECT ON TABLES TO r",
+        ] {
+            assert_eq!(err(sql).message, "conflicting or redundant options");
+        }
+
         assert!(matches!(
             ok("ALTER DEFAULT PRIVILEGES FOR ROLE a, b IN SCHEMA s GRANT ALL ON TABLES TO r WITH GRANT OPTION"),
             ExtraStatement::AlterDefaultPrivileges(ref s)
