@@ -294,40 +294,6 @@ impl<'a> CatalogTxn<'a> {
         }) {
             return Err(PgError::unimplemented("SQL-14", "ATTACH PARTITION to a table with foreign keys"));
         }
-        // Every inheritable CHECK and NOT NULL constraint of the parent must exist on the child.
-        let mut merged: Vec<Oid> = Vec::new();
-        let mut parent_cons: Vec<Constraint> = self
-            .data()
-            .constraints
-            .values()
-            .filter(|c| c.table == parent && !c.no_inherit)
-            .filter(|c| matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull))
-            .cloned()
-            .collect();
-        parent_cons.sort_by(|a, b| a.name.cmp(&b.name));
-        for p in parent_cons {
-            let found = if p.kind == ConstraintKind::Check {
-                let Some(c) = self.data().constraints.values().find(|c| c.table == child && c.name == p.name) else {
-                    return Err(mismatch(format!("child table is missing constraint \"{}\"", p.name)));
-                };
-                if c.kind != ConstraintKind::Check || c.check.as_ref().map(|e| &e.sql) != p.check.as_ref().map(|e| &e.sql) {
-                    return Err(mismatch(format!(
-                        "child table \"{}\" has different definition for check constraint \"{}\"",
-                        crel.name, p.name
-                    )));
-                }
-                Some(c.oid)
-            } else {
-                let name = p.columns.first().and_then(|a| prel.column(*a)).map(|c| c.name.as_str()).unwrap_or_default();
-                let attnum = crel.column_by_name(name).map(|c| c.attnum);
-                self.data()
-                    .constraints
-                    .values()
-                    .find(|c| c.table == child && c.kind == ConstraintKind::NotNull && c.columns.first().copied() == attnum)
-                    .map(|c| c.oid)
-            };
-            merged.extend(found);
-        }
         if let Some(t) = snap.triggers_of(child).find(|t| t.row && (t.old_table.is_some() || t.new_table.is_some())) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -337,25 +303,17 @@ impl<'a> CatalogTxn<'a> {
         }
         self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
         let text = of.bound.to_sql(&partition::key_types(&prel));
+        // PG `CreateInheritance`: the child's columns and constraints must match the parent's.
+        self.merge_into_existing(&crel, &prel, true)?;
         self.update_relation(child, |r| {
             for c in r.columns.iter_mut().filter(|c| !c.dropped) {
-                c.is_local = false;
-                c.inh_count = 1;
                 if let Some(p) = prel.column_by_name(&c.name) {
                     c.identity = p.identity;
                 }
             }
-            r.inherits = vec![parent];
             r.partition_of = Some((parent, text.clone()));
             Ok(())
         })?;
-        for con in merged {
-            self.update_constraint(con, |c| {
-                c.is_local = false;
-                c.inh_count = 1;
-                Ok(())
-            })?;
-        }
         self.clone_parent_indexes(parent, child, false)?;
         self.clone_row_triggers_to_partition(parent, child)?;
         self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false });
