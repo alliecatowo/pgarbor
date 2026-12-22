@@ -375,8 +375,9 @@ fn num_nonnulls_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(nonnulls as i32))
 }
 
-/// `pg_column_size(any)`: fixed-length types report their `typlen` (PostgreSQL `datumGetSize`);
-/// everything else is the byte length of the row-tuple encoding of the value (documented divergence).
+/// `pg_column_size(any)`: fixed-length types report their `typlen` (PostgreSQL `datumGetSize`),
+/// text and bytea their varlena size; everything else is the byte length of the row-tuple encoding of
+/// the value (documented divergence).
 fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let value = arg(args, 0)?;
     // Geometric values report PostgreSQL's documented sizes.
@@ -385,6 +386,17 @@ fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     }
     if let Some(len) = ctx.env.type_info(ctx.arg_type(0).oid).map(|t| t.len).filter(|len| *len > 0) {
         return Ok(Datum::Int4(i32::from(len)));
+    }
+    // Varlena values (text, bytea) report their on-disk size: a 1-byte header when the whole datum
+    // fits in 127 bytes, otherwise a 4-byte header.
+    let varlena = |data_len: usize| {
+        let header = if data_len + 1 <= 127 { 1 } else { 4 };
+        Ok(Datum::Int4((data_len + header) as i32))
+    };
+    match value {
+        Datum::Text(text) => return varlena(text.len()),
+        Datum::Bytea(bytes) => return varlena(bytes.len()),
+        _ => {}
     }
     let mut buf = Vec::new();
     tuple::encode_value(value, &mut buf)?;
