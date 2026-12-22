@@ -76,13 +76,7 @@ fn name_value(d: Option<&Datum>) -> Result<String> {
 
 /// PG's error for a statement that writes, run by a read-only SPI call.
 fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
-    let command = match statement {
-        BoundStatement::Insert(_) => "INSERT",
-        BoundStatement::Update(_) => "UPDATE",
-        BoundStatement::Delete(_) => "DELETE",
-        BoundStatement::Merge(_) => "MERGE",
-        _ => return PgError::unimplemented(LEASE, "utility statements in XML mapping queries"),
-    };
+    let command = statement.tag();
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
         .with_context_line(format!("SQL statement \"{sql}\""))
 }
