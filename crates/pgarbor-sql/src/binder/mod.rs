@@ -63,6 +63,7 @@ pub mod rule_rewrite;
 pub mod rule_walk;
 pub mod plhook;
 pub mod scope;
+pub mod returning;
 pub mod select;
 pub mod setop;
 pub mod stored;

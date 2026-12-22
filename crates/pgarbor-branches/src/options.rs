@@ -109,6 +109,9 @@ pub enum ResetTarget {
     /// The current head of this branch's parent (error 55000 `branch "<x>" has no parent` when
     /// `parent` is None or the parent is deleted).
     Parent,
+    /// The state this branch started from (its retained fork point, amendment pgarbor-branches-05):
+    /// only this branch's own changes are undone. Error 55000 when there is none to go back to.
+    ForkPoint,
 }
 
 // CONTRACT

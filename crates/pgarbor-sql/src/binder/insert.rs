@@ -40,7 +40,7 @@
 //!    For a query source the check applies to the column list (columns named in the list that are
 //!    GENERATED ALWAYS identity or generated: same 428C9 error unless overriding).
 //! 5. `ON CONFLICT`: `on_conflict::bind_on_conflict` (needs the target and column list).
-//! 6. `RETURNING`: `update_delete::bind_returning` (columns of the target, plus `excluded` is NOT visible).
+//! 6. `RETURNING`: `returning::bind_returning` (columns of the target, plus `excluded` is NOT visible).
 //! 7. Pop the scope; result `BoundStatement::Insert(Box<BoundInsert { target, range_table, ctes,
 //!    columns, source, overriding, on_conflict, returning }>)`. `WITH` on the INSERT (`ins.source`'s
 //!    own `with`, or the statement-level WITH in sqlparser's `Query` wrapping): `cte::bind_with` with
@@ -57,8 +57,8 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::select::{self, QueryCtx};
 use super::setop;
 use super::target_table::{self, DmlKind};
-use super::update_delete;
 use super::insert_target::{self, InsertCol};
+use super::returning::bind_returning;
 use super::values::{self, InsertTargetCol};
 use crate::diag;
 use crate::ir::{
@@ -224,7 +224,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         }
     }
 
-    let returning = update_delete::bind_returning(b, ins.returning.as_deref())?;
+    let returning = bind_returning(b, ins.returning.as_deref(), target_rt)?;
 
     Ok(BoundInsert {
         target,
@@ -234,7 +234,9 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         source,
         overriding,
         on_conflict,
-        returning,
+        returning: returning.items,
+        old_rt: returning.old_rt,
+        new_rt: returning.new_rt,
     })
 }
 

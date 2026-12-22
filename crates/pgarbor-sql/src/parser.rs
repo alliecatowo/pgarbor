@@ -269,9 +269,10 @@ fn stage_statement(
         strict_check::check(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
+        let toks = crate::parser_returning::mark_returning_options(toks, src)?;
         let toks = strip_like_options(toks);
         let toks = strip_drop_index_concurrently(toks)?;
-        let toks = comment_dollar_text(toks);
+        let toks = utility_dollar_text(toks);
         let toks = pct_type_refs(toks);
         let toks = strip_legacy_operator_options(toks);
         let toks = function_cost_attrs(toks);
@@ -1155,24 +1156,30 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     Some(out)
 }
 
-/// `COMMENT ON .. IS $$text$$`: gram.y `comment_text` is any `Sconst`, dollar-quoted included, but
-/// sqlparser 0.63 reads the text with `parse_literal_string`, which rejects `DollarQuotedString`. The
-/// dollar-quoted token right after `IS` becomes a plain string token with the same value.
-fn comment_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// Utility statements whose string constants sqlparser 0.63 reads with `parse_literal_string`, which
+/// rejects `$$text$$`. gram.y takes any `Sconst` there, dollar-quoted included, so the token becomes a
+/// plain string token with the same value: the text of `COMMENT ON .. IS`, every constant of
+/// `CREATE TYPE` / `ALTER TYPE` (enum labels, as node-pg-migrate writes them) and of `SET`.
+/// Statements with function bodies are left alone.
+fn utility_dollar_text(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COMMENT") {
-        return toks;
-    }
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token)).unwrap_or_default();
+    let (comment, every) = match (word(0).as_str(), word(1).as_str()) {
+        ("COMMENT", _) => (true, false),
+        ("SET", _) | ("CREATE" | "ALTER", "TYPE") => (false, true),
+        _ => return toks,
+    };
+    let is_follows: Vec<bool> = (0..sig.len()).map(|k| k > 0 && word(k - 1) == "IS").collect();
     let mut toks = toks;
-    for k in 1..sig.len() {
-        if bare_word(&toks[sig[k - 1]].token).as_deref() != Some("IS") {
+    for (k, &i) in sig.iter().enumerate() {
+        if !(every || comment && is_follows[k]) {
             continue;
         }
-        let value = match &toks[sig[k]].token {
+        let value = match &toks[i].token {
             Token::DollarQuotedString(d) => d.value.clone(),
             _ => continue,
         };
-        toks[sig[k]].token = Token::SingleQuotedString(value);
+        toks[i].token = Token::SingleQuotedString(value);
     }
     toks
 }
@@ -4883,35 +4890,6 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
     Ok(())
 }
 
-/// `RETURNING WITH (OLD [AS] a, NEW [AS] b)` (gram.y `returning_with_clause`) is PostgreSQL 18 grammar that
-/// sqlparser 0.63 does not read; the binder has no OLD/NEW row versions yet (lease SQL-28), so it fails here
-/// with that 0A000 at the `WITH` instead of a syntax error.
-fn reject_returning_with_alias(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
-    let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
-    for i in 0..toks.len() {
-        if !word(i, "RETURNING") {
-            continue;
-        }
-        let Some(with) = next_significant(toks, i + 1) else { continue };
-        if !word(with, "WITH") {
-            continue;
-        }
-        let Some(open) = next_significant(toks, with + 1) else { continue };
-        if !matches!(toks[open].token, Token::LParen) {
-            continue;
-        }
-        let Some(first) = next_significant(toks, open + 1) else { continue };
-        if word(first, "OLD") || word(first, "NEW") {
-            let err = PgError::unimplemented("SQL-01", "RETURNING WITH (OLD AS ..., NEW AS ...)");
-            return Err(match src.char_pos(toks[with].span.start) {
-                Some(pos) => err.with_position(pos),
-                None => err,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// `expr IS [NOT] DOCUMENT` and `XMLPARSE ( DOCUMENT|CONTENT expr [PRESERVE|STRIP WHITESPACE] )` (gram.y
 /// `a_expr IS DOCUMENT_P`, `XMLPARSE '(' document_or_content a_expr xml_whitespace_option ')'`). sqlparser has
 /// neither form, and the xml type has no implementation yet (TYP-42), so both are 0A000 at the keyword instead of
@@ -5559,7 +5537,6 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
-    reject_returning_with_alias(&toks, src)?;
     reject_using_alias(&toks, src)?;
     reject_xml_syntax(&toks, src)?;
     reject_cte_search_cycle(&toks, src)?;
@@ -6324,9 +6301,10 @@ mod tests {
 
 
     #[test]
-    fn returning_with_old_new_alias_is_leased_unimplemented() {
-        let r = parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a");
-        assert!(matches!(r, Err(ref e) if e.is_unimplemented()));
+    fn returning_with_old_new_alias_parses() {
+        assert!(parse("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a").is_ok());
+        let r = parse("DELETE FROM t RETURNING WITH (OLD o) o.a");
+        assert!(matches!(r, Err(ref e) if e.message == "syntax error at or near \"o\""));
     }
 
 
