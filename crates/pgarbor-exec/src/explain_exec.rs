@@ -100,7 +100,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         let pctx = PlanContext {
             env: &cx.se.env,
             param_types: cx.se.param_types.clone(),
-            param_values: if cx.se.params.is_empty() { None } else { Some(cx.se.params.clone()) },
+            param_values: if cx.se.params.is_empty() || cx.stmt.generic_plan { None } else { Some(cx.se.params.clone()) },
             options: PlanOptions { for_explain: true, verbose: opts.verbose, ..planner.clone() },
             table_rows: Default::default(),
             notices: Default::default()
