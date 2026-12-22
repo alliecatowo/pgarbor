@@ -241,8 +241,8 @@ pub struct SessionEnv<'a> {
     pub statement_ts: i64,
     /// `transaction_timestamp()` / `now()`.
     pub txn_ts: i64,
-    /// Session PRNG state (xorshift64*; non-zero), shared across statements so `setseed` persists.
-    pub rng: &'a Cell<u64>,
+    /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
+    pub rng: &'a Cell<u128>,
     /// Notices raised during execution, in order.
     pub notices: RefCell<Vec<PgError>>,
     pub options: ExecOptions,
@@ -255,7 +255,7 @@ impl<'a> SessionEnv<'a> {
         io: IoConfig,
         guc: &'a dyn GucAccess,
         services: &'a dyn EngineServices,
-        rng: &'a Cell<u64>,
+        rng: &'a Cell<u128>,
         statement_ts: i64,
         txn_ts: i64,
     ) -> SessionEnv<'a> {
@@ -300,11 +300,17 @@ impl<'a> SessionEnv<'a> {
 
     /// `setseed` / `SET seed`: restart the PRNG from `seed` (in [-1, 1]).
     pub fn reseed(&self, seed: f64) {
-        self.rng.set((((seed + 1.0) * 1e15) as u64) | 1);
+        self.rng.set(pgarbor_types::prng::seeded_from_f64(seed));
     }
 
-    /// Next uniform f64 in [0,1) from the session PRNG (xorshift64*).
+    /// Next uniform f64 in [0,1) from the session PRNG.
     pub fn next_random(&self) -> f64 {
+        if let Some(seed) = self.guc.take_seed() {
+            self.reseed(seed);
+        }
+        pgarbor_types::prng::next_f64(self.rng)
+    pub fn next_random(&self) -> f64 {
+<<<<<<< HEAD
         if let Some(seed) = self.guc.take_seed() {
             self.reseed(seed);
         }
@@ -318,6 +324,20 @@ impl<'a> SessionEnv<'a> {
         self.rng.set(x);
         let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
         (r >> 11) as f64 / (1u64 << 53) as f64
+||||||| faa3f183
+        let mut x = self.rng.get();
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng.set(x);
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (r >> 11) as f64 / (1u64 << 53) as f64
+=======
+        pgarbor_types::prng::next_f64(self.rng)
+>>>>>>> lane/w2b-005
     }
 
     /// Wall clock as timestamptz µs since 2000-01-01 UTC (`clock_timestamp()`).

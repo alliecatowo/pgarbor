@@ -313,7 +313,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         let d = BoundCreateDatabase {
@@ -338,7 +338,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         match exec_create_schema(&mut cx, "s1", 10, false, &[]) {
@@ -352,7 +352,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // Oid 2200 is the `public` schema of a bootstrapped catalog; 10 is the bootstrap superuser.

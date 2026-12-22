@@ -47,6 +47,7 @@ pub mod oids;
 pub mod physical;
 pub mod range;
 pub mod pg_lsn;
+pub mod prng;
 pub mod record;
 pub mod registry;
 pub mod resolve;

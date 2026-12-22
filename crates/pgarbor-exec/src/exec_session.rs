@@ -71,6 +71,12 @@ impl SessionContext for ExecSessionContext<'_, '_> {
     fn random_f64(&self) -> f64 {
         self.se.next_random()
     }
+    fn random_through(&self, max: u64) -> u64 {
+        if let Some(seed) = self.se.guc.take_seed() {
+            self.se.reseed(seed);
+        }
+        pgarbor_types::prng::next_through(self.se.rng, max)
+    }
     fn set_seed(&self, seed: f64) {
         // An earlier `SET seed` must not override this call later.
         self.se.guc.take_seed();
@@ -243,7 +249,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let cx = ExecSessionContext::new(&se, &txn);
@@ -257,7 +263,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let cx = ExecSessionContext::new(&se, &txn);
@@ -275,7 +281,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = OneGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let info = ExecSessionInfo::new(&se, &txn);
@@ -292,7 +298,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let txn = MemTxn::new();
         let info = ExecSessionInfo::new(&se, &txn);
