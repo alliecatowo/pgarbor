@@ -314,6 +314,14 @@ fn compare_to_subquery(
     if lefts.len() != width {
         return Err(diag::subquery_column_count(lefts.len() < width, pos));
     }
+    // A multi-column test is evaluated as AND over per-column operators (`=` only). Ordering and
+    // `<>` need PG's row semantics (lexicographic / OR of column tests), which are not modelled yet.
+    if is_row && width > 1 && op_name != "=" {
+        return Err(diag::with_position(
+            PgError::unimplemented("SQL-12", "row comparison other than = against a multi-column ANY/ALL subquery"),
+            pos,
+        ));
+    }
     let mut test_args: Vec<BoundExpr> = Vec::with_capacity(width);
     let mut ops: Vec<OpRef> = Vec::with_capacity(width);
     let mut right_casts: Vec<(usize, TypeId)> = Vec::new();
