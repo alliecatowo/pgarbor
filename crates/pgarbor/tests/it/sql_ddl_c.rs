@@ -74,3 +74,26 @@ fn an_unordered_index_checks_options_and_operator_class_before_sort_order() {
     );
     fails("CREATE TABLE t(a int)", "CREATE INDEX ON t USING brin (a ASC)", "0A000", "access method \"brin\" does not support ASC/DESC options");
 }
+
+#[test]
+fn type_names_and_replaced_view_columns_read_as_in_postgresql() {
+    fails(
+        "CREATE TABLE t(a int PRIMARY KEY)",
+        "CREATE TABLE u(b char(3) REFERENCES t)",
+        "42804",
+        "foreign key constraint \"u_b_fkey\" cannot be implemented",
+    );
+    fails(
+        "CREATE TABLE t(a char(3))",
+        "CREATE INDEX ON t USING gist (a)",
+        "42704",
+        "data type character has no default operator class for access method \"gist\"",
+    );
+    fails("CREATE VIEW v AS SELECT 1 a", "CREATE OR REPLACE VIEW v AS SELECT 1 a, 2 a", "42701", "column \"a\" of relation \"v\" already exists");
+    fails(
+        "CREATE VIEW v AS SELECT 1 a, 2 b",
+        "CREATE OR REPLACE VIEW v AS SELECT 1 b, 2 b",
+        "42P16",
+        "cannot change name of view column \"a\" to \"b\"",
+    );
+}

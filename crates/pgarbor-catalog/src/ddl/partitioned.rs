@@ -69,7 +69,7 @@ impl<'a> CatalogTxn<'a> {
             let (am, am_name) =
                 if key.strategy == b'h' { (IndexMethod::Hash, "hash") } else { (IndexMethod::Btree, "btree") };
             if item.opclass.is_none() && crate::index_am::default_opclass(&env, ty.oid, am).is_none() {
-                let t = format_type(&env, ty.oid, -1)?;
+                let t = pgarbor_types::names::display_name(&env, ty.oid);
                 return Err(PgError::new(
                     SqlState::UNDEFINED_OBJECT,
                     format!("data type {t} has no default operator class for access method \"{am_name}\""),

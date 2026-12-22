@@ -482,7 +482,7 @@ fn check_expression_type(env: &CatalogEnv, ty: TypeId) -> Result<()> {
     Err(unsupported(format!(
         "expression cannot be used in multivariate statistics because its type {} has no default btree operator \
          class",
-        format_type(env, ty.oid, -1)?
+        pgarbor_types::names::display_name(env, ty.oid)
     )))
 }
 
@@ -495,7 +495,7 @@ fn checked_column(env: &CatalogEnv, col: &Column) -> Result<i16> {
         return Err(unsupported(format!(
             "column \"{}\" cannot be used in statistics because its type {} has no default btree operator class",
             col.name,
-            format_type(env, col.type_id.oid, -1)?
+            pgarbor_types::names::display_name(env, col.type_id.oid)
         )));
     }
     Ok(col.attnum)

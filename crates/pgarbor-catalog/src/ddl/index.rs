@@ -463,7 +463,7 @@ fn relkind_plural(kind: RelKind) -> &'static str {
 
 /// `format_type_be`-style name (no typmod) for error messages.
 fn type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
-    format_type(env, oid, -1)
+    Ok(pgarbor_types::names::display_name(env, oid))
 }
 
 /// Type OID of a system column by name (PG `SystemAttributeDefinition`).

@@ -1072,8 +1072,8 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
             let (Some(pf), Some(ff)) = (pf, ff) else {
-                let fk_type = names::format_type(&env, fkc.type_id.oid, -1)?;
-                let pk_type = names::format_type(&env, pkc.type_id.oid, -1)?;
+                let fk_type = pgarbor_types::names::display_name(&env, fkc.type_id.oid);
+                let pk_type = pgarbor_types::names::display_name(&env, pkc.type_id.oid);
                 let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
                 let pk_name = if p.ref_columns.is_empty() { pkc.name.as_str() } else { p.ref_columns[i].as_str() };
                 return Err(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type));

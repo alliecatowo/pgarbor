@@ -825,8 +825,8 @@ impl<'a> CatalogTxn<'a> {
                 let ft = type_of(c.table, *fa).ok_or_else(|| errors::cache_lookup_failed("column", c.table))?;
                 let pt = type_of(fk.ref_table, *pa).ok_or_else(|| errors::cache_lookup_failed("column", fk.ref_table))?;
                 if !fk_types_compatible(&env, ft, pt) {
-                    let fts = pgarbor_types::names::format_type(&env, ft, -1)?;
-                    let pts = pgarbor_types::names::format_type(&env, pt, -1)?;
+                    let fts = pgarbor_types::names::display_name(&env, ft);
+                    let pts = pgarbor_types::names::display_name(&env, pt);
                     return Err(errors::fk_cannot_be_implemented(
                         &c.name,
                         &col_name_of(c.table, *fa),
@@ -874,7 +874,7 @@ impl<'a> CatalogTxn<'a> {
                     match index_am::default_opclass_of(&env, new_type.oid, ix.am_oid()) {
                         Some(o) => o,
                         None => {
-                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            let tn = pgarbor_types::names::display_name(&env, new_type.oid);
                             let am = env.access_method_display_name(ix.am_oid()).unwrap_or_default();
                             return Err(errors::no_default_opclass(&tn, &am));
                         }
@@ -883,7 +883,7 @@ impl<'a> CatalogTxn<'a> {
                     // A class that was named stays, if it takes the new type.
                     if let Some(class) = env.opclass_info(key.opclass) {
                         if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
-                            let tn = pgarbor_types::names::format_type(&env, new_type.oid, -1)?;
+                            let tn = pgarbor_types::names::display_name(&env, new_type.oid);
                             return Err(PgError::new(
                                 SqlState::DATATYPE_MISMATCH,
                                 format!("operator class \"{}\" does not accept data type {tn}", class.name),
