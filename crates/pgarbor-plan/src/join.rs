@@ -959,6 +959,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
         }
         NodeKind::CteScan(n) => map_opt(&mut n.filter, f)?,
         NodeKind::WorkTableScan(n) => map_opt(&mut n.filter, f)?,
+        NodeKind::TransitionScan(n) => map_opt(&mut n.filter, f)?,
         NodeKind::Filter(n) => map_in_place(&mut n.predicate, f)?,
         NodeKind::Project(n) => map_list(&mut n.exprs, f)?,
         NodeKind::ProjectSet(n) => map_list(&mut n.exprs, f)?,

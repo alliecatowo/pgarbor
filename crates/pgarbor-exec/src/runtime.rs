@@ -202,9 +202,6 @@ pub struct Runtime {
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
     pub modified_rows: std::collections::HashSet<(pgarbor_common::Oid, u64)>,
-    /// Targets whose BEFORE STATEMENT triggers have fired: a CTE and the main plan writing the same
-    /// table fire them once (PG `before_stmt_triggers_fired`).
-    pub(crate) before_statement_fired: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
 }
 
 /// The handle operators and the evaluator receive: runtime state plus the execution context.
@@ -343,6 +340,8 @@ pub struct PlanStream {
     pub(crate) view: Option<pgarbor_core::overlay::ReadView>,
     /// Row events caused so far; they fire when the plan has run to its end (`crate::after`).
     after: Vec<crate::after::AfterEvent>,
+    /// What the plan changed so far, for the triggers' transition tables.
+    changes: Vec<crate::triggers::TableChange>,
     /// The plan writes (DML, or a data-modifying CTE) and has not run yet: the first fetch runs all of
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
@@ -371,7 +370,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, ran: false }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), changes: Vec::new(), writes: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -382,6 +381,7 @@ impl PlanStream {
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
+        let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
         // Taken before the fetch drops the finished stream's view.
         let view = self.view.clone();
         let mut out = self.fetch_from_view(cx, max_rows);
@@ -393,6 +393,7 @@ impl PlanStream {
             cx.stmt.trigger_view = outer_view;
         }
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
+        self.changes = std::mem::replace(&mut cx.stmt.changes, outer_changes);
         out
     }
 

@@ -307,6 +307,9 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
         NodeKind::WorkTableScan(n) => {
             visit_opt(&mut n.filter, f)?;
         }
+        NodeKind::TransitionScan(n) => {
+            visit_opt(&mut n.filter, f)?;
+        }
         NodeKind::Filter(n) => {
             f(&mut n.predicate)?;
         }

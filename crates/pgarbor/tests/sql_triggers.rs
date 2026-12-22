@@ -145,3 +145,126 @@ fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
     let found = rows(&mut s, "SELECT body, tsv::text FROM m");
     assert_eq!(found, vec![vec![Datum::Text("b c".into()), Datum::Text("'b':1 'c':2".into())]]);
 }
+
+/// `show('o')`, `show('n')`, `show('on')` log the rows of the transition tables `o` and `n`.
+fn setup_show(s: &mut Session) {
+    execute(
+        s,
+        "CREATE FUNCTION show() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF TG_ARGV[0] LIKE '%o%' THEN
+             INSERT INTO log(m) SELECT TG_OP || ' old ' || o::text FROM o ORDER BY 1;
+           END IF;
+           IF TG_ARGV[0] LIKE '%n%' THEN
+             EXECUTE 'INSERT INTO log(m) SELECT $1 || '' new '' || n::text FROM n ORDER BY 1' USING TG_OP;
+           END IF;
+           RETURN NULL;
+         END $$",
+    );
+}
+
+fn show_changes(s: &mut Session, table: &str) {
+    for (event, tables, arg) in [
+        ("INSERT", "NEW TABLE AS n", "n"),
+        ("UPDATE", "OLD TABLE AS o NEW TABLE AS n", "on"),
+        ("DELETE", "OLD TABLE AS o", "o"),
+    ] {
+        execute(
+            s,
+            &format!(
+                "CREATE TRIGGER show_{event} AFTER {event} ON {table} REFERENCING {tables}
+                 FOR EACH STATEMENT EXECUTE FUNCTION show('{arg}')"
+            ),
+        );
+    }
+}
+
+#[test]
+fn transition_tables_have_the_layout_of_the_partitioned_table() {
+    let (_db, mut s) = setup();
+    setup_show(&mut s);
+    execute(
+        &mut s,
+        "CREATE TABLE pt(gone int, a int, b text) PARTITION BY RANGE (a); ALTER TABLE pt DROP COLUMN gone;
+         CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10);
+         CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)",
+    );
+    show_changes(&mut s, "pt");
+    execute(&mut s, "INSERT INTO pt VALUES (1, 'x'), (11, 'y')");
+    assert_eq!(log(&mut s), ["INSERT new (1,x)", "INSERT new (11,y)"]);
+    execute(&mut s, "UPDATE pt SET a = 12 WHERE a = 1");
+    assert_eq!(log(&mut s), ["UPDATE old (1,x)", "UPDATE new (12,x)"]);
+}
+
+#[test]
+fn each_kind_of_change_in_a_statement_has_its_own_transition_tables() {
+    let (_db, mut s) = setup();
+    setup_show(&mut s);
+    execute(&mut s, "CREATE TABLE m(id int PRIMARY KEY, v int); INSERT INTO m VALUES (1, 1), (2, 2)");
+    show_changes(&mut s, "m");
+    execute(&mut s, "INSERT INTO m VALUES (1, 5), (3, 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v");
+    assert_eq!(log(&mut s), ["UPDATE old (1,1)", "UPDATE new (1,5)", "INSERT new (3,3)"]);
+    execute(
+        &mut s,
+        "MERGE INTO m USING (VALUES (1), (2), (9)) s(i) ON m.id = s.i
+         WHEN MATCHED AND i = 1 THEN UPDATE SET v = 100
+         WHEN MATCHED THEN DELETE
+         WHEN NOT MATCHED THEN INSERT VALUES (i, i)",
+    );
+    assert_eq!(
+        log(&mut s),
+        ["DELETE old (2,2)", "UPDATE old (1,5)", "UPDATE new (1,100)", "INSERT new (9,9)"]
+    );
+}
+
+#[test]
+fn a_referential_action_is_one_statement_with_transition_tables() {
+    let (_db, mut s) = setup();
+    setup_show(&mut s);
+    execute(
+        &mut s,
+        "CREATE TABLE p(id int PRIMARY KEY); INSERT INTO p VALUES (1), (2), (3);
+         CREATE TABLE c(id int, pid int REFERENCES p ON DELETE CASCADE,
+                        v int GENERATED ALWAYS AS (id * 2) VIRTUAL);
+         INSERT INTO c(id, pid) VALUES (1, 1), (2, 1), (3, 2);
+         CREATE TRIGGER bs BEFORE DELETE ON c FOR EACH STATEMENT EXECUTE FUNCTION note()",
+    );
+    show_changes(&mut s, "c");
+    execute(&mut s, "DELETE FROM p");
+    assert_eq!(
+        log(&mut s),
+        ["c BEFORE STATEMENT DELETE", "DELETE old (1,1,)", "DELETE old (2,1,)", "DELETE old (3,2,)"]
+    );
+}
+
+#[test]
+fn a_transition_table_hides_a_table_and_cannot_be_written() {
+    let (_db, mut s) = setup();
+    execute(
+        &mut s,
+        "CREATE TABLE t(a int); CREATE TABLE n(other text);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO log(m) SELECT a::text FROM n;
+           INSERT INTO log(m) SELECT count(*)::text FROM public.n;
+           BEGIN DELETE FROM n; EXCEPTION WHEN OTHERS THEN
+             INSERT INTO log(m) VALUES (SQLSTATE || ' ' || SQLERRM);
+           END;
+           BEGIN PERFORM ctid FROM n; EXCEPTION WHEN OTHERS THEN
+             INSERT INTO log(m) VALUES (SQLSTATE || ' ' || SQLERRM);
+           END;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER x AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f();
+         INSERT INTO t VALUES (7)",
+    );
+    assert_eq!(
+        log(&mut s),
+        [
+            "7",
+            "0",
+            "0A000 relation \"n\" cannot be the target of a modifying statement",
+            "42703 column \"ctid\" does not exist",
+        ]
+    );
+}

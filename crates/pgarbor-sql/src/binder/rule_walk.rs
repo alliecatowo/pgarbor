@@ -57,7 +57,7 @@ fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Visit<'
                     walk_expr(e, depth, f)?;
                 }
             }
-            RangeKind::Cte { .. } => {}
+            RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
         }
     }
     Ok(())

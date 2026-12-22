@@ -81,6 +81,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::FunctionScan(n) => node_func::build_function_scan(node, n, b),
         NodeKind::CteScan(n) => node_cte::build_cte_scan(node, n, b),
         NodeKind::WorkTableScan(n) => node_cte::build_worktable_scan(node, n, b),
+        NodeKind::TransitionScan(n) => node_scan::build_transition_scan(n),
         NodeKind::Filter(n) => node_basic::build_filter(node, n, b),
         NodeKind::Project(n) => node_basic::build_project(node, n, b),
         NodeKind::ProjectSet(n) => node_func::build_project_set(node, n, b),

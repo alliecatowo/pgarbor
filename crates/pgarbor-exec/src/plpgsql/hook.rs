@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
-use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody};
+use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransitionTable};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::RawStatement;
 use pgarbor_types::{oids, Datum, TypeId};
@@ -15,6 +15,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
 use crate::context::ExecContext;
 use crate::spi::{self, SpiResult};
+use crate::triggers::TransitionTables;
 
 thread_local! {
     static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
@@ -47,6 +48,7 @@ pub struct VarHook {
     /// The variable each entry of `extra` refers to (same order).
     refs: RefCell<Vec<VarRef>>,
     conflict: PlConflict,
+    tables: Rc<TransitionTables>,
 }
 
 impl VarHook {
@@ -67,6 +69,9 @@ impl VarHook {
 }
 
 impl PlVarHook for VarHook {
+    fn transition_table(&self, name: &str) -> Option<TransitionTable> {
+        self.tables.get(name)
+    }
     fn resolve(&self, qualifier: &[String], name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
@@ -141,6 +146,7 @@ impl Interp {
             extra: RefCell::new(Vec::new()),
             refs: RefCell::new(Vec::new()),
             conflict,
+            tables: Rc::clone(&self.transition_tables),
         })
     }
 
@@ -394,7 +400,9 @@ impl Interp {
             let Some(raw) = raws.first() else {
                 return Ok(SpiResult::default());
             };
-            let mut bound = spi::bind(cx, raw, &types, None).map_err(decorate)?;
+            let tables = &self.transition_tables;
+            let dynhook = (!tables.is_empty()).then(|| Rc::new(DynamicHook(Rc::clone(tables))) as Rc<dyn PlVarHook>);
+            let mut bound = spi::bind(cx, raw, &types, dynhook).map_err(decorate)?;
             // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
             if !types.is_empty()
                 && matches!(
@@ -443,6 +451,21 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     for item in n.iter_mut().take(len).skip(from) {
         let old = std::mem::replace(item, PgError::notice(""));
         *item = old.with_context_line(line.to_string());
+    }
+}
+
+/// Binds dynamic SQL (EXECUTE), which sees the function's transition tables but not its variables.
+struct DynamicHook(Rc<TransitionTables>);
+
+impl PlVarHook for DynamicHook {
+    fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        Ok(None)
+    }
+    fn conflict(&self) -> PlConflict {
+        PlConflict::UseColumn
+    }
+    fn transition_table(&self, name: &str) -> Option<TransitionTable> {
+        self.0.get(name)
     }
 }
 

@@ -402,10 +402,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
     match command {
         TriggerCommand::Create(spec) => {
             let t = &spec.trigger;
-            // Accepted by the catalog, but the executor cannot fire these yet.
-            if t.old_table.is_some() || t.new_table.is_some() {
-                return Err(unsupported_trigger("trigger transition tables"));
-            }
             lock_trigger_table(cx, t.relation, LockMode::ShareRowExclusive)?;
             ddl_command(cx, tag, |ddl| {
                 if let Some(f) = ddl.env()?.snapshot().function(t.function) {

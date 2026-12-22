@@ -245,10 +245,7 @@ impl ModifyTableOp {
 
         let events = self.statement_events(ex, oid)?;
         for (event, updated) in &events {
-            if !ex.rt.before_statement_fired.contains(&(oid, *event)) {
-                ex.rt.before_statement_fired.push((oid, *event));
-                crate::triggers::before_statement(ex.cx, oid, *event, updated)?;
-            }
+            crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
 
         // Halloween protection: nothing is written before the whole input has been read.
@@ -302,6 +299,8 @@ impl ModifyTableOp {
                         dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
                     {
                         p.count += 1;
+                        let event = if inserted.old.is_some() { TriggerEvent::Update } else { TriggerEvent::Insert };
+                        crate::triggers::record_change(ex.cx, &p.td, event, inserted.old.as_deref(), Some(&inserted.row));
                         if inserted.old.is_some() {
                             // Another part of the statement must not write the updated row again.
                             ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
@@ -342,6 +341,7 @@ impl ModifyTableOp {
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
                         p.count += 1;
+                        crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Update, Some(&old_row), Some(&new_row));
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
@@ -371,6 +371,7 @@ impl ModifyTableOp {
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
+                        crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Delete, Some(&deleted), None);
                         ex.rt.modified_rows.insert((member, rowid));
                         if want_returning {
                             let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
@@ -519,8 +520,9 @@ fn run_merge(
                         .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
                         .collect();
                     crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
-                    if let Some((_, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
+                    if let Some((stored, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
                         count += 1;
+                        crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&stored), Some(&new_row));
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
                             kept.push(ret_row(&new_row, &old, &new_row, input_row, "UPDATE"));
@@ -541,6 +543,7 @@ fn run_merge(
                     crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                     if let Some(old) = dml_delete::delete_one(ex, td, policy, input_row, rowid)? {
                         count += 1;
+                        crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
                         if want_returning {
                             kept.push(ret_row(&old, &old, &nulls, input_row, "DELETE"));
@@ -551,6 +554,7 @@ fn run_merge(
                     let vals = eval::eval_exprs(ex, values, input_row)?;
                     if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
                         count += 1;
+                        crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
                             kept.push(ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT"));
                         }

@@ -27,6 +27,8 @@
 //! `JoinExpr`).
 use super::expr::{BoundExpr, OpRef, SortExpr};
 use pgarbor_common::Oid;
+use pgarbor_types::Datum;
+use std::sync::Arc;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_types::TypeId;
 
@@ -132,6 +134,20 @@ pub enum RangeKind {
     /// `levels_up` levels out. A reference from inside the CTE's own recursive term sets
     /// `recursive_self`.
     Cte { cte_index: u32, levels_up: u32, recursive_self: bool },
+    /// A transition table of the trigger function that runs the statement, by its REFERENCING name
+    /// (amendment pgarbor-sql-transition-tables). PG `RTE_NAMEDTUPLESTORE`.
+    Transition { name: String, table: TransitionTable },
+}
+
+/// The rows a statement changed, as an AFTER trigger function reads them (`REFERENCING OLD TABLE` /
+/// `NEW TABLE`).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionTable {
+    /// The table whose rows these are.
+    pub relation: Oid,
+    /// One value per attribute of `relation`, dropped ones included.
+    pub rows: Arc<Vec<Vec<Datum>>>,
 }
 
 /// Special relations that are not tables.

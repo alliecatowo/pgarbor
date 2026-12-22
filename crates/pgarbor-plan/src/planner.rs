@@ -59,7 +59,7 @@ use crate::join;
 use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
-    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, ValuesScan, WorkTableScan,
+    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
 use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
 
@@ -384,6 +384,16 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, filter: simplify::make_and(quals) });
+            scan_node(st, lp, kind, "seqscan", rows)
+        }
+        ScanSource::Transition { name, table } => {
+            let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+            let rows = scan_rows(st, scan, &quals)?;
+            let kind = NodeKind::TransitionScan(TransitionScan {
+                name: name.clone(),
+                table: table.clone(),
+                filter: simplify::make_and(quals),
+            });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::OneRow => {

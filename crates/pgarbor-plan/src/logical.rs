@@ -18,7 +18,7 @@
 //!   its range entry (`Column{rt_index: k, attnum: i+1}` <-> child slot `i`).
 //! * View references were already expanded to sub-queries by the binder.
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, GroupBy, LockStrength, LockWait, TableSample};
+use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, GroupBy, LockStrength, LockWait, TableSample, TransitionTable};
 use pgarbor_types::TypeId;
 
 use crate::plan::{FunctionItem, JoinType, OutCol, SetOpCmd, SortKeySpec, TableRef};
@@ -80,6 +80,8 @@ pub enum ScanSource {
     Cte { cte_id: u32 },
     /// The working table of the enclosing recursive CTE.
     WorkTable { cte_id: u32 },
+    /// A transition table of the running trigger function.
+    Transition { name: String, table: TransitionTable },
     /// `SELECT` without FROM: exactly one empty row.
     OneRow,
 }

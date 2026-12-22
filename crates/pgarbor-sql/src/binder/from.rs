@@ -395,6 +395,23 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         }
     }
 
+    if qn.schema.is_none() && qn.catalog.is_none() && !b.storing_definition {
+        if let Some(table) = super::plhook::transition_table(b.src, &qn.name) {
+            let rel = b
+                .env
+                .snapshot()
+                .relation(table.relation)
+                .ok_or_else(|| PgError::internal(format!("table of transition table \"{}\" not found", qn.name)))?;
+            let mut entry = relation_range_entry(b, rel, Some(alias_name.as_deref().unwrap_or(&qn.name)), false)?;
+            entry.kind = RangeKind::Transition { name: qn.name.clone(), table };
+            entry.access = AccessNeeded::default();
+            if let Some(a) = alias {
+                apply_column_aliases(b, &mut entry, a)?;
+            }
+            return register_entry(b, entry);
+        }
+    }
+
     let env: &CatalogEnv = b.env;
     // `SELECT * FROM seq`: a sequence reads as a one-row relation (last_value, log_cnt, is_called).
     if let Ok(Some(pgarbor_catalog::snapshot::ClassRef::Sequence(seq_oid))) = env.lookup_class(qn.schema.as_deref(), &qn.name) {

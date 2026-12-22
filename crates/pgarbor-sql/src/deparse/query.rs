@@ -1079,6 +1079,12 @@ impl<'e> Printer<'e> {
                     self.push_alias(&refname)?;
                 }
             }
+            RangeKind::Transition { name, .. } => {
+                self.buf.push_str(&quote_identifier(name)?);
+                if refname != *name {
+                    self.push_alias(&refname)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1707,6 +1713,11 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
+        // PG `find_expr_references_walker`: a stored object cannot depend on rows that go away.
+        RangeKind::Transition { name, .. } => Err(PgError::new(
+            pgarbor_common::SqlState(*b"42P10"),
+            format!("transition table \"{name}\" cannot be referenced in a persistent object"),
+        )),
     }
 }
 
