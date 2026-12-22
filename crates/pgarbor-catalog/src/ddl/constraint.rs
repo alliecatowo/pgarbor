@@ -1933,7 +1933,6 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
-            triggers: Vec::new(),
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

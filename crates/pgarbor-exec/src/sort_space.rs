@@ -84,11 +84,6 @@ impl SortSpace {
         }
     }
 
-    /// Whether `add` needs the keys of its row.
-    pub(crate) fn is_bounded(&self) -> bool {
-        self.bound.is_some()
-    }
-
     /// Add a row; with its keys for a bounded sort. False if its size is not known, which ends the count.
     pub(crate) fn add(&mut self, ex: &mut Executor, sort: &[SortKeyRt], keys: &[Datum], row: &[Datum]) -> Result<bool> {
         let Some((counted, returned, written)) = self.row_size(ex.cx, row) else { return Ok(false) };
