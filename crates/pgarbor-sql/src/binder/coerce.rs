@@ -176,7 +176,7 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    let common = select_common_type(env, &oids_in, context).map_err(|e| locate_common_type_error(env, &args, &oids_in, context, e))?;
     let typmod = select_common_typmod(&types_in, common)?;
     verify_common_type(env, &oids_in, common, context)?;
     let target = TypeId::new(common, typmod);
@@ -193,6 +193,31 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
         }
     }
     Ok((out, target))
+}
+
+/// `select_common_type` reports 42804 `<context> types X and Y cannot be matched` at the location
+/// of the argument that conflicts with the candidate built from the arguments before it (PG's
+/// `nexpr`). The first prefix of `oids` that fails names that argument, so its position is
+/// attached to the error. Other errors pass through unchanged.
+fn locate_common_type_error(
+    env: &dyn TypeEnv,
+    args: &[BoundArg],
+    oids: &[Oid],
+    context: &str,
+    err: PgError,
+) -> PgError {
+    if err.sqlstate != SqlState::DATATYPE_MISMATCH {
+        return err;
+    }
+    for i in 1..oids.len() {
+        if select_common_type(env, &oids[..=i], context).is_err() {
+            return match args.get(i).and_then(|a| a.pos) {
+                Some(p) => err.with_position(p),
+                None => err,
+            };
+        }
+    }
+    err
 }
 
 /// `resolveTargetListUnknowns`: an output expression of type `unknown` (string literal, NULL, bare
