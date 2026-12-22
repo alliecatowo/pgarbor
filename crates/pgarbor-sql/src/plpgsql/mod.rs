@@ -5,4 +5,4 @@ pub mod lex;
 pub mod parse;
 
 pub use ast::*;
-pub use parse::{parse_body, PlParseError};
+pub use parse::{parse_body, parse_body_with, PlParseError};

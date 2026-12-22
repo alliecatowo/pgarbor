@@ -59,8 +59,9 @@ pub fn lex_error(msg: &str, at: usize) -> PgError {
     e
 }
 
-/// Tokenize `src` (comments and whitespace dropped).
-pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
+/// Tokenize `src` (comments and whitespace dropped). `standard_strings`: a backslash in a plain literal is an
+/// ordinary character (`standard_conforming_strings`).
+pub fn tokenize(src: &str, standard_strings: bool) -> Result<Vec<Tok>> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -117,7 +118,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
         // String prefixes: E'..', B'..', X'..', N'..', U&'..'
         let lower = c.to_ascii_lowercase();
         if (lower == b'e' || lower == b'b' || lower == b'x' || lower == b'n') && bytes.get(i + 1) == Some(&b'\'') {
-            let escapes = lower == b'e';
+            let escapes = lower == b'e' || (lower == b'n' && !standard_strings);
             let (val, end) = read_quoted(src, i + 1, escapes)?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
@@ -138,7 +139,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
             continue;
         }
         if c == b'\'' {
-            let (val, end) = read_quoted(src, i, false)?;
+            let (val, end) = read_quoted(src, i, !standard_strings)?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
