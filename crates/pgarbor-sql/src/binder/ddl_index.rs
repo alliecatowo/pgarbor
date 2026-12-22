@@ -193,7 +193,13 @@ fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> 
         Some(IndexType::Bloom) => "bloom".to_string(),
         Some(IndexType::Custom(id)) => b.ident(id),
     };
-    let method = IndexMethod::from_name(&name).ok_or_else(|| catalog_errors::access_method_does_not_exist(&name))?;
+    let Some(method) = IndexMethod::from_name(&name) else {
+        // An access method made by CREATE ACCESS METHOD is catalogued but cannot build indexes yet.
+        return Err(match b.env.access_method_oid(&name) {
+            Some(_) => PgError::unimplemented("CAT-13", "indexes using a user-defined access method"),
+            None => catalog_errors::access_method_does_not_exist(&name),
+        });
+    };
     if ci.unique && !method.can_unique() {
         return Err(method.unsupported("unique indexes"));
     }
