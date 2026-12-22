@@ -24,8 +24,10 @@ use pgarbor_common::Result;
 pub struct IdentityGroup {
     /// `SEQUENCE NAME <name>` when the name is a single (possibly quoted) identifier.
     pub sequence_name: Option<String>,
-    /// `SEQUENCE NAME` was given a qualified name (`schema.name`). Not implemented yet.
-    pub sequence_name_qualified: bool,
+    /// The schema of a qualified `SEQUENCE NAME schema.name`; it must be the table's schema.
+    pub sequence_schema: Option<String>,
+    /// `SEQUENCE NAME` had more than two name parts (catalog-qualified); bound as unimplemented.
+    pub sequence_name_multipart: bool,
     /// The other options, in written order (`sequence.rs`-style: `IncrementBy(expr, has_by)`, ...).
     pub options: Vec<AstSeqOpt>,
 }
@@ -109,6 +111,10 @@ pub fn extract(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Vec<TokenWith
     Ok((out, groups))
 }
 
+fn fold(id: &sqlparser::ast::Ident) -> String {
+    if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_lowercase() }
+}
+
 /// PG `SeqOptList` (any order) up to the end of the list.
 fn parse_group(p: &mut Parser) -> std::result::Result<IdentityGroup, ParserError> {
     let mut g = IdentityGroup::default();
@@ -121,8 +127,12 @@ fn parse_group(p: &mut Parser) -> std::result::Result<IdentityGroup, ParserError
             p.next_token();
             let name = p.parse_object_name(false)?;
             match name.0.as_slice() {
-                [ObjectNamePart::Identifier(id)] => g.sequence_name = Some(id.value.clone()),
-                _ => g.sequence_name_qualified = true,
+                [ObjectNamePart::Identifier(id)] => g.sequence_name = Some(fold(id)),
+                [ObjectNamePart::Identifier(schema), ObjectNamePart::Identifier(id)] => {
+                    g.sequence_schema = Some(fold(schema));
+                    g.sequence_name = Some(fold(id));
+                }
+                _ => g.sequence_name_multipart = true,
             }
         } else if is_word(&p.peek_token().token, "INCREMENT") {
             p.next_token();
@@ -185,7 +195,7 @@ mod tests {
         let groups = &stmts[0].identity_groups;
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].sequence_name.as_deref(), Some("t_id_seq"));
-        assert!(!groups[0].sequence_name_qualified);
+        assert_eq!(groups[0].sequence_schema, None);
         assert_eq!(groups[0].options.len(), 5, "{:?}", groups[0].options);
         assert_eq!(groups[1], Default::default());
         assert_eq!(groups[2].sequence_name, None);
@@ -196,7 +206,8 @@ mod tests {
     #[test]
     fn qualified_and_bad_sequence_names() {
         let stmts = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s.q))").expect("parse");
-        assert!(stmts[0].identity_groups[0].sequence_name_qualified);
+        assert_eq!(stmts[0].identity_groups[0].sequence_schema.as_deref(), Some("s"));
+        assert_eq!(stmts[0].identity_groups[0].sequence_name.as_deref(), Some("q"));
         let err = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE x))").unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
     }
