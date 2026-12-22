@@ -209,7 +209,7 @@ fn sequence_position(s: &mut pgarbor::Session, sequence: &SequenceDef) -> CliRes
 struct ColumnDdl {
     def: String,
     attnum: i32,
-    /// Identity sequences the generation expression uses.
+    /// Relations the generation expression names that table creation has yet to make.
     needs: Vec<String>,
     /// Columns of the same table the generation expression reads.
     reads: Vec<i32>,
@@ -217,13 +217,14 @@ struct ColumnDdl {
     identity: Option<(String, String)>,
 }
 struct TableDdl {
+    oid: String,
     qualified: String,
     columns: Vec<ColumnDdl>,
 }
 
 /// Emit table DDL so that everything a generated column uses exists before it. A table is created
 /// whole when possible, since only `CREATE TABLE` accepts a generated column that reads a later
-/// one. A table waiting on identity sequences that depend on its own is created up to such a
+/// one. A table waiting on something that depends on its own existence is created up to such a
 /// column and completed with `ADD COLUMN`, which keeps the column order. Tables for which neither
 /// works are returned.
 fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
@@ -241,13 +242,17 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
             text.push_str(ddl);
         }
     };
+    // What exists once the first `count` columns of a table have been created.
+    fn provides(table: &TableDdl, count: usize) -> impl Iterator<Item = &str> {
+        std::iter::once(table.oid.as_str()).chain(table.columns[..count].iter().filter_map(|c| c.identity.as_ref()).map(|i| i.0.as_str()))
+    }
     loop {
         let mut progressed = false;
         for (table, done) in tables.iter().zip(&mut emitted) {
             match done {
                 None if table.columns.iter().all(|c| ready(c, &created)) => {
                     create(table, table.columns.len(), text);
-                    created.extend(table.columns.iter().filter_map(|c| c.identity.as_ref()).map(|i| i.0.as_str()));
+                    created.extend(provides(table, table.columns.len()));
                     *done = Some(table.columns.len());
                     progressed = true;
                 }
@@ -268,23 +273,22 @@ fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
         if progressed {
             continue;
         }
-        // Nothing can be created whole: split one table to make its first identity sequences.
+        // Nothing can be created whole: split one table to make it and its first identity sequences.
         let split = tables.iter().zip(&emitted).enumerate().find_map(|(index, (table, done))| {
             if done.is_some() {
                 return None;
             }
             let columns = &table.columns;
-            let count = (1..columns.len()).rev().find(|&count| {
+            let count = (0..columns.len()).rev().find(|&count| {
                 let (head, tail) = columns.split_at(count);
-                head.iter().any(|c| c.identity.is_some())
-                    && head.iter().all(|c| ready(c, &created) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
+                head.iter().all(|c| ready(c, &created) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
                     && tail.iter().all(|c| c.reads.iter().all(|read| *read <= c.attnum))
             })?;
             Some((index, count))
         });
         let Some((index, count)) = split else { break };
         create(&tables[index], count, text);
-        created.extend(tables[index].columns[..count].iter().filter_map(|c| c.identity.as_ref()).map(|i| i.0.as_str()));
+        created.extend(provides(&tables[index], count));
         emitted[index] = Some(count);
     }
     tables.iter().zip(emitted).filter(|(table, done)| *done != Some(table.columns.len())).map(|(table, _)| table.qualified.clone()).collect()
@@ -338,23 +342,28 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         if q.owner.as_ref().is_some_and(|o|o.identity) {continue;}
         text.push_str(&format!("CREATE SEQUENCE {} AS {} {};\n",q.qualified,q.data_type,q.options));
     }}
-    // Defaults that depend on identity sequences must follow the ADD ... AS IDENTITY commands. So
-    // must generated columns, which cannot be moved to the end without changing column order.
+    // Defaults that name a table, an index or an identity sequence must follow whatever creates
+    // it. So must generated columns, which cannot be moved to the end without changing column order.
     let dependencies=text_rows(s,"SELECT d.objid, d.refobjid, d.refobjsubid, a.adrelid, a.adnum FROM pg_depend d JOIN pg_attrdef a ON a.oid=d.objid WHERE d.classid=2604 AND d.refclassid=1259")?;
     // Per column default: the other columns of its table that it reads.
     let mut column_reads=std::collections::HashMap::<String,Vec<i32>>::new();
-    let mut identity_needs=std::collections::HashMap::<String,Vec<String>>::new();
+    let mut relation_needs=std::collections::HashMap::<String,Vec<String>>::new();
+    // Defaults that name an index, which only exists after the data is loaded.
+    let mut index_needs=std::collections::HashSet::<String>::new();
     for row in &dependencies {
         let referenced=required(row,1)?;
-        if sequences.iter().any(|q|q.oid==referenced && q.owner.as_ref().is_some_and(|o|o.identity)) {
-            identity_needs.entry(required(row,0)?.to_owned()).or_default().push(referenced.to_owned());
-        }
         let column=required(row,2)?;
+        let kind=relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(referenced)).map(|r|required(r,3)).transpose()?;
+        // A default also depends on its own column; only a whole-relation reference names a table.
+        if sequences.iter().any(|q|q.oid==referenced && q.owner.as_ref().is_some_and(|o|o.identity)) || (column=="0" && matches!(kind,Some("r"|"i"))) {
+            relation_needs.entry(required(row,0)?.to_owned()).or_default().push(referenced.to_owned());
+        }
+        if kind==Some("i") {index_needs.insert(required(row,0)?.to_owned());}
         if referenced==required(row,3)? && column!="0" && column!=required(row,4)? {
             column_reads.entry(required(row,0)?.to_owned()).or_default().push(column.parse().map_err(|_|CliError::internal("invalid column number"))?);
         }
     }
-    let mut delayed_defaults=Vec::new();
+    let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
         if required(r,3)?!="r" {continue;}
@@ -371,13 +380,14 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
             let expression=col.get(3).and_then(|v|v.as_deref());
             let default_oid=col.get(6).and_then(|v|v.as_deref());
-            let needs=default_oid.and_then(|oid|identity_needs.get(oid));
+            let needs=default_oid.and_then(|oid|relation_needs.get(oid));
             if let Some(kind)=generated {
                 let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
                 def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
             } else if let Some(default)=expression {
                 if needs.is_some() {
-                    delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
+                    let delayed=if default_oid.is_some_and(|oid|index_needs.contains(oid)) {&mut index_defaults} else {&mut delayed_defaults};
+                    delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
             }
             let mut identity_ddl=None;
@@ -404,7 +414,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         let zero_columns=ddl_columns.is_empty();
         if !args.data_only {
-            table_ddl.push(TableDdl {qualified:qualified.clone(),columns:ddl_columns});
+            table_ddl.push(TableDdl {oid:oid.to_string(),qualified:qualified.clone(),columns:ddl_columns});
             for q in &sequences {
                 if let Some(owner)=q.owner.as_ref().filter(|o|!o.identity && o.table_oid==oid.to_string()) {
                     owned.push(format!("ALTER SEQUENCE {} OWNED BY {qualified}.{};\n",q.qualified,quote_ident(&owner.column)?));
@@ -442,7 +452,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let mut rows=0;
     if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&mut data)?;}text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);}
     // Foreign keys go last so forward, self and mutual references find their target unique index.
-    if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys) {text.push_str(&ddl);}}
+    if !args.data_only {for ddl in constraints.into_iter().chain(indexes).chain(foreign_keys).chain(index_defaults) {text.push_str(&ddl);}}
     // Positions are restored after everything else: validating a CHECK constraint may call
     // nextval, which must neither move a restored sequence nor exhaust it first.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
