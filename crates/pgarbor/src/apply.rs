@@ -134,8 +134,8 @@ impl Database {
         let mut report =
             ApplyReport { branch: name.to_string(), parent: parent.name.clone(), ..ApplyReport::default() };
 
-        let base_catalog = crate::bootstrap::read_catalog(self, &base)?.1;
-        let head_catalog = crate::bootstrap::read_catalog(self, &head)?.1;
+        let base_catalog = crate::bootstrap::read_catalog(self, &BranchRef::name(base.as_str()))?.1;
+        let head_catalog = crate::bootstrap::read_catalog(self, &BranchRef::name(head.as_str()))?.1;
         let ours = diff_schemas(&base_catalog, &head_catalog)?;
         let mut base_session = open(self, &base)?;
         let mut head_session = open(self, &head)?;
@@ -169,7 +169,7 @@ impl Database {
         for table in &locked {
             target.simple_query(&format!("LOCK TABLE ONLY {} IN EXCLUSIVE MODE", table.sql))?;
         }
-        let parent_catalog = crate::bootstrap::read_catalog(self, &parent.name)?.1;
+        let parent_catalog = crate::bootstrap::read_catalog(self, &BranchRef::id(parent.id))?.1;
         let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
         schema_conflicts(&ours, &theirs, &changed, &mut report.conflicts);
 
@@ -333,7 +333,7 @@ fn open(db: &Database, branch: &str) -> Result<Session> {
         guc("extra_float_digits", "1"),
         guc("bytea_output", "hex"),
     ];
-    crate::bootstrap::connect_internal(db, branch, SessionOptions { startup_gucs, ..SessionOptions::default() })
+    crate::bootstrap::connect_internal(db, &BranchRef::name(branch), SessionOptions { startup_gucs, ..SessionOptions::default() })
 }
 
 fn query(session: &mut Session, sql: &str) -> Result<Vec<Row>> {

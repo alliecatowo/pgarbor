@@ -267,6 +267,14 @@ impl Engine {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
         let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
+        // A rename may have committed between resolving `rec` and registering. Re-read the name while
+        // holding the name lock: a rename that commits later waits for it and then overwrites.
+        {
+            let mut name = shared.branch_name.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(current) = self.branches.get(&BranchRef::id(rec.id)) {
+                *name = current.name;
+            }
+        }
         Ok(SessionHandle { engine: Arc::clone(self), shared })
     }
 

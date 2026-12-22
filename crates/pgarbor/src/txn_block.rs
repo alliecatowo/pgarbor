@@ -249,7 +249,7 @@ impl Session {
     /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
     /// for this backend: at session end, and at session start for one a dead process left behind.
     pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
-        let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+        let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &pgarbor_branches::BranchRef::id(self.handle.branch()))?;
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
             return Ok(());
         }

@@ -99,7 +99,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
     };
-    let mut session = match shared.db.connect(Some(&shared.config.branch), options.clone()) {
+    let mut session = match shared.db.session_by_id(shared.branch, options.clone()) {
         Ok(session) => session,
         Err(error) => {
             send_fatal(&mut io, error);
@@ -193,7 +193,8 @@ mod duplex_e2e {
     fn exchange(mut input: Vec<u8>) -> Vec<(u8,Vec<u8>)> {
         frame(&mut input,b'X',&[]);
         let db=pgarbor::Database::in_memory().expect("database");
-        let shared=crate::shared::Shared::new(db,crate::ServerConfig::loopback("main"));
+        let branch=db.branch_id("main").expect("main branch");
+        let shared=crate::shared::Shared::new(db,crate::ServerConfig::loopback("main"),branch);
         let (stream,output)=crate::transport::scripted(input);
         run_connection(&shared,stream).expect("wire connection");
         let bytes=output.lock().expect("output").clone();let mut at=0;let mut frames=Vec::new();

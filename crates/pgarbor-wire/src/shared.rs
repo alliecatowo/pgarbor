@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pgarbor::Database;
+use pgarbor_common::BranchId;
 
 use crate::config::ServerConfig;
 use crate::limits::ConnGate;
@@ -12,6 +13,9 @@ use crate::registry::ConnRegistry;
 pub struct Shared {
     pub db: Database,
     pub config: ServerConfig,
+    /// `config.branch` as resolved when the server started. Connections follow this branch through
+    /// renames and never move to a later branch that reuses the name.
+    pub branch: BranchId,
     /// Set by `Server::shutdown`; connection loops check it on every idle poll.
     pub stop: AtomicBool,
     /// Handler threads (pre-auth + established); capacity `max_connections * 2 + 16`.
@@ -25,13 +29,14 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(db: Database, config: ServerConfig) -> Arc<Shared> {
+    pub fn new(db: Database, config: ServerConfig, branch: BranchId) -> Arc<Shared> {
         let mut mock_secret = [0u8; 32];
         rand::fill(&mut mock_secret);
         let max = config.max_connections;
         Arc::new(Shared {
             db,
             config,
+            branch,
             stop: AtomicBool::new(false),
             threads: ConnGate::new(max.saturating_mul(2).saturating_add(16)),
             sessions: ConnGate::new(max),

@@ -59,7 +59,7 @@ impl SessionServices<'_> {
 
     /// `role` must be superuser, or own this database, in the catalog of `branch`.
     fn require_branch_admin(&self, branch: &str, role: &str) -> Result<()> {
-        let (_, catalog) = read_catalog(self.db, branch)?;
+        let (_, catalog) = read_catalog(self.db, &BranchRef::name(branch))?;
         let allowed = match (catalog.role_by_name(role), catalog.database_by_name(&self.database_name)) {
             (Some(role), Some(database)) => {
                 RoleGraph::build(&catalog, database.oid)?.has_privs_of_role(role.oid, database.owner)?

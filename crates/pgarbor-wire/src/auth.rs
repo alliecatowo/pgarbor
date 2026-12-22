@@ -7,7 +7,7 @@
 //! come later from `connection.rs`.
 //!
 //! ## Method selection ([`choose_method`])
-//! Looks up `Database::role_auth(branch, user)` (`Ok(None)` = unknown role; an `Err` is sent as FATAL).
+//! Looks up `Database::role_auth_by_id(branch, user)` (`Ok(None)` = unknown role; an `Err` is sent as FATAL).
 //! With `peer.is_local()` = Unix socket or loopback TCP:
 //! | policy | unknown role | role without verifier | role with verifier |
 //! |---|---|---|---|
@@ -146,7 +146,7 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
-    let role = match shared.db.role_auth(&shared.config.branch, &startup.user) {
+    let role = match shared.db.role_auth_by_id(shared.branch, &startup.user) {
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
     };

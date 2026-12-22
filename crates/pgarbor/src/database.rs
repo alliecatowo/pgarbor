@@ -30,7 +30,7 @@ use std::sync::Arc;
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::persist::is_bootstrapped;
 use pgarbor_catalog::CatalogCache;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{BranchId, PgError, Result};
 use pgarbor_core::Engine;
 
 use crate::bootstrap;
@@ -108,7 +108,7 @@ impl Database {
         let engine = Engine::create(&path, &opts.to_engine_options())?;
         let db = Database::from_engine(engine, opts, path);
         let initial = db.inner.opts.initial_branch.clone();
-        bootstrap::bootstrap_branch(&db, &initial)?;
+        bootstrap::bootstrap_branch(&db, &BranchRef::name(initial.as_str()))?;
         Ok(db)
     }
 
@@ -151,7 +151,18 @@ impl Database {
 
     /// New session bound to `branch` (module docs).
     pub fn session(&self, branch: &str, opts: SessionOptions) -> Result<Session> {
-        bootstrap::connect_session(self, branch, opts)
+        bootstrap::connect_session(self, &BranchRef::name(branch), opts)
+    }
+
+    /// The id of the live branch named `branch`. It stays the same across renames.
+    pub fn branch_id(&self, branch: &str) -> Result<BranchId> {
+        Ok(self.inner.engine.branches().get(&BranchRef::name(branch))?.id)
+    }
+
+    /// Like [`Database::session`] for a branch identified by id, which a rename does not change and
+    /// a later branch reusing the name does not take over.
+    pub fn session_by_id(&self, branch: BranchId, opts: SessionOptions) -> Result<Session> {
+        bootstrap::connect_session(self, &BranchRef::id(branch), opts)
     }
 
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default
@@ -172,7 +183,12 @@ impl Database {
 
     /// Credentials of `user` as stored in the catalog of `branch` (module docs).
     pub fn role_auth(&self, branch: &str, user: &str) -> Result<Option<RoleAuth>> {
-        bootstrap::lookup_role_auth(self, branch, user)
+        bootstrap::lookup_role_auth(self, &BranchRef::name(branch), user)
+    }
+
+    /// Like [`Database::role_auth`] for a branch identified by id.
+    pub fn role_auth_by_id(&self, branch: BranchId, user: &str) -> Result<Option<RoleAuth>> {
+        bootstrap::lookup_role_auth(self, &BranchRef::id(branch), user)
     }
 
     /// Wire CancelRequest: `Engine::cancel_request(pid, secret)`; false for an unknown pid or a
@@ -205,7 +221,7 @@ fn bootstrap_initial_branch_if_needed(db: &Database) -> Result<()> {
     if is_bootstrapped(&head.tree)? {
         return Ok(());
     }
-    bootstrap::bootstrap_branch(db, &name)?;
+    bootstrap::bootstrap_branch(db, &BranchRef::name(name.as_str()))?;
     Ok(())
 }
 

@@ -283,7 +283,7 @@ impl Session {
         let env = if self.txn.is_some() {
             self.refresh_env()?
         } else {
-            let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+            let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &pgarbor_branches::BranchRef::id(self.handle.branch()))?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
             CatalogEnv::new(snapshot, &path, current)?
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?

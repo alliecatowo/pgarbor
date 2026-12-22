@@ -23,7 +23,7 @@ struct Catalogs {
 
 impl BranchCatalogs for Catalogs {
     fn env(&self, branch: &str) -> Result<CatalogEnv> {
-        CatalogEnv::new(crate::bootstrap::read_catalog(&self.db, branch)?.1, &self.search_path, self.user)
+        CatalogEnv::new(crate::bootstrap::read_catalog(&self.db, &pgarbor_branches::BranchRef::name(branch))?.1, &self.search_path, self.user)
     }
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn read(
         .with_hint("Query the table directly."));
     }
     // A role of the same name created separately is a different role.
-    let theirs = crate::bootstrap::read_catalog(db, branch)?.1.role_by_name(request.role_name).map(|r| r.oid);
+    let theirs = crate::bootstrap::read_catalog(db, &pgarbor_branches::BranchRef::name(branch))?.1.role_by_name(request.role_name).map(|r| r.oid);
     if theirs != Some(request.role) {
         return Err(PgError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
@@ -57,7 +57,7 @@ pub(crate) fn read(
     let mut startup_gucs = settings;
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
     let opts = SessionOptions { user: request.role_name.to_string(), startup_gucs, ..SessionOptions::default() };
-    let mut reader = crate::bootstrap::connect_internal(db, branch, opts)?;
+    let mut reader = crate::bootstrap::connect_internal(db, &pgarbor_branches::BranchRef::name(branch), opts)?;
     rows(&mut reader, check_interrupts, request)
 }
 

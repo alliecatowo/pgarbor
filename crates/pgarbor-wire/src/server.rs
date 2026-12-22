@@ -8,7 +8,7 @@
 //! ```
 //!
 //! ## `Server::start`
-//! 1. `cfg.validate()?`; `Shared::new(db, cfg)`;
+//! 1. `cfg.validate()?`; resolve `cfg.branch` to its id (a missing branch fails here); `Shared::new(db, cfg, id)`;
 //! 2. `listener::bind_all(&shared.config)?` (all-or-nothing);
 //! 3. one thread per listener running `listener::accept_with_cleanup` (names `pgarbor-accept-N`); an
 //!    accept-loop error is printed to stderr and requests stop of the whole server;
@@ -80,7 +80,8 @@ impl Server {
     /// Start listening (module docs).
     pub fn start(db: Database, cfg: ServerConfig) -> Result<Server> {
         cfg.validate()?;
-        let shared = Shared::new(db, cfg);
+        let branch = db.branch_id(&cfg.branch)?;
+        let shared = Shared::new(db, cfg, branch);
         let listeners = crate::listener::bind_all(&shared.config)?;
         let mut tcp_addrs = Vec::new();
         let mut unix_paths = Vec::new();
