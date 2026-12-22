@@ -249,13 +249,6 @@ struct FkParams<'a> {
     delete_set_columns: &'a [String],
 }
 
-fn reject_partitioned(rel: &Relation) -> Result<()> {
-    if rel.kind == RelKind::PartitionedTable {
-        return Err(PgError::unimplemented("CAT-12", "constraints on a partitioned table"));
-    }
-    Ok(())
-}
-
 impl<'a> CatalogTxn<'a> {
     // ------------------------------------------------------------------ private helpers
 
@@ -492,7 +485,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
-            no_inherit: false,
+            no_inherit: true,
             period: false,
             fk: None,
             check: None,
@@ -522,9 +515,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::unimplemented("CAT-12", "exclusion constraints on partitioned tables"));
-        }
         if matches!(p.method, IndexMethod::Gin | IndexMethod::Brin) {
             return Err(p.method.unsupported("exclusion constraints"));
         }
@@ -612,8 +602,13 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Constraint(con))?;
         self.con_record_index_created(index);
         self.record_created(ObjectAddress::constraint(coid));
+        // While CREATE TABLE runs, the partition key is stored (and checked) later.
         if !creating {
-            self.follow_up(FollowUp::BuildIndex { index, table });
+            if rel.kind == RelKind::PartitionedTable {
+                self.propagate_index(index)?;
+            } else {
+                self.follow_up(FollowUp::BuildIndex { index, table });
+            }
         }
         Ok(vec![coid])
     }
@@ -789,6 +784,7 @@ impl<'a> CatalogTxn<'a> {
                 .constraints
                 .values()
                 .find(|c| c.table == ref_oid && c.kind == ConstraintKind::PrimaryKey)
+                .filter(|c| self.data.indexes.get(&c.index).is_none_or(|i| i.valid))
                 .ok_or_else(|| errors::no_primary_key_for_referenced_table(&pkrel.name))?;
             let (cols, idx) = (pk.columns.clone(), pk.index);
             if self.data.indexes.get(&idx).is_some_and(|i| !i.immediate) {
@@ -1014,10 +1010,7 @@ impl<'a> CatalogTxn<'a> {
     /// (PK: the NOT NULL constraints it created, then the PK constraint).
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
-        let rel = self.con_check_target(table, "ADD CONSTRAINT")?;
-        if matches!(spec.kind, ConstraintSpecKind::Exclusion { .. }) {
-            reject_partitioned(&rel)?;
-        }
+        self.con_check_target(table, "ADD CONSTRAINT")?;
         self.con_add(table, spec, false)
     }
 
@@ -1130,10 +1123,6 @@ impl<'a> CatalogTxn<'a> {
             }
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
-        if matches!(con.kind, ConstraintKind::Exclusion) {
-            reject_partitioned(&rel)?;
-        }
-
         if con.kind == ConstraintKind::NotNull {
             if let Some(&attnum) = con.columns.first() {
                 let col_name = rel.column(attnum).map(|c| c.name.clone()).unwrap_or_default();
@@ -1233,6 +1222,20 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// ALTER TABLE ONLY `table` ADD PRIMARY KEY / UNIQUE / EXCLUDE on a partitioned table: the
+    /// partitions get no index, so the new one is invalid while there are any.
+    pub(crate) fn add_index_constraint_only(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<()> {
+        self.con_check_target(table, "ADD CONSTRAINT")?;
+        // The table has no rows of its own: nothing to build or validate.
+        for oid in self.con_add(table, spec, true)? {
+            let index = self.data.constraints.get(&oid).map_or(0, |c| c.index);
+            if index != 0 {
+                self.leave_index_unpropagated(index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// ALTER TABLE ALTER CONSTRAINT c [NOT] DEFERRABLE / INITIALLY ... / [NOT] ENFORCED: FK only for
     /// deferrability (`errors::constraint_not_foreign_key`, 42809); `initially_deferred` without
     /// `deferrable` -> 42601? (binder). Updates the flags.
@@ -1246,9 +1249,6 @@ impl<'a> CatalogTxn<'a> {
         enforced: Option<bool>,
     ) -> Result<()> {
         let rel = self.con_check_target(table, "ALTER CONSTRAINT")?;
-        if self.con_find(table, name).is_none_or(|c| c.kind != ConstraintKind::ForeignKey) {
-            reject_partitioned(&rel)?;
-        }
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };

@@ -32,7 +32,7 @@
 //! | confrelid | `fk.ref_table` or 0 |
 //! | confupdtype, confdeltype, confmatchtype | FK: `FkAction::as_char` x2 and `FkMatch::as_char`; every OTHER constraint: `Char(b' ')` (a space - oracle) |
 //! | conislocal, coninhcount | fields |
-//! | connoinherit | `no_inherit` OR kind in {PrimaryKey, Unique, ForeignKey, Exclusion} (oracle: PK/UNIQUE/FK rows show `t`, CHECK and NOT NULL `f`) |
+//! | connoinherit | `no_inherit` OR kind ForeignKey, or in {PrimaryKey, Unique, Exclusion} without a parent (oracle: PK/UNIQUE/FK rows show `t`, those a partition got from its parent `f`, CHECK and NOT NULL `f`) |
 //! | conperiod | field |
 //! | conkey | `d::int2_array(columns)`; NULL when `columns` is empty (domain constraints, constraints without columns) |
 //! | confkey | FK `ref_columns` else NULL |
@@ -179,11 +179,13 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint) -> Result<Row> {
         Some(f) => (f.on_update.as_char(), f.on_delete.as_char(), f.match_type.as_char()),
         None => (b' ', b' ', b' '),
     };
+    // The constraint a partition got from its parent's index is inheritable; one it had before is not.
     let no_inherit = c.no_inherit
-        || matches!(
-            c.kind,
-            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::ForeignKey | ConstraintKind::Exclusion
-        );
+        || match c.kind {
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0,
+            ConstraintKind::ForeignKey => true,
+            _ => false,
+        };
     let confkey = fk.map_or(Datum::Null, |f| nonempty(f.ref_columns.as_slice(), d::int2_array));
     let conpfeqop = fk.map_or(Datum::Null, |f| nonempty(f.pf_eq_ops.as_slice(), d::oid_array));
     let conppeqop = fk.map_or(Datum::Null, |f| nonempty(f.pp_eq_ops.as_slice(), d::oid_array));
