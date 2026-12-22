@@ -176,7 +176,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             let columns_only = proc.name == "pg_get_statisticsobjdef_columns";
-            Ok(opt_text(crate::ddl::statistics::statistics_definition(env, oid, columns_only)?))
+            let print = |table, e: &crate::StoredExpr| ctx.session.pretty_expr(env, table, e);
+            Ok(opt_text(crate::ddl::statistics::statistics_definition(env, oid, columns_only, &print)?))
         }
         "pg_get_statisticsobjdef_expressions" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };

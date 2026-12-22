@@ -58,3 +58,22 @@ fn type_change_looks_up_exclusion_operators_again() {
     let e = s.simple_query("INSERT INTO t VALUES (1.0)").expect_err("conflict");
     assert_eq!(e.sqlstate.code(), "23P01");
 }
+
+#[test]
+fn stored_expressions_are_printed_as_postgresql_analyzes_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (d timestamptz CHECK (d IS DISTINCT FROM NULL), b varchar(10) CHECK (b IN ('a', 'b')))");
+    execute(&mut s, "CREATE STATISTICS st ON d, (lower(b::text)) FROM t");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"),
+        vec![
+            vec![text("CHECK (((b)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])))")],
+            vec![text("CHECK ((d IS NOT NULL))")],
+        ]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext"),
+        vec![vec![text("CREATE STATISTICS public.st ON d, lower(b::text) FROM t")]]
+    );
+}

@@ -5,6 +5,7 @@
 //! The binder resolves the table, folds names and binds expressions; everything else happens here, in
 //! PG's order: relation kind, ownership, schema, existing name, number of columns, columns and
 //! expressions, statistics kinds, minimum width, duplicates.
+use crate::deparse::ExprPrinter;
 use crate::data::CatalogData;
 use crate::ddl::ext_spec::{AlterExt, ExtObjRef, QName, StatisticsKey, StatisticsSpec};
 use crate::env::CatalogEnv;
@@ -634,7 +635,12 @@ fn oid_cell(row: &[Option<&str>], col: usize) -> Option<Oid> {
 }
 
 /// `pg_get_statisticsobjdef(oid)`; `columns_only` = `pg_get_statisticsobjdef_columns`.
-pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> Result<Option<String>> {
+pub fn statistics_definition(
+    env: &CatalogEnv,
+    oid: Oid,
+    columns_only: bool,
+    printer: ExprPrinter,
+) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(s) = snap.statistic_ext(oid) else { return Ok(None) };
     let rel = snap.relation(s.relation).ok_or_else(|| errors::cache_lookup_failed("relation", s.relation))?;
@@ -643,7 +649,9 @@ pub fn statistics_definition(env: &CatalogEnv, oid: Oid, columns_only: bool) -> 
         let name = rel.column(*key).map(|c| c.name.as_str()).unwrap_or_default();
         items.push(quote_identifier(name)?);
     }
-    items.extend(s.exprs.iter().map(|e| expression_item(&e.sql)));
+    for e in &s.exprs {
+        items.push(expression_item(&printer(s.relation, e)?));
+    }
     let items = items.join(", ");
     if columns_only {
         return Ok(Some(items));
