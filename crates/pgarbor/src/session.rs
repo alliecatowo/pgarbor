@@ -64,8 +64,6 @@ pub struct Session {
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
     pub(crate) listen: RefCell<ListenState>,
-    /// PL/pgSQL routines compiled by this session, which keep the name they were compiled under.
-    pub(crate) compiled_routines: pgarbor_exec::plpgsql::compiled::CompiledRoutines,
     /// Extended protocol: an error happened and messages must be skipped until Sync (informational;
     /// the wire layer implements the skipping).
     pub(crate) error_since_sync: bool,

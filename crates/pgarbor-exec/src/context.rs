@@ -154,10 +154,6 @@ pub trait EngineServices {
     fn backend_pid(&self) -> i32 {
         0
     }
-    /// The PL/pgSQL routines this session has compiled. `None`: every call compiles anew.
-    fn compiled_routines(&self) -> Option<&crate::plpgsql::compiled::CompiledRoutines> {
-        None
-    }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())
     }
