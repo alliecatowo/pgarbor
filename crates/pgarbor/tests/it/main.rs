@@ -100,3 +100,5 @@ mod sql_review_164;
 mod sql_review_165;
 mod sql_review_166;
 mod bundled_extensions;
+mod sql_aclitem_roles;
+mod sql_privilege_checks;
