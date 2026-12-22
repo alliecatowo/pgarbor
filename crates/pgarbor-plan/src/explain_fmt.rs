@@ -1207,3 +1207,15 @@ mod tests {
         assert_eq!(with_removed_by_filter(&[], Some(actual), true).len(), 0);
     }
 }
+
+#[cfg(test)]
+mod string_list_tests {
+    use super::{json_write, Val};
+
+    #[test]
+    fn json_string_lists_stay_on_one_line() {
+        let mut out = String::new();
+        json_write(&Val::Arr(vec![Val::Str("a".into()), Val::Str("b".into())]), 0, &mut out);
+        assert_eq!(out, "[\"a\", \"b\"]");
+    }
+}
