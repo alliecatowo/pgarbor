@@ -86,7 +86,7 @@ fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
     let row = |a: &str, b: &str| vec![vec![pgarbor_types::Datum::Int4(1), pgarbor_types::Datum::Text(a.into()), pgarbor_types::Datum::Text(b.into())]];
     assert_eq!(rows(&mut s, "INSERT INTO p VALUES (1, 'A', 'B') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING *"), row("A", "b"));
     assert_eq!(
-        rows(&mut s, 
+        rows(&mut s,
             "INSERT INTO p VALUES (1, 'A2', 'B2') ON CONFLICT (id) DO UPDATE SET b = p.a || EXCLUDED.b \
              WHERE p.b = 'b' AND EXCLUDED.a = 'A2' RETURNING *"
         ),
