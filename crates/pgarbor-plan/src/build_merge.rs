@@ -157,7 +157,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         rels,
         level,
     };
-    let input = planner::plan_logical(st, &joined)?;
+    let mut input = planner::plan_logical(st, &joined)?;
 
     // Slots of the physical join output.
     let in_vars: Vec<BoundExpr> = input.vars.clone();
@@ -330,6 +330,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
+    crate::inherit::name_only_member(&mut input, &table);
     let node = ModifyTableNode {
         op: ModifyOp::Merge,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },

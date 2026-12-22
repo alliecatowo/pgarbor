@@ -387,6 +387,8 @@ struct TNode {
     actual: Option<NodeActual>,
     /// The planner had to use a node of a kind that is switched off.
     disabled: bool,
+    /// Tables that are changed instead of the one the statement names, which is the head of their tree.
+    members: Vec<String>,
     props: Vec<Prop>,
     children: Vec<TNode>,
 }
@@ -601,6 +603,7 @@ impl<'a> Builder<'a> {
                         cost: first.cost,
                         actual: actual.map(NodeActual::per_loop),
                         disabled: false,
+                        members: Vec::new(),
                         props: actual.map(|a| space_props(&a.scan, text)).unwrap_or_default(),
                         children: vec![first, second],
                     }
@@ -748,6 +751,7 @@ impl<'a> Builder<'a> {
                     cost,
                     actual: filled,
                     disabled: false,
+                    members: Vec::new(),
                     props: table.map(|t| t.props(text)).unwrap_or_default(),
                     children: vec![inner],
                 });
@@ -763,6 +767,15 @@ impl<'a> Builder<'a> {
             }
         }
         children.extend(sub_blocks);
+        let mut members = Vec::new();
+        if let NodeKind::ModifyTable(m) = &node.kind {
+            let mut tables = Vec::new();
+            crate::inherit::changed_members(&m.input, &m.target.table, &mut tables);
+            let verb = label.split(' ').next().unwrap_or_default();
+            for table in tables {
+                members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
+            }
+        }
         Ok(TNode {
             label,
             node_type,
@@ -772,6 +785,7 @@ impl<'a> Builder<'a> {
             cost: Some(node.est),
             actual: actual.map(NodeActual::per_loop),
             disabled: is_disabled(&node.kind, &self.session.planner),
+            members,
             props: self.runtime_props(node, actual),
             children,
         })
@@ -852,17 +866,14 @@ impl<'a> Builder<'a> {
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
             NodeKind::FunctionScan(s) => {
-                let single = match s.funcs.as_slice() {
-                    [only] => match &only.expr.kind {
-                        ExprKind::FuncCall(f) => Some(f.name.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let x = match single {
-                    Some(name) => vec![("Function Name", vstr(&name))],
-                    None => Vec::new(),
-                };
+                let mut x = Vec::new();
+                if let Some(name) = s.function_name() {
+                    x.push(("Function Name", vstr(name)));
+                    if verbose {
+                        x.push(("Schema", vstr(&s.schema)));
+                    }
+                }
+                x.push(("Alias", vstr(&s.alias)));
                 ("Function Scan", x)
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
@@ -1173,6 +1184,7 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     if t.disabled {
         out.push(format!("{pad}Disabled: true"));
     }
+    out.extend(t.members.iter().map(|m| format!("{pad}{m}")));
     for p in &t.props {
         out.push(format!("{}{}: {}", pad, p.key, prop_text(&p.value)));
     }
@@ -1498,6 +1510,7 @@ mod tests {
             cost: None,
             actual: None,
             disabled: false,
+            members: Vec::new(),
             props: props
                 .iter()
                 .map(|(k, v)| Prop { key: k.to_string(), value: PropValue::Text(v.to_string()) })

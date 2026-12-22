@@ -47,6 +47,7 @@ mod qual_order;
 mod relstats;
 mod scan_cost;
 mod semijoin;
+mod prune;
 pub mod pushdown;
 pub mod setop;
 pub mod setrefs;

@@ -12,6 +12,7 @@
 //! `ROW(member oid, rowid)` for members other than the parent itself (`pgarbor_exec::dml_inherit`
 //! decodes it). The scan's pushed-down quals are translated to each member's attnums.
 use pgarbor_catalog::model::Relation;
+use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
 use pgarbor_types::{Datum, TypeId};
@@ -22,6 +23,7 @@ use crate::index;
 use crate::narrow;
 use crate::logical::{LogicalPlan, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
+use crate::prune;
 use crate::planner::rowid_slot;
 use crate::wanted::Wanted;
 
@@ -75,8 +77,15 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         out_cols.push(col);
     }
     let mut children: Vec<PlanNode> = Vec::new();
-    for member in snap.inheritance_tree(parent.oid) {
+    let never = quals.iter().any(BoundExpr::is_false_const);
+    let excluded = prune::excluded(st, &prel, rt, &quals)?;
+    for member in members(&snap, parent.oid) {
         let Some(mrel) = snap.relation(member) else { continue };
+        if never || excluded.contains(&member) {
+            // A new partition or another bound can bring it back.
+            st.note_relation(member)?;
+            continue;
+        }
         if !mrel.kind.has_storage() && mrel.kind != pgarbor_catalog::model::RelKind::ForeignTable {
             continue;
         }
@@ -91,7 +100,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             oid: member,
             schema,
             name: mrel.name.clone(),
-            alias: if member == parent.oid { parent.alias.clone() } else { mrel.name.clone() },
+            alias: parent.alias.clone(),
             ncols: mrel.columns.len() as u32,
             col_types: col_types.clone(),
         };
@@ -184,6 +193,11 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         }
         1 => Ok(children.pop().unwrap_or_else(|| PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new()))),
         _ => {
+            for (i, child) in children.iter_mut().enumerate() {
+                if let Some(table) = scanned_table(child) {
+                    table.alias = format!("{}_{}", parent.alias, i + 1);
+                }
+            }
             let ests: Vec<_> = children.iter().map(|c| c.est).collect();
             let rows: f64 = ests.iter().map(|e| e.rows).sum();
             let width_b = ests.iter().map(|e| e.width).max().unwrap_or_default();
@@ -193,6 +207,54 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             node.est = est;
             Ok(node)
         }
+    }
+}
+
+/// The tables of the tree of `table`, in the order PostgreSQL reads them: partitions by their bounds, each with all that
+/// is below it.
+fn members(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
+    if !snap.is_partitioned(table) {
+        return snap.inheritance_tree(table);
+    }
+    snap.ordered_children(table).into_iter().flat_map(|child| members(snap, child)).collect()
+}
+
+/// If `input` reads only one member of the tree of `target`, which a statement changes, name it as one of several:
+/// the name of the target is that of the whole tree there.
+pub(crate) fn name_only_member(input: &mut PlanNode, target: &TableRef) {
+    if let Some(table) = scanned_table(input) {
+        if table.oid != target.oid && table.alias == target.alias {
+            table.alias = format!("{}_1", target.alias);
+        }
+        return;
+    }
+    input.children_mut().into_iter().for_each(|child| name_only_member(child, target));
+}
+
+/// The members of the tree of `target` that `input` reads, in their order.
+pub(crate) fn changed_members<'a>(input: &'a PlanNode, target: &TableRef, out: &mut Vec<&'a TableRef>) {
+    let table = match &input.kind {
+        NodeKind::SeqScan(n) => Some(&n.table),
+        NodeKind::IndexScan(n) => Some(&n.table),
+        NodeKind::BitmapHeapScan(n) => Some(&n.table),
+        _ => None,
+    };
+    let numbered = |alias: &str| alias.strip_prefix(target.alias.as_str()).and_then(|a| a.strip_prefix('_')).is_some_and(|n| n.parse::<u32>().is_ok());
+    if let Some(table) = table.filter(|t| numbered(&t.alias)) {
+        out.push(table);
+    }
+    input.children().into_iter().for_each(|child| changed_members(child, target, out));
+}
+
+/// The table a member of an inheritance tree is read from.
+pub(crate) fn scanned_table(node: &mut PlanNode) -> Option<&mut TableRef> {
+    match &mut node.kind {
+        NodeKind::Project(n) => scanned_table(&mut n.input),
+        NodeKind::Filter(n) => scanned_table(&mut n.input),
+        NodeKind::SeqScan(n) => Some(&mut n.table),
+        NodeKind::IndexScan(n) => Some(&mut n.table),
+        NodeKind::BitmapHeapScan(n) => Some(&mut n.table),
+        _ => None,
     }
 }
 

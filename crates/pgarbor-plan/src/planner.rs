@@ -443,9 +443,19 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
+            let schema = match items.first().map(|item| &item.expr.kind) {
+                Some(ExprKind::FuncCall(call)) => {
+                    let snapshot = st.ctx.env.snapshot();
+                    let own = snapshot.function(call.func).and_then(|f| snapshot.namespace(f.namespace));
+                    own.map_or_else(|| "pg_catalog".to_string(), |s| s.name.clone())
+                }
+                _ => String::new(),
+            };
             let kind = NodeKind::FunctionScan(FunctionScan {
                 funcs: items,
                 with_ordinality: *with_ordinality,
+                alias: range_alias(st, scan.rt_index),
+                schema,
                 filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "function", rows)
@@ -555,9 +565,9 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     };
     let is_relation = matches!(
         child.kind,
-        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_)
+        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::Append(_)
     );
-    if is_relation && is_const_false(std::slice::from_ref(&predicate)) && !has_row_identity(&child) {
+    if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
     }
     let rows = child.est.rows * cost::selectivity(&predicate)?;
@@ -620,10 +630,6 @@ pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut
 
 fn is_const_false(quals: &[BoundExpr]) -> bool {
     matches!(quals, [q] if q.is_false_const() || q.is_null_const())
-}
-
-fn has_row_identity(node: &PlanNode) -> bool {
-    node.vars.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == ROWID_ATTNUM))
 }
 
 /// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
@@ -791,8 +797,9 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             }
             find_rowid_slot(children[1], rt).map(|slot| slot + outer.width() as u32)
         }
-        // The `Project` that puts the sides of a swapped join back in order.
-        NodeKind::Project(_) => node
+        // The `Project` that puts the sides of a swapped join back in order, a relation without rows, or the
+        // members of an inheritance tree.
+        NodeKind::Project(_) | NodeKind::Result(_) | NodeKind::Append(_) => node
             .vars
             .iter()
             .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == ROWID_ATTNUM))

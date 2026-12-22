@@ -34,10 +34,13 @@ use crate::error::row_lock_not_available;
 use crate::eval::eval_qual;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
-use crate::tabledesc::TableDesc;
+use crate::dml_inherit::row_identity;
+use crate::tabledesc::{table_desc, TableDesc};
 
 /// One locked table, resolved at build time.
 struct LockTargetRt {
+    /// The tables its rows are read from, if it is the head of an inheritance tree.
+    members: Vec<Oid>,
     td: Rc<TableDesc>,
     /// Input slot holding the table's rowid.
     rowid_slot: usize,
@@ -52,7 +55,7 @@ struct LockTargetRt {
 /// The `LockRows` operator (module docs). Owns copies of everything it needs.
 struct LockRowsOp {
     /// Row ids of the row returned last, one per target.
-    last: Vec<Option<u64>>,
+    last: Vec<Option<(Oid, u64)>>,
     tables_locked: bool,
     input: Box<dyn RowSource>,
     strength: LockStrength,
@@ -109,7 +112,14 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
                 b.cx.txn.check_writable(what)?;
             }
         }
-        targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols, system: t.system.clone() });
+        let mut members = Vec::new();
+        let snapshot = b.cx.se.env.snapshot();
+        let tree = snapshot.inheritance_tree(t.table_oid);
+        if tree.len() > 1 {
+            crate::trigger_stats::add_scanned(&n.input, &mut members);
+            members.retain(|m| tree.contains(m));
+        }
+        targets.push(LockTargetRt { members, td, rowid_slot, ncols, start: rowid_slot - ncols, system: t.system.clone() });
     }
     let quals = quals_of(&n.input)?;
     Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, quals, tables_locked: false }))
@@ -118,13 +128,21 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
 impl RowSource for LockRowsOp {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         for (i, t) in self.targets.iter().enumerate() {
-            out.push(RowPosition { table: t.td.oid, rowid: self.last.get(i).copied().flatten(), locked: true });
+            let last = self.last.get(i).copied().flatten();
+            if t.members.is_empty() {
+                out.push(RowPosition { table: t.td.oid, rowid: last.map(|l| l.1), locked: true });
+            }
+            for &table in &t.members {
+                out.push(RowPosition { table, rowid: last.filter(|l| l.0 == table).map(|l| l.1), locked: true });
+            }
         }
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.tables_locked {
-            lock_target_tables(ex, self.targets.iter().map(|t| t.td.oid))?;
+            let snapshot = ex.cx.se.env.snapshot().clone();
+            let tables: Vec<Oid> = self.targets.iter().flat_map(|t| snapshot.inheritance_tree(t.td.oid)).collect();
+            lock_target_tables(ex, tables.into_iter())?;
             self.tables_locked = true;
             // PG takes the command id of a locking query when it starts.
             ex.output_command()?;
@@ -138,7 +156,7 @@ impl RowSource for LockRowsOp {
                 }
             };
             if lock_row_targets(ex, &self.targets, &self.quals, self.strength, self.wait, &mut row)? {
-                self.last = self.targets.iter().map(|t| rowid_of(&row, t.rowid_slot)).collect::<Result<_>>()?;
+                self.last = self.targets.iter().map(|t| identity_of(&row, t)).collect::<Result<_>>()?;
                 return Ok(Some(row));
             }
         }
@@ -163,26 +181,29 @@ fn lock_row_targets(
     let multi = targets.len() > 1;
     let mut changed = false;
     for t in targets {
-        let rowid = match rowid_of(row, t.rowid_slot)? {
-            Some(rowid) => rowid,
+        let (table, rowid) = match identity_of(row, t)? {
+            Some(identity) => identity,
             // Outer-joined side without a match: nothing to lock.
             None => continue,
         };
+        let member = if table == t.td.oid { None } else { Some(table_desc(&*ex.cx, table)?) };
+        let td = member.as_ref().unwrap_or(&t.td);
         let mode = lock_mode(strength);
         let policy = wait_policy(wait);
-        if rowstore::written_since_query_start(ex, t.td.oid, rowid) {
+        if rowstore::written_since_query_start(ex, table, rowid) {
             return Ok(false);
         }
-        let read = rowstore::version_at_open(ex, t.td.oid, rowid)?;
-        let lock = match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
-            RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(t.td.oid, rowid) => RowLock::Changed(latest),
+        let read = rowstore::version_at_open(ex, table, rowid)?;
+        let lock = match rowstore::lock_row(ex, td, rowid, mode, policy)? {
+            RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(table, rowid) => RowLock::Changed(latest),
             lock => lock,
         };
         match lock {
             RowLock::Gone => return Ok(false),
-            RowLock::Current(_) => rowstore::mark_locked(ex, t.td.oid, rowid, mode)?,
+            RowLock::Current(_) => rowstore::mark_locked(ex, table, rowid, mode)?,
             RowLock::Changed(latest) => {
-                if multi {
+                // The conditions to check again are those on the columns of the table itself, not of a member.
+                if multi || member.is_some() {
                     return Err(concurrent_update_error());
                 }
                 rowstore::mark_locked(ex, t.td.oid, rowid, mode)?;
@@ -192,7 +213,7 @@ fn lock_row_targets(
             }
             RowLock::NotAvailable => match wait {
                 LockWait::SkipLocked => return Ok(false),
-                LockWait::NoWait | LockWait::Block => return Err(row_lock_not_available(&t.td.name)),
+                LockWait::NoWait | LockWait::Block => return Err(row_lock_not_available(&td.name)),
             },
         }
     }
@@ -225,18 +246,9 @@ fn wait_policy(wait: LockWait) -> WaitPolicy {
     }
 }
 
-/// Rowid of the target in `slot`: `Ok(None)` for a NULL slot, the row id behind the `ctid` the
-/// scan stored there, XX000 for anything else (executor bug).
-fn rowid_of(row: &[Datum], slot: usize) -> Result<Option<u64>> {
-    match row.get(slot) {
-        Some(Datum::Null) => Ok(None),
-        Some(d @ Datum::Int8(_)) => Ok(Some(pgarbor_types::tid::to_rowid(d)?)),
-        Some(_) => Err(PgError::internal(format!("LockRows rowid slot {slot} does not hold a rowid"))),
-        None => Err(PgError::internal(format!(
-            "LockRows rowid slot {slot} is outside the input row of {} slots",
-            row.len()
-        ))),
-    }
+/// The table and row id of the row of `t` in `row`. The table is a member of the tree of `t` if that has members.
+fn identity_of(row: &[Datum], t: &LockTargetRt) -> Result<Option<(Oid, u64)>> {
+    row_identity(row, Some(t.rowid_slot as u32), t.td.oid)
 }
 
 /// Overwrite the `ncols` slots starting at `start` with the latest committed image of the table
@@ -291,20 +303,20 @@ mod tests {
     #[test]
     fn null_rowid_slot_is_skipped() {
         let row = vec![Datum::Int4(1), Datum::Null];
-        assert_eq!(rowid_of(&row, 1).unwrap(), None);
+        assert_eq!(row_identity(&row, Some(1), 7).unwrap(), None);
     }
 
     #[test]
     fn ctid_slot_gives_the_row_id() {
         let row = vec![Datum::Int4(1), pgarbor_types::tid::from_rowid(1000).unwrap()];
-        assert_eq!(rowid_of(&row, 1).unwrap(), Some(1000));
+        assert_eq!(row_identity(&row, Some(1), 7).unwrap(), Some((7, 1000)));
     }
 
     #[test]
     fn bad_rowid_slots_are_internal_errors() {
         let row = vec![Datum::Int4(1), Datum::Text("x".to_string())];
-        assert_eq!(rowid_of(&row, 1).unwrap_err().sqlstate, SqlState::INTERNAL_ERROR);
-        assert_eq!(rowid_of(&row, 5).unwrap_err().sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(row_identity(&row, Some(1), 7).unwrap_err().sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(row_identity(&row, Some(5), 7).unwrap_err().sqlstate, SqlState::INTERNAL_ERROR);
     }
 
     #[test]

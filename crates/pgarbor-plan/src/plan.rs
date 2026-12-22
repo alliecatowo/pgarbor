@@ -720,7 +720,21 @@ pub struct FunctionItem {
 pub struct FunctionScan {
     pub funcs: Vec<FunctionItem>,
     pub with_ordinality: bool,
+    /// The name of the range table entry (EXPLAIN).
+    pub alias: String,
+    /// Schema of the function, if there is only one (EXPLAIN).
+    pub schema: String,
     pub filter: Option<BoundExpr>,
+}
+
+impl FunctionScan {
+    /// The name of the function, if there is only one and it is not a value with a syntax of its own (`CURRENT_DATE`).
+    pub fn function_name(&self) -> Option<&str> {
+        match self.funcs.as_slice() {
+            [FunctionItem { expr: BoundExpr { kind: ExprKind::FuncCall(call), .. }, .. }] => Some(&call.name),
+            _ => None,
+        }
+    }
 }
 
 /// CTE reference. Output row: the CTE's output columns. `filter` over that row.

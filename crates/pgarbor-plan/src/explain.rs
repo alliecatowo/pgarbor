@@ -173,7 +173,7 @@ pub fn node_label(node: &PlanNode, verbose: bool) -> Result<String> {
 
 /// `schema.name alias` for a relation (PG `ExplainTargetRel`): schema only in VERBOSE, alias only when it
 /// differs from the relation name. Every identifier is quoted with `quote_identifier`.
-fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
+pub(crate) fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
     let mut text = String::new();
     if verbose && !table.schema.is_empty() {
         text.push_str(&quote_identifier(&table.schema)?);
@@ -235,10 +235,17 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
-        NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
-            Some(ExprKind::FuncCall(call)) => format!("Function Scan on {}", quote_identifier(&call.name)?),
-            _ => return Err(PgError::new(SqlState::INTERNAL_ERROR, "function scan without a function call")),
-        },
+        NodeKind::FunctionScan(f) => {
+            let mut text = "Function Scan on".to_string();
+            if let Some(name) = f.function_name() {
+                let schema = if verbose { format!("{}.", quote_identifier(&f.schema)?) } else { String::new() };
+                text.push_str(&format!(" {schema}{}", quote_identifier(name)?));
+            }
+            if f.function_name() != Some(f.alias.as_str()) {
+                text.push_str(&format!(" {}", quote_identifier(&f.alias)?));
+            }
+            text
+        }
         NodeKind::TransitionScan(_) => "Named Tuplestore Scan".to_string(),
         NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
@@ -1048,7 +1055,13 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
-        NodeKind::FunctionScan(f) => push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::FunctionScan(f) => {
+            if verbose {
+                let calls: Vec<BoundExpr> = f.funcs.iter().map(|item| item.expr.clone()).collect();
+                props.push(prop_text("Function Call", render_all(st, &calls, sc_scan)?.join(", ")));
+            }
+            push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?;
+        }
         NodeKind::CteScan(c) => push_filter(st, &mut props, "Filter", c.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::WorkTableScan(w) => push_filter(st, &mut props, "Filter", w.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::TransitionScan(t) => push_filter(st, &mut props, "Filter", t.filter.as_ref(), &pend_all, sc_scan)?,
