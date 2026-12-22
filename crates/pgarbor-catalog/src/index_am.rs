@@ -348,11 +348,11 @@ mod tests {
         assert_eq!(key_rule(10064), Some(KeyRule::GinArray));
         assert_eq!(key_rule(10090), Some(KeyRule::GinJsonb));
         assert_eq!(key_rule(10091), Some(KeyRule::GinJsonbPath));
-        assert_eq!(key_rule(3659), Some(KeyRule::TsVector));
-        assert_eq!(key_rule(3655), Some(KeyRule::TsVector));
+        assert_eq!(key_rule(10073), Some(KeyRule::TsVector));
+        assert_eq!(key_rule(10072), Some(KeyRule::TsVector));
         assert!(KeyRule::TsVector.answers(1));
         assert!(KeyRule::TsVector.answers(2));
-        assert_eq!(search_strategy(3659, 3636), Some(1)); // tsvector @@ tsquery
+        assert_eq!(search_strategy(10073, 3636), Some(1)); // tsvector @@ tsquery
         for row in builtin_opclass_rows() {
             let rule = key_rule(row.oid);
             match row.method {
