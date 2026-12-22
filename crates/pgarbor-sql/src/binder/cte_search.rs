@@ -11,7 +11,8 @@ use sqlparser::ast::{With,
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
+use super::{coerce, expr};
 use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER};
 
 struct Search {
@@ -28,6 +29,25 @@ struct Cycle {
     to: String,
     default: String,
     columns: Vec<String>,
+}
+
+impl Cycle {
+    /// The TO and DEFAULT values as SQL, both of their common type (PG `analyzeCTE`). CASE picks a
+    /// common type from its ELSE before its THEN, so this spelling resolves TO first, as PG does.
+    fn mark_values(&self, b: &mut Binder) -> Result<[String; 2]> {
+        let mut query = parse_query(&format!("SELECT {}, {}", self.to, self.default))?;
+        let mut values = Vec::with_capacity(2);
+        for item in &select_of(&mut query)?.projection {
+            let SelectItem::UnnamedExpr(value) = item else { return Err(malformed()) };
+            let mut arg = expr::bind_arg(b, value, ExprCtx::select_list())?;
+            // A position in this scratch query means nothing in the statement.
+            arg.pos = (self.position != 0).then_some(self.position);
+            values.push(arg);
+        }
+        coerce::coerce_to_common(b, values, "CYCLE")?;
+        let (to, default) = (&self.to, &self.default);
+        Ok([false, true].map(|then| format!("CASE WHEN {then} THEN {default} ELSE {to} END")))
+    }
 }
 
 pub(super) struct Clauses {
@@ -292,15 +312,16 @@ impl Clauses {
         }
         let mut stop = None;
         if let Some(c) = &self.cycle {
+            let [to, default] = c.mark_values(b)?;
             let (mark, path) = (quote(&c.mark), quote(&c.path));
             pass(&c.mark);
             let prev = pass(&c.path);
             let key = row(&c.columns);
-            left_items.push(format!("{} AS {mark}", c.default));
+            left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
-            right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {} ELSE {} END AS {mark}", c.to, c.default));
+            right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {to} ELSE {default} END AS {mark}"));
             right_items.push(format!("array_cat({prev}, ARRAY[{key}]) AS {path}"));
-            stop = Some(format!("SELECT {}.{mark} <> {}", quote(&alias), c.to));
+            stop = Some(format!("SELECT {}.{mark} <> {to}", quote(&alias)));
         }
         inner_columns.extend(hidden);
         for sql in previous {
