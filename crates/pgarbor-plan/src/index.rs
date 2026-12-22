@@ -1020,9 +1020,12 @@ mod tests {
     }
 
     fn op(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let operator = pgarbor_types::catalog_data::operators_named(name)
+            .find(|o| o.left == l.ty.oid && o.right == r.ty.oid)
+            .expect("builtin comparison in test fixture");
         BoundExpr::new(
             ExprKind::Op(Box::new(OpExpr {
-                op: OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true },
+                op: OpRef { op: operator.oid, proc: operator.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true },
                 args: vec![l, r],
             })),
             TypeId::BOOL,
