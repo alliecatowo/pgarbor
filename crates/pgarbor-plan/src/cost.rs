@@ -39,8 +39,6 @@ const NOT_EQ_SEL: f64 = 0.995;
 const DEFAULT_NUM_DISTINCT: f64 = 200.0;
 /// Row estimate of a virtual catalog relation without a row-count hint.
 pub(crate) const VIRTUAL_REL_ROWS: f64 = 100.0;
-/// Row estimate of a set-returning function (PG `prorows` default for SRFs).
-const SRF_ROWS: f64 = 1000.0;
 pub(crate) const CPU_TUPLE_COST: f64 = 0.01;
 pub(crate) const CPU_OPERATOR_COST: f64 = 0.0025;
 const SEQ_PAGE_COST: f64 = 1.0;
@@ -80,7 +78,7 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
             let mut rows = 1.0_f64;
             for item in funcs {
                 let r = match &item.expr.kind {
-                    ExprKind::FuncCall(fc) if fc.retset => SRF_ROWS,
+                    ExprKind::FuncCall(fc) if fc.retset => crate::func_rows::estimate(st.ctx.env, fc).max(1.0),
                     _ => 1.0,
                 };
                 if r > rows {
@@ -519,7 +517,7 @@ mod tests {
             ncols: 1,
             col_types: vec![TypeId::INT4],
         };
-        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false }
+        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new() }
     }
 
     #[test]

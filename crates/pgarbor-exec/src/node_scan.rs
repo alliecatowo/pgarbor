@@ -12,7 +12,7 @@
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
 //!   `needed` mask (`false` entries stay `Null`). Output row = table row (`ncols` slots; dropped
-//!   columns `Null`) and, if `with_rowid`, one trailing `ctid` (`tid::from_rowid(rowid)`). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
+//!   columns `Null`) and, if `with_rowid`, one trailing row identity (`tid::from_rowid(rowid)`), then the `system` columns. `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
 //! * `ex.check_interrupts()` at least once per 1024 rows examined.
 //!
 //! ## IndexScan (btree; entry layout in `index_key`)
@@ -68,7 +68,8 @@ use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::exec_session::ExecSessionInfo;
-use crate::index_key::{interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::index_key::{entry_value, interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
@@ -185,8 +186,8 @@ fn cartesian(lists: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
     acc
 }
 
-/// Values of one equality column in index order. `Ok(None)` = no row can match (a NULL value).
-fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Option<Vec<Datum>>> {
+/// Values of one equality column, in index order when `sorted`. `Ok(None)` = no row can match (a NULL value).
+fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn, sorted: bool) -> Result<Option<Vec<Datum>>> {
     match eq {
         KeyEq::IsNull => Ok(Some(vec![Datum::Null])),
         KeyEq::Value(e) => {
@@ -216,7 +217,7 @@ fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Op
                 }
                 vals.push(assign_cast(ex, item, elem_ty, col.ty)?);
             }
-            Ok(Some(sort_dedup(&ex.cx.se.env, col, vals)?))
+            Ok(Some(if sorted { sort_dedup(&ex.cx.se.env, col, vals)? } else { vals }))
         }
     }
 }
@@ -301,6 +302,8 @@ struct SeqScanSource {
     td: Rc<TableDesc>,
     filter: Option<BoundExpr>,
     with_rowid: bool,
+    /// System columns after the identity slot ([`crate::rowver`]).
+    system: Vec<i16>,
     needed: Option<Vec<bool>>,
     sample: Option<Sampler>,
     cursor: HeapCursor,
@@ -332,13 +335,14 @@ impl RowSource for SeqScanSource {
             // Only the cursor's row can match (PG scans that row id alone).
             self.done = true;
             let Some(rowid) = crate::cursors::current_row(ex, &args)? else { return Ok(None) };
-            let Some(mut row) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
-            row.push(Datum::Int8(rowid as i64));
+            let Some((version, mut row)) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
+            row.push(tid::from_rowid(rowid)?);
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             return Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row));
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let (rowid, mut row) = match self.cursor.next(ex, &self.td, self.needed.as_deref())? {
+            let (rowid, version, mut row) = match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
                 Some(item) => item,
                 None => {
                     self.done = true;
@@ -353,6 +357,7 @@ impl RowSource for SeqScanSource {
             if self.with_rowid {
                 row.push(tid::from_rowid(rowid)?);
             }
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             if eval_opt_qual(ex, &self.filter, &row)? {
                 self.last = Some(rowid);
                 return Ok(Some(row));
@@ -411,6 +416,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         last: None,
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
+        system: n.system.clone(),
         needed,
         sample,
         cursor: HeapCursor::for_query(n.table.oid),
@@ -442,6 +448,8 @@ struct IndexScanSource {
     filter: Option<BoundExpr>,
     backward: bool,
     with_rowid: bool,
+    /// System columns after the identity slot ([`crate::rowver`]).
+    system: Vec<i16>,
     needed: Option<Vec<bool>>,
 
     // ---- state of one pass (reset by `rescan`) ----
@@ -475,10 +483,14 @@ struct IndexScanSource {
 impl IndexScanSource {
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
+        self.buf.clear();
+        let td = Rc::clone(&self.td);
+        let compared = td.index(self.index_oid).filter(|i| i.is_compared());
+        let sorted = compared.is_none();
         let mut lists: Vec<Vec<Datum>> = Vec::with_capacity(self.eq.len());
         let mut possible = true;
         for (i, eq) in self.eq.iter().enumerate() {
-            match eq_column_values(ex, eq, &self.key_cols[i])? {
+            match eq_column_values(ex, eq, &self.key_cols[i], sorted)? {
                 Some(vals) => lists.push(vals),
                 None => {
                     possible = false;
@@ -505,6 +517,17 @@ impl IndexScanSource {
                 }
             }
         }
+        if let Some(idx) = compared {
+            // The order is not that of the entry bytes: `compared` finds and orders the entries.
+            if possible {
+                let bounds = compared::Bounds { eq: &lists, lower: lo.as_ref(), upper: hi.as_ref() };
+                let found = compared::search(ex, idx, &bounds)?;
+                self.buf.extend(found.iter().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
+                self.searches += 1;
+            }
+            lists = Vec::new();
+            possible = false;
+        }
         let mut order = if possible { cartesian(lists) } else { Vec::new() };
         if self.backward {
             order.reverse();
@@ -516,7 +539,6 @@ impl IndexScanSource {
         self.cur = None;
         self.cur_done = false;
         self.after = None;
-        self.buf.clear();
         self.started = true;
         Ok(())
     }
@@ -624,13 +646,14 @@ impl RowSource for IndexScanSource {
                 }
             };
             let rowid = rowid_of_entry_value(&value)?;
-            let mut row = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+            let (version, mut row) = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
                 Some(r) => r,
                 None => continue, // stale index entry
             };
             if self.with_rowid {
                 row.push(tid::from_rowid(rowid)?);
             }
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             let mut keep = true;
             if self.recheck {
                 for cond in &self.index_cond {
@@ -694,6 +717,7 @@ impl RowidSource {
             filter: None,
             direction: ScanDirection::Forward,
             with_rowid: false,
+            system: Vec::new(),
             needed: vec![false; table.ncols as usize],
         };
         index_scan_source(&scan, b).map(RowidSource)
@@ -761,6 +785,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         filter: n.filter.clone(),
         backward: matches!(n.direction, ScanDirection::Backward),
         with_rowid: n.with_rowid,
+        system: n.system.clone(),
         needed: needed_mask(&n.needed),
         started: false,
         locked: false,
@@ -813,7 +838,7 @@ impl VirtualScanSource {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
-        } else if let Some(rows) = crate::large_object::catalog_rows(&*ex.cx.txn, self.oid)? {
+        } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), self.oid)? {
             rows
         } else {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);

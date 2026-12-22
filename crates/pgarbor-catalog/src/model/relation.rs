@@ -7,6 +7,8 @@
 //!
 //! Plain data, frozen (v1).
 use super::common::{Acl, StoredExpr};
+use super::index::{Index, IndexKey, IndexMethod};
+use crate::builtin::PG_TOAST_NAMESPACE;
 use pgarbor_common::Oid;
 use pgarbor_types::TypeId;
 use serde::{Deserialize, Serialize};
@@ -27,7 +29,7 @@ pub enum RelKind {
     MatView,
     /// 'c' composite type (`CREATE TYPE c AS (...)`).
     CompositeType,
-    /// 'f' foreign table (not supported; reserved).
+    /// 'f' foreign table.
     ForeignTable,
     /// 'p' partitioned table.
     PartitionedTable,
@@ -367,6 +369,100 @@ pub struct PartitionKey {
     pub opclasses: Vec<Oid>,
 }
 
+/// OIDs of the TOAST table of a relation and of its index. Long values are stored with their row, so these
+/// relations exist in the catalogs only: `snapshot::build` derives them from their owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToastTable {
+    pub table: Oid,
+    pub index: Oid,
+}
+
+/// Prefix of the storage parameters of a table that belong to its TOAST table.
+pub const TOAST_OPTION: &str = "toast.";
+
+impl Relation {
+    /// The TOAST table and its index as catalog objects (PG `create_toast_table`).
+    pub fn toast_objects(&self) -> Option<(Relation, Index)> {
+        const OID: Oid = 26;
+        const INT4: Oid = 23;
+        const BYTEA: Oid = 17;
+        const OID_OPS: Oid = 1981;
+        const INT4_OPS: Oid = 1978;
+        let toast = self.toast?;
+        let column = |attnum, name: &str, ty| Column {
+            storage: Some(b'p'),
+            ..Column::new(attnum, name, TypeId::of(ty), 0)
+        };
+        let columns = vec![column(1, "chunk_id", OID), column(2, "chunk_seq", INT4), column(3, "chunk_data", BYTEA)];
+        let key = |c: &Column, opclass| IndexKey {
+            column: Some(c.attnum),
+            expr: None,
+            name: c.name.clone(),
+            type_id: c.type_id,
+            collation: 0,
+            expr_collation: 0,
+            entry_collation: 0,
+            opclass,
+            descending: false,
+            nulls_first: false,
+            stat_target: None,
+        };
+        let index = Index {
+            oid: toast.index,
+            name: format!("pg_toast_{}_index", self.oid),
+            namespace: PG_TOAST_NAMESPACE,
+            table: toast.table,
+            owner: self.owner,
+            method: IndexMethod::Btree,
+            user_am: 0,
+            keys: vec![key(&columns[0], OID_OPS), key(&columns[1], INT4_OPS)],
+            n_key_columns: 2,
+            unique: true,
+            nulls_not_distinct: false,
+            primary: true,
+            exclusion: false,
+            immediate: true,
+            clustered: false,
+            valid: true,
+            replident: false,
+            predicate: None,
+            constraint: None,
+            options: Vec::new(),
+            persistence: self.persistence,
+            parent: 0,
+        };
+        let table = Relation {
+            oid: toast.table,
+            name: format!("pg_toast_{}", self.oid),
+            namespace: PG_TOAST_NAMESPACE,
+            kind: RelKind::Toast,
+            owner: self.owner,
+            persistence: self.persistence,
+            on_commit: Default::default(),
+            columns,
+            rowtype: 0,
+            array_type: 0,
+            array_type_name: None,
+            options: self.options.iter().filter_map(|o| o.strip_prefix(TOAST_OPTION)).map(str::to_string).collect(),
+            acl: None,
+            replica_identity: ReplicaIdentity::Nothing,
+            row_security: false,
+            force_row_security: false,
+            view: None,
+            partition_key: None,
+            partition_of: None,
+            inherits: Vec::new(),
+            of_type: None,
+            access_method: self.access_method,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            foreign: None,
+            toast: None,
+        };
+        Some((table, index))
+    }
+}
+
 /// A relation: table, partitioned table, view, materialized view, composite type, foreign table.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -432,6 +528,21 @@ pub struct Relation {
     /// (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// `pg_foreign_table` row and column options of a foreign table (amendment pgarbor-catalog-foreign-data).
+    #[serde(default)]
+    pub foreign: Option<ForeignTable>,
+    /// Tables and materialized views with a column that may be stored out of line.
+    #[serde(default)]
+    pub toast: Option<ToastTable>,
+}
+
+/// What a foreign table has beyond a table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignTable {
+    pub server: Oid,
+    pub options: super::ext::GenericOptions,
+    /// `attfdwoptions` by column number; columns without options are left out.
+    pub columns: std::collections::BTreeMap<i16, super::ext::GenericOptions>,
 }
 
 /// A row-level security policy (`pg_policy`).

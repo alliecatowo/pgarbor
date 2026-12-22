@@ -44,6 +44,11 @@ pub mod class_oid {
     pub const PG_STATISTIC_EXT: Oid = 3381;
     pub const PG_TS_DICT: Oid = 3600;
     pub const PG_TRANSFORM: Oid = 3576;
+    pub const PG_FOREIGN_DATA_WRAPPER: Oid = 2328;
+    pub const PG_FOREIGN_SERVER: Oid = 1417;
+    pub const PG_USER_MAPPING: Oid = 1418;
+    pub const PG_FOREIGN_TABLE: Oid = 3118;
+    pub const PG_PARAMETER_ACL: Oid = 6243;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -88,6 +93,12 @@ pub enum ObjClass {
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
     Policy,
+    // Foreign data objects (amendment pgarbor-catalog-foreign-data).
+    ForeignDataWrapper,
+    ForeignServer,
+    UserMapping,
+    /// pg_parameter_acl (amendment pgarbor-catalog-parameter-acl).
+    ParameterAcl,
 }
 
 impl ObjClass {
@@ -123,6 +134,10 @@ impl ObjClass {
             ObjClass::Statistic => PG_STATISTIC_EXT,
             ObjClass::TsDictionary => PG_TS_DICT,
             ObjClass::Transform => PG_TRANSFORM,
+            ObjClass::ForeignDataWrapper => PG_FOREIGN_DATA_WRAPPER,
+            ObjClass::ForeignServer => PG_FOREIGN_SERVER,
+            ObjClass::UserMapping => PG_USER_MAPPING,
+            ObjClass::ParameterAcl => PG_PARAMETER_ACL,
         }
     }
 
@@ -158,6 +173,10 @@ impl ObjClass {
             PG_STATISTIC_EXT => ObjClass::Statistic,
             PG_TS_DICT => ObjClass::TsDictionary,
             PG_TRANSFORM => ObjClass::Transform,
+            PG_FOREIGN_DATA_WRAPPER => ObjClass::ForeignDataWrapper,
+            PG_FOREIGN_SERVER => ObjClass::ForeignServer,
+            PG_USER_MAPPING => ObjClass::UserMapping,
+            PG_PARAMETER_ACL => ObjClass::ParameterAcl,
             _ => return None,
         })
     }

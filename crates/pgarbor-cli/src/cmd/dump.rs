@@ -414,6 +414,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
         ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
         ("SELECT oid FROM pg_largeobject_metadata","large objects"),
+        ("SELECT oid FROM pg_am WHERE oid >= 16384","user-defined access methods"),
+        ("SELECT oid FROM pg_foreign_data_wrapper","foreign-data wrappers"),
+        ("SELECT oid FROM pg_foreign_server","foreign servers"),
     ] {
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }

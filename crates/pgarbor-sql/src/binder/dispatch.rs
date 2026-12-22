@@ -72,6 +72,8 @@ pub(super) const EXPLAIN_BODY_POS_KEY: &str = "explain body pos";
 /// `Binder::scratch` key set for a GRANT/REVOKE whose object keyword is `ROUTINE` (`"routine"`) or
 /// `ALL ROUTINES IN SCHEMA` (`"all routines"`); the parser rewrites both to the sqlparser FUNCTION forms
 /// (`parser::routine_grant_as_function`). Read by `ddl_grant::resolve_objects`.
+/// Set for `DROP FOREIGN TABLE`, which arrives as DROP TABLE.
+pub(super) const DROP_FOREIGN_TABLE_KEY: &str = "drop foreign table";
 pub(super) const GRANT_ROUTINE_KEY: &str = "grant routine";
 
 /// `Binder::scratch` key set for `DROP ROUTINE` (the parser turns it into `Statement::DropFunction`, see
@@ -112,6 +114,9 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
         if matches!(&**ast, Statement::Drop { .. }) && is_drop_domain_text(&stmt.text) {
             b.scratch.insert(DROP_DOMAIN_KEY, "domain".to_string());
         }
+        if matches!(&**ast, Statement::Drop { .. }) && crate::parser::is_foreign_table_text(&stmt.text, "DROP") {
+            b.scratch.insert(DROP_FOREIGN_TABLE_KEY, "foreign table".to_string());
+        }
         if matches!(&**ast, Statement::Grant(_) | Statement::Revoke(_)) {
             if let Some(kind) = grant_routine_text(&stmt.text) {
                 b.scratch.insert(GRANT_ROUTINE_KEY, kind.to_string());
@@ -124,6 +129,9 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     };
     let levels = super::rule_rewrite::bind_levels(&mut b, bind)?;
     let mut statement = super::rule_rewrite::rewrite(&mut b, levels)?;
+    if crate::parser::is_foreign_table_text(&stmt.text, "ALTER") {
+        super::ddl_alter::require_foreign_table(b.env, &mut statement)?;
+    }
     super::collation::assign_statement(&b, &mut statement)?;
     let param_types = params::finalize(&mut b)?;
     Ok(BindOutput { statement, param_types, notices: b.notices, views: b.views, depends_on_role: b.depends_on_role.get() })
@@ -254,6 +262,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::CreateRole { kind, name, options } => ddl_objects::bind_create_role(b, *kind, name, options),
         ExtraStatement::AlterRole { name, options } => ddl_alter_other::bind_alter_role_options(b, name, options),
+        ExtraStatement::AlterRoleSetting { name, database, change } => {
+            ddl_alter_other::bind_alter_role_setting(b, name, database.as_ref(), change)
+        }
         ExtraStatement::AlterDomain { name, action } => ddl_alter_other::bind_alter_domain(b, name, action),
         ExtraStatement::CreateDatabase { name, options } => ddl_objects::bind_create_database_options(b, name, options),
         ExtraStatement::AlterDatabase { name, action } => ddl_alter_other::bind_alter_database(b, name, action),
@@ -301,6 +312,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_grant::bind_revoke_role_extra(b, option_for.as_ref(), roles, grantees, grantor.as_ref(), *cascade)
         }
         ExtraStatement::AlterDefaultPrivileges(stmt) => ddl_grant::bind_alter_default_privileges(b, stmt),
+        ExtraStatement::ParameterGrant(stmt) => ddl_grant::bind_parameter_grant(b, stmt),
         ExtraStatement::AlterTableOptions { if_exists, name, actions } => {
             ddl_alter::bind_alter_table_options(b, *if_exists, name, actions)
         }

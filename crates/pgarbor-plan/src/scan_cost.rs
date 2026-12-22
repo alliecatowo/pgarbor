@@ -45,6 +45,18 @@ impl Cost {
     }
 }
 
+/// Whether grouping `rows` rows into `groups` groups on `keys` keys sorts them first rather than hashing
+/// them (`cost_agg`, `add_path`). `transitions` counts the operators the aggregates evaluate per row.
+/// The sorted groups come out in a useful order, so they win unless hashing is clearly cheaper.
+pub(crate) fn sorts_to_group(input: Cost, rows: f64, groups: f64, keys: usize, transitions: f64) -> bool {
+    let per_row = CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
+    let emit = CPU_TUPLE_COST * groups;
+    let sorted = input.sorted(rows);
+    let sorted = Cost { startup: sorted.startup, total: sorted.total + per_row + emit };
+    let hashed = Cost { startup: input.total + per_row, total: input.total + per_row + emit };
+    sorted.total < hashed.total || (sorted.total <= hashed.total * FUZZ && sorted.startup <= hashed.startup * FUZZ)
+}
+
 /// Search of a btree index, without the table rows it leads to.
 pub(crate) struct IndexSearch {
     pub cost: Cost,

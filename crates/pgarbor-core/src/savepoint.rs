@@ -26,7 +26,9 @@ use crate::txn::Txn;
 use crate::types::SubXactId;
 use crate::error;
 use crate::types::{TxnKind, TxnState};
-use pgarbor_common::Result;
+use crate::versions::Storages;
+use pgarbor_common::{RelId, Result};
+use std::collections::HashMap;
 
 /// Name of the savepoint entries of internal subtransactions (cannot be written in SQL).
 const INTERNAL_SUBXACT: &str = "\u{0}internal subtransaction";
@@ -37,9 +39,48 @@ pub struct Savepoint {
     pub name: String,
     pub mark: OverlayMark,
     pub subxact: SubXactId,
+    /// Tables this transaction gave a new storage before the savepoint ([`crate::versions`]).
+    pub(crate) storages: Storages,
+}
+
+/// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
+/// and `rd_newRelfilelocatorSubid`). A committed subtransaction passes its tables on to its parent.
+#[derive(Debug, Default)]
+pub(crate) struct NewStorage {
+    created: HashMap<RelId, SubXactId>,
+    replaced: HashMap<RelId, SubXactId>,
+}
+
+impl NewStorage {
+    fn release(&mut self, from: SubXactId, parent: SubXactId) {
+        for subxact in self.created.values_mut().chain(self.replaced.values_mut()) {
+            if *subxact >= from {
+                *subxact = parent;
+            }
+        }
+    }
+
+    fn rollback(&mut self, from: SubXactId) {
+        self.created.retain(|_, subxact| *subxact < from);
+        self.replaced.retain(|_, subxact| *subxact < from);
+    }
 }
 
 impl Txn {
+    /// The current subtransaction created `table`, or (`created` = false) gave it new, empty storage.
+    pub fn note_new_storage(&mut self, table: RelId, created: bool) {
+        let subxact = self.current_subxact();
+        let tables = if created { &mut self.new_storage.created } else { &mut self.new_storage.replaced };
+        tables.insert(table, subxact);
+    }
+
+    /// Whether [`Txn::note_new_storage`] holds for the current subtransaction or a committed child.
+    pub fn has_new_storage(&self, table: RelId) -> bool {
+        let subxact = Some(self.current_subxact());
+        let NewStorage { created, replaced } = &self.new_storage;
+        created.get(&table).copied() == subxact || replaced.get(&table).copied() == subxact
+    }
+
     /// `SAVEPOINT name`.
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
         if self.kind == TxnKind::Implicit {
@@ -49,7 +90,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact) };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -68,6 +109,7 @@ impl Txn {
         let from = self.savepoints[idx].subxact;
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
+        self.new_storage.release(from, parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
@@ -93,9 +135,12 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        let storages = self.savepoints[idx].storages.clone();
+        self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
+        self.new_storage.rollback(from);
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
         self.savepoints.truncate(idx + 1);
         self.last_subxact += 1;
@@ -118,7 +163,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact) };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -129,6 +174,7 @@ impl Txn {
         let from = self.savepoints[idx].subxact;
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
+        self.new_storage.release(from, parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
@@ -148,9 +194,12 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        let storages = self.savepoints[idx].storages.clone();
+        self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
+        self.new_storage.rollback(from);
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;

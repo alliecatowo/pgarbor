@@ -397,7 +397,7 @@ fn index_am(ctx: &CatalogCallCtx, oid: Oid) -> Option<Oid> {
     if kind.as_char() != b'i' {
         return None;
     }
-    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.method.am_oid()))
+    Some(snap.index(oid).map_or(BTREE_AM_OID, |idx| idx.am_oid()))
 }
 
 fn indexam_has_property(args: &[Datum]) -> Result<Datum> {
@@ -642,7 +642,9 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         't' => AclObject::Tablespace,
         'L' => AclObject::LargeObject,
         'T' => AclObject::Type,
-        'p' | 'F' | 'S' => return Err(PgError::unimplemented("CAT-48", "acldefault for this object type")),
+        'F' => AclObject::ForeignDataWrapper,
+        'S' => AclObject::ForeignServer,
+        'p' => AclObject::Parameter,
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
     let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();

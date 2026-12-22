@@ -55,6 +55,7 @@ use crate::shared_keys;
 use crate::types::{
     AcquireResult, IsolationLevel, LockOutcome, SubXactId, TxnKind, TxnOptions, TxnState, WaitLimits, WaitPolicy,
 };
+use crate::versions::TxnVersions;
 use pgarbor_common::{BranchId, CommitSeq, KvIter, KvRead, Oid, RelId, Result, TxnId};
 use pgarbor_storage::TreeSnapshot;
 use std::collections::HashMap;
@@ -210,6 +211,7 @@ pub struct Txn {
     /// Private sequence states after [`Txn::detach_sequences`].
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
+    pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -223,6 +225,8 @@ pub struct Txn {
     pub(crate) xid: Option<TxnId>,
     /// Running-transaction view taken with the current data snapshot.
     pub(crate) xid_snapshot: Option<XidSnapshot>,
+    /// Row versions written, ended and locked so far ([`crate::versions`]).
+    pub(crate) versions: TxnVersions,
     pub(crate) started_unix_ms: u64,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
@@ -278,6 +282,7 @@ impl Txn {
             detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
+            new_storage: Default::default(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
@@ -285,6 +290,7 @@ impl Txn {
             wrote: false,
             xid: None,
             xid_snapshot: None,
+            versions: TxnVersions::default(),
             started_unix_ms: now,
             finished: false,
         })
@@ -475,6 +481,7 @@ impl Txn {
         // subtransaction's locks go (at ROLLBACK TO), so leave them alone.
         if self.savepoints.is_empty() {
             crate::ssi::finish_txn(self, false);
+            self.finish_versions(false);
             let _ = self.engine.locks().release_txn(self.session.id, self.id);
         }
     }
@@ -563,6 +570,7 @@ impl Txn {
             self.snapshot = Some(snapshot);
             self.xid_snapshot = xids;
         }
+        self.versions.end_command()?;
         self.statements += 1;
         Ok(())
     }
@@ -833,6 +841,7 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
+        self.finish_versions(false);
         self.overlay.clear();
         self.savepoints.clear();
         self.held_keys.clear();
@@ -857,7 +866,7 @@ fn fresh_head(txn: &Txn) -> Result<crate::engine::BranchHead> {
 
 /// Row-lock strength order: ForKeyShare < ForShare < ForNoKeyUpdate < ForUpdate. Table-level modes
 /// never reach a key lock (the manager rejects them); they rank 0.
-fn strength(mode: LockMode) -> u8 {
+pub(crate) fn strength(mode: LockMode) -> u8 {
     match mode {
         LockMode::ForKeyShare => 1,
         LockMode::ForShare => 2,

@@ -293,6 +293,46 @@ pub struct AccessMethod {
     pub handler: Oid,
 }
 
+/// An `OPTIONS` list in stored order.
+pub type GenericOptions = Vec<(String, String)>;
+
+/// A `pg_foreign_data_wrapper` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignDataWrapper {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    /// `pg_proc` OID, 0 = NO HANDLER.
+    pub handler: Oid,
+    /// `pg_proc` OID, 0 = NO VALIDATOR.
+    pub validator: Oid,
+    pub acl: Option<Acl>,
+    pub options: GenericOptions,
+}
+
+/// A `pg_foreign_server` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignServer {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    pub wrapper: Oid,
+    pub server_type: Option<String>,
+    pub version: Option<String>,
+    pub acl: Option<Acl>,
+    pub options: GenericOptions,
+}
+
+/// A `pg_user_mapping` row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserMapping {
+    pub oid: Oid,
+    /// 0 = PUBLIC.
+    pub user: Oid,
+    pub server: Oid,
+    pub options: GenericOptions,
+}
+
 /// `proacl` of a built-in routine that GRANT or REVOKE changed. The rest of its `pg_proc` row stays compiled in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltinRoutineAcl {
@@ -300,6 +340,15 @@ pub struct BuiltinRoutineAcl {
     pub oid: Oid,
     /// None = the default (EXECUTE for PUBLIC).
     pub acl: Option<Acl>,
+}
+
+/// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite
+/// types included). There is no entry while the ACL is the default one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeAcl {
+    /// The type's OID.
+    pub oid: Oid,
+    pub acl: Acl,
 }
 
 /// One persisted extensibility object.
@@ -330,8 +379,12 @@ pub enum ExtObject {
     // Appended after RoleSetting (persisted encoding).
     BuiltinRoutineAcl(BuiltinRoutineAcl),
     // Appended after BuiltinRoutineAcl (persisted encoding).
+    ForeignDataWrapper(ForeignDataWrapper),
+    ForeignServer(ForeignServer),
+    UserMapping(UserMapping),
     /// A compiled-in object this database dropped (`DROP EXTENSION plpgsql` and its members).
     DroppedBuiltin(Oid),
+    TypeAcl(TypeAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -369,7 +422,11 @@ impl ExtObject {
             ExtObject::DefaultAcl(d) => d.oid,
             ExtObject::RoleSetting(s) => s.oid,
             ExtObject::BuiltinRoutineAcl(a) => a.oid,
+            ExtObject::ForeignDataWrapper(w) => w.oid,
+            ExtObject::ForeignServer(s) => s.oid,
+            ExtObject::UserMapping(m) => m.oid,
             ExtObject::DroppedBuiltin(oid) => *oid,
+            ExtObject::TypeAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

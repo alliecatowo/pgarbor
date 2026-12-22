@@ -34,14 +34,14 @@ pub use common::{
 pub use ext::{
     AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinRoutineAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
-    Operator, Transform,
+    ForeignDataWrapper, ForeignServer, GenericOptions, Operator, Transform, TypeAcl, UserMapping,
 };
 pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
 pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 pub use index::{Index, IndexKey, IndexMethod};
 pub use namespace::{Database, Namespace, Role, RoleMembership};
-pub use object::{CatalogObject, ObjKind, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
-pub use relation::{
+pub use object::{CatalogObject, ObjKind, ParameterAcl, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
+pub use relation::{ForeignTable,
     Column, ColumnDefault, GeneratedKind, Identity, IdentityKind, PartitionKey, Persistence, Policy, RelKind, Relation,
     ReplicaIdentity, Rule, ViewDef,
 };

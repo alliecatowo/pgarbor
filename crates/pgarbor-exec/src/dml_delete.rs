@@ -69,8 +69,10 @@ pub fn delete_one(
         RowLock::Changed(latest) => {
             // READ COMMITTED EvalPlanQual: every qual must still hold on the latest version.
             let quals = epq_quals(policy)?;
+            rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+            let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
             for q in quals {
-                if !eval::eval_qual(ex, q, &latest)? {
+                if !eval::eval_qual(ex, q, &row)? {
                     return Ok(None);
                 }
             }
@@ -108,6 +110,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
         return Ok(false);
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
+    crate::heap_space::deleted(ex, td, rowid, old_row)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)
 }
@@ -118,7 +121,7 @@ mod tests {
 
     #[test]
     fn epq_without_quals_is_serialization_failure() {
-        let policy = EpqPolicy { quals: None, merge: false };
+        let policy = EpqPolicy::default();
         match epq_quals(&policy) {
             Ok(_) => panic!("EPQ without quals must fail"),
             Err(e) => {
@@ -130,7 +133,7 @@ mod tests {
 
     #[test]
     fn epq_with_empty_quals_checks_nothing() {
-        let policy = EpqPolicy { quals: Some(Vec::new()), merge: false };
+        let policy = EpqPolicy { quals: Some(Vec::new()), ..EpqPolicy::default() };
         match epq_quals(&policy) {
             Ok(q) => assert!(q.is_empty()),
             Err(_) => panic!("empty quals must be accepted"),

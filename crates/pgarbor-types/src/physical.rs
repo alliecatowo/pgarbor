@@ -95,14 +95,20 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
             size - 4
         }
         Datum::Record(fields) => {
-            let types: Vec<TypeId> = match env.composite_fields(ty) {
+            // A domain over a composite type has the fields of that type.
+            let mut base = ty;
+            while let Some(info) = env.type_info(base).filter(|i| i.basetype != 0) {
+                base = info.basetype;
+            }
+            let types: Vec<TypeId> = match env.composite_fields(base) {
                 Some(f) => f.iter().map(|c| c.type_id).collect(),
                 None => Vec::new(),
             };
-            if types.len() != fields.len() {
+            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type.
+            let Some(types) = types.get(..fields.len()) else {
                 return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
-            }
-            tuple_size_untoasted(env, &types, fields)? - 4
+            };
+            tuple_size_untoasted(env, types, fields)? - 4
         }
         // RangeType: length word, range type, the finite bounds, one flag byte.
         Datum::Range(r) => {
@@ -462,9 +468,9 @@ pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>],
     toast(env, columns, row).map(|(size, _)| size)
 }
 
-/// Chunks the TOAST table holds for the values [`tuple_size`] moves out of the row.
-pub fn toast_chunks(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<u64> {
-    toast(env, columns, row).map(|(_, chunks)| chunks)
+/// [`tuple_size`] of one row, and the TOAST chunks of the values moved out of it.
+pub fn stored_row(env: &dyn TypeEnv, columns: &[StoredColumn], row: &[Datum]) -> Result<(usize, u64)> {
+    toast(env, columns, row)
 }
 
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.

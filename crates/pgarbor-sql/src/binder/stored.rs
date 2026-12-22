@@ -50,7 +50,7 @@ use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKi
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
-use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind};
+use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind, RowExpr};
 use crate::nesting;
 use crate::parser::parse_expr_text;
 
@@ -211,11 +211,57 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
     push_table_scope(b, table_name, kind, cols)
 }
 
+/// [`table_expr_scope`] for a table whose expressions may read the whole row (CHECK, index and partition
+/// key expressions): `row` is the table's composite type, `None` for a table that is being created.
+pub fn table_row_scope(b: &mut Binder, table_name: &str, columns: &[(String, TypeId)], row: Option<TypeId>) -> Result<()> {
+    table_expr_scope(b, table_name, columns)?;
+    b.scope_mut()?.row_type = Some(row.unwrap_or(TypeId::RECORD));
+    Ok(())
+}
+
+/// Rewrite an expression over one row of table `relid` (range entry 1) so that it reads only columns: the
+/// whole row becomes a row constructor over `columns` = (name, type, dropped) in attnum order, and
+/// `tableoid` a constant.
+pub fn spell_out_row<'c>(
+    expr: BoundExpr,
+    relid: Oid,
+    columns: impl Iterator<Item = (&'c str, TypeId, bool)> + Clone,
+) -> Result<BoundExpr> {
+    expr.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+        if c.levels_up != 0 || c.rt_index != 1 {
+            return Ok(x);
+        }
+        match c.attnum {
+            -6 => Ok(BoundExpr::constant(Datum::Oid(relid), x.ty)),
+            0 => {
+                let args = (1i16..)
+                    .zip(columns.clone())
+                    .map(|(attnum, (_, ty, dropped))| match dropped {
+                        true => BoundExpr::null(TypeId::TEXT),
+                        false => BoundExpr::column(0, 1, attnum, ty),
+                    })
+                    .collect();
+                let names = columns.clone().map(|(name, ..)| name.to_string()).collect();
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty))
+            }
+            _ => Ok(x),
+        }
+    })
+}
+
+/// Composite type of table `oid`.
+pub fn row_type_of(b: &Binder, oid: Oid) -> Option<TypeId> {
+    b.env.snapshot().relation(oid).map(|rel| TypeId::of(rel.rowtype))
+}
+
 /// Deparse + dependencies -> `StoredExpr` (module docs, direction 1). `table`: OID of the owning table
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
     let table_name = table.and_then(|oid| b.env.snapshot().relation(oid)).map(|r| r.name.as_str());
-    store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names })
+    let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
+    let row = row.map(|entry| entry.alias.as_str()).or(table_name).map(quote_identifier).transpose()?;
+    store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names, row })
 }
 
 /// [`store_expr`] with the caller's names for the columns.
@@ -395,6 +441,18 @@ fn bind_ddl_expr_impl(
         }
         err
     })?;
+    if ec.clause == crate::diag::ExprClause::GeneratedColumn {
+        let mut refs: Vec<ColumnRef> = Vec::new();
+        bound.collect_columns(0, &mut refs);
+        if let Some(row) = refs.iter().find(|r| r.attnum == 0) {
+            let err = PgError::new(
+                pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION,
+                "cannot use whole-row variable in column generation expression",
+            )
+            .with_detail("This would cause the generated column to depend on its own value.");
+            return Err(if strip_pos || row.pos == 0 { err } else { err.with_position(row.pos) });
+        }
+    }
     let bound = match target {
         Some(t) => {
             let arg = BoundArg::new(bound, b.pos(e));
@@ -489,6 +547,8 @@ struct StoredColumnNamer<'n> {
     /// The table, which qualifies its columns in the sub-selects of a policy.
     table: Option<&'n str>,
     names: &'n dyn Fn(i16) -> Option<String>,
+    /// Quoted name of the table, for its whole row.
+    row: Option<String>,
 }
 
 impl ColumnNamer for StoredColumnNamer<'_> {
@@ -501,6 +561,9 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         if col.attnum == -6 {
             return Some("tableoid".to_string());
         }
+        if col.attnum == 0 {
+            return self.row.as_ref().map(|table| format!("{table}.*"));
+        }
         if col.attnum < 1 {
             return None;
         }
@@ -508,6 +571,9 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         quote_identifier(&name).ok()
     }
     fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        if col.attnum == 0 {
+            return self.column(col);
+        }
         Some(format!("{}.{}", quote_identifier(self.table?).ok()?, self.column(col)?))
     }
     fn column_name(&self, col: &ColumnRef) -> Option<String> {
@@ -541,6 +607,12 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
         push_dep(out, ObjectAddress::new(ObjClass::Operator, op.op));
     }
     match &e.kind {
+        // A table being created: the catalog records its columns, and the whole row only from here.
+        ExprKind::Column(c) if table.is_none() => {
+            if c.levels_up == 0 && c.rt_index == 1 && c.attnum == 0 {
+                push_dep(out, ObjectAddress::relation(pgarbor_catalog::ddl::spec::SELF_REL));
+            }
+        }
         ExprKind::Column(c) => {
             if let Some(t) = table {
                 if c.levels_up == 0 && c.rt_index == 1 {

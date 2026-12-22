@@ -68,6 +68,8 @@ const TID: Oid = 27;
 const XID: Oid = 28;
 const CID: Oid = 29;
 const OID_TYPE: Oid = 26;
+/// `pg_class`, the catalog a comment on an index belongs to.
+const PG_CLASS: Oid = 1259;
 /// PG INDEX_MAX_KEYS.
 const INDEX_MAX_KEYS: usize = 32;
 
@@ -107,6 +109,7 @@ impl<'a> CatalogTxn<'a> {
                 ));
             }
             RelKind::PartitionedTable => {}
+            RelKind::Toast => return Err(errors::system_catalog_permission(&rel.name)),
             other => {
                 return Err(errors::operation_not_supported_for(
                     &format!("cannot create index on relation \"{}\"", rel.name),
@@ -162,6 +165,69 @@ impl<'a> CatalogTxn<'a> {
             i.valid = valid;
             Ok(())
         })
+    }
+
+    /// First step of REINDEX CONCURRENTLY (PG `index_concurrently_create_copy`): an invalid index like
+    /// `index`, named after it with the suffix `_ccnew`. It backs no constraint.
+    pub fn copy_index(&mut self, index: Oid) -> Result<Oid> {
+        let env = self.env()?;
+        let source = index_of(&env, index)?;
+        let name = naming::choose_relation_name(env.snapshot(), source.namespace, &source.name, None, "ccnew", &[])?;
+        let oid = self.new_oid()?;
+        self.put(CatalogObject::Index(Index {
+            oid,
+            name,
+            primary: false,
+            exclusion: false,
+            immediate: true,
+            clustered: false,
+            valid: false,
+            replident: false,
+            constraint: None,
+            parent: 0,
+            ..source
+        }))?;
+        Ok(oid)
+    }
+
+    /// Last step of REINDEX CONCURRENTLY (PG `index_concurrently_swap` and the drop of the old index):
+    /// `copy` takes the name, the constraint and everything else recorded for `index`, which is removed.
+    pub fn replace_index(&mut self, index: Oid, copy: Oid) -> Result<()> {
+        let env = self.env()?;
+        let source = index_of(&env, index)?;
+        let table = source.table;
+        self.remove(ObjKind::Index, index)?;
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, ..source }))?;
+        // The constraint of the index, and the foreign keys that use it.
+        let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
+        for constraint in users {
+            self.update_constraint(constraint, |c| {
+                c.index = copy;
+                if let Some(fk) = c.fk.as_mut().filter(|fk| fk.ref_index == index) {
+                    fk.ref_index = copy;
+                }
+                Ok(())
+            })?;
+        }
+        let comments: Vec<(DescriptionKey, String)> = self
+            .data()
+            .descriptions
+            .iter()
+            .filter(|(k, _)| k.classoid == PG_CLASS && k.objoid == index)
+            .map(|(k, text)| (*k, text.clone()))
+            .collect();
+        for (key, text) in comments {
+            self.set_description(key, None)?;
+            self.set_description(DescriptionKey { objoid: copy, ..key }, Some(&text))?;
+        }
+        self.replace_dependent(&ObjectAddress::relation(index), &ObjectAddress::relation(copy))?;
+        if self.data().stats.contains_key(&table) {
+            self.update_stats(table, |s| {
+                s.indexes.retain(|i| i.index != copy);
+                s.indexes.iter_mut().filter(|i| i.index == index).for_each(|i| i.index = copy);
+            })?;
+        }
+        Ok(())
     }
 
     /// REINDEX writes every entry again, so the index takes the order its collations ask for now: entries
@@ -306,14 +372,6 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
-    /// The default operator class of `type_oid` for `method`; btree also searches user classes.
-    pub(crate) fn default_key_opclass(&mut self, env: &CatalogEnv, type_oid: Oid, method: IndexMethod) -> Result<Option<Oid>> {
-        match method {
-            IndexMethod::Btree => self.default_btree_opclass(type_oid),
-            _ => Ok(crate::index_am::default_opclass(env, type_oid, method)),
-        }
-    }
-
     /// The default btree operator class OID for `type_oid` (domain -> base type, enum -> `enum_ops`,
     /// arrays -> `array_ops`, composite -> `record_ops`), or None. Reads `builtin::OPCLASSES`.
     // CONTRACT
@@ -336,6 +394,10 @@ impl<'a> CatalogTxn<'a> {
         immediate: bool,
         options: Vec<String>,
     ) -> Result<Oid> {
+        let env = self.env()?;
+        for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
+            index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
+        }
         let oid = self.new_oid()?;
         let index = Index {
             oid,
@@ -344,6 +406,7 @@ impl<'a> CatalogTxn<'a> {
             table: rel.oid,
             owner: rel.owner,
             method: spec.method,
+            user_am: spec.user_am,
             keys,
             n_key_columns: n_key,
             unique: spec.unique || primary,
@@ -372,6 +435,10 @@ fn relation_of(env: &CatalogEnv, oid: Oid) -> Result<Relation> {
 
 /// The index for ALTER INDEX: a user index, or 42501 for a compiled-in system index.
 fn index_of(env: &CatalogEnv, index: Oid) -> Result<Index> {
+    // The index of a TOAST table is derived from its owner and stored nowhere, like a system index.
+    if let Some(i) = env.snapshot().toast_indexes().find(|i| i.oid == index) {
+        return Err(errors::system_catalog_permission(&i.name));
+    }
     if let Some(i) = env.snapshot().index(index) {
         return Ok(i.clone());
     }
@@ -455,10 +522,13 @@ fn type_default_collation(env: &CatalogEnv, oid: Oid) -> Oid {
 
 /// Default operator class of `ty` for `method`, or 42704 `data type X has no default operator class for
 /// access method "btree"`.
-fn opclass_for(env: &CatalogEnv, ty: TypeId, method: IndexMethod) -> Result<Oid> {
-    match index_am::default_opclass(env, ty.oid, method) {
+fn opclass_for(env: &CatalogEnv, ty: TypeId, am: Oid) -> Result<Oid> {
+    match index_am::default_opclass_of(env, ty.oid, am) {
         Some(oc) => Ok(oc),
-        None => Err(errors::no_default_opclass(&type_name(env, ty.oid)?, method.name())),
+        None => {
+            let am = env.access_method_display_name(am).ok_or_else(|| errors::cache_lookup_failed("access method", am))?;
+            Err(errors::no_default_opclass(&type_name(env, ty.oid)?, &am))
+        }
     }
 }
 
@@ -486,7 +556,7 @@ pub(super) fn require_deterministic_pattern(env: &CatalogEnv, collation: Oid, op
 }
 
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
-fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: IndexMethod) -> Result<PreKey> {
+fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, am: Oid) -> Result<PreKey> {
     let descending = ks.descending;
     let nulls_first = ks.nulls_first.unwrap_or(descending);
     if let Some(col) = &ks.column {
@@ -500,7 +570,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => opclass_for(env, c.type_id, method)?,
+            None => opclass_for(env, c.type_id, am)?,
         };
         return Ok(PreKey {
             column: Some(c.attnum),
@@ -529,7 +599,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, method: Inde
         };
         let opclass = match ks.opclass {
             Some(oc) => oc,
-            None => opclass_for(env, ty, method)?,
+            None => opclass_for(env, ty, am)?,
         };
         let source = match &ks.expr_func_name {
             Some(f) => IndexKeySource::FunctionCall(f.clone()),
@@ -557,10 +627,10 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
         return Err(errors::too_many_index_columns());
     }
     let mut pre: Vec<PreKey> = Vec::with_capacity(spec.keys.len() + spec.include.len());
+    let am = if spec.user_am != 0 { spec.user_am } else { spec.method.am_oid() };
     for ks in &spec.keys {
-        let key = resolve_key(env, rel, ks, spec.method)?;
-        let behaves_as = index_am::equivalent_btree_opclass(env, key.opclass).unwrap_or(key.opclass);
-        index_am::require_key_rule(env, behaves_as, key.type_id)?;
+        let key = resolve_key(env, rel, ks, am)?;
+        index_am::require_key_rule(env, key.opclass, key.type_id)?;
         if spec.method == IndexMethod::Btree {
             index_am::require_key_order(env, entry_collation(env, key.collation, key.opclass), key.type_id)?;
             require_deterministic_pattern(env, key.collation, key.opclass)?;
@@ -641,6 +711,7 @@ mod tests {
             unique: false,
             nulls_not_distinct: false,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys,
             include: Vec::new(),
             predicate: None,

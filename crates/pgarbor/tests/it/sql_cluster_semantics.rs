@@ -158,13 +158,13 @@ fn nested_set_expressions_advance_together_and_pad_with_nulls() {
 }
 
 #[test]
-fn unsupported_builtins_and_outer_aggregates_preserve_leased_errors() {
+fn aggregates_of_an_enclosing_query_are_evaluated_there() {
     let db = Database::in_memory().expect("db");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
-    for sql in ["SELECT (SELECT count(t.x)) FROM (VALUES (1)) t(x)"] {
-        let e = s.simple_query(sql).expect_err(sql);
-        assert_eq!(e.sqlstate.code(), "0A000", "{sql}");
-        assert!(e.detail.as_deref().unwrap_or("").starts_with("pgarbor-unimplemented:"));
+    let out = s.simple_query("SELECT (SELECT count(t.x)) FROM (VALUES (1)) t(x)").expect("outer aggregate");
+    match &out[0].result {
+        StatementResult::Rows { rows, .. } => assert_eq!(*rows, vec![vec![Datum::Int8(1)]]),
+        other => panic!("{other:?}"),
     }
 }
 

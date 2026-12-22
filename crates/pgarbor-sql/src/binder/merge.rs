@@ -33,7 +33,7 @@ use crate::ir::{
     RangeColumn, RangeEntry, RangeKind, TargetTable,
 };
 
-/// The clause name of a `WHEN ... AND` condition.
+/// How errors name the clause of a WHEN condition.
 pub(super) const WHEN_CONDITIONS: &str = "MERGE WHEN conditions";
 
 /// `Binder::scratch` key holding `"<scope index>:<action rt>"` while a MERGE RETURNING list is bound.

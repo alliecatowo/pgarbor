@@ -1197,7 +1197,7 @@ mod tests {
             col_types: Vec::new(),
         };
         let mut root = PlanNode::new(
-            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, needed: Vec::new(), sample: None }),
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: Vec::new(), sample: None }),
             Vec::new(),
         );
         root.props.push(Prop { key: "Filter".to_string(), value: PropValue::Text("(a = 5)".to_string()) });

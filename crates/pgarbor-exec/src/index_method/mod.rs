@@ -5,16 +5,18 @@
 //! | `hash` | [`entries`] | one entry (hash of the key), none for NULL |
 //! | `gin` | [`entries`] | one entry per distinct item of each key column |
 //! | `gist`, `spgist` | [`entries`] | one entry per row and key column (NULL or not) |
+//! | `btree` with a user comparison function | [`compared`] | one entry per row that holds the key |
 //! | `brin` | [`brin`] | nothing, or one entry when the summary of its range does not cover it |
 //!
 //! `index_maint` calls [`insert`] / [`delete`] / [`update`] / [`build`] for every index that is not a
-//! btree; `node_bitmap` calls [`search`]. What an operator class does is named by its
+//! btree in key encoding order ([`handles`]); `node_bitmap` calls [`search`]. What an operator class does is named by its
 //! `pgarbor_catalog::index_am::KeyRule` (`IndexDesc::rules`), never decided here from type names.
 //!
 //! The answer of a search is a [`Bitmap`]. It always contains every matching row that is visible to the
 //! reader; rows it may contain wrongly are in spans marked `recheck`.
 pub mod bitmap;
 pub mod brin;
+pub(crate) mod compared;
 pub mod entries;
 pub mod functions;
 mod jsonpath;
@@ -62,8 +64,16 @@ fn not_here(idx: &IndexDesc) -> PgError {
     PgError::internal(format!("index \"{}\" of method {} is not kept by index_method", idx.name, idx.method.name()))
 }
 
+/// Whether this module keeps the data of `idx`; otherwise `index_key` describes it.
+pub fn handles(idx: &IndexDesc) -> bool {
+    idx.method != IndexMethod::Btree || idx.is_compared()
+}
+
 /// Add the index data of a new heap row.
 pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    if idx.is_compared() {
+        return compared::insert(ex, idx, rowid, row);
+    }
     let Some(keys) = keys_of(ex, idx, row)? else { return Ok(()) };
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, &keys),
@@ -74,6 +84,9 @@ pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> 
 
 /// Remove the index data of a deleted row, given the image that was stored.
 pub fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
+    if idx.is_compared() {
+        return compared::delete(ex, idx, rowid, old_row);
+    }
     let Some(keys) = keys_of(ex, idx, old_row)? else { return Ok(()) };
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::delete(ex, idx, rowid, &keys),
@@ -84,6 +97,9 @@ pub fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum])
 
 /// Replace the index data of an updated row.
 pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
+    if idx.is_compared() {
+        return compared::update(ex, idx, rowid, old_row, new_row);
+    }
     let old = keys_of(ex, idx, old_row)?;
     let new = keys_of(ex, idx, new_row)?;
     match idx.method {
@@ -98,6 +114,9 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
 
 /// Fill an index that has no data from the rows of the table. Returns the number of rows indexed.
 pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    if idx.is_compared() {
+        return compared::build(ex, td, idx);
+    }
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::build(ex, td, idx),
         IndexMethod::Brin => brin::build(ex, td, idx),

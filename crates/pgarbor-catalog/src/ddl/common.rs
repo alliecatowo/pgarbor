@@ -160,6 +160,9 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Cast => "cast",
         ObjClass::Language => "language",
         ObjClass::AccessMethod => "access method",
+        ObjClass::ForeignDataWrapper => "foreign-data wrapper",
+        ObjClass::ForeignServer => "foreign server",
+        ObjClass::UserMapping => "user mapping",
         ObjClass::Extension => "extension",
         ObjClass::Trigger => "trigger",
         ObjClass::Policy => "policy",
@@ -174,6 +177,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
+        ObjClass::ParameterAcl => "parameter ACL",
     }
 }
 
@@ -365,16 +369,6 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// TEMPORARY on the current database.
-    fn may_create_temp(&mut self, role: Oid) -> Result<bool> {
-        let database = self.env()?.database();
-        let snap = self.snapshot()?;
-        let db = snap.database(database).ok_or_else(|| errors::cache_lookup_failed("database", database))?;
-        let eff = acl::effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
-        let graph = RoleGraph::build(&snap, database)?;
-        acl::has_privilege(&graph, role, db.owner, &eff, acl_mode::CREATE_TEMP)
-    }
-
     /// Creates the session's temporary namespace when `ns` is it and it does not exist yet (PG
     /// `InitTempTableNamespace`, on the first temporary object).
     pub(crate) fn ensure_temp_namespace(&mut self, ns: Oid) -> Result<()> {
@@ -476,7 +470,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
-            | ObjClass::Language
+            | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((owner, _, _)) => Ok(owner),
@@ -554,7 +549,8 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
-            | ObjClass::Language
+            | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer
             | ObjClass::TsConfig
             | ObjClass::TsDictionary => match self.env()?.ext_owner_word_name(addr) {
                 Some((_, word, name)) => (word, name),

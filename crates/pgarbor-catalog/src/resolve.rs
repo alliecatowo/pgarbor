@@ -222,7 +222,7 @@ impl CatalogEnv {
     }
 
     /// Whether `role` holds TEMPORARY on the current database.
-    fn may_create_temp(&self, role: Oid) -> Result<bool> {
+    pub(crate) fn may_create_temp(&self, role: Oid) -> Result<bool> {
         let snap = self.snapshot();
         if role == builtin::BOOTSTRAP_SUPERUSER || snap.role(role).is_some_and(|r| r.superuser) {
             return Ok(true);

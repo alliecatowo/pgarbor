@@ -67,7 +67,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
-use crate::index_method;
+use crate::index_method::{self, compared};
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
@@ -167,6 +167,9 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
     if !idx.exclusion.is_empty() {
         return crate::exclusion::check(ex, &td, idx, rowid, &row);
     }
+    if idx.is_compared() {
+        return compared::check_unique(ex, &td, idx, rowid, &row);
+    }
     let Some(e) = index_key::make_entry(ex, idx, rowid, &row)? else { return Ok(()) };
     let Some(probe) = &e.probe else { return Ok(()) };
     let own = index_key::with_rowid(probe, rowid);
@@ -200,7 +203,7 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
 pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Oid>> {
     let mut rechecks = Vec::new();
     for idx in &td.indexes {
-        if idx.method != IndexMethod::Btree {
+        if index_method::handles(idx) {
             index_method::insert(ex, idx, rowid, row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
             if put_entry(ex, td, idx, &e, rowid, true)? {
@@ -212,7 +215,8 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
     Ok(rechecks)
 }
 
-/// Enforce the exclusion constraint of `idx` on a stored row, or note that it is checked later.
+/// Enforce the exclusion constraint of `idx`, or the uniqueness of a [`compared`] index, on a stored
+/// row, or note that it is checked later.
 fn check_exclusion(
     ex: &mut Executor,
     td: &TableDesc,
@@ -221,12 +225,16 @@ fn check_exclusion(
     row: &[Datum],
     rechecks: &mut Vec<Oid>,
 ) -> Result<()> {
-    if idx.exclusion.is_empty() {
+    let unique = idx.unique && idx.is_compared();
+    if idx.exclusion.is_empty() && !unique {
         return Ok(());
     }
     if idx.deferrable {
         rechecks.push(idx.oid);
         return Ok(());
+    }
+    if unique {
+        return compared::check_unique(ex, td, idx, rowid, row);
     }
     crate::exclusion::check(ex, td, idx, rowid, row)
 }
@@ -237,7 +245,7 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
         if !idx.exclusion.is_empty() {
             crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
-        if idx.method != IndexMethod::Btree {
+        if index_method::handles(idx) {
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
             let key = stored_key(ex, idx, e, rowid)?;
@@ -278,10 +286,13 @@ pub fn update_entries(
                 continue;
             }
         }
+        if idx.is_compared() && compared::unchanged(ex, idx, old_row, new_row)? {
+            continue;
+        }
         if !idx.exclusion.is_empty() {
             crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
-        if idx.method != IndexMethod::Btree {
+        if index_method::handles(idx) {
             index_method::update(ex, idx, rowid, old_row, new_row)?;
             check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
             continue;
@@ -393,6 +404,14 @@ fn blocked_insert<'a>(
                     return Err(error);
                 }
             }
+        } else if idx.unique && idx.is_compared() {
+            if let Some(lock) = compared::lock_busy(ex, idx, row)? {
+                return Ok(Some(Blocker::UniqueKey(idx, lock, Vec::new())));
+            }
+            if let Some((_, values)) = compared::find_equal(ex, idx, None, row)? {
+                crate::exclusion::release_all(ex, td)?;
+                return Err(taken_key(ex, td, idx, &values)?);
+            }
         } else if idx.unique {
             let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
             let Some(probe) = entry.probe else { continue };
@@ -446,6 +465,21 @@ fn probe_arbiters(
                 }
             }
         }
+        if idx.is_compared() {
+            // Do not wait for the index while holding a constraint lock.
+            if excluding {
+                if let Some(lock) = compared::lock_busy(ex, idx, row)? {
+                    return Ok(Probe::Wait(lock));
+                }
+            }
+            match compared::find_equal(ex, idx, None, row)? {
+                Some((entry, _)) => {
+                    crate::exclusion::release_all(ex, td)?;
+                    return conflicting_row(ex, td, idx, entry.rowid).map(|row| Probe::Done(Some(row)));
+                }
+                None => continue,
+            }
+        }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
         let e = match index_key::make_entry(ex, idx, 0, row)? {
@@ -479,27 +513,24 @@ fn probe_arbiters(
         let rowid = index_key::rowid_of_entry_value(&value)?;
         // A conflict: no insert follows, and the row may be locked by someone else.
         crate::exclusion::release_all(ex, td)?;
-        match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
-            RowLock::Current(img) => {
-                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: false })));
-            }
-            RowLock::Changed(img) => {
-                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: img, changed: true })));
-            }
-            RowLock::Gone => {
-                return Err(PgError::corruption(format!(
-                    "index \"{}\" has a live entry for missing row {rowid}",
-                    idx.name
-                )));
-            }
-            RowLock::NotAvailable => {
-                return Err(PgError::internal(format!(
-                    "row lock for rowid {rowid} not available under a blocking wait"
-                )));
-            }
-        }
+        return conflicting_row(ex, td, idx, rowid).map(|row| Probe::Done(Some(row)));
     }
     Ok(Probe::Done(None))
+}
+
+/// Lock the row a unique index led to and describe it.
+fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<ConflictRow> {
+    let (row, changed) = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
+        RowLock::Current(row) => (row, false),
+        RowLock::Changed(row) => (row, true),
+        RowLock::Gone => {
+            return Err(PgError::corruption(format!("index \"{}\" has a live entry for missing row {rowid}", idx.name)));
+        }
+        RowLock::NotAvailable => {
+            return Err(PgError::internal(format!("row lock for rowid {rowid} not available under a blocking wait")));
+        }
+    };
+    Ok(ConflictRow { index: idx.oid, rowid, row, changed })
 }
 
 /// Point lookup in a UNIQUE index by key values (already cast to the index key types): the heap
@@ -517,6 +548,11 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     // NULLs are distinct in a unique index unless NULLS NOT DISTINCT: such a key never matches.
     if !idx.nulls_not_distinct && values.iter().any(|v| v.is_null()) {
         return Ok(None);
+    }
+    if idx.is_compared() {
+        let eq: Vec<Vec<Datum>> = values.iter().map(|v| vec![v.clone()]).collect();
+        let found = compared::search(ex, idx, &compared::Bounds { eq: &eq, ..Default::default() })?;
+        return Ok(found.first().map(|e| e.rowid));
     }
     let probe = index_key::encode_prefix(&ex.se().env, idx.oid, &idx.key_cols, values)?;
     match ex.txn().get(&probe)? {
@@ -544,7 +580,7 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
     if !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;
     }
-    if idx.method != IndexMethod::Btree {
+    if index_method::handles(idx) {
         let entries = index_method::build(ex, td, idx)?;
         let key_size = if entries == 0 { 0 } else { sizes::key_size(ex, td, idx)? };
         return Ok((entries, key_size));
@@ -651,6 +687,7 @@ mod tests {
                 method: IndexMethod::Btree,
                 exclusion: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+                support: vec![None],
                 options: Vec::new(),
             }],
             checks: Vec::new(),
