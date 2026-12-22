@@ -425,7 +425,10 @@ impl Interp {
             types.push(*t);
             values.push(v.clone());
         }
-        let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
+        // PG plans a statement that is not a simple expression with the variables' current values as constants
+        // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
+        let folded = (!simple).then_some(values.as_slice());
+        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
         self.note_positions(cx);
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;

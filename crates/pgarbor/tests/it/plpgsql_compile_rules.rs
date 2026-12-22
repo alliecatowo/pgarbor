@@ -41,3 +41,14 @@ fn returns_that_the_routine_cannot_have_fail_at_compile_time() {
         assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42804", message), "{sql}");
     }
 }
+
+#[test]
+fn a_null_variable_folds_a_strict_operator_around_a_query() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (x int)");
+    execute(&mut s, "DO $$ DECLARE a int := 0; s int; r bool; BEGIN r := (SELECT count(*) FROM t) % a <= s; END $$");
+    // A simple expression has a generic plan, which evaluates both sides.
+    let err = s.simple_query("DO $$ DECLARE a int := 0; s int; r bool; BEGIN r := (1 / a) <= s; END $$").expect_err("simple");
+    assert_eq!(err.sqlstate.code(), "22012");
+}
