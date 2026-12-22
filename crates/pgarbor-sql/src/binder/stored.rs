@@ -252,7 +252,7 @@ pub fn reject_regrole_constants(e: &BoundExpr) -> Result<()> {
 /// Dependency list of a bound expression (module docs).
 pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Result<Vec<ObjectAddress>> {
     let mut out: Vec<ObjectAddress> = Vec::new();
-    visit_deps(e, table, &mut out)?;
+    visit_deps(b.env, e, table, &mut out)?;
     e.walk(&mut |node| {
         if let ExprKind::FieldSelect(f) = &node.kind {
             if let Some(dep) = super::expr_misc::field_dependency(b.env, f.arg.ty.oid, f.field) {
@@ -414,7 +414,7 @@ fn push_dep(out: &mut Vec<ObjectAddress>, addr: ObjectAddress) {
 
 /// Pre-order visit: the node's own dependencies first, then its children left to right, so the
 /// resulting order is first occurrence.
-fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
+fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -> Result<()> {
     let user = |oid: Oid| oid >= FIRST_NORMAL_OID;
     match &e.kind {
         ExprKind::Column(c) => {
@@ -428,9 +428,9 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
                 }
             }
         }
-        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(e.ty.oid, *o)),
+        ExprKind::Const(Datum::Oid(o)) => out.extend(reg_constant_dependency(env, e.ty.oid, *o)),
         ExprKind::SubLink(sl) => {
-            for dep in sublink_dependencies(&sl.subquery, table)? {
+            for dep in sublink_dependencies(env, &sl.subquery, table)? {
                 push_dep(out, dep);
             }
         }
@@ -477,7 +477,7 @@ fn visit_deps(e: &BoundExpr, table: Option<Oid>, out: &mut Vec<ObjectAddress>) -
     let mut failure = None;
     e.for_each_child(&mut |c| {
         if failure.is_none() {
-            failure = visit_deps(c, table, out).err();
+            failure = visit_deps(env, c, table, out).err();
         }
     });
     failure.map_or(Ok(()), Err)
@@ -564,7 +564,8 @@ mod tests {
     /// Test-only wrapper that runs the private visitor like `collect_dependencies` does.
     fn visit_collect(e: &BoundExpr, table: Option<Oid>) -> Vec<ObjectAddress> {
         let mut out = Vec::new();
-        visit_deps(e, table, &mut out);
+        let env = test_binder_env().expect("catalog");
+        visit_deps(&env, e, table, &mut out).expect("dependencies");
         out
     }
 

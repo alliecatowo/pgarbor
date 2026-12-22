@@ -19,11 +19,13 @@ struct Catalogs {
     db: Database,
     search_path: SearchPath,
     user: Oid,
+    database: Oid,
 }
 
 impl BranchCatalogs for Catalogs {
     fn env(&self, branch: &str) -> Result<CatalogEnv> {
-        CatalogEnv::new(crate::bootstrap::read_catalog(&self.db, branch)?.1, &self.search_path, self.user)
+        CatalogEnv::new(crate::bootstrap::read_catalog_in(&self.db, branch, self.database)?.1, &self.search_path, self.user)
+            .map(|env| env.with_session(self.user, self.database))
     }
 }
 
@@ -50,7 +52,7 @@ pub(crate) fn read(
     // The attachment validates the expected role OID against the catalog used to connect.
     let mut startup_gucs = settings;
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
-    let opts = SessionOptions { user: request.role_name.to_string(), startup_gucs, ..SessionOptions::default() };
+    let opts = SessionOptions { user: request.role_name.to_string(), database: caller.database_name.clone(), startup_gucs, ..SessionOptions::default() };
     let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.role)?;
     reader.handle.shared().interrupts.set_parent(caller);
     rows(&mut reader, &|| caller.interrupts.check(), request)
@@ -98,6 +100,6 @@ fn rows(reader: &mut Session, check_interrupts: &dyn Fn() -> Result<()>, request
 }
 
 /// The handle an environment carries.
-pub(crate) fn catalogs(db: &Database, search_path: &SearchPath, user: Oid) -> Arc<dyn BranchCatalogs> {
-    Arc::new(Catalogs { db: db.clone(), search_path: search_path.clone(), user })
+pub(crate) fn catalogs(db: &Database, search_path: &SearchPath, user: Oid, database: Oid) -> Arc<dyn BranchCatalogs> {
+    Arc::new(Catalogs { db: db.clone(), search_path: search_path.clone(), user, database })
 }

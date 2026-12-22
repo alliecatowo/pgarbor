@@ -119,7 +119,7 @@ impl Session {
                 .with_session(self.session_user_oid, self.database_oid)
                 .with_row_security(guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-                .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid))
+                .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid))
                 .with_record_shapes(self.record_shapes.clone());
             self.env = Some(env.clone());
             return Ok(env);
@@ -166,7 +166,7 @@ impl Session {
                 if candidate.search_path() == old.search_path()
                     && candidate.creation_namespace().ok() == old.creation_namespace().ok()
                 {
-                    let catalogs = crate::table_at::catalogs(&self.db, &sp, user);
+                    let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
                     return Ok(old.clone().with_committed(Some(committed)).with_branch_catalogs(catalogs));
                 }
             }
@@ -181,7 +181,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid)).with_record_shapes(self.record_shapes.clone());
+        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_committed(Some(committed)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone());
         self.env = Some(env.clone());
         Ok(env)
     }

@@ -1671,7 +1671,8 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
 }
 
 /// Accumulates dependency addresses in first-occurrence order without duplicates.
-struct DepCollector {
+struct DepCollector<'a> {
+    env: &'a pgarbor_catalog::CatalogEnv,
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
@@ -1680,7 +1681,7 @@ struct DepCollector {
     outer_table: Option<Oid>,
 }
 
-impl DepCollector {
+impl DepCollector<'_> {
     fn add(&mut self, addr: ObjAddr) {
         if self.seen.insert(addr) {
             self.out.push(addr);
@@ -1693,37 +1694,41 @@ impl DepCollector {
 /// recursing through sub-queries, CTEs and sub-links) and expressions (`stored::collect_dependencies`
 /// semantics); columns are collected per range entry from the `Column` nodes. Order: first
 /// occurrence, de-duplicated.
-pub fn query_dependencies(q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
-    Ok(collect_references(q)?.out)
+pub fn query_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<pgarbor_catalog::ObjectAddress>> {
+    Ok(collect_references(env, q)?.out)
 }
 
 /// The conversions a stored query uses (`StoredExpr::casts`).
-pub fn query_casts(env: &dyn TypeEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
+pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
     let mut out = Vec::new();
-    for plan in &collect_references(q)?.casts {
+    for plan in &collect_references(env, q)?.casts {
         record_casts(env, plan, &mut out);
     }
     Ok(out)
 }
 
 /// The object a `reg*` constant names (PG `find_expr_references_walker`).
-pub(crate) fn reg_constant_dependency(type_oid: Oid, value: Oid) -> Option<ObjAddr> {
+pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oid: Oid, value: Oid) -> Option<ObjAddr> {
     use pgarbor_types::oids;
+    if value < FIRST_NORMAL_OBJECT_ID {
+        return None;
+    }
     let class = match type_oid {
-        oids::REGCLASS => ObjClass::Relation,
-        oids::REGTYPE => ObjClass::Type,
-        oids::REGPROC | oids::REGPROCEDURE => ObjClass::Proc,
-        oids::REGOPER | oids::REGOPERATOR => ObjClass::Operator,
-        oids::REGCOLLATION => ObjClass::Collation,
+        oids::REGCLASS if env.snapshot().class(value).is_some() => ObjClass::Relation,
+        oids::REGTYPE if env.type_info(value).is_some() => ObjClass::Type,
+        oids::REGPROC | oids::REGPROCEDURE if env.snapshot().function(value).is_some() => ObjClass::Proc,
+        oids::REGOPER | oids::REGOPERATOR if env.operator_info(value).is_some() => ObjClass::Operator,
+        oids::REGCOLLATION if env.collation_info(value).is_some() => ObjClass::Collation,
         _ => return None,
     };
-    (value >= FIRST_NORMAL_OBJECT_ID).then(|| ObjAddr::new(class, value))
+    Some(ObjAddr::new(class, value))
 }
 
 /// Dependencies of a sub-select inside an expression over the columns of `table` (a policy): the
 /// query level around it has that relation as its only entry.
-pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result<Vec<ObjAddr>> {
+pub(crate) fn sublink_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery, table: Option<Oid>) -> Result<Vec<ObjAddr>> {
     let mut d = DepCollector {
+        env,
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
@@ -1733,8 +1738,9 @@ pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result
     Ok(d.out)
 }
 
-fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
+fn collect_references<'a>(env: &'a pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<DepCollector<'a>> {
     let mut d = DepCollector {
+        env,
         outer_table: None,
         out: Vec::new(),
         seen: HashSet::new(),
@@ -1944,7 +1950,7 @@ fn collect_expr<'q>(
             // `nextval('s')` and other `regclass` literals reference the relation (PG
             // `find_expr_references_walker`: a REGCLASS Const records its relation).
             ExprKind::Const(pgarbor_types::Datum::Oid(o)) => {
-                if let Some(dep) = reg_constant_dependency(node.ty.oid, *o) {
+                if let Some(dep) = reg_constant_dependency(d.env, node.ty.oid, *o) {
                     d.add(dep);
                 }
             }
@@ -2141,7 +2147,8 @@ mod tests {
         );
         sel.target_list.push(target(call, "f"));
         let q = query_of(sel, &["f"]);
-        let deps = query_dependencies(&q)?;
+        let (_, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let deps = query_dependencies(&env, &q)?;
         let rel = ObjAddr::new(ObjClass::Relation, 16390);
         let col = ObjAddr {
             class: ObjClass::Relation,
@@ -2160,13 +2167,15 @@ mod tests {
     fn dependencies_regclass_constant_names_relation() -> Result<()> {
         // `nextval('s')` binds the sequence as a REGCLASS constant; the view must depend on it
         // (DROP SEQUENCE under RESTRICT is refused by a view using it).
+        let (env, oids) = pgarbor_catalog::testing::with_tables(&[("named", &[("a", 23)])])?;
+        let oid = oids[0];
         let mut sel = BoundSelect::empty();
         sel.range_table.push(rel_entry(16390, "t", &["a"]));
         sel.from.push(FromItem::Range(1));
-        sel.target_list.push(target(BoundExpr::constant(Datum::Oid(16401), TypeId::REGCLASS), "s"));
+        sel.target_list.push(target(BoundExpr::constant(Datum::Oid(oid), TypeId::REGCLASS), "s"));
         let q = query_of(sel, &["s"]);
-        let deps = query_dependencies(&q)?;
-        assert!(deps.contains(&ObjAddr::new(ObjClass::Relation, 16401)));
+        let deps = query_dependencies(&env, &q)?;
+        assert!(deps.contains(&ObjAddr::new(ObjClass::Relation, oid)));
         Ok(())
     }
 

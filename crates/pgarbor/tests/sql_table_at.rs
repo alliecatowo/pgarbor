@@ -135,3 +135,21 @@ fn cancel_interrupts_a_blocked_branch_reader() {
     worker.join().expect("reader finished");
     assert_eq!(rows(&mut main, "SELECT id FROM pgarbor_table_at('dev', 't') ORDER BY id"), vec![vec![int(1)], vec![int(2)]]);
 }
+
+#[test]
+fn reads_the_relation_resolved_during_planning_even_with_other_role_defaults() {
+    let db=Database::in_memory().expect("database");
+    let mut main=session(&db,"main");
+    execute(&mut main, "CREATE ROLE reader");
+    execute(&mut main, "CREATE SCHEMA shadow; CREATE TABLE public.t(x int); CREATE TABLE shadow.t(x int)");
+    execute(&mut main, "INSERT INTO public.t VALUES(1); INSERT INTO shadow.t VALUES(2)");
+    execute(&mut main, "GRANT USAGE ON SCHEMA shadow TO reader; GRANT SELECT ON public.t, shadow.t TO reader");
+    execute(&mut main, "SELECT pgarbor_create_branch('dev')");
+    let mut dev=session(&db,"dev");
+    execute(&mut dev, "ALTER ROLE reader SET search_path=shadow");
+    execute(&mut main, "SET ROLE reader");
+    assert_eq!(rows(&mut main,"SELECT x FROM pgarbor_table_at('dev', 't')"), vec![vec![int(1)]]);
+    execute(&mut main, "PREPARE q AS SELECT x FROM pgarbor_table_at('dev','t')");
+    execute(&mut dev, "DROP TABLE public.t; CREATE TABLE public.t(x int); INSERT INTO public.t VALUES(9); GRANT SELECT ON public.t TO reader");
+    assert_eq!(main.simple_query("EXECUTE q").expect_err("replaced relation").sqlstate.code(), "0A000");
+}

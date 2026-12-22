@@ -475,6 +475,11 @@ fn assign_nested(ex: &mut Executor, expr: &BoundExpr, row: &[Datum], old: Datum)
     match &expr.kind {
         ExprKind::FieldAssign(f) => assign_field(ex, f, row, old),
         ExprKind::SubscriptAssign(s) => assign_subscript(ex, s, row, old),
+        ExprKind::CoerceToDomain(c) => {
+            let value = assign_nested(ex, &c.arg, row, old)?;
+            check_value_domains(ex, c.domain, &value)?;
+            Ok(value)
+        }
         _ => Err(PgError::internal("invalid nested assignment expression")),
     }
 }

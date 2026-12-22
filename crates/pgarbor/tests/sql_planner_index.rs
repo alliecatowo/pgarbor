@@ -83,3 +83,14 @@ fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
     let query = "SELECT x FROM t WHERE id = 1 AND x OPERATOR(public.>) 0";
     assert_eq!(ints(&mut s, query), [-1]);
 }
+
+#[test]
+fn user_equality_any_is_a_filter_not_an_index_probe() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE FUNCTION not_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 <> $2'; CREATE OPERATOR public.= (FUNCTION=not_equal,LEFTARG=int,RIGHTARG=int); CREATE TABLE t(a int PRIMARY KEY); INSERT INTO t VALUES (1),(2); SET search_path=public,pg_catalog; SET enable_seqscan=off; SET enable_bitmapscan=off").expect("setup");
+    s.simple_query("PREPARE p(int[]) AS SELECT a FROM t WHERE a = ANY ($1)").expect("prepare");
+    // The custom operator is currently unsupported in scalar-array evaluation. It must reach
+    // that evaluator, rather than silently using native equality index probes.
+    assert_eq!(s.simple_query("EXECUTE p(ARRAY[1])").expect_err("custom ANY evaluation").sqlstate.code(), "0A000");
+}

@@ -233,12 +233,19 @@ fn null_container(b: &Binder, column_ty: TypeId) -> BoundExpr {
 /// `container` with the part at `path` replaced by `value` (PG `transformAssignmentIndirection`).
 /// Nested assignments receive the old selected value from their parent, so both the outer
 /// container and each subscript expression are evaluated once.
-fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
-    let Some((step, rest)) = path.split_first() else { return value };
+fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value: BoundExpr) -> Result<BoundExpr> {
+    let Some((step, rest)) = path.split_first() else { return Ok(value) };
     let container_ty = container.ty;
     let nested = !rest.is_empty();
     let inner = if nested {
-        compose(BoundExpr::null(step.ty()), rest, value)
+        let declared = step.ty();
+        let base = registry::base_type(b.env, declared.oid);
+        let inner = compose(b, BoundExpr::null(TypeId::of(base)), rest, value)?;
+        if inner.ty == declared {
+            inner
+        } else {
+            coerce::coerce_assignment(b, &BoundArg::new(inner, None), "", declared)?
+        }
     } else {
         value
     };
@@ -258,7 +265,7 @@ fn compose(container: BoundExpr, path: &[Step], value: BoundExpr) -> BoundExpr {
             value: inner,
         })),
     };
-    BoundExpr::new(kind, container_ty)
+    Ok(BoundExpr::new(kind, container_ty))
 }
 
 /// The value of target column `column` from its source entries (all for the same column, in source
@@ -271,7 +278,7 @@ pub(super) fn fold(b: &mut Binder, column: &TargetColumn, parts: Vec<(&InsertCol
     }
     let mut acc = null_container(b, column.ty);
     for (entry, value) in parts {
-        acc = compose(acc, &entry.path, value);
+        acc = compose(b, acc, &entry.path, value)?;
     }
     if acc.ty == column.ty {
         return Ok(acc);
@@ -389,7 +396,13 @@ mod tests {
             },
         ];
         let container = BoundExpr::constant(Datum::Null, TypeId::of(oids::RECORD));
-        let out = compose(container, &path, int_const(9));
+        let (_, env) = pgarbor_catalog::testing::bootstrapped().expect("catalog");
+        let ctx = crate::binder::context::BindContext {
+            env: &env, session: crate::binder::context::BindSession { database: "postgres".into() }, io_config: Default::default(), statement_timestamp: 0, declared_params: Vec::new(),
+        };
+        let source = crate::source::SourceMap::new("");
+        let mut binder = Binder::new(&ctx, &source);
+        let out = compose(&mut binder, container, &path, int_const(9)).expect("compose");
         let ExprKind::FieldAssign(field) = out.kind else {
             panic!("expected a field store at the outside")
         };

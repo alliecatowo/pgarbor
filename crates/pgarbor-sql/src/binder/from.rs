@@ -1086,7 +1086,12 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     let other = catalogs.env(&branch)?;
     let rel = resolve_on_branch(b.env, &other, &branch, &table)?;
     if fc.func == TABLE_AT_OID {
-        let Some(mut shape) = fc.args.get(1).cloned() else { return Ok(None) };
+        let Some(table_arg) = fc.args.get_mut(1) else { return Ok(None) };
+        let schema = other.snapshot().namespace(rel.namespace).ok_or_else(|| PgError::internal("namespace of branch relation not found"))?;
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let qualified = format!("{}.{}", quote(&schema.name), quote(&rel.name));
+        let mut shape = table_arg.clone();
+        table_arg.kind = ExprKind::Const(pgarbor_types::Datum::Text(qualified));
         shape.kind = ExprKind::Const(pgarbor_types::Datum::Text(relation_shape(&rel)));
         fc.args.push(shape);
         fc.func = TABLE_AT_SHAPED_OID;

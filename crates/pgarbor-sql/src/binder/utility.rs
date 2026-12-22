@@ -925,19 +925,26 @@ pub fn bind_maintenance_options(
                 }
             }
             if vacuum && t.only && rel.kind == RelKind::PartitionedTable {
-                // PG ExecVacuum: ONLY has nothing to process for a partitioned table.
                 let msg = format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name);
                 b.notice(PgError::new(SqlState::WARNING, msg).with_severity(Severity::Warning));
                 if !analyze {
                     continue;
                 }
-                if verbose {
-                    maintenance_notice(b, &rel, false);
-                }
-            } else if verbose {
-                maintenance_notice(b, &rel, vacuum);
             }
-            targets.push(rel.oid);
+            let mut resolved = Vec::new();
+            collect_maintenance_targets(b.env.snapshot(), &rel, t.only, vacuum && !analyze, &mut resolved)?;
+            for oid in resolved {
+                if !targets.contains(&oid) {
+                    targets.push(oid);
+                    if verbose {
+                        let target = b.env.snapshot().relation(oid).ok_or_else(|| PgError::internal("maintenance relation disappeared"))?;
+                        let vacuum_notice = vacuum && target.kind != RelKind::PartitionedTable;
+                        if maintenance_permitted(b.env, target)? {
+                            maintenance_notice(b, target, vacuum_notice);
+                        }
+                    }
+                }
+            }
         } else {
             skip_warning(b, &rel.name, if vacuum { "vacuum" } else { "analyze" });
         }
@@ -953,24 +960,46 @@ pub fn bind_maintenance_options(
         return Ok(BoundStatement::Noop { tag: tag.to_string(), notices: Vec::new() });
     }
     if tables.is_empty() && verbose {
-        use pgarbor_catalog::acl::{effective_acl, privilege_mask, AclObject, RoleGraph};
-        use pgarbor_catalog::model::acl_mode;
         let snap = b.env.snapshot();
-        let user = b.env.current_user();
-        let graph = RoleGraph::build(snap, b.env.database())?;
         let mut eligible: Vec<_> = snap.user_relations()
             .filter(|r| is_table_like(r.kind) && (!vacuum || r.kind != RelKind::PartitionedTable))
             .collect();
         eligible.sort_unstable_by_key(|r| r.oid);
         for rel in eligible {
-            let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
-            if graph.is_superuser(user) || privilege_mask(&graph, user, rel.owner, &acl, acl_mode::MAINTAIN, false)? != 0 {
+            if maintenance_permitted(b.env, rel)? {
                 maintenance_notice(b, rel, vacuum);
             }
         }
     }
     let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
     Ok(BoundStatement::Maintenance { kind, targets })
+}
+
+fn collect_maintenance_targets(
+    snap: &pgarbor_catalog::CatalogSnapshot, rel: &Relation, only: bool, vacuum: bool, out: &mut Vec<Oid>,
+) -> Result<()> {
+    if !vacuum || rel.kind != RelKind::PartitionedTable {
+        out.push(rel.oid);
+    }
+    if !only && rel.kind == RelKind::PartitionedTable {
+        for (child, _) in pgarbor_catalog::partition::partitions_of(snap, rel.oid)? {
+            let child = snap.relation(child).ok_or_else(|| PgError::internal("partition disappeared"))?;
+            collect_maintenance_targets(snap, child, false, vacuum, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn maintenance_permitted(env: &CatalogEnv, rel: &Relation) -> Result<bool> {
+    use pgarbor_catalog::acl::{effective_acl, privilege_mask, AclObject, RoleGraph};
+    use pgarbor_catalog::model::acl_mode;
+    let user = env.current_user();
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    if graph.is_superuser(user) {
+        return Ok(true);
+    }
+    let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
+    Ok(privilege_mask(&graph, user, rel.owner, &acl, acl_mode::MAINTAIN, false)? != 0)
 }
 
 fn maintenance_notice(b: &mut Binder, rel: &Relation, vacuum: bool) {

@@ -62,9 +62,9 @@ fn same_type(env: &CatalogEnv, other: &CatalogEnv, oid: u32) -> bool {
         && (a.basetype == 0 || same_type(env, other, a.basetype))
 }
 
-/// Names and types of the live columns, to detect that they changed after planning.
+/// Relation identity and names and types of the live columns, to detect changes after planning.
 pub fn relation_shape(rel: &Relation) -> String {
-    let mut shape = String::new();
+    let mut shape = format!("{} {} {:?}: ", rel.oid, rel.namespace, rel.name);
     for column in rel.columns.iter().filter(|c| !c.dropped) {
         // Writing to a String cannot fail.
         let _ = write!(shape, "{:?} {} {},", column.name, column.type_id.oid, column.type_id.typmod);

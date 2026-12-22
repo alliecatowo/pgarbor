@@ -179,7 +179,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
     let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
 
-    let mut deps = query_dependencies(&bq)?;
+    let mut deps = query_dependencies(b.env, &bq)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {
             deps.push(dep);

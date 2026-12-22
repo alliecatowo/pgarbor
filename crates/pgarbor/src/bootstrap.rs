@@ -285,19 +285,23 @@ fn fatal_err(code: SqlState, message: String) -> PgError {
 /// not bootstrapped is bootstrapped first when the engine is writable; read-only engines fail with
 /// XX001 `database is not initialized`.
 pub(crate) fn read_catalog(db: &Database, branch: &str) -> Result<(BranchId, CatalogSnapshot)> {
+    read_catalog_in(db, branch, POSTGRES_DATABASE_OID)
+}
+
+pub(crate) fn read_catalog_in(db: &Database, branch: &str, database: Oid) -> Result<(BranchId, CatalogSnapshot)> {
     let engine = &db.inner.engine;
     let rec = engine.branches().get(&BranchRef::name(branch))?;
     let id = rec.id;
-    let head = engine.branch_head(&id, POSTGRES_DATABASE_OID)?;
+    let head = engine.branch_head(&id, database)?;
     if persist::is_bootstrapped(&head.tree)? {
         let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
         return Ok((id, snapshot));
     }
-    if engine.is_read_only() {
+    if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
         return Err(fatal_err(SqlState(*b"XX001"), "database is not initialized".to_string()));
     }
     bootstrap_branch(db, branch)?;
-    let head = engine.branch_head(&id, POSTGRES_DATABASE_OID)?;
+    let head = engine.branch_head(&id, database)?;
     let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
     Ok((id, snapshot))
 }

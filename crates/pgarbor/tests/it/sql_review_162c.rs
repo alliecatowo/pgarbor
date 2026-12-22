@@ -31,3 +31,41 @@ fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
     assert_eq!(s.simple_query("VACUUM ONLY p").expect_err("transaction restriction").sqlstate.code(), "25001");
     execute(&mut s, "ROLLBACK");
 }
+
+#[test]
+fn nested_insert_rechecks_the_domain_of_the_field_container() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN positive_array AS int[] CHECK (VALUE[1]>0)");
+    execute(&mut s, "CREATE TYPE composite_type AS (f positive_array)");
+    execute(&mut s, "CREATE TABLE t(c composite_type)");
+    assert_eq!(s.simple_query("INSERT INTO t(c.f[1]) VALUES (-1)").expect_err("domain check").sqlstate.code(), "23514");
+    execute(&mut s, "INSERT INTO t(c.f[1]) VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT (c).f::text FROM t"), vec![vec![Datum::Text("{1}".into())]]);
+}
+
+#[test]
+fn explicit_verbose_maintenance_announces_only_processed_relations() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int) PARTITION BY RANGE(a)");
+    execute(&mut s, "CREATE TABLE leaf PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    let notices = s.simple_query("VACUUM (VERBOSE) p").expect("vacuum");
+    let lines: Vec<_> = notices.iter().flat_map(|o| &o.notices).map(|n| n.message.as_str()).collect();
+    assert!(lines.contains(&"vacuuming \"postgres.public.leaf\""));
+    assert!(!lines.contains(&"vacuuming \"postgres.public.p\""));
+    execute(&mut s, "CREATE ROLE visitor");
+    execute(&mut s, "SET ROLE visitor");
+    let notices = s.simple_query("VACUUM (VERBOSE) leaf").expect("skipped vacuum");
+    assert!(!notices.iter().flat_map(|o| &o.notices).any(|n| n.message.starts_with("vacuuming")));
+}
+
+#[test]
+fn regconstant_dependencies_require_existing_objects() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE VIEW v AS SELECT '4000000000'::regtype AS typ");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid=4000000000::oid"), vec![vec![Datum::Int8(0)]]);
+    execute(&mut s, "CREATE TABLE t(a regtype DEFAULT '4000000000'::regtype)");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid=4000000000::oid"), vec![vec![Datum::Int8(0)]]);
+}

@@ -121,6 +121,7 @@ struct QualInfo {
     attnum: i16,
     /// Type of the key column.
     key_ty: TypeId,
+    operator: Oid,
     cmp: Cmp,
     /// The value side (for `AnyEq`: the array expression), not yet coerced to the key type.
     value: BoundExpr,
@@ -205,6 +206,7 @@ fn classify(
 ) -> Option<QualInfo> {
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
+            pgarbor_types::catalog_data::builtin_operator(o.op.op)?;
             let cmp = Cmp::from_op(&o.op.name)?;
             let l = &o.args[0];
             let r = &o.args[1];
@@ -212,17 +214,18 @@ fn classify(
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, attnum, key_ty, cmp, value: r.clone() });
+                return Some(QualInfo { pos, attnum, key_ty, operator: o.op.op, cmp, value: r.clone() });
             }
             if let Some((attnum, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, attnum, key_ty, cmp: cmp.commute(), value: l.clone() });
+                return Some(QualInfo { pos, attnum, key_ty, operator: o.op.op, cmp: cmp.commute(), value: l.clone() });
             }
             None
         }
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
+            pgarbor_types::catalog_data::builtin_operator(s.op.op)?;
             let (attnum, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
@@ -234,7 +237,7 @@ fn classify(
             if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
-            Some(QualInfo { pos, attnum, key_ty, cmp: Cmp::AnyEq, value: s.right.clone() })
+            Some(QualInfo { pos, attnum, key_ty, operator: s.op.op, cmp: Cmp::AnyEq, value: s.right.clone() })
         }
         _ => None,
     }
@@ -389,7 +392,7 @@ fn build_match(
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
-    for &attnum in &ids {
+    for (&attnum, key) in ids.iter().zip(keys) {
         let mut hit: Option<(usize, KeyEq)> = None;
         for q in &infos {
             if q.attnum != attnum || used.contains(&q.pos) {
@@ -403,8 +406,11 @@ fn build_match(
                     }
                 }
                 Cmp::AnyEq => {
-                    hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
-                    break;
+                    let family = env.opclass_info(key.opclass)?.family;
+                    if env.family_operators(family).iter().any(|m| m.operator == q.operator && m.strategy == 3 && m.purpose == b's') {
+                        hit = Some((q.pos, KeyEq::AnyOf(q.value.clone())));
+                        break;
+                    }
                 }
                 _ => {}
             }

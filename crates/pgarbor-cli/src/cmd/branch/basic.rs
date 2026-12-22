@@ -108,15 +108,19 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
         } else { None };
         // The serving process (when there is one) lists its own listeners; without a live serve the
         // registry reads as absent and every branch is reported as not served.
-        let served: Vec<String> = crate::serve_registry::read_info(std::path::Path::new(path))?
-            .map(|info| info.listeners.iter().map(|l| l.branch.clone()).collect())
-            .unwrap_or_default();
+        let served = match crate::serve_registry::read_info(std::path::Path::new(path)) {
+            Ok(info) => Some(info.map(|info| info.listeners.iter().map(|l| l.branch.clone()).collect::<Vec<_>>()).unwrap_or_default()),
+            Err(error) => {
+                let _ = writeln!(ctx.err, "pgarbor: warning: served state is unknown: {}", error.message);
+                None
+            }
+        };
         let mut rows = branches.iter().map(|b| {
             let space = spaces.as_ref().and_then(|all| all.iter().find(|s| s.id.to_hyphenated() == b.id));
             row_from_info(b, space)
         }).collect::<Vec<_>>();
         for row in &mut rows {
-            row.served = Some(served.contains(&row.name));
+            row.served = served.as_ref().map(|served| served.contains(&row.name));
         }
         let now = crate::humanize::now_unix_ms();
         if ctx.json {
@@ -130,7 +134,7 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
             let mut cells = Vec::with_capacity(rows.len());
             for row in &rows {
                 let updated = crate::humanize::timestamp(row.updated_unix_ms)?;
-                let mut line = vec![Some(row.name.clone()), row.parent.clone(), Some(if row.is_default { "*".into() } else { String::new() }), Some(row.state.clone()), Some(if row.served == Some(true) { "yes".into() } else { "no".into() }), Some(row.head_seq.to_string()), Some(row.snapshots.join(", ")), Some(crate::humanize::age(row.created_unix_ms, now)), Some(updated)];
+                let mut line = vec![Some(row.name.clone()), row.parent.clone(), Some(if row.is_default { "*".into() } else { String::new() }), Some(row.state.clone()), Some(match row.served { Some(true) => "yes".into(), Some(false) => "no".into(), None => "unknown".into() }), Some(row.head_seq.to_string()), Some(row.snapshots.join(", ")), Some(crate::humanize::age(row.created_unix_ms, now)), Some(updated)];
                 if let Some(s) = &row.space {
                     line.push(Some(crate::humanize::bytes(s.bytes)?));
                     line.push(Some(crate::humanize::bytes(s.exclusive_bytes)?));
