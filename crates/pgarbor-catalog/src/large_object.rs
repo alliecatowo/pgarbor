@@ -8,6 +8,11 @@
 //! Pages are sparse: a missing page, or the tail of a short one, reads as zeros. `size` is the end of
 //! the last page, as PostgreSQL derives it.
 
+use crate::acl::{self, AclObject};
+use crate::model::common::AclItem;
+use crate::model::Acl;
+use crate::snapshot::CatalogSnapshot;
+use pgarbor_types::Datum;
 use std::ops::Bound;
 
 use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SpaceId, SqlState};
@@ -107,6 +112,52 @@ pub fn list(kv: &dyn KvRead) -> Result<Vec<(Oid, Meta)>> {
     Ok(out)
 }
 
+/// Key of the ACL entry of `oid`; absent while the object has the default privileges.
+fn acl_key(oid: Oid) -> Vec<u8> {
+    let mut key = space_key(&oid.to_be_bytes());
+    key.push(2);
+    key
+}
+
+pub fn get_acl(kv: &dyn KvRead, oid: Oid) -> Result<Option<Acl>> {
+    let Some(value) = kv.get(&acl_key(oid))? else { return Ok(None) };
+    if value.len() % 16 != 0 {
+        return Err(corrupt());
+    }
+    let word = |b: &[u8]| b.try_into().map(u32::from_be_bytes).map_err(|_| corrupt());
+    value
+        .chunks_exact(16)
+        .map(|c| {
+            Ok(AclItem {
+                grantee: word(&c[0..4])?,
+                grantor: word(&c[4..8])?,
+                privileges: word(&c[8..12])?,
+                grant_options: word(&c[12..16])?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+pub fn put_acl(kv: &mut dyn KvWrite, oid: Oid, acl: Option<&Acl>) -> Result<()> {
+    let Some(acl) = acl else {
+        kv.delete(&acl_key(oid))?;
+        return Ok(());
+    };
+    let mut value = Vec::with_capacity(acl.len() * 16);
+    for item in acl {
+        for word in [item.grantee, item.grantor, item.privileges, item.grant_options] {
+            value.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+    kv.put(&acl_key(oid), &value)
+}
+
+/// `pg_largeobject_metadata.lomacl`.
+pub fn acl_datum(acl: Option<&Acl>, snapshot: &CatalogSnapshot) -> Datum {
+    crate::vrel::rowbuild::d::acl_array(acl, snapshot)
+}
+
 /// 42704 `large object N does not exist`.
 pub fn does_not_exist(oid: Oid) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("large object {oid} does not exist"))
@@ -133,7 +184,38 @@ impl CatalogTxn<'_> {
 
     pub(crate) fn set_large_object_owner(&mut self, oid: Oid, owner: Oid) -> Result<()> {
         let meta = self.require_large_object(oid)?;
+        if let Some(acl) = get_acl(&*self.store, oid)? {
+            let acl = acl::aclnewowner(&acl, meta.owner, owner)?;
+            put_acl(&mut *self.store, oid, Some(&acl))?;
+        }
         put(&mut *self.store, oid, Meta { owner, ..meta })
+    }
+
+    /// Every large object whose ACL names one of `roles` as grantee or grantor, owned by someone else.
+    pub(crate) fn large_objects_granting(&self, roles: &[Oid]) -> Result<Vec<Oid>> {
+        let mut found = Vec::new();
+        for (oid, meta) in list(&*self.store)? {
+            if roles.contains(&meta.owner) {
+                continue;
+            }
+            let acl = get_acl(&*self.store, oid)?.unwrap_or_default();
+            if acl.iter().any(|a| roles.contains(&a.grantee) || roles.contains(&a.grantor)) {
+                found.push(oid);
+            }
+        }
+        Ok(found)
+    }
+
+    /// `DROP OWNED BY`: the grants to `roles` on other roles' large objects go away.
+    pub(crate) fn revoke_large_object_grants(&mut self, roles: &[Oid]) -> Result<()> {
+        for oid in self.large_objects_granting(roles)? {
+            let owner = self.require_large_object(oid)?.owner;
+            let mut acl = get_acl(&*self.store, oid)?.unwrap_or_default();
+            acl.retain(|a| !roles.contains(&a.grantee));
+            let default = acl::acldefault(AclObject::LargeObject, owner)?;
+            put_acl(&mut *self.store, oid, (!acl::same_items(&acl, &default)).then_some(&acl))?;
+        }
+        Ok(())
     }
 
     /// Delete a large object, its data and its comment. The caller has checked the privilege.
@@ -141,6 +223,7 @@ impl CatalogTxn<'_> {
         for key in page_keys(&*self.store, oid, 0)? {
             self.store.delete(&key)?;
         }
+        self.store.delete(&acl_key(oid))?;
         self.store.delete(&meta_key(oid))?;
         self.set_description(DescriptionKey { objoid: oid, classoid: CLASS_ID, objsubid: 0 }, None)
     }

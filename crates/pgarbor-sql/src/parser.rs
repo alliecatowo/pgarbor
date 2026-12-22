@@ -2466,6 +2466,12 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     if language_privilege_statement(&toks).is_some() {
         return Some("language");
     }
+    if let Some((_, kind)) = type_privilege_statement(&toks) {
+        return Some(kind);
+    }
+    if large_object_privilege_statement(&toks).is_some() {
+        return Some("large object");
+    }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
@@ -5569,23 +5575,24 @@ fn parameter_privilege_statement(toks: &[TokenWithSpan]) -> bool {
         && words.windows(3).any(|w| w[0] == "ON" && w[1] == "PARAMETER" && !matches!(w[2].as_str(), "TO" | "FROM"))
 }
 
-/// `GRANT` or `REVOKE` of a privilege on a type or domain (`ON TYPE name`, `ON DOMAIN name`). sqlparser has
-/// no such object kinds, and PGArbor keeps no `pg_type.typacl` privileges yet (lease SQL-39). A table named
-/// `type` or `domain` (`ON type TO role`, `ON domain.t`) does not match: no name follows the keyword there.
-fn type_privilege_statement(toks: &[TokenWithSpan]) -> bool {
-    let words: Vec<String> = toks
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| match &t.token {
-            Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
-            Token::Word(_) => String::from("(quoted)"),
-            _ => String::new(),
-        })
-        .collect();
-    matches!(words.first().map(String::as_str), Some("GRANT" | "REVOKE"))
-        && words
-            .windows(3)
-            .any(|w| w[0] == "ON" && matches!(w[1].as_str(), "TYPE" | "DOMAIN") && !w[2].is_empty() && !matches!(w[2].as_str(), "TO" | "FROM"))
+/// `GRANT` or `REVOKE` of a privilege on types or domains (`ON TYPE name`, `ON DOMAIN name`): the token
+/// index of the keyword and `"type"` / `"domain"`. A table named `type` or `domain` (`ON type TO role`,
+/// `ON domain.t`) does not match: no name follows the keyword there.
+fn type_privilege_statement(toks: &[TokenWithSpan]) -> Option<(usize, &'static str)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    let kind = match word(on + 1).as_deref() {
+        Some("TYPE") => "type",
+        Some("DOMAIN") => "domain",
+        _ => return None,
+    };
+    let named = sig.get(on + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_)))
+        && !matches!(word(on + 2).as_deref(), Some("TO" | "FROM"));
+    named.then(|| (sig[on + 1], kind))
 }
 
 /// A GRANT/REVOKE privilege that carries a column list although it is not a column privilege
@@ -5663,6 +5670,42 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
 
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
+/// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
+/// and each OID quoted as a name, or `None` for other statements.
+fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    let is_number = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::Number(..)));
+    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || !is_number(on + 3) {
+        return None;
+    }
+    let mut out = toks.to_vec();
+    out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
+    out[sig[on + 2]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    let mut k = on + 3;
+    while is_number(k) {
+        if let Token::Number(text, _) = &toks[sig[k]].token {
+            out[sig[k]].token = Token::make_word(text, Some('"'));
+        }
+        if !sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
+            break;
+        }
+        k += 2;
+    }
+    Some(out)
+}
+
+fn keyword_as_schema(mut toks: Vec<TokenWithSpan>, at: usize) -> Vec<TokenWithSpan> {
+    if let Some(t) = toks.get_mut(at) {
+        t.token = Token::make_keyword("SCHEMA");
+    }
+    toks
+}
+
 fn language_grant_as_schema(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let keyword = toks.iter_mut().find(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LANGUAGE")));
     if let Some(t) = keyword {
@@ -6644,9 +6687,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     if parameter_privilege_statement(&toks) {
         return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a configuration parameter"));
     }
-    if type_privilege_statement(&toks) {
-        return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a type or domain"));
-    }
     if let Some(name) = non_column_privilege_with_columns(&toks) {
         return Err(pgarbor_common::PgError::new(
             pgarbor_common::SqlState(*b"0LP01"),
@@ -6656,6 +6696,13 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = match language_privilege_statement(&toks) {
         Some(Err(e)) => return Err(e),
         Some(Ok(())) => language_grant_as_schema(toks),
+        None => toks,
+    };
+    let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
+    // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
+    // kind back from the statement text ([`grant_routine_text`]).
+    let toks = match type_privilege_statement(&toks) {
+        Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
     let toks = mark_negative_bit_length(&toks);
@@ -7750,5 +7797,19 @@ mod language_grant_tests {
     fn language_grant_keeps_its_object_keyword() {
         assert_eq!(super::grant_routine_text("GRANT USAGE ON LANGUAGE l TO r"), Some("language"));
         assert_eq!(super::grant_routine_text("GRANT USAGE ON SCHEMA s TO r"), None);
+    }
+}
+
+#[cfg(test)]
+mod grant_object_kind_tests {
+    use super::grant_routine_text;
+
+    #[test]
+    fn type_domain_and_large_object_grants_are_told_apart_from_tables_of_those_names() {
+        assert_eq!(grant_routine_text("GRANT USAGE ON TYPE s.t TO r"), Some("type"));
+        assert_eq!(grant_routine_text("REVOKE USAGE ON DOMAIN d FROM PUBLIC"), Some("domain"));
+        assert_eq!(grant_routine_text("GRANT SELECT ON LARGE OBJECT 1, 2 TO r"), Some("large object"));
+        assert_eq!(grant_routine_text("GRANT SELECT ON type TO r"), None);
+        assert_eq!(grant_routine_text("GRANT SELECT ON large TO r"), None);
     }
 }
