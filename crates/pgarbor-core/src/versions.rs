@@ -77,6 +77,26 @@ impl TxnVersions {
     }
 }
 
+/// Row ids and slots of new rows: the first ones fill slots VACUUM freed, which places them before rows
+/// with lower row ids, the others follow each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRows {
+    pub rowids: Range<u64>,
+    pub reused: Vec<u64>,
+    pub slots: Range<u64>,
+}
+
+impl NewRows {
+    /// Row id and slot of row `n`, and whether its row id does not tell its place.
+    pub fn row(&self, n: usize) -> (u64, u64, bool) {
+        let rowid = self.rowids.start + n as u64;
+        match self.reused.get(n) {
+            Some(slot) => (rowid, *slot, true),
+            None => (rowid, self.slots.start + (n - self.reused.len()) as u64, false),
+        }
+    }
+}
+
 /// Slots reserved beyond the last one used when the counter is saved, so that a table's updates do not
 /// write it with every commit. None for a table under 1024 slots: there the counter is exact.
 fn reserve(next: u64) -> u64 {
@@ -107,7 +127,7 @@ impl Txn {
         Ok(self.versions.command)
     }
 
-    fn storage_key(&self, relid: RelId) -> StorageKey {
+    pub(crate) fn storage_key(&self, relid: RelId) -> StorageKey {
         let storage = match self.versions.storages.get(&relid) {
             Some(new) => new.id,
             None => self.engine.ids().storage_of(&(self.branch, self.database, relid)),
@@ -116,25 +136,48 @@ impl Txn {
     }
 
     /// Row ids and slots of `n` new rows.
-    pub fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+    pub fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
         if n == 0 {
-            return Ok((0..0, 0..0));
+            return Ok(NewRows { rowids: 0..0, reused: Vec::new(), slots: 0..0 });
         }
         let own_storage = self.versions.storages.contains_key(&relid);
-        let (rowids, slots, saved) = alloc::next_rows(self, relid, n, if own_storage { 0 } else { n })?;
+        let reused = if own_storage { Vec::new() } else { alloc::take_free_slots(self, relid, 1..u64::MAX, n)? };
+        let fresh = n - reused.len() as u64;
+        let (rowids, slots, saved) = alloc::next_rows(self, relid, n, if own_storage { 0 } else { fresh })?;
         let slots = if own_storage { self.alloc_slots(relid, n)? } else { slots };
-        if saved || slots.start != rowids.start {
+        if saved || !reused.is_empty() || slots.start != rowids.start {
             self.versions.moved.insert(relid);
         }
-        Ok((rowids, slots))
+        Ok(NewRows { rowids, reused, slots })
+    }
+
+    /// The first slot of `relid` that no version has had.
+    pub(crate) fn next_slot(&self, relid: RelId) -> Result<u64> {
+        let (_, slots, _) = alloc::next_rows(self, relid, 0, 0)?;
+        Ok(self.versions.storages.get(&relid).map_or(slots.start, |new| new.next))
+    }
+
+    /// The slot of the new version of an existing row: on the page of the old one, whose slots are `page`,
+    /// if one is left there, else in the first space that VACUUM freed, else after all others.
+    pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>) -> Result<u64> {
+        if !self.versions.storages.contains_key(&relid) {
+            let mut free = alloc::take_free_slots(self, relid, page.clone(), 1)?;
+            if free.is_empty() && !page.contains(&self.next_slot(relid)?) {
+                free = alloc::take_free_slots(self, relid, 1..u64::MAX, 1)?;
+            }
+            if let Some(slot) = free.first() {
+                self.versions.moved.insert(relid);
+                return Ok(*slot);
+            }
+        }
+        Ok(self.alloc_slots(relid, 1)?.start)
     }
 
     /// Rows ever inserted into `relid`, by any transaction, and row versions written to its storage. Rows
     /// that were rolled back or deleted count too, as their pages do in PostgreSQL.
     pub fn rows_written(&self, relid: RelId) -> Result<(u64, u64)> {
-        let (rowids, slots, _) = alloc::next_rows(self, relid, 0, 0)?;
-        let next_slot = self.versions.storages.get(&relid).map_or(slots.start, |new| new.next);
-        Ok((rowids.start.saturating_sub(1), next_slot.saturating_sub(1)))
+        let (rowids, ..) = alloc::next_rows(self, relid, 0, 0)?;
+        Ok((rowids.start.saturating_sub(1), self.next_slot(relid)?.saturating_sub(1)))
     }
 
     /// Slots for the new versions of `n` existing rows.

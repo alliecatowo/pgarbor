@@ -14,8 +14,11 @@
 //! [`HeapCursor`] reads at most [`SCAN_BATCH`] rows per refill with `txn::kv_scan_vec` starting after
 //! the last returned key (`Bound::Excluded(last)`), so no `KvIter` is alive between calls and the
 //! transaction view can be written (UPDATE/DELETE) while scanning. Rows inserted by this
-//! transaction during its own scan MAY be seen if their rowid is greater than the cursor position:
+//! transaction during its own scan MAY be seen if their place is after the cursor position:
 //! DML therefore drains its input first (see `modify`).
+//!
+//! Rows come in their physical order, which is that of the row ids but for the rows an UPDATE moved
+//! ([`crate::row_order`]). [`HeapCursor::by_rowid`] keeps to the row ids.
 //!
 //! ## Locking
 //! Plain reads take no locks. [`lock_row`] locks the row key (`ExecTxn::lock_and_read_latest`) and
@@ -29,6 +32,7 @@ use pgarbor_core::WaitPolicy;
 use pgarbor_types::tuple;
 use pgarbor_types::Datum;
 
+use crate::row_order::{self, MovedRows, StoredRow};
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 use crate::txn::{kv_scan_vec, LatestRead};
@@ -134,10 +138,10 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     // Encode first so that a malformed row burns no row id.
     let tuple = encode_row(td, row)?;
     let cid = ex.output_command()?;
-    let (rowids, slots) = ex.txn().alloc_rows(td.oid, 1)?;
-    let (rowid, slot) = (rowids.start, slots.start);
-    let header = RowHeader { xmin: ex.txn().write_xid(), cid, xmax: 0, slot };
+    let (rowid, slot, moved) = ex.txn().alloc_rows(td.oid, 1)?.row(0);
+    let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &tuple))?;
+    row_order::place(ex.cx, td.oid, rowid, &header)?;
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(rowid)
 }
@@ -154,7 +158,8 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
     }
     let n = rows.len() as u64;
     let cid = ex.output_command()?;
-    let (range, slots) = ex.txn().alloc_rows(td.oid, n)?;
+    let new = ex.txn().alloc_rows(td.oid, n)?;
+    let range = &new.rowids;
     let xmin = ex.txn().write_xid();
     if range.end.checked_sub(range.start) != Some(n) {
         return Err(PgError::internal(format!(
@@ -169,9 +174,10 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         if i > 0 && i % 1024 == 0 {
             ex.check_interrupts()?;
         }
-        let rowid = range.start + i as u64;
-        let header = RowHeader { xmin, cid, xmax: 0, slot: slots.start + i as u64 };
+        let (rowid, slot, moved) = new.row(i);
+        let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
         ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, value))?;
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
         ids.push(rowid);
     }
     Ok(ids)
@@ -214,6 +220,14 @@ pub(crate) fn written_since_query_start(ex: &Executor, relid: Oid, rowid: u64) -
     ex.cx.stmt.view.as_ref().is_some_and(|view| view.written(&row_key(relid, rowid)))
 }
 
+/// The version of the row that the running query reads, when that can be older than the statement's
+/// snapshot: a cursor's query keeps the snapshot of the moment it was opened.
+pub(crate) fn version_at_open(ex: &Executor, relid: Oid, rowid: u64) -> Result<Option<RowHeader>> {
+    let Some(view) = ex.cx.stmt.view.as_ref().filter(|v| v.is_pinned()) else { return Ok(None) };
+    let value = ex.cx.txn.view_get(view, &row_key(relid, rowid))?;
+    value.map(|v| RowHeader::split(rowid, &v).map(|(header, _)| header)).transpose()
+}
+
 /// Refuse to write a row a nested command wrote (PG `TM_SelfModified` with a later command id): the
 /// change would be lost.
 pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, change: &str) -> Result<()> {
@@ -226,49 +240,97 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate)
+    let anywhere = Placement { per_page: pgarbor_types::tid::OFFSETS_PER_BLOCK, heap_only: false };
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere)
+}
+
+/// Where an UPDATE may put the new version.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placement {
+    /// Versions of its size that fit a page.
+    pub per_page: u64,
+    /// No index needs an entry for it if it is on the page of the old one.
+    pub heap_only: bool,
+}
+
+impl Placement {
+    /// The slots on the page of `slot`.
+    fn page(&self, slot: u64) -> std::ops::Range<u64> {
+        let rows = self.per_page.max(1);
+        let start = slot.saturating_sub(1) / rows * rows + 1;
+        start..start.saturating_add(rows)
+    }
 }
 
 /// Store a row using the mode selected by the current UPDATE.
-pub(crate) fn write_row_locked(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum], mode: LockMode) -> Result<()> {
+pub(crate) fn write_row_locked(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    row: &[Datum],
+    mode: LockMode,
+    placement: Placement,
+) -> Result<()> {
     let tuple = encode_row(td, row)?;
-    let Some(old) = current_version(ex, td.oid, rowid)? else {
-        return rewrite_row(ex, td, rowid, row);
-    };
+    let old = current_version(ex, td.oid, rowid)?;
     let cid = ex.output_command()?;
-    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
+    let page = old.map(|old| placement.page(old.slot));
+    let slot = match page.clone() {
+        Some(page) => ex.txn().alloc_slot_near(td.oid, page)?,
+        None => ex.txn().alloc_slots(td.oid, 1)?.start,
+    };
     let xmin = ex.txn().write_xid();
+    // The row id does not tell where the row is now.
+    let mut header = RowHeader { moved: true, ..RowHeader::new(xmin, cid, slot) };
+    let Some(old) = old else {
+        ex.txn().put(&row_key(td.oid, rowid), &stored(&header, rowid, &tuple))?;
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
+        ex.rt.versions.wrote(td.oid, rowid, header);
+        return Ok(());
+    };
+    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+        header.root = old.root;
+    }
     let key = row_key(td.oid, rowid);
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
     let put = |ex: &mut Executor, value: &[u8]| match mode {
         LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
         _ => ex.txn().put(&key, value),
     };
-    let mut header = RowHeader { xmin, cid, xmax: 0, slot };
     put(ex, &stored(&header, rowid, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
     header.xmax = ex.txn().end_version(td.oid, &old, cid);
     if header.xmax != 0 {
         put(ex, &stored(&header, rowid, &tuple))?;
     }
+    row_order::leave(ex.cx, td.oid, &old)?;
+    row_order::place(ex.cx, td.oid, rowid, &header)?;
     ex.rt.versions.ended(td.oid, old);
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(())
 }
 
-/// Store a row of a table that is written again as a whole (ALTER TABLE), after
-/// `ExecTxn::new_storage`: a new row of this transaction, like PG `ATRewriteTable`.
-pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    let header = RowHeader { xmin: ex.txn().write_xid(), cid: ex.output_command()?, xmax: 0, slot: 0 };
-    move_row(ex, td, rowid, header, row)
+/// Store a row of a table that is written again as a whole (ALTER TABLE), after [`renumber_rows`] gave its
+/// version `at` a place in the new storage: a new row of this transaction, like PG `ATRewriteTable`.
+pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, at: &RowHeader, row: &[Datum]) -> Result<()> {
+    let (xmin, cid) = (ex.txn().write_xid(), ex.output_command()?);
+    store_version(ex, td, rowid, &RowHeader { xmin, cid, xmax: 0, ..*at }, row)
 }
 
-/// Store a row of a table whose rows move to a new storage (CLUSTER, VACUUM FULL), after
-/// `ExecTxn::new_storage`: the version stays as it was, except for its slot. An `xmax` left behind is
+/// Rows of `relid` are going to be stored from an empty start ([`move_row`]).
+pub fn start_storage(ex: &mut Executor, relid: Oid) -> Result<()> {
+    row_order::forget(ex.cx, relid, false)?;
+    ex.txn().new_storage(relid);
+    ex.rt.versions.forget();
+    Ok(())
+}
+
+/// Store a row of a table whose rows move to a new storage (CLUSTER), after [`start_storage`] and in
+/// ascending order of `rowid`: the version stays as it was, except for its slot. An `xmax` left behind is
 /// that of a finished transaction, which PG clears too.
 pub fn move_row(ex: &mut Executor, td: &TableDesc, rowid: u64, version: RowHeader, row: &[Datum]) -> Result<()> {
     let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
-    store_version(ex, td, rowid, &RowHeader { xmax: 0, slot, ..version }, row)
+    store_version(ex, td, rowid, &RowHeader::new(version.xmin, version.cid, slot), row)
 }
 
 /// Move the rows of a table to a new storage in their physical order (PG `VACUUM FULL`): the versions stay
@@ -294,26 +356,27 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
         }
     }
     order.sort_unstable();
-    ex.txn().new_storage(relid);
-    ex.rt.versions.forget();
+    start_storage(ex, relid)?;
     let slots = ex.txn().alloc_slots(relid, order.len() as u64)?;
-    for (slot, (_, rowid)) in slots.zip(order) {
+    let in_place = row_order::in_place(order.iter().map(|(_, rowid)| *rowid));
+    for ((slot, (_, rowid)), in_place) in slots.zip(order).zip(in_place) {
         if slot % 1024 == 0 {
             ex.check_interrupts()?;
         }
         let key = row_key(relid, rowid);
         let Some(value) = ex.txn().get(&key)? else { continue };
         let (old, tuple) = RowHeader::split(rowid, &value)?;
-        let new = RowHeader { xmax: 0, slot, ..old };
+        let new = RowHeader { moved: !in_place, ..RowHeader::new(old.xmin, old.cid, slot) };
         if new != old {
             ex.txn().put(&key, &stored(&new, rowid, tuple))?;
         }
+        row_order::place(ex.cx, relid, rowid, &new)?;
     }
     Ok(())
 }
 
 /// Store a row under a given version header: a change of how a value is stored that PG does not make
-/// (it keeps an enum label's OID in the row), so the version must not change.
+/// (it keeps an enum label's OID in the row), so the version must not change, nor its place.
 pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &RowHeader, row: &[Datum]) -> Result<()> {
     let tuple = encode_row(td, row)?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(version, rowid, &tuple))?;
@@ -327,6 +390,7 @@ pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let cid = ex.output_command()?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
+        row_order::leave(ex.cx, relid, &old)?;
         ex.txn().end_version(relid, &old, cid);
         ex.rt.versions.ended(relid, old);
     }
@@ -417,6 +481,7 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
         None => Bound::Unbounded,
     };
     crate::heap_space::forget(ex.cx, relid, latest)?;
+    row_order::forget(ex.cx, relid, latest)?;
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {
@@ -447,26 +512,41 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
     Ok(deleted)
 }
 
-/// Resumable sequential scan of one table (module docs). Rows come in rowid order.
+/// Resumable sequential scan of one table (module docs). Rows come in their physical order.
 // CONTRACT
 #[derive(Debug)]
 pub struct HeapCursor {
     relid: Oid,
     /// Last key returned (exclusive lower bound of the next refill); `None` = start of the table.
     last_key: Option<Vec<u8>>,
-    /// Fetched but not yet returned `(rowid, value bytes)`.
-    buf: VecDeque<(u64, Vec<u8>)>,
+    /// Fetched but not yet returned.
+    buf: VecDeque<StoredRow>,
     /// The last refill returned fewer than `SCAN_BATCH` rows: no more data.
     exhausted: bool,
     /// [`HeapCursor::for_query`].
     query: bool,
     /// Last rowid of the scan ([`HeapCursor::seek`]); `None` = end of the table.
     last_rowid: Option<u64>,
+    /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
+    moved: Option<MovedRows>,
 }
 
 impl HeapCursor {
     pub fn new(relid: Oid) -> HeapCursor {
-        HeapCursor { relid, last_key: None, buf: VecDeque::new(), exhausted: false, query: false, last_rowid: None }
+        HeapCursor {
+            relid,
+            last_key: None,
+            buf: VecDeque::new(),
+            exhausted: false,
+            query: false,
+            last_rowid: None,
+            moved: Some(MovedRows::default()),
+        }
+    }
+
+    /// [`HeapCursor::new`] in the order of the row ids: for what is kept by row id, like block ranges.
+    pub fn by_rowid(relid: Oid) -> HeapCursor {
+        HeapCursor { moved: None, ..HeapCursor::new(relid) }
     }
 
     /// A query's scan: reads through the statement's read view (`StmtState::view`), unlike
@@ -475,31 +555,38 @@ impl HeapCursor {
         HeapCursor { query: true, ..HeapCursor::new(relid) }
     }
 
-    /// Continue with the rows `lo..=hi`.
+    /// Continue with the rows `lo..=hi` in the order of their row ids.
     pub fn seek(&mut self, lo: u64, hi: u64) {
         self.reset();
         self.last_key = lo.checked_sub(1).map(|before| row_key(self.relid, before).to_vec());
         self.last_rowid = Some(hi);
+        self.moved = None;
     }
 
-    /// Rowid of the next row, without decoding or consuming it.
+    /// Rowid of the next row in the order of the row ids, without decoding or consuming it.
     pub fn first_rowid(&mut self, ex: &Executor) -> Result<Option<u64>> {
         if self.buf.is_empty() && !self.exhausted {
             self.refill(ex)?;
         }
-        Ok(self.buf.front().map(|(rowid, _)| *rowid))
+        Ok(self.buf.front().map(|row| row.rowid))
     }
 
     /// Restart from the first row.
     pub fn reset(&mut self) {
         self.last_rowid = None;
         self.last_key = None;
+        self.moved = self.moved.is_some().then(MovedRows::default);
         self.buf.clear();
         self.exhausted = false;
     }
 
     pub fn relid(&self) -> Oid {
         self.relid
+    }
+
+    /// Row id and version of the next row, without decoding it.
+    pub(crate) fn next_place(&mut self, ex: &Executor) -> Result<Option<(u64, RowHeader)>> {
+        Ok(self.next_stored(ex)?.map(|row| (row.rowid, row.version)))
     }
 
     /// Next `(rowid, completed row)`; `needed` as in [`decode_row`]. Calls
@@ -521,17 +608,24 @@ impl HeapCursor {
                 self.relid, td.oid
             )));
         }
-        loop {
-            if let Some((rowid, bytes)) = self.buf.pop_front() {
-                let (header, tuple) = RowHeader::split(rowid, &bytes)?;
-                let row = decode_tuple(td, tuple, needed)?;
-                return Ok(Some((rowid, header, row)));
-            }
-            if self.exhausted {
-                return Ok(None);
-            }
+        let Some(row) = self.next_stored(ex)? else { return Ok(None) };
+        let values = decode_tuple(td, row.tuple(), needed)?;
+        Ok(Some((row.rowid, row.version, values)))
+    }
+
+    fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
+        while self.buf.is_empty() && !self.exhausted {
             self.refill(ex)?;
         }
+        let in_place = self.buf.front().map(|row| row.version.slot);
+        Ok(match &mut self.moved {
+            Some(moved) => match (moved.peek(ex, self.relid, self.query)?.map(|row| row.version.slot), in_place) {
+                (Some(slot), Some(other)) if slot > other => self.buf.pop_front(),
+                (Some(_), _) => moved.pop(),
+                (None, _) => self.buf.pop_front(),
+            },
+            None => self.buf.pop_front(),
+        })
     }
 
     /// Fetch the next batch into `buf`.
@@ -550,15 +644,14 @@ impl HeapCursor {
                 Some(k) => Bound::Excluded(k.as_slice()),
                 None => Bound::Included(&prefix[..]),
             };
-            match ex.cx.stmt.view.as_ref().filter(|_| self.query) {
-                Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH)?,
-                None => kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?,
-            }
+            row_order::read_range(ex, self.query, lower, upper, SCAN_BATCH)?
         };
         let n = batch.len();
         for (k, v) in batch {
-            let rowid = rowid_of_key(&k)?;
-            self.buf.push_back((rowid, v));
+            let row = StoredRow::new(rowid_of_key(&k)?, v)?;
+            if self.moved.is_none() || !row.version.moved {
+                self.buf.push_back(row);
+            }
             self.last_key = Some(k);
         }
         if n < SCAN_BATCH {
@@ -710,6 +803,57 @@ mod tests {
             assert_eq!(*rowid, i as u64 + 1);
             assert_eq!(row, &row3(i as i32));
         }
+    }
+
+    /// Row ids in the order of a scan.
+    fn scan(ex: &mut Executor, td: &TableDesc) -> Vec<u64> {
+        let mut cur = HeapCursor::new(td.oid);
+        std::iter::from_fn(|| cur.next(ex, td, None).unwrap()).map(|(rowid, _)| rowid).collect()
+    }
+
+    #[test]
+    fn updated_rows_are_scanned_after_the_others() {
+        let mut txn = MemTxn::new();
+        let td = simple_table();
+        with_ex(&mut txn, |ex| {
+            insert_heap_batch(ex, &td, &(1..=4).map(row3).collect::<Vec<_>>()).unwrap();
+            write_row(ex, &td, 2, &row3(20)).unwrap();
+            assert_eq!(scan(ex, &td), [1, 3, 4, 2]);
+            write_row(ex, &td, 1, &row3(10)).unwrap();
+            assert_eq!(insert_heap(ex, &td, &row3(5)).unwrap(), 5);
+            assert_eq!(scan(ex, &td), [3, 4, 2, 1, 5]);
+            // The place a row left does not count.
+            write_row(ex, &td, 2, &row3(21)).unwrap();
+            assert_eq!(scan(ex, &td), [3, 4, 1, 5, 2]);
+            delete_heap(ex, RELID, 1).unwrap();
+            assert_eq!(scan(ex, &td), [3, 4, 5, 2]);
+            let mut cur = HeapCursor::by_rowid(RELID);
+            assert_eq!(cur.next(ex, &td, None).unwrap(), Some((2, row3(21))));
+            // A new storage keeps the order, and rows written later still come last.
+            renumber_rows(ex, RELID).unwrap();
+            assert_eq!(scan(ex, &td), [3, 4, 5, 2]);
+            assert_eq!(insert_heap(ex, &td, &row3(6)).unwrap(), 6);
+            write_row(ex, &td, 4, &row3(40)).unwrap();
+            assert_eq!(scan(ex, &td), [3, 5, 2, 6, 4]);
+            delete_relation_data(ex, RELID).unwrap();
+            assert_eq!(scan(ex, &td), [0u64; 0]);
+            assert_eq!(insert_heap(ex, &td, &row3(7)).unwrap(), 7);
+            assert_eq!(scan(ex, &td), [7]);
+        });
+    }
+
+    #[test]
+    fn many_updated_rows_keep_the_order_of_their_updates() {
+        let mut txn = MemTxn::new();
+        let td = simple_table();
+        with_ex(&mut txn, |ex| {
+            insert_heap_batch(ex, &td, &(1..=1500).map(row3).collect::<Vec<_>>()).unwrap();
+            let (odd, even): (Vec<u64>, Vec<u64>) = (1..=1500).partition(|r| r % 2 == 1);
+            for rowid in even.iter().chain(odd.iter().rev()) {
+                write_row(ex, &td, *rowid, &row3(0)).unwrap();
+            }
+            assert_eq!(scan(ex, &td), even.iter().chain(odd.iter().rev()).copied().collect::<Vec<_>>());
+        });
     }
 
     #[test]

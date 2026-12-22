@@ -385,7 +385,7 @@ pub struct PlanStream {
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
-    /// The plan has a `LockRows` node: its scans follow the latest row versions.
+    /// The plan has a `LockRows` node: a cursor runs it as its rows are fetched.
     pub(crate) locks_rows: bool,
     /// Set for a cursor's query: the positions before the first row, then those of each row.
     pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
@@ -411,6 +411,26 @@ impl RowSource for Completed {
     fn affected_rows(&self) -> Option<u64> {
         self.affected
     }
+}
+
+/// Take the table locks the nodes under `node` take when they start.
+fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result<()> {
+    use pgarbor_plan::plan::NodeKind;
+    let table = match &node.kind {
+        NodeKind::SeqScan(n) => Some(&n.table),
+        NodeKind::IndexScan(n) => Some(&n.table),
+        NodeKind::BitmapHeapScan(n) => Some(&n.table),
+        NodeKind::LockRows(n) => {
+            let names = n.targets.iter().map(|t| t.table_oid);
+            crate::node_lock::lock_target_tables(ex, names)?;
+            None
+        }
+        _ => None,
+    };
+    if let Some(table) = table {
+        crate::node_scan::lock_scan_relation(ex, table.oid, &table.name)?;
+    }
+    node.children().into_iter().try_for_each(|child| lock_tables(ex, child))
 }
 
 impl PlanStream {
@@ -449,12 +469,28 @@ impl PlanStream {
 
     /// Keep a query that is about to be suspended reading the data as it is now (PostgreSQL keeps
     /// the portal's snapshot): call before the first fetch. A stream that writes has run to its
-    /// end by the time it suspends, and `FOR UPDATE` / `SHARE` scans keep reading live rows.
+    /// end by the time it suspends.
     pub fn pin_snapshot(&mut self, cx: &mut ExecContext) -> Result<()> {
-        if self.view.is_none() && !self.writes && !self.locks_rows && !self.done {
+        if !self.view.as_ref().is_some_and(|v| v.is_pinned()) && !self.writes && !self.done {
             self.view = cx.txn.open_pinned_view()?;
         }
         Ok(())
+    }
+
+    /// Get the query of a cursor that locks rows ready to run later, row by row: it keeps its snapshot,
+    /// its command id and its table locks from now on. Returns the tables a `CURRENT OF` can name.
+    pub(crate) fn suspend(&mut self, plan: &pgarbor_plan::plan::Plan, cx: &mut ExecContext) -> Result<Vec<RowPosition>> {
+        self.pin_snapshot(cx)?;
+        let mut ex = Executor::new(&mut self.rt, cx);
+        ex.output_command()?;
+        let subplans = plan.subplans.iter().map(|s| &s.plan);
+        for node in std::iter::once(&plan.root).chain(subplans) {
+            lock_tables(&mut ex, node)?;
+        }
+        let mut tables = Vec::new();
+        self.root.positions(&mut tables);
+        self.positions = Some(vec![tables.clone()]);
+        Ok(tables)
     }
 
     fn fetch_from_view(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {

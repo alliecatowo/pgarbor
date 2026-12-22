@@ -136,6 +136,16 @@ impl<'t> TxnKv<'t> {
         Ok(())
     }
 
+    /// Delete a key that belongs to a row this transaction holds, so that nobody else writes it: no lock,
+    /// like [`TxnKv::put_fresh`].
+    pub fn delete_fresh(&mut self, key: &[u8]) -> Result<()> {
+        self.prepare_write(key, false)?;
+        ssi_write(&*self.txn, key)?;
+        self.txn.overlay.delete(key)?;
+        self.note_write(key);
+        Ok(())
+    }
+
     /// Delete a key without materializing its previous value when the caller does not need the
     /// existence result. The normal write protocol (including TXN-09's fresh-head outcome check),
     /// serializable read/write tracking, and overlay bookkeeping still apply.

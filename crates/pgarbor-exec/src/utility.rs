@@ -455,7 +455,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     if taken.next().is_some() {
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
-    ex.txn().new_storage(td.oid);
+    rowstore::start_storage(ex, td.oid)?;
     for (to, (version, row)) in writes {
         ex.tick(&mut ticks)?;
         rowstore::move_row(ex, td, to, *version, row)?;

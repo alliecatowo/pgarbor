@@ -5,6 +5,7 @@ mod extended;
 pub(crate) mod sizes;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -22,6 +23,7 @@ use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
 use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
+use crate::row_order::{self, UsedSlots};
 use crate::index_method::{self, brin};
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
@@ -179,17 +181,20 @@ struct Rows {
 struct Sampler {
     want: usize,
     total: usize,
-    rows: Vec<(usize, Vec<Datum>)>,
+    /// Tables sampled so far.
+    tables: usize,
+    /// Rows by table and slot.
+    rows: Vec<((usize, u64), Vec<Datum>)>,
     rng: StdRng,
 }
 
 impl Sampler {
     /// `seed` makes the choice repeatable: the same rows give the same statistics, and plans.
     fn new(want: usize, seed: u64) -> Self {
-        Self { want, total: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
+        Self { want, total: 0, tables: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
     }
 
-    fn push(&mut self, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
+    fn push(&mut self, slot: u64, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
         let position = self.total;
         self.total += 1;
         if self.want == 0 {
@@ -205,9 +210,9 @@ impl Sampler {
             row
         };
         if selected == self.rows.len() {
-            self.rows.push((position, row));
+            self.rows.push(((self.tables, slot), row));
         } else {
-            self.rows[selected] = (position, row);
+            self.rows[selected] = ((self.tables, slot), row);
         }
     }
 
@@ -219,14 +224,26 @@ impl Sampler {
     }
 }
 
-fn read_rows(ex: &mut Executor, td: &TableDesc, sampler: &mut Sampler, map: Option<&[Option<usize>]>) -> Result<HeapSpace> {
-    heap_space::survey(ex, td, |row| sampler.push(row, map))
+fn read_rows(
+    ex: &mut Executor,
+    td: &TableDesc,
+    sampler: &mut Sampler,
+    map: Option<&[Option<usize>]>,
+    mut used: Option<&mut UsedSlots>,
+) -> Result<HeapSpace> {
+    sampler.tables += 1;
+    heap_space::survey(ex, td, |version, row| {
+        if let Some(used) = &mut used {
+            used.add(version);
+        }
+        sampler.push(version.slot, row, map);
+    })
 }
 
 /// The rows of `td` alone.
-fn own_rows(ex: &mut Executor, td: &TableDesc, want: usize) -> Result<Rows> {
+fn own_rows(ex: &mut Executor, td: &TableDesc, want: usize, used: Option<&mut UsedSlots>) -> Result<Rows> {
     let mut sampler = Sampler::new(want, u64::from(td.oid));
-    let space = read_rows(ex, td, &mut sampler, None)?;
+    let space = read_rows(ex, td, &mut sampler, None, used)?;
     let (rows, total) = sampler.finish();
     Ok(Rows { rows, total, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
 }
@@ -249,7 +266,7 @@ fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc, want: us
             .iter()
             .map(|c| child.cols.iter().position(|k| !c.dropped && !k.dropped && k.name == c.name))
             .collect();
-        let space = read_rows(ex, &child, &mut sampler, Some(&map))?;
+        let space = read_rows(ex, &child, &mut sampler, Some(&map), None)?;
         pages = pages.saturating_add(space.pages);
         dead_rows += space.dead_rows();
     }
@@ -618,7 +635,12 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     // After the catalog: taking its lock may restart the statement, which must not have written yet.
     match space {
         SpaceChange::None => {}
-        SpaceChange::Vacuumed(outcome, indexes) => outcome.apply(cx, &indexes)?,
+        SpaceChange::Vacuumed(outcome, indexes, free) => {
+            outcome.apply(cx, &indexes)?;
+            if let Some(free) = free {
+                row_order::reuse(cx, oid, &free)?;
+            }
+        }
         SpaceChange::Rewritten(indexes) => {
             for relation in std::iter::once(oid).chain(indexes) {
                 crate::heap_space::forget(cx, relation, false)?;
@@ -684,7 +706,8 @@ fn analyze_report(
 /// What VACUUM changes in the space of a table, to be written after the statistics.
 enum SpaceChange {
     None,
-    Vacuumed(Vacuumed, Vec<IndexSize>),
+    /// With the slots new rows can fill, if VACUUM could tell.
+    Vacuumed(Vacuumed, Vec<IndexSize>, Option<Vec<Range<u64>>>),
     /// New storage for the table and these indexes.
     Rewritten(Vec<Oid>),
 }
@@ -779,12 +802,24 @@ fn collect(
         Scope::Entries | Scope::Rebuilt => scope.want(&td),
     };
     let tree_want = if v.analyze { sample_size(cx, &td, &inherited_specs, None) } else { 0 };
-    let (own, tree) = {
+    let frees = v.vacuum && !v.full && v.process_main && !partitioned;
+    let (mut used, prior) = match if frees { UsedSlots::begin(cx, oid)? } else { None } {
+        Some((used, prior)) => (Some(used), prior),
+        None => (None, None),
+    };
+    let own = {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
-        let own = if partitioned { None } else { Some(own_rows(&mut ex, &td, own_want)?) };
-        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td, tree_want)?) } else { None };
-        (own, tree)
+        if partitioned { Ok(None) } else { own_rows(&mut ex, &td, own_want, used.as_mut()).map(Some) }
+    };
+    if let Some(prior) = prior {
+        cx.txn.end_latest_read(prior);
+    }
+    let own = own?;
+    let tree = {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td, tree_want)?) } else { None }
     };
 
     let mut stats = snap.relation_stats(oid).map_or_else(|| RelationStats::new(oid), |s| (**s).clone());
@@ -822,7 +857,8 @@ fn collect(
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
                     stats.visible_below = space.horizon;
                 }
-                change = SpaceChange::Vacuumed(outcome, index_sizes);
+                let free = used.take().map(|used| used.free(outcome.keeps_dead()));
+                change = SpaceChange::Vacuumed(outcome, index_sizes, free);
             }
         }
         stats.tuples = own.total as f32;
@@ -883,8 +919,8 @@ mod tests {
 
     fn sample(rows: Vec<Vec<Datum>>, want: usize) -> Vec<Vec<Datum>> {
         let mut sampler = Sampler::new(want, 1);
-        for row in rows {
-            sampler.push(row, None);
+        for (slot, row) in (1..).zip(rows) {
+            sampler.push(slot, row, None);
         }
         sampler.finish().0
     }

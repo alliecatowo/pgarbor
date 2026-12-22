@@ -224,3 +224,63 @@ fn clauses_without_a_row_version_refuse_system_columns() {
         fails(&mut s, sql, state, message);
     }
 }
+
+/// Table `h` with two indexes, and rows that heap-only and other updates have moved.
+fn updated_rows(s: &mut Session) {
+    execute(
+        s,
+        "CREATE TABLE h (a int PRIMARY KEY, b int, c int); INSERT INTO h SELECT g, g % 2, g FROM generate_series(1, 6) g; \
+         CREATE INDEX ON h (b); UPDATE h SET c = 0 WHERE a = 1; UPDATE h SET b = b WHERE a = 3; \
+         UPDATE h SET b = 5 WHERE a = 2; UPDATE h SET b = 0 WHERE a = 2",
+    );
+}
+
+#[test]
+fn updated_rows_move_to_the_end() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    updated_rows(s);
+    assert_eq!(show(s, "SELECT a::text FROM h"), "4; 5; 6; 1; 3; 2");
+    // Index entries point at the first version of a chain of heap-only updates, and a bitmap has their order.
+    execute(s, "SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off");
+    assert_eq!(show(s, "SELECT a::text FROM h WHERE b = 1"), "1; 3; 5");
+    assert_eq!(show(s, "SELECT a::text FROM h WHERE b = 0"), "4; 6; 2");
+    execute(s, "RESET ALL");
+    // The order survives a new storage, and a rewrite by ALTER TABLE.
+    execute(s, "VACUUM FULL h");
+    assert_eq!(show(s, "SELECT ctid::text, a::text FROM h"), "(0,1) 4; (0,2) 5; (0,3) 6; (0,4) 1; (0,5) 3; (0,6) 2");
+    execute(s, "UPDATE h SET c = 1 WHERE a = 5; ALTER TABLE h ALTER c TYPE bigint");
+    assert_eq!(show(s, "SELECT ctid::text, a::text FROM h"), "(0,1) 4; (0,2) 6; (0,3) 1; (0,4) 3; (0,5) 2; (0,6) 5");
+    // A rolled back update leaves the row where it was.
+    execute(s, "BEGIN; UPDATE h SET c = 2 WHERE a = 4");
+    assert_eq!(show(s, "SELECT a::text FROM h"), "6; 1; 3; 2; 5; 4");
+    execute(s, "ROLLBACK");
+    assert_eq!(show(s, "SELECT a::text FROM h"), "4; 6; 1; 3; 2; 5");
+}
+
+#[test]
+fn vacuumed_space_is_filled_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse.pga");
+    let at = "SELECT ctid::text, a::text FROM h";
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        let s = &mut s;
+        updated_rows(s);
+        execute(s, "VACUUM h");
+        execute(s, "INSERT INTO h VALUES (7, 1, 7), (8, 1, 8), (9, 0, 9)");
+        let want = "(0,2) 7; (0,4) 4; (0,5) 5; (0,6) 6; (0,7) 1; (0,8) 3; (0,9) 8; (0,10) 2; (0,11) 9";
+        assert_eq!(show(s, at), want);
+        execute(s, "DELETE FROM h WHERE a IN (4, 5)");
+        execute(s, "VACUUM h");
+        execute(s, "UPDATE h SET c = 9 WHERE a = 6");
+    }
+    // The file knows which slots are still free.
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO h VALUES (10, 1, 1), (11, 1, 1)");
+    let want = "(0,2) 7; (0,4) 6; (0,5) 10; (0,7) 1; (0,8) 3; (0,9) 8; (0,10) 2; (0,11) 9; (0,12) 11";
+    assert_eq!(show(&mut s, at), want);
+}
