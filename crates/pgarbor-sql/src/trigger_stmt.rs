@@ -1,4 +1,4 @@
-//! AST of the trigger and event-trigger statements parsed by `parser_trigger` (amendment
+//! AST of the trigger statements parsed by `parser_trigger` (amendment
 //! triggers-01). Names are kept as written so the binder folds and truncates them; positions are
 //! 1-based character positions.
 use pgarbor_catalog::model::{TriggerEnabled, TriggerEvent, TriggerTiming};
@@ -39,13 +39,6 @@ pub struct Transition {
     pub name: Ident,
 }
 
-/// `WHEN variable IN (values)` of CREATE EVENT TRIGGER.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EventFilter {
-    pub variable: Ident,
-    pub values: Vec<String>,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum TriggerStmt {
     Create(Box<CreateTrigger>),
@@ -53,10 +46,4 @@ pub enum TriggerStmt {
     DependsOnExtension { name: Ident, table: ObjectName, remove: bool, extension: Ident },
     Drop { if_exists: bool, name: Ident, table: ObjectName, cascade: bool },
     Comment { name: Ident, table: ObjectName, comment: Option<String> },
-    CreateEvent { name: Ident, event: Ident, filters: Vec<EventFilter>, function: ObjectName },
-    EnableEvent { name: Ident, mode: TriggerEnabled },
-    EventOwner { name: Ident, owner: Ident },
-    RenameEvent { name: Ident, new_name: Ident },
-    DropEvent { if_exists: bool, names: Vec<Ident>, cascade: bool },
-    CommentEvent { name: Ident, comment: Option<String> },
 }

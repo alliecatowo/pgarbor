@@ -69,7 +69,6 @@ pub fn bind_trigger_statement(b: &mut Binder, stmt: &TriggerStmt) -> Result<Boun
             let text = comment.clone().filter(|t| !t.is_empty());
             return Ok(BoundStatement::Comment { addr, text });
         }
-        _ => return Err(PgError::unimplemented("SQL-04", "event triggers")),
     };
     Ok(BoundStatement::Trigger(command))
 }

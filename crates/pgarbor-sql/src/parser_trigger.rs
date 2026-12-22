@@ -1,4 +1,4 @@
-//! Hand parser for the trigger and event-trigger statements, a child module of `parser_extra` so it
+//! Hand parser for the trigger statements, a child module of `parser_extra` so it
 //! shares its token cursor `Cx`. Grammar: PostgreSQL 18.6 `gram.y` (`CreateTrigStmt`,
 //! `CreateEventTrigStmt`, `AlterEventTrigStmt`, and the TRIGGER forms of `RenameStmt`,
 //! `AlterObjectDependsStmt`, `AlterOwnerStmt`, `DropStmt` and `CommentStmt`).
@@ -17,7 +17,8 @@ pub(super) fn is_trigger_statement(tokens: &[TokenWithSpan]) -> bool {
     let i = if at(0, "COMMENT") && at(1, "ON") { 2 } else { 1 };
     let verb = i == 2 || at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
     let constraint = at(0, "CREATE") && at(1, "CONSTRAINT") && at(2, "TRIGGER");
-    verb && (at(i, "TRIGGER") || (at(i, "EVENT") && at(i + 1, "TRIGGER")) || constraint)
+    // Event triggers belong to `parser_ext`.
+    verb && (at(i, "TRIGGER") || constraint)
 }
 
 pub(super) fn parse(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
@@ -27,37 +28,20 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
         if or_replace {
             cx.expect_word("REPLACE")?;
         }
-        if !or_replace && cx.word("EVENT") {
-            create_event(cx)?
-        } else {
-            create(cx, or_replace, &start)?
-        }
+        create(cx, or_replace, &start)?
     } else if cx.word("ALTER") {
-        if cx.word("EVENT") { alter_event(cx)? } else { alter(cx)? }
+        alter(cx)?
     } else if cx.word("DROP") {
-        if cx.word("EVENT") {
-            cx.expect_word("TRIGGER")?;
-            let if_exists = parse_if_exists(cx)?;
-            let names = cx.comma_list(|c| c.ident())?;
-            TriggerStmt::DropEvent { if_exists, names, cascade: parse_drop_behavior(cx) }
-        } else {
-            cx.expect_word("TRIGGER")?;
-            let if_exists = parse_if_exists(cx)?;
-            let (name, table) = name_on_table(cx)?;
-            TriggerStmt::Drop { if_exists, name, table, cascade: parse_drop_behavior(cx) }
-        }
+        cx.expect_word("TRIGGER")?;
+        let if_exists = parse_if_exists(cx)?;
+        let (name, table) = name_on_table(cx)?;
+        TriggerStmt::Drop { if_exists, name, table, cascade: parse_drop_behavior(cx) }
     } else {
         cx.expect_word("COMMENT")?;
         cx.expect_word("ON")?;
-        if cx.word("EVENT") {
-            cx.expect_word("TRIGGER")?;
-            let name = cx.ident()?;
-            TriggerStmt::CommentEvent { name, comment: comment_text(cx)? }
-        } else {
-            cx.expect_word("TRIGGER")?;
-            let (name, table) = name_on_table(cx)?;
-            TriggerStmt::Comment { name, table, comment: comment_text(cx)? }
-        }
+        cx.expect_word("TRIGGER")?;
+        let (name, table) = name_on_table(cx)?;
+        TriggerStmt::Comment { name, table, comment: comment_text(cx)? }
     };
     cx.finish()?;
     Ok(stmt)
@@ -91,57 +75,6 @@ fn alter(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
     Ok(TriggerStmt::DependsOnExtension { name, table, remove, extension: cx.ident()? })
 }
 
-fn alter_event(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
-    cx.expect_word("TRIGGER")?;
-    let name = cx.ident()?;
-    if cx.word("RENAME") {
-        cx.expect_word("TO")?;
-        return Ok(TriggerStmt::RenameEvent { name, new_name: cx.ident()? });
-    }
-    if cx.word("OWNER") {
-        cx.expect_word("TO")?;
-        return Ok(TriggerStmt::EventOwner { name, owner: role_spec(cx)? });
-    }
-    let mode = if cx.word("DISABLE") {
-        TriggerEnabled::Disabled
-    } else {
-        cx.expect_word("ENABLE")?;
-        if cx.word("REPLICA") {
-            TriggerEnabled::Replica
-        } else if cx.word("ALWAYS") {
-            TriggerEnabled::Always
-        } else {
-            TriggerEnabled::Origin
-        }
-    };
-    Ok(TriggerStmt::EnableEvent { name, mode })
-}
-
-fn create_event(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
-    cx.expect_word("TRIGGER")?;
-    let name = cx.ident()?;
-    cx.expect_word("ON")?;
-    let event = cx.ident()?;
-    let mut filters = Vec::new();
-    if cx.word("WHEN") {
-        loop {
-            let variable = cx.ident()?;
-            cx.expect_word("IN")?;
-            cx.expect_token(&Token::LParen)?;
-            let values = cx.comma_list(|c| c.string_const().ok_or_else(|| c.fail_here()))?;
-            cx.expect_token(&Token::RParen)?;
-            filters.push(EventFilter { variable, values });
-            if !cx.word("AND") {
-                break;
-            }
-        }
-    }
-    let function = executed_function(cx)?;
-    cx.expect_token(&Token::RParen)?;
-    Ok(TriggerStmt::CreateEvent { name, event, filters, function })
-}
-
-/// `EXECUTE FUNCTION_or_PROCEDURE func_name '('`.
 fn executed_function(cx: &mut Cx<'_>) -> Result<ObjectName> {
     cx.expect_word("EXECUTE")?;
     if !cx.word("FUNCTION") {
