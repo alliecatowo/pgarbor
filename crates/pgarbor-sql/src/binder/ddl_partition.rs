@@ -25,6 +25,7 @@ use sqlparser::ast::{
     PartitionBoundValue,
 };
 
+use super::inline_volatility::inlined_volatility;
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::resolve_builtin_opclass;
@@ -288,7 +289,7 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
             return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
         }
     }
-    if bound.volatility() != Volatility::Immutable {
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
     if matches!(bound.kind, ExprKind::Const(_)) {

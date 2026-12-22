@@ -47,6 +47,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::{Span, Token};
 
+use super::inline_volatility::inlined_volatility;
 use super::context::{Binder, ExprCtx};
 use super::stored;
 use crate::diag::{self, ExprClause};
@@ -458,8 +459,8 @@ fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
 
 /// Immutability of an index expression or predicate (42P17). `what` is `index expression` or
 /// `index predicate`.
-fn ensure_immutable(b: &Binder, bound: &BoundExpr, what: &str) -> Result<()> {
-    if bound.volatility() == Volatility::Immutable {
+fn ensure_immutable(b: &mut Binder, bound: &BoundExpr, what: &str) -> Result<()> {
+    if inlined_volatility(b, bound)? == Volatility::Immutable {
         return Ok(());
     }
     Err(diag::invalid_object_definition(format!("functions in {what} must be marked IMMUTABLE"), None))

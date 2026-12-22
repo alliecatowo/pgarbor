@@ -68,6 +68,7 @@ use sqlparser::ast::{Statement,
     SequenceOptions as AstSequenceOption, SqlOption, TableConstraint,
 };
 
+use super::inline_volatility::inlined_volatility;
 use super::context::{Binder, ExprCtx};
 use super::ddl_constraint::{self, ConstraintTableCtx};
 use super::ddl_like::{self, LikeSource};
@@ -824,7 +825,7 @@ fn bind_generated(
             ref_pos,
         ));
     }
-    if bound.volatility() != Volatility::Immutable {
+    if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     if !is_stored {
