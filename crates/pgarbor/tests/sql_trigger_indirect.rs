@@ -18,7 +18,7 @@ fn triggers_fire_on_upsert_cascade_and_routed_rows_before_generated_columns() {
         "CREATE TABLE p (id int4 PRIMARY KEY)",
         "CREATE TABLE c (id int4 PRIMARY KEY, pid int4 REFERENCES p ON UPDATE CASCADE, n int4, \
          g int4 GENERATED ALWAYS AS (n * 2) STORED)",
-        "CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+        "CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
          new.n = coalesce(new.n, 0) + 1; RETURN new; END $$",
         "CREATE TRIGGER t BEFORE INSERT OR UPDATE ON c FOR EACH ROW EXECUTE FUNCTION bump()",
         "INSERT INTO p VALUES (1)",

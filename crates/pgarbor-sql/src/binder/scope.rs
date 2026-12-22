@@ -233,6 +233,11 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     Ok(())
 }
 
+/// Whether the bare `name` is a visible range entry at any query level.
+pub(super) fn names_relation(b: &Binder, name: &str, pos: Option<u32>) -> Result<bool> {
+    Ok(find_rel_item(b, None, name, pos)?.is_some())
+}
+
 /// Whether the bare `name` is a column of some visible range entry (at any query level), as opposed to
 /// a relation name (whole-row reference) or nothing.
 pub fn names_column(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<bool> {

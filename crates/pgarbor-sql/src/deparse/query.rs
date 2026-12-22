@@ -1542,6 +1542,9 @@ struct DepCollector {
     seen: HashSet<ObjAddr>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
+    /// Composite fields selected, as (composite type, field number); naming their columns needs
+    /// the catalog.
+    fields: Vec<(Oid, i16)>,
     /// The relation of the expression a sub-select sits in ([`sublink_dependencies`]).
     outer_table: Option<Oid>,
 }
@@ -1593,6 +1596,7 @@ pub(crate) fn sublink_dependencies(q: &BoundQuery, table: Option<Oid>) -> Result
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        fields: Vec::new(),
         outer_table: table,
     };
     collect_query(q, &mut vec![&[]], &mut d)?;
@@ -1605,6 +1609,7 @@ fn collect_references(q: &BoundQuery) -> Result<DepCollector> {
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        fields: Vec::new(),
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
@@ -1815,6 +1820,7 @@ fn collect_expr<'q>(
                     d.add(dep);
                 }
             }
+            ExprKind::FieldSelect(f) => d.fields.push((f.arg.ty.oid, f.field)),
             _ => {}
         }
         true
