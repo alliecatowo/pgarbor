@@ -37,6 +37,7 @@ pub mod ddl_index;
 pub mod ddl_objects;
 pub mod ddl_policy;
 pub mod ddl_partition;
+mod ddl_like;
 pub mod ddl_table;
 pub mod ddl_view;
 pub mod dispatch;
