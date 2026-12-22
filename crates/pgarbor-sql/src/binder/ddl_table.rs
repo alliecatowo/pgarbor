@@ -50,7 +50,7 @@
 //! outputs renamed by the optional column list (more names than columns 42601 `too many column names
 //! were specified`); no constraints; `with_data` from `WITH [NO] DATA`. Duplicate output names:
 //! 42701 `column "x" specified more than once`. `IF NOT EXISTS`, `UNLOGGED` honored; TEMP 0A000;
-//! `CREATE TABLE AS EXECUTE` 0A000. Result `BoundStatement::CreateTableAs`.
+//! `CREATE TABLE AS EXECUTE` is split off by the parser (`RawStatement::ctas_execute`). Result `BoundStatement::CreateTableAs`.
 use std::collections::HashSet;
 
 use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};

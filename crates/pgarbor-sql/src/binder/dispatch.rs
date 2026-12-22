@@ -115,6 +115,10 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
             }
         }
     }
+    if stmt.ctas_execute.is_some() {
+        // Reached outside the session's top level, where the prepared statement is not at hand.
+        return Err(PgError::unimplemented("SQL-23", "CREATE TABLE AS EXECUTE in this context"));
+    }
     let bind = |b: &mut Binder| match &stmt.parsed {
         Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
@@ -389,6 +393,7 @@ mod tests {
             view_trailer: None,
             overriding: None,
             table_layout: None,
+            ctas_execute: None,
             schema_elements: Vec::new(),
             text: sql.to_string(),
             byte_start: 0,
