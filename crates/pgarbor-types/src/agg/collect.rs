@@ -290,7 +290,7 @@ impl AggState for ArrayAgg {
             Datum::Null => {
                 return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays"));
             }
-            Datum::Array(a) => &**a,
+            Datum::Array(a) => a,
             other => return Err(unexpected("array_agg", other)),
         };
         if a.dims.is_empty() {

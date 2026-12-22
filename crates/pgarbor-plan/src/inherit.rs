@@ -95,7 +95,10 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         }
         let mscan = LogicalScan {
             rt_index: rt,
-            source: ScanSource::Table { table: mref, is_virtual: false },
+            source: match &scan.source {
+                ScanSource::Sample { sample, .. } => ScanSource::Sample { table: mref, sample: sample.clone() },
+                _ => ScanSource::Table { table: mref, is_virtual: false },
+            },
             quals: mquals,
             with_rowid: scan.with_rowid,
         };

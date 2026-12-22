@@ -76,11 +76,6 @@ impl Parser {
     fn peek_at(&self, n: usize) -> &Tok {
         self.toks.get(self.pos + n).map_or(&Tok::End, |t| &t.tok)
     }
-    fn bump(&mut self) -> Tok {
-        let t = self.peek().clone();
-        self.pos += 1;
-        t
-    }
     fn error(&self) -> PgError {
         match self.toks.get(self.pos) {
             Some(t) if t.tok != Tok::End => syntax(format!("syntax error at or near \"{}\" of jsonpath input", t.text)),

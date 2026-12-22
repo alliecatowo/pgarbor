@@ -70,5 +70,6 @@ pub fn row_from_info(info: &BranchInfo, space: Option<&BranchSpace>) -> BranchRo
             bytes: s.bytes,
             exclusive_bytes: s.exclusive_bytes,
         }),
+        served: None,
     }
 }

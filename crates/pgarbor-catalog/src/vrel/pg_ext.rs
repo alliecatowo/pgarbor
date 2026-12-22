@@ -325,4 +325,36 @@ impl VirtualRelation for PgConversion {
 }
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion];
+/// Producer for `pg_event_trigger`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgEventTrigger;
+
+impl VirtualRelation for PgEventTrigger {
+    fn oid(&self) -> Oid {
+        relid::PG_EVENT_TRIGGER
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let oid = req.oid_eq_on(0);
+        let mut rows = Vec::new();
+        for t in ctx.env.snapshot().event_triggers() {
+            if oid.is_some_and(|x| x != t.oid) {
+                continue;
+            }
+            let mut b = RowBuilder::new(schema);
+            b.set("oid", d::oid(t.oid))
+                .set("evtname", d::name(&t.name))
+                .set("evtevent", d::name(&t.event))
+                .set("evtowner", d::oid(t.owner))
+                .set("evtfoid", d::oid(t.func))
+                .set("evtenabled", d::char_(t.enabled));
+            if !t.tags.is_empty() {
+                b.set("evttags", d::text_array(&t.tags));
+            }
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgEventTrigger];

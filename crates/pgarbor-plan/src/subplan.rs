@@ -147,8 +147,6 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
 
 /// Result of rewriting the references of one sub-plan body.
 struct Correlation {
-    /// `(levels_up, rt_index, attnum)` of each parameter, in parameter order.
-    keys: Vec<(u32, u32, i16)>,
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
     args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
@@ -170,7 +168,7 @@ fn correlate_body(root: &mut PlanNode) -> Result<Correlation> {
         *x = rewritten;
         Ok(())
     })?;
-    Ok(Correlation { keys, args, volatility })
+    Ok(Correlation { args, volatility })
 }
 
 /// Replace one outer column reference by a parameter reference (other expressions are returned as is).
@@ -251,6 +249,9 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_opt(&mut n.one_time_filter, f)?;
         }
         NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                f(e)?;
+            }
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::IndexScan(n) => {
@@ -451,7 +452,6 @@ mod tests {
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
         let corr = correlate_body(&mut root)?;
-        assert_eq!(corr.keys, vec![(1, 1, 2), (2, 3, 1)]);
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -479,7 +479,6 @@ mod tests {
         );
         let mut root = result_node(vec![nested]);
         let corr = correlate_body(&mut root)?;
-        assert_eq!(corr.keys, vec![(2, 5, 3)]);
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -496,7 +495,6 @@ mod tests {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
         let corr = correlate_body(&mut root)?;
         assert!(corr.args.is_empty());
-        assert!(corr.keys.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())
     }

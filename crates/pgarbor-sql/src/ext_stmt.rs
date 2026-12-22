@@ -125,6 +125,7 @@ pub enum ObjectRef {
     OpFamily { name: ObjectName, method: Ident },
     Cast { source: DataType, target: DataType },
     Conversion(ObjectName),
+    EventTrigger(Ident),
     Collation(ObjectName),
     Extension(Ident),
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
@@ -203,6 +204,10 @@ pub enum ExtStmt {
         to_sql: Option<FunctionSig>,
     },
     DropTransform { if_exists: bool, for_type: DataType, language: Ident, cascade: bool },
+    CreateEventTrigger { name: Ident, event: Ident, filters: Vec<(Ident, Vec<String>)>, function: ObjectName },
+    /// `enabled` is the new `evtenabled` letter; otherwise `action` is RENAME or OWNER.
+    AlterEventTrigger { name: Ident, enabled: Option<u8>, action: Option<AlterAct> },
+    DropEventTrigger { if_exists: bool, names: Vec<Ident>, cascade: bool },
 
     Comment { object: ObjectRef, text: Option<String> },
 

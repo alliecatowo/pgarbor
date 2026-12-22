@@ -35,7 +35,8 @@
 //! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
-use pgarbor_catalog::model::relation::{GeneratedKind, Persistence};
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
@@ -44,11 +45,15 @@ use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::{run_followups, ColumnRewrite};
+use crate::perm::require_relation_privilege;
 use crate::result::ExecResult;
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
+    for &source in &spec.extra.like.sources {
+        require_like_source_privilege(cx, source)?;
+    }
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
@@ -65,6 +70,17 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
         run_followups(cx, &follow_ups, None, &[])?;
     }
     Ok(ExecResult::command("CREATE TABLE"))
+}
+
+/// PG `transformTableLikeClause`: reading a source's definition needs SELECT on it (USAGE for a
+/// composite type).
+fn require_like_source_privilege(cx: &ExecContext, source: Oid) -> Result<()> {
+    let snap = cx.se.env.snapshot();
+    // The catalog checks USAGE on a composite type.
+    if snap.relation(source).is_some_and(|rel| rel.kind == RelKind::CompositeType) {
+        return Ok(());
+    }
+    require_relation_privilege(&cx.se, source, acl_mode::SELECT, &[])
 }
 
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.

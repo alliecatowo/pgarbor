@@ -1842,11 +1842,18 @@ fn create_function(b: &mut Binder<'_>, cf: &CreateFunction) -> Result<BoundState
         {
             return Err(invalid_fn_def(format!("SQL functions cannot return type {}", b.type_name(TypeId::of(ret)))));
         }
+        if ret == oids::EVENT_TRIGGER {
+            return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
+        }
         check_sql_arg_types(b, &specs)?;
     }
     if lang.name == "plpgsql" && ret == oids::TRIGGER && !in_types.is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
+            .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
+    }
+    if lang.name == "plpgsql" && ret == oids::EVENT_TRIGGER && !in_types.is_empty() {
+        return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", qn.name)));
     }
     if let Some((e, text)) = sql_check.as_ref().filter(|_| b.env.check_function_bodies()) {
