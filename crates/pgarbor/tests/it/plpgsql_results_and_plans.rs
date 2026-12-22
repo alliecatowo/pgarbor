@@ -94,3 +94,73 @@ fn a_kept_statement_keeps_its_constants_and_follows_catalog_and_variable_changes
         o := o || pg_typeof(r)::text; END LOOP; RETURN o; END $$");
     assert_eq!(rows(&mut s, "SELECT kinds()"), text("recordrecord"));
 }
+
+/// A statement bound before a rolled back change is analysed again after it, and that analysis is
+/// the one that keeps its `transform_null_equals`.
+#[test]
+fn a_statement_analysed_again_after_a_rollback_keeps_that_setting() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (n int)");
+    execute(&mut s, "INSERT INTO t VALUES (NULL)");
+    execute(&mut s, "CREATE FUNCTION q() RETURNS text LANGUAGE plpgsql AS $$ DECLARE b bool; BEGIN SELECT n = NULL INTO b FROM t; RETURN coalesce(b::text, '-'); END $$");
+    let unknown = vec![vec![Datum::Text("-".into())]];
+    assert_eq!(rows(&mut s, "SELECT q()"), unknown);
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "ALTER TABLE t RENAME COLUMN n TO m");
+    assert_eq!(failure(&mut s, "SELECT q()").sqlstate, SqlState::UNDEFINED_COLUMN);
+    execute(&mut s, "ROLLBACK");
+    assert_eq!(rows(&mut s, "SELECT q()"), unknown);
+    execute(&mut s, "SET transform_null_equals = on");
+    assert_eq!(rows(&mut s, "SELECT q()"), unknown);
+}
+
+/// A transition table stands for its trigger's table: a change to that one has the statement
+/// analysed again, a change to another does not.
+#[test]
+fn a_statement_over_a_transition_table_depends_on_the_triggers_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (n int)",
+        "CREATE TABLE seen (id int GENERATED ALWAYS AS IDENTITY, c int)",
+        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c int; BEGIN SELECT count(*) INTO c FROM fresh WHERE n = NULL; INSERT INTO seen (c) VALUES (c); RETURN NULL; END $$",
+        "CREATE TRIGGER a AFTER INSERT ON t REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION tg()",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "SET transform_null_equals = on",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "ALTER TABLE seen ADD COLUMN extra int",
+        "INSERT INTO t VALUES (NULL), (1)",
+        "ALTER TABLE t ADD COLUMN extra int",
+        "INSERT INTO t VALUES (NULL), (1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    let counts: Vec<_> = [0, 0, 0, 1].map(|c| vec![Datum::Int4(c)]).into();
+    assert_eq!(rows(&mut s, "SELECT c FROM seen ORDER BY id"), counts);
+}
+
+/// MERGE and a data change inside WITH depend on every table they read.
+#[test]
+fn a_kept_data_change_is_analysed_again_after_a_change_to_its_source() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE src (n int)",
+        "INSERT INTO src VALUES (NULL)",
+        "CREATE TABLE dst (k int, hit text)",
+        "INSERT INTO dst VALUES (1, '-')",
+        "CREATE FUNCTION m() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN MERGE INTO dst USING src ON true WHEN MATCHED AND src.n = NULL THEN UPDATE SET hit = 'null'; SELECT hit INTO r FROM dst; RETURN r; END $$",
+        "CREATE FUNCTION w() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE r bigint; BEGIN WITH d AS (UPDATE dst SET k = k FROM src WHERE src.n = NULL RETURNING 1) SELECT count(*) INTO r FROM d; RETURN r; END $$",
+    ] {
+        execute(&mut s, sql);
+    }
+    let before = vec![vec![Datum::Text("-".into()), Datum::Int8(0)]];
+    assert_eq!(rows(&mut s, "SELECT m(), w()"), before);
+    execute(&mut s, "SET transform_null_equals = on");
+    assert_eq!(rows(&mut s, "SELECT m(), w()"), before);
+    execute(&mut s, "CREATE TABLE unrelated (x int)");
+    assert_eq!(rows(&mut s, "SELECT m(), w()"), before);
+    execute(&mut s, "ALTER TABLE src ADD COLUMN extra int");
+    assert_eq!(rows(&mut s, "SELECT m(), w()"), vec![vec![Datum::Text("null".into()), Datum::Int8(1)]]);
+}

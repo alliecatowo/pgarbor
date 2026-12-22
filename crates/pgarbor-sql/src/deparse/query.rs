@@ -1693,6 +1693,8 @@ struct DepCollector<'a> {
     casts: Vec<CastPlan>,
     /// The relation of the expression a sub-select sits in ([`sublink_dependencies`]).
     outer_table: Option<Oid>,
+    /// The references are recorded for a stored object, which cannot name a transition table.
+    stored: bool,
 }
 
 impl DepCollector<'_> {
@@ -1747,6 +1749,38 @@ fn expansion_owner(query: &BoundQuery) -> Option<Oid> {
     Some(view)
 }
 
+/// What a statement kept by a session depends on (PG `extract_query_dependencies`): the references of a
+/// query or a data change, the relation it writes and the table behind a transition table. Nothing
+/// for other statements.
+pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundStatement) -> Result<Vec<ObjAddr>> {
+    let mut d = DepCollector {
+        env,
+        views: Vec::new(),
+        outer_table: None,
+        out: Vec::new(),
+        seen: HashSet::new(),
+        casts: Vec::new(),
+        stored: false,
+    };
+    let written = match stmt {
+        BoundStatement::Query(_) => None,
+        BoundStatement::Insert(i) => Some(i.target.oid),
+        BoundStatement::Update(u) => Some(u.target.oid),
+        BoundStatement::Delete(x) => Some(x.target.oid),
+        BoundStatement::Merge(m) => Some(m.target.oid),
+        BoundStatement::CreateTableAs(c) => {
+            collect_query(&c.query, &mut Vec::new(), &mut d)?;
+            return Ok(d.out);
+        }
+        _ => return Ok(d.out),
+    };
+    if let Some(oid) = written {
+        d.add(ObjAddr::relation(oid));
+    }
+    dml::collect_statement(stmt, &mut Vec::new(), &mut d)?;
+    Ok(d.out)
+}
+
 /// The conversions a stored query uses (`StoredExpr::casts`).
 pub fn query_casts(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<StoredCast>> {
     let mut out = Vec::new();
@@ -1785,6 +1819,7 @@ pub(crate) fn sublink_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQ
         casts: Vec::new(),
         outer_table: table,
         views: Vec::new(),
+        stored: true,
     };
     collect_query(q, &mut vec![&[]], &mut d)?;
     Ok(d.out)
@@ -1802,6 +1837,7 @@ fn collect_references<'a>(
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        stored: true,
     };
     let mut stack: Vec<&[RangeEntry]> = Vec::new();
     collect_query(q, &mut stack, &mut d)?;
@@ -1885,6 +1921,10 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
         RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
+        RangeKind::Transition { table, .. } if !d.stored => {
+            d.add(ObjAddr::relation(table.relation));
+            Ok(())
+        }
         // PG `find_expr_references_walker`: a stored object cannot depend on rows that go away.
         RangeKind::Transition { name, .. } => Err(PgError::new(
             pgarbor_common::SqlState(*b"42P10"),

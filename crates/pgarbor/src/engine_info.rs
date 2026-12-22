@@ -28,7 +28,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, B
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
-use pgarbor_exec::context::{PlSearchPath, PlStatementKey};
+use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlStatementKey};
 use pgarbor_exec::EngineServices;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ use std::sync::Arc;
 use crate::bootstrap::read_catalog;
 use crate::database::Database;
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::invalidation;
+use pgarbor_catalog::CatalogSnapshot;
 use crate::notify::ListenState;
 use crate::prepared::{PreparedStatement, PreparedStore};
 
@@ -198,19 +200,21 @@ impl EngineServices for SessionServices<'_> {
     fn compiled_signature(&self, version: u64, current: String) -> String {
         self.signatures.borrow_mut().entry(version).or_insert(current).clone()
     }
-    fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &PlSearchPath) -> Option<bool> {
+    fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &PlSearchPath, snapshot: &CatalogSnapshot) -> Option<bool> {
         let mut seen = self.prepared.plpgsql.borrow_mut();
-        match seen.get(key) {
-            Some((path, setting)) if path == search_path => Some(*setting),
-            Some(_) => {
-                seen.remove(key);
-                None
-            }
-            None => None,
+        let analysis = seen.get_mut(key)?;
+        let inv = invalidation::diff(&analysis.snapshot, snapshot);
+        if analysis.search_path != *search_path
+            || invalidation::plan_is_stale(&analysis.deps, &inv, &analysis.snapshot, snapshot)
+        {
+            seen.remove(key);
+            return None;
         }
+        analysis.snapshot = snapshot.clone();
+        Some(analysis.transform_null_equals)
     }
-    fn plpgsql_analyzed(&self, key: PlStatementKey, search_path: PlSearchPath, transform_null_equals: bool) {
-        self.prepared.plpgsql.borrow_mut().insert(key, (search_path, transform_null_equals));
+    fn plpgsql_analyzed(&self, key: PlStatementKey, analysis: PlAnalysis) {
+        self.prepared.plpgsql.borrow_mut().insert(key, analysis);
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0

@@ -166,6 +166,17 @@ pub struct PlStatementKey {
     pub text: String,
 }
 
+/// What a session remembers of a statement's first analysis.
+#[derive(Debug)]
+pub struct PlAnalysis {
+    pub search_path: PlSearchPath,
+    pub transform_null_equals: bool,
+    /// The catalog it was last found valid against.
+    pub snapshot: pgarbor_catalog::CatalogSnapshot,
+    /// What a catalog change must touch to have the statement analysed anew.
+    pub deps: pgarbor_catalog::invalidation::PlanDeps,
+}
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
@@ -181,12 +192,13 @@ pub trait EngineServices {
         current
     }
     /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement, `None`
-    /// if it has not under this resolved search path (amendment pgarbor-exec-plpgsql-analysis).
-    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &PlSearchPath) -> Option<bool> {
+    /// if it has not under this resolved search path, or a catalog change has invalidated that
+    /// analysis since (amendment pgarbor-exec-plpgsql-analysis).
+    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &PlSearchPath, _snapshot: &pgarbor_catalog::CatalogSnapshot) -> Option<bool> {
         None
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
-    fn plpgsql_analyzed(&self, _key: PlStatementKey, _search_path: PlSearchPath, _transform_null_equals: bool) {}
+    fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0

@@ -410,7 +410,27 @@ impl CopyParser<'_> {
     /// through the ordinary expression rewrites.
     fn where_expr(&mut self) -> Result<Expr> {
         let Some(&first) = self.sig.get(self.at) else { return Err(self.error()) };
-        let last = self.sig[self.sig.len() - 1];
+        // The predicate ends before a `)` it did not open, which would close the wrapper
+        // below and hand the rest of the input to the SELECT. `statement` rejects that token.
+        let mut depth = 0usize;
+        let stop = (self.at..self.sig.len())
+            .find(|&k| match self.tokens[self.sig[k]].token {
+                Token::LParen => {
+                    depth += 1;
+                    false
+                }
+                Token::RParen if depth == 0 => true,
+                Token::RParen => {
+                    depth -= 1;
+                    false
+                }
+                _ => false,
+            })
+            .unwrap_or(self.sig.len());
+        if stop == self.at {
+            return Err(self.error());
+        }
+        let last = self.sig[stop - 1];
         let start = self.tokens[first].span.start;
         let end = self.tokens[last].span.end;
         // Parenthesize the whole expression. Query-only clauses such as WHERE,
@@ -421,7 +441,14 @@ impl CopyParser<'_> {
         ];
         toks.extend(self.tokens[first..=last].iter().cloned());
         toks.push(TokenWithSpan::new(Token::RParen, Span::new(end, end)));
-        let staged = stage_statement(self.src, &toks, 0, toks.len())?;
+        // An error at the wrapper's `)` or past it belongs to whatever follows the predicate.
+        let staged = stage_statement(self.src, &toks, 0, toks.len()).map_err(|e| {
+            if e.message == "syntax error at end of input" || e.position == self.src.char_pos(end) {
+                self.at = stop;
+                return self.error();
+            }
+            e
+        })?;
         let mut parsed = None;
         if let Parsed::Ast(stmt) = staged.parsed {
             if let Statement::Query(q) = *stmt {
@@ -435,7 +462,7 @@ impl CopyParser<'_> {
                 }
             }
         }
-        self.at = self.sig.len();
+        self.at = stop;
         parsed.ok_or_else(|| self.error())
     }
 }
@@ -481,6 +508,23 @@ mod tests {
         let c = copy("COPY (INSERT INTO t VALUES (1) RETURNING a) TO STDOUT (FORMAT csv)");
         assert!(matches!(c.source, CopySourceAst::Query { .. }));
         assert_eq!(fail("COPY t TO STDOUT WHERE a > 1"), ("WHERE clause not allowed with COPY TO".into(), Some(18)));
+    }
+
+    #[test]
+    fn where_cannot_close_its_own_wrapper() {
+        let at = |token: &str, position| (format!("syntax error at or near \"{token}\""), Some(position));
+        for tail in ["WHERE (false", "LIMIT (0", "ORDER BY (1", "UNION (SELECT 1"] {
+            assert_eq!(fail(&format!("COPY t FROM STDIN WHERE true) {tail};")), at(")", 29), "{tail}");
+        }
+        assert_eq!(fail("COPY t FROM STDIN WHERE (true));"), at(")", 31));
+        assert_eq!(fail("COPY t FROM STDIN WHERE );"), at(")", 25));
+        assert_eq!(fail("COPY t FROM STDIN WHERE a =;"), at(";", 28));
+        assert_eq!(fail("COPY t FROM STDIN WHERE (true;"), at(";", 30));
+        assert_eq!(fail("COPY t FROM STDIN WHERE a ="), ("syntax error at end of input".into(), Some(28)));
+        // An earlier error in the predicate is still the one reported.
+        assert_eq!(fail("COPY t FROM STDIN WHERE a = ) x (;"), at(")", 29));
+        assert_eq!(fail("COPY t FROM STDIN WHERE true true) x;"), at("true", 30));
+        assert!(copy("COPY t FROM STDIN WHERE (a) AND (b);").where_.is_some());
     }
 
     #[test]

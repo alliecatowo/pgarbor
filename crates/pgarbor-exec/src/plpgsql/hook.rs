@@ -8,15 +8,18 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use pgarbor_catalog::env::BindingContext;
+use pgarbor_catalog::invalidation::PlanDeps;
+use pgarbor_catalog::model::ObjClass;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
+use pgarbor_sql::deparse::query::statement_dependencies;
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, DistinctSpec, QueryBody, TransactionStmt, TransitionTable};
 use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
-use crate::context::{ExecContext, PlSearchPath, PlStatementKey};
+use crate::context::{ExecContext, PlAnalysis, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use crate::triggers::TransitionTables;
 
@@ -202,6 +205,21 @@ fn is_simple(stmt: &BoundStatement) -> bool {
         && s.group_by == Default::default()
 }
 
+/// What a catalog change must touch to have the statement analysed again.
+fn plan_deps(cx: &ExecContext, bound: &BindOutput) -> Result<PlanDeps> {
+    // The views are gone from the bound tree, so they are listed apart.
+    let mut deps = PlanDeps { relations: bound.views.clone(), uses_search_path: true, ..PlanDeps::default() };
+    for object in statement_dependencies(&cx.se.env, &bound.statement)? {
+        match object.class {
+            ObjClass::Relation => deps.relations.push(object.oid),
+            ObjClass::Type => deps.types.push(object.oid),
+            ObjClass::Proc => deps.functions.push(object.oid),
+            _ => {}
+        }
+    }
+    Ok(deps)
+}
+
 impl Interp {
     pub fn make_hook(&self) -> Rc<VarHook> {
         let conflict = match self.conflict() {
@@ -262,6 +280,9 @@ impl Interp {
     /// the analyzed statement for the session (`plancache.c`), so a constant such as `'now'` keeps
     /// the value of the first execution. Only queries and data changes are kept. `site` tells equal
     /// texts at different places of the body apart.
+    ///
+    /// The session's record of the analysis decides: without one, or once a catalog change on
+    /// something the statement uses has invalidated it, the binding goes too and both are made anew.
     fn bind_kept(
         &self,
         cx: &mut ExecContext,
@@ -275,6 +296,11 @@ impl Interp {
         // a trigger function binds afresh every time.
         let keep = self.transition_tables.is_empty();
         let kept = self.statements(cx);
+        if first.is_some() {
+            if let Some(m) = kept.borrow_mut().get_mut(&site) {
+                m.remove(text);
+            }
+        }
         let earlier = keep.then(|| kept.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
             if cx.se.env.binds_like(&k.context) && k.transform == transform && k.params == ptypes {
@@ -290,7 +316,13 @@ impl Interp {
         let (bound, other_branch) = spi::analyze_tracking_branches(cx, raw, ptypes, dynhook, transform)?;
         // An analysis that failed is done afresh, under the setting of that time.
         if let Some((key, search_path)) = first {
-            cx.se.services.plpgsql_analyzed(key, search_path, transform);
+            let analysis = PlAnalysis {
+                search_path,
+                transform_null_equals: transform,
+                snapshot: cx.se.env.snapshot().clone(),
+                deps: plan_deps(cx, &bound)?,
+            };
+            cx.se.services.plpgsql_analyzed(key, analysis);
         }
         let bound = Rc::new(bound);
         if keep && bound.statement.is_plannable() && !other_branch {
@@ -309,8 +341,9 @@ impl Interp {
 
     /// The `transform_null_equals` to analyse a statement of the body under. PG analyses it once per
     /// session and keeps the plan, so the setting stays as it was then, until the resolved search path
-    /// changes or the plans are discarded. As in PostgreSQL's function cache, each set of input types
-    /// and each trigger has its own plans. Also returns what to remember a first analysis by.
+    /// changes, a catalog change invalidates the statement or the plans are discarded. As in
+    /// PostgreSQL's function cache, each set of input types and each trigger has its own plans. Also
+    /// returns what to remember a first analysis by.
     fn null_equals(
         &self,
         cx: &ExecContext,
@@ -334,7 +367,7 @@ impl Interp {
         };
         let path = cx.se.env.path();
         let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
-        Ok(match cx.se.services.plpgsql_analysis(&key, &search_path) {
+        Ok(match cx.se.services.plpgsql_analysis(&key, &search_path, cx.se.env.snapshot()) {
             Some(analyzed) => (analyzed, None),
             None => (spi::transform_null_equals(cx), Some((key, search_path))),
         })
