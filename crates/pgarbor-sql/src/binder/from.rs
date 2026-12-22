@@ -402,6 +402,23 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         }
     }
 
+    if qn.schema.is_none() && qn.catalog.is_none() && !b.storing_definition {
+        if let Some(table) = super::plhook::transition_table(b.src, &qn.name) {
+            let rel = b
+                .env
+                .snapshot()
+                .relation(table.relation)
+                .ok_or_else(|| PgError::internal(format!("table of transition table \"{}\" not found", qn.name)))?;
+            let mut entry = relation_range_entry(b, rel, Some(alias_name.as_deref().unwrap_or(&qn.name)), false)?;
+            entry.kind = RangeKind::Transition { name: qn.name.clone(), table };
+            entry.access = AccessNeeded::default();
+            if let Some(a) = alias {
+                apply_column_aliases(b, &mut entry, a)?;
+            }
+            return register_entry(b, entry);
+        }
+    }
+
     let env: &CatalogEnv = b.env;
     // `SELECT * FROM seq`: a sequence reads as a one-row relation (last_value, log_cnt, is_called).
     if let Ok(Some(pgarbor_catalog::snapshot::ClassRef::Sequence(seq_oid))) = env.lookup_class(qn.schema.as_deref(), &qn.name) {
@@ -491,6 +508,24 @@ fn expand_view(
     alias: Option<&TableAlias>,
     pos: Option<u32>,
 ) -> Result<FromItem> {
+    let bound = bind_view_query(b, rel, pos)?;
+    let columns = range_columns(&bound.output);
+    let mut entry = RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new(bound) },
+        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
+        columns,
+        lateral: false,
+        visible: true,
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
+    };
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
+    }
+    register_entry(b, entry)
+}
+
+/// Bind the stored definition of view `rel`; its output has the names of the view's columns.
+pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) -> Result<crate::ir::BoundQuery> {
     let view = rel
         .view
         .as_ref()
@@ -544,20 +579,7 @@ fn expand_view(
     for (i, col) in bound.output.iter_mut().enumerate() {
         col.origin = Some(crate::ir::ColumnOrigin { table: rel.oid, attnum: i16::try_from(i + 1).unwrap_or(i16::MAX) });
     }
-
-    let columns = range_columns(&bound.output);
-    let mut entry = RangeEntry {
-        kind: RangeKind::Subquery { query: Box::new(bound) },
-        alias: alias_name.unwrap_or_else(|| rel.name.clone()),
-        columns,
-        lateral: false,
-        visible: true,
-        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
-    };
-    if let Some(a) = alias {
-        apply_column_aliases(b, &mut entry, a)?;
-    }
-    register_entry(b, entry)
+    Ok(bound)
 }
 
 /// A derived table: `(SELECT ...)`, `(VALUES ...)` or `LATERAL (...)`.

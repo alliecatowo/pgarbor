@@ -43,9 +43,18 @@ pub enum AfterEvent {
     /// Row `rowid` was stored in unique index `index` of deferrable `constraint` although another row
     /// may have the same key (`unique_key_recheck`).
     UniqueRecheck { constraint: Oid, index: Oid, table: Oid, rowid: u64 },
-    /// An AFTER trigger with the row images of the change that queued it.
-    /// `role` was current when the event was queued; the trigger runs as it.
-    Trigger { trigger: Oid, table: Oid, event: TriggerEvent, old: Option<Vec<Datum>>, new: Option<Vec<Datum>>, role: Oid },
+    /// An AFTER trigger with the row images of the change that queued it. `tables`: the entry of
+    /// `StmtState::changes` that holds its transition tables, if it has any.
+    Trigger {
+        trigger: Oid,
+        table: Oid,
+        event: TriggerEvent,
+        old: Option<Vec<Datum>>,
+        new: Option<Vec<Datum>>,
+        tables: Option<usize>,
+        /// Current when the event was queued; the trigger runs as it.
+        role: Oid,
+    },
 }
 
 impl AfterEvent {
@@ -296,8 +305,8 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
         return Ok(());
     }
     match event {
-        AfterEvent::Trigger { trigger, table, event, old, new, role } => {
-            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref());
+        AfterEvent::Trigger { trigger, table, event, old, new, tables, role } => {
+            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), tables);
             // PG `AfterTriggerExecute` switches roles only when the current one differs.
             if ex.cx.se.env.current_user() == role {
                 run(ex.cx)

@@ -583,6 +583,24 @@ impl Txn {
         Ok(true)
     }
 
+    /// Point reads and scans at the latest committed data (still merged with this transaction's
+    /// writes) until [`Txn::end_latest_read`] gets the returned snapshot back. For referential
+    /// integrity queries, which must see rows committed after the statement or transaction
+    /// snapshot. No row locks or writes may happen in between.
+    pub fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        if self.snapshot.is_none() {
+            return Ok(None);
+        }
+        let head = fresh_head(self)?;
+        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() };
+        Ok(self.snapshot.replace(latest))
+    }
+
+    /// Restore the snapshot [`Txn::begin_latest_read`] replaced.
+    pub fn end_latest_read(&mut self, prior: TxnSnapshot) {
+        self.snapshot = Some(prior);
+    }
+
     /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
     /// whatever the statement snapshot is.
     pub fn scan_latest(

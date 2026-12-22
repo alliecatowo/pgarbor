@@ -101,6 +101,8 @@ pub(crate) enum NameUse {
     Function,
     Operator,
     Collation,
+    TsConfig,
+    TsDict,
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,67 +192,101 @@ fn tokens(sql: &str) -> Vec<Token> {
     out
 }
 
-/// Whether a sequence function argument or a `::regclass` constant spells `schema.name`.
-fn regclass_literal(t: &[Token], schema: &str, name: &str) -> bool {
+/// Whether a constant cast to `reg_type` (`regclass`, or an argument of a sequence function) spells
+/// `schema.name`.
+fn reg_literal(t: &[Token], reg_type: &str, schema: &str, name: &str) -> bool {
     let word = |token: Option<&Token>, want: &str| matches!(token, Some(Token::Word { text, .. }) if text == want);
     let symbol = |token: Option<&Token>, want: &str| matches!(token, Some(Token::Symbol(s)) if s == want);
     t.iter().enumerate().any(|(i, token)| {
         let Token::Literal(body) = token else { return false };
         let parts = tokens(body);
         let spelled = parts.len() == 3 && word(parts.first(), schema) && symbol(parts.get(1), ".") && word(parts.get(2), name);
-        let argument = i >= 2
+        let argument = reg_type == "regclass"
+            && i >= 2
             && symbol(t.get(i - 1), "(")
             && ["nextval", "currval", "setval"].iter().any(|f| word(t.get(i - 2), f));
         let cast = symbol(t.get(i + 1), "::")
-            && (word(t.get(i + 2), "regclass") || word(t.get(i + 4), "regclass"));
+            && (word(t.get(i + 2), reg_type) || word(t.get(i + 4), reg_type));
         spelled && (argument || cast)
     })
 }
 
-/// For each token, whether a relation name can start there: right after `FROM`, `JOIN`, `ONLY`, a
-/// FROM-list comma or a parenthesis of a join. Elsewhere `a.b` is a column reference.
-fn from_items(t: &[Token]) -> Vec<bool> {
-    // Per parenthesis level: (has SELECT or DELETE, inside its FROM clause).
+/// Where in a statement a token stands, for telling a relation name from a column reference `a.b`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Other,
+    /// Right after `FROM`, `JOIN`, `USING`, a FROM-list comma or a parenthesis of a join: a relation, or
+    /// a function when `(` follows its name.
+    FromItem,
+    /// Right after `INSERT INTO`, `MERGE INTO` or `UPDATE`: a relation, whose column list may follow.
+    Target,
+}
+
+/// The place of each token of a query, a DML statement or a `BEGIN ATOMIC` body.
+fn places(t: &[Token]) -> Vec<Place> {
+    // Per parenthesis level: (is a statement that can have a FROM clause, inside that clause).
     let mut levels = vec![(false, false)];
-    let mut out = vec![false; t.len()];
-    let mut opens_item = false;
+    let mut out = vec![Place::Other; t.len()];
+    let mut place = Place::Other;
     for (i, token) in t.iter().enumerate() {
-        out[i] = opens_item;
+        out[i] = place;
         let level = levels.len() - 1;
-        let mut opens = false;
+        let previous = i.checked_sub(1).and_then(|p| t.get(p));
+        let mut opens = Place::Other;
         match token {
             Token::Word { text, quoted: false } => match text.as_str() {
                 "select" | "delete" => levels[level] = (true, false),
                 // Not `extract(epoch FROM x)` or `IS DISTINCT FROM x`.
-                "from" if levels[level].0 && !matches!(t.get(i.wrapping_sub(1)), Some(Token::Word { text, .. }) if text == "distinct") => {
+                "from" if levels[level].0 && !matches!(previous, Some(Token::Word { text, .. }) if text == "distinct") => {
                     levels[level].1 = true;
-                    opens = true;
+                    opens = Place::FromItem;
                 }
+                "into" => {
+                    levels[level] = (true, true);
+                    opens = Place::Target;
+                }
+                // The statement, not `DO UPDATE`, `THEN UPDATE`, `FOR UPDATE` or a column of that name.
+                "update" if starts_statement(previous) && matches!(t.get(i + 1), Some(Token::Word { .. })) => {
+                    levels[level] = (true, true);
+                    opens = Place::Target;
+                }
+                // The other relations of DELETE and MERGE; a join's USING has a column list.
+                "using" if levels[level].1 => opens = Place::FromItem,
                 // A join can follow an earlier join's ON clause.
                 "join" if levels[level].0 => {
                     levels[level].1 = true;
-                    opens = true;
+                    opens = Place::FromItem;
                 }
-                "only" => opens = opens_item,
-                "lateral" => opens = opens_item,
-                "where" | "group" | "having" | "window" | "order" | "limit" | "offset" | "union"
+                "only" | "lateral" => opens = place,
+                "set" | "values" | "returning" | "where" | "group" | "having" | "window" | "order" | "limit" | "offset" | "union"
                 | "intersect" | "except" => levels[level].1 = false,
                 _ => {}
             },
-            Token::Symbol(sym) if sym == "," => opens = levels[level].1,
+            Token::Symbol(sym) if sym == "," && levels[level].1 => opens = Place::FromItem,
+            Token::Symbol(sym) if sym == ";" => levels[level] = (false, false),
             Token::Symbol(sym) if sym == "(" => {
-                let join = opens_item;
+                let join = place == Place::FromItem;
                 levels.push((join, join));
-                opens = join;
+                opens = place;
             }
             Token::Symbol(sym) if sym == ")" && level > 0 => {
                 levels.pop();
             }
             _ => {}
         }
-        opens_item = opens;
+        place = opens;
     }
     out
+}
+
+/// Whether a statement can begin after `previous`.
+fn starts_statement(previous: Option<&Token>) -> bool {
+    match previous {
+        None => true,
+        Some(Token::Word { text, quoted: false }) => text == "atomic",
+        Some(Token::Symbol(s)) => matches!(s.as_str(), ";" | "(" | ")"),
+        Some(_) => false,
+    }
 }
 
 /// `sql` writes `schema.name` where an object of this kind is named.
@@ -259,9 +295,12 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
     let word = |i: usize, want: &str| matches!(t.get(i), Some(Token::Word { text, .. }) if text == want);
     let symbol = |i: usize, want: &str| matches!(t.get(i), Some(Token::Symbol(s)) if s == want);
     let keyword = |i: usize, want: &str| matches!(t.get(i), Some(Token::Word { text, quoted: false }) if text == want);
-    let in_from = from_items(&t);
-    if kind == NameUse::Relation && regclass_literal(&t, schema, name) {
-        return true;
+    let place = places(&t);
+    match kind {
+        NameUse::Relation if reg_literal(&t, "regclass", schema, name) => return true,
+        NameUse::TsConfig => return reg_literal(&t, "regconfig", schema, name),
+        NameUse::TsDict => return reg_literal(&t, "regdictionary", schema, name),
+        _ => {}
     }
     (0..t.len()).any(|i| {
         let spelled = word(i, schema) && symbol(i + 1, ".") && (word(i + 2, name) || symbol(i + 2, name));
@@ -270,11 +309,17 @@ fn written_qualified(sql: &str, schema: &str, name: &str, kind: NameUse) -> bool
         }
         let before = |want: &str| i > 0 && (keyword(i - 1, want) || symbol(i - 1, want));
         match kind {
-            NameUse::Function => symbol(i + 3, "("),
-            NameUse::Relation => in_from[i] && !symbol(i + 3, "("),
+            NameUse::Function => place[i] != Place::Target && symbol(i + 3, "("),
+            NameUse::Relation => match place[i] {
+                Place::Target => true,
+                Place::FromItem => !symbol(i + 3, "("),
+                Place::Other => false,
+            },
             NameUse::Type => before("::") || before("as") || matches!(t.get(i + 3), Some(Token::Literal(_))),
             NameUse::Operator => i >= 2 && keyword(i - 2, "operator") && symbol(i - 1, "("),
             NameUse::Collation => before("collate"),
+            // Only ever written as a constant.
+            NameUse::TsConfig | NameUse::TsDict => false,
         }
     })
 }
@@ -395,9 +440,23 @@ mod tests {
         assert!(!relation("SELECT 1 FROM t second WHERE (second.f) IN (1, second.f)"));
         assert!(!relation("SELECT extract(epoch FROM second.f) FROM t second"));
         assert!(!relation("SELECT 1 FROM t second WHERE 1 IS DISTINCT FROM second.f"));
+        assert!(relation("BEGIN ATOMIC\n INSERT INTO second.f (a)  SELECT f_1.a FROM f f_1;\nEND"));
+        assert!(!call("INSERT INTO second.f (a) VALUES (f(1))"));
+        assert!(relation("BEGIN ATOMIC\n SELECT 1;\n UPDATE second.f SET a = 1 FROM f x;\nEND"));
+        assert!(relation("UPDATE ONLY second.f SET a = 1"));
+        assert!(relation("UPDATE f SET a = 1, b = 2 FROM t, second.f"));
+        assert!(relation("DELETE FROM f USING second.f WHERE true"));
+        assert!(relation("MERGE INTO f USING second.f ON true WHEN MATCHED THEN DELETE"));
+        assert!(relation("WITH x AS (UPDATE second.f SET a = 1 RETURNING a) SELECT 1 FROM x"));
+        assert!(!relation("UPDATE t second SET a = 1, b = second.f, c = (second.f)"));
+        assert!(!relation("INSERT INTO t second (a, b) VALUES (1, second.f) RETURNING a, second.f"));
+        assert!(!relation("MERGE INTO t second USING u ON true WHEN MATCHED THEN UPDATE SET a = 1, b = second.f"));
+        assert!(!relation("SELECT update, second.f FROM t second JOIN u USING (a, b) ORDER BY 1, second.f"));
         assert!(relation("SELECT nextval('second.f'), nextval('f')"));
         assert!(relation("SELECT nextval('second.f'::regclass)"));
         assert!(relation("SELECT 'second.f'::pg_catalog.regclass"));
+        assert!(written_qualified("to_tsvector('second.f'::regconfig, b)", "second", "f", NameUse::TsConfig));
+        assert!(!written_qualified("to_tsvector('second.f'::regconfig, b)", "second", "f", NameUse::TsDict));
         assert!(written_qualified("SELECT 'a'::second.f", "second", "f", NameUse::Type));
         assert!(written_qualified("SELECT a OPERATOR(second.@@) b", "second", "@@", NameUse::Operator));
         assert!(written_qualified("SELECT (a COLLATE second.f)", "second", "f", NameUse::Collation));

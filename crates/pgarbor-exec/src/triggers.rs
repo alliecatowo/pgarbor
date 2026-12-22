@@ -1,10 +1,13 @@
 //! Which triggers a row change or statement fires, and when. PG: `commands/trigger.c`
 //! (`ExecBR*Triggers`, `ExecBS*Triggers`, `AfterTriggerSaveEvent`, `TriggerEnabled`).
 //! BEFORE triggers run at once; AFTER triggers join the statement's queue in [`crate::after`].
-use pgarbor_catalog::model::{Trigger, TriggerEvent, TriggerTiming};
+use std::sync::Arc;
+
+use pgarbor_catalog::model::{GeneratedKind, Trigger, TriggerEvent, TriggerTiming};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder};
 use pgarbor_sql::binder::ddl_trigger::bind_trigger_condition;
+use pgarbor_sql::ir::TransitionTable;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::Datum;
 
@@ -12,6 +15,82 @@ use crate::after::AfterEvent;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{table_desc, TableDesc};
+
+/// What one query did to one table with one kind of statement (PG `AfterTriggersTableData`): the rows
+/// its triggers' transition tables show, and whether its BEFORE STATEMENT triggers have run. Parts of
+/// the query that write the same table share an entry until a trigger has read its rows.
+#[derive(Clone, Debug)]
+pub(crate) struct TableChange {
+    table: Oid,
+    event: TriggerEvent,
+    before_fired: bool,
+    /// A trigger has read the rows, so later changes go to a new entry.
+    closed: bool,
+    old: Arc<Vec<Vec<Datum>>>,
+    new: Arc<Vec<Vec<Datum>>>,
+}
+
+/// The open entry of `StmtState::changes` for `table` and `event`, made on first use.
+fn change_entry(cx: &mut ExecContext, table: Oid, event: TriggerEvent) -> usize {
+    let changes = &mut cx.stmt.changes;
+    changes.iter().position(|c| !c.closed && c.table == table && c.event == event).unwrap_or_else(|| {
+        changes.push(TableChange {
+            table,
+            event,
+            before_fired: false,
+            closed: false,
+            old: Arc::default(),
+            new: Arc::default(),
+        });
+        changes.len() - 1
+    })
+}
+
+/// Record one stored row change for the transition tables of the triggers of `td`, the table the
+/// statement names. The images have its layout whichever partition or child table holds the row.
+pub(crate) fn record_change(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) {
+    let (mut keep_old, mut keep_new) = (false, false);
+    for t in cx.se.env.snapshot().triggers_of(td.oid).filter(|t| t.events.contains(&event)) {
+        keep_old |= t.old_table.is_some();
+        keep_new |= t.new_table.is_some();
+    }
+    if !keep_old && !keep_new {
+        return;
+    }
+    let image = |row: &[Datum]| -> Vec<Datum> {
+        // Virtual generated columns are not computed for transition tables: they read as NULL.
+        let stored = |c: &crate::tabledesc::ColDesc| c.generated != Some(GeneratedKind::Virtual);
+        td.cols.iter().zip(row).map(|(c, v)| if stored(c) { v.clone() } else { Datum::Null }).collect()
+    };
+    let at = change_entry(cx, td.oid, event);
+    let change = &mut cx.stmt.changes[at];
+    if let Some(row) = old.filter(|_| keep_old) {
+        Arc::make_mut(&mut change.old).push(image(row));
+    }
+    if let Some(row) = new.filter(|_| keep_new) {
+        Arc::make_mut(&mut change.new).push(image(row));
+    }
+}
+
+/// The transition tables a firing trigger function can read, by name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TransitionTables(Vec<(String, TransitionTable)>);
+
+impl TransitionTables {
+    pub(crate) fn get(&self, name: &str) -> Option<TransitionTable> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 /// The enabled triggers of `relation` for one firing point, in name order. `updated` are the columns
 /// an UPDATE assigns, which `UPDATE OF` triggers are matched against.
@@ -101,6 +180,7 @@ fn run_trigger(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
     updated: &[i16],
+    tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
@@ -108,7 +188,7 @@ fn run_trigger(
     if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
         return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
-    crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
+    crate::plpgsql::call_trigger(cx, trigger, td, event, old, new, tables)
 }
 
 /// `suppress_redundant_updates_trigger`: only a row-level BEFORE UPDATE trigger may call it. It
@@ -188,7 +268,7 @@ pub(crate) fn before_row(
         if !condition_holds(cx, trigger, td.ncols(), old, new)? {
             continue;
         }
-        match run_trigger(cx, trigger, td, event, old, new, updated)? {
+        match run_trigger(cx, trigger, td, event, old, new, updated, TransitionTables::default())? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let live_slots =
@@ -208,22 +288,30 @@ pub(crate) fn before_row(
     Ok(Some(row))
 }
 
-/// Fire the INSTEAD OF INSERT triggers of a view, each receiving the row the previous one returned.
-/// `None`: a trigger returned NULL, so the row does not count.
-pub(crate) fn instead_of_insert(cx: &mut ExecContext, td: &TableDesc, mut row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    let event = TriggerEvent::Insert;
-    let triggers = select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]);
-    for trigger in &triggers {
-        match run_trigger(cx, trigger, td, event, None, Some(&row), &[])? {
-            None => return Ok(None),
-            Some(values) => {
-                for (slot, value) in row.iter_mut().zip(values) {
-                    *slot = value;
-                }
+/// Fire the INSTEAD OF triggers of a view for one row (`old` None = INSERT, `new` None = DELETE), each
+/// receiving the row the previous one returned. The result is the row RETURNING reports, the old one for
+/// a DELETE; `None`: a trigger returned NULL, so the row does not count.
+pub(crate) fn instead_of_row(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    old: Option<&[Datum]>,
+    mut new: Option<Vec<Datum>>,
+) -> Result<Option<Vec<Datum>>> {
+    let event = match (old, &new) {
+        (None, _) => TriggerEvent::Insert,
+        (_, None) => TriggerEvent::Delete,
+        _ => TriggerEvent::Update,
+    };
+    for trigger in &select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]) {
+        let returned = run_trigger(cx, trigger, td, event, old, new.as_deref(), &[], TransitionTables::default())?;
+        let Some(values) = returned else { return Ok(None) };
+        if let Some(row) = &mut new {
+            for (slot, value) in row.iter_mut().zip(values) {
+                *slot = value;
             }
         }
     }
-    Ok(Some(row))
+    Ok(new.or_else(|| old.map(<[Datum]>::to_vec)))
 }
 
 /// Fire the BEFORE STATEMENT triggers of one event.
@@ -237,11 +325,21 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None)? {
             continue;
         }
-        if run_trigger(cx, trigger, &td, event, None, None, &[])?.is_some() {
+        if run_trigger(cx, trigger, &td, event, None, None, &[], TransitionTables::default())?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
     Ok(())
+}
+
+/// [`before_statement`] unless this query has already fired them: a CTE and the main plan writing the
+/// same table fire them once (PG `before_stmt_triggers_fired`).
+pub(crate) fn before_statement_once(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
+    let at = change_entry(cx, relation, event);
+    if std::mem::replace(&mut cx.stmt.changes[at].before_fired, true) {
+        return Ok(());
+    }
+    before_statement(cx, relation, event, updated)
 }
 
 /// Queue the AFTER STATEMENT triggers of one event behind the row events queued so far. A trigger
@@ -256,11 +354,24 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
                 !matches!(queued, AfterEvent::Trigger { trigger: t, table, event: e, old: None, new: None, .. }
                     if (*t, *table, *e) == (trigger.oid, relation, event))
             });
+            let tables = has_transition_tables(&trigger).then(|| change_entry(cx, relation, event));
             let role = cx.se.env.current_user();
-            cx.stmt.after.push(AfterEvent::Trigger { trigger: trigger.oid, table: relation, event, old: None, new: None, role });
+            cx.stmt.after.push(AfterEvent::Trigger {
+                trigger: trigger.oid,
+                table: relation,
+                event,
+                old: None,
+                new: None,
+                tables,
+                role,
+            });
         }
     }
     Ok(())
+}
+
+fn has_transition_tables(trigger: &Trigger) -> bool {
+    trigger.old_table.is_some() || trigger.new_table.is_some()
 }
 
 /// Queue the AFTER ROW triggers of one row change. PostgreSQL fires all triggers of a row in name
@@ -281,10 +392,12 @@ pub(crate) fn queue_after_row(
     };
     for trigger in select(cx, td.oid, TriggerTiming::After, true, event, updated) {
         if (trigger.name.as_str() < "RI_") == early && condition_holds(cx, &trigger, td.ncols(), old, new)? {
+            let tables = has_transition_tables(&trigger).then(|| change_entry(cx, td.oid, event));
             cx.stmt.after.push(AfterEvent::Trigger {
                 trigger: trigger.oid,
                 table: td.oid,
                 event,
+                tables,
                 old: old.map(<[Datum]>::to_vec),
                 new: new.map(<[Datum]>::to_vec),
                 role: cx.se.env.current_user(),
@@ -302,10 +415,20 @@ pub(crate) fn fire_after(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    tables: Option<usize>,
 ) -> Result<()> {
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
-    run_trigger(cx, &trigger, &td, event, old, new, &[])?;
+    let mut readable = TransitionTables::default();
+    if let Some(change) = tables.and_then(|i| cx.stmt.changes.get_mut(i)) {
+        change.closed = true;
+        for (name, rows) in [(&trigger.old_table, &change.old), (&trigger.new_table, &change.new)] {
+            if let Some(name) = name {
+                readable.0.push((name.clone(), TransitionTable { relation: table, rows: Arc::clone(rows) }));
+            }
+        }
+    }
+    run_trigger(cx, &trigger, &td, event, old, new, &[], readable)?;
     Ok(())
 }

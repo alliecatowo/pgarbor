@@ -27,7 +27,7 @@
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
 use pgarbor_sql::ir::WcoKind;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{ModifyTarget, UpdateSpec};
@@ -40,6 +40,7 @@ use crate::eval;
 use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
+use crate::context::ExecContext;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -142,7 +143,7 @@ pub fn update_locked(
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
-    let updated = trigger_columns(spec)?;
+    let updated = trigger_columns(ex.cx, td.oid, spec);
     let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(&old_row), new_row, &updated)? else {
         return Ok(None);
     };
@@ -206,9 +207,9 @@ pub fn apply_update(
     modified_cols: Option<&[i16]>,
 ) -> Result<Option<Vec<Datum>>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let updated = modified_cols.unwrap_or_default();
     let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, event);
-    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, updated)? else {
+    let updated = updated_columns(modified_cols.unwrap_or_default(), &td.stored_generated, has_trigger);
+    let Some(new_row) = crate::triggers::before_row(ex.cx, td, event, Some(old_row), new_row, &updated)? else {
         return Ok(None);
     };
     let mut new_row = new_row;
@@ -220,7 +221,7 @@ pub fn apply_update(
     let with_generated: Option<Vec<i16>> = modified_cols.map(|cols| cols.iter().copied().chain(generated).collect());
     // A trigger may have changed any column.
     let hint = if has_trigger { None } else { with_generated.as_deref() };
-    store_update(ex, td, rowid, old_row, new_row, hint, updated, "updated").map(Some)
+    store_update(ex, td, rowid, old_row, new_row, hint, &updated, "updated").map(Some)
 }
 
 /// Check and store the new row. `change` names the running command's change in the error for a row its
@@ -254,22 +255,28 @@ fn serialization_failure() -> PgError {
 }
 
 /// The columns `UPDATE OF` triggers are matched against: the assigned ones plus the stored generated
-/// columns computed from them (PG `ExecGetAllUpdatedCols`).
-pub(crate) fn trigger_columns(spec: &UpdateSpec) -> Result<Vec<i16>> {
-    let mut out: Vec<i16> = spec.assignments.iter().map(|(attnum, _)| *attnum).collect();
-    for (attnum, expr) in spec.generated.iter() {
-        let mut depends = false;
-        expr.clone().transform(&mut |e: BoundExpr| {
-            if let pgarbor_sql::ir::ExprKind::InputRef(i) = &e.kind {
-                depends |= out.iter().any(|a| i64::from(*a) == i64::from(*i) + 1);
-            }
-            Ok(e)
-        })?;
-        if depends {
+/// columns the UPDATE recomputes (PG `ExecGetAllUpdatedCols`). Those are the ones computed from an
+/// assigned column, or all of them when the table has a BEFORE UPDATE row trigger (`before_row`),
+/// which may change any column (PG `ExecInitGenerated`).
+pub(crate) fn updated_columns(assigned: &[i16], generated: &[(i16, BoundExpr)], before_row: bool) -> Vec<i16> {
+    let mut out = assigned.to_vec();
+    for (attnum, expr) in generated.iter() {
+        let depends = before_row
+            || expr.any(&mut |e: &BoundExpr| {
+                matches!(&e.kind, ExprKind::InputRef(i) if assigned.iter().any(|a| i64::from(*a) == i64::from(*i) + 1))
+            });
+        if depends && !out.contains(attnum) {
             out.push(*attnum);
         }
     }
-    Ok(out)
+    out
+}
+
+/// [`updated_columns`] of an UPDATE of `relation`.
+pub(crate) fn trigger_columns(cx: &ExecContext, relation: Oid, spec: &UpdateSpec) -> Vec<i16> {
+    let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let assigned: Vec<i16> = spec.assignments.iter().map(|(attnum, _)| *attnum).collect();
+    updated_columns(&assigned, &spec.generated, crate::triggers::has_row_before(cx, relation, event))
 }
 
 /// Attnums written by the UPDATE: assignments plus stored generated columns (recomputed).
@@ -353,6 +360,16 @@ mod tests {
         assert!(slot(0, 3).is_err());
         assert!(slot(-1, 3).is_err());
         assert!(slot(4, 3).is_err());
+    }
+
+    #[test]
+    fn updated_columns_follow_generated_dependencies() {
+        let generated = vec![
+            (3, BoundExpr::input_ref(0, TypeId::INT4)),
+            (4, BoundExpr::input_ref(1, TypeId::INT4)),
+        ];
+        assert_eq!(updated_columns(&[2], &generated, false), vec![2, 4]);
+        assert_eq!(updated_columns(&[2], &generated, true), vec![2, 3, 4]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result};
+use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
@@ -112,6 +113,11 @@ pub trait ExecTxn: KvWrite {
     fn open_read_view(&mut self) -> Option<ReadView> {
         None
     }
+    /// [`ExecTxn::open_read_view`] that stays on the current snapshot when later statements take
+    /// newer ones.
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        Ok(None)
+    }
     /// `get` that does not see writes made after `view` was opened. For query scans only:
     /// constraint checks and row locks must keep reading the latest version.
     fn view_get(&self, _view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -154,6 +160,14 @@ pub trait ExecTxn: KvWrite {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
     }
+
+    /// Read the latest committed data (plus own writes) until [`ExecTxn::end_latest_read`]; see
+    /// `Txn::begin_latest_read` (amendment exec-latest-read). `None` when the adapter's reads
+    /// already see the latest data.
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        Ok(None)
+    }
+    fn end_latest_read(&mut self, _prior: TxnSnapshot) {}
 
     // ---- locking -----------------------------------------------------------------------------
     /// Lock `key` (exclusive row/key lock, `mode` = `ForUpdate` or `ForNoKeyUpdate` or
@@ -329,6 +343,9 @@ impl ExecTxn for TxnKv<'_> {
     fn open_read_view(&mut self) -> Option<ReadView> {
         Some(TxnKv::open_read_view(self))
     }
+    fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
+        TxnKv::open_pinned_view(self).map(Some)
+    }
     fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         TxnKv::get_in(self, view, key)
     }
@@ -360,6 +377,13 @@ impl ExecTxn for TxnKv<'_> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.txn().scan_latest(lower, upper, limit)
+    }
+
+    fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
+        self.txn_mut().begin_latest_read()
+    }
+    fn end_latest_read(&mut self, prior: TxnSnapshot) {
+        self.txn_mut().end_latest_read(prior)
     }
 
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {

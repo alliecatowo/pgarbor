@@ -16,6 +16,7 @@
 //! `put_unlogged` writes WITHOUT an undo record: used for non-transactional state that happens to
 //! live in the overlay (state of a sequence created in this same transaction: `nextval` must not
 //! be undone by ROLLBACK TO SAVEPOINT, as in PostgreSQL).
+use crate::txn::TxnSnapshot;
 use pgarbor_common::{KvIter, PgError, Result};
 use pgarbor_storage::WriteBatch;
 use std::cmp::Ordering;
@@ -52,12 +53,16 @@ type BeforeImages = BTreeMap<Vec<u8>, Before>;
 /// writes (PostgreSQL's command id). The overlay holds views weakly, so dropping the last clone
 /// ends the view.
 #[derive(Clone, Debug, Default)]
-pub struct ReadView(Arc<Mutex<BeforeImages>>);
+pub struct ReadView {
+    images: Arc<Mutex<BeforeImages>>,
+    /// The committed tree the view reads; `None` = the transaction's current snapshot.
+    pub(crate) base: Option<Arc<TxnSnapshot>>,
+}
 
 impl ReadView {
     fn before(&self) -> MutexGuard<'_, BeforeImages> {
         // A panic while the lock is held cannot leave the map half updated.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.images.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the transaction wrote `key` after this view was opened, rolled-back writes aside. A
@@ -111,7 +116,7 @@ impl Overlay {
     pub fn open_view(&mut self) -> ReadView {
         self.views.retain(|v| v.strong_count() > 0);
         let view = ReadView::default();
-        self.views.push(Arc::downgrade(&view.0));
+        self.views.push(Arc::downgrade(&view.images));
         view
     }
 
@@ -120,7 +125,7 @@ impl Overlay {
     fn preserve(&mut self, key: &[u8], undo: bool) {
         let map = &self.map;
         self.views.retain(|weak| {
-            let Some(view) = weak.upgrade().map(ReadView) else { return false };
+            let Some(view) = weak.upgrade().map(|images| ReadView { images, base: None }) else { return false };
             let mut images = view.before();
             let before = images
                 .entry(key.to_vec())

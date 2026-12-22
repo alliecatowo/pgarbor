@@ -106,6 +106,7 @@ impl DepGraph {
         for e in data.ext.values() {
             derive_ext(snapshot, e, &mut out);
         }
+        derive_languages(snapshot, &mut out);
         Ok(DepGraph::from_entries(out))
     }
 
@@ -1003,6 +1004,27 @@ mod derive_tests {
         let va = ObjectAddress::relation(16410);
         assert!(has(&g, va, ObjectAddress::column(T, 2), DepType::Normal));
         assert!(has(&g, va, ObjectAddress::relation(T), DepType::Normal));
+    }
+
+    #[test]
+    fn language_depends_normal_on_its_validator() {
+        // A user validator must stay referenced by the language, so DROP FUNCTION needs CASCADE (2BP01).
+        let mut data = CatalogData::default();
+        let lang = Language {
+            oid: 16430,
+            name: "lx".into(),
+            owner: 10,
+            is_pl: true,
+            trusted: false,
+            call_handler: crate::builtin::PLPGSQL_CALL_HANDLER,
+            inline_handler: 0,
+            validator: 16420,
+            acl: None,
+        };
+        data.ext.insert(16430, ExtObject::Language(lang));
+        let g = DepGraph::build(&snapshot_of(data)).expect("graph");
+        let la = ObjectAddress::new(ObjClass::Language, 16430);
+        assert!(has(&g, la, ObjectAddress::proc(16420), DepType::Normal));
     }
 
     #[test]

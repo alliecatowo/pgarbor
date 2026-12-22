@@ -90,17 +90,21 @@ pub fn update_member(
             }
         }
     }
-    let updated: Vec<i16> = modified.clone();
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
+    let updated = dml_update::updated_columns(&modified, &mtd.stored_generated, has_trigger);
     let Some(new_member) = crate::triggers::before_row(ex.cx, &mtd, event, Some(&old_member), new_member, &updated)? else {
         return Ok(None);
     };
     if partition::is_partition(&*ex.cx, member)? && !partition::check_partition_constraint(ex, &mtd, &new_member)? {
+        // PG checks the UPDATE policies before the partition constraint; the insert below is checked
+        // only as an INSERT, which this statement has no policies for.
+        crate::constraints::check_rls_wco(ex, &mtd, &new_member, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         if td.kind != RelKind::PartitionedTable {
             return Err(partition::partition_constraint_error(ex, &mtd, &new_member));
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
+        let events = ex.cx.stmt.after.len();
         if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
             return Ok(None);
         }
@@ -108,10 +112,16 @@ pub fn update_member(
         let routed = partition::convert_row(&mtd, &root, &new_member);
         let (leaf, leaf_row) = partition::route(ex, root, routed)?;
         let Some(leaf_row) = dml_insert::before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
+        // A BEFORE INSERT trigger of the destination may have changed the row.
+        crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
+        let root = table_desc(&*ex.cx, td.oid)?;
+        let old_root = partition::convert_row(&mtd, &root, &old_member);
+        let new_root = partition::convert_row(&leaf, &root, &leaf_row);
+        crate::fk::requeue_moved_row(ex, &root, events, &old_root, &new_root)?;
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
-    let hint = if has_trigger { None } else { Some(modified.as_slice()) };
+    let hint = if has_trigger { None } else { Some(updated.as_slice()) };
     let stored = dml_update::store_update(ex, &mtd, rowid, &old_member, new_member, hint, &updated, "updated")?;
     Ok(Some((member, old_parent, member, partition::convert_row(&mtd, td, &stored))))
 }

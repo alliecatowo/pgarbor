@@ -82,6 +82,8 @@ pub struct Portal {
     pub result_formats: Vec<FormatCode>,
     pub columns: Option<Vec<ColumnInfo>>,
     pub state: PortalState,
+    /// Number of savepoints open when the portal was bound.
+    pub(crate) depth: usize,
 }
 
 /// Open portals by name (`""` = unnamed).
@@ -312,6 +314,7 @@ impl Session {
             result_formats,
             columns: ps.columns.clone(),
             state: PortalState::Ready,
+            depth: self.portals.cursor_savepoints.len(),
         };
         self.portals.insert(portal);
         Ok(())
@@ -417,7 +420,14 @@ impl Session {
                         &env,
                         portal.params.values.clone(),
                         portal.params.types.clone(),
-                        |cx| open_plan(plan_ref, cx),
+                        |cx| {
+                            let mut stream = open_plan(plan_ref, cx)?;
+                            // A row limit may leave the portal suspended across other statements.
+                            if limit.is_some() {
+                                stream.pin_snapshot(cx)?;
+                            }
+                            Ok(stream)
+                        },
                     )?;
                     let mut notices = notices;
                     notices.extend(side.notices);
@@ -450,9 +460,13 @@ impl Session {
         notices.extend(side.notices);
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
-            let tag = stream.command_tag();
-            let status = status_for(&tag);
-            Ok((PortalState::Done { tag }, portal_output(encoded, status, notices, param_status)))
+            // PG `PortalRunSelect`: a SELECT is tagged with the rows of this Execute only, and running
+            // a finished portal again returns none.
+            let (tag, done) = match stream.kind {
+                PlanKind::Select => (format!("SELECT {}", rows.len()), "SELECT 0".to_string()),
+                _ => (stream.command_tag(), stream.command_tag()),
+            };
+            Ok((PortalState::Done { tag: done }, portal_output(encoded, status_for(&tag), notices, param_status)))
         } else {
             Ok((
                 PortalState::Streaming(stream),
@@ -710,6 +724,13 @@ impl PortalStore {
     pub(crate) fn unwind_cursors(&mut self, name: &str, rollback: bool) {
         if let Some(i) = self.cursor_savepoints.iter().rposition(|s| s == name) {
             self.cursor_savepoints.truncate(i + usize::from(rollback));
+            self.map.retain(|_, p| {
+                if p.depth > i {
+                    if rollback { return false; }
+                    p.depth = i;
+                }
+                true
+            });
             self.cursors.retain(|_, c| {
                 if c.depth.is_some_and(|d| d > i) {
                     if rollback { return false; }

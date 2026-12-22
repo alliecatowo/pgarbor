@@ -94,6 +94,13 @@ pub fn open_target_table(
 ) -> Result<(TargetTable, u32)> {
     let qn = b.qual(name)?;
     let pos = qn.pos;
+    if qn.schema.is_none() && qn.catalog.is_none() && super::plhook::transition_table(b.src, &qn.name).is_some() {
+        return Err(reject(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("relation \"{}\" cannot be the target of a modifying statement", qn.name),
+            None,
+        ));
+    }
     // Copy the shared reference out of the binder so the relation borrow does not pin `b`.
     let env = b.env;
     let schema = qn.schema.as_deref();
@@ -202,8 +209,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         }
         match (c.generated, c.default.as_ref()) {
             (Some(kind), Some(def)) => {
-                let bound = bind_stored_expr(b, &def.expr, rel.oid, ExprCtx::generated())?;
-                let coerced = coerce_assignment(b, &BoundArg::new(bound, None), &c.name, c.type_id)?;
+                let coerced = bind_stored_default(b, &def.expr, rel.oid, ExprCtx::generated(), &c.name, c.type_id)?;
                 tc.generated = Some((kind, coerced));
             }
             (Some(_), None) => {

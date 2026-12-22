@@ -387,6 +387,8 @@ pub struct StmtState {
     pub security_restricted: bool,
     /// Row events of the running query that fire when it ends (`crate::after`).
     pub after: Vec<crate::after::AfterEvent>,
+    /// What the running query changed, by table and event: its transition tables (`crate::triggers`).
+    pub(crate) changes: Vec<crate::triggers::TableChange>,
     /// Row events postponed to COMMIT and the `SET CONSTRAINTS` modes. The session owns them and
     /// lends them to each statement of the transaction (`crate::after`).
     pub deferred: crate::after::DeferredState,

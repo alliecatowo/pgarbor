@@ -272,7 +272,8 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// prefix (`0b`, `0b_`, `0o`, `0x`), where the earlier prefix rule wins.
 fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     for (k, t) in toks.iter().enumerate() {
-        let word = match toks.get(k + 1).map(|n| &n.token) {
+        // Junk touches the number; callers may pass tokens with the whitespace already removed.
+        let word = match toks.get(k + 1).filter(|n| n.span.start == t.span.end).map(|n| &n.token) {
             Some(Token::Word(w)) if w.quote_style.is_none() && w.value.starts_with(is_ident_start) => Some(w),
             _ => None,
         };

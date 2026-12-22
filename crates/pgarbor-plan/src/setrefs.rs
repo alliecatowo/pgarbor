@@ -485,6 +485,7 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
         }
         NodeKind::CteScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
         NodeKind::WorkTableScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
+        NodeKind::TransitionScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
         NodeKind::Filter(n) => f(&mut n.predicate, Scope::Input)?,
         NodeKind::Project(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
         NodeKind::ProjectSet(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
@@ -694,6 +695,7 @@ fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
         }
         NodeKind::CteScan(n) => out.extend(n.filter.iter()),
         NodeKind::WorkTableScan(n) => out.extend(n.filter.iter()),
+        NodeKind::TransitionScan(n) => out.extend(n.filter.iter()),
         NodeKind::Filter(n) => out.push(&n.predicate),
         NodeKind::Project(n) => out.extend(n.exprs.iter()),
         NodeKind::ProjectSet(n) => out.extend(n.exprs.iter()),
@@ -870,6 +872,10 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         NodeKind::BitmapHeapScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapIndexScan(s) => Some(scan_info(&s.table, &[])),
         NodeKind::VirtualScan(s) => Some(scan_info(&s.table, &node.out)),
+        NodeKind::TransitionScan(s) => Some(ScanInfo {
+            oid: s.table.relation,
+            cols: node.out.iter().map(|o| ScanCol { ty: o.ty, name: o.name.clone() }).collect(),
+        }),
         _ => None,
     };
 

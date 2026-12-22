@@ -139,7 +139,10 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     let wants_delete = has(|a| matches!(a, MergeAction::Delete { .. }));
     let wants_nothing = has(|a| matches!(a, MergeAction::DoNothing { .. }));
 
-    let (target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, true)?;
+    b.merge_target = true;
+    let opened = open_target_table(b, name, alias, DmlKind::Update, true);
+    b.merge_target = false;
+    let (target, target_rt) = opened?;
     {
         let entry = entry_mut(b, target_rt)?;
         entry.access.update = wants_update;

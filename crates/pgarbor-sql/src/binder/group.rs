@@ -676,7 +676,7 @@ impl<'a> Checker<'a> {
                         self.expr(e, d)?;
                     }
                 }
-                RangeKind::Cte { .. } => {}
+                RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
             }
         }
         for item in &sel.from {
