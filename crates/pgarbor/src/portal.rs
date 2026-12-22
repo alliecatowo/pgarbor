@@ -292,8 +292,10 @@ impl Session {
             Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(name)?,
             _ => ps.columns.clone(),
         };
-        let ncols = columns.as_ref().map_or(0, |c| c.len());
-        column_formats(ncols, &result_formats)?;
+        // A statement that returns no rows ignores the result formats (PG `PortalSetResultFormat`).
+        if let Some(columns) = columns.as_ref() {
+            column_formats(columns.len(), &result_formats)?;
+        }
         let plan = self.plan_for(&ps, &params.values)?;
         let portal = Portal {
             name: portal_name.to_string(),
@@ -698,7 +700,10 @@ impl Session {
             Some(c) => c.as_slice(),
             None => &[],
         };
-        let formats = column_formats(columns.len(), &portal.result_formats)?;
+        let formats = match portal.columns {
+            Some(_) => column_formats(columns.len(), &portal.result_formats)?,
+            None => Vec::new(),
+        };
         let cfg = guc_derive::io_config(&self.guc)?;
         let ctx = self.io_ctx(&cfg);
         rows.iter().map(|row| encode_row_with(&ctx, columns, &formats, row)).collect()

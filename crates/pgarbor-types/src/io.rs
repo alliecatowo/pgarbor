@@ -323,7 +323,43 @@ pub fn invalid_input_syntax(type_display: &str, input: &str) -> PgError {
     )
 }
 
+/// A fixed-width binary value, read the way PostgreSQL's receive functions and Bind do it: too few
+/// bytes is 08P01 `insufficient data left in message`, and bytes left over are 22P03.
+pub fn fixed<const N: usize>(buf: &[u8]) -> Result<[u8; N]> {
+    if buf.len() < N {
+        return Err(pgarbor_common::PgError::new(
+            pgarbor_common::SqlState::PROTOCOL_VIOLATION,
+            "insufficient data left in message",
+        ));
+    }
+    <[u8; N]>::try_from(buf).map_err(|_| invalid_binary(""))
+}
+
+/// The single bytes of a binary value that PostgreSQL reads one `pq_getmsgbyte` at a time: a short
+/// message is `no data left in message`.
+pub fn bytes<const N: usize>(buf: &[u8]) -> Result<[u8; N]> {
+    if buf.len() < N {
+        return Err(no_data_left());
+    }
+    fixed(buf)
+}
+
+/// 08P01 of `pq_getmsgbyte` at the end of a message.
+pub fn no_data_left() -> PgError {
+    PgError::new(pgarbor_common::SqlState::PROTOCOL_VIOLATION, "no data left in message")
+}
+
 /// Standard 22P03 error for malformed binary input (`incorrect binary data format`).
 pub fn invalid_binary(what: &str) -> PgError {
     PgError::new(pgarbor_common::SqlState::INVALID_BINARY_REPRESENTATION, format!("incorrect binary data format{what}"))
+}
+
+#[cfg(test)]
+mod binary_length_tests {
+    #[test]
+    fn short_and_long_values_differ() {
+        assert_eq!(super::fixed::<2>(&[1]).unwrap_err().message, "insufficient data left in message");
+        assert_eq!(super::fixed::<2>(&[1, 2, 3]).unwrap_err().message, "incorrect binary data format");
+        assert_eq!(super::bytes::<1>(&[]).unwrap_err().message, "no data left in message");
+    }
 }

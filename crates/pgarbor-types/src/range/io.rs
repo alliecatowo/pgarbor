@@ -317,6 +317,17 @@ pub(crate) fn multirange_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Dat
     let range_ty = TypeId::new(range_of_multirange(ctx.env, ty.oid)?, ty.typmod);
     let mut msg = Message(buf);
     let count = msg.int4()?;
+    // PostgreSQL allocates one pointer per announced range before it reads any of them.
+    let size = 8 * i64::from(count);
+    if count < 0 {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("invalid memory allocation request size 8 * {}", i64::from(count) as u64),
+        ));
+    }
+    if size > 0x3fff_ffff {
+        return Err(PgError::internal(format!("invalid memory alloc request size {size}")));
+    }
     let mut ranges = Vec::new();
     for _ in 0..count {
         if let Datum::Range(r) = range_recv(ctx, range_ty, msg.field()?)? {

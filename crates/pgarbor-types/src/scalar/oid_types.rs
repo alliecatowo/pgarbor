@@ -741,7 +741,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 fn read_be_exact<const N: usize>(buf: &[u8]) -> Result<[u8; N]> {
-    <[u8; N]>::try_from(buf).map_err(|_| invalid_binary(""))
+    crate::io::fixed(buf)
 }
 
 fn read_i32_be(buf: &[u8], pos: &mut usize) -> Option<i32> {

@@ -232,8 +232,13 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
     let mut args = Vec::with_capacity(elems.len());
     let mut multidims = false;
     for e in elems {
-        let arg = match e {
-            Expr::Array(inner) if !inner.named => {
+        let mut bare = e;
+        while let Expr::Nested(inner) = bare {
+            bare = inner;
+        }
+        let arg = match bare {
+            // A nested constructor, with or without the keyword, takes the same target.
+            Expr::Array(inner) => {
                 let inner_pos = b.pos(e);
                 multidims = true;
                 BoundArg::new(bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?, inner_pos)
@@ -349,7 +354,9 @@ pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> 
     let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
     for a in bound {
-        let expr = if a.ty().oid == oids::UNKNOWN { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
+        // A parameter stays unknown, as in PostgreSQL: only a later coercion of the row can type it.
+        let literal = a.ty().oid == oids::UNKNOWN && !matches!(a.expr.kind, ExprKind::Param(_));
+        let expr = if literal { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();

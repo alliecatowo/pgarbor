@@ -108,10 +108,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if ty.oid == oids::CHAR {
-        return match buf {
-            [b] => Ok(Datum::Char(*b)),
-            _ => Err(invalid_binary("")),
-        };
+        let [b] = crate::io::bytes::<1>(buf)?;
+        return Ok(Datum::Char(b));
     }
     let s = &*from_client(buf, ctx.config.client_encoding, ctx.env.database_text().encoding)?;
     match ty.oid {

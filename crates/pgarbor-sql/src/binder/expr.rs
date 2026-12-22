@@ -502,14 +502,18 @@ pub fn bind_cast(
             }
         }
     }
-    // `ARRAY[..]::T[]` over composite `T`: the elements take `T` directly, so `ROW(..)` can become `T`.
+    // `ARRAY[..]::T[]`: the elements take `T` directly (PG `transformTypeCast`), so `ROW(..)` can
+    // become a composite `T` and a parameter is typed `T`.
     if let Expr::Array(arr) = operand {
         if arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
-            let element = pgarbor_types::registry::element_type_of(b.env as &dyn pgarbor_types::TypeEnv, target.oid);
-            if let Some(element) = element.filter(|t| pgarbor_types::TypeEnv::composite_fields(b.env, *t).is_some()) {
-                return expr_misc::bind_array_as(b, &arr.elem, target, pgarbor_types::TypeId::of(element), pos, ec);
+            let env = b.env as &dyn pgarbor_types::TypeEnv;
+            let element = pgarbor_types::registry::element_type_of(env, target.oid)
+                .filter(|t| pgarbor_types::registry::array_type_of(env, *t) == Some(target.oid));
+            if let Some(element) = element {
+                let element = pgarbor_types::TypeId { oid: element, typmod: target.typmod };
+                return expr_misc::bind_array_as(b, &arr.elem, target, element, pos, ec);
             }
         }
     }

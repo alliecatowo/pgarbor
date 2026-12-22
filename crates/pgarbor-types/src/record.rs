@@ -289,6 +289,9 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, message)
         })?;
     }
+    if r.remaining() > 0 {
+        return Err(io::invalid_binary(""));
+    }
     Ok(Datum::Record(values))
 }
 

@@ -87,11 +87,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `uuid_recv`.
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    if buf.len() != 16 {
-        return Err(invalid_binary(""));
-    }
-    let mut u = [0u8; 16];
-    u.copy_from_slice(buf);
+    let u: [u8; 16] = crate::io::fixed(buf)?;
     Ok(Datum::Uuid(u))
 }
 
