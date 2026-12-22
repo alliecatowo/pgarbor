@@ -51,9 +51,10 @@
 //!   BETWEEN does not exist in the output (`((x >= 1) AND (x <= 3))`); LIKE is the operator form
 //!   `(b ~~ 'z%'::text)`; `NOT LIKE` `(b !~~ 'z%'::text)`; SIMILAR TO shows `similar_to_escape` form
 //!   `(b ~ similar_to_escape('x'::text))`.
-//! * **Rows/arrays/subscripts**: `ROW(1, 2)`, `ARRAY[1, 2]` (element separator `, `), `(a)[1]`,
-//!   `(a)[1:2]`, `(r).f` field select `(r).f`, whole-row `t.*`.
-//! * **Sub-links** (bind-time form): `(SELECT ...)`, `EXISTS(SELECT ...)`, `(x = ANY (SELECT ...))`,
+//! * **Rows/arrays/subscripts**: `ROW(1, 2)`, `ARRAY[1, 2]` (element separator `, `), `a[1]`,
+//!   `a[1:2]`, `(ARRAY[1, 2])[1]`, `(r).f` field select `(r).f`, whole-row `t.*`.
+//! * **Sub-links** (bind-time form): `( SELECT ...)`, `(EXISTS ( SELECT ...))`,
+//!   `(x IN ( SELECT ...))`, `(x > ANY ( SELECT ...))`,
 //!   `ARRAY(SELECT ...)`; bodies via `query::deparse_query_inline`.
 //! * **Identifiers** are quoted with `quote_identifier` (upper case/keywords/special chars).
 //! * `Param(n)` -> `$n`. Plan-time nodes (`InputRef`, `OuterRef`, `SubPlan`) are only legal with
@@ -64,13 +65,14 @@
 //! The function is total over `ExprKind`: every variant either has a rule above or returns
 //! `PgError::unimplemented("SQL-43", "deparse of <variant>")` — never a silent fallback.
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::{self, AggKind};
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
 use crate::ir::{
-    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CoercionForm, ExprKind,
+    Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CastExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
 use super::query::deparse_query_inline;
@@ -176,15 +178,136 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
 /// `showimplicit`, so an implicit conversion to another type is written out (`(0)::numeric`,
 /// `(name)::text`); elsewhere only the converted expression shows.
 fn argument(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
-    let converted = match &e.kind {
-        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
-        ExprKind::CoerceToDomain(c) if c.form == CoercionForm::Implicit => Some(&c.arg),
-        _ => None,
+    let (arg, two_step) = match &e.kind {
+        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => (&c.arg, is_two_step(c, e.ty)),
+        ExprKind::CoerceToDomain(c) if c.form == CoercionForm::Implicit => (&c.arg, false),
+        _ => return expr(ctx, e, out),
     };
-    match converted {
-        Some(arg) if arg.ty.oid != e.ty.oid => coercion(ctx, arg, e.ty, out),
-        _ => expr(ctx, e, out),
+    if arg.ty.oid == e.ty.oid {
+        return expr(ctx, e, out);
     }
+    coercion(ctx, arg, e.ty, two_step, out)
+}
+
+/// What an operand sits under, for the parenthesis rules of `PRETTY_PAREN`.
+#[derive(Clone, Copy)]
+pub(super) enum Parent {
+    /// An operator; `rank` is set for a binary arithmetic operator, `first` for its left operand.
+    Op { rank: Option<ArithRank>, first: bool },
+    Bool(BoolOp),
+    /// Any other construct that puts a keyword or `::type` next to its operand.
+    Other,
+}
+
+/// Binding strength of the binary arithmetic operators, the only ones whose nesting is written without
+/// parentheses.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ArithRank {
+    Additive,
+    Multiplicative,
+}
+
+fn arith_rank(op: &OpExpr) -> Option<ArithRank> {
+    if op.args.len() != 2 {
+        return None;
+    }
+    match op.op.name.as_str() {
+        "+" | "-" => Some(ArithRank::Additive),
+        "*" | "/" | "%" => Some(ArithRank::Multiplicative),
+        _ => None,
+    }
+}
+
+/// How a cast looks to the parenthesis rules: PG has one node per conversion, and only those that are
+/// not function calls inherit the shape of their operand.
+fn cast_is_call(c: &CastExpr, target: TypeId) -> bool {
+    matches!(c.plan.steps.first(), Some(CastStep::Func { .. })) || casts_length(c, target)
+}
+
+/// The cast ends in a length coercion function (`::varchar(3)`).
+fn casts_length(c: &CastExpr, target: TypeId) -> bool {
+    target.typmod >= 0 && (c.arg.ty.oid != target.oid || c.arg.ty.typmod != target.typmod)
+}
+
+/// `e` reads unambiguously under `parent` without parentheses (PG `isSimpleNode`).
+fn is_simple(e: &BoundExpr, parent: Parent) -> bool {
+    let under_bool = matches!(parent, Parent::Bool(_));
+    match &e.kind {
+        ExprKind::Op(op) => match parent {
+            Parent::Op { rank: Some(outer), first } => {
+                arith_rank(op).is_some_and(|inner| inner > outer || (inner == outer && first))
+            }
+            _ => under_bool,
+        },
+        ExprKind::DistinctFrom(d) if d.negated => bool_is_simple(BoolOp::Not, parent),
+        ExprKind::IsJson(j) if j.negated => bool_is_simple(BoolOp::Not, parent),
+        ExprKind::SubLink(_)
+        | ExprKind::NullTest(_)
+        | ExprKind::BooleanTest(_)
+        | ExprKind::DistinctFrom(_)
+        | ExprKind::IsJson(_) => under_bool,
+        ExprKind::Bool(b) => bool_is_simple(b.op, parent),
+        ExprKind::ScalarArrayOp(_) | ExprKind::RowCompare(_) | ExprKind::Collate(_) | ExprKind::SubPlan(_) => false,
+        ExprKind::Cast(c) => cast_is_call(c, e.ty) || is_simple(&c.arg, Parent::Other),
+        ExprKind::CoerceToDomain(c) => is_simple(&c.arg, Parent::Other),
+        _ => true,
+    }
+}
+
+fn bool_is_simple(op: BoolOp, parent: Parent) -> bool {
+    match parent {
+        Parent::Bool(BoolOp::And) => op != BoolOp::Or,
+        Parent::Bool(BoolOp::Or) => true,
+        _ => false,
+    }
+}
+
+/// An operand with the parentheses `PRETTY_PAREN` needs around it; without that flag every construct
+/// brings its own. `convert` writes an implicit conversion out (see [`argument`]).
+pub(super) fn operand(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent, convert: bool, out: &mut String) -> Result<()> {
+    let parens = ctx.opts.pretty_paren && !is_simple(e, parent);
+    if parens {
+        out.push('(');
+    }
+    if convert {
+        argument(ctx, e, out)?;
+    } else {
+        expr(ctx, e, out)?;
+    }
+    if parens {
+        out.push(')');
+    }
+    Ok(())
+}
+
+/// The parentheses an operator-like construct prints around itself, which `PRETTY_PAREN` drops.
+pub(super) fn own_paren(ctx: &DeparseCtx, paren: char, out: &mut String) {
+    if !ctx.opts.pretty_paren {
+        out.push(paren);
+    }
+}
+
+/// A sort, group or partition key that is not a plain column (PG `get_rule_sortgroupclause`): whatever
+/// does not bring its own parentheses gets them.
+pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    let parens = match &e.kind {
+        ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) | ExprKind::Const(_) => false,
+        ExprKind::Cast(c) if !ctx.opts.pretty_paren => matches!(c.plan.steps.first(), Some(CastStep::Func { .. })),
+        ExprKind::FuncCall(_)
+        | ExprKind::Aggref(_)
+        | ExprKind::WindowFunc(_)
+        | ExprKind::JsonCtor(_)
+        | ExprKind::SqlJson(_) => true,
+        _ => ctx.opts.pretty_paren,
+    };
+    if parens {
+        out.push('(');
+    }
+    expr(ctx, e, out)?;
+    if parens {
+        out.push(')');
+    }
+    Ok(())
 }
 
 fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<()> {
@@ -197,7 +320,7 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
         if i > 0 {
             out.push_str(", ");
         }
-        expr(ctx, &s.expr, out)?;
+        sort_key(ctx, &s.expr, out)?;
         if let Some(op) = &s.using_op {
             out.push_str(" USING ");
             out.push_str(&op_name(ctx, op)?);
@@ -238,7 +361,7 @@ fn collation_name(oid: Oid) -> Result<String> {
 
 /// `(expr)::type`, or `'const'::type` when the operand is a constant already of the target type
 /// (PG `get_coercion_expr`).
-fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, out: &mut String) -> Result<()> {
+fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, two_step: bool, out: &mut String) -> Result<()> {
     if let ExprKind::Const(d) = &arg.kind {
         if arg.ty.oid == target.oid && arg.ty.typmod == -1 {
             const_expr(ctx, d, arg.ty, -1, out)?;
@@ -247,12 +370,28 @@ fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, out: &mut String)
             return Ok(());
         }
     }
-    out.push('(');
-    expr(ctx, arg, out)?;
-    out.push(')');
+    own_paren(ctx, '(', out);
+    // A length coercion is a call of its own around the conversion, and each of the two parenthesizes
+    // the operand: `((a || b))::character varying(3)`.
+    let twice = ctx.opts.pretty_paren && two_step && !is_simple(arg, Parent::Other);
+    if twice {
+        out.push('(');
+    }
+    operand(ctx, arg, Parent::Other, false, out)?;
+    if twice {
+        out.push(')');
+    }
+    own_paren(ctx, ')', out);
     out.push_str("::");
     out.push_str(&type_display_name(ctx, target)?);
     Ok(())
+}
+
+/// The conversion of `c` is followed by a separate length coercion and is itself not a function call.
+fn is_two_step(c: &CastExpr, target: TypeId) -> bool {
+    casts_length(c, target)
+        && c.arg.ty.oid != target.oid
+        && !matches!(c.plan.steps.first(), Some(CastStep::Func { .. }))
 }
 
 /// Constant text (PG `get_const_expr`). `showtype` < 0: no type label at all; 0: label only when the
@@ -377,30 +516,40 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::Op(op) => op_expr(ctx, op, out),
         ExprKind::Bool(b) => bool_expr(ctx, b, out),
         ExprKind::NullTest(n) => {
-            out.push('(');
-            expr(ctx, &n.arg, out)?;
-            out.push_str(if n.is_null { " IS NULL)" } else { " IS NOT NULL)" });
+            own_paren(ctx, '(', out);
+            operand(ctx, &n.arg, Parent::Other, true, out)?;
+            out.push_str(if n.is_null { " IS NULL" } else { " IS NOT NULL" });
+            own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::BooleanTest(b) => {
-            out.push('(');
-            expr(ctx, &b.arg, out)?;
+            own_paren(ctx, '(', out);
+            operand(ctx, &b.arg, Parent::Other, false, out)?;
             out.push_str(match b.test {
-                BoolTestKind::IsTrue => " IS TRUE)",
-                BoolTestKind::IsNotTrue => " IS NOT TRUE)",
-                BoolTestKind::IsFalse => " IS FALSE)",
-                BoolTestKind::IsNotFalse => " IS NOT FALSE)",
-                BoolTestKind::IsUnknown => " IS UNKNOWN)",
-                BoolTestKind::IsNotUnknown => " IS NOT UNKNOWN)",
+                BoolTestKind::IsTrue => " IS TRUE",
+                BoolTestKind::IsNotTrue => " IS NOT TRUE",
+                BoolTestKind::IsFalse => " IS FALSE",
+                BoolTestKind::IsNotFalse => " IS NOT FALSE",
+                BoolTestKind::IsUnknown => " IS UNKNOWN",
+                BoolTestKind::IsNotUnknown => " IS NOT UNKNOWN",
             });
+            own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::DistinctFrom(d) => {
-            out.push('(');
-            expr(ctx, &d.left, out)?;
-            out.push_str(if d.negated { " IS NOT DISTINCT FROM " } else { " IS DISTINCT FROM " });
-            expr(ctx, &d.right, out)?;
-            out.push(')');
+            // PG keeps `IS NOT DISTINCT FROM` as a NOT over the distinct test and prints it that way.
+            own_paren(ctx, '(', out);
+            if d.negated {
+                out.push_str("NOT ");
+                own_paren(ctx, '(', out);
+            }
+            operand(ctx, &d.left, Parent::Other, true, out)?;
+            out.push_str(" IS DISTINCT FROM ");
+            operand(ctx, &d.right, Parent::Other, true, out)?;
+            if d.negated {
+                own_paren(ctx, ')', out);
+            }
+            own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::Case(c) => case_expr(ctx, e, c, out),
@@ -426,19 +575,21 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Cast(c) => match c.form {
-            CoercionForm::Implicit => expr(ctx, &c.arg, out),
-            CoercionForm::Explicit | CoercionForm::ExplicitCall => coercion(ctx, &c.arg, e.ty, out),
+            CoercionForm::Implicit => operand(ctx, &c.arg, Parent::Other, false, out),
+            CoercionForm::Explicit | CoercionForm::ExplicitCall => {
+                coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out)
+            }
         },
         ExprKind::CoerceToDomain(c) => match c.form {
-            CoercionForm::Implicit => expr(ctx, &c.arg, out),
-            CoercionForm::Explicit | CoercionForm::ExplicitCall => coercion(ctx, &c.arg, e.ty, out),
+            CoercionForm::Implicit => operand(ctx, &c.arg, Parent::Other, false, out),
+            CoercionForm::Explicit | CoercionForm::ExplicitCall => coercion(ctx, &c.arg, e.ty, false, out),
         },
         ExprKind::Collate(c) => {
-            out.push('(');
-            expr(ctx, &c.arg, out)?;
+            own_paren(ctx, '(', out);
+            operand(ctx, &c.arg, Parent::Other, true, out)?;
             out.push_str(" COLLATE ");
             out.push_str(&collation_name(c.collation)?);
-            out.push(')');
+            own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::Array(a) => {
@@ -471,9 +622,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Subscript(s) => {
-            out.push('(');
+            let need_parens =
+                !matches!(s.array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
+            if need_parens {
+                out.push('(');
+            }
             expr(ctx, &s.array, out)?;
-            out.push(')');
+            if need_parens {
+                out.push(')');
+            }
             for item in &s.subscripts {
                 out.push('[');
                 if s.is_slice {
@@ -498,13 +655,14 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::SubscriptAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing element assignment")),
         ExprKind::FieldAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing field assignment")),
         ExprKind::ScalarArrayOp(s) => {
-            out.push('(');
-            expr(ctx, &s.left, out)?;
+            own_paren(ctx, '(', out);
+            operand(ctx, &s.left, Parent::Other, true, out)?;
             out.push(' ');
             out.push_str(&op_name(ctx, &s.op)?);
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
-            expr(ctx, &s.right, out)?;
-            out.push_str("))");
+            operand(ctx, &s.right, Parent::Other, true, out)?;
+            out.push(')');
+            own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::RowCompare(r) => {
@@ -562,7 +720,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
 
 fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -> Result<()> {
     if f.is_cast_call && f.args.len() == 1 {
-        return coercion(ctx, &f.args[0], ty, out);
+        return coercion(ctx, &f.args[0], ty, false, out);
     }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
     if f.sql_extract && f.args.len() == 2 {
@@ -599,23 +757,24 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
 
 fn op_expr(ctx: &DeparseCtx, op: &OpExpr, out: &mut String) -> Result<()> {
     let name = op_name(ctx, &op.op)?;
-    out.push('(');
+    let rank = arith_rank(op);
+    own_paren(ctx, '(', out);
     match op.args.as_slice() {
         [l, r] => {
-            argument(ctx, l, out)?;
+            operand(ctx, l, Parent::Op { rank, first: true }, true, out)?;
             out.push(' ');
             out.push_str(&name);
             out.push(' ');
-            argument(ctx, r, out)?;
+            operand(ctx, r, Parent::Op { rank, first: false }, true, out)?;
         }
         [a] => {
             out.push_str(&name);
             out.push(' ');
-            argument(ctx, a, out)?;
+            operand(ctx, a, Parent::Op { rank, first: true }, true, out)?;
         }
         _ => return Err(PgError::internal("operator expression needs one or two operands")),
     }
-    out.push(')');
+    own_paren(ctx, ')', out);
     Ok(())
 }
 
@@ -626,22 +785,23 @@ fn bool_expr(ctx: &DeparseCtx, b: &BoolExpr, out: &mut String) -> Result<()> {
                 return Err(PgError::internal("boolean expression without operands"));
             }
             let sep = if b.op == BoolOp::And { " AND " } else { " OR " };
-            out.push('(');
+            own_paren(ctx, '(', out);
             for (i, a) in b.args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(sep);
                 }
-                expr(ctx, a, out)?;
+                operand(ctx, a, Parent::Bool(b.op), false, out)?;
             }
-            out.push(')');
+            own_paren(ctx, ')', out);
         }
         BoolOp::Not => {
             if b.args.len() != 1 {
                 return Err(PgError::internal("NOT needs exactly one operand"));
             }
-            out.push_str("(NOT ");
-            expr(ctx, &b.args[0], out)?;
-            out.push(')');
+            own_paren(ctx, '(', out);
+            out.push_str("NOT ");
+            operand(ctx, &b.args[0], Parent::Bool(BoolOp::Not), false, out)?;
+            own_paren(ctx, ')', out);
         }
     }
     Ok(())
@@ -684,9 +844,9 @@ fn push_query(ctx: &DeparseCtx, q: &BoundQuery, out: &mut String) -> Result<()> 
 fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
     match s.kind {
         SubLinkKind::Exists => {
-            out.push_str("EXISTS(");
+            out.push_str("(EXISTS (");
             push_query(ctx, &s.subquery, out)?;
-            out.push(')');
+            out.push_str("))");
         }
         SubLinkKind::Scalar => {
             out.push('(');
@@ -702,10 +862,16 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
             out.push('(');
-            expr(ctx, test, out)?;
-            out.push(' ');
-            out.push_str(&op_name(ctx, op)?);
-            out.push_str(if s.kind == SubLinkKind::Any { " ANY (" } else { " ALL (" });
+            argument(ctx, test, out)?;
+            let name = op_name(ctx, op)?;
+            match (s.kind == SubLinkKind::Any, &*name) {
+                (true, "=") => out.push_str(" IN ("),
+                (any, name) => {
+                    out.push(' ');
+                    out.push_str(name);
+                    out.push_str(if any { " ANY (" } else { " ALL (" });
+                }
+            }
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }

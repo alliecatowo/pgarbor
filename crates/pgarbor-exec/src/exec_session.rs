@@ -21,6 +21,7 @@ use pgarbor_catalog::session::{
     ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::sequence::SequenceState;
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -170,6 +171,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
             transform_null_equals: false,
         };
         pgarbor_sql::binder::view_dml::view_updatable_events(&ctx, view, include_triggers, column)
+    }
+    fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+        pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()
