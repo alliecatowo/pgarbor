@@ -58,6 +58,8 @@ pub struct Session {
     pub(crate) record_shapes: std::sync::Arc<pgarbor_types::anon_record::RecordShapes>,
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
+    /// Set while DECLARE runs its query, which leaves the row positions here.
+    pub(crate) cursor_positions: Option<Vec<Vec<pgarbor_exec::runtime::RowPosition>>>,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
     pub(crate) rng: Cell<u128>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
@@ -192,6 +194,7 @@ impl Session {
         }
         self.closed = true;
         self.portals.clear();
+        pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         if let Some(t) = self.txn.take() {
             let _ = t.rollback();
         }

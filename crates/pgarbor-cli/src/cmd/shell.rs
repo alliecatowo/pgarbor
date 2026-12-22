@@ -9,9 +9,11 @@ use pgarbor::{Session, SessionOptions, TxnStatus};
 use pgarbor_common::PgError;
 
 use crate::cli::ShellArgs;
+use crate::line_edit;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::{open, paths, render, sql_script};
+use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
@@ -61,6 +63,8 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
                 status
             }
         })
+    } else if interactive && line_edit::terminal_supports_editing() {
+        edit_loop(ctx, session, &args.database, branch)
     } else if interactive {
         interactive_loop(ctx, session, &args.database, branch)
     } else {
@@ -156,6 +160,78 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
         };
         if process_items(ctx, session, &mut settings, branch, items)? { return Ok(Exit::OK); }
     }
+}
+
+/// Interactive input through the line editor (terminals only): same splitting and execution as
+/// [`interactive_loop`], plus history, highlighting and completion.
+fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str) -> CliResult<Exit> {
+    let mut editor = line_edit::editor()?;
+    let history = line_edit::history_path();
+    if let Some(path) = &history {
+        // A missing history file is the normal first run.
+        let _ = editor.load_history(path);
+    }
+    let mut splitter = ScriptSplitter::new();
+    let mut settings = ShellSettings::default();
+    let mut names = line_edit::Names::default();
+    // Lines of the statement being typed, stored as one history entry like psql.
+    let mut entry = String::new();
+    let result = loop {
+        // Only look at the catalog outside a transaction block: a query inside one would take
+        // the transaction's snapshot before the user's first statement.
+        if session.txn_status() == TxnStatus::Idle && splitter.state() == SplitState::Empty {
+            names.refresh(session);
+        }
+        if let Some(helper) = editor.helper_mut() {
+            helper.update(names.clone(), splitter.state());
+        }
+        let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
+        let prompt = prompt(splitter.state(), database, branch, session.txn_status(), superuser);
+        let mut line: String = match editor.readline(prompt.as_str()) {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted) => {
+                splitter = ScriptSplitter::new();
+                entry.clear();
+                continue;
+            }
+            Err(ReadlineError::Eof) => {
+                // Leave the prompt line, as the plain loop does.
+                writeln!(ctx.err).map_err(CliError::from)?;
+                break match splitter.finish() {
+                Ok(items) => process_items(ctx, session, &mut settings, branch, items).map(|_| Exit::OK),
+                    Err(e) => { e.render(ctx); Ok(e.exit) }
+                };
+            }
+            Err(e) => break Err(CliError::usage(format!("could not read from terminal: {e}"))),
+        };
+        if !entry.is_empty() {
+            entry.push('\n');
+        }
+        entry.push_str(&line);
+        line.push('\n');
+        let items = match splitter.push_line(&line) {
+            Ok(items) => items,
+            Err(e) => { e.render(ctx); break Ok(e.exit); }
+        };
+        if splitter.state() == SplitState::Empty {
+            if !entry.trim().is_empty() {
+                // Losing a history entry must not stop the session.
+                let _ = editor.add_history_entry(entry.as_str());
+            }
+            entry.clear();
+        }
+        match process_items(ctx, session, &mut settings, branch, items) {
+            Ok(true) => break Ok(Exit::OK),
+            Ok(false) => (),
+            Err(e) => break Err(e),
+        }
+    };
+    if let Some(path) = &history {
+        if let Err(e) = editor.save_history(path) {
+            writeln!(ctx.err, "could not save history to file \"{}\": {e}", path.display()).map_err(CliError::from)?;
+        }
+    }
+    result
 }
 
 fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {

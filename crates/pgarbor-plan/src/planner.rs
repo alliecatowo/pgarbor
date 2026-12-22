@@ -170,7 +170,8 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n.est = est;
         n
     } else {
-        let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
+        let mut est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
+        est.total_cost += cost::projection_cost(&exprs, child_est.rows);
         let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), outs);
         n.est = est;
         n
@@ -411,7 +412,8 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         .map(|(i, c)| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, c.ty))
         .collect();
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
-    let est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
+    let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
+    est.total_cost += cost::projection_cost(&child_exprs, child_est.rows);
     let kind = NodeKind::Project(Box::new(ProjectNode { input: child, exprs: child_exprs }));
     let mut node = st.new_node(kind, lp.out.clone());
     // The projection's expressions are the child's (its own level's) terms.

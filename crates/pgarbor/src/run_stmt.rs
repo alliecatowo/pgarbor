@@ -397,13 +397,21 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
+        let for_cursor = self.cursor_positions.is_some();
+        let mut positions = Vec::new();
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
+            cx.stmt.for_cursor = for_cursor;
             cx.se.notices.borrow_mut().append(&mut earlier);
-            match channel.as_deref_mut() {
+            let result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
-            }
+            };
+            positions = std::mem::take(&mut cx.stmt.positions);
+            result
         });
+        if for_cursor {
+            self.cursor_positions = Some(positions);
+        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         notices.append(&mut earlier);
