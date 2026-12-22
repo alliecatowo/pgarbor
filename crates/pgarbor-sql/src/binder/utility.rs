@@ -299,6 +299,19 @@ pub fn coerce_execute_args(
     args: Vec<BoundExpr>,
     param_types: &[TypeId],
 ) -> Result<Vec<BoundExpr>> {
+    coerce_execute_args_at(ctx, src, name, args, param_types, &[])
+}
+
+/// [`coerce_execute_args`] with the source position of each argument (`positions[i]`, when known): a
+/// coercion error such as 22P02 for `EXECUTE q('abc')` points at the argument's text, as PG does.
+pub fn coerce_execute_args_at(
+    ctx: &BindContext,
+    src: &crate::source::SourceMap,
+    name: &str,
+    args: Vec<BoundExpr>,
+    param_types: &[TypeId],
+    positions: &[Option<u32>],
+) -> Result<Vec<BoundExpr>> {
     if args.len() != param_types.len() {
         return Err(PgError::new(
             SqlState::SYNTAX_ERROR,
@@ -311,7 +324,14 @@ pub fn coerce_execute_args(
     for (i, (arg, target)) in args.into_iter().zip(param_types.iter().copied()).enumerate() {
         let given = arg.ty;
         let bound_arg = BoundArg::new(arg, None);
-        match coerce::try_coerce(&mut b, &bound_arg, target, CastContext::Assignment, CoercionForm::Implicit)? {
+        let coerced = coerce::try_coerce(&mut b, &bound_arg, target, CastContext::Assignment, CoercionForm::Implicit)
+            .map_err(|mut err| {
+                if err.position.is_none() {
+                    err.position = positions.get(i).copied().flatten();
+                }
+                err
+            })?;
+        match coerced {
             Some(coerced) => out.push(coerced),
             None => {
                 let msg = format!(

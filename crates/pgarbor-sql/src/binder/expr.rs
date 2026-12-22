@@ -76,7 +76,17 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     match e {
         Expr::Identifier(id) => {
             let p = b.pos_span(id.span);
-            bind_column_ref(b, std::slice::from_ref(id), p, ec)
+            // gram.y: unquoted CURRENT_ROLE and CURRENT_SCHEMA are reserved words that parse as
+            // SQLValueFunctions with no parentheses (sqlparser leaves them as column names).
+            let sql_value = match id.quote_style {
+                None if id.value.eq_ignore_ascii_case("current_role") => Some(crate::ir::SqlValueOp::CurrentRole),
+                None if id.value.eq_ignore_ascii_case("current_schema") => Some(crate::ir::SqlValueOp::CurrentSchema),
+                _ => None,
+            };
+            match sql_value {
+                Some(op) => expr_func::bind_sql_value_function(b, op, None, p),
+                None => bind_column_ref(b, std::slice::from_ref(id), p, ec),
+            }
         }
         Expr::CompoundIdentifier(parts) => {
             let p = parts.first().and_then(|id| b.pos_span(id.span));
