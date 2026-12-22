@@ -283,7 +283,7 @@ fn lock_for_refresh(cx: &mut ExecContext, view: Oid, with_data: bool, concurrent
 
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
     lock_for_refresh(cx, view, with_data, concurrently)?;
-    ddl_command(cx, "REFRESH MATERIALIZED VIEW", |ddl| {
+    let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
             // then the unique-index requirement (inside `check_refresh_concurrently`).
@@ -300,7 +300,16 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
             ddl.check_refresh_concurrently(view)?;
         }
         ddl.refresh_matview(view, with_data)
-    })
+    })?;
+    for follow_up in &outcome.follow_ups {
+        match follow_up {
+            pgarbor_catalog::FollowUp::PopulateMatView { relation } if concurrently => {
+                crate::ctas::populate_matview_concurrently(cx, *relation)?;
+            }
+            other => run_followups(cx, std::slice::from_ref(other), None, &[])?,
+        }
+    }
+    Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }
 
 #[cfg(test)]
@@ -336,7 +345,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         let d = BoundCreateDatabase {
@@ -361,7 +370,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         match exec_create_schema(&mut cx, "s1", 10, false, &[]) {
@@ -375,7 +384,7 @@ mod tests {
         let (mut txn, env) = setup();
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // Oid 2200 is the `public` schema of a bootstrapped catalog; 10 is the bootstrap superuser.

@@ -67,6 +67,8 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_current_xact_id_if_assigned",
     "txid_status",
     "pg_xact_status",
+    "txid_current_snapshot",
+    "pg_current_snapshot",
     "pg_last_committed_xact",
     "pg_notify",
     "pg_listening_channels",
@@ -418,6 +420,11 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                 Ok(Datum::Null)
             }
         }
+        "txid_current_snapshot" | "pg_current_snapshot" => {
+            let (xmin, xmax, running) = ex.txn().xid_snapshot();
+            let running: Vec<String> = running.iter().map(u64::to_string).collect();
+            Ok(Datum::text(format!("{xmin}:{xmax}:{}", running.join(","))))
+        }
         "txid_status" | "pg_xact_status" => {
             // The argument is an xid8 (PG reads the int8 as unsigned): 0 is invalid -> NULL.
             let id = int_arg(args, 0)? as u64;
@@ -574,7 +581,7 @@ mod tests {
     fn run_ex<T>(txn: &mut MemTxn, env: CatalogEnv, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
         let guc = NoGuc;
         let services = NoServices;
-        let rng = Cell::new(1u64);
+        let rng = Cell::new(1u128);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(txn, se);
         let mut rt = Runtime::default();

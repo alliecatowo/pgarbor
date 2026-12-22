@@ -647,9 +647,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
         ExtStmt::AlterExtensionMember { name, add, object } => {
-            let object = match ext_obj_ref(b, object)? {
+            // PG resolves the member with `get_object_address`, which has no parse state: its lookup
+            // errors carry no position.
+            let object = match ext_obj_ref(b, object).map_err(unpositioned)? {
                 Some(o) => o,
-                None => match extension_member_object(b, object)? {
+                None => match extension_member_object(b, object).map_err(unpositioned)? {
                     Some(addr) => ExtObjRef::Address(addr),
                     None => return Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
                 },
@@ -699,4 +701,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }
         }
     }
+}
+
+fn unpositioned(mut e: PgError) -> PgError {
+    e.position = None;
+    e
 }

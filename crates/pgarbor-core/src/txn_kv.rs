@@ -21,10 +21,9 @@
 use crate::error;
 use crate::locks::mode::LockMode;
 use crate::overlay::ReadView;
-use crate::txn::Txn;
+use crate::txn::{Txn, TxnSnapshot};
 use crate::types::{LockOutcome, WaitPolicy};
 use pgarbor_common::{KvIter, KvRead, KvWrite, Result, SpaceId};
-use pgarbor_storage::TreeSnapshot;
 use std::ops::Bound;
 
 // CONTRACT
@@ -37,11 +36,11 @@ pub struct TxnKv<'t> {
     pub(crate) no_key_update: bool,
 }
 
-/// What one statement could read at one instant: its snapshot's tree plus the transaction's own
+/// What one statement could read at one instant: its snapshot plus the transaction's own
 /// writes so far. It stays readable after later statements take newer snapshots.
 #[derive(Clone, Debug)]
 pub struct FrozenView {
-    tree: TreeSnapshot,
+    base: TxnSnapshot,
     own: ReadView,
 }
 
@@ -95,8 +94,8 @@ impl<'t> TxnKv<'t> {
 
     /// Keep what can be read now readable for the rest of the transaction.
     pub fn freeze(&mut self) -> Result<FrozenView> {
-        let tree = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.tree.clone();
-        Ok(FrozenView { tree, own: self.txn.overlay.open_view() })
+        let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
+        Ok(FrozenView { base, own: self.txn.overlay.open_view() })
     }
 
     /// The pairs of `scan` as they were when `at` was taken.
@@ -107,7 +106,7 @@ impl<'t> TxnKv<'t> {
         upper: Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         ssi_read(&*self.txn, lower, upper)?;
-        let base = at.tree.scan(lower, upper)?;
+        let base = at.base.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 

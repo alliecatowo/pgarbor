@@ -12,7 +12,7 @@ use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{AccessExpr, Expr, Ident, ObjectName, ObjectNamePart, Subscript};
 
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr_misc::bind_subscripts;
+use super::expr_misc::{bind_jsonb_assign_subscripts, bind_subscripts};
 use super::coerce;
 use super::values::{Indirect, IndirectKind};
 use crate::diag;
@@ -225,9 +225,6 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
     if fixed_length && !update {
         return Err(PgError::unimplemented("SQL-28", "subscript assignment into a fixed-length geometric column in INSERT"));
     }
-    if update && base == oids::JSONB {
-        return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in UPDATE"));
-    }
     if !fixed_length && base != oids::JSONB && registry::element_type_of(b.env, base).is_none() {
         let msg = format!("cannot subscript type {} because it does not support subscripting", b.type_name(TypeId::of(base)));
         return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
@@ -235,6 +232,11 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
     if fixed_length && run.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. }))) {
         let msg = "updates on slices of fixed-length arrays not implemented";
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+    }
+    if update && base == oids::JSONB {
+        // Each subscript is one key or index of the path; the assigned value is jsonb.
+        let items = bind_jsonb_assign_subscripts(b, run, ExprCtx::update_set())?;
+        return Ok(Step::Subscript { items, is_slice: false, ty: TypeId::of(oids::JSONB) });
     }
     let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
     let bound = bind_subscripts(b, arg, run, ExprCtx::update_set())?;

@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn call_consumes_nonatomic_mode_even_when_lookup_fails() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn maintenance_tags_without_work() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn reindex_empty_catalog_is_tagged() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;
@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn reindex_unknown_oid_is_error() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn lock_unknown_oid_is_error() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn lock_catalog_table_is_tagged() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn do_runs_plpgsql() {
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let g = NoGuc;
         let s = NoServices;

@@ -672,6 +672,7 @@ fn suff_search(rest: &[u8], prefix: bool) -> Option<(u8, usize)> {
 fn parse_format(
     fmt: &str,
     dch: bool,
+    std: bool,
     prep: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Node>> {
     let b = fmt.as_bytes();
@@ -736,6 +737,11 @@ fn parse_format(
                     i += 1;
                 }
                 let chlen = mblen(b, i);
+                // Standard mode takes only these unquoted separators.
+                if std && !b"-./,':; ".contains(&b[i]) {
+                    let msg = format!("invalid datetime format separator: \"{}\"", lossy(&b[i..i + chlen]));
+                    return Err(PgError::new(SqlState::INVALID_DATETIME_FORMAT, msg));
+                }
                 let kind = if dch && is_separator_char(b[i]) {
                     LitKind::Separator
                 } else if c_isspace(b[i]) {
@@ -755,7 +761,7 @@ fn parse_format(
 }
 
 fn parse_dch_format(fmt: &str) -> Result<Vec<Node>> {
-    parse_format(fmt, true, &mut |_| Ok(()))
+    parse_format(fmt, true, false, &mut |_| Ok(()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1522,10 +1528,12 @@ fn scan_y_yyy(b: &[u8]) -> Option<(i64, i64, usize)> {
     Some((m, y, end))
 }
 
-fn dch_from_char(nodes: &[Node], input: &[u8]) -> Result<FromChar> {
+/// `std` is the SQL standard's strict matching: exact separators and literals, the whole format
+/// used and nothing left over.
+fn dch_from_char(nodes: &[Node], input: &[u8], std: bool) -> Result<FromChar> {
     let mut out = FromChar::default();
     let mut s = 0usize;
-    let mut fx_mode = false;
+    let mut fx_mode = std;
     let mut extra_skip: i32 = 0;
     let mut ni = 0usize;
     while ni < nodes.len() && bytes_at(input, s) != 0 {
@@ -1539,6 +1547,19 @@ fn dch_from_char(nodes: &[Node], input: &[u8]) -> Result<FromChar> {
             }
         }
         let (ki, sfx) = match n {
+            Node::Lit { kind, text } if std => {
+                if !input[s..].starts_with(text.as_bytes()) {
+                    let what = match kind {
+                        LitKind::Char => "character",
+                        _ => "separator",
+                    };
+                    let msg = format!("unmatched format {what} \"{text}\"");
+                    return Err(PgError::new(SqlState::INVALID_DATETIME_FORMAT, msg));
+                }
+                s += text.len();
+                ni += 1;
+                continue;
+            }
             Node::Lit {
                 kind: LitKind::Space | LitKind::Separator,
                 ..
@@ -1852,6 +1873,18 @@ fn dch_from_char(nodes: &[Node], input: &[u8]) -> Result<FromChar> {
         }
         ni += 1;
     }
+    if std {
+        let invalid = |msg: &str| PgError::new(SqlState::INVALID_DATETIME_FORMAT, msg);
+        if ni < nodes.len() {
+            return Err(invalid("input string is too short for datetime format"));
+        }
+        while c_isspace(bytes_at(input, s)) {
+            s += 1;
+        }
+        if bytes_at(input, s) != 0 {
+            return Err(invalid("trailing characters remain in input string after datetime format"));
+        }
+    }
     Ok(out)
 }
 
@@ -1892,6 +1925,57 @@ fn isoweekdate2date(isoweek: i32, wday: i32, year: i32) -> Result<(i32, i32, i32
 
 /// Port of `do_to_timestamp` (non-standard mode).
 fn do_to_timestamp(date_str: &str, fmt: &str) -> Result<ParsedDateTime> {
+    let nodes = if fmt.is_empty() { Vec::new() } else { parse_dch_format(fmt)? };
+    timestamp_from_nodes(date_str, &nodes, false)
+}
+
+/// A value read with a format template in standard mode (PG `parse_datetime`): the format's fields
+/// decide which of date, time and time zone it has.
+pub(crate) struct Templated {
+    pub dated: bool,
+    pub timed: bool,
+    pub zoned: bool,
+    pub date: (i32, i32, i32),
+    pub time: (i32, i32, i32, i32),
+    /// Seconds west of UTC, when the input carried a zone.
+    pub west: i32,
+    pub precision: i32,
+}
+
+pub(crate) fn parse_templated(input: &str, fmt: &str) -> Result<Templated> {
+    let nodes = parse_format(fmt, true, true, &mut |_| Ok(()))?;
+    let (mut dated, mut timed, mut zoned) = (false, false, false);
+    for node in &nodes {
+        let Node::Action { key, .. } = node else { continue };
+        match DCH_KEYWORDS[*key].id {
+            Dch::FX | Dch::Q => {}
+            Dch::A_M | Dch::P_M | Dch::a_m | Dch::p_m | Dch::AM | Dch::PM | Dch::am | Dch::pm => timed = true,
+            Dch::HH | Dch::HH12 | Dch::HH24 | Dch::MI | Dch::SS | Dch::SSSS | Dch::MS | Dch::US => timed = true,
+            Dch::FF1 | Dch::FF2 | Dch::FF3 | Dch::FF4 | Dch::FF5 | Dch::FF6 => timed = true,
+            Dch::TZ | Dch::OF | Dch::TZH | Dch::TZM => zoned = true,
+            _ => dated = true,
+        }
+    }
+    let p = timestamp_from_nodes(input, &nodes, true)?;
+    let invalid = |msg: &str| PgError::new(SqlState::INVALID_DATETIME_FORMAT, msg);
+    if !dated && !timed {
+        return Err(invalid("datetime format is not dated and not timed"));
+    }
+    if zoned && !timed {
+        return Err(invalid("datetime format is zoned but not timed"));
+    }
+    Ok(Templated {
+        dated,
+        timed,
+        zoned,
+        date: (p.year, p.mon, p.mday),
+        time: (p.hour, p.min, p.sec, p.fsec as i32),
+        west: p.tz_west,
+        precision: p.fprec,
+    })
+}
+
+fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<ParsedDateTime> {
     let mut tm_year = 0i32;
     let mut tm_mon = 1i32;
     let mut tm_mday = 1i32;
@@ -1902,9 +1986,8 @@ fn do_to_timestamp(date_str: &str, fmt: &str) -> Result<ParsedDateTime> {
     let mut fmask: u32 = 0;
     let mut tmfc = FromChar::default();
 
-    if !fmt.is_empty() {
-        let nodes = parse_dch_format(fmt)?;
-        tmfc = dch_from_char(&nodes, date_str.as_bytes())?;
+    if !nodes.is_empty() {
+        tmfc = dch_from_char(nodes, date_str.as_bytes(), std)?;
     }
 
     if tmfc.ssss != 0 {
@@ -2418,7 +2501,7 @@ fn numdesc_prepare(num: &mut NumDesc, id: NumId) -> Result<()> {
 
 fn parse_num_format(fmt: &str) -> Result<(Vec<Node>, NumDesc)> {
     let mut num = NumDesc::default();
-    let nodes = parse_format(fmt, false, &mut |k| {
+    let nodes = parse_format(fmt, false, false, &mut |k| {
         numdesc_prepare(&mut num, NUM_KEYWORDS[k].id)
     })?;
     Ok((nodes, num))

@@ -113,6 +113,12 @@ pub static HIDDEN_DEFS: &[GucDef] = &[
     // and savepoint stack, so unwinding restores identities, not names that may have been reused.
     hidden("session_authorization_oid", GucContext::Internal, GucType::String, "0", "Session user OID.", false),
     hidden("role_oid", GucContext::Internal, GucType::String, "0", "Current role OID.", false),
+    // Write-only (PG `seed`): an assignment reseeds `random()` and SHOW never reveals it.
+    GucDef {
+        min_val: "-1",
+        max_val: "1",
+        ..hidden("seed", GucContext::User, GucType::Real, "unavailable", "Sets the seed for random-number generation.", false)
+    },
 ];
 
 fn index() -> &'static HashMap<String, &'static GucDef> {

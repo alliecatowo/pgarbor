@@ -770,36 +770,62 @@ fn bind_jsonb_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec
         let AccessExpr::Subscript(sub) = access else {
             return Err(PgError::internal("bind_subscripts: non-subscript access in a subscript run"));
         };
-        let index = match sub {
-            Subscript::Index { index } => index,
-            Subscript::Slice { .. } => {
-                return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "jsonb subscript does not support slices"));
-            }
-        };
-        let key = bind_arg(b, index, ec)?;
-        let key_pos = key.pos;
-        let key_oid = registry::base_type(b.env, key.ty().oid);
-        let as_int = if key_oid == oids::UNKNOWN {
-            None
-        } else {
-            coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
-        };
-        let key_expr = match as_int {
-            Some(expr) => expr,
-            None => match coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)? {
-                Some(expr) => expr,
-                None => {
-                    let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
-                    let err = PgError::new(SqlState::DATATYPE_MISMATCH, msg)
-                        .with_hint("jsonb subscript must be coercible to either integer or text.");
-                    return Err(diag::with_position(err, key_pos));
-                }
-            },
-        };
+        let (key_expr, key_pos) = bind_jsonb_key(b, sub, ec)?;
         let expr = make_op(b, "->", Some(acc), BoundArg::new(key_expr, key_pos), key_pos)?;
         acc = BoundArg::new(expr, key_pos);
     }
     Ok(acc)
+}
+
+/// One jsonb subscript as an integer or text expression, with its position.
+fn bind_jsonb_key(b: &mut Binder, sub: &Subscript, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
+    let index = match sub {
+        Subscript::Index { index } => index,
+        Subscript::Slice { lower_bound, upper_bound, .. } => {
+            let err = PgError::new(SqlState::DATATYPE_MISMATCH, "jsonb subscript does not support slices");
+            return Err(match upper_bound.as_ref().or(lower_bound.as_ref()) {
+                Some(bound) => diag::with_position(err, bind_arg(b, bound, ec)?.pos),
+                None => err,
+            });
+        }
+    };
+    let key = bind_arg(b, index, ec)?;
+    let key_pos = key.pos;
+    let key_oid = registry::base_type(b.env, key.ty().oid);
+    let as_int = if key_oid == oids::UNKNOWN {
+        None
+    } else {
+        coerce::try_coerce(b, &key, TypeId::INT4, CastContext::Implicit, CoercionForm::Implicit)?
+    };
+    if let Some(expr) = as_int {
+        return Ok((expr, key_pos));
+    }
+    match coerce::try_coerce(b, &key, TypeId::TEXT, CastContext::Implicit, CoercionForm::Implicit)? {
+        Some(expr) => Ok((expr, key_pos)),
+        None => {
+            let msg = format!("subscript type {} is not supported", b.type_name(key.ty()));
+            let err = PgError::new(SqlState::DATATYPE_MISMATCH, msg)
+                .with_hint("jsonb subscript must be coercible to either integer or text.");
+            Err(diag::with_position(err, key_pos))
+        }
+    }
+}
+
+/// The subscripts of an assignment into jsonb.
+pub(super) fn bind_jsonb_assign_subscripts(
+    b: &mut Binder,
+    chain: &[AccessExpr],
+    ec: ExprCtx,
+) -> Result<Vec<SubscriptItem>> {
+    let mut items = Vec::with_capacity(chain.len());
+    for access in chain {
+        let AccessExpr::Subscript(sub) = access else {
+            return Err(PgError::internal("jsonb assignment: non-subscript access"));
+        };
+        let (key, _) = bind_jsonb_key(b, sub, ec)?;
+        items.push(SubscriptItem { lower: Some(key), upper: None });
+    }
+    Ok(items)
 }
 
 /// A run of consecutive `[..]` accesses applied to `cur` (PG groups them into one SubscriptingRef).

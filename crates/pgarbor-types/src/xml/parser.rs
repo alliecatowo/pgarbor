@@ -71,6 +71,10 @@ impl Node {
 /// A parsed document or content fragment. Node 0 is the root.
 #[derive(Debug, Clone)]
 pub struct Doc {
+    /// libxml2 warnings PostgreSQL passes on: the XML version of a parsed document.
+    pub version_warning: Option<String>,
+    /// Relative default namespace URIs (reported by XPath).
+    pub namespace_warnings: Vec<String>,
     pub nodes: Vec<Node>,
     /// The internal DTD subset declares something that changes the parsed tree (default attributes).
     pub has_attribute_defaults: bool,
@@ -136,6 +140,15 @@ pub fn is_name_start(c: char) -> bool {
 /// `NameChar` without the colon.
 pub fn is_name_char(c: char) -> bool {
     is_name_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+}
+
+/// A URI reference without a scheme.
+fn is_relative_uri(uri: &str) -> bool {
+    let scheme = uri.split_once(':').is_some_and(|(s, _)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    !uri.is_empty() && !scheme && !uri.contains(char::is_whitespace)
 }
 
 /// `line N: message` followed by the source line and a caret, as libxml2 prints it.
@@ -570,6 +583,12 @@ impl<'a> Parser<'a> {
                             };
                             match declaration {
                                 Some(p) => {
+                                    if p.is_none() && is_relative_uri(&value) {
+                                        let message = format!("xmlns: URI {value} is not absolute");
+                                        let line = 1 + self.s.get(..self.pos).map_or(0, |s| s.matches('\n').count());
+                                        let warning = format_error(self.s, self.pos, line, &message);
+                                        self.doc.namespace_warnings.push(warning);
+                                    }
                                     if ns_decls.iter().any(|(q, _)| *q == p) {
                                         redefined.push(shown);
                                     } else {
@@ -761,7 +780,12 @@ impl<'a> Parser<'a> {
         self.pos += 5;
         self.skip_blanks();
         match self.pseudo_attribute("version") {
-            Some(v) if v == "1.0" || v.starts_with("1.") => {}
+            Some(v) if v == "1.0" => {}
+            Some(v) if v.starts_with("1.") => {
+                let message = format!("Unsupported version '{v}'");
+                let line = 1 + self.s.get(..self.pos).map_or(0, |s| s.matches('\n').count());
+                self.doc.version_warning = Some(format_error(self.s, self.pos, line, &message));
+            }
             Some(v) => {
                 self.error(format!("Unsupported version '{v}'"));
             }
@@ -1004,7 +1028,7 @@ pub fn parse(text: &str, opts: Options) -> Result<Doc, String> {
         pos: 0,
         opts,
         errors: Vec::new(),
-        doc: Doc { nodes: vec![Node::new(Kind::Root, None)], has_attribute_defaults: false, has_internal_subset: false },
+        doc: Doc { version_warning: None, namespace_warnings: Vec::new(), nodes: vec![Node::new(Kind::Root, None)], has_attribute_defaults: false, has_internal_subset: false },
         stack: Vec::new(),
         entities: Vec::new(),
         halted: false,

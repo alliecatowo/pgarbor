@@ -153,7 +153,10 @@ pub(crate) fn eval_xml(ex: &mut Executor, e: &XmlExpr, ty: TypeId, row: &[Datum]
         XmlOp::Parse { document, preserve_whitespace } => match args.pop() {
             None | Some(Datum::Null) => Ok(Datum::Null),
             Some(value) => {
-                xml::parse_value(text(&value)?, *document, !*preserve_whitespace)?;
+                let parsed = xml::parse_value(text(&value)?, *document, !*preserve_whitespace)?;
+                if let Some(message) = parsed.doc.version_warning {
+                    ex.cx.se.notice(xml::warning(message));
+                }
                 Ok(value)
             }
         },

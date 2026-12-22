@@ -29,19 +29,18 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-/// Top-level parser.
+// Top-level parser.
 // CONTRACT
 #[derive(Parser, Debug)]
 #[command(name = "pgarbor", version, about = "PGArbor: a single-file, branch-native, PostgreSQL-compatible database", propagate_version = true)]
 pub struct Cli {
-    /// Machine-readable output: one JSON document on stdout for success, one JSON object on stderr
-    /// for errors.
+    /// Print results as one JSON document on stdout, and errors as one JSON object on stderr.
     #[arg(long, global = true)]
     pub json: bool,
     /// Suppress informational output.
     #[arg(short, long, global = true)]
     pub quiet: bool,
-    /// More diagnostics on stderr (repeat for more).
+    /// Print more diagnostics on stderr (repeat for even more).
     #[arg(short, long, global = true, action = ArgAction::Count)]
     pub verbose: u8,
     #[command(subcommand)]
@@ -126,11 +125,11 @@ pub enum AuthArg {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelArg {
-    /// Superblock checks only.
+    /// Check only the file header (superblocks).
     None,
-    /// Also verify the directory root page.
+    /// Check the header and the root page of the branch directory.
     Roots,
-    /// Verify every reachable page.
+    /// Check every page in use.
     Full,
 }
 
@@ -154,36 +153,36 @@ pub enum FormatArg {
     Json,
 }
 
-/// Every command.
+// Every command. Plain comment on purpose: clap would use `///` here as a description of `pgarbor` itself.
 // CONTRACT
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Create a new database file (alias: create).
+    /// Create a new database file.
     #[command(visible_alias = "create")]
     Init(InitArgs),
     /// Serve a branch over the PostgreSQL wire protocol.
     Serve(ServeArgs),
-    /// Interactive SQL shell (psql-like) over the embedded engine.
+    /// Open an interactive SQL shell (like psql) on a database file.
     Shell(ShellArgs),
     /// Run SQL from -c, -f or stdin and print results.
     Exec(ExecArgs),
-    /// One-screen summary of a database file.
+    /// Show a one-screen summary of a database file.
     Status(FileArgs),
-    /// Detailed structure and space report.
+    /// Report the structure and space use of a database file in detail.
     Inspect(InspectArgs),
-    /// Verify checksums and structure.
+    /// Check a database file for damage (checksums and structure).
     Verify(VerifyArgs),
-    /// Rewrite the file keeping only reachable pages.
+    /// Shrink a database file by rewriting it without unused pages.
     Compact(CompactArgs),
-    /// Diagnose environment and file problems with explanations.
+    /// Find and explain problems with a database file or its environment.
     Doctor(FileArgs),
     /// Print version and build information.
     Version,
     /// Write a plain-SQL dump of one branch.
     Dump(DumpArgs),
-    /// Run a SQL dump / script into a branch.
+    /// Run a SQL dump or script into a branch.
     Import(ImportArgs),
-    /// Branch management.
+    /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand)]
     Branch(BranchCommand),
 }
@@ -293,7 +292,7 @@ pub struct InspectArgs {
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub db: DbFlag,
-    /// Logical vs physical space, reclaimable bytes, per-branch retained bytes.
+    /// Show logical and physical size, reclaimable bytes, and the bytes each branch retains.
     #[arg(long)]
     pub space: bool,
     /// Decode one page (id) and print its header, kind and keys.
@@ -364,7 +363,7 @@ pub struct ImportArgs {
     pub single_transaction: bool,
 }
 
-/// `pgarbor branch ...`
+// `pgarbor branch ...`
 // CONTRACT
 #[derive(Subcommand, Debug)]
 pub enum BranchCommand {
@@ -374,7 +373,7 @@ pub enum BranchCommand {
     List(BranchListArgs),
     /// Write a `.pgabranch` handle file.
     Link(BranchLinkArgs),
-    /// Validate a handle against its master database.
+    /// Check that a `.pgabranch` handle still finds its database and branch.
     Resolve(BranchResolveArgs),
     /// Run a command with DATABASE_URL pointing at a branch listener.
     Exec(BranchExecArgs),
@@ -384,26 +383,26 @@ pub enum BranchCommand {
     Rename(BranchRenameArgs),
     /// Delete a branch; its data is retained for `restore` unless `--purge`.
     Delete(BranchDeleteArgs),
-    /// Reset a branch to a snapshot, to another branch, or to its parent.
+    /// Reset a branch to a snapshot, another branch, its parent, or its own fork point.
     Reset(BranchResetArgs),
     /// Compare two branches and report what differs.
     Compare(BranchCompareArgs),
     /// Show the schema changes of a branch since its fork point (table rows are not compared).
     Diff(BranchDiffArgs),
-    /// Apply a branch's row changes to the branch it was forked from, unless both changed the same.
+    /// Apply a branch's row and sequence changes to its parent; refuses if the two conflict.
     Apply(BranchApplyArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     ReleaseFork(BranchReleaseForkArgs),
-    /// Produce an independent standalone `.pga` for a branch (reflink when possible).
+    /// Copy a branch into its own database file, by an instant reflink clone when possible.
     Detach(BranchDetachArgs),
-    /// Streaming compact export of a branch into a new standalone `.pga`.
+    /// Copy a branch into its own compacted database file, always by a full copy.
     Export(BranchExportArgs),
-    /// Named snapshots of a branch (create, list, drop).
+    /// Create, list and drop named snapshots of a branch.
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
-    /// Restore a deleted (retained) branch.
+    /// Bring back a deleted branch that is still retained.
     Restore(BranchRestoreArgs),
-    /// Permanently drop retained deleted branches.
+    /// Permanently remove all deleted branches that are still retained.
     Purge(BranchPurgeArgs),
     /// Change the default branch.
     SetDefault(BranchSetDefaultArgs),
@@ -433,7 +432,7 @@ pub struct BranchListArgs {
     /// Include deleted (retained) branches.
     #[arg(long)]
     pub all: bool,
-    /// Add retained / exclusive bytes per branch.
+    /// Show the retained and exclusive bytes of each branch.
     #[arg(long)]
     pub space: bool,
     #[command(flatten)]
@@ -459,10 +458,11 @@ pub struct BranchLinkArgs {
 
 // CONTRACT
 #[derive(Args, Debug)]
+// clap ignores a doc comment on a flattened field, so the shared `--db` text is replaced here.
+#[command(mut_arg("db", |a| a.help("Look for the master database here, instead of where the handle says")))]
 pub struct BranchResolveArgs {
     /// Handle file to validate.
     pub handle: PathBuf,
-    /// Look for the master database here (overrides the handle's hint).
     #[command(flatten)]
     pub db: DbFlag,
     /// After finding the master at a new location, rewrite the handle's path hint.
@@ -486,7 +486,7 @@ pub struct BranchExecArgs {
     /// Name of the environment variable to set.
     #[arg(long, default_value = "DATABASE_URL")]
     pub env_name: String,
-    /// Overwrite an existing DATABASE_URL (refused by default).
+    /// Replace the environment variable if it is already set (refused by default).
     #[arg(long)]
     pub force_env: bool,
     /// Never reuse a running listener of the same database; always start an owned one.
@@ -621,7 +621,7 @@ pub struct BranchCompareArgs {
     /// Example differing keys to keep per table or index.
     #[arg(long, default_value_t = 5)]
     pub samples: usize,
-    /// Skip the page-level shared/exclusive trace (faster on large files).
+    /// Do not count shared and exclusive pages (faster on large files).
     #[arg(long)]
     pub no_pages: bool,
     /// Report what each branch changed since one was forked from the other.
@@ -646,7 +646,7 @@ pub struct BranchReleaseForkArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchDetachArgs {
-    /// Branch to move out.
+    /// Branch to copy into the new file.
     pub name: String,
     /// Write the new database file here.
     #[arg(long, value_name = "FILE")]
@@ -670,7 +670,7 @@ pub struct BranchDetachArgs {
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchExportArgs {
-    /// Branch to copy.
+    /// Branch to export.
     pub name: String,
     /// Write the new database file here.
     #[arg(long, value_name = "FILE")]
@@ -693,17 +693,17 @@ pub struct BranchExportArgs {
 #[derive(Subcommand, Debug)]
 pub enum SnapshotCommand {
     /// Record a named snapshot of a branch's current state.
-    Create { #[doc = "Branch that owns the snapshots."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
+    Create { #[doc = "Branch to take the snapshot of."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
     /// List the named snapshots of a branch.
-    List { #[doc = "Branch that owns the snapshots."] branch: String, #[command(flatten)] db: DbFlag },
+    List { #[doc = "Branch whose snapshots to list."] branch: String, #[command(flatten)] db: DbFlag },
     /// Remove a named snapshot of a branch.
-    Drop { #[doc = "Branch that owns the snapshots."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
+    Drop { #[doc = "Branch that has the snapshot."] branch: String, #[doc = "Snapshot name."] label: String, #[command(flatten)] db: DbFlag },
 }
 
 // CONTRACT
 #[derive(Args, Debug)]
 pub struct BranchRestoreArgs {
-    /// Branch name or id of a deleted branch.
+    /// Name or id of the deleted branch.
     pub name_or_id: String,
     /// Restore under this name instead of the old one.
     #[arg(long)]

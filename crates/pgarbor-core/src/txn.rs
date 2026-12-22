@@ -86,10 +86,19 @@ impl TxnSnapshot {
     }
 
     pub(crate) fn base_scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
-        match &self.shared {
-            Some(shared) => shared_keys::scan(&self.tree, shared, lower, upper),
-            None => self.tree.scan(lower, upper),
-        }
+        base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+    }
+}
+
+fn base_scan<'a>(
+    tree: &'a TreeSnapshot,
+    shared: Option<&'a TreeSnapshot>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    match shared {
+        Some(shared) => shared_keys::scan(tree, shared, lower, upper),
+        None => tree.scan(lower, upper),
     }
 }
 
@@ -97,6 +106,43 @@ fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> R
     match shared {
         Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
         _ => tree.get(key),
+    }
+}
+
+/// The parts of PG's `pg_snapshot`: ids below `xmin` are finished, ids from `xmax` on are not yet
+/// visible as started, and `running` lists the other transactions in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XidSnapshot {
+    pub xmin: u64,
+    pub xmax: u64,
+    pub running: Vec<u64>,
+}
+
+impl XidSnapshot {
+    /// `own` is this transaction's id (in flight even before it is assigned), `others` the ids
+    /// assigned to other sessions, `next` the first id nobody has.
+    fn new(own: u64, mut others: Vec<u64>, next: u64) -> XidSnapshot {
+        others.retain(|&x| x < next);
+        others.sort_unstable();
+        // `xmax` is one past the newest finished id, so in-flight ids at the top fall outside.
+        let mut xmax = next;
+        while xmax > 0 && (xmax - 1 == own || others.binary_search(&(xmax - 1)).is_ok()) {
+            xmax -= 1;
+        }
+        let xmin = others.first().map_or(own, |&x| x.min(own)).min(xmax);
+        others.retain(|&x| x < xmax);
+        XidSnapshot { xmin, xmax, running: others }
+    }
+}
+
+#[cfg(test)]
+mod xid_snapshot_tests {
+    use super::XidSnapshot;
+
+    #[test]
+    fn own_and_running_ids_bound_the_snapshot() {
+        assert_eq!(XidSnapshot::new(9, vec![], 10), XidSnapshot { xmin: 9, xmax: 9, running: vec![] });
+        assert_eq!(XidSnapshot::new(9, vec![5], 12), XidSnapshot { xmin: 5, xmax: 12, running: vec![5] });
     }
 }
 
@@ -131,6 +177,8 @@ pub struct Txn {
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
     pub(crate) xid_requested: bool,
+    /// Running-transaction view taken with the current data snapshot.
+    pub(crate) xid_snapshot: Option<XidSnapshot>,
     pub(crate) started_unix_ms: u64,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
@@ -187,6 +235,7 @@ impl Txn {
             limits: WaitLimits::default(),
             wrote: false,
             xid_requested: false,
+            xid_snapshot: None,
             started_unix_ms: now,
             finished: false,
         })
@@ -235,6 +284,8 @@ impl Txn {
     /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
     pub fn request_xid(&mut self) {
         self.xid_requested = true;
+        let id = self.id;
+        self.session.update_activity(|a| a.backend_xid = Some(id));
     }
     /// Whether a snapshot has been taken (PG FirstSnapshotSet).
     pub fn has_snapshot(&self) -> bool {
@@ -295,6 +346,24 @@ impl Txn {
         Ok(())
     }
 
+    /// PG `pg_current_snapshot`: the transaction ids in flight when the data snapshot was taken.
+    pub fn xid_snapshot(&self) -> XidSnapshot {
+        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids())
+    }
+
+    fn current_xids(&self) -> XidSnapshot {
+        let next = self.engine.peek_next_txn_id();
+        let others = self
+            .engine
+            .sessions()
+            .all()
+            .iter()
+            .filter(|s| s.id != self.session.id)
+            .filter_map(|s| s.activity().backend_xid.map(|x| x.0))
+            .collect();
+        XidSnapshot::new(self.id.0, others, next)
+    }
+
     /// Start of a statement that needs a snapshot: `check_not_failed`; RC/RU or no snapshot yet →
     /// fresh `engine.branch_head(..)` + generation guard → `snapshot = Some(TxnSnapshot{..})`;
     /// `statements += 1`. (Utility statements that need no snapshot — SET, SAVEPOINT, SHOW... —
@@ -312,6 +381,7 @@ impl Txn {
                 take()?
             };
             self.snapshot = Some(snapshot);
+            self.xid_snapshot = Some(self.current_xids());
         }
         self.statements += 1;
         Ok(())
@@ -372,17 +442,21 @@ impl Txn {
 
     /// After locking a relation, check that the statement can still use its
     /// snapshot. A rewrite needs a fresh scan. A writer only needs a current
-    /// catalog binding, even when unrelated data changed on this branch.
-    pub fn snapshot_matches_head(&self, key: Option<&[u8]>) -> Result<bool> {
+    /// catalog binding, even when unrelated data changed on this branch: with `keys`, only a
+    /// committed change of one of them counts.
+    pub fn snapshot_matches_head(&self, keys: Option<&[&[u8]]>) -> Result<bool> {
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
         let head = fresh_head(self)?;
         if head.snapshot.commit_seq() == snapshot.commit_seq {
             return Ok(true);
         }
-        match key {
-            Some(key) => Ok(base_get(&head.tree, head.shared.as_ref(), key)? == snapshot.base_get(key)?),
-            None => Ok(false),
+        let Some(keys) = keys else { return Ok(false) };
+        for key in keys {
+            if base_get(&head.tree, head.shared.as_ref(), key)? != snapshot.base_get(key)? {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
@@ -394,7 +468,7 @@ impl Txn {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let head = fresh_head(self)?;
-        let base = head.tree.scan(lower, upper)?;
+        let base = base_scan(&head.tree, head.shared.as_ref(), lower, upper)?;
         crate::overlay::merge_scan(base, &self.overlay, lower, upper)?.take(limit).collect()
     }
 

@@ -83,9 +83,9 @@ impl KeyRule {
             // The recheck evaluates the operator itself, so every search operator of the family works.
             KeyRule::Scan => true,
             KeyRule::GinArray => (1..=4).contains(&strategy),
-            // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
-            KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
-            KeyRule::GinJsonbPath => strategy == 7,
+            // `@>`, `?`, `?|`, `?&`, `@?`, `@@`.
+            KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11 | 15 | 16),
+            KeyRule::GinJsonbPath => matches!(strategy, 7 | 15 | 16),
             KeyRule::TsVector => matches!(strategy, 1 | 2),
         }
     }
@@ -134,6 +134,41 @@ pub fn builtin_opclass_rows() -> &'static [BuiltinOpclass] {
 /// The builtin operator class with OID `oid`.
 pub fn builtin_opclass(oid: Oid) -> Option<&'static BuiltinOpclass> {
     builtin_opclass_rows().iter().find(|r| r.oid == oid)
+}
+
+/// The builtin class a btree index with operator class `oid` behaves as: `oid` itself when builtin.
+/// A user class qualifies when every same-type operator of its family and its comparison function
+/// are those of the default class of its input type; `None` when its ordering may differ, which the
+/// index storage cannot honour.
+pub fn equivalent_btree_opclass(env: &CatalogEnv, oid: Oid) -> Option<Oid> {
+    if let Some(row) = builtin_opclass(oid) {
+        return Some(row.oid);
+    }
+    let class = env.all_opclasses().into_iter().find(|c| c.oid == oid)?;
+    let t = class.input_type;
+    if class.method != IndexMethod::Btree.am_oid() || (class.key_type != 0 && class.key_type != t) {
+        return None;
+    }
+    let base = builtin_opclass(default_opclass(env, t, IndexMethod::Btree)?)?;
+    if base.input_type != t {
+        return None;
+    }
+    let base_family = env.all_opclasses().into_iter().find(|c| c.oid == base.oid)?.family;
+    let base_ops = env.family_operators(base_family);
+    let same_ops = env
+        .family_operators(class.family)
+        .iter()
+        .filter(|o| o.lefttype == t && o.righttype == t)
+        .all(|o| {
+            base_ops
+                .iter()
+                .any(|b| b.lefttype == t && b.righttype == t && b.strategy == o.strategy && b.operator == o.operator)
+        });
+    let compare = |family| {
+        env.family_procs(family).into_iter().find(|p| p.lefttype == t && p.righttype == t && p.procnum == 1).map(|p| p.proc)
+    };
+    let same_compare = compare(class.family).is_some() && compare(class.family) == compare(base_family);
+    (same_ops && same_compare).then_some(base.oid)
 }
 
 /// PG `GetDefaultOpClass`: the default operator class of `type_oid` for access method `method`.
