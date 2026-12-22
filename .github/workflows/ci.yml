@@ -33,20 +33,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - id: select
-        env:
-          # A PR checks out the merge commit, whose first parent is the base branch.
-          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          # Only PRs are filtered. A newer push to main replaces a pending run, so every run there
+          # must test everything or the replaced push's changes may never be tested.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             printf 'engine=true\ncorpus=true\n' | tee -a "$GITHUB_OUTPUT"
             exit
           fi
-          git diff --no-renames --name-only "$BASE" HEAD > "$RUNNER_TEMP/changed"
+          # A PR checks out the merge commit, whose first parent is the base branch.
+          git diff --no-renames --name-only -z HEAD^1 HEAD | tr '\0' '\n' > "$RUNNER_TEMP/changed"
           select_jobs() {
             local needed=false
             if grep -qE "$2" "$RUNNER_TEMP/changed"; then needed=true; fi
