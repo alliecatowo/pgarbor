@@ -532,7 +532,7 @@ fn comment_type(b: &mut Binder, name: &ObjectName, domain: bool, if_exists: bool
     if domain {
         let is_domain = env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain());
         if !is_domain {
-            return Err(at(errors::not_a_domain(&q.display()), q.pos));
+            return Err(errors::drop_not_a_domain(&q.display()));
         }
     }
     Ok(Resolved::Addr(ObjectAddress::type_(oid)))
@@ -768,7 +768,7 @@ pub fn bind_comment_constraint(
             .lookup_type(q.schema.as_deref(), &q.name)?
             .ok_or_else(|| errors::type_does_not_exist(&q.display()))?;
         if !env.snapshot().type_obj(type_oid).is_some_and(|t| t.is_domain()) {
-            return Err(errors::not_a_domain(&q.display()));
+            return Err(errors::drop_not_a_domain(&q.display()));
         }
         let con_name = b.ident(name);
         let Some(con) = env.snapshot().domain_constraints(type_oid).into_iter().find(|c| c.name == con_name) else {

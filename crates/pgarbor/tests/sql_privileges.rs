@@ -144,6 +144,9 @@ fn type_usage_is_required_wherever_a_type_is_built_in() {
     ] {
         assert_eq!(error(&mut s, sql), ("0LP01".to_string(), message.to_string()));
     }
+    for sql in ["GRANT USAGE ON DOMAIN public.c TO u", "COMMENT ON DOMAIN public.c IS 'x'", "COMMENT ON CONSTRAINT k ON DOMAIN public.c IS 'x'"] {
+        assert_eq!(error(&mut s, sql), ("42809".to_string(), "\"public.c\" is not a domain".to_string()), "{sql}");
+    }
     // The row type's privileges go with the table, and with the role that held them.
     execute(&mut s, "DROP TABLE r; DROP OWNED BY u; DROP ROLE u");
     let left = "SELECT typname || ' ' || typacl::text FROM pg_type WHERE typacl IS NOT NULL ORDER BY 1";

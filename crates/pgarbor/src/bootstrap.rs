@@ -21,8 +21,8 @@
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
-//!      role/database settings (`Role::config` / database config entries `name=value`, source
-//!      `Database`/`User`), then startup assignments (`GucSource::Client`): `application_name`, then each
+//!      stored settings (`name=value` entries of every role, the database, the role, and the role in the
+//!      database), then startup assignments (`GucSource::Client`): `application_name`, then each
 //!      `startup_gucs` entry in order (errors fail the connection with the SET error as FATAL), then
 //!      `session_authorization = user`, `is_superuser = on/off` via `force_value`;
 //!   7. PRNG seed from `pgarbor_core::session::random_bytes(8)`;
