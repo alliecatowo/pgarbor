@@ -144,6 +144,9 @@ pub fn bind_action(ctx: &BindContext, rel: &Relation, text: &str) -> Result<Boun
     let bound = super::dispatch::bind_inner_statement(&mut b, ast, false);
     let scope = b.scopes.pop().ok_or_else(|| PgError::internal("rule action scope missing"))?;
     let bound = bound?;
+    if b.also_view.is_some() {
+        return Err(PgError::unimplemented("SQL-28", "a rule action on a view that has DO ALSO rules"));
+    }
     if b.params.max_referenced > 0 {
         return Err(crate::diag::no_such_parameter(b.params.max_referenced, None));
     }

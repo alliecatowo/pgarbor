@@ -201,7 +201,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
+        if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Update)) {
             super::view_dml::rewrite_update(b, &mut upd)?;
         }
     } else {
@@ -229,7 +229,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
-        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
+        if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::takes_view_as_written(b, r, DmlKind::Delete)) {
             super::view_dml::rewrite_delete(b, &mut del)?;
         }
     } else {
