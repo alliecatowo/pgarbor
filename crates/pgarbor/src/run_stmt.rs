@@ -570,7 +570,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01"]
     fn snapshot_classification() {
         let session_sql = [
             "BEGIN",
@@ -595,7 +594,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-04, API-05, API-06, API-09, API-11, API-13 and SQL-01"]
     fn create_insert_select_tags_and_rows() {
         let db = crate::database::Database::in_memory().expect("in-memory database");
         let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");

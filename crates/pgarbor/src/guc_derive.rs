@@ -244,14 +244,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02"]
     fn default_table_gives_default_io_config() {
         let g = GucTable::new(true);
         assert_eq!(io_config(&g).unwrap(), IoConfig::default());
     }
 
     #[test]
-    #[ignore = "needs API-02"]
     fn set_datestyle_changes_format_and_order() {
         let g = GucTable::new(true);
         g.set("DateStyle", &["SQL, DMY".to_string()], crate::guc::GucScope::Session).unwrap();
@@ -261,7 +259,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02"]
     fn statement_timeout_gives_deadline() {
         let g = GucTable::new(true);
         g.set("statement_timeout", &["1s".to_string()], crate::guc::GucScope::Session).unwrap();
@@ -272,7 +269,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02"]
     fn serializable_default_isolation() {
         let g = GucTable::new(true);
         g.set("default_transaction_isolation", &["serializable".to_string()], crate::guc::GucScope::Session).unwrap();
@@ -283,7 +279,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-02"]
     fn default_plan_options_and_timeouts() {
         let g = GucTable::new(true);
         let po = plan_options(&g).unwrap();

@@ -226,6 +226,7 @@ impl Txn {
         // though the block stays open until ROLLBACK. With savepoints open only the failed
         // subtransaction's locks go (at ROLLBACK TO), so leave them alone.
         if self.savepoints.is_empty() {
+            crate::ssi::finish_txn(self, false);
             let _ = self.engine.locks().release_txn(self.session.id, self.id);
         }
     }
@@ -256,8 +257,16 @@ impl Txn {
     pub fn begin_statement(&mut self) -> Result<()> {
         self.check_not_failed()?;
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
-            let head = fresh_head(self)?;
-            self.snapshot = Some(TxnSnapshot { tree: head.tree, commit_seq: head.snapshot.commit_seq() });
+            let take = || {
+                let head = fresh_head(self)?;
+                Ok(TxnSnapshot { tree: head.tree, commit_seq: head.snapshot.commit_seq() })
+            };
+            let snapshot = if self.isolation == IsolationLevel::Serializable {
+                self.engine.ssi().begin(self, take)?
+            } else {
+                take()?
+            };
+            self.snapshot = Some(snapshot);
         }
         self.statements += 1;
         Ok(())
@@ -304,7 +313,7 @@ impl Txn {
 
     /// `SET TRANSACTION [NOT] DEFERRABLE` (check_transaction_deferrable): inside a savepoint →
     /// `deferrable_in_subtransaction`; snapshot taken → `deferrable_after_query`; else set
-    /// (DEFERRABLE has no effect in v1 besides being reported, as in PG for non-serializable).
+    /// (only matters for SERIALIZABLE READ ONLY, which waits for a safe snapshot; ssi.rs).
     pub fn set_deferrable(&mut self, deferrable: bool) -> Result<()> {
         if !self.savepoints.is_empty() {
             return Err(error::deferrable_in_subtransaction());

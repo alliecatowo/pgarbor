@@ -619,7 +619,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-35 (CREATE TYPE mood AS ENUM) to create the user type"]
     fn user_type_by_name() {
         let name = ObjectName::from(vec![sqlparser::ast::Ident::new("mood")]);
         let r = with_binder(|b| resolve_type_by_name(b, &name));

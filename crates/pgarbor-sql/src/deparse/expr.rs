@@ -919,7 +919,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs SQL-01 (parse_expr_text) for the round trip"]
     fn round_trip_parses() -> Result<()> {
         with_ctx(&["a"], |ctx| {
             let e = BoundExpr::new(

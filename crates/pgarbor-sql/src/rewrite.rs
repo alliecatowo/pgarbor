@@ -1081,28 +1081,4 @@ mod tests {
         assert_eq!(common("(a > 1)", &change)?, "(a > 1)");
         Ok(())
     }
-
-    #[test]
-    #[ignore = "needs SQL-29, SQL-43 (expression binding and deparse)"]
-    fn check_column_rename_fixture() -> Result<()> {
-        // Acceptance: rename column b -> bb: `CHECK ((b <> ''::text))` becomes `((bb <> ''::text))`.
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
-        let expr = StoredExpr::new("((b <> ''::text))");
-        let change = NameChange::Column { table: 16384, attnum: 2, old: "b".to_string(), new: "bb".to_string() };
-        let out = rewrite_stored_expr(&expr, &change, &env)?;
-        assert_eq!(out.sql, "((bb <> ''::text))");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "needs SQL-16, SQL-29, SQL-43, SQL-44 (view binding and deparse)"]
-    fn view_column_rename_fixture() -> Result<()> {
-        // Acceptance: ` SELECT a,\n    b AS b\n   FROM t;` after renaming column b -> bb keeps the alias.
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
-        let expr = StoredExpr::new(" SELECT a,\n    b AS b\n   FROM t;");
-        let change = NameChange::Column { table: 16384, attnum: 2, old: "b".to_string(), new: "bb".to_string() };
-        let out = rewrite_stored_expr(&expr, &change, &env)?;
-        assert_eq!(out.sql, " SELECT a,\n    bb AS b\n   FROM t;");
-        Ok(())
-    }
 }

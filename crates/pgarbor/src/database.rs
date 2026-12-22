@@ -245,14 +245,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-05"]
     fn in_memory_session_main() {
         let db = Database::in_memory().unwrap();
         let _s = db.session("main", SessionOptions::default()).unwrap();
     }
 
     #[test]
-    #[ignore = "needs API-05"]
     fn create_over_existing_file_is_58p02() {
         let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
         let opts = OpenOptions { vfs: Some(vfs.clone()), sync: SyncMode::Off, ..OpenOptions::default() };
@@ -262,7 +260,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs API-05"]
     fn open_after_create_and_close_sees_catalog() {
         let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
         let opts = OpenOptions { vfs: Some(vfs.clone()), sync: SyncMode::Off, ..OpenOptions::default() };

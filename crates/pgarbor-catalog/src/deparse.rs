@@ -1175,4 +1175,94 @@ mod tests {
         assert_eq!(function_arguments(&env, 50001).unwrap().as_deref(), Some("a integer"));
         assert_eq!(functiondef(&env, 99999999).unwrap(), None);
     }
+
+    #[test]
+    fn triggerdef_orders_events_and_qualifies_names_like_postgres() {
+        use crate::model::object::{Trigger, TriggerEvent};
+        let mut data = crate::data::CatalogData::default();
+        data.insert(CatalogObject::Namespace(Namespace { oid: 2200, name: "public".into(), owner: 6171, acl: None }));
+        data.insert(CatalogObject::Namespace(Namespace { oid: 50000, name: "zz_cat".into(), owner: 10, acl: None }));
+        // Table `zz_cat.t` is outside the search path, so its name is qualified; trigger function `public.f`.
+        data.insert(CatalogObject::Relation(relation_fixture(50010, "t", 50000)));
+        data.insert(CatalogObject::Function(trigger_fn_fixture(50020)));
+        data.insert(CatalogObject::Trigger(Trigger {
+            oid: 50030,
+            relation: 50010,
+            function: 50020,
+            name: "Tg 2".into(),
+            events: vec![TriggerEvent::Update, TriggerEvent::Insert],
+            timing: crate::model::object::TriggerTiming::Before,
+            row: true,
+            columns: Vec::new(),
+            args: Vec::new(),
+            when: None,
+            old_table: None,
+            new_table: None,
+            constraint: 0,
+            constraint_relation: 0,
+            enabled: Default::default(),
+            parent: 0,
+            deferrable: false,
+            initially_deferred: false,
+        }));
+        let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
+        let env = CatalogEnv::with_default_path(snap);
+        assert_eq!(
+            triggerdef(&env, 50030, false).unwrap().as_deref(),
+            Some("CREATE TRIGGER \"Tg 2\" BEFORE INSERT OR UPDATE ON zz_cat.t FOR EACH ROW EXECUTE FUNCTION f()")
+        );
+        assert_eq!(triggerdef(&env, 99999999, false).unwrap(), None);
+    }
+
+    fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
+        Relation {
+            oid,
+            name: name.into(),
+            namespace,
+            kind: RelKind::Table,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            columns: Vec::new(),
+            rowtype: oid + 1,
+            array_type: 0,
+            array_type_name: None,
+            options: vec![],
+            acl: None,
+            replica_identity: ReplicaIdentity::Default,
+            row_security: false,
+            force_row_security: false,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            view: None,
+            partition_key: None,
+            partition_of: None,
+            inherits: vec![],
+        }
+    }
+
+    fn trigger_fn_fixture(oid: Oid) -> Function {
+        Function {
+            oid,
+            name: "f".into(),
+            namespace: 2200,
+            owner: 10,
+            kind: FuncKind::Function,
+            language: builtin::LANG_SQL,
+            args: Vec::new(),
+            ret: pgarbor_types::oids::TRIGGER,
+            retset: false,
+            volatility: FuncVolatility::Volatile,
+            strict: false,
+            security_definer: false,
+            leakproof: false,
+            parallel: b'u',
+            cost: 100.0,
+            rows: 0.0,
+            body: "begin return new; end".into(),
+            sql_body: None,
+            config: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        }
+    }
 }

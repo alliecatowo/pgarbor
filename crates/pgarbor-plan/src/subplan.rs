@@ -563,7 +563,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build::build_query) and PLN-13 (planner::plan_query_node)"]
     fn scalar_uncorrelated_is_initplan() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select a from t where a = (select max(d) from u)")?;
@@ -585,7 +584,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build::build_query) and PLN-13 (planner::plan_query_node)"]
     fn correlated_scalar_has_one_arg() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select (select max(d) from u where u.a = t.a) from t")?;
@@ -609,7 +607,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build::build_query) and PLN-13 (planner::plan_query_node)"]
     fn uncorrelated_in_is_hashed() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select a from t where a in (select d from u)")?;
@@ -630,7 +627,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build::build_query) and PLN-13 (planner::plan_query_node)"]
     fn not_in_stays_a_sub_plan() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select a from t where a not in (select d from u)")?;
@@ -647,7 +643,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PLN-01 (build::build_query) and PLN-13 (planner::plan_query_node)"]
     fn nested_correlation_passes_args_down() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select a from t where exists (select 1 from u where exists (select 1 from u as u2 where u2.a = t.a))")?;

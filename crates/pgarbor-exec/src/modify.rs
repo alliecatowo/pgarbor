@@ -430,6 +430,7 @@ fn run_merge(
                         .iter()
                         .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
                         .collect();
+                    crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
                     if let Some((_, new_row)) = dml_update::update_one(ex, td, target, u, policy, input_row, rowid)? {
                         count += 1;
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
@@ -444,6 +445,12 @@ fn run_merge(
                     if !touched.insert(rowid) || ex.rt.modified_rows.contains(&(target.table.oid, rowid)) {
                         return Err(merge_twice());
                     }
+                    let existing: Vec<Datum> = spec
+                        .target_slots
+                        .iter()
+                        .map(|s| s.and_then(|s| input_row.get(s as usize).cloned()).unwrap_or(Datum::Null))
+                        .collect();
+                    crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                     if let Some(old) = dml_delete::delete_one(ex, td, policy, input_row, rowid)? {
                         count += 1;
                         ex.rt.modified_rows.insert((target.table.oid, rowid));
