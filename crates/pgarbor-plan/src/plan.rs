@@ -324,6 +324,8 @@ pub struct TableRef {
     pub col_types: Vec<TypeId>,
     /// The role whose privileges the scan or write checks instead of the current user's (rule actions).
     pub check_as: Option<Oid>,
+    /// Attnums the statement reads, for the column privileges of built-in catalogs.
+    pub select_cols: Vec<i16>,
 }
 
 /// `Result`: evaluates `exprs` once (over no input row; `OuterRef`/`Param` allowed). If
