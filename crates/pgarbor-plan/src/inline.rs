@@ -6,10 +6,11 @@ use std::cell::RefCell;
 
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::inline::{body_error, inlined_body, inlined_query, Purpose};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, RangeFunction};
+use pgarbor_sql::binder::inline_builtin::{builtin_with_body, is_builtin_with_body};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr, OpExpr, RangeFunction};
 use pgarbor_sql::binder::context::BindSession;
 use pgarbor_sql::BindContext;
-use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::catalog_data::{builtin_proc, Volatility};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -60,10 +61,38 @@ impl<'a> FunctionInlining<'a> {
     }
 }
 
-/// What replaces a call of a user function with simplified arguments, simplified itself.
-pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId) -> Result<Option<BoundExpr>> {
-    if call.func < FIRST_NORMAL_OID || call.retset || result.oid == oids::RECORD {
+/// What replaces an operator whose function is written in SQL (`text || anynonarray`), as [`simplify_call`] does.
+pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId) -> Result<Option<BoundExpr>> {
+    if !is_builtin_with_body(op.op.proc) {
         return Ok(None);
+    }
+    let Some(proc) = builtin_proc(op.op.proc) else { return Ok(None) };
+    let call = FuncCallExpr {
+        func: proc.oid,
+        name: proc.name.to_string(),
+        args: op.args.clone(),
+        variadic: false,
+        retset: false,
+        volatility: proc.volatility,
+        strict: proc.strict,
+        is_cast_call: false,
+        sql_extract: false,
+        sql_normalize: false,
+        input_collation: op.op.collation,
+        packed_arg: false,
+    };
+    simplify_call(ctx, &call, result)
+}
+
+/// What replaces a call of a function written in SQL with simplified arguments, simplified itself.
+pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId) -> Result<Option<BoundExpr>> {
+    if call.retset || result.oid == oids::RECORD {
+        return Ok(None);
+    }
+    if call.func < FIRST_NORMAL_OID {
+        // Those of constants are computed by now, natively.
+        let wanted = is_builtin_with_body(call.func);
+        return if wanted { inline(ctx, call, result, Purpose::Inline) } else { Ok(None) };
     }
     if call.strict && call.args.iter().any(|a| matches!(a.as_const(), Some(Datum::Null))) {
         return Ok(Some(BoundExpr::constant(Datum::Null, result)));
@@ -129,7 +158,8 @@ fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpo
         ctx.functions.recursive.borrow_mut().push(call.clone());
         return Ok(None);
     }
-    let Some(f) = ctx.env.snapshot().function(call.func) else { return Ok(None) };
+    let builtin = builtin_with_body(ctx.env, call.func);
+    let Some(f) = builtin.as_ref().or_else(|| ctx.env.snapshot().function(call.func)) else { return Ok(None) };
     let bind = bind_context(ctx, settings()?);
     let Some(body) = inlined_body(&bind, f, call, result, purpose)? else { return Ok(None) };
     if !arguments_fit(ctx, &body.value, &call.args) {
@@ -142,7 +172,7 @@ fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpo
     ctx.functions.active.borrow_mut().pop();
     let simplified = simplified.map_err(|e| body_error(e, f, purpose))?;
     let mut used = ctx.functions.used.borrow_mut();
-    if !used.contains(&call.func) {
+    if builtin.is_none() && !used.contains(&call.func) {
         used.push(call.func);
     }
     Ok(Some(simplified))

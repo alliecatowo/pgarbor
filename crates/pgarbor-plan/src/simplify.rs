@@ -156,6 +156,11 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                     return Ok(value);
                 }
             }
+            if let ExprKind::Op(op) = &e.kind {
+                if let Some(value) = crate::inline::simplify_operator(ctx, op, ty)? {
+                    return Ok(value);
+                }
+            }
             Ok(rewrite(e))
         }
     }

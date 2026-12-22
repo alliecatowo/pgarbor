@@ -13,3 +13,5 @@
   (`inline_set_returning_function`): `inlined_query` binds the body and puts the arguments in, `plan_range_function` plans
   it as a sub-query. A function that calls itself in FROM stays a call. A body whose output needs a conversion stays one
   too if it sorts, has DISTINCT or is a set operation; PostgreSQL puts a query around it.
+* Built-in functions that PostgreSQL has in SQL (`round(numeric)`, `text || anynonarray`, `interval + date`) are inlined
+  too, also as operators. Their bodies are in `pgarbor_sql::binder::inline_builtin`; a call that stays runs natively.

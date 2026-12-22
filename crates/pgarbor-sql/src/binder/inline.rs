@@ -18,7 +18,7 @@ use crate::ir::{
 use crate::parser::{parse, parse_routine_body};
 use crate::source::SourceMap;
 
-const LANG_SQL: Oid = 14;
+pub(super) const LANG_SQL: Oid = 14;
 
 /// `f` is of the kind PostgreSQL inlines, whatever its body is.
 pub(super) fn is_candidate(f: &Function) -> bool {

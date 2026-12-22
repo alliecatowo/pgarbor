@@ -204,3 +204,45 @@ fn a_kept_plan_follows_a_new_query_in_from() {
         .expect("replace");
     assert_eq!(rows(&mut s, "EXECUTE q(3)"), [[Datum::Int4(4)]]);
 }
+
+#[test]
+fn a_built_in_function_written_in_sql_is_replaced_too() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TABLE bt(a int, n numeric, t text, d date, ts timestamp, tz timestamptz, i interval, b bytea, tm time);
+         INSERT INTO bt VALUES (3, 2.5, 'x', '2020-02-03', '2020-02-03 10:00', '2020-02-03 10:00', '1 day', 'abc', '10:00');
+         CREATE INDEX bt_i ON bt (round(n))",
+    )
+    .expect("setup");
+    let outputs = [
+        ("t || a, a || t, t || n, t || 5, 5 || t", "(t || (a)::text), ((a)::text || t), (t || (n)::text), (t || '5'::text), ('5'::text || t)"),
+        ("round(n), trunc(n), log(n)", "round(n, 0), trunc(n, 0), log('10'::numeric, n)"),
+        ("lpad(t, 5), rpad(t, 5)", "lpad(t, 5, ' '::text), rpad(t, 5, ' '::text)"),
+        ("bit_length(t), bit_length(b)", "(octet_length(t) * 8), (octet_length(b) * 8)"),
+        ("date_part('year', d)", "date_part('year'::text, (d)::timestamp without time zone)"),
+        (
+            "age(ts), age(tz)",
+            "age((CURRENT_DATE)::timestamp without time zone, ts), age((CURRENT_DATE)::timestamp with time zone, tz)",
+        ),
+        ("i + d, i + ts, i + tz, a + d, tm + d, i + tm", "(d + i), (ts + i), (tz + i), (d + a), (d + tm), (tm + i)"),
+        ("quote_literal(a), quote_nullable(n)", "quote_literal((a)::text), quote_nullable((n)::text)"),
+        ("pg_relation_size('bt')", "pg_relation_size('bt'::regclass, 'main'::text)"),
+        ("lpad('a', 5), t || NULL::int, round(NULL::numeric)", "'    a'::text, NULL::text, NULL::numeric"),
+        ("round(random()::numeric)", "round((random())::numeric, 0)"),
+    ];
+    for (list, expected) in outputs {
+        let lines = plan(&mut s, "VERBOSE, ", &format!("SELECT {list} FROM bt"));
+        assert_eq!(lines[1], format!("  Output: {expected}"), "{list}");
+    }
+    let text = |t: &str| Datum::text(t.to_string());
+    assert_eq!(
+        rows(&mut s, "SELECT t || a, lpad(t, 3), round(n)::text, bit_length(b), (i + d)::text, a + d = '2020-02-06' FROM bt"),
+        [[text("x3"), text("  x"), text("3"), Datum::Int4(24), text("2020-02-04 00:00:00"), Datum::Bool(true)]]
+    );
+    s.simple_query("SET enable_seqscan = off; SET enable_bitmapscan = off").expect("set");
+    for cond in ["round(n) = 3", "round(n, 0) = 3"] {
+        let lines = plan(&mut s, "", &format!("SELECT a FROM bt WHERE {cond}"));
+        assert_eq!(lines, ["Index Scan using bt_i on bt", "  Index Cond: (round(n, 0) = '3'::numeric)"], "{cond}");
+    }
+}
