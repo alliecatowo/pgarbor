@@ -375,12 +375,23 @@ fn num_nonnulls_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(nonnulls as i32))
 }
 
-/// `pg_column_size(any)`: byte length of the row-tuple encoding of the value (documented divergence).
+/// `pg_column_size(any)`: text and bytea report their varlena size; other values the row-tuple encoding (documented divergence).
 fn column_size_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let value = arg(args, 0)?;
     // Geometric values report PostgreSQL's documented sizes.
     if let Datum::Geo(geo) = value {
         return Ok(Datum::Int4(geo.datum_size() as i32));
+    }
+    // Varlena values (text, bytea) report their on-disk size: a 1-byte header when the whole datum
+    // fits in 127 bytes, otherwise a 4-byte header.
+    let varlena = |data_len: usize| {
+        let header = if data_len + 1 <= 127 { 1 } else { 4 };
+        Ok(Datum::Int4((data_len + header) as i32))
+    };
+    match value {
+        Datum::Text(text) => return varlena(text.len()),
+        Datum::Bytea(bytes) => return varlena(bytes.len()),
+        _ => {}
     }
     let mut buf = Vec::new();
     tuple::encode_value(value, &mut buf)?;
