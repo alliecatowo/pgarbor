@@ -2151,6 +2151,7 @@ mod tests {
                 cte_index: 0,
                 levels_up: 0,
                 recursive_self: false,
+                collations: Vec::new(),
             },
             alias: "q".to_string(),
             columns: vec![RangeColumn {

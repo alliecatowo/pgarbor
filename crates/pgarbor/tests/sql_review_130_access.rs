@@ -100,3 +100,27 @@ fn sql_drop_fires_only_for_the_command_that_dropped() {
         vec![vec![text("DROP TABLE"), text("public")], vec![text("DROP TRIGGER"), text("public")]]
     );
 }
+
+#[test]
+fn a_column_grant_lets_the_role_read_that_column_only() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE cg(a int, b int)");
+    execute(&mut s, "INSERT INTO cg VALUES (1, 2)");
+    execute(&mut s, "CREATE ROLE cgr");
+    execute(&mut s, "GRANT SELECT (a) ON cg TO cgr");
+    execute(&mut s, "SET ROLE cgr");
+    assert_eq!(rows(&mut s, "SELECT a FROM cg"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM cg"), vec![vec![Datum::Int8(1)]]);
+    for sql in [
+        "SELECT b FROM cg",
+        "SELECT * FROM cg",
+        "SELECT a FROM cg WHERE b = 2",
+        "SELECT cg FROM cg",
+        "SELECT x.a FROM cg x JOIN cg y ON x.b = y.b",
+        "COPY cg TO STDOUT",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
+    }
+}

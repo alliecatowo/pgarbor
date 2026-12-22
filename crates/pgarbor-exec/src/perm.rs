@@ -33,6 +33,7 @@ use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
 use crate::context::SessionEnv;
+use pgarbor_plan::plan::TableRef;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -117,6 +118,23 @@ pub(crate) fn require_relation_privilege_as(
     }
 
     Err(permission_denied_for(relation_word(r.kind), &r.name))
+}
+
+/// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
+/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
+/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
+    let Some(rel) = table.select_acl else { return Ok(()) };
+    let check = |columns: &[i16]| require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, table.check_as);
+    if !table.select_cols.is_empty() || rel < FIRST_NORMAL_OID {
+        return check(&table.select_cols);
+    }
+    let Err(denied) = check(&[]) else { return Ok(()) };
+    let columns = se.env.snapshot().relation(rel).map(|r| r.columns.iter().filter(|c| !c.dropped));
+    match columns.into_iter().flatten().any(|c| check(&[c.attnum]).is_ok()) {
+        true => Ok(()),
+        false => Err(denied),
+    }
 }
 
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
