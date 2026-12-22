@@ -207,29 +207,35 @@ pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx)
 }
 
 /// `ARRAY[..]::T[]` (PG `transformTypeCast` / `transformArrayExpr` with a target type): every element is
-/// coerced to `T` on its own instead of first finding a common type. A sub-array keeps the array type.
+/// coerced on its own instead of first finding a common type. It is coerced to `T`, or to the array
+/// type when the constructor holds any sub-array and so builds a multidimensional array.
 pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: TypeId, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
-    let mut exprs = Vec::with_capacity(elems.len());
+    let mut args = Vec::with_capacity(elems.len());
+    let mut multidims = false;
     for e in elems {
-        let expr = match e {
+        let arg = match e {
             Expr::Array(inner) if !inner.named => {
                 let inner_pos = b.pos(e);
-                bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?
+                multidims = true;
+                BoundArg::new(bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?, inner_pos)
             }
             _ => {
                 let arg = bind_arg(b, e, ec)?;
-                let is_array = arg.ty().oid != elem_type.oid
-                    && registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
-                let to = if is_array { target } else { elem_type };
-                match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
-                    Some(expr) => expr,
-                    None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
-                }
+                multidims |= registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                arg
             }
         };
-        exprs.push(expr);
+        args.push(arg);
     }
-    build_array(b, exprs, elem_type, pos)
+    let to = if multidims { target } else { elem_type };
+    let mut exprs = Vec::with_capacity(args.len());
+    for arg in args {
+        match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
+            Some(expr) => exprs.push(expr),
+            None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
+        }
+    }
+    build_array(b, exprs, to, pos)
 }
 
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without
