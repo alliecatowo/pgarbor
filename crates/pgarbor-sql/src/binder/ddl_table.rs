@@ -281,6 +281,18 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &aliases)?;
+    // PG checks the target name after analysis and before the query runs. A relation that exists is
+    // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
+    // (e.g. `1 / 0`) for a statement that creates nothing.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        if ct.if_not_exists {
+            return Ok(BoundStatement::Noop {
+                tag: "CREATE TABLE AS".to_string(),
+                notices: vec![pgarbor_catalog::errors::relation_already_exists_skipping(&qn.name)],
+            });
+        }
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let with_data = ct.with_data.as_ref().map_or(true, |w| w.data);
     let persistence = if ct.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
@@ -338,6 +350,10 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &[])?;
+    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let persistence = if into.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
         namespace,
