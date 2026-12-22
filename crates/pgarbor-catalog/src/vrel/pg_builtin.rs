@@ -112,29 +112,28 @@ impl VirtualRelation for PgCollation {
     fn oid(&self) -> Oid {
         relid::PG_COLLATION
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
         let mut rows = Vec::with_capacity(builtin::COLLATIONS.len());
-        for c in builtin::COLLATIONS {
-            if !oid_passes(req, 0, c.oid) || !text_passes(req, 1, c.name) {
+        for c in ctx.env.snapshot().all_collations() {
+            if !oid_passes(req, 0, c.oid) || !text_passes(req, 1, &c.name) {
                 continue;
             }
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(c.oid))
-                .set("collname", d::name(c.name))
+                .set("collname", d::name(&c.name))
                 .set("collnamespace", d::oid(c.namespace))
                 .set("collowner", d::oid(c.owner))
                 .set("collprovider", d::char_(c.provider))
                 .set("collisdeterministic", d::bool_(c.deterministic))
                 .set("collencoding", d::int4(c.encoding))
-                .set("collcollate", d::opt_text(c.collate))
-                .set("collctype", d::opt_text(c.ctype))
-                .set("colllocale", d::opt_text(c.locale))
-                .set("collicurules", d::opt_text(c.icu_rules))
-                .set("collversion", d::opt_text(c.version));
+                .set("collcollate", d::opt_text(c.collate.as_deref()))
+                .set("collctype", d::opt_text(c.ctype.as_deref()))
+                .set("colllocale", d::opt_text(c.locale.as_deref()))
+                .set("collicurules", d::opt_text(c.icu_rules.as_deref()))
+                .set("collversion", d::opt_text(c.version.as_deref()));
             rows.push(b.finish()?);
         }
-        rows.extend(super::pg_ext::collation_user_rows(_ctx, schema, req)?);
         Ok(rows)
     }
 }

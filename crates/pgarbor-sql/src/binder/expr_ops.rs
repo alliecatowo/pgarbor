@@ -547,11 +547,6 @@ fn check_implicit_collation_conflict(
     .with_hint("Use the COLLATE clause to set the collation explicitly."))
 }
 
-fn collation_name(b: &Binder, oid: Oid) -> Result<String> {
-    let info = b.env.collation_info(oid);
-    info.map(|c| c.name).ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {oid}")))
-}
-
 /// Which operands a pattern matching operator takes a `COLLATE` clause for.
 fn collate_use(operator: &str) -> CollateUse {
     match operator {
@@ -597,8 +592,8 @@ fn check_operator_collations(b: &Binder, l: &BoundArg, r: &BoundArg, right: &Exp
     }
     let msg = format!(
         "collation mismatch between explicit collations \"{}\" and \"{}\"",
-        collation_name(b, lc.collation)?,
-        collation_name(b, rc.collation)?
+        expr_func::collation_name(b, lc.collation)?,
+        expr_func::collation_name(b, rc.collation)?
     );
     let pos = match strip_nested(right) {
         Expr::Collate { expr, .. } => collate_keyword_pos(b.src, expr),

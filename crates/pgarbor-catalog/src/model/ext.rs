@@ -280,6 +280,15 @@ pub struct AccessMethod {
     pub handler: Oid,
 }
 
+/// `proacl` of a built-in routine that GRANT or REVOKE changed. The rest of its `pg_proc` row stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinRoutineAcl {
+    /// The routine's `pg_proc` OID.
+    pub oid: Oid,
+    /// None = the default (EXECUTE for PUBLIC).
+    pub acl: Option<Acl>,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -301,6 +310,8 @@ pub enum ExtObject {
     EventTrigger(EventTrigger),
     // Appended after EventTrigger (persisted encoding).
     AccessMethod(AccessMethod),
+    // Appended after AccessMethod (persisted encoding).
+    BuiltinRoutineAcl(BuiltinRoutineAcl),
 }
 
 impl ExtObject {
@@ -322,6 +333,7 @@ impl ExtObject {
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
             ExtObject::AccessMethod(a) => a.oid,
+            ExtObject::BuiltinRoutineAcl(a) => a.oid,
         }
     }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).

@@ -79,7 +79,7 @@ use crate::errors;
 use crate::index_am;
 use crate::model::*;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::catalog_data::{builtin_proc, ProcKind};
+use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
@@ -747,6 +747,9 @@ struct ArgView {
 struct ProcView {
     kind: FuncKind,
     args: Vec<ArgView>,
+    /// For an ordered-set or hypothetical-set aggregate, the number of direct arguments: the ones printed
+    /// before `ORDER BY`.
+    order_by_at: Option<usize>,
     ret: Oid,
     retset: bool,
 }
@@ -765,6 +768,11 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
                     default: a.default.as_ref().map(|d| d.sql.clone()),
                 })
                 .collect(),
+            order_by_at: env
+                .snapshot()
+                .aggregate_def(func)
+                .filter(|a| a.kind != b'n')
+                .map(|a| usize::try_from(a.num_direct_args).unwrap_or(0)),
             ret: f.ret,
             retset: f.retset,
         });
@@ -808,7 +816,10 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
         ProcKind::Window => FuncKind::Window,
         ProcKind::Procedure => FuncKind::Procedure,
     };
-    Some(ProcView { kind, args, ret: p.ret, retset: p.retset })
+    let order_by_at = builtin_aggregate(func)
+        .filter(|a| a.kind != AggKind::Normal)
+        .map(|a| usize::try_from(a.num_direct_args()).unwrap_or(0));
+    Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset })
 }
 
 /// PG `print_function_arguments`; returns the number of arguments printed.
@@ -820,7 +831,14 @@ fn print_function_arguments(
     buf: &mut String,
 ) -> Result<usize> {
     let mut printed = 0usize;
-    for a in &pv.args {
+    let order_by_at = if print_table_args { None } else { pv.order_by_at };
+    // A variadic hypothetical-set aggregate has one stored argument that stands for both its direct and its
+    // aggregated ones, so that argument is printed on both sides of ORDER BY.
+    let repeated = match order_by_at {
+        Some(n) if n > 0 && n == pv.args.len() => pv.args.last(),
+        _ => None,
+    };
+    for a in pv.args.iter().chain(repeated) {
         let (modename, isinput) = match a.mode {
             ArgMode::In => (if pv.kind == FuncKind::Procedure { "IN " } else { "" }, true),
             ArgMode::InOut => ("INOUT ", true),
@@ -831,7 +849,9 @@ fn print_function_arguments(
         if print_table_args != (a.mode == ArgMode::Table) {
             continue;
         }
-        if printed > 0 {
+        if order_by_at == Some(printed) {
+            buf.push_str(if printed > 0 { " ORDER BY " } else { "ORDER BY " });
+        } else if printed > 0 {
             buf.push_str(", ");
         }
         buf.push_str(modename);

@@ -41,11 +41,13 @@
 //!   that implicit step are not emitted (PG's implicit step is silent for users).
 use super::spec::*;
 use crate::acl::{self, AclChange, AclObject, AclRequest};
+use crate::builtin;
 use crate::errors;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::catalog_data::{BuiltinProc, ProcKind};
 
 /// PG `privilege_to_string` names, indexed by bit position (`acl_mode` bit i).
 pub(crate) const PRIV_NAMES: [&str; 15] = [
@@ -127,6 +129,7 @@ enum Found {
     Type(TypeObj),
     Namespace(Namespace),
     Function(Function),
+    BuiltinRoutine(&'static BuiltinProc),
     Database(Database),
     Language(Language),
 }
@@ -262,10 +265,9 @@ impl<'a> CatalogTxn<'a> {
                 if snap.function(oid).is_some() {
                     return Err(errors::system_catalog_permission("pg_proc"));
                 }
-                // A built-in routine has a pg_proc row PGArbor does not persist, so its ACL cannot be
-                // changed yet. That is unsupported, not a missing object.
-                if pgarbor_types::catalog_data::builtin_proc(oid).is_some() {
-                    return Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on built-in functions"));
+                // The pg_proc row of a built-in routine is compiled in; only its ACL is stored.
+                if let Some(p) = pgarbor_types::catalog_data::builtin_proc(oid) {
+                    return Ok(Found::BuiltinRoutine(p));
                 }
                 Err(errors::cache_lookup_failed("function", oid))
             }
@@ -391,6 +393,25 @@ impl<'a> CatalogTxn<'a> {
                     revoke,
                 )?;
                 self.put_ext(ExtObject::Language(l))
+            }
+            Found::BuiltinRoutine(p) => {
+                let word = if p.kind == ProcKind::Procedure { "procedure" } else { "function" };
+                let bits = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
+                let current = snap.builtin_routine_acl(p.oid);
+                let acl = self.grant_plain(
+                    snap,
+                    AclObject::Function,
+                    p.name,
+                    builtin::BOOTSTRAP_SUPERUSER,
+                    current.as_ref(),
+                    bits,
+                    spec,
+                    revoke,
+                )?;
+                if acl == current {
+                    return Ok(());
+                }
+                self.put_ext(ExtObject::BuiltinRoutineAcl(BuiltinRoutineAcl { oid: p.oid, acl }))
             }
             Found::Database(d) => {
                 let bits =

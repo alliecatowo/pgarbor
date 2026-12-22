@@ -62,7 +62,7 @@ const LEASE: &str = "EXE-06";
 const FIRST_USER_OID: u32 = 16384;
 
 /// Resolve (and cache in `ex.rt.funcs`) the builtin `pg_proc` implementation. User functions
-/// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`.
+/// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`. The first use checks EXECUTE.
 pub fn resolve_handle(ex: &mut Executor, proc_oid: u32, name: &str) -> Result<FuncHandle> {
     if proc_oid >= FIRST_USER_OID {
         return Err(error::user_function_unsupported(LEASE, name));
@@ -70,8 +70,20 @@ pub fn resolve_handle(ex: &mut Executor, proc_oid: u32, name: &str) -> Result<Fu
     if let Some(h) = ex.rt.funcs.get(&proc_oid) {
         return Ok(*h);
     }
+    crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
     let h = func::implementation(proc_oid)?;
     ex.rt.funcs.insert(proc_oid, h);
+    Ok(h)
+}
+
+/// [`resolve_handle`] for a support function of a user aggregate. PostgreSQL checks EXECUTE on it as the
+/// aggregate's owner, not as the current user, so the caller has done that.
+pub(crate) fn resolve_support_handle(ex: &mut Executor, proc_oid: u32) -> Result<FuncHandle> {
+    if let Some(h) = ex.rt.support_funcs.get(&proc_oid) {
+        return Ok(*h);
+    }
+    let h = func::implementation(proc_oid)?;
+    ex.rt.support_funcs.insert(proc_oid, h);
     Ok(h)
 }
 

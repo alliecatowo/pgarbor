@@ -580,7 +580,7 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
     let mut rows = Vec::new();
 
     // collations: implicit USAGE for PUBLIC, granted by the owner; the view has no visibility filter
-    for c in builtin::COLLATIONS.iter() {
+    for c in env.snap.all_collations() {
         if !(c.encoding == -1 || c.encoding == env.database_encoding) {
             continue;
         }
@@ -600,7 +600,7 @@ fn usage_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> R
                 ("grantee", txt("PUBLIC")),
                 ("object_catalog", txt(&env.database_name)),
                 ("object_schema", txt(schema)),
-                ("object_name", txt(c.name)),
+                ("object_name", txt(&c.name)),
                 ("object_type", txt("COLLATION")),
                 ("privilege_type", txt("USAGE")),
                 ("is_grantable", txt("NO")),
@@ -691,14 +691,15 @@ fn usage_rows(
 fn routine_privileges_rows(env: &PrivEnv<'_>, enabled: Option<&HashSet<Oid>>) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
 
-    // builtin procs: proacl NULL, so every row uses acldefault('f', bootstrap superuser)
+    // built-in procs: a NULL proacl stands for acldefault('f', bootstrap superuser)
     let builtin_acl = acl::acldefault(AclObject::Function, builtin::BOOTSTRAP_SUPERUSER)?;
     let builtin_grants = explode(&builtin_acl, ROUTINE_PRIVS);
     for p in PROCS.iter() {
         let Some(schema) = env.namespace_name(p.namespace) else {
             continue;
         };
-        for g in &builtin_grants {
+        let own_grants = env.snap.builtin_routine_acl(p.oid).map(|acl| explode(&acl, ROUTINE_PRIVS));
+        for g in own_grants.as_ref().unwrap_or(&builtin_grants) {
             if !keep(enabled, g.grantor, g.grantee) {
                 continue;
             }
