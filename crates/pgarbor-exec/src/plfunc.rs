@@ -414,10 +414,11 @@ pub fn call_sql_function(
     result_type: TypeId,
     want_set: bool,
 ) -> Result<CallOutput> {
-    if f.sql_body.is_some() && f.body.trim().is_empty() {
-        return Err(PgError::unimplemented("EXE-06", "SQL-standard function bodies (BEGIN ATOMIC / RETURN)"));
+    let stmts = match &f.sql_body {
+        Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
+        None => spi::parse(&f.body),
     }
-    let stmts = spi::parse(&f.body).map_err(|e| sql_fn_context(e, f, 0, None))?;
+    .map_err(|e| sql_fn_context(e, f, 0, None))?;
     let inline = inlinable(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec() });
@@ -425,7 +426,10 @@ pub fn call_sql_function(
     let mut last: Option<spi::SpiResult> = None;
     for (i, raw) in stmts.iter().enumerate() {
         let step = (|| -> Result<spi::SpiResult> {
-            let bound = spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?;
+            let bound = {
+                let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(&body.casts));
+                spi::bind(cx, raw, arg_types, Some(Rc::clone(&hook)))?
+            };
             check_sql_statement(f, &bound.statement)?;
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let plan = spi::plan(cx, &bound.statement, &ptypes)?;

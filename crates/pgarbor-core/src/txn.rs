@@ -15,7 +15,7 @@
 //! `Engine::branch_head`, which returns the matched triple.
 //! - READ COMMITTED / READ UNCOMMITTED: `begin_statement` takes a fresh head every statement.
 //! - REPEATABLE READ / SERIALIZABLE: the first `begin_statement` takes it; later ones keep it.
-//! Own writes live in the overlay and are visible through `kv()` over any snapshot.
+//!   Own writes live in the overlay and are visible through `kv()` over any snapshot.
 //!
 //! # Branch generation guard
 //! `begin` records `record.generation`. Every fresh head (`begin_statement` in RC, `lock_key`
@@ -34,9 +34,9 @@
 //!    the txn snapshot's commit seq → `Unchanged` (nothing committed since). Else compare
 //!    `head.tree.get(key)` with `self.snapshot.get(key)` (snapshot tree only, NOT the overlay):
 //!    equal → `Unchanged`, else `Changed(latest)`.
-//! `lock_key_for_write`: `lock_key(key, ForUpdate, Block)`; under RR/SERIALIZABLE `Changed(Some)` →
-//! `error::serialization_concurrent_update()`, `Changed(None)` →
-//! `error::serialization_concurrent_delete()`; RC returns the outcome for EvalPlanQual.
+//!    `lock_key_for_write`: `lock_key(key, ForUpdate, Block)`; under RR/SERIALIZABLE `Changed(Some)` →
+//!    `error::serialization_concurrent_update()`, `Changed(None)` →
+//!    `error::serialization_concurrent_delete()`; RC returns the outcome for EvalPlanQual.
 //!
 //! # Write tracking
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
@@ -376,15 +376,14 @@ impl Txn {
     /// Lock for UPDATE/DELETE with isolation-dependent conflict handling (module docs).
     pub fn lock_key_for_write(&mut self, key: &[u8]) -> Result<LockOutcome> {
         let outcome = self.lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)?;
-        if !self.isolation.uses_statement_snapshot() {
-            if let LockOutcome::Changed(latest) = &outcome {
+        if !self.isolation.uses_statement_snapshot()
+            && let LockOutcome::Changed(latest) = &outcome {
                 return Err(if latest.is_some() {
                     error::serialization_concurrent_update()
                 } else {
                     error::serialization_concurrent_delete()
                 });
             }
-        }
         Ok(outcome)
     }
 
@@ -394,6 +393,15 @@ impl Txn {
         let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
         self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)
+    }
+
+    /// Give back one `lock_relation` grant taken in the current subtransaction, for a momentary
+    /// lock. Locks the transaction already held stay: each acquisition is counted.
+    pub fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+        let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
+        self.engine.locks().release_one(self.session.id, scope, &tag, mode)?;
+        Ok(())
     }
 
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):

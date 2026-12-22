@@ -72,6 +72,7 @@ pub mod pg_ext;
 pub mod pg_policy;
 pub mod pg_proc;
 pub mod pg_roles;
+mod pg_statistic;
 pub mod pg_type;
 pub mod pg_views;
 pub mod rowbuild;
@@ -166,6 +167,7 @@ const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     pg_views::RELATIONS,
     runtime::RELATIONS,
     stats::RELATIONS,
+    pg_statistic::RELATIONS,
     is_core::RELATIONS,
     is_columns::RELATIONS,
     is_constraints::RELATIONS,

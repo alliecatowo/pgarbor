@@ -39,6 +39,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     {
         return true;
     }
+    if verb && at(1, "STATISTICS") {
+        return true;
+    }
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
@@ -83,20 +86,36 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return alters_type_definition(tokens);
     }
     if at(0, "COMMENT") && at(1, "ON") {
-        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION"].iter().any(|w| at(2, w));
+        return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS"].iter().any(|w| at(2, w));
     }
     false
 }
 
 /// ALTER TYPE forms parsed here: `name SET (`, `name {ADD | DROP | ALTER} ATTRIBUTE`.
 fn alters_type_definition(tokens: &[TokenWithSpan]) -> bool {
-    let mut words = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).skip(3).peekable();
-    while words.next_if(|t| t.token == Token::Period).is_some() {
-        words.next();
+    alter_type_verb(tokens).is_some_and(|(_, verb, next)| {
+        (is_word(verb, "SET") && next.token == Token::LParen)
+            || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
+            || (is_word(verb, "DROP") && is_word(next, "VALUE"))
+    })
+}
+
+/// The verb and the word after it in `ALTER TYPE name[.name...] verb next ...`, with the index of the verb among
+/// `tokens`. `None` when the statement ends before them.
+fn alter_type_verb(tokens: &[TokenWithSpan]) -> Option<(usize, &TokenWithSpan, &TokenWithSpan)> {
+    let sig: Vec<usize> = tokens.iter().enumerate().filter(|(_, t)| !matches!(t.token, Token::Whitespace(_))).map(|(i, _)| i).collect();
+    let mut k = 3;
+    while sig.get(k).is_some_and(|&i| tokens[i].token == Token::Period) {
+        k += 2;
     }
-    let (Some(verb), Some(next)) = (words.next(), words.next()) else { return false };
-    (is_word(verb, "SET") && next.token == Token::LParen)
-        || (["ADD", "DROP", "ALTER"].iter().any(|w| is_word(verb, w)) && is_word(next, "ATTRIBUTE"))
+    let (&v, &n) = (sig.get(k)?, sig.get(k + 1)?);
+    Some((v, &tokens[v], &tokens[n]))
+}
+
+/// `ALTER TYPE name DROP VALUE ...` (gram.y rejects it with feature_not_supported at the DROP token); returns the
+/// index of that DROP token.
+fn drop_enum_value_at(tokens: &[TokenWithSpan]) -> Option<usize> {
+    alter_type_verb(tokens).filter(|(_, verb, next)| is_word(verb, "DROP") && is_word(next, "VALUE")).map(|(v, _, _)| v)
 }
 
 /// Parse the chunk.
@@ -105,6 +124,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     if at(0, "COMMENT") {
         return parse_comment(cx);
+    }
+    if at(1, "STATISTICS") {
+        let stmt = parse_statistics(cx, at(0, "CREATE"), at(0, "DROP"))?;
+        cx.finish()?;
+        return Ok(stmt);
     }
     if at(0, "SECURITY") {
         return parse_security_label(cx);
@@ -118,6 +142,23 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
+    }
+    if let Some(v) = drop_enum_value_at(&cx.tokens) {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("TYPE")?;
+        cx.object_name()?;
+        cx.expect_word("DROP")?;
+        cx.expect_word("VALUE")?;
+        if cx.string_const().is_none() {
+            return Err(cx.fail_here());
+        }
+        // PostgreSQL raises 0A000 as soon as the DROP VALUE production reduces, even if another
+        // token follows the label. Missing or non-string labels do not reach that production.
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
+        return Err(match cx.src.pos_of_span(cx.tokens[v].span.clone()) {
+            Some(p) => e.with_position(p),
+            None => e,
+        });
     }
     let stmt = if at(0, "CREATE") {
         cx.expect_word("CREATE")?;
@@ -1272,7 +1313,8 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         "CONVERSION" => ObjectRef::Conversion(cx.object_name()?),
         "COLLATION" => ObjectRef::Collation(cx.object_name()?),
         "EXTENSION" => ObjectRef::Extension(cx.ident()?),
-        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
+        "STATISTICS" => ObjectRef::Statistics(cx.object_name()?),
+        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "ACCESS" | "TEXT" | "TRANSFORM"
         | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
@@ -1375,6 +1417,136 @@ pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
         .collect()
 }
 
+/// `CreateStatsStmt`, `AlterStatsStmt` and the STATISTICS forms of RENAME / OWNER / SET SCHEMA / DROP.
+fn parse_statistics(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("STATISTICS")?;
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        return Ok(ExtStmt::DropStatistics { names, if_exists, cascade: parse_drop_behavior(cx) });
+    }
+    if !create {
+        let if_exists = parse_if_exists(cx)?;
+        let name = cx.object_name()?;
+        if at_word(cx, "SET") && !is_word(&cx.p.peek_nth_token(1), "SCHEMA") {
+            cx.expect_word("SET")?;
+            cx.expect_word("STATISTICS")?;
+            let target = if cx.word("DEFAULT") { None } else { Some(cx.signed_int()?) };
+            return Ok(ExtStmt::SetStatisticsTarget { name, if_exists, target });
+        }
+        if if_exists {
+            // The grammar has IF EXISTS only for SET STATISTICS.
+            cx.expect_word("SET")?;
+            return Err(cx.fail_here());
+        }
+        return Ok(ExtStmt::AlterStatistics { name, action: alter_act(cx, true, true, true)? });
+    }
+    let if_not_exists = if_not_exists(cx)?;
+    let named = if_not_exists || !(at_word(cx, "ON") || cx.peek().token == Token::LParen);
+    let name = if named {
+        if at_word(cx, "ON") {
+            return Err(cx.fail_here());
+        }
+        Some(cx.object_name()?)
+    } else {
+        None
+    };
+    let kinds = if cx.token(&Token::LParen) {
+        if cx.peek().token == Token::RParen {
+            return Err(cx.fail_here());
+        }
+        let kinds = cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+        kinds
+    } else {
+        Vec::new()
+    };
+    cx.expect_word("ON")?;
+    if at_word(cx, "FROM") {
+        return Err(cx.fail_here());
+    }
+    let keys = cx.comma_list(stats_param)?;
+    cx.expect_word("FROM")?;
+    let from = cx.comma_list(stats_relation)?;
+    Ok(ExtStmt::CreateStatistics { if_not_exists, name, kinds, keys, from })
+}
+
+/// `stats_param`: `ColId | func_expr_windowless | '(' a_expr ')'`.
+fn stats_param(cx: &mut Cx<'_>) -> Result<StatsKeyAst> {
+    if cx.token(&Token::LParen) {
+        let e = cx.expr()?;
+        cx.expect_token(&Token::RParen)?;
+        return Ok(StatsKeyAst::Expr(e));
+    }
+    // A (qualified) name followed by `(` is a function call; `a.b` alone is not in the grammar.
+    let mut n = 1;
+    while cx.p.peek_nth_token(n).token == Token::Period {
+        n += 2;
+    }
+    if cx.p.peek_nth_token(n).token == Token::LParen {
+        let r = cx.p.parse_prefix();
+        return Ok(StatsKeyAst::Expr(cx.lift(r)?));
+    }
+    if n > 1 {
+        for _ in 0..n {
+            cx.p.next_token();
+        }
+        return Err(cx.fail_here());
+    }
+    Ok(StatsKeyAst::Column(cx.ident()?))
+}
+
+/// One `table_ref` of CREATE STATISTICS ... FROM. Only `[ONLY] name [*] [[AS] alias]` is a relation.
+fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
+    let simple = cx.p.maybe_parse(|p| {
+        let only = p.parse_keyword(sqlparser::keywords::Keyword::ONLY);
+        let parens = only && p.consume_token(&Token::LParen);
+        let name = p.parse_object_name(false)?;
+        if parens {
+            p.expect_token(&Token::RParen)?;
+        }
+        // `name *` and `ONLY name` are separate productions: stop at a `*` following ONLY.
+        if only && p.peek_token().token == Token::Mul {
+            return Ok(None);
+        }
+        if !only {
+            p.consume_token(&Token::Mul);
+        }
+        let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
+        let alias = if explicit {
+            Some(p.parse_identifier()?)
+        } else {
+            match &p.peek_token().token {
+                Token::Word(w) if w.quote_style.is_some() || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
+                    Some(p.parse_identifier()?)
+                }
+                _ => None,
+            }
+        };
+        // Column aliases do not change which relation is named; PG ignores them here.
+        if alias.is_some() && p.consume_token(&Token::LParen) {
+            p.parse_comma_separated(|p| p.parse_identifier())?;
+            p.expect_token(&Token::RParen)?;
+        }
+        match p.peek_token().token {
+            Token::Comma | Token::EOF => Ok(Some((name, alias))),
+            _ => p.expected("end of the relation", p.peek_token()),
+        }
+    });
+    match cx.lift(simple)? {
+        Some(Some((name, alias))) => return Ok(StatsFromAst::Relation { name, alias }),
+        // The parser stands on the offending `*`.
+        Some(None) => return Err(cx.fail_here()),
+        None => {}
+    }
+    let r = cx.p.parse_table_and_joins();
+    cx.lift(r)?;
+    Ok(StatsFromAst::Other)
+}
+
+/// Words that continue a `table_ref` instead of naming its alias.
+const JOIN_WORDS: &[&str] = &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "TABLESAMPLE", "ON", "USING"];
 fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
     cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
     cx.expect_word("TEXT")?;

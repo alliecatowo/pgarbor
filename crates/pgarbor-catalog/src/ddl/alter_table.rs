@@ -48,8 +48,8 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; for ADD/DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
-//! column declared with the composite type (see `typedef.rs`).
+//! all four functions; for DROP/ALTER TYPE they queue `FollowUp::RequireEmptyTable` for each table
+//! column declared with the composite type (see `typedef.rs`). ADD ATTRIBUTE queues nothing.
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
 //! - unknown -> 42703 `column "x" does not exist` (note: no `of relation` here, oracle);
@@ -298,8 +298,9 @@ impl<'a> CatalogTxn<'a> {
 
     /// Composite type changed: every table column that stores it must be empty (executor check).
     fn queue_composite_followups(&mut self, composite: &Relation) -> Result<()> {
+        let origin_table = composite.kind != RelKind::CompositeType;
         for (table, attnum) in self.columns_storing(composite)? {
-            self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype });
+            self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype, origin_table });
         }
         Ok(())
     }
@@ -461,7 +462,8 @@ impl<'a> CatalogTxn<'a> {
         {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
-        if composite || rewrite || column.fast_default.is_some() {
+        // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
+        if !composite && (rewrite || column.fast_default.is_some()) {
             self.queue_composite_followups(&rel)?;
         }
         Ok(Some(attnum))
@@ -643,6 +645,20 @@ impl<'a> CatalogTxn<'a> {
                     nf.sql_body = Some(n);
                     puts.push(CatalogObject::Function(nf));
                 }
+            }
+        }
+
+        for statistic in self.data.statistics_objects() {
+            let mut updated = statistic.clone();
+            let mut changed = false;
+            for expr in &mut updated.exprs {
+                if let Some(new) = rewrite_if(expr, false, &addr, &change, rewriter, &env)? {
+                    *expr = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                puts.push(CatalogObject::Ext(ExtObject::Statistic(updated)));
             }
         }
 
@@ -916,6 +932,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
         if rel.kind == RelKind::CompositeType {
             // PostgreSQL refuses this whether or not the tables have rows.

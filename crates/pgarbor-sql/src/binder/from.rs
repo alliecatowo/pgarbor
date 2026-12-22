@@ -150,6 +150,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     if is_marker_name(name, parser::ROWS_FROM_MARKER) {
                         return bind_rows_from(b, fa.args.clone(), *with_ordinality, alias.as_ref());
                     }
+                    if let Some(members) = multi_array_unnest_members(name, &fa.args) {
+                        return bind_rows_from(b, members, *with_ordinality, alias.as_ref());
+                    }
                     bind_function_factor(b, name, fa.args.clone(), *with_ordinality, alias.as_ref())
                 }
                 None => {
@@ -427,7 +430,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, pos))?;
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
     // definition is for pg_get_viewdef only (vrel/mod.rs).
-    if rel.kind == RelKind::View && !rel.is_virtual() {
+    if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {
@@ -441,7 +444,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         apply_column_aliases(b, &mut entry, a)?;
     }
     // Row-level security: the table reads through its SELECT policies (binder::rls).
-    let entry = super::rls::wrap_select(b, rel, entry)?;
+    let entry = if b.storing_definition { entry } else { super::rls::wrap_select(b, rel, entry)? };
     register_entry(b, entry)
 }
 
@@ -575,8 +578,8 @@ fn bind_function_factor(
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
-    if args.len() > 1 && qn.name == "unnest" {
-        return bind_multi_unnest(b, name, args, with_ordinality, table_alias, alias);
+    if args.len() > 1 && qn.name == "unnest" && qn.schema.is_none() {
+        return bind_multi_unnest(b, args, with_ordinality, table_alias, alias);
     }
 
     let func = Function {
@@ -706,7 +709,6 @@ fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, 
 /// per argument. The function scan zips them and pads the shorter ones with NULL.
 fn bind_multi_unnest(
     b: &mut Binder,
-    name: &ObjectName,
     args: Vec<FunctionArg>,
     with_ordinality: bool,
     table_alias: Option<String>,
@@ -715,7 +717,7 @@ fn bind_multi_unnest(
     let mut calls: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for arg in args {
         let func = Function {
-            name: name.clone(),
+            name: builtin_unnest_name(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -883,6 +885,44 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
 /// Is `name` the single-identifier marker `marker` (`crate::parser::ROWS_FROM_MARKER` and friends)?
 fn is_marker_name(name: &ObjectName, marker: &str) -> bool {
     name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.value == marker)
+}
+
+/// `unnest(a, b, ..)` with several arguments in FROM is `ROWS FROM (unnest(a), unnest(b), ..)`: the
+/// one-array `unnest` candidates do not take several arrays, so the call is split into one member per array.
+/// None for any other call (including a single argument, which binds as an ordinary call).
+fn multi_array_unnest_members(name: &ObjectName, args: &[FunctionArg]) -> Option<Vec<FunctionArg>> {
+    let parts = &name.0;
+    let last = parts.last()?.as_ident()?;
+    let matches = |id: &Ident, name: &str| {
+        if id.quote_style.is_some() { id.value == name } else { id.value.eq_ignore_ascii_case(name) }
+    };
+    if args.len() < 2 || !matches(last, "unnest") || parts.len() != 1 {
+        return None;
+    }
+    let mut members = Vec::with_capacity(args.len());
+    for arg in args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else { return None };
+        let func = Function {
+            name: builtin_unnest_name(),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(e.clone()))],
+                clauses: Vec::new(),
+            }),
+            within_group: Vec::new(),
+            filter: None,
+            null_treatment: None,
+            over: None,
+        };
+        members.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(func))));
+    }
+    Some(members)
+}
+
+fn builtin_unnest_name() -> ObjectName {
+    ObjectName(vec![ObjectNamePart::Identifier(Ident::new("pg_catalog")), ObjectNamePart::Identifier(Ident::new("unnest"))])
 }
 
 /// One member of `ROWS FROM (..)`: the call and its optional column definition list (the parser wraps a

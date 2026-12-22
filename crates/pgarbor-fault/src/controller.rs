@@ -120,8 +120,8 @@ impl FaultController {
     ///    → `Fail(28)`; Write with `short_write_permille` → `ShortWrite(rng.below(len))`;
     ///    SyncData/SyncAll/SyncDir with `fsync_fail_permille` → `FsyncFail`.
     /// 6. Else `Proceed`.
-    /// When `plan.record_log`, push an `OpRecord`. `disk_capacity` is enforced by `FaultVfs`
-    /// (it knows file sizes), not here. `Err` only for the lease stub.
+    ///    When `plan.record_log`, push an `OpRecord`. `disk_capacity` is enforced by `FaultVfs`
+    ///    (it knows file sizes), not here. `Err` only for the lease stub.
     pub fn decide(&self, kind: OpKind, path: &Path, offset: u64, len: u64) -> Result<Decision> {
         let mut st = self.st();
         // 1. A crashed disk fails every op; nothing is counted or logged.

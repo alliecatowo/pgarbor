@@ -316,6 +316,14 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
     let resolved = match resolve_with(b, &cands, &name, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
+            if schema.is_none() && !variadic_kw {
+                if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
+                    return Ok(field);
+                }
+            }
+            return Err(misplaced_order_by(e, f));
+        }
         Err(e) => return Err(misplaced_order_by(e, f)),
     };
 
@@ -1150,6 +1158,44 @@ fn function_style_cast(b: &mut Binder, schema: Option<&str>, name: &str, arg: &B
         return Ok(None);
     }
     coerce::try_coerce(b, arg, TypeId::of(oid), CastContext::Explicit, CoercionForm::ExplicitCall)
+}
+
+/// PG `ParseComplexProjection` (`ParseFuncOrColumn`): when no function matches `name(x)` and `x` is a composite
+/// value with a field called `name`, the call is the field selection `x.name` (function notation). `None` for any
+/// other shape, or when the composite has no such field, so the caller keeps the undefined-function error.
+fn complex_projection(
+    b: &mut Binder,
+    f: &Function,
+    args: &[BoundArg],
+    names: &[Option<String>],
+    name: &str,
+    pos: Option<u32>,
+) -> Result<Option<BoundExpr>> {
+    let [arg] = args else { return Ok(None) };
+    if names.iter().any(|n| n.is_some()) || is_star_call(f) || f.over.is_some() || f.filter.is_some() {
+        return Ok(None);
+    }
+    if !f.within_group.is_empty() {
+        return Ok(None);
+    }
+    if let FunctionArguments::List(list) = &f.args {
+        if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
+            return Ok(None);
+        }
+    }
+    let composite = matches!(arg.expr.kind, crate::ir::ExprKind::Row(_)) || {
+        let base = registry::base_type(b.env, arg.expr.ty.oid);
+        b.env.type_info(base).is_some_and(|t| t.is_composite())
+    };
+    if !composite {
+        return Ok(None);
+    }
+    let field = sqlparser::ast::Ident::with_quote('"', name);
+    match super::expr_misc::select_field(b, arg.expr.clone(), &field, arg.pos.or(pos)) {
+        Ok(e) => Ok(Some(e)),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// PG `ParseFuncOrColumn`: an undefined aggregate call with more than one ORDER BY item is a

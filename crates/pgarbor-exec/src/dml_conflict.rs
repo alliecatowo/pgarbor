@@ -63,12 +63,13 @@ pub fn insert_or_resolve(
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
     state: &mut ConflictState,
+    named: Option<&TableDesc>,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
     let mut last_violation: Option<PgError> = None;
     for _ in 0..MAX_ATTEMPTS {
         if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, conflict, &full_row, found, state);
+            return resolve_conflict(ex, td, named.unwrap_or(td), conflict, &full_row, found, state);
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
@@ -84,10 +85,12 @@ pub fn insert_or_resolve(
 }
 
 /// Resolve a conflict with a live row: DO NOTHING skips, DO UPDATE applies the assignments (module
-/// docs, step 4).
+/// docs, step 4). `named` is the table of the statement, whose layout the `DO UPDATE` expressions and
+/// assignments use; it differs from the row's table `td` when the row was routed to a partition.
 fn resolve_conflict(
     ex: &mut Executor,
     td: &TableDesc,
+    named: &TableDesc,
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
@@ -109,7 +112,8 @@ fn resolve_conflict(
             full_row.len()
         )));
     }
-    let eval_row = build_eval_row(&existing, full_row);
+    let mut new_row = crate::partition::convert_row(td, named, &existing);
+    let eval_row = build_eval_row(&new_row, &crate::partition::convert_row(td, named, full_row));
     if let Some(w) = where_ {
         if !eval::eval_qual(ex, w, &eval_row)? {
             return Ok(ConflictOutcome::Skipped);
@@ -124,14 +128,14 @@ fn resolve_conflict(
             "ON CONFLICT DO UPDATE on a table with stored generated columns",
         ));
     }
-    let mut new_row = existing.clone();
     let mut modified: Vec<i16> = Vec::with_capacity(assignments.len());
     for (attnum, expr) in assignments.iter() {
         let value = eval::eval(ex, expr, &eval_row)?;
-        let slot = slot_index(ncols, *attnum)?;
+        let slot = slot_index(named.ncols(), *attnum)?;
         new_row[slot] = value;
-        modified.push(*attnum);
+        modified.push(attnum_in(named, td, *attnum)?);
     }
+    let new_row = crate::partition::convert_row(named, td, &new_row);
     let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
@@ -143,6 +147,19 @@ fn build_eval_row(existing: &[Datum], excluded: &[Datum]) -> Vec<Datum> {
     row.extend_from_slice(existing);
     row.extend_from_slice(excluded);
     row
+}
+
+/// The number in `to` of column `attnum` of `from`, matched by name between partition layouts.
+fn attnum_in(from: &TableDesc, to: &TableDesc, attnum: i16) -> Result<i16> {
+    if from.oid == to.oid {
+        return Ok(attnum);
+    }
+    let slot = slot_index(from.ncols(), attnum)?;
+    from.cols
+        .get(slot)
+        .and_then(|c| to.col_by_name(&c.name))
+        .map(|c| c.attnum)
+        .ok_or_else(|| PgError::internal(format!("ON CONFLICT column {attnum} has no counterpart in the partition")))
 }
 
 /// Slot index (`attnum - 1`) of an assignment target, checked against the table width.

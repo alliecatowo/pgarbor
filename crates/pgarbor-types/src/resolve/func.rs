@@ -289,7 +289,15 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     }
 
     // 2. Exact match on argument types.
-    let exact: Vec<usize> = (0..effs.len()).filter(|i| effs[*i].args == call.arg_types).collect();
+    let mut exact: Vec<usize> = (0..effs.len()).filter(|i| effs[*i].args == call.arg_types).collect();
+    // A VARIADIC candidate expanded to the call's own types (`f(VARIADIC int4range[])` called with one
+    // int4range) yields to a declared candidate with the same types, as PG prefers the non-variadic form.
+    if exact.len() > 1 {
+        let plain: Vec<usize> = exact.iter().copied().filter(|i| effs[*i].nvariadic == 0).collect();
+        if plain.len() == 1 {
+            exact = plain;
+        }
+    }
     let best = if exact.len() == 1 {
         exact[0]
     } else if exact.len() > 1 {
@@ -542,6 +550,20 @@ mod tests {
         let env = registry::builtin_env();
         let cands = builtin_candidates(name)?;
         resolve_function(env, &call(name, args), &cands)
+    }
+
+    #[test]
+    fn exact_variadic_expansion_obeys_search_path() {
+        let env = registry::builtin_env();
+        let earlier = FuncCandidate {
+            oid: 16384, name: "f".into(), arg_types: vec![3905], arg_names: vec![String::new()],
+            variadic: 3904, ndefaults: 0, ret: oids::INT4, retset: false, kind: ProcKind::Function, path_pos: 1,
+        };
+        let later = FuncCandidate {
+            oid: 16385, arg_types: vec![3904], variadic: 0, path_pos: 2, ..earlier.clone()
+        };
+        let resolved = resolve_function(env, &call("f", &[3904]), &[earlier, later]).expect("resolve");
+        assert_eq!(resolved.oid, 16384);
     }
 
     #[test]

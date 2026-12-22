@@ -247,6 +247,22 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 
+/// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
+/// fields stay unknown, and nested `ROW` fields are bound the same way, so `coerce_record_to_complex`
+/// can coerce each literal to its declared field type.
+pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
+    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
+    for e in elems {
+        let arg = match e {
+            Expr::Tuple(inner) => bind_composite_row_literal(b, inner, ec)?,
+            _ => bind_arg(b, e, ec)?.expr,
+        };
+        args.push(arg);
+    }
+    let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD)))
+}
+
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
 ///
 /// The record shape comes from the types before that resolution: PG keeps such a field `unknown` and

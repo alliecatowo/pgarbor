@@ -124,6 +124,9 @@ pub struct Function {
     /// `prosqlbody` (SQL-standard `BEGIN ATOMIC ... END` / `RETURN expr` bodies), deparsed text.
     #[serde(default)]
     pub sql_body: Option<StoredExpr>,
+    /// `ALTER FUNCTION ... DEPENDS ON EXTENSION`: dropping one of these extensions drops the routine.
+    #[serde(default)]
+    pub extensions: Vec<Oid>,
     /// `proconfig` (`SET x = y` clauses), `name=value`.
     #[serde(default)]
     pub config: Vec<String>,

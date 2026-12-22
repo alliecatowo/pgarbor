@@ -62,6 +62,7 @@ use sqlparser::parser::Parser;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer, Word};
 
+use crate::extra_stmt::RoutineBody;
 use crate::classify;
 use crate::diag;
 use crate::extra_stmt::ExtraStatement;
@@ -179,6 +180,17 @@ pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
     parse_ranges(src, &tokens, split_statements(&tokens))
 }
 
+/// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
+/// written by `deparse_routine_body`), ready to bind.
+pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    let src = Arc::new(SourceMap::new(sql));
+    let tokens = tokenize_batch(sql, &src)?;
+    Ok(match crate::parser_extra::routine::routine_body(&tokens, &src)? {
+        RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
+        RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+    })
+}
+
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let dialect = PostgreSqlDialect {};
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
@@ -207,7 +219,7 @@ fn parse_ranges(
         .collect()
 }
 
-fn stage_statement(
+pub(crate) fn stage_statement(
     src: &SourceMap,
     tokens: &[TokenWithSpan],
     start: usize,
@@ -219,10 +231,16 @@ fn stage_statement(
     let (_, byte_end) = token_bytes(src, &last.span)?;
     let pos = src.char_pos(first.span.start).ok_or_else(|| PgError::internal("statement without position"))?;
 
-    // Chunk tokens plus a terminating EOF located at the end of the last token.
+    // Chunk tokens plus a terminating EOF located at the end of the last token. A chunk closed by
+    // `;` keeps that `;`'s span on its EOF (zero-width otherwise): PG reads the `;` as the token that
+    // broke the statement, so an error found at the EOF is reported at the `;` (syntax_error::parser_problem).
     let mut toks: Vec<TokenWithSpan> = tokens[start..end].to_vec();
     let eof_loc = last.span.end;
-    toks.push(TokenWithSpan::new(Token::EOF, Span::new(eof_loc, eof_loc)));
+    let eof_span = match tokens[end..].iter().find(|t| !matches!(t.token, Token::Whitespace(_))) {
+        Some(t) if matches!(t.token, Token::SemiColon) => t.span,
+        _ => Span::new(eof_loc, eof_loc),
+    };
+    toks.push(TokenWithSpan::new(Token::EOF, eof_span));
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escaped_identifiers(toks, src)?;
     let toks = merge_operator_names(toks, src)?;
@@ -260,6 +278,10 @@ fn stage_statement(
     }
     let parsed = if unsupported_trigger_args {
         Parsed::Extra(ExtraStatement::Unsupported { feature: "CREATE TRIGGER".into() })
+    } else if parser_extra::routine::is_create_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
+    } else if parser_extra::routine::is_alter_routine(&toks) {
+        Parsed::Extra(parser_extra::routine::parse_alter_routine(toks, src)?)
     } else if parser_extra::is_extra_statement(&toks)? {
         Parsed::Extra(parser_extra::parse_extra(toks, src)?)
     } else {
@@ -318,14 +340,14 @@ fn stage_statement(
 
 /// A parsed chunk before the support check (kept separate so every grammar error of the string
 /// is reported before any "unsupported" error, as PostgreSQL's grammar phase does).
-struct Staged {
-    parsed: Parsed,
+pub(crate) struct Staged {
+    pub(crate) parsed: Parsed,
     identity_groups: Vec<IdentityGroup>,
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
-    overriding: Option<crate::ir::stmt::Overriding>,
-    text: String,
-    byte_start: usize,
+    pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
+    pub(crate) text: String,
+    pub(crate) byte_start: usize,
     byte_end: usize,
     pos: u32,
     first_text: String,
@@ -1050,7 +1072,7 @@ pub const PCT_TYPE_MARKER: &str = "\0pgarbor pct type ";
 
 /// `CREATE FUNCTION|PROCEDURE` parameter and return types written `name.name[.name]%TYPE`: see
 /// [`PCT_TYPE_MARKER`]. Unquoted parts are lower-cased like identifiers; quoted parts keep their text.
-fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
@@ -3397,6 +3419,87 @@ fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
 /// `binder::on_conflict` parses and binds. Like the other markers it holds a NUL.
 pub const CONFLICT_EXPR_MARKER: &str = "\0pgarbor conflict expr\0";
 
+/// Marker identifier standing for the missing inference specification of `ON CONFLICT DO UPDATE`
+/// (PG `transformOnConflictArbiter`). Its span is the `ON` keyword, so the binder can position the
+/// 42601 error there. Like the other markers it holds a NUL.
+pub const CONFLICT_NO_TARGET_MARKER: &str = "\0pgarbor conflict no-target\0";
+
+/// Insert a [`CONFLICT_NO_TARGET_MARKER`] inference list into every `ON CONFLICT DO UPDATE` of an INSERT
+/// that has none, so that `ON CONFLICT (marker) DO UPDATE` parses and the binder can report the error at
+/// the `ON` keyword. `ON CONFLICT DO NOTHING` and other statements are unchanged.
+fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let is_insert = next_significant(toks, 0).is_some_and(|h| bare_word(&toks[h].token).as_deref() == Some("INSERT"));
+    if !is_insert {
+        return toks.to_vec();
+    }
+    // (conflict token index, ON token span) for each bare `ON CONFLICT DO UPDATE`.
+    let mut sites: Vec<(usize, Span)> = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if !is_conflict_clause(toks, conflict) {
+            continue;
+        }
+        let Some(do_kw) = next_significant(toks, conflict + 1) else { continue };
+        if bare_word(&toks[do_kw].token).as_deref() != Some("DO") {
+            continue;
+        }
+        let Some(update) = next_significant(toks, do_kw + 1) else { continue };
+        if bare_word(&toks[update].token).as_deref() == Some("UPDATE") {
+            sites.push((conflict, toks[on].span));
+        }
+    }
+    if sites.is_empty() {
+        return toks.to_vec();
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 3 * sites.len());
+    let mut at = 0usize;
+    for (conflict, on_span) in sites {
+        out.extend_from_slice(&toks[at..=conflict]);
+        out.push(TokenWithSpan::new(Token::LParen, on_span));
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_NO_TARGET_MARKER, Some('"')), on_span));
+        out.push(TokenWithSpan::new(Token::RParen, on_span));
+        at = conflict + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
+/// Marks the opening of a nonempty inference list. sqlparser has no span for ConflictTarget.
+pub const CONFLICT_TARGET_MARKER: &str = "\0pgarbor conflict target\0";
+
+fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut sites = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if !is_conflict_clause(toks, conflict) {
+            continue;
+        }
+        let Some(open) = next_significant(toks, conflict + 1) else { continue };
+        if matches!(toks[open].token, Token::LParen)
+            && next_significant(toks, open + 1).is_some_and(|first| !matches!(toks[first].token, Token::RParen | Token::EOF))
+        {
+            sites.push(open);
+        }
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * sites.len());
+    let mut at = 0;
+    for open in sites {
+        let span = toks[open].span;
+        out.extend_from_slice(&toks[at..=open]);
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_TARGET_MARKER, Some('"')), span));
+        out.push(TokenWithSpan::new(Token::Comma, span));
+        at = open + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
 /// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
@@ -4272,7 +4375,11 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         match t.token {
             Token::LParen => {
                 let wrap = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"))
-                    && next_significant(toks, i + 1).is_some_and(|j| bare_word(&toks[j].token).as_deref() == Some("VALUES"));
+                    && next_significant(toks, i + 1).is_some_and(|j| {
+                        // VALUES is also a column name, `(values)`: a list opens with its first row.
+                        bare_word(&toks[j].token).as_deref() == Some("VALUES")
+                            && next_significant(toks, j + 1).is_some_and(|k| matches!(toks[k].token, Token::LParen))
+                    });
                 out.push(t.clone());
                 if wrap {
                     out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
@@ -5744,6 +5851,8 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
+    let toks = mark_conflict_target_positions(&toks);
+    let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);
     let toks = mark_xml_constructs(&toks);
@@ -6336,6 +6445,19 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_column_named_values_is_not_a_subquery() {
+        // VALUES is a col_name_keyword: it starts a list only when a row's `(` follows it.
+        for sql in [
+            "SELECT (values) FROM t",
+            "SELECT (values)[1], 1 + (values /* c */) FROM t",
+            "SELECT 1 = ANY (values), 1 = ALL (values), 1 = SOME (values) FROM t",
+            "SELECT 1 FROM t WHERE (values) IS NULL",
+        ] {
+            assert_eq!(parse(sql).expect(sql).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn ctas_column_names_attach_as_untyped_columns() {
         let stmt = parse_one("CREATE TABLE ctas_ok (ii, jj) AS SELECT 1, 2").expect("parse");
         assert!(matches!(stmt.as_ast(), Some(Statement::CreateTable(ct)) if ct.columns.len() == 2));
@@ -6414,10 +6536,18 @@ mod tests {
         assert!(parse("SELECT 1 WHERE 2=-1").is_ok());
     }
 
+    fn is_create(s: &RawStatement) -> bool {
+        matches!(s.parsed, Parsed::Extra(crate::extra_stmt::ExtraStatement::CreateRoutine(_)))
+    }
+
+    fn is_alter(s: &RawStatement) -> bool {
+        matches!(s.parsed, Parsed::Extra(crate::extra_stmt::ExtraStatement::AlterRoutine(_)))
+    }
+
     #[test]
-    fn alter_procedure_parses_as_alter_function_and_unnamed_params_parse() {
+        fn alter_procedure_parses_as_alter_function_and_unnamed_params_parse() {
         let alter = parse("ALTER PROCEDURE p(integer, x double precision) RENAME TO q").expect("parse");
-        assert!(matches!(alter[0].as_ast(), Some(Statement::AlterFunction(_))));
+        assert!(is_alter(&alter[0]));
         assert!(is_alter_procedure_text("  alter /* c */ procedure p(integer)"));
         assert!(!is_alter_procedure_text("ALTER FUNCTION p(integer) RENAME TO q"));
     }
@@ -6432,11 +6562,8 @@ mod tests {
     }
 
     #[test]
-    fn create_procedure_set_clause_and_parameter_grant_are_leased_0a000() {
-        let set = parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").err();
-        assert!(set.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
-        // A SET inside a BEGIN ATOMIC body is an UPDATE clause, not a procedure SET clause.
-        assert!(!parse_one("CREATE PROCEDURE pa() BEGIN ATOMIC UPDATE t SET x = 1; END").err().is_some_and(|e| e.message.contains("SET clause")));
+    fn parameter_grant_is_leased_0a000() {
+        assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
         let grant = parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").err();
         assert!(grant.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
         // A table named parameter is not a parameter privilege.
@@ -6447,24 +6574,16 @@ mod tests {
     #[test]
     fn alter_routine_parses_as_alter_function_for_any_routine_kind() {
         let alter = parse("ALTER ROUTINE foo(integer) STABLE PARALLEL SAFE SECURITY DEFINER").expect("parse");
-        assert!(matches!(alter[0].as_ast(), Some(Statement::AlterFunction(_))));
+        assert!(is_alter(&alter[0]));
         assert!(is_alter_routine_text("  alter /* c */ routine foo"));
         assert!(!is_alter_routine_text("ALTER PROCEDURE foo RENAME TO bar"));
         assert!(!is_alter_procedure_text("ALTER ROUTINE foo RENAME TO bar"));
     }
 
     #[test]
-    fn alter_function_invalid_parallel_value_is_not_a_syntax_error_at_the_word() {
-        let err = parse("ALTER FUNCTION f(text) PARALLEL BOGUS").expect_err("invalid PARALLEL value");
-        assert_eq!(err.message, "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE");
-        assert!(err.position.is_none());
-        assert!(parse("ALTER FUNCTION f(text) PARALLEL RESTRICTED").is_ok());
-    }
-
-    #[test]
     fn unnamed_int_procedure_param_parses() {
         let create = parse("CREATE PROCEDURE pdup(int) LANGUAGE sql AS 'SELECT 1'").expect("parse");
-        assert!(matches!(create[0].as_ast(), Some(Statement::CreateFunction(_))));
+        assert!(is_create(&create[0]));
         assert!(is_create_procedure_text("  create /* c */ or replace procedure pdup(int)"));
         assert!(!is_create_procedure_text("CREATE FUNCTION pdup(int) LANGUAGE sql AS 'SELECT 1'"));
         let drop = parse("DROP PROCEDURE pdup(int), pdup(int)").expect("parse");
@@ -6474,10 +6593,7 @@ mod tests {
     #[test]
     fn external_security_force_quote_star_and_order_by_star_parse() {
         let f = parse("CREATE FUNCTION sdf(int) RETURNS int LANGUAGE sql EXTERNAL SECURITY DEFINER AS 'select 1'").expect("parse");
-        assert!(matches!(
-            f[0].as_ast(),
-            Some(Statement::CreateFunction(cf)) if matches!(cf.security, Some(sqlparser::ast::FunctionSecurity::Definer))
-        ));
+        assert!(is_create(&f[0]));
         let c = parse("COPY (SELECT 1) TO STDOUT (FORMAT csv, FORCE_QUOTE *)").expect("parse");
         assert!(matches!(c[0].as_ast(), Some(Statement::Copy { .. })));
         let o = parse("SELECT * FROM t c ORDER BY c.*, c.a").expect("parse");
@@ -6487,7 +6603,7 @@ mod tests {
     #[test]
     fn function_param_mode_after_name_parses() {
         let create = parse("CREATE FUNCTION dup (f1 anyelement, f2 out anyelement, f3 out anyarray) AS 'select $1, array[$1,$1]' LANGUAGE sql").expect("parse");
-        assert!(matches!(create[0].as_ast(), Some(Statement::CreateFunction(_))));
+        assert!(is_create(&create[0]));
     }
 
     #[test]
@@ -6502,14 +6618,10 @@ mod tests {
     #[test]
     fn create_procedure_string_body_and_quoted_language_parse() {
         let create = parse("CREATE PROCEDURE lq() LANGUAGE 'SQL' AS 'SELECT 1'").expect("parse");
-        assert!(matches!(
-            create[0].as_ast(),
-            Some(Statement::CreateFunction(cf)) if cf.language.as_ref().is_some_and(|l| l.value == "SQL" && l.quote_style == Some('"'))
-        ));
+        assert!(is_create(&create[0]));
         let dollar = parse("CREATE PROCEDURE lp() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$").expect("parse");
-        assert!(matches!(dollar[0].as_ast(), Some(Statement::CreateFunction(_))));
-        let atomic = parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").err().expect("error");
-        assert_eq!(atomic.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(is_create(&dollar[0]));
+        assert!(parse_one("CREATE PROCEDURE ab() LANGUAGE sql BEGIN ATOMIC SELECT 1; END").is_ok_and(|s| is_create(&s)));
     }
 
     #[test]

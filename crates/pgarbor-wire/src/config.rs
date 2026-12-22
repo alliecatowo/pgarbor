@@ -166,8 +166,8 @@ impl ServerConfig {
                 .with_hint("use a loopback TCP or Unix-domain socket listener"));
         }
         for l in &self.listen {
-            if let ListenAddr::Tcp { host, .. } = l {
-                if !is_loopback_host(host) {
+            if let ListenAddr::Tcp { host, .. } = l
+                && !is_loopback_host(host) {
                     if !self.allow_nonloopback {
                         return Err(PgError::new(
                             SqlState::INSUFFICIENT_PRIVILEGE,
@@ -182,7 +182,6 @@ impl ServerConfig {
                         ));
                     }
                 }
-            }
         }
         Ok(())
     }

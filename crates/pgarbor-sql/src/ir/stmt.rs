@@ -178,7 +178,24 @@ pub struct Arbiter {
     pub any_unique: bool,
     /// `ON CONFLICT (cols) WHERE pred` partial-index predicate (over the target columns).
     pub index_predicate: Option<BoundExpr>,
+    /// The clause as written, for printing a stored definition.
+    pub spec: ArbiterSpec,
 }
+
+/// What was written after `ON CONFLICT` (amendment pgarbor-sql-routine-statements).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArbiterSpec {
+    /// No target.
+    Any,
+    /// `ON CONSTRAINT name`.
+    Constraint { name: String, oid: Oid },
+    /// `(elements) [WHERE predicate]`, over the target's columns, in written order.
+    Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr> },
+}
+
+/// Range-table alias of a query source inside the projection that converts its columns to the types of the
+/// INSERT target.
+pub const COERCED_SOURCE_ALIAS: &str = "*SELECT*";
 
 /// The `DO NOTHING` / `DO UPDATE` action.
 // CONTRACT
@@ -217,12 +234,17 @@ pub struct BoundInsert {
     /// attnum order; for `DefaultValues` empty).
     pub columns: Vec<i16>,
     pub source: InsertSource,
+    /// Whether the binder wrapped the query source in a column-coercion projection.
+    pub source_coercion: bool,
     pub overriding: Option<Overriding>,
     pub on_conflict: Option<BoundOnConflict>,
     pub returning: Vec<TargetEntry>,
     /// Range entries of the `old` and `new` rows; 0 unless `returning` reads one of them. Never scanned.
     pub old_rt: u32,
     pub new_rt: u32,
+    /// The column list as written, kept only when an entry has a subscript or field selector:
+    /// `source` holds one folded value per column, which the deparser cannot print back.
+    pub written: Option<Box<WrittenInsert>>,
 }
 
 /// A rule command (`binder::rule_ddl`), executed by the catalog writer.
@@ -531,7 +553,10 @@ pub enum AlterAction {
     /// `validate_domain_constraint(domain, name)`.
     ValidateDomainConstraint { domain: Oid, name: String },
     /// `alter_function_attrs(func, &changes)`.
-    FunctionAttrs { func: Oid, changes: FunctionChanges },
+    /// `config` holds the SET / RESET clauses; the executor adds their result to `changes`.
+    FunctionAttrs { func: Oid, changes: FunctionChanges, config: Vec<ConfigChange> },
+    /// `function_depends_on_extension(func, extension, remove)`: `[NO] DEPENDS ON EXTENSION`.
+    FunctionExtension { func: Oid, extension: Oid, remove: bool },
     /// `rename_function(func, new_name, rewriter)`.
     RenameFunction { func: Oid, new_name: String },
     /// `set_function_schema(func, new_schema, rewriter)`.
@@ -554,7 +579,7 @@ pub enum AlterAction {
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
     /// Generic `alter_owner(addr, new_owner)` for objects without a dedicated variant.
     Owner { addr: ObjectAddress, new_owner: Oid },
-    /// `ALTER PROCEDURE` / `ALTER ROUTINE`: runs `inner` (a function action) but reports `tag`.
+    /// Runs `inner` but reports `tag` as the command tag (`ALTER PROCEDURE`, `ALTER ROUTINE`, `ALTER AGGREGATE`, `ALTER DOMAIN`).
     Routine { tag: &'static str, inner: Box<AlterAction> },
 }
 
@@ -595,7 +620,8 @@ impl AlterAction {
             AlterAction::FunctionAttrs { .. }
             | AlterAction::RenameFunction { .. }
             | AlterAction::SetFunctionSchema { .. }
-            | AlterAction::FunctionOwner { .. } => "ALTER FUNCTION",
+            | AlterAction::FunctionOwner { .. }
+            | AlterAction::FunctionExtension { .. } => "ALTER FUNCTION",
             AlterAction::Role { .. } | AlterAction::RenameRole { .. } | AlterAction::RoleConfig { .. } => "ALTER ROLE",
             AlterAction::RenameDatabase { .. }
             | AlterAction::DatabaseOwner { .. }
@@ -607,13 +633,27 @@ impl AlterAction {
     }
 }
 
-/// CREATE FUNCTION / PROCEDURE (definition stored, execution later).
+/// CREATE FUNCTION / PROCEDURE.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateFunction {
-    /// `oid` is 0; the catalog allocates it.
+    /// `oid` is 0; the catalog allocates it. `config` is empty: the executor fills it from `config` below.
     pub function: Function,
     pub or_replace: bool,
+    /// `SET` clauses in written order (amendment pgarbor-sql-routine-statements).
+    pub config: Vec<ConfigChange>,
+}
+
+/// One `SET` / `RESET` clause of a routine. Applying it needs the session settings (current values,
+/// canonical names, validation), so the executor turns the list into `proconfig` entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    /// The items of the value list, not yet joined.
+    Set { name: String, values: Vec<String> },
+    FromCurrent { name: String },
+    /// `RESET name` / `SET name TO DEFAULT`: drops an earlier entry.
+    Reset { name: String },
+    ResetAll,
 }
 
 /// DROP [IF EXISTS] kind names [CASCADE|RESTRICT] (`DropKind::Role` included).
@@ -917,14 +957,37 @@ pub struct BoundCall {
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceKind {
-    Vacuum,
-    VacuumAnalyze,
-    Analyze,
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
     ReindexConcurrently,
     Cluster,
     Checkpoint,
+}
+
+/// `VACUUM` or `ANALYZE` with its options checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundVacuum {
+    /// The command is VACUUM (else ANALYZE).
+    pub vacuum: bool,
+    /// Collect statistics (always for ANALYZE).
+    pub analyze: bool,
+    pub full: bool,
+    pub skip_locked: bool,
+    /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
+    pub only_database_stats: bool,
+    /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
+    pub verbose: Option<String>,
+    /// Empty = every table the role may maintain.
+    pub targets: Vec<VacuumTarget>,
+}
+
+/// One relation of the command, in written order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VacuumTarget {
+    /// Any `pg_class` OID; the executor skips kinds it cannot process with a WARNING.
+    pub relation: Oid,
+    pub only: bool,
+    pub columns: Vec<String>,
 }
 
 /// What a large-object DDL statement changes.
@@ -995,6 +1058,8 @@ pub enum BoundStatement {
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },
     Maintenance { kind: MaintenanceKind, targets: Vec<Oid> },
+    /// `VACUUM` / `ANALYZE` (amendment pgarbor-sql-statistics).
+    Vacuum(Box<BoundVacuum>),
 
     // --- session / transaction / utility ---
     Transaction(TransactionStmt),
@@ -1094,9 +1159,8 @@ impl BoundStatement {
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
+            BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze => "VACUUM",
-                MaintenanceKind::Analyze => "ANALYZE",
                 MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
@@ -1210,4 +1274,29 @@ fn drop_kind_word(k: DropKind) -> &'static str {
         DropKind::Aggregate => "AGGREGATE",
         DropKind::Role => "ROLE",
     }
+}
+
+/// The unfolded form of an INSERT with indirected column targets.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenInsert {
+    /// One per column-list entry, in written order.
+    pub targets: Vec<WrittenTarget>,
+    /// One value per target in each `VALUES` row; empty for a query source, whose outputs already
+    /// follow `targets`.
+    pub rows: Vec<Vec<BoundExpr>>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenTarget {
+    pub attnum: i16,
+    pub path: Vec<TargetStep>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetStep {
+    Field(String),
+    Subscript { items: Vec<crate::ir::SubscriptItem>, is_slice: bool },
 }

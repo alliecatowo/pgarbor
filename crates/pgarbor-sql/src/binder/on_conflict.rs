@@ -44,8 +44,8 @@ use super::scope::{add_namespace_for_range, add_range_entry};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{Arbiter, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_WHERE_MARKER};
+use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
+use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
 /// target first, so it is always entry 1).
@@ -65,10 +65,19 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
         OnConflictAction::DoUpdate(du) => {
             // PG transformOnConflictArbiter (parse_clause.c): DO UPDATE needs an inference
             // specification or a constraint name. The clause position is not carried by sqlparser 0.63.
-            if oc.conflict_target.is_none() {
+            // The parser marks a missing inference list with CONFLICT_NO_TARGET_MARKER, whose span is
+            // the ON keyword.
+            let marker = match &oc.conflict_target {
+                None => None,
+                Some(ConflictTarget::Columns(cols)) if cols.len() == 1 && cols[0].value.starts_with(CONFLICT_NO_TARGET_MARKER) => {
+                    Some(b.pos_span(cols[0].span))
+                }
+                Some(_) => None,
+            };
+            if oc.conflict_target.is_none() || marker.is_some() {
                 return Err(PgError::syntax(
                     "ON CONFLICT DO UPDATE requires inference specification or constraint name",
-                    None,
+                    marker.flatten().or_else(|| on_conflict_position(b)),
                 )
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
@@ -100,7 +109,7 @@ fn no_arbiter_error() -> PgError {
 /// check of the named-constraint form.
 fn infer_arbiter(b: &mut Binder, spec: Option<&ConflictTarget>, target: &TargetTable, do_update: bool) -> Result<Arbiter> {
     match spec {
-        None => Ok(Arbiter { indexes: Vec::new(), any_unique: true, index_predicate: None }),
+        None => Ok(Arbiter { indexes: Vec::new(), any_unique: true, index_predicate: None, spec: ArbiterSpec::Any }),
         Some(ConflictTarget::Columns(idents)) => infer_by_columns(b, idents, target),
         Some(ConflictTarget::OnConstraint(name)) => infer_by_constraint(b, name, target, do_update),
     }
@@ -113,6 +122,11 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut attnums: Vec<i16> = Vec::with_capacity(idents.len());
     let mut exprs: Vec<BoundExpr> = Vec::new();
     let mut predicate: Option<BoundExpr> = None;
+    let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
+    let (pos, idents) = match idents.split_first() {
+        Some((marker, rest)) if marker.value == CONFLICT_TARGET_MARKER => (b.pos_span(marker.span), rest),
+        _ => (None, idents),
+    };
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
             predicate = Some(bind_inference_expr(b, text, id, target)?);
@@ -120,6 +134,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
         if let Some(text) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
             let bound = bind_inference_expr(b, text, id, target)?;
+            elements.push(bound.clone());
             // A parenthesized column (`((c))`) is the plain column, as in PG's parse tree.
             let plain = match &bound.kind {
                 ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => Some(c.attnum),
@@ -140,9 +155,11 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             continue;
         }
         let name = b.ident(id);
-        let pos = b.pos_span(id.span);
         let attnum = match target.live_columns().find(|c| c.name == name) {
-            Some(c) => c.attnum,
+            Some(c) => {
+                elements.push(BoundExpr::column(0, TARGET_RT, c.attnum, c.ty));
+                c.attnum
+            }
             None => return Err(diag::undefined_column(None, &name, pos)),
         };
         if !attnums.contains(&attnum) {
@@ -150,6 +167,11 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
     }
     attnums.sort_unstable();
+    let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
+    if super::plhook::defer_arbiter_inference(b.src) {
+        // PG picks the arbiter indexes when the statement is planned.
+        return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
 
     let env = b.env;
     let mut matched: Vec<&Index> = Vec::new();
@@ -173,7 +195,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
-    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None })
+    Ok(Arbiter { indexes: matched.iter().map(|i| i.oid).collect(), any_unique: false, index_predicate: None, spec })
 }
 
 /// `ON CONSTRAINT name`: the index backing the named constraint of the target (PG
@@ -197,6 +219,12 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
             ))
         }
     };
+    let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
+    if super::plhook::defer_arbiter_inference(b.src) {
+        // PG looks only the name up at parse analysis; `infer_arbiter_indexes` and the executor
+        // check the index itself.
+        return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
+    }
     if constraint.index == 0 {
         return Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
@@ -214,7 +242,7 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         ));
     }
     check_arbiters_immediate(&[idx], target)?;
-    Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None })
+    Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
 }
 
 /// Deferrable unique/exclusion indexes cannot arbitrate: PG raises this from the executor
@@ -285,6 +313,39 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// The element text was parsed on its own, so the positions inside it count from 1 at its start. Move
 /// them to the query: `start` is the element's position in the query (an error without a position is
 /// reported at the element).
+/// Position of the `ON` of `ON CONFLICT DO ...` (PG's clause location). sqlparser keeps no span for the
+/// clause, so the source is searched for the last `on conflict` (word-bounded) followed by `do`.
+fn on_conflict_position(b: &Binder) -> Option<u32> {
+    let lower = b.src.text().to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let is_word = |i: usize| i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let word_at = |i: usize, w: &str| lower[i..].starts_with(w) && !is_word(i + w.len());
+    let mut found = None;
+    let mut from = 0usize;
+    while let Some(i) = lower[from..].find("on") {
+        let start = from + i;
+        from = start + 2;
+        if (start > 0 && is_word(start - 1)) || !word_at(start, "on") {
+            continue;
+        }
+        let conflict = skip_ws(start + 2);
+        if conflict == start + 2 || !word_at(conflict, "conflict") {
+            continue;
+        }
+        let after = skip_ws(conflict + "conflict".len());
+        if after > conflict + "conflict".len() && word_at(after, "do") {
+            found = Some(start);
+        }
+    }
+    found.map(|start| b.src.pos_of_byte(start))
+}
+
 fn rebase_position(e: PgError, start: Option<u32>) -> PgError {
     match (start, e.position) {
         (Some(s), Some(p)) => e.with_position(s.saturating_add(p.saturating_sub(1))),

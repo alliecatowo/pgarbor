@@ -13,11 +13,11 @@
 //! - `ShortWrite(n)` → perform `write(offset, &buf[..n])` (if n > 0) and return `Ok(n)`.
 //! - `FsyncFail` → `FileState::fsync_fail(sector_size, &mut ctl.crash_rng())`, return EIO.
 //! - `Crash` → `Err(FaultController::crash_error())`, no effect.
-//! Kinds: read_at=Read, write_at=Write, sync_data=SyncData, sync_all=SyncAll, len=Len,
-//! set_len=SetLen, try_lock=Lock, unlock=Unlock. `len`, `try_lock`, `unlock` and `Read` never
-//! mutate. Writes on a read-only handle → PermissionDenied (checked before `decide`, not counted).
-//! Locks: emulate like `MemFile` using `FileState::{shared_locks, exclusive_lock}` + this
-//! handle's `held`; `Drop` releases held locks (implemented below).
+//!   Kinds: read_at=Read, write_at=Write, sync_data=SyncData, sync_all=SyncAll, len=Len,
+//!   set_len=SetLen, try_lock=Lock, unlock=Unlock. `len`, `try_lock`, `unlock` and `Read` never
+//!   mutate. Writes on a read-only handle → PermissionDenied (checked before `decide`, not counted).
+//!   Locks: emulate like `MemFile` using `FileState::{shared_locks, exclusive_lock}` + this
+//!   handle's `held`; `Drop` releases held locks (implemented below).
 use crate::controller::{Decision, FaultController};
 use crate::disk::FileState;
 use crate::plan::OpKind;

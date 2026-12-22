@@ -18,7 +18,7 @@
 //!    superblocks) over seeds 0..16 passes.
 //! 6. `repro_from_env`: if `scheduler::env_repro()` is Some, run exactly that scenario and print
 //!    its report (lets humans replay failures).
-//! Every assertion message must include `report.repro`.
+//!    Every assertion message must include `report.repro`.
 
 use pgarbor_common::{CommitSeq, Result};
 use pgarbor_fault::scheduler::{

@@ -62,7 +62,7 @@ use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, TypeEnv, TypeId};
 use sqlparser::ast::{
     ArrayElemTypeDef, ColumnDef, ColumnOption, CreateTable, CreateTableOptions, DataType, Expr, GeneratedAs,
-    GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr, SequenceOptions as AstSequenceOption, SqlOption,
+    GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr, SequenceOptions as AstSequenceOption, SqlOption, UnaryOperator,
 };
 
 use super::context::{Binder, ExprCtx};
@@ -438,27 +438,17 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
         return Err(syntax_near(&opt.to_string(), None));
     };
     let name = fold_ident(key);
-    if name != "fillfactor" {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\"")));
-    }
-    let text = value.to_string();
-    let n: i64 = match text.trim().parse() {
-        Ok(n) => n,
-        Err(_) => {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("invalid value for integer option \"fillfactor\": {text}"),
-            ))
-        }
+    // `defGetString` (define.c): the option is the text of the value, not its SQL spelling, so
+    // '70', E'70', $$70$$ and "70" are all 70. A leading `+` is dropped by the grammar (NumericOnly).
+    let text = match value {
+        Expr::Value(v) => v.value.clone().into_string().unwrap_or_else(|| value.to_string()),
+        Expr::Identifier(word) => fold_ident(word),
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => expr.to_string(),
+        _ => value.to_string(),
     };
-    if !(10..=100).contains(&n) {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            format!("value {n} out of bounds for option \"fillfactor\""),
-        )
-        .with_detail("Valid values are between \"10\" and \"100\"."));
-    }
-    Ok(format!("fillfactor={n}"))
+    // Names, types and ranges are checked by the catalog; the text is stored as written.
+    pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
+    Ok(format!("{name}={text}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1008,8 +998,8 @@ mod tests {
         let err = storage_option(&kv("fillfactor", "5")).err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(SqlState::INVALID_PARAMETER_VALUE));
         assert_eq!(err.map(|e| e.message).as_deref(), Some("value 5 out of bounds for option \"fillfactor\""));
-        let err = storage_option(&kv("autovacuum_enabled", "on")).err();
-        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"autovacuum_enabled\""));
+        let err = storage_option(&kv("nosuch_parameter", "on")).err();
+        assert_eq!(err.map(|e| e.message).as_deref(), Some("unrecognized parameter \"nosuch_parameter\""));
     }
 
     #[test]

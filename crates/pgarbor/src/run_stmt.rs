@@ -25,6 +25,7 @@
 //!      `session_utility::*`; `Prepare/Execute/Deallocate` -> `prepared::*`;
 //!    * `Lock` additionally requires a transaction block (`require_transaction_block("LOCK TABLE")`);
 //!      `Maintenance` of `Vacuum` inside a block: 25001 `VACUUM cannot run inside a transaction block`;
+//!      outside a block `Vacuum` runs in `vacuum_in_own_transactions`, one transaction per relation;
 //!      `CreateDatabase`/`DropDatabase`: 25001 `CREATE DATABASE cannot run inside a transaction block`
 //!      (then the executor's 0A000);
 //!    * `Explain` whose inner statement is `Execute`: substitute the prepared statement's bound inner
@@ -47,17 +48,19 @@ use std::sync::Arc;
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::{BackendState, Txn};
+use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::{execute_with_channel, ExecResult};
+use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -79,6 +82,29 @@ pub struct ParamValues {
 pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 8;
 
 impl Session {
+    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
+    fn reject_concurrent_partitioned_drop(&mut self, drop: &BoundDrop) -> Result<()> {
+        let env = self.refresh_env()?;
+        for target in &drop.targets {
+            let partitioned = match env.lookup_class(target.schema.as_deref(), &target.name)? {
+                Some(ClassRef::Index(oid)) => {
+                    let snap = env.snapshot();
+                    snap.index(oid)
+                        .and_then(|i| snap.relation(i.table))
+                        .is_some_and(|t| t.kind == RelKind::PartitionedTable)
+                }
+                _ => false,
+            };
+            if partitioned {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cannot drop partitioned index \"{}\" concurrently", target.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Run one parsed statement end to end (module docs). Returns the output with notices and
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
@@ -218,6 +244,12 @@ impl Session {
         let BindOutput { statement, param_types, notices: bind_notices } = bound;
         notices.extend(bind_notices);
 
+        if let BoundStatement::Drop(drop) = &statement {
+            if raw.drops_index_concurrently()? {
+                self.reject_concurrent_partitioned_drop(drop)?;
+            }
+        }
+
         // Step 5: session-level statements never reach the executor.
         if let Some(mut result) = self.exec_session_statement(&statement)? {
             if let (Some(tag), StatementResult::Command { tag: completion }) = (raw.session_completion_tag(), &mut result) {
@@ -232,12 +264,17 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze, .. } => {
+            BoundStatement::Vacuum(v) if v.vacuum => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
-            BoundStatement::Noop { tag, .. } if tag == "VACUUM" => self.prevent_in_transaction_block("VACUUM")?,
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
+            }
+            BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets } => {
+                let env = self.refresh_env()?;
+                pgarbor_exec::utility::check_partitioned_reindex(env.snapshot(), targets, |command| {
+                    self.prevent_in_transaction_block(command)
+                })?;
             }
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
                 self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
@@ -245,6 +282,13 @@ impl Session {
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
             _ => {}
+        }
+
+        // Outside a transaction block VACUUM and ANALYZE commit between relations.
+        if let BoundStatement::Vacuum(v) = &statement {
+            if self.block == BlockState::Started {
+                return self.vacuum_in_own_transactions(v, notices);
+            }
         }
 
         let mut statement = statement;
@@ -301,6 +345,51 @@ impl Session {
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
+    }
+
+    /// VACUUM / ANALYZE that is not part of a transaction block: with several relations, the
+    /// listing transaction is committed and each relation gets its own, so one relation's locks
+    /// are released before the next is waited for. An error keeps the work already committed.
+    fn vacuum_in_own_transactions(&mut self, v: &BoundVacuum, notices: &mut Vec<PgError>) -> Result<StatementResult> {
+        let command = if v.vacuum { "VACUUM" } else { "ANALYZE" };
+        let limits = self.live_txn()?.limits();
+        let env = self.refresh_env()?;
+        let (work, side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_work_list(cx, v))?;
+        notices.extend(side.notices);
+        let own_transactions = work.len() > 1;
+        if own_transactions {
+            self.end_transaction(true)?;
+        }
+        for item in &work {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                if own_transactions {
+                    self.ensure_txn()?;
+                    let txn = self.live_txn()?;
+                    txn.set_limits(limits);
+                    txn.begin_statement()?;
+                }
+                let env = self.refresh_env()?;
+                match self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| vacuum_relation(cx, v, item)) {
+                    Ok(((), side)) => {
+                        notices.extend(side.notices);
+                        break;
+                    }
+                    // Only this relation is redone: the ones before it are committed.
+                    Err(e) if own_transactions && attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                        self.end_transaction(false)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if own_transactions {
+                self.end_transaction(true)?;
+            }
+        }
+        // The caller ends the statement's transaction as it does for any other.
+        self.ensure_txn()?;
+        Ok(StatementResult::Command { tag: command.to_string() })
     }
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
@@ -477,8 +566,6 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Vacuum | MaintenanceKind::VacuumAnalyze => "VACUUM",
-        MaintenanceKind::Analyze => "ANALYZE",
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
@@ -565,10 +652,6 @@ mod tests {
     #[test]
     fn command_names_for_read_only_errors() {
         assert_eq!(command_name(&BoundStatement::Empty), "statement");
-        assert_eq!(
-            command_name(&BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets: Vec::new() }),
-            "VACUUM"
-        );
         assert_eq!(
             command_name(&BoundStatement::DropDatabase { name: "d".into(), if_exists: false, force: false }),
             "DROP DATABASE"

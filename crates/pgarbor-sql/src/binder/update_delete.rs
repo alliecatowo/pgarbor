@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -72,19 +72,19 @@ const GENERATED_ALWAYS: SqlState = SqlState(*b"428C9");
 /// Bind an UPDATE statement (module docs).
 pub fn bind_update(b: &mut Binder, u: &Update) -> Result<BoundStatement> {
     if u.or.is_some() {
-        return Err(syntax_at("OR"));
+        return Err(clause_error(b, b.pos(u), "OR"));
     }
     if !u.order_by.is_empty() {
-        return Err(syntax_at("ORDER"));
+        return Err(clause_error(b, b.pos(u), "ORDER"));
     }
     if u.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+        return Err(clause_error(b, b.pos(u), "LIMIT"));
     }
     if u.output.is_some() {
-        return Err(syntax_at("OUTPUT"));
+        return Err(clause_error(b, b.pos(u), "OUTPUT"));
     }
     if !u.table.joins.is_empty() {
-        return Err(syntax_at("JOIN"));
+        return Err(clause_error(b, b.pos(u), "JOIN"));
     }
     if let Some(UpdateTableFromKind::BeforeSet(_)) = &u.from {
         return Err(syntax_at("FROM"));
@@ -111,16 +111,16 @@ pub fn bind_delete(b: &mut Binder, d: &Delete) -> Result<BoundStatement> {
         [] => return Err(syntax_at("FROM")),
     };
     if !only.joins.is_empty() {
-        return Err(syntax_at("JOIN"));
+        return Err(clause_error(b, b.pos(d), "JOIN"));
     }
     if !d.order_by.is_empty() {
-        return Err(syntax_at("ORDER"));
+        return Err(clause_error(b, b.pos(d), "ORDER"));
     }
     if d.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+        return Err(clause_error(b, b.pos(d), "LIMIT"));
     }
     if d.output.is_some() {
-        return Err(syntax_at("OUTPUT"));
+        return Err(clause_error(b, b.pos(d), "OUTPUT"));
     }
     let (name, alias) = plain_table_target(&only.relation)?;
     b.scopes.push(QueryScope::new(ScopeKind::Delete));
@@ -196,6 +196,9 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut upd =
         BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
+    if b.storing_definition {
+        return Ok(BoundStatement::Update(Box::new(upd)));
+    }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
@@ -221,6 +224,9 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
+    if b.storing_definition {
+        return Ok(BoundStatement::Delete(Box::new(del)));
+    }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
@@ -535,6 +541,49 @@ fn target_alias(b: &Binder, target_rt: u32) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// 42601 `syntax error at or near "tok"` for constructs PGArbor rejects (MySQL/SQLite/MSSQL extras).
+/// PG's error for a clause keyword the grammar does not take here. The clause has no span of its own, so
+/// its position is the first top-level occurrence of the keyword after the statement start `from`.
+fn clause_error(b: &Binder, from: Option<u32>, word: &str) -> PgError {
+    match top_level_keyword(b, from, word) {
+        Some((pos, text)) => diag::syntax_error_near(&text, Some(pos)),
+        None => syntax_at(word),
+    }
+}
+
+/// The first bare `word` (case-insensitive) outside parentheses, quotes and comments, from char position
+/// `from` (or the text start) up to the statement's `;`: its position and source spelling.
+fn top_level_keyword(b: &Binder, from: Option<u32>, word: &str) -> Option<(u32, String)> {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location().ok()?;
+    let mut tokens = tokens.into_iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).peekable();
+    let mut depth = 0usize;
+    let mut after_period = false;
+    while let Some(token) = tokens.next() {
+        let Some(pos) = b.src.pos_of_span(token.span) else { continue };
+        if from.is_some_and(|start| pos < start) {
+            continue;
+        }
+        let qualified = after_period;
+        after_period = matches!(token.token, Token::Period);
+        match token.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::SemiColon if depth == 0 => return None,
+            Token::Word(w) if depth == 0 && !qualified && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => {
+                if !word.eq_ignore_ascii_case("ORDER") || tokens.peek().is_some_and(|t| {
+                    matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("BY"))
+                }) {
+                    return Some((pos, w.value));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn syntax_at(token: &str) -> PgError {
     diag::syntax_error_near(token, None)
 }

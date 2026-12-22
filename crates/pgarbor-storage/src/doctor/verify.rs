@@ -50,9 +50,9 @@ pub struct TreeStats {
 ///   subtree inside one tree)"; use `seen_in_tree` (fresh per tree).
 /// - non-root leaf with 0 entries → Warning; root leaf with 0 entries → Warning ("empty tree
 ///   should use the null root").
-/// `seen_global` accumulates every page visited (for unreachable accounting); pages already in it
-/// from another tree are still verified only once (skip descent when already global-seen AND
-/// verified, i.e. shared subtrees across branches are checked once).
+///   `seen_global` accumulates every page visited (for unreachable accounting); pages already in it
+///   from another tree are still verified only once (skip descent when already global-seen AND
+///   verified, i.e. shared subtrees across branches are checked once).
 #[allow(unused_variables)]
 pub fn verify_tree(
     src: &dyn PageSource,
@@ -218,7 +218,7 @@ fn corrupt_issue(e: &PgError, fallback: Option<PageId>, tree: Option<&str>) -> I
 
 /// Half-open key range `[lo, hi)` test.
 fn in_bounds(key: &[u8], lo: Option<&[u8]>, hi: Option<&[u8]>) -> bool {
-    lo.map_or(true, |l| key >= l) && hi.map_or(true, |h| key < h)
+    lo.is_none_or(|l| key >= l) && hi.is_none_or(|h| key < h)
 }
 
 fn has_error_since(issues: &[Issue], from: usize) -> bool {
@@ -446,8 +446,8 @@ impl<'a> TreeCheck<'a> {
         issues: &mut Vec<Issue>,
     ) -> Result<Vec<Frame>> {
         let id = f.id;
-        if let Some(want) = f.expect_level {
-            if want != 0 {
+        if let Some(want) = f.expect_level
+            && want != 0 {
                 issues.push(Issue::error(
                     Some(id),
                     Some(self.label),
@@ -455,7 +455,6 @@ impl<'a> TreeCheck<'a> {
                 ));
                 return Ok(Vec::new());
             }
-        }
         let spans = match leaf_spans(id, &page.payload) {
             Ok(s) => s,
             Err(e) => return self.fail(e, id, issues),
@@ -543,8 +542,8 @@ impl<'a> TreeCheck<'a> {
             Ok(v) => v,
             Err(e) => return self.fail(e, id, issues),
         };
-        if let Some(want) = f.expect_level {
-            if want != level {
+        if let Some(want) = f.expect_level
+            && want != level {
                 issues.push(Issue::error(
                     Some(id),
                     Some(self.label),
@@ -552,7 +551,6 @@ impl<'a> TreeCheck<'a> {
                 ));
                 return Ok(Vec::new());
             }
-        }
         if f.is_root {
             self.stats.height = level.saturating_add(1);
         }
@@ -582,15 +580,14 @@ impl<'a> TreeCheck<'a> {
                     format!("separator {i} lies outside the key range of its parent separators"),
                 ));
             }
-            if let Some(p) = prev {
-                if key <= p {
+            if let Some(p) = prev
+                && key <= p {
                     issues.push(Issue::error(
                         Some(id),
                         Some(self.label),
                         format!("separator keys out of order at separator {i}"),
                     ));
                 }
-            }
             prev = Some(key);
         }
         let n = spans.len();

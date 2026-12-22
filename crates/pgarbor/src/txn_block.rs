@@ -190,7 +190,7 @@ impl Session {
     /// LISTEN/NOTIFY applied (commit) or discarded (abort), GUC level ended. A commit first runs the
     /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
     /// anything else can fail.
-    fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
+    pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
         let checked = if commit { self.run_deferred() } else { Ok(()) };
         let ended = self.end_core_transaction(commit && checked.is_ok());
         checked?;

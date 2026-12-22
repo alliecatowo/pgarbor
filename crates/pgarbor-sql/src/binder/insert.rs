@@ -65,7 +65,7 @@ use crate::diag;
 use crate::ir::{
     AccessNeeded, BoundExpr, BoundInsert, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, ExprKind, FromItem,
     GroupBy, InsertSource, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, TargetColumn,
-    TargetEntry, TargetTable, ConflictAction, WcoKind, BoundValues,
+    TargetEntry, TargetTable, ConflictAction, WcoKind, BoundValues, WrittenInsert,
 };
 use pgarbor_catalog::model::RelKind;
 use pgarbor_types::{registry, TypeId};
@@ -82,6 +82,9 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     let mut bound = bound?;
     let scope = scope.ok_or_else(|| PgError::internal("binder: INSERT scope missing"))?;
     bound.range_table = scope.range_table;
+    if b.storing_definition {
+        return Ok(BoundStatement::Insert(Box::new(bound)));
+    }
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Insert));
@@ -196,21 +199,26 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
     // sqlparser 0.63 has no OVERRIDING clause in its `Insert` node; the parser strips it and passes it here.
     let overriding: Option<Overriding> = b.overriding.take();
 
-    let (source, columns) = match ins.source.as_deref() {
+    let mut written_rows = Vec::new();
+    let (source, columns, source_coercion) = match ins.source.as_deref() {
         None => {
             if explicit.is_some() {
                 return Err(diag::syntax_error_near("DEFAULT", b.pos(ins)));
             }
-            (InsertSource::DefaultValues, Vec::new())
+            (InsertSource::DefaultValues, Vec::new(), false)
         }
         Some(query) => {
             let cols: Vec<InsertCol> = match &explicit {
                 Some(list) => list.clone(),
                 None => implicit_column_list(&target).into_iter().map(InsertCol::whole).collect(),
             };
-            bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding)?
+            bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding, &mut written_rows)?
         }
     };
+
+    let written = explicit.as_ref().filter(|list| list.iter().any(|e| !e.path.is_empty())).map(|list| {
+        Box::new(WrittenInsert { targets: list.iter().map(InsertCol::written).collect(), rows: written_rows })
+    });
 
     // The target is visible again for ON CONFLICT and RETURNING (the source hid it).
     set_entry_visible(b, target_rt, true)?;
@@ -241,11 +249,13 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         ctes: Vec::new(),
         columns,
         source,
+        source_coercion,
         overriding,
         on_conflict,
         returning: returning.items,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
+        written,
     })
 }
 
@@ -286,7 +296,8 @@ fn bind_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
-) -> Result<(InsertSource, Vec<i16>)> {
+    written_rows: &mut Vec<Vec<BoundExpr>>,
+) -> Result<(InsertSource, Vec<i16>, bool)> {
     let plain = query.with.is_none()
         && query.order_by.is_none()
         && query.limit_clause.is_none()
@@ -308,14 +319,14 @@ fn bind_source(
                 ns.cols_visible = false;
             }
         }
-        let r = bind_values_source(b, vals, target, cols, explicit, overriding);
+        let r = bind_values_source(b, vals, target, cols, explicit, overriding, written_rows);
         for (i, rv, cv) in saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
                 ns.cols_visible = cv;
             }
         }
-        return r;
+        return r.map(|(source, columns)| (source, columns, false));
     }
     bind_query_source(b, query, target, target_rt, cols, explicit, overriding)
 }
@@ -331,6 +342,7 @@ fn bind_values_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
+    written_rows: &mut Vec<Vec<BoundExpr>>,
 ) -> Result<(InsertSource, Vec<i16>)> {
     let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(cols.len());
     let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
@@ -343,6 +355,7 @@ fn bind_values_source(
             name: col.name.clone(),
             ty: entry.value_ty(col.ty),
             indirect: entry.indirect(),
+            pos: entry.pos,
         });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
@@ -351,6 +364,9 @@ fn bind_values_source(
         let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
         for (cell, entry) in row.into_iter().zip(used.iter()) {
             cells.push(bind_entry_cell(target, entry, cell, overriding)?);
+        }
+        if used.iter().any(|e| !e.path.is_empty()) {
+            written_rows.push(cells.clone());
         }
         slots.push(cells);
     }
@@ -481,7 +497,7 @@ fn bind_query_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
-) -> Result<(InsertSource, Vec<i16>)> {
+) -> Result<(InsertSource, Vec<i16>, bool)> {
     set_entry_visible(b, target_rt, false)?;
     let qctx = QueryCtx { keep_unknown_outputs: true, ..QueryCtx::default() };
     let bound = select::bind_query(b, query, &qctx);
@@ -542,7 +558,7 @@ fn bind_query_source(
         }
     }
     let q = if needs_wrap { coercing_projection(b, q, target, used, &attnums, &positions)? } else { q };
-    Ok((InsertSource::Query(Box::new(q)), attnums))
+    Ok((InsertSource::Query(Box::new(q)), attnums, needs_wrap))
 }
 
 /// Projection over a query source with one output per target column (`attnums`). Each source output
@@ -589,7 +605,7 @@ fn coercing_projection(
     }
     let entry = RangeEntry {
         kind: RangeKind::Subquery { query: Box::new(inner) },
-        alias: "*SELECT*".to_string(),
+        alias: crate::ir::COERCED_SOURCE_ALIAS.to_string(),
         columns: range_columns,
         lateral: false,
         visible: true,

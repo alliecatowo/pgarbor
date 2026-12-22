@@ -170,6 +170,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::AmProc => "function of access method",
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
+        ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
         ObjClass::EventTrigger => "event trigger",
@@ -427,6 +428,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
+            | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
             | ObjClass::TsConfig
@@ -493,6 +495,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Conversion
             | ObjClass::Collation
             | ObjClass::Extension
+            | ObjClass::Statistic
             | ObjClass::Language
             | ObjClass::EventTrigger
             | ObjClass::TsConfig
