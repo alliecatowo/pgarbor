@@ -1,0 +1,315 @@
+{
+  "case_id": "cmd-analyze.verbose-and-legacy-forms",
+  "case_sha256": "0534b0073f4d1ca5a2f10763fa6c01d78bfa17e71bd32514a39e4fdf83b21e90",
+  "format": "pgarbor-expected/1",
+  "reference": {
+    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
+    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
+    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+  },
+  "transcript": {
+    "case_id": "cmd-analyze.verbose-and-legacy-forms",
+    "endpoint": "reference",
+    "setup": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "CREATE TABLE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          },
+          {
+            "columns": [],
+            "command_tag": "INSERT 0 10",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "setup",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ],
+    "steps": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "analyzing \"public.an_vb\"",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "\"an_vb\": scanned 1 of 1 pages, containing 10 live rows and 0 dead rows; 10 rows in sample, 10 estimated total rows",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "finished analyzing table \"<database>.public.an_vb\"\navg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s\nbuffer usage: 203 hits, 0 reads, 0 dirtied\nWAL usage: 5 records, 0 full page images, 884 bytes, 0 buffers full\nsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          }
+        ],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ANALYZE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 1,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ANALYZE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 2,
+        "kind": "sql",
+        "notices": [
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "analyzing \"public.an_vb\"",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "\"an_vb\": scanned 1 of 1 pages, containing 10 live rows and 0 dead rows; 10 rows in sample, 10 estimated total rows",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "finished analyzing table \"<database>.public.an_vb\"\navg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s\nbuffer usage: 18 hits, 0 reads, 0 dirtied\nWAL usage: 3 records, 0 full page images, 208 bytes, 0 buffers full\nsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          }
+        ],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ANALYZE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 3,
+        "kind": "sql",
+        "notices": [
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "analyzing \"public.an_vb\"",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "\"an_vb\": scanned 1 of 1 pages, containing 10 live rows and 0 dead rows; 10 rows in sample, 10 estimated total rows",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          },
+          {
+            "context": null,
+            "detail": null,
+            "hint": null,
+            "message": "finished analyzing table \"<database>.public.an_vb\"\navg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s\nbuffer usage: 16 hits, 0 reads, 0 dirtied\nWAL usage: 2 records, 0 full page images, 152 bytes, 0 buffers full\nsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s",
+            "severity": "INFO",
+            "sqlstate": "00000"
+          }
+        ],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ANALYZE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 4,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "BEGIN",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "T"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 5,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ANALYZE",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "T"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 6,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "COMMIT",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 7,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 3,
+                "format": 0,
+                "name": "attname",
+                "table_oid": 12053,
+                "type_oid": 19,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 2",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "id"
+              ],
+              [
+                "v"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "case_id": "cmd-alter-database.rename-current-database-rejected",
+  "case_sha256": "616079f3f335dc11863fb267234c6fc06b204ed2cebe2c329eee3ab83aac30ec",
+  "format": "pgarbor-expected/1",
+  "reference": {
+    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
+    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
+    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+  },
+  "transcript": {
+    "case_id": "cmd-alter-database.rename-current-database-rejected",
+    "endpoint": "reference",
+    "setup": [],
+    "steps": [
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 0,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": "SQL statement \"ALTER DATABASE <database> RENAME TO cmd_alter_database_renamed\"\nPL/pgSQL function inline_code_block line 1 at EXECUTE",
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "current database cannot be renamed",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "0A000",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      }
+    ]
+  }
+}
