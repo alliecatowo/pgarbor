@@ -10,7 +10,7 @@
 //! * `prepared_statements()`: one `PreparedStatementRow` per entry of the `PreparedStore` (named ones; the
 //!   unnamed statement is not listed): `name`, `statement` text, `prepare_time`, `parameter_types` OIDs,
 //!   `result_types` (None when no result), `from_sql`, plan counters.
-//! * `cursors()`: portals created by `DECLARE` (none in v1) -> empty. `server_start_time()`: the
+//! * `cursors()`: the session's SQL cursors (`DECLARE`), snapshot taken by `ctx_build` -> `pg_cursors`. `server_start_time()`: the
 //!   database's open time. `config_load_time()`: same.
 //! * `current_query()`: the activity record's query text. `database_name()`: the session's database.
 //! * `cancel_backend(pid, terminate)`: `engine.cancel_backend/terminate_backend(SessionId(pid))`; other
@@ -45,6 +45,8 @@ pub struct SessionServices<'a> {
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
     pub read_only: bool,
+    /// `pg_cursors` rows of this session's SQL cursors (snapshot taken for the statement).
+    pub cursors: Vec<CursorRow>,
 }
 
 impl SessionServices<'_> {
@@ -81,7 +83,7 @@ const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
 const BOOTSTRAP_SUPERUSER: &str = "postgres";
 
 /// Unix milliseconds (core diagnostics) -> `timestamptz` microseconds since 2000-01-01.
-fn unix_ms_to_timestamptz(ms: u64) -> i64 {
+pub(crate) fn unix_ms_to_timestamptz(ms: u64) -> i64 {
     let ms = i64::try_from(ms).unwrap_or(i64::MAX / 1000);
     ms.saturating_mul(1000).saturating_sub(PG_EPOCH_UNIX_US)
 }
@@ -304,7 +306,7 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
-        Ok(Vec::new())
+        Ok(self.cursors.clone())
     }
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         let engine: &Engine = self.db.engine();
@@ -402,6 +404,7 @@ mod tests {
             prepared: &s.prepared,
             listen: &s.listen,
             database_name: "missing".to_string(),
+            cursors: Vec::new(),
             in_block: false,
             read_only: false,
         };
@@ -423,6 +426,7 @@ mod tests {
             database_name: "postgres".to_string(),
             in_block: false,
             read_only: false,
+            cursors: Vec::new(),
         };
         let rows = svc.activity().expect("activity");
         assert_eq!(rows.iter().filter(|r| r.pid == svc.backend_pid()).count(), 1);

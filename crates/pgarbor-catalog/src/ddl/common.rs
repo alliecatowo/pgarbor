@@ -277,7 +277,7 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn require_schema_create(&mut self, ns: Oid) -> Result<()> {
         let cur = self.current_user();
-        if self.is_superuser(cur)? {
+        if self.is_superuser(cur)? || self.env()?.path().temp_namespace == Some(ns) {
             return Ok(());
         }
         let snap = self.snapshot()?;
@@ -359,12 +359,23 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// Creates the session's temporary namespace when `ns` is it and it does not exist yet (PG
+    /// `InitTempTableNamespace`, on the first temporary object).
+    pub(crate) fn ensure_temp_namespace(&mut self, ns: Oid) -> Result<()> {
+        if self.env()?.path().temp_namespace != Some(ns) || self.data().namespaces.contains_key(&ns) {
+            return Ok(());
+        }
+        let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
+        self.put(CatalogObject::Namespace(Namespace { oid: ns, name, owner: BOOTSTRAP_SUPERUSER, acl: None }))
+    }
+
     /// Reject creating/moving objects into `pg_catalog`, `pg_toast`, or temp schemas of other
     /// sessions: 42501 `permission denied to create "<schema>.<name>"` + DETAIL
     /// `System catalog modifications are currently disallowed.` (`errors::system_catalog_create_denied`).
     /// `information_schema` is allowed for superusers only.
     // CONTRACT
     pub fn check_creatable_namespace(&mut self, ns: Oid, name: &str) -> Result<()> {
+        self.ensure_temp_namespace(ns)?;
         match ns {
             PG_CATALOG_NAMESPACE => Err(errors::system_catalog_create_denied("pg_catalog", name)),
             PG_TOAST_NAMESPACE => Err(errors::system_catalog_create_denied("pg_toast", name)),

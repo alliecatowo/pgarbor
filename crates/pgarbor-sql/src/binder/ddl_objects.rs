@@ -156,6 +156,16 @@ fn role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
     env.role_oid(&name)
 }
 
+/// Role named in a CREATE ROLE membership clause. The new role's own name is not an existing role
+/// yet; PostgreSQL still resolves it to the role being created, so it is passed as InvalidOid (0)
+/// and `create_role` substitutes the new OID (which then fails as self-membership, 0LP01).
+fn new_role_or_oid(b: &mut Binder, id: &Ident, own_name: &str) -> Result<Oid> {
+    if b.ident(id) == own_name {
+        return Ok(0);
+    }
+    role_oid(b, id)
+}
+
 /// An integer literal with its sign folded in (`-5` is `UnaryOp(Minus, 5)`), if the expression is one.
 fn signed_number(e: &Expr) -> Option<(bool, &str)> {
     match e {
@@ -422,14 +432,15 @@ pub fn bind_create_sequence(
     options: &[SequenceOptionAst],
 ) -> Result<BoundStatement> {
     let pos = obj_pos(b, name);
-    if temporary {
-        return Err(unsupported("TEMPORARY sequences", pos));
-    }
-    if unlogged {
-        return Err(unsupported("UNLOGGED sequences", pos));
-    }
     let (schema, seq_name, qpos) = target_name(b, name)?;
-    let namespace = creation_namespace(b, schema.as_deref(), &seq_name, qpos)?;
+    let written = if temporary {
+        Persistence::Temp
+    } else if unlogged {
+        Persistence::Unlogged
+    } else {
+        Persistence::Permanent
+    };
+    let (namespace, persistence) = b.env.relation_creation_target(schema.as_deref(), &seq_name, written)?;
     // The option loop of `init_params`: conflicts and the two options CREATE rejects, in written order.
     let starts = seq_option_starts(b, name);
     let mut seen: Vec<&'static str> = Vec::new();
@@ -510,7 +521,7 @@ pub fn bind_create_sequence(
         namespace,
         name: seq_name,
         owner,
-        persistence: Persistence::Permanent,
+        persistence,
         options: bound,
         owned_by: owned,
         if_not_exists,
@@ -723,8 +734,7 @@ pub fn bind_create_type(
 }
 
 /// CHECK expression of a domain: bound in a one-column scope `VALUE` of the base type (module docs).
-/// The stored text names the column `value` (unquoted, so it re-parses to the same column; a quoted
-/// `"VALUE"` would not match the folded `value` scope column), as `ALTER DOMAIN ... ADD CHECK` does.
+/// The stored text writes it as `VALUE`, as PostgreSQL does.
 fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) -> Result<StoredExpr> {
     let columns = [("value".to_string(), base)];
     stored::table_expr_scope(b, domain_name, &columns)?;
@@ -734,7 +744,7 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
     // position (DEFAULT, by contrast, keeps one).
     let result = stored::bind_ddl_expr(b, e, ExprCtx::check(), None, None, &mut refs, &names);
     b.scopes.pop();
-    let (bound, stored_expr) = result.map_err(|mut err| {
+    let (bound, mut stored_expr) = result.map_err(|mut err| {
         err.position = None;
         err
     })?;
@@ -742,6 +752,7 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
         let shown = b.type_name(bound.ty);
         return Err(diag::not_boolean("CHECK", &shown, None));
     }
+    stored_expr.sql = stored::deparse_domain_check(b, &bound)?;
     Ok(stored_expr)
 }
 
@@ -951,13 +962,13 @@ fn create_role_spec(b: &mut Binder, kind: RoleStmtKind, name: &Ident, options: &
         };
     }
     for id in in_roles {
-        spec.in_roles.push(role_oid(b, id)?);
+        spec.in_roles.push(new_role_or_oid(b, id, &spec.name)?);
     }
     for id in members {
-        spec.members.push(role_oid(b, id)?);
+        spec.members.push(new_role_or_oid(b, id, &spec.name)?);
     }
     for id in admins {
-        spec.admins.push(role_oid(b, id)?);
+        spec.admins.push(new_role_or_oid(b, id, &spec.name)?);
     }
     Ok(spec)
 }
@@ -1046,6 +1057,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new(sql);
         let mut b = Binder::new(&ctx, &src);
@@ -1241,7 +1253,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bug: domain CHECK deparses as lowercase value; PostgreSQL 18 writes VALUE"]
     fn domain_check_text() {
         match bind_sql("create domain d as int check (value > 0)").unwrap() {
             BoundStatement::CreateDomain(spec) => {

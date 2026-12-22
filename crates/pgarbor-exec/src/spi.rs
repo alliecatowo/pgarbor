@@ -49,6 +49,7 @@ pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Opt
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
+        transform_null_equals: false,
     };
     match hook {
         Some(h) => bind_with_hook(raw, &ctx, h),
@@ -100,6 +101,12 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;
     ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
     Ok(Some(plan))
+}
+
+/// The error for a transaction statement run from PL/pgSQL SQL text (0A000). Callers that reject
+/// it before execution (`plpgsql::hook`) use the same error, so the message stays in one place.
+pub fn unsupported_transaction_command() -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")
 }
 
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
@@ -285,7 +292,7 @@ pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: b
 /// SET / RESET / SHOW run against the GUC table; other session statements are 0A000.
 fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Option<SpiResult>> {
     use BoundStatement as S;
-    if let BoundStatement::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Reindex, targets } = stmt {
+    if let BoundStatement::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Reindex, targets, .. } = stmt {
         crate::utility::check_partitioned_reindex(cx.se.env.snapshot(), targets, |command| {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, format!("{command} cannot be executed from a function")))
         })?;
@@ -316,7 +323,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 returns_rows: true,
             }))
         }
-        S::Transaction(_) => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")),
+        S::Transaction(_) => Err(unsupported_transaction_command()),
         // PreventInTransactionBlock(isTopLevel = false): 25001 `X cannot be executed from a function`.
         S::Vacuum(v) if v.vacuum => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "VACUUM cannot be executed from a function"))
@@ -355,11 +362,27 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     }
     let Some(value) = cx.se.guc.get("search_path") else { return Ok(()) };
     let path = pgarbor_catalog::search_path::SearchPath::parse(&value)?;
-    let env = pgarbor_catalog::CatalogEnv::new(cx.se.env.snapshot().clone(), &path, cx.se.env.current_user())?
+    let mut env = pgarbor_catalog::CatalogEnv::new(cx.se.env.snapshot().clone(), &path, cx.se.env.current_user())?;
+    if let Some(temp) = cx.se.env.path().temp_namespace {
+        env = env.with_temp_namespace(temp, &path)?;
+    }
+    let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
         .with_committed(cx.se.env.committed().cloned())
         .with_record_shapes(cx.se.env.shared_record_shapes());
     cx.se.env = env;
     cx.stmt.tables.borrow_mut().clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsupported_transaction_command;
+
+    #[test]
+    fn transaction_command_in_plpgsql_is_0a000_with_fixed_message() {
+        let e = unsupported_transaction_command();
+        assert_eq!(e.sqlstate.code(), "0A000");
+        assert_eq!(e.message, "unsupported transaction command in PL/pgSQL");
+    }
 }

@@ -50,8 +50,26 @@ use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{build_table_desc, columns_to_input_refs, table_desc, TableDesc};
 
 /// Execute one non-table ALTER statement (module docs).
+/// The relation lock of an `ALTER` that is not an `ALTER TABLE` command list (PG `RenameRelation`,
+/// `AlterRelationNamespace`, `ATExecChangeOwner`, `AlterSequence`).
+fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
+    use pgarbor_core::locks::LockMode;
+    let (relation, mode) = match action {
+        AlterAction::RenameRelation { rel, keyword: AlterRelKeyword::Index, .. } => (*rel, LockMode::ShareUpdateExclusive),
+        AlterAction::RenameRelation { rel, .. }
+        | AlterAction::SetRelationSchema { rel, .. }
+        | AlterAction::RelationOwner { rel, .. } => (*rel, LockMode::AccessExclusive),
+        AlterAction::IndexOptions { index, .. } => (*index, LockMode::ShareUpdateExclusive),
+        AlterAction::ViewOptions { view, .. } => (*view, LockMode::AccessExclusive),
+        AlterAction::Sequence { sequence, .. } => (*sequence, LockMode::ShareRowExclusive),
+        _ => return Ok(()),
+    };
+    crate::rel_locks::lock_relation(cx, relation, mode)
+}
+
 pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResult> {
     let rw = SqlExprRewriter;
+    lock_altered(cx, action)?;
     match action {
         AlterAction::Routine { tag, inner } => {
             exec_alter(cx, inner)?;
@@ -347,6 +365,7 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.statement_ts,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&bctx, &src);

@@ -36,6 +36,7 @@ pub mod parser_extra;
 pub mod parser_hier;
 pub mod parser_returning;
 pub mod parser_sqljson;
+pub mod parser_xml;
 pub mod plpgsql;
 pub mod rewrite;
 pub mod rule_syntax;

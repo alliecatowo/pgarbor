@@ -3,6 +3,7 @@
 //! then the outcome's follow-ups (CASCADE drops may remove relations), tag = `ExtDdl::tag`.
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_common::Result;
+use pgarbor_sql::rewrite::SqlExprRewriter;
 
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
@@ -12,7 +13,11 @@ use crate::result::ExecResult;
 pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     let tag = stmt.tag();
     cx.txn.check_writable(tag)?;
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.run_ext(stmt))?;
+    let (_, outcome) = run_ddl(cx, |ddl| match stmt {
+        // Moving member objects rewrites stored expression text.
+        ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
+        other => ddl.run_ext(other),
+    })?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
 }

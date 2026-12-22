@@ -93,6 +93,15 @@ pub struct CteEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CteFrame {
     pub entries: Vec<CteEntry>,
+    /// Every item name of the WITH clause, in written order (PG `p_future_ctes` source). Items past
+    /// `entries.len()` are not visible yet.
+    pub names: Vec<String>,
+}
+
+/// PG `p_future_ctes`: `name` is a WITH item of an enclosing clause that is not visible yet (written
+/// later, or the item being analyzed in a non-recursive list). Used for the forward-reference hint.
+pub fn is_future_cte(b: &Binder, name: &str) -> bool {
+    b.cte_frames.iter().any(|f| f.names.iter().skip(f.entries.len()).any(|n| n == name))
 }
 
 /// Result of resolving a name against the CTE frames.
@@ -379,7 +388,7 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
     let mut restarts = 0usize;
     loop {
         let mark = take_mark(b);
-        b.cte_frames.push(CteFrame::default());
+        b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });
         let frame = b.cte_frames.len() - 1;
         if with.recursive {
             if let Some(f) = b.cte_frames.last_mut() {
@@ -956,6 +965,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         bind_statement(&stmt, &ctx)
     }

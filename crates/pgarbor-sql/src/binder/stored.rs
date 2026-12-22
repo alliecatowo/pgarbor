@@ -444,6 +444,25 @@ fn internal_stored(e: PgError) -> PgError {
     PgError::internal("could not bind stored expression").with_detail(e.message)
 }
 
+/// The text of a domain CHECK, whose one column is the value being checked: PostgreSQL writes it as the
+/// keyword `VALUE`, unquoted, which folds back to the `value` scope column when the text is bound again.
+pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<String> {
+    struct DomainValue;
+    impl ColumnNamer for DomainValue {
+        fn column(&self, col: &ColumnRef) -> Option<String> {
+            (col.levels_up == 0 && col.rt_index == 1 && col.attnum == 1).then(|| "VALUE".to_string())
+        }
+        fn input_ref(&self, _index: u32) -> Option<String> {
+            None
+        }
+        fn outer_ref(&self, _outer: &OuterRef) -> Option<String> {
+            None
+        }
+    }
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
+    deparse_expr(&ctx, bound)
+}
+
 /// Renders `Column{levels_up 0, rt 1, attnum}` as the quoted name the caller provides. Anything else
 /// (outer levels, other range entries, system columns, plan-time nodes) is not representable in a
 /// stored table expression and yields `None`, which makes the deparser fail with XX000.
@@ -672,6 +691,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new("a > 0");
         let mut b = Binder::new(&ctx, &src);
@@ -720,6 +740,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let src = SourceMap::new("a > (select 1)");
         let mut b = Binder::new(&ctx, &src);

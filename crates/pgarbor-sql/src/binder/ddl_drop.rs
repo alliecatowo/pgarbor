@@ -195,9 +195,11 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
     let mut out = Vec::with_capacity(descs.len());
     for desc in descs {
         let q = name_of(b, &desc.name)?;
+        // PG `LookupFuncWithArgs` resolves the argument types without a parse state, so an unknown type
+        // carries no position.
         let (args, arg_spellings) = match &desc.args {
             None => (None, None),
-            Some(list) => (Some(arg_type_oids(b, list, q.pos)?), Some(arg_type_spellings(b, list, q.pos)?)),
+            Some(list) => (Some(arg_type_oids(b, list, None)?), Some(arg_type_spellings(b, list, None)?)),
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
@@ -876,6 +878,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let mut b = Binder::new(&ctx, &src);
         f(&mut b, &stmt)
@@ -1053,6 +1056,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let mut b = Binder::new(&ctx, &src);
         match bind_owned(&mut b, &stmt)? {

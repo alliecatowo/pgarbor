@@ -34,7 +34,8 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, BoundArg, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
+use pgarbor_types::catalog_data::{builtin_operator, Volatility};
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::{Datum, TypeId};
@@ -102,6 +103,8 @@ pub struct IndexDesc {
     pub rules: Vec<KeyRule>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
+    /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
+    pub exclusion: Vec<OpRef>,
 }
 
 impl IndexDesc {
@@ -521,7 +524,19 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     }
     let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
+    let mut exclusion = Vec::new();
+    for oid in i.constraint.and_then(|co| snap.constraint(co)).map(|c| c.exclusion_ops.as_slice()).unwrap_or_default() {
+        let op = builtin_operator(*oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for operator {oid}")))?;
+        exclusion.push(OpRef {
+            op: op.oid,
+            proc: op.proc,
+            name: op.name.to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+        });
+    }
     Ok(IndexDesc {
+        exclusion,
         oid: i.oid,
         name: i.name.clone(),
         unique: i.unique,
@@ -674,6 +689,7 @@ fn bind_stored_text_as(
         io_config: se.io.clone(),
         statement_timestamp: se.txn_ts,
         declared_params: Vec::new(),
+        transform_null_equals: false,
     };
     let src = SourceMap::new(&stored.sql);
     let mut binder = Binder::new(&ctx, &src);

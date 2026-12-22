@@ -40,6 +40,9 @@ use crate::tabledesc::{IndexDesc, TableDesc};
 
 /// Item of a key that has no items. `keycodec` tags are 0x00, 0x80 and 0xFF; the jsonb tags are letters.
 const EMPTY: [u8; 1] = [0x01];
+/// Items of [`KeyRule::Scan`]: a non-NULL key and a NULL key.
+const PRESENT: [u8; 1] = [0x02];
+const ABSENT: [u8; 1] = [0x03];
 /// Longest item stored as is.
 const MAX_ITEM: usize = 512;
 
@@ -165,6 +168,9 @@ fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(
         (KeyRule::Hash, _) => {
             out.insert(hash_item(env, ty, v)?);
         }
+        (KeyRule::Scan, _) => {
+            out.insert(PRESENT.to_vec());
+        }
         (KeyRule::GinArray, _) => {
             let elem = element_type(env, ty)?;
             for e in elements(v)? {
@@ -190,10 +196,12 @@ fn entry_keys(ex: &Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Res
     let env: &dyn TypeEnv = &ex.cx.se.env;
     let mut out = BTreeSet::new();
     for (column, v) in keys.iter().enumerate() {
-        if v.is_null() {
-            continue;
-        }
-        let (mut items, _) = items_of(env, rule(idx, column)?, idx.key_cols[column].ty, v)?;
+        let rule = rule(idx, column)?;
+        let (mut items, _) = match v {
+            Datum::Null if rule == KeyRule::Scan => (Items::from([ABSENT.to_vec()]), false),
+            Datum::Null => continue,
+            _ => items_of(env, rule, idx.key_cols[column].ty, v)?,
+        };
         if items.is_empty() {
             items.insert(EMPTY.to_vec());
         }
@@ -270,6 +278,10 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
 fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> Result<Query> {
     let unknown = || PgError::internal("index search with a condition its operator class does not answer");
     let (strategy, value) = match (rule, test) {
+        (KeyRule::Scan, SearchTest::Op(..) | SearchTest::Null(_)) => {
+            let item = if matches!(test, SearchTest::Null(true)) { ABSENT } else { PRESENT };
+            return Ok(Query::All { items: Items::from([item.to_vec()]), recheck: true });
+        }
         (KeyRule::Hash, SearchTest::Op(1, v)) => {
             return Ok(Query::All { items: Items::from([hash_item(env, ty, v)?]), recheck: true });
         }

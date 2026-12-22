@@ -691,6 +691,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for sql in ["UPDATE t SET b = b || '!' WHERE a = 1", "DELETE FROM t WHERE a = 2", "UPDATE t x SET b = 'q' WHERE x.a = 1"] {
             let raw = crate::parser::parse_one(sql).unwrap();

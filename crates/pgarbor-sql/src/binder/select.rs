@@ -842,6 +842,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         for prefix in [
             "SELECT 1 FETCH FIRST 2 ROW ",
@@ -868,6 +869,7 @@ mod tests {
             io_config: Default::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let create = crate::parser::parse_one("CREATE TABLE tm (a int, b int, c text, d text)")?;
         let BoundStatement::CreateTable(spec) = crate::bind(&create, &ctx)?.statement else {

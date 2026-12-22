@@ -136,6 +136,8 @@ pub struct QueryScope {
     pub grouping: GroupingInfo,
     /// Argument expressions of `GROUPING(..)` calls seen so far (see `expr_agg`, `group`).
     pub pending_grouping: Vec<BoundExpr>,
+    /// Source position of each `pending_grouping` entry (first occurrence), for the 42803 error.
+    pub pending_grouping_pos: Vec<Option<u32>>,
     /// Named windows from the `WINDOW` clause (merged definitions), by index.
     pub windows: Vec<WindowDef>,
     pub has_aggs: bool,
@@ -162,6 +164,7 @@ impl QueryScope {
             namespace: Vec::new(),
             grouping: GroupingInfo::default(),
             pending_grouping: Vec::new(),
+            pending_grouping_pos: Vec::new(),
             windows: Vec::new(),
             has_aggs: false,
             has_windows: false,
@@ -1012,6 +1015,7 @@ mod tests {
             io_config: IoConfig::default(),
             statement_timestamp: 0,
             declared_params: Vec::new(),
+            transform_null_equals: false,
         };
         let mut b = Binder::new(&ctx, &src);
         b.scopes.push(QueryScope::new(ScopeKind::Select));

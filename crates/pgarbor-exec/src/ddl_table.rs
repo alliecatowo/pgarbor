@@ -56,6 +56,8 @@ use crate::result::ExecResult;
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
+    crate::temp::check_temp_creation(cx, spec.persistence)?;
+    crate::rel_locks::lock_create_table(cx, spec)?;
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
@@ -76,35 +78,34 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
 
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
-    alter_relation(cx, alter.relation, alter)?;
+    let table = alter.relation;
     // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
+    let mut tables = vec![table];
     if alter.keyword == AlterRelKeyword::Type {
-        for table in cx.se.env.snapshot().typed_tables_of(alter.relation) {
-            if alter.commands.iter().any(|c| matches!(c, AlterTableCmd::AlterColumnType { .. })) {
-                return Err(PgError::unimplemented("EXE-33", "changing an attribute type of a typed table"));
-            }
-            alter_relation(cx, table, alter)?;
+        tables.extend(cx.se.env.snapshot().typed_tables_of(table));
+        if tables.len() > 1 && alter.commands.iter().any(|c| matches!(c, AlterTableCmd::AlterColumnType { .. })) {
+            return Err(PgError::unimplemented("EXE-33", "changing an attribute type of a typed table"));
         }
     }
-    Ok(ExecResult::command(alter_tag(alter.keyword)))
-}
-
-/// The sub-commands of `alter` applied to one relation.
-fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> Result<()> {
+    for &table in &tables {
+        crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
+    }
     // Renaming changes nothing a pending event refers to.
     let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
     if !alter.commands.iter().all(renames) {
         let snap = cx.se.env.snapshot();
-        check_no_pending_events(cx, snap, table, "ALTER TABLE")?;
-        if !alter.only && alter.commands.iter().any(|cmd| matches!(cmd,
-            AlterTableCmd::AlterColumnType { .. } | AlterTableCmd::AddColumn { .. } |
-            AlterTableCmd::DropColumn { .. } | AlterTableCmd::SetDefault { .. } |
-            AlterTableCmd::SetNotNull { .. } | AlterTableCmd::DropNotNull { .. } |
-            AlterTableCmd::AddConstraint(_) | AlterTableCmd::DropConstraint { .. } |
-            AlterTableCmd::ValidateConstraint { .. } | AlterTableCmd::EnableTrigger { .. }
-        )) {
-            for child in snap.inheritance_tree(table).into_iter().skip(1) {
-                check_no_pending_events(cx, snap, child, "ALTER TABLE")?;
+        for &table in &tables {
+            check_no_pending_events(cx, snap, table, "ALTER TABLE")?;
+            if !alter.only && alter.commands.iter().any(|cmd| matches!(cmd,
+                AlterTableCmd::AlterColumnType { .. } | AlterTableCmd::AddColumn { .. } |
+                AlterTableCmd::DropColumn { .. } | AlterTableCmd::SetDefault { .. } |
+                AlterTableCmd::SetNotNull { .. } | AlterTableCmd::DropNotNull { .. } |
+                AlterTableCmd::AddConstraint(_) | AlterTableCmd::DropConstraint { .. } |
+                AlterTableCmd::ValidateConstraint { .. } | AlterTableCmd::EnableTrigger { .. }
+            )) {
+                for child in snap.inheritance_tree(table).into_iter().skip(1) {
+                    check_no_pending_events(cx, snap, child, "ALTER TABLE")?;
+                }
             }
         }
     }
@@ -118,7 +119,7 @@ fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> 
         declared_params: Vec::new(),
     };
     let ((), outcome) = run_ddl(cx, |ddl| {
-        for cmd in &alter.commands {
+        for (cmd, &table) in alter.commands.iter().flat_map(|cmd| tables.iter().map(move |table| (cmd, table))) {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
@@ -133,7 +134,7 @@ fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> 
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
     }
-    Ok(())
+    Ok(ExecResult::command(alter_tag(alter.keyword)))
 }
 
 /// Rebind the extended statistics over the columns whose type `commands` changed. A definition that

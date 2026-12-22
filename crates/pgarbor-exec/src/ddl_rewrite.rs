@@ -30,6 +30,12 @@ pub fn exec_rule(cx: &mut ExecContext, r: &RuleStmt) -> Result<ExecResult> {
         RuleStmt::Rename { .. } => "ALTER RULE",
         RuleStmt::Drop { .. } => "DROP RULE",
     };
+    // PG `DefineQueryRewrite` / `RenameRewriteRule` / rule removal lock the relation exclusively.
+    let relation = match r {
+        RuleStmt::Create { table, .. } | RuleStmt::Rename { table, .. } | RuleStmt::Drop { table, .. } => *table,
+        RuleStmt::ReplaceViewQuery { view, .. } => *view,
+    };
+    crate::rel_locks::lock_relation(cx, relation, pgarbor_core::locks::LockMode::AccessExclusive)?;
     run_ddl(cx, |ddl| match r {
         RuleStmt::Create { table, rule, or_replace } => ddl.create_rule(*table, (**rule).clone(), *or_replace),
         RuleStmt::ReplaceViewQuery { view, query, or_replace } => {

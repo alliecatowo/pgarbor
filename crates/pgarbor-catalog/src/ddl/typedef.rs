@@ -352,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
             enforced: true,
             is_local: true,
             inh_count: 0,
+            exclusion_ops: Vec::new(),
             no_inherit: false,
             period: false,
             fk: None,
@@ -935,6 +936,7 @@ impl<'a> CatalogTxn<'a> {
             kind: RelKind::CompositeType,
             owner: spec.owner,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns,
             rowtype,
             array_type,
@@ -1074,8 +1076,14 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TYPE/DOMAIN ... OWNER TO.
     // CONTRACT
     pub fn alter_type_owner(&mut self, ty: Oid, new_owner: Oid) -> Result<()> {
+        self.change_type_owner(ty, new_owner, true)
+    }
+
+    /// OWNER TO with the schema CREATE check made explicit (`schema_create`, see
+    /// [`CatalogTxn::change_relation_owner`]): REASSIGN OWNED passes false.
+    pub(crate) fn change_type_owner(&mut self, ty: Oid, new_owner: Oid, schema_create: bool) -> Result<()> {
         match self.alterable_type(ty)? {
-            Alterable::Composite(rel) => self.alter_relation_owner(rel, new_owner),
+            Alterable::Composite(rel) => self.change_relation_owner(rel, new_owner, schema_create),
             Alterable::Obj(t) => {
                 // Same owner: success (dump restoration), before any permission check.
                 if t.owner == new_owner {
@@ -1102,7 +1110,7 @@ impl<'a> CatalogTxn<'a> {
                         .ok_or_else(|| errors::cache_lookup_failed("schema", t.namespace))?;
                     let acl = crate::acl::effective_acl(crate::acl::AclObject::Schema, ns.owner, ns.acl.as_ref())?;
                     let mask = crate::acl::privilege_mask(&graph, new_owner, ns.owner, &acl, acl_mode::CREATE, false)?;
-                    if mask & acl_mode::CREATE == 0 {
+                    if schema_create && mask & acl_mode::CREATE == 0 {
                         return Err(errors::permission_denied_for("schema", &ns.name));
                     }
                 }
