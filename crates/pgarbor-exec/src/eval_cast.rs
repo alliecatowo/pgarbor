@@ -240,7 +240,8 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
     let rt = domain_rt(ex, domain)?;
     if rt.not_null && value.is_null() {
         let name = domain_name(ex, domain)?;
-        let msg = format!("domain {name} does not allow null values");
+        let shown = domain_shown(ex, domain)?;
+        let msg = format!("domain {shown} does not allow null values");
         let mut err = PgError::new(SqlState::NOT_NULL_VIOLATION, msg).with_datatype(name);
         err.schema = domain_schema(ex, domain);
         return Err(err);
@@ -249,7 +250,8 @@ fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> Result<(
         let result = eval(ex, &check.expr, std::slice::from_ref(value))?;
         if matches!(result, Datum::Bool(false)) {
             let name = domain_name(ex, domain)?;
-            let msg = format!("value for domain {name} violates check constraint \"{}\"", check.name);
+            let shown = domain_shown(ex, domain)?;
+            let msg = format!("value for domain {shown} violates check constraint \"{}\"", check.name);
             let mut err = PgError::new(SqlState::CHECK_VIOLATION, msg)
                 .with_datatype(name)
                 .with_constraint(check.name.clone());
@@ -430,6 +432,12 @@ fn domain_name(ex: &Executor, domain: Oid) -> Result<String> {
         .map(|t| t.name.clone())
         .or_else(|| pgarbor_types::catalog_data::builtin_type(domain).map(|t| t.name.to_string()))
         .ok_or_else(|| PgError::internal(format!("domain type {domain} does not exist")))
+}
+
+/// Domain as PG `format_type_be` prints it in messages: schema-qualified unless the schema is on
+/// the search path (the DATATYPE field stays the bare name, see `domain_name`).
+fn domain_shown(ex: &Executor, domain: Oid) -> Result<String> {
+    pgarbor_types::names::format_type(&ex.se().env, domain, -1)
 }
 
 /// Schema name of a domain for error fields (PG `errdatatype` sets `schema_name` from the type's namespace).
