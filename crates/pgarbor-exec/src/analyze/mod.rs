@@ -734,17 +734,22 @@ fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
     let flag = pgarbor_catalog::index_am::parse_bool_option;
     let setting = cx.se.guc.get("vacuum_truncate").and_then(|t| flag(&t)).unwrap_or(true);
     let truncate = |name: &str| v.truncate.or_else(|| option(name).and_then(flag)).unwrap_or(setting);
+    let index_cleanup = |name: &str| {
+        v.index_cleanup.unwrap_or_else(|| match option(name).and_then(flag) {
+            Some(true) => IndexCleanup::On,
+            Some(false) => IndexCleanup::Off,
+            None => IndexCleanup::Auto,
+        })
+    };
     Cleanup {
         main: v.process_main,
         toast: v.process_toast,
         rewrite_toast: v.full && !v.process_main,
         truncate: truncate("vacuum_truncate"),
         truncate_toast: truncate("toast.vacuum_truncate"),
-        indexes: v.index_cleanup.unwrap_or_else(|| match option("vacuum_index_cleanup").and_then(flag) {
-            Some(true) => IndexCleanup::On,
-            Some(false) => IndexCleanup::Off,
-            None => IndexCleanup::Auto,
-        }),
+        indexes: index_cleanup("vacuum_index_cleanup"),
+        // The TOAST table does not take the setting of its owner.
+        toast_indexes: index_cleanup("toast.vacuum_index_cleanup"),
     }
 }
 
@@ -840,7 +845,7 @@ fn collect(
                 let outcome = space.vacuum(cx, oid, &cleanup(cx, v, oid))?;
                 if v.process_toast {
                     let pages = (outcome.toast_pages, space.toast_pages().1);
-                    toast = toast_stats(snap, oid, pages, space.toast_chunks(), space.has_dead_chunks());
+                    toast = toast_stats(snap, oid, pages, space.toast_chunks(), outcome.removed_chunks);
                 }
                 if v.process_main {
                     if !v.analyze {

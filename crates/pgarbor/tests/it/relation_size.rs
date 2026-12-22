@@ -301,3 +301,33 @@ fn a_table_without_indexes_has_no_index_size() {
     let got = rows(&mut s, "SELECT pg_indexes_size('plain') > 0");
     assert_eq!(got, vec![vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let fill = "SELECT g, repeat('x', 19960) FROM generate_series(1, 20) g";
+    for (table, options, vacuum, want) in [
+        ("kept", "", "VACUUM (INDEX_CLEANUP off) kept", 409600),
+        ("own", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM own", 409600),
+        ("owner", "WITH (vacuum_index_cleanup = off)", "VACUUM owner", 0),
+        ("forced", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM (INDEX_CLEANUP on) forced", 0),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, v text) {options}"));
+        execute(&mut s, &format!("ALTER TABLE {table} ALTER v SET STORAGE EXTERNAL"));
+        execute(&mut s, &format!("INSERT INTO {table} {fill}"));
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        let toast = format!("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = '{table}'");
+        for _ in 0..2 {
+            execute(&mut s, vacuum);
+            assert_eq!(rows(&mut s, &toast), [[Datum::Int8(want)]], "{vacuum}");
+        }
+    }
+    // The space of the dead chunks is used again, and a cleanup of the index frees the pages.
+    execute(&mut s, &format!("INSERT INTO kept {fill}"));
+    let toast = "SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'kept'";
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(409600)]]);
+    execute(&mut s, "DELETE FROM kept");
+    execute(&mut s, "VACUUM kept");
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(0)]]);
+}
