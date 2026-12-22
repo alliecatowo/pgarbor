@@ -24,7 +24,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ExprKind, FrameBound, FrameExclusion, FrameUnits, SortExpr, WindowDef, WindowFunc};
 
 use crate::context::PlannerState;
-use crate::logical::{LogicalNode, LogicalPlan, LogicalWindow};
+use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
 use crate::{planner, sort_limit};
 
@@ -171,9 +171,6 @@ struct Active {
 
 /// Stack windows over `input` (module docs).
 pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect) -> Result<LogicalPlan> {
-    // Naming and ordering depend only on the select block, not on planner state.
-    let _ = st;
-
     // 1. Window function calls of the target list, grouped by the window definition they use.
     let mut calls: Vec<&BoundExpr> = Vec::new();
     for te in &sel.target_list {
@@ -261,7 +258,7 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
     }
 
     // 5. Stack the LogicalWindow nodes over the input, innermost first.
-    let mut plan = input;
+    let mut plan = if st.ctx.options.verbose && !ordered.is_empty() { window_input(input, sel) } else { input };
     for (a, name) in ordered.into_iter().zip(names) {
         let mut out = plan.out.clone();
         let mut vars = plan.vars.clone();
@@ -289,6 +286,35 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
         plan = LogicalPlan { node: LogicalNode::Window(Box::new(lw)), vars, out, rels, level };
     }
     Ok(plan)
+}
+
+/// `input` with its columns in the order of PG `make_window_input_target`, which `EXPLAIN VERBOSE` shows: the
+/// `PARTITION BY` and `ORDER BY` columns as the target list has them, then the other columns the targets read.
+fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
+    let keys: Vec<&BoundExpr> = sel
+        .windows
+        .iter()
+        .flat_map(|def| def.partition_by.iter().chain(def.order_by.iter().map(|s| &s.expr)))
+        .collect();
+    let targets = || sel.target_list.iter().map(|t| &t.expr);
+    let mut wanted: Vec<BoundExpr> = targets().filter(|t| keys.contains(t)).cloned().collect();
+    wanted.extend(keys.iter().map(|k| (*k).clone()));
+    for target in targets() {
+        target.walk(&mut |e| {
+            wanted.push(e.clone());
+            true
+        });
+    }
+    let mut order: Vec<usize> = (0..input.vars.len()).collect();
+    order.sort_by_key(|&i| input.vars.get(i).and_then(|v| wanted.iter().position(|w| w == v)).unwrap_or(usize::MAX));
+    if order.iter().enumerate().all(|(at, &i)| at == i) || input.out.len() != input.vars.len() {
+        return input;
+    }
+    let exprs: Vec<BoundExpr> = order.iter().filter_map(|&i| input.vars.get(i).cloned()).collect();
+    let out = order.iter().filter_map(|&i| input.out.get(i).cloned()).collect();
+    let (rels, level) = (input.rels.clone(), input.level);
+    let project = LogicalProject { n_visible: exprs.len(), has_srf: false, exprs: exprs.clone(), input };
+    LogicalPlan { node: LogicalNode::Project(Box::new(project)), vars: exprs, out, rels, level }
 }
 
 /// Physical plan of a `LogicalWindow`.
