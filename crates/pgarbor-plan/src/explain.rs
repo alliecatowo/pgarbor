@@ -1131,7 +1131,108 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
 
 /// Annotate a whole finished (but not yet finalized) plan: root, every `SubPlanDef::plan`, every CTE body.
 pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    name_scans(st, root);
     annotate_all(st, root)
+}
+
+/// The range entry a leaf node reads, as `(query level, index)`.
+fn scanned(node: &PlanNode) -> Option<(u32, u32)> {
+    let leaf = matches!(
+        node.kind,
+        NodeKind::SeqScan(_)
+            | NodeKind::IndexScan(_)
+            | NodeKind::BitmapHeapScan(_)
+            | NodeKind::VirtualScan(_)
+            | NodeKind::FunctionScan(_)
+            | NodeKind::ValuesScan(_)
+            | NodeKind::CteScan(_)
+            | NodeKind::WorkTableScan(_)
+    );
+    let of_column = |v: &BoundExpr| match &v.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => Some((node.level, c.rt_index)),
+        _ => None,
+    };
+    node.vars.iter().filter(|_| leaf).find_map(of_column)
+}
+
+fn scanned_table(node: &mut PlanNode) -> Option<&mut TableRef> {
+    match &mut node.kind {
+        NodeKind::SeqScan(s) => Some(&mut s.table),
+        NodeKind::IndexScan(s) => Some(&mut s.table),
+        NodeKind::BitmapHeapScan(s) => Some(&mut s.table),
+        NodeKind::VirtualScan(s) => Some(&mut s.table),
+        _ => None,
+    }
+}
+
+/// Every node of the plan, sub-plans after the tree that uses them.
+fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut dyn FnMut(&mut PlanNode)) {
+    fn walk(node: &mut PlanNode, f: &mut dyn FnMut(&mut PlanNode)) {
+        f(node);
+        for child in node.children_mut() {
+            walk(child, f);
+        }
+    }
+    walk(root, f);
+    for sub in &mut st.subplans {
+        walk(&mut sub.plan, f);
+    }
+    for cte in &mut st.ctes {
+        match &mut cte.body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n, f),
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                walk(non_recursive, f);
+                walk(recursive, f);
+            }
+        }
+    }
+}
+
+/// Give a table scan whose name another query level has taken one of its own, `t_1` (PG
+/// `select_rtable_names_for_explain`).
+fn name_scans(st: &mut PlannerState<'_>, root: &mut PlanNode) {
+    // Levels in the order in which the tree reaches them, and the entries of each that are read.
+    let mut levels: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    each_node(st, root, &mut |node| {
+        let Some((level, rt)) = scanned(node) else { return };
+        // The names of the members of an inheritance tree differ already.
+        taken.extend(scanned_table(node).filter(|t| t.alias != t.name).map(|t| t.alias.clone()));
+        match levels.iter_mut().find(|(l, _)| *l == level) {
+            Some((_, rts)) if rts.contains(&rt) => {}
+            Some((_, rts)) => rts.push(rt),
+            None => levels.push((level, vec![rt])),
+        }
+    });
+    if levels.len() < 2 {
+        return;
+    }
+    let mut used: Vec<String> = Vec::new();
+    let mut renamed: Vec<((u32, u32), String, String)> = Vec::new();
+    for (level, mut rts) in levels {
+        rts.sort_unstable();
+        for rt in rts {
+            let at = usize::try_from(rt).ok().and_then(|rt| rt.checked_sub(1));
+            let entry = at.and_then(|at| st.range_names.get_mut(level as usize)?.get_mut(at));
+            let Some((name, _)) = entry else { continue };
+            if used.contains(name) {
+                let old = name.clone();
+                let free = (1u32..).map(|n| format!("{old}_{n}")).find(|n| !used.contains(n) && !taken.contains(n));
+                if let Some(new) = free {
+                    name.clone_from(&new);
+                    renamed.push(((level, rt), old, new));
+                }
+            }
+            used.push(name.clone());
+        }
+    }
+    each_node(st, root, &mut |node| {
+        let Some(key) = scanned(node) else { return };
+        let Some((_, old, new)) = renamed.iter().find(|(k, ..)| *k == key) else { return };
+        if let Some(table) = scanned_table(node).filter(|t| t.alias == *old) {
+            table.alias.clone_from(new);
+        }
+    });
 }
 
 /// Render a finalized plan as EXPLAIN output lines in the format of `options` (delegates to
