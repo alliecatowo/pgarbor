@@ -107,3 +107,24 @@ fn measuring_an_index_reads_its_entries_and_runs_none_of_its_functions() {
         .expect("replace");
     assert_eq!(sizes(&mut s, all), before);
 }
+
+#[test]
+fn database_size_needs_connect_or_read_all_stats() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE ROLE plain; REVOKE CONNECT ON DATABASE postgres FROM public; SET ROLE plain").expect("role");
+    let size = "SELECT pg_database_size('postgres')";
+    for sql in [size, "SELECT pg_database_size(oid) FROM pg_database WHERE datname = 'postgres'"] {
+        let refused = s.simple_query(sql).expect_err(sql);
+        assert_eq!((refused.sqlstate.code(), refused.message.as_str()), ("42501", "permission denied for database postgres"));
+    }
+    for (grant, revoke) in [
+        ("GRANT pg_read_all_stats TO plain", "REVOKE pg_read_all_stats FROM plain"),
+        ("GRANT CONNECT ON DATABASE postgres TO plain", "REVOKE CONNECT ON DATABASE postgres FROM plain"),
+    ] {
+        s.simple_query(&format!("RESET ROLE; {grant}; SET ROLE plain")).expect(grant);
+        assert!(sizes(&mut s, size)[0] > 0, "{grant}");
+        s.simple_query(&format!("RESET ROLE; {revoke}; SET ROLE plain")).expect(revoke);
+        s.simple_query(size).expect_err(revoke);
+    }
+}

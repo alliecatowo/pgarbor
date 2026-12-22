@@ -54,6 +54,22 @@ pub fn check_new_schema(snap: &CatalogSnapshot, database: Oid, current: Oid, own
     Ok(())
 }
 
+/// `pg_database_size` (PG `calculate_database_size`): CONNECT on the database or the privileges of
+/// `pg_read_all_stats`. Failure: 42501 `permission denied for database <name>`.
+pub fn check_database_size_access(snap: &CatalogSnapshot, database: Oid, role: Oid) -> Result<()> {
+    const PG_READ_ALL_STATS: Oid = 3375;
+    let graph = RoleGraph::build(snap, database)?;
+    let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
+    let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
+    if has_privilege(&graph, role, db.owner, &acl, acl_mode::CONNECT)?
+        || graph.has_privs_of_role(role, PG_READ_ALL_STATS)?
+    {
+        Ok(())
+    } else {
+        Err(crate::errors::permission_denied_for("database", &db.name))
+    }
+}
+
 fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
