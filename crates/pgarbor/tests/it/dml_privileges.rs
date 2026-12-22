@@ -30,3 +30,19 @@ fn schema_usage_and_returning_select() {
     execute(&mut s, "INSERT INTO s.t VALUES (2) ON CONFLICT (x) DO NOTHING RETURNING x");
     assert!(s.simple_query("INSERT INTO s.t VALUES (3) RETURNING y").is_err());
 }
+
+#[test]
+fn predefined_data_roles_show_in_privilege_functions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in ["CREATE ROLE a", "CREATE SCHEMA s", "CREATE TABLE s.t(x int)", "GRANT pg_read_all_data TO a"] {
+        execute(&mut s, sql);
+    }
+    let out = support::rows(
+        &mut s,
+        "SELECT has_table_privilege('a','s.t','SELECT'), has_schema_privilege('a','s','USAGE'), \
+         has_column_privilege('a','s.t','x','SELECT'), has_table_privilege('a','s.t','INSERT')",
+    );
+    use pgarbor_types::Datum::Bool;
+    assert_eq!(out, vec![vec![Bool(true), Bool(true), Bool(true), Bool(false)]]);
+}

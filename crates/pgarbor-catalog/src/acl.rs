@@ -593,6 +593,15 @@ impl RoleGraph {
 /// ACL and owner (module docs: PUBLIC + role + inherited roles + ownership + superuser). With
 /// `with_grant_option` only bits held WITH GRANT OPTION count (owner/superuser: all).
 ///
+/// Members of `pg_read_all_data` and `pg_write_all_data` hold `USAGE` on every schema.
+pub fn data_role_uses_schemas(graph: &RoleGraph, role: Oid) -> Result<bool> {
+    Ok(graph.has_privs_of_role(role, PG_READ_ALL_DATA)? || graph.has_privs_of_role(role, PG_WRITE_ALL_DATA)?)
+}
+
+const PG_READ_ALL_DATA: Oid = 6181;
+const PG_WRITE_ALL_DATA: Oid = 6182;
+const PG_MAINTAIN: Oid = 6337;
+
 /// Like PG, ownership implies only the grant options; ordinary privileges of the owner come from
 /// the ACL itself (the effective ACL contains the owner's default items), so an owner who revoked
 /// their own privileges really lost them. Superusers hold everything.
@@ -616,7 +625,20 @@ pub fn privilege_mask(
         return Ok(mask);
     }
     let bits = |it: &AclItem| if with_grant_option { it.grant_options } else { it.privileges };
+    // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
+    // object is asked about these bits.
     let mut result = 0u32;
+    if !with_grant_option {
+        for (data_role, held) in [
+            (PG_READ_ALL_DATA, acl_mode::SELECT),
+            (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
+            (PG_MAINTAIN, acl_mode::MAINTAIN),
+        ] {
+            if mask & held != 0 && graph.has_privs_of_role(role, data_role)? {
+                result |= mask & held;
+            }
+        }
+    }
     for it in acl {
         if it.grantee == 0 || it.grantee == role {
             result |= bits(it) & mask;
