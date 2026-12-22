@@ -231,6 +231,9 @@ mod tests {
         fn check_setting(&self, name: &str, value: &str) -> Result<()> {
             crate::context::GucAccess::check_setting(&NoGuc, name, value)
         }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            crate::context::GucAccess::check_reset(&NoGuc, name)
+        }
         fn settings(&self) -> Result<Vec<SettingRow>> {
             Ok(vec![SettingRow { name: "datestyle".to_string(), setting: Some("ISO, MDY".to_string()), ..Default::default() }])
         }

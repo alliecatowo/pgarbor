@@ -583,6 +583,20 @@ impl pgarbor_exec::GucAccess for GucTable {
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())
     }
+
+    fn check_reset(&self, name: &str) -> Result<()> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            return if inner.superuser {
+                Ok(())
+            } else {
+                Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
+            };
+        }
+        check_settable(inner, inner.slots[lookup(inner, name)?].def, false)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

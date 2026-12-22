@@ -273,11 +273,13 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
-    /// `ALTER DATABASE db RESET ALL`: removes every database-level setting (owner or superuser).
-    pub fn reset_database_config_all(&mut self, name: &str) -> Result<()> {
+    /// `ALTER DATABASE db RESET ALL` (owner or superuser). A superuser removes every database-level
+    /// setting; anyone else only those `may_reset` allows, the rest stay (PG `GUCArrayReset`).
+    pub fn reset_database_config_all(&mut self, name: &str, may_reset: impl Fn(&str) -> bool) -> Result<()> {
         let oid = self.database_config_target(name, "ALTER DATABASE RESET ALL")?;
+        let superuser = self.snapshot()?.role(self.current_user()).is_some_and(|r| r.superuser);
         self.update_database(oid, |d| {
-            d.config.clear();
+            d.config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc)));
             Ok(())
         })
     }

@@ -155,3 +155,24 @@ fn table_layout_checks_reserved_like_names_and_duplicate_storage_clauses() {
     execute(&mut s, "CREATE TABLE \"select\" (a text STORAGE EXTENDED COMPRESSION pglz)");
     execute(&mut s, "CREATE TABLE dst (LIKE \"select\")");
 }
+
+#[test]
+fn database_owner_resets_only_settings_it_may_change() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE ROLE owner_role");
+    execute(&mut s, "ALTER DATABASE postgres OWNER TO owner_role");
+    execute(&mut s, "ALTER DATABASE postgres SET log_statement = 'all'");
+    execute(&mut s, "ALTER DATABASE postgres SET work_mem = '5MB'");
+    execute(&mut s, "ALTER DATABASE postgres SET review.custom = 'x'");
+    execute(&mut s, "SET ROLE owner_role");
+    for name in ["log_statement", "review.custom"] {
+        let error = s.simple_query(&format!("ALTER DATABASE postgres RESET {name}")).expect_err("reset");
+        assert_eq!(error.sqlstate.code(), "42501");
+    }
+    execute(&mut s, "ALTER DATABASE postgres RESET ALL");
+    execute(&mut s, "RESET ROLE");
+    let config = "SELECT array_to_string(setconfig, ',') FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = 'postgres'";
+    assert_eq!(rows(&mut s, config), vec![vec![Datum::Text("log_statement=all,review.custom=x".into())]]);
+    execute(&mut s, "ALTER DATABASE postgres RESET ALL");
+    assert!(rows(&mut s, config).is_empty() || rows(&mut s, config) == vec![vec![Datum::Null]]);
+}
