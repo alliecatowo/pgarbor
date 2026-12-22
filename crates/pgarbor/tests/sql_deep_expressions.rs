@@ -75,6 +75,10 @@ fn nested_expressions() {
     }
     let xml = nest("xmlconcat(", "'<a/>'", ")", 1_500);
     assert_eq!(value(&mut s, &format!("select {xml}::text")), Datum::Text("<a/>".into()));
+    // What finds the operands of these is quadratic in the nesting, so it stops before PG does.
+    let search = |n: usize| nest("xmlexists('a' passing xmlparse(content cast(", "true", " as text)))", n);
+    assert_eq!(error(&mut s, &format!("select {}", search(70))).0, "2200M");
+    assert_eq!(error(&mut s, &format!("select {}", search(3_000))), too_deep());
 }
 
 #[test]

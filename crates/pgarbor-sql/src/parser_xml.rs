@@ -55,7 +55,7 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src, rewritten: RefCell::default(), searches: Cell::new(0) }.expand(&sig, 0).map(Some)
+    Rewriter { src, rewritten: RefCell::default(), searches: Cell::new(0), kept: Cell::new(0) }.expand(&sig).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -311,6 +311,10 @@ fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     parts
 }
 
+/// Tokens kept for searches: enough for over a hundred nested XMLTABLEs. Their number grows with the
+/// square of the nesting; beyond this the statement is refused as nested too deeply (54001).
+const MAX_KEPT: usize = 1_000_000;
+
 struct Rewriter<'a> {
     src: &'a SourceMap,
     /// What each construct became, keyed by the address of its name in the statement's tokens.
@@ -321,6 +325,8 @@ struct Rewriter<'a> {
     /// ([`Self::complete_expr`]). Only what is inside one is rewritten again, so only that is kept:
     /// every level of a nest holds a copy of the levels below it.
     searches: Cell<u32>,
+    /// Tokens in `rewritten`, at most [`MAX_KEPT`].
+    kept: Cell<usize>,
 }
 
 /// A rewritten construct: the spec fields and the argument expressions.
@@ -338,8 +344,15 @@ impl Rewriter<'_> {
         }
     }
 
-    fn expand(&self, toks: &[TokenWithSpan], depth: u32) -> Result<Vec<TokenWithSpan>> {
+    /// Once this fails, every [`Self::expand`] does: a search takes the error for an incomplete operand
+    /// and would go on.
+    fn check_kept(&self) -> Result<()> {
+        if self.kept.get() > MAX_KEPT { Err(pgarbor_common::stack::depth_error()) } else { Ok(()) }
+    }
+
+    fn expand(&self, toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         pgarbor_common::stack::check()?;
+        self.check_kept()?;
         // Not sized for all of `toks`: every level of a nest would reserve room for the levels below.
         let mut out: Vec<TokenWithSpan> = Vec::new();
         let mut i = 0;
@@ -374,9 +387,11 @@ impl Rewriter<'_> {
                         let mut call = Vec::new();
                         let search = u32::from(matches!(name.as_str(), "XMLTABLE" | "XMLEXISTS"));
                         self.searches.set(self.searches.get() + search);
-                        let result = self.construct(&name, t, &toks[close], body, depth, &mut call).map(|()| call);
+                        let result = self.construct(&name, t, &toks[close], body, &mut call).map(|()| call);
                         self.searches.set(self.searches.get() - search);
                         if self.searches.get() > 0 {
+                            self.kept.set(self.kept.get() + result.as_ref().map_or(0, Vec::len));
+                            self.check_kept()?;
                             self.rewritten.borrow_mut().insert(key, result.clone());
                         }
                         result
@@ -398,7 +413,6 @@ impl Rewriter<'_> {
         head: &TokenWithSpan,
         close: &TokenWithSpan,
         body: &[TokenWithSpan],
-        depth: u32,
         out: &mut Vec<TokenWithSpan>,
     ) -> Result<()> {
         let mut call = Call { spec: vec![name.to_ascii_lowercase()], args: Vec::new() };
@@ -406,26 +420,26 @@ impl Rewriter<'_> {
         match name {
             "XMLCONCAT" => {
                 for part in split_commas(body) {
-                    call.args.push(self.expr(part, close, depth)?);
+                    call.args.push(self.expr(part, close)?);
                 }
             }
             "XMLFOREST" => {
                 for part in split_commas(body) {
-                    self.labelled(part, close, depth, &mut call)?;
+                    self.labelled(part, close, &mut call)?;
                 }
             }
-            "XMLELEMENT" => self.element(body, close, depth, &mut call)?,
+            "XMLELEMENT" => self.element(body, close, &mut call)?,
             "XMLPI" => {
                 let parts = split_commas(body);
                 call.spec.push(self.name_clause(parts[0], close)?);
                 match parts.as_slice() {
                     [_] => {}
-                    [_, content] => call.args.push(self.expr(content, close, depth)?),
+                    [_, content] => call.args.push(self.expr(content, close)?),
                     [_, _, extra, ..] => return Err(self.syntax(extra.first().unwrap_or(close))),
                     [] => return Err(self.syntax(close)),
                 }
             }
-            "XMLROOT" => self.root(body, close, depth, &mut call)?,
+            "XMLROOT" => self.root(body, close, &mut call)?,
             "XMLPARSE" => {
                 call.spec.push(self.document_or_content(body, close)?);
                 let mut rest = &body[1..];
@@ -438,7 +452,7 @@ impl Rewriter<'_> {
                     }
                 }
                 call.spec.push(u8::from(preserve).to_string());
-                call.args.push(self.expr(rest, close, depth)?);
+                call.args.push(self.expr(rest, close)?);
             }
             "XMLSERIALIZE" => {
                 call.spec.push(self.document_or_content(body, close)?);
@@ -460,7 +474,7 @@ impl Rewriter<'_> {
                     return Err(self.syntax(close));
                 }
                 call.spec.push(u8::from(indent).to_string());
-                call.args.push(self.expr(&rest[..as_at], close, depth)?);
+                call.args.push(self.expr(&rest[..as_at], close)?);
                 let mut null = vec![keyword("CAST", head), synth(Token::LParen, head), keyword("NULL", head)];
                 null.push(keyword("AS", head));
                 null.extend_from_slice(ty);
@@ -468,8 +482,8 @@ impl Rewriter<'_> {
                 call.args.push(null);
                 cast_to = Some(ty.to_vec());
             }
-            "XMLEXISTS" => return self.exists(head, close, body, depth, out),
-            "XMLTABLE" => self.table(body, close, depth, &mut call)?,
+            "XMLEXISTS" => return self.exists(head, close, body, out),
+            "XMLTABLE" => self.table(body, close, &mut call)?,
             _ => return Err(self.syntax(head)),
         }
         if let Some(ty) = &cast_to {
@@ -497,16 +511,16 @@ impl Rewriter<'_> {
         out.push(synth(Token::RParen, close));
     }
 
-    fn expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> Result<Vec<TokenWithSpan>> {
+    fn expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan) -> Result<Vec<TokenWithSpan>> {
         if toks.is_empty() {
             return Err(self.syntax(close));
         }
-        self.expand(toks, depth + 1)
+        self.expand(toks)
     }
 
     /// An operand gram.y reads as `c_expr`: no operator may stand outside its own parentheses,
     /// brackets or `CASE`.
-    fn operand(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> Result<Vec<TokenWithSpan>> {
+    fn operand(&self, toks: &[TokenWithSpan], close: &TokenWithSpan) -> Result<Vec<TokenWithSpan>> {
         let mut nesting = 0usize;
         let mut after_dot = false;
         for (i, t) in toks.iter().enumerate() {
@@ -549,12 +563,12 @@ impl Rewriter<'_> {
             }
             after_dot = t.token == Token::Period;
         }
-        self.expr(toks, close, depth)
+        self.expr(toks, close)
     }
 
     /// Does this prefix form one complete expression, ending before the next XMLTABLE option?
-    fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan, depth: u32) -> bool {
-        let Ok(mut expanded) = self.expr(toks, close, depth) else { return false };
+    fn complete_expr(&self, toks: &[TokenWithSpan], close: &TokenWithSpan) -> bool {
+        let Ok(mut expanded) = self.expr(toks, close) else { return false };
         expanded.push(synth(Token::EOF, close));
         let dialect = sqlparser::dialect::PostgreSqlDialect {};
         let Ok(mut parser) = crate::nesting::parser(&dialect, expanded) else { return false };
@@ -569,7 +583,7 @@ impl Rewriter<'_> {
     }
 
     /// `a_expr [AS ColLabel]`; an absent label is recorded as empty.
-    fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+    fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let mut expr = part;
         let mut name = String::new();
         if let [head @ .., kw, last] = part {
@@ -579,7 +593,7 @@ impl Rewriter<'_> {
             }
         }
         call.spec.push(name);
-        call.args.push(self.expr(expr, close, depth)?);
+        call.args.push(self.expr(expr, close)?);
         Ok(())
     }
 
@@ -604,7 +618,7 @@ impl Rewriter<'_> {
 
     /// `NAME ColLabel [, XMLATTRIBUTES(attr, ..)] [, a_expr, ..]`. The spec holds the element name, the
     /// number of attributes and their labels.
-    fn element(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+    fn element(&self, body: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let parts = split_commas(body);
         call.spec.push(self.name_clause(parts[0], close)?);
         let mut rest = &parts[1..];
@@ -615,7 +629,7 @@ impl Rewriter<'_> {
                 && closing(first, 1) == Some(first.len() - 1);
             if is_attributes {
                 for part in split_commas(&first[2..first.len() - 1]) {
-                    self.labelled(part, close, depth, &mut attributes)?;
+                    self.labelled(part, close, &mut attributes)?;
                 }
                 rest = others;
             }
@@ -624,20 +638,20 @@ impl Rewriter<'_> {
         call.spec.append(&mut attributes.spec);
         call.args.append(&mut attributes.args);
         for part in rest {
-            call.args.push(self.expr(part, close, depth)?);
+            call.args.push(self.expr(part, close)?);
         }
         Ok(())
     }
 
     /// `a_expr, VERSION (a_expr | NO VALUE) [, STANDALONE (YES | NO | NO VALUE)]`.
-    fn root(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+    fn root(&self, body: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let parts = split_commas(body);
         let (value, version, standalone) = match parts.as_slice() {
             [v, ver] => (*v, *ver, None),
             [v, ver, s] => (*v, *ver, Some(*s)),
             _ => return Err(self.syntax(close)),
         };
-        call.args.push(self.expr(value, close, depth)?);
+        call.args.push(self.expr(value, close)?);
         let Some((kw, version)) = version.split_first() else { return Err(self.syntax(close)) };
         if word(kw).as_deref() != Some("VERSION") {
             return Err(self.syntax(kw));
@@ -649,7 +663,7 @@ impl Rewriter<'_> {
             }
         }
         if words(version).as_deref() != Some("NO VALUE") {
-            call.args.push(self.expr(version, close, depth)?);
+            call.args.push(self.expr(version, close)?);
         }
         let mode = match standalone {
             None => "omitted",
@@ -667,9 +681,9 @@ impl Rewriter<'_> {
     /// `[XMLNAMESPACES(..),] c_expr PASSING .. COLUMNS column, ..`. The spec holds the number of
     /// namespaces and their names, then per column its name and option letters; the arguments are the
     /// namespace URIs, the row path, the document and per column a typed NULL, path and default.
-    fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+    fn table(&self, body: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let row_ends = |prefix: &[TokenWithSpan]| {
-            split_commas(prefix).last().is_some_and(|row| self.complete_expr(row, close, depth))
+            split_commas(prefix).last().is_some_and(|row| self.complete_expr(row, close))
         };
         let passing = Self::clause("PASSING", body, &row_ends).ok_or_else(|| self.syntax(close))?;
         let head = split_commas(&body[..passing]);
@@ -689,10 +703,10 @@ impl Rewriter<'_> {
             for part in split_commas(&ns[2..ns.len() - 1]) {
                 if part.first().and_then(word).as_deref() == Some("DEFAULT") {
                     names.push(String::new());
-                    call.args.push(self.expr(&part[1..], close, depth)?);
+                    call.args.push(self.expr(&part[1..], close)?);
                 } else {
                     let mut named = Call { spec: Vec::new(), args: Vec::new() };
-                    self.labelled(part, close, depth, &mut named)?;
+                    self.labelled(part, close, &mut named)?;
                     if named.spec.iter().any(String::is_empty) {
                         return Err(self.syntax(close));
                     }
@@ -703,7 +717,7 @@ impl Rewriter<'_> {
         }
         call.spec.push(names.len().to_string());
         call.spec.append(&mut names);
-        call.args.push(self.operand(row, close, depth)?);
+        call.args.push(self.operand(row, close)?);
         let rest = &body[passing + 1..];
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
@@ -718,17 +732,17 @@ impl Rewriter<'_> {
             }
             document
         }
-        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(strip(prefix, &mechanism), close, depth);
+        let document_ends = |prefix: &[TokenWithSpan]| self.complete_expr(strip(prefix, &mechanism), close);
         let columns = Self::clause("COLUMNS", rest, &document_ends).ok_or_else(|| self.syntax(close))?;
-        call.args.push(self.operand(strip(&rest[..columns], &mechanism), close, depth)?);
+        call.args.push(self.operand(strip(&rest[..columns], &mechanism), close)?);
         for column in split_commas(&rest[columns + 1..]) {
-            self.table_column(column, close, depth, call)?;
+            self.table_column(column, close, call)?;
         }
         Ok(())
     }
 
     /// `name FOR ORDINALITY` or `name type [PATH e] [DEFAULT e] [NOT NULL | NULL]`.
-    fn table_column(&self, column: &[TokenWithSpan], close: &TokenWithSpan, depth: u32, call: &mut Call) -> Result<()> {
+    fn table_column(&self, column: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let Some((first, rest)) = column.split_first() else { return Err(self.syntax(close)) };
         call.spec.push(label(first).ok_or_else(|| self.syntax(first))?);
         if rest.iter().filter_map(word).collect::<Vec<_>>() == ["FOR", "ORDINALITY"] && rest.len() == 2 {
@@ -754,7 +768,7 @@ impl Rewriter<'_> {
             if matches!(option.as_deref(), Some("PATH" | "DEFAULT")) {
                 at = None;
                 for next in candidates.iter().copied().filter(|&n| n > start + 1) {
-                    if self.complete_expr(&rest[start + 1..next], close, depth) {
+                    if self.complete_expr(&rest[start + 1..next], close) {
                         at = Some(next);
                         break;
                     }
@@ -797,11 +811,11 @@ impl Rewriter<'_> {
         }
         if let Some(path) = path {
             letters.push('p');
-            call.args.push(self.expr(path, close, depth)?);
+            call.args.push(self.expr(path, close)?);
         }
         if let Some(default) = default {
             letters.push('d');
-            call.args.push(self.expr(default, close, depth)?);
+            call.args.push(self.expr(default, close)?);
         }
         call.spec.push(letters);
         Ok(())
@@ -813,10 +827,9 @@ impl Rewriter<'_> {
         head: &TokenWithSpan,
         close: &TokenWithSpan,
         body: &[TokenWithSpan],
-        depth: u32,
         out: &mut Vec<TokenWithSpan>,
     ) -> Result<()> {
-        let path = |prefix: &[TokenWithSpan]| self.complete_expr(prefix, close, depth);
+        let path = |prefix: &[TokenWithSpan]| self.complete_expr(prefix, close);
         let passing = Self::clause("PASSING", body, &path).ok_or_else(|| self.syntax(close))?;
         let mechanism = |toks: &[TokenWithSpan]| {
             matches!(toks, [by, how] if word(by).as_deref() == Some("BY")
@@ -833,9 +846,9 @@ impl Rewriter<'_> {
         out.push(synth(Token::Period, head));
         out.push(quoted("xmlexists", head));
         out.push(synth(Token::LParen, head));
-        out.extend(self.operand(&body[..passing], close, depth)?);
+        out.extend(self.operand(&body[..passing], close)?);
         out.push(synth(Token::Comma, head));
-        out.extend(self.operand(document, close, depth)?);
+        out.extend(self.operand(document, close)?);
         out.push(synth(Token::RParen, close));
         Ok(())
     }
