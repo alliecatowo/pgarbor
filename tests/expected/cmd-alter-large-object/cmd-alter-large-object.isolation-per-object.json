@@ -68,8 +68,8 @@
             "param_type_oids": null,
             "rows": [
               [
-                "U1",
-                "U2"
+                "931201",
+                "931202"
               ]
             ]
           }
@@ -134,11 +134,11 @@
             "param_type_oids": null,
             "rows": [
               [
-                "U1",
+                "931201",
                 "cmd_alo_iso_role"
               ],
               [
-                "U2",
+                "931202",
                 "postgres"
               ]
             ]
