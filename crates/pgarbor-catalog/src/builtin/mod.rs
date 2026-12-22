@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 
 pub mod descriptions;
 pub mod objects;
+pub mod proc_acl;
 pub mod ext_rows;
 pub mod system_rels;
 

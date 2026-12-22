@@ -82,14 +82,14 @@ impl VirtualRelation for PgProc {
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
         let nsp = req.oid_eq_on(2);
+        let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
             if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) {
                 continue;
             }
-            rows.push(builtin_proc_row(schema, p)?);
+            rows.push(builtin_proc_row(schema, p, snap)?);
         }
-        let snap = ctx.env.snapshot();
         let users: Vec<&Function> = match oid {
             Some(o) => snap.function(o).into_iter().collect(),
             None => snap.data().functions.values().collect(),
@@ -326,11 +326,12 @@ fn user_variadic_elem(f: &Function) -> Oid {
 // ---------------------------------------------------------------- row builders
 
 /// One `pg_proc` row for a builtin procedure (module docs, `pg_proc`).
-fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc) -> Result<Row> {
+fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogSnapshot) -> Result<Row> {
     let is_sql = p.lang == LANG_SQL;
     let procost = if is_sql { SQL_PROC_COST } else { DEFAULT_PROC_COST };
     let prorows = if p.retset { SRF_PROC_ROWS } else { 0.0 };
     let prosrc = if p.prosrc.is_empty() && is_sql { p.name } else { p.prosrc };
+    let acl = builtin::proc_acl::builtin_proc_acl(snap, p.oid)?;
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(p.oid))
         .set("proname", d::name(p.name))
@@ -364,7 +365,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc) -> Result<Row> 
         .set("probin", Datum::Null)
         .set("prosqlbody", Datum::Null)
         .set("proconfig", Datum::Null)
-        .set("proacl", Datum::Null);
+        .set("proacl", d::acl_array(acl.as_ref(), snap));
     b.finish()
 }
 
