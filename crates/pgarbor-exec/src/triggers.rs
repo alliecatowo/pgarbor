@@ -100,7 +100,11 @@ fn run_trigger(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
+    if let Some(variant) = crate::triggers_tsvector::Variant::of(trigger.function) {
+        return crate::triggers_tsvector::update(cx, variant, trigger, td, event, new, updated);
+    }
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
     }
@@ -138,8 +142,7 @@ fn suppress_redundant_updates(
     if pgarbor_types::record::values_image_eq(&old_live, &new_live)? {
         return Ok(None);
     }
-    // The row keeps its dropped-column slots: the caller addresses it by attribute number.
-    Ok(Some(new.to_vec()))
+    Ok(Some(new_live))
 }
 
 /// NEW has no generated values while BEFORE triggers run.
@@ -184,7 +187,7 @@ pub(crate) fn before_row(
         if !condition_holds(cx, trigger, td.ncols(), old, new)? {
             continue;
         }
-        match run_trigger(cx, trigger, td, event, old, new)? {
+        match run_trigger(cx, trigger, td, event, old, new, updated)? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let live_slots =
@@ -215,7 +218,7 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None)? {
             continue;
         }
-        if run_trigger(cx, trigger, &td, event, None, None)?.is_some() {
+        if run_trigger(cx, trigger, &td, event, None, None, &[])?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
@@ -282,6 +285,6 @@ pub(crate) fn fire_after(
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
-    run_trigger(cx, &trigger, &td, event, old, new)?;
+    run_trigger(cx, &trigger, &td, event, old, new, &[])?;
     Ok(())
 }

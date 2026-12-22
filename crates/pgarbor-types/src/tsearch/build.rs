@@ -168,6 +168,11 @@ pub fn to_tsvector<'a>(
             position += 1;
         }
     }
+    from_words(found)
+}
+
+/// The vector of the lexemes and positions collected by [`words`].
+pub fn from_words(found: Vec<(String, u64)>) -> TsResult<TsVector> {
     TsVector::from_lexemes(
         found
             .into_iter()

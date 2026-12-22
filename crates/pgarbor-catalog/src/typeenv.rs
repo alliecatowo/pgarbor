@@ -81,7 +81,7 @@ fn trim_end_space(s: &str) -> &str {
 }
 
 /// PG `SplitIdentifierString(s, '.')` + `stringToQualifiedNameList`: `None` = invalid syntax.
-pub(crate) fn split_qualified(s: &str) -> Option<Vec<String>> {
+pub fn split_qualified(s: &str) -> Option<Vec<String>> {
     let b = s.as_bytes();
     let n = b.len();
     let mut i = 0;
