@@ -308,6 +308,15 @@ impl SessionRegistry {
         others
     }
 
+    /// Take back one `close_database` of `owner`. The database stays closed while another one holds.
+    pub(crate) fn reopen_one(&self, owner: TxnId, branch: BranchId, database: Oid) {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = closed.iter().rposition(|gate| *gate == (owner, branch, database)) {
+            closed.remove(at);
+            self.reopened.notify_all();
+        }
+    }
+
     /// Admit sessions again to the databases `owner` closed.
     pub(crate) fn reopen(&self, owner: TxnId) {
         let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());

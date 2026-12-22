@@ -342,7 +342,7 @@ impl Txn {
             let others = self.close_database(template);
             if !others.is_empty() {
                 let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
-                self.engine.sessions().reopen(self.id);
+                self.reopen_database(template);
                 return Err(database_in_use(
                     format!("source database \"{name}\" is being accessed by other users"),
                     others.len(),
@@ -361,7 +361,7 @@ impl Txn {
         let others = self.close_database(oid);
         if !others.is_empty() {
             if !force {
-                self.engine.sessions().reopen(self.id);
+                self.reopen_database(oid);
                 return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
             }
             self.engine.terminate_sessions(&others);
@@ -379,6 +379,12 @@ impl Txn {
 
     fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
         self.engine.sessions().close_database(self.id, self.branch, oid, self.session.id)
+    }
+
+    /// Undo one `close_database`: a failed operation gives up only the gate it took itself, so those
+    /// of the operations already queued stay closed.
+    fn reopen_database(&self, oid: Oid) {
+        self.engine.sessions().reopen_one(self.id, self.branch, oid);
     }
 
     pub fn database(&self) -> Oid {

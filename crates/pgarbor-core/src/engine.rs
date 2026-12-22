@@ -572,6 +572,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_database_operation_keeps_the_earlier_ones_closed() {
+        use crate::sequence::{state::SequenceParams, store};
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        // The sequence only gives the commit something to write.
+        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
+        store::create(&mut txn, 16384, &params).unwrap();
+        txn.commit().unwrap();
+        let mut req = SessionRequest::embedded("main");
+        req.database_oid = OTHER;
+        req.database_name = "other".into();
+        let _busy = e.attach_session(&req).unwrap();
+
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(16401, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        let err = txn.drop_database(OTHER, "other", false).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55006");
+        let err = txn.create_database(16402, crate::txn::DatabaseSource::Copy(OTHER)).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55006");
+        // The failed operations gave their gates back.
+        drop(e.attach_session(&req).unwrap());
+
+        let (sent, attached) = std::sync::mpsc::channel();
+        let engine = Arc::clone(&e);
+        let thread = std::thread::spawn(move || {
+            sent.send(engine.attach_session(&SessionRequest::embedded("main")).map(drop)).unwrap();
+        });
+        // The template of the queued copy is still closed.
+        assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the copy");
+        txn.rollback().unwrap();
+        attached.recv().unwrap().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn a_drop_admits_no_new_session_until_it_ends() {
         use crate::sequence::{state::SequenceParams, store};
         const DROPPED: Oid = 16400;
