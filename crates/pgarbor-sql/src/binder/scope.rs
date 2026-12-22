@@ -108,6 +108,9 @@ pub struct NsItem {
     /// The item is the view a DML statement modifies: `columns` are the view's, while the range entry is the
     /// view's base table.
     pub view: Option<ViewRow>,
+    /// The item is a `USING .. AS x` alias. No range entry goes by that name, so where it cannot be
+    /// referenced it does not exist.
+    pub using_alias: bool,
 }
 
 /// The view behind a DML target item.
@@ -233,7 +236,7 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
                 .scope()?
                 .namespace
                 .iter()
-                .any(|ns| ns.rel_visible && ns.cols_visible && ns.alias.as_deref() == Some(alias));
+                .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }
@@ -507,6 +510,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         lateral_only: false,
         lateral_ok: false,
         view: None,
+        using_alias: false,
     })
 }
 

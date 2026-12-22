@@ -65,6 +65,7 @@ mod sql_trigger_rows;
 mod sql_user_casts;
 mod sql_variadic_any_contract;
 mod sql_variadic_contract;
+mod sql_using_alias;
 mod sql_view_defaults;
 mod case_collation;
 mod plpgsql_call_targets;
