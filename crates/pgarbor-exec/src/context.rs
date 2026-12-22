@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -130,6 +130,9 @@ pub trait EngineServices {
     }
     fn branches(&self) -> Result<Vec<BranchRow>> {
         Ok(Vec::new())
+    }
+    fn branch_admin(&self, _op: BranchOp) -> Result<()> {
+        Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
         Ok(Vec::new())
