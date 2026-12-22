@@ -54,7 +54,8 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
+use pgarbor_types::catalog_data::ProcKind;
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, UnaryOperator};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
@@ -206,10 +207,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             None => match custom_prefix_operator(b.src, op, expr) {
                 // A user prefix operator spelled by several tokens (`parser::spell_operator_runs`).
                 Some((name, op_pos)) => expr_ops::bind_named_prefix_op(b, &name, expr, op_pos, ec),
-                None => {
-                    let op_pos = unary_op_pos(b.src, expr);
-                    expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
-                }
+                None => match sign_below_exponent(*op, expr) {
+                    Some(rotated) => bind_expr(b, &rotated, ec),
+                    None => {
+                        let op_pos = unary_op_pos(b.src, expr);
+                        expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
+                    }
+                },
             },
         },
         Expr::AtTimeZone { timestamp, time_zone } => expr_ops::bind_at_time_zone(b, timestamp, time_zone, ec),
@@ -329,7 +333,43 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             pos,
         )),
     };
+    let resolved = match resolved {
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN && names.len() == 2 => {
+            match whole_row_function(b, &names[0], &names[1], pos, ec)? {
+                Some(call) => Ok(call),
+                None => Err(e),
+            }
+        }
+        other => other,
+    };
     resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// Attribute notation for a function of a row (PG `transformColumnRef` falling back to
+/// `ParseFuncOrColumn`): `rel.name` with no such column is `name(rel.*)`. Only plain functions
+/// qualify; `None` keeps the undefined-column error.
+fn whole_row_function(
+    b: &mut Binder,
+    rel: &str,
+    name: &str,
+    pos: Option<u32>,
+    ec: ExprCtx,
+) -> Result<Option<BoundExpr>> {
+    if !scope::names_relation(b, rel, pos)? || scope::names_column(b, rel, pos)? {
+        return Ok(None);
+    }
+    if !b.env.function_candidates(None, name)?.iter().any(|c| matches!(c.kind, ProcKind::Function)) {
+        return Ok(None);
+    }
+    let Some(row) = scope::resolve_column(b, &[], rel, pos, false)? else {
+        return Ok(None);
+    };
+    let args = vec![BoundArg::new(row.expr, pos)];
+    match expr_func::resolve_and_build_call(b, None, name, args, vec![None], false, pos, ec) {
+        Ok(call) => Ok(Some(call)),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A system column reference in a CHECK constraint or a generation expression is rejected by PG
@@ -377,6 +417,21 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
         Some(found) => Ok(found.expr),
         None => Err(diag::undefined_column(qualifier.last().map(|q| q.as_str()), name, pos)),
     }
+}
+
+/// A sign binds tighter than `^` in PostgreSQL (`-2 ^ 2` is 4), but sqlparser reads `-(2 ^ 2)`.
+/// Move the sign down to the leftmost operand of the `^` chain; written parentheses stay a
+/// `Nested` node and are left alone.
+fn sign_below_exponent(op: UnaryOperator, operand: &Expr) -> Option<Expr> {
+    if !matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) {
+        return None;
+    }
+    let Expr::BinaryOp { left, op: BinaryOperator::PGExp, right } = operand else {
+        return None;
+    };
+    let signed = sign_below_exponent(op, left)
+        .unwrap_or_else(|| Expr::UnaryOp { op, expr: left.clone() });
+    Some(Expr::BinaryOp { left: Box::new(signed), op: BinaryOperator::PGExp, right: right.clone() })
 }
 
 /// `CAST(e AS t)` / `e::t` (module docs). The operand is bound first (as PG `transformTypeCast`

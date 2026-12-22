@@ -50,6 +50,7 @@ use super::expr;
 use super::expr_ops;
 use super::from;
 use super::scope::{self, AccessKind, NsColumn, NsItem};
+use crate::parser::USING_ALIAS_MARKER;
 use crate::diag;
 use crate::ir::{BoundExpr, ExprKind, FromItem, JoinItem, JoinKind};
 
@@ -60,8 +61,20 @@ type UsingName = (String, Option<u32>);
 pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem> {
     let (kind, constraint) = join_kind(&join.join_operator)?;
     // USING names are simple identifiers; a qualified name is a syntax error before any binding.
+    let mut using_alias: Option<(String, Option<u32>)> = None;
     let using_names: Vec<UsingName> = match constraint {
-        JoinConstraint::Using(names) => using_name_list(b, names)?,
+        JoinConstraint::Using(names) => {
+            let mut names: &[ObjectName] = names;
+            if let Some((last, rest)) = names.split_last() {
+                if let [ObjectNamePart::Identifier(marker), ObjectNamePart::Identifier(alias)] = last.0.as_slice() {
+                    if marker.value == USING_ALIAS_MARKER {
+                        using_alias = Some((b.ident(alias), b.pos_span(alias.span)));
+                        names = rest;
+                    }
+                }
+            }
+            using_name_list(b, names)?
+        }
         _ => Vec::new(),
     };
 
@@ -109,6 +122,26 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     // Both inputs keep their names (`t1.id`, `t2.id`) but stop supplying unqualified columns.
     set_cols_visible(b, left_idx, false)?;
     set_cols_visible(b, right_idx, false)?;
+    // A USING alias names just the merged columns, which lead the output. Its item goes before the
+    // join's own, which callers expect to be last.
+    if let Some((alias, pos)) = using_alias {
+        let mut inputs = left_set.iter().chain(right_set.iter()).filter_map(|i| b.scope().ok()?.namespace.get(*i));
+        if inputs.any(|item| item.rel_visible && item.alias.as_deref() == Some(alias.as_str())) {
+            return Err(diag::duplicate_alias(&alias, pos));
+        }
+        let columns = output.iter().take(using_names.len()).cloned().collect();
+        b.scope_mut()?.namespace.push(NsItem {
+            alias: Some(alias),
+            schema: None,
+            rt_index: None,
+            columns,
+            rel_visible: true,
+            cols_visible: false,
+            lateral_only: false,
+            lateral_ok: true,
+            view: None,
+        });
+    }
     b.scope_mut()?.namespace.push(NsItem {
         alias: None,
         schema: None,
@@ -241,7 +274,11 @@ fn collect_leaves(item: &FromItem, out: &mut Vec<u32>) {
 fn side_indices(ns: &[NsItem], own: usize, leaves: &[u32]) -> Vec<usize> {
     ns.iter()
         .enumerate()
-        .filter(|(i, item)| *i == own || item.rt_index.is_some_and(|rt| leaves.contains(&rt)))
+        .filter(|(i, item)| {
+            // The `USING .. AS x` item of the join at `own` sits just before it.
+            let using_alias = *i + 1 == own && item.rt_index.is_none() && item.alias.is_some() && !item.cols_visible;
+            *i == own || using_alias || item.rt_index.is_some_and(|rt| leaves.contains(&rt))
+        })
         .map(|(i, _)| i)
         .collect()
 }
