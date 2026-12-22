@@ -548,6 +548,7 @@ impl<'a> CatalogTxn<'a> {
             let env = self.env()?;
             return Err(schema_clash_error(&env, &snap, old.namespace, new_name, &in_types)?);
         }
+        self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
         let mut renamed = old.clone();
         renamed.name = new_name.to_string();
         self.put(CatalogObject::Function(renamed))?;
@@ -566,6 +567,7 @@ impl<'a> CatalogTxn<'a> {
         if old.namespace == new_schema {
             return Ok(());
         }
+        self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::proc(func)))?;
         self.require_schema_create(new_schema)?;
         self.check_creatable_namespace(new_schema, &old.name)?;
         let in_types = old.in_arg_types();

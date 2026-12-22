@@ -63,6 +63,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
+        enable_bitmapscan: on("enable_bitmapscan"),
         enable_hashjoin: on("enable_hashjoin"),
         enable_mergejoin: on("enable_mergejoin"),
         enable_nestloop: on("enable_nestloop"),

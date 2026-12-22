@@ -322,11 +322,8 @@ fn collation_name(oid: Oid) -> String {
     }
 }
 
-fn language_name(oid: Oid) -> String {
-    match crate::builtin::LANGUAGES.iter().find(|l| l.oid == oid) {
-        Some(l) => l.name.to_string(),
-        None => oid.to_string(),
-    }
+fn language_name(snap: &CatalogSnapshot, oid: Oid) -> String {
+    snap.language(oid).map_or_else(|| oid.to_string(), |l| l.name)
 }
 
 // ----------------------------------------------------------------------------- maps
@@ -926,7 +923,7 @@ fn diff_functions(sa: Side, sb: Side, out: &mut Vec<Entry>) -> Result<()> {
         let mut d = Vec::new();
         change(&mut d, "kind", func_kind_word(x.kind), func_kind_word(y.kind));
         owner_change(&mut d, sa, x.owner, sb, y.owner);
-        change(&mut d, "language", language_name(x.language), language_name(y.language));
+        change(&mut d, "language", language_name(sa.snap, x.language), language_name(sb.snap, y.language));
         change(&mut d, "arguments", arg_list_text(sa, x)?, arg_list_text(sb, y)?);
         change(&mut d, "returns", format_type(sa.env, x.ret, -1)?, format_type(sb.env, y.ret, -1)?);
         flag(&mut d, "SETOF", x.retset, y.retset);

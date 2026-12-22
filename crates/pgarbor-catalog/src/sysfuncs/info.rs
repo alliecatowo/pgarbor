@@ -659,6 +659,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::EventTrigger => "event trigger",
+        ObjClass::Transform => "transform",
     }
 }
 
@@ -723,6 +724,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 identity: ident.clone(),
                 names: vec![ident],
                 args: Vec::new(),
+            }))
+        }
+        ObjClass::Transform => {
+            let Some(t) = snap.transform(addr.oid) else { return Ok(None) };
+            let type_name = type_identity(env, t.type_oid)?;
+            let lang = snap.language(t.language).map(|l| l.name).unwrap_or_default();
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("for {type_name} language {lang}"),
+                names: vec![type_name],
+                args: vec![lang],
             }))
         }
         ObjClass::Namespace => match snap.namespace(addr.oid) {

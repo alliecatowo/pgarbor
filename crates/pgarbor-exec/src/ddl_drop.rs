@@ -23,6 +23,7 @@
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
 //! * [`exec_drop_database`]: 0A000 `DROP DATABASE` (single database per branch) except for `IF EXISTS`
 //!   on a database that does not exist -> NOTICE `database "x" does not exist, skipping`.
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
@@ -203,6 +204,13 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             delete_relation_data(&mut ex, oid)?;
             for idx in snap.indexes_of(oid) {
                 delete_relation_data(&mut ex, idx.oid)?;
+                // An empty BRIN index still knows the size of its ranges.
+                if idx.method == IndexMethod::Brin && idx.valid {
+                    let td = crate::tabledesc::build_table_desc(ex.se(), oid)?;
+                    if let Some(i) = td.index(idx.oid) {
+                        crate::index_maint::build_index(&mut ex, &td, i)?;
+                    }
+                }
             }
         }
     }

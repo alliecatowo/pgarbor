@@ -40,6 +40,7 @@ pub mod class_oid {
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
     pub const PG_EVENT_TRIGGER: Oid = 3466;
+    pub const PG_TRANSFORM: Oid = 3576;
 }
 
 /// The class of a catalog object (which catalog its OID lives in).
@@ -78,6 +79,8 @@ pub enum ObjClass {
     Conversion,
     TsConfig,
     EventTrigger,
+    /// pg_transform (amendment pgarbor-catalog-languages).
+    Transform,
 }
 
 impl ObjClass {
@@ -109,6 +112,7 @@ impl ObjClass {
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
             ObjClass::EventTrigger => PG_EVENT_TRIGGER,
+            ObjClass::Transform => PG_TRANSFORM,
         }
     }
 
@@ -140,6 +144,7 @@ impl ObjClass {
             PG_CONVERSION => ObjClass::Conversion,
             PG_TS_CONFIG => ObjClass::TsConfig,
             PG_EVENT_TRIGGER => ObjClass::EventTrigger,
+            PG_TRANSFORM => ObjClass::Transform,
             _ => return None,
         })
     }
@@ -187,11 +192,17 @@ impl ObjectAddress {
         matches!(self.class, ObjClass::Relation) && self.sub_id != 0
     }
     /// Pinned (system) objects can never be dropped: every OID below `FIRST_NORMAL_OID` except the
-    /// bootstrap-mutable `public` namespace (2200). PG reports dropping them as 2BP01
-    /// `cannot drop <desc> because it is required by the database system`.
+    /// bootstrap-mutable `public` namespace (2200) and the objects of the preinstalled extension
+    /// `plpgsql` (created by initdb after PG's pin limit, OID 12000). PG reports dropping them as
+    /// 2BP01 `cannot drop <desc> because it is required by the database system`.
     pub fn is_pinned(&self) -> bool {
-        self.oid < pgarbor_common::FIRST_NORMAL_OID
-            && !(self.class == ObjClass::Namespace && self.oid == crate::builtin::PUBLIC_NAMESPACE)
+        let unpinned = match self.class {
+            ObjClass::Namespace => self.oid == crate::builtin::PUBLIC_NAMESPACE,
+            ObjClass::Extension | ObjClass::Language => self.oid >= crate::builtin::FIRST_UNPINNED_OID,
+            ObjClass::Proc => crate::builtin::PLPGSQL_HANDLERS.contains(&self.oid),
+            _ => false,
+        };
+        self.oid < pgarbor_common::FIRST_NORMAL_OID && !unpinned
     }
 }
 

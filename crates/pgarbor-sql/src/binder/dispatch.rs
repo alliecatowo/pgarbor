@@ -478,7 +478,7 @@ mod tests {
     fn unsupported_family_is_0a000() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
-        let err = bind(&raw("DROP TRIGGER t ON x CASCADE"), &c).expect_err("triggers are not supported");
+        let err = bind(&raw("DECLARE c CURSOR FOR SELECT 1"), &c).expect_err("cursors are not supported");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
     }
 
@@ -488,10 +488,10 @@ mod tests {
         // never an internal error. Handled families without an arm would be XX000 instead.
         let (_kv, env) = testing::bootstrapped().expect("bootstrap catalog");
         let c = ctx(&env);
-        let src = SourceMap::new("DROP TRIGGER t ON x CASCADE");
+        let src = SourceMap::new("DECLARE c CURSOR FOR SELECT 1");
         let mut b = Binder::new(&c, &src);
-        let stmt = parse_one_ast("DROP TRIGGER t ON x CASCADE");
-        let err = bind_inner_statement(&mut b, &stmt, true).expect_err("triggers are not supported");
+        let stmt = parse_one_ast("DECLARE c CURSOR FOR SELECT 1");
+        let err = bind_inner_statement(&mut b, &stmt, true).expect_err("cursors are not supported");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
     }
 
