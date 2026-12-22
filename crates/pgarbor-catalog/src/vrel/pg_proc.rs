@@ -8,9 +8,9 @@
 //!
 //! ## pg_proc
 //! Builtin `BuiltinProc` -> `oid`, `proname`, `pronamespace`, `proowner` 10, `prolang` = `lang`,
-//! `procost` (100.0 for SQL language, 1.0 otherwise: `BuiltinProc` carries no cost; documented gap),
+//! `procost`,
 //! `prorows` (1000.0 when `retset`, else 0.0), `provariadic` = `variadic`, `prosupport` from `builtin::proc_support`, `prokind`
-//! = `ProcKind::as_char`, `prosecdef` false, `proleakproof` false (gap), `proisstrict` = `strict`,
+//! = `ProcKind::as_char`, `prosecdef` false, `proleakproof`, `proisstrict` = `strict`,
 //! `proretset`, `provolatile` = `Volatility::as_char` ('i','s','v'), `proparallel` 's' (gap),
 //! `pronargs` = `nargs`, `pronargdefaults` = `ndefaults`, `prorettype` = `ret`, `proargtypes` =
 //! `d::oidvector(arg_types)`, `proallargtypes` = `oid[]` of `all_arg_types` (NULL when empty),
@@ -60,10 +60,6 @@ use pgarbor_types::{registry, Datum};
 
 /// `proowner` / `oprowner` / `lanowner` of every builtin object (the bootstrap superuser).
 const BOOTSTRAP_SUPERUSER: Oid = 10;
-/// `procost` of builtin SQL-language functions (PG default for `LANGUAGE sql`).
-const SQL_PROC_COST: f32 = 100.0;
-/// `procost` of every other builtin function.
-const DEFAULT_PROC_COST: f32 = 1.0;
 /// `prorows` of set-returning builtin functions.
 const SRF_PROC_ROWS: f32 = 1000.0;
 /// `prolang` of SQL-language builtins.
@@ -328,7 +324,7 @@ fn user_variadic_elem(f: &Function) -> Oid {
 /// One `pg_proc` row for a builtin procedure (module docs, `pg_proc`).
 fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogSnapshot) -> Result<Row> {
     let is_sql = p.lang == LANG_SQL;
-    let procost = if is_sql { SQL_PROC_COST } else { DEFAULT_PROC_COST };
+    let procost = catalog_data::builtin_cost(p.oid);
     let prorows = if p.retset { SRF_PROC_ROWS } else { 0.0 };
     let prosrc = if p.prosrc.is_empty() && is_sql { p.name } else { p.prosrc };
     let acl = snap.builtin_routine_acl(p.oid);
@@ -344,7 +340,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("prosupport", d::oid(proc_support::builtin(p.oid)))
         .set("prokind", d::char_(p.kind.as_char() as u8))
         .set("prosecdef", d::bool_(false))
-        .set("proleakproof", d::bool_(false))
+        .set("proleakproof", d::bool_(catalog_data::builtin_leakproof(p.oid)))
         .set("proisstrict", d::bool_(p.strict))
         .set("proretset", d::bool_(p.retset))
         .set("provolatile", d::char_(p.volatility.as_char() as u8))

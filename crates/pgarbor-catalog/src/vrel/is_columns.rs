@@ -1320,6 +1320,7 @@ mod tests {
                 fk: None,
                 check: Some(StoredExpr::new("(VALUE > 0)")),
                 parent: 0,
+                triggers: Vec::new(),
             },
         );
 

@@ -123,6 +123,10 @@ pub trait ExecTxn: KvWrite {
     fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
         Ok(None)
     }
+    /// Whether a row of `relid` can have another slot than its row id (core `Txn::rows_moved`).
+    fn rows_moved(&self, _relid: RelId) -> Result<bool> {
+        Ok(true)
+    }
     /// Slots for the new versions of `n` existing rows.
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// The slot of the new version of one existing row, whose old version is on the page with the slots
@@ -141,6 +145,10 @@ pub trait ExecTxn: KvWrite {
     /// Id of the current (sub)transaction, which stamps the rows it writes.
     fn write_xid(&mut self) -> u64 {
         self.txn_id()
+    }
+    /// Whether `xid` is this transaction or a subtransaction of it.
+    fn is_own_xid(&self, xid: u64) -> bool {
+        xid == self.txn_id()
     }
     /// Command id of a statement that writes or locks rows; every call gives a new one.
     fn next_command(&mut self) -> Result<u32> {
@@ -491,6 +499,9 @@ impl ExecTxn for TxnKv<'_> {
     fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
         self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
     }
+    fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        self.txn().rows_moved(relid)
+    }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)
     }
@@ -499,6 +510,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn write_xid(&mut self) -> u64 {
         self.txn_mut().write_xid()
+    }
+    fn is_own_xid(&self, xid: u64) -> bool {
+        self.txn().is_own_xid(xid)
     }
     fn next_command(&mut self) -> Result<u32> {
         self.txn_mut().next_command()

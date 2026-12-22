@@ -94,7 +94,13 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
-    let mut root = planner::plan_query_node(&mut *st, &subquery)?;
+    // One row answers EXISTS; ANY and ALL are expected to read half of them.
+    let fraction = match kind {
+        SubLinkKind::Exists => 1.0,
+        SubLinkKind::Any | SubLinkKind::All => 0.5,
+        _ => 0.0,
+    };
+    let mut root = planner::plan_query_share(&mut *st, &subquery, fraction)?;
     let root_level = root.level;
     // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
     let mut corr = correlate_body(&mut root, &|level| st.levels_below(level, root_level).unwrap_or(0))?;

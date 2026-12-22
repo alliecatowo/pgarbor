@@ -168,7 +168,7 @@ fn walk_update(u: &mut BoundUpdate, depth: u32, f: &mut Visit<'_>) -> Result<()>
     for a in &mut u.assignments {
         walk_expr(&mut a.value, depth, f)?;
     }
-    if let Some(w) = &mut u.where_ {
+    for w in u.policies.iter_mut().chain(&mut u.where_) {
         walk_expr(w, depth, f)?;
     }
     for t in &mut u.returning {
@@ -188,7 +188,7 @@ fn walk_delete(d: &mut BoundDelete, depth: u32, f: &mut Visit<'_>) -> Result<()>
     for item in &mut d.using {
         walk_from(item, depth, f)?;
     }
-    if let Some(w) = &mut d.where_ {
+    for w in d.policies.iter_mut().chain(&mut d.where_) {
         walk_expr(w, depth, f)?;
     }
     for t in &mut d.returning {

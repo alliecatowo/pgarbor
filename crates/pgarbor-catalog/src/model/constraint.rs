@@ -227,6 +227,11 @@ pub struct Constraint {
     /// `conparentid` (partition constraints; 0).
     #[serde(default)]
     pub parent: Oid,
+    /// OIDs of the triggers PostgreSQL makes to enforce it, in the order it makes them: for a foreign key those of the
+    /// referenced table for DELETE and UPDATE, then those of its own table for INSERT and UPDATE. Empty for one made
+    /// before they had OIDs.
+    #[serde(default)]
+    pub triggers: Vec<Oid>,
 }
 
 fn default_true() -> bool {
@@ -236,5 +241,25 @@ fn default_true() -> bool {
 impl Constraint {
     pub fn is_domain_constraint(&self) -> bool {
         self.domain != 0
+    }
+
+    /// How many triggers enforce it in PostgreSQL.
+    pub fn trigger_count(&self) -> usize {
+        match self.kind {
+            ConstraintKind::ForeignKey if self.enforced => 4,
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion if self.deferrable => 1,
+            _ => 0,
+        }
+    }
+
+    /// The name of the `nth` of its [`Constraint::triggers`].
+    pub fn trigger_name(&self, nth: usize) -> String {
+        let prefix = match self.kind {
+            ConstraintKind::ForeignKey if nth < 2 => "RI_ConstraintTrigger_a",
+            ConstraintKind::ForeignKey => "RI_ConstraintTrigger_c",
+            ConstraintKind::PrimaryKey => "PK_ConstraintTrigger",
+            _ => "Unique_ConstraintTrigger",
+        };
+        format!("{prefix}_{}", self.triggers.get(nth).unwrap_or(&self.oid))
     }
 }

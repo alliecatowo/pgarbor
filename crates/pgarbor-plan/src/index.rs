@@ -4,10 +4,10 @@
 //! `optimizer/path/pathkeys.c` (`build_index_pathkeys`), `plancat.c` (`get_relation_info`),
 //! `access/nbtree/nbtutils.c` (`_bt_preprocess_keys` for range/equality combination rules).
 //!
-//! ## `choose_scan(st, scan, wanted_order)`
+//! ## `choose_scan(st, scan, wanted)`
 //! Input: a [`LogicalScan`] over `ScanSource::Table` (virtual relations: `VirtualScan` with
-//! `eq_filters` for `col = const` conjuncts, no indexes), its `quals`, and optionally the sort order the
-//! parent would like (`wanted_order`: ORDER BY keys when this scan is the only/driving relation).
+//! `eq_filters` for `col = const` conjuncts, no indexes), its `quals`, and what the nodes above want of its rows
+//! ([`Wanted`]: an order, and how many of them).
 //! Output: a `PlanNode` of kind `SeqScan` or `IndexScan` (bind-time exprs; `needed` = all true until
 //! setrefs narrows it).
 //!
@@ -38,13 +38,12 @@
 //!
 //! ### Choice
 //! 1. [`candidates`]: every index with a matching qual, one whose predicate the quals imply, one that holds
-//!    every column the scan needs ([`index_only`]), and for a cursor one that gives the wanted order.
-//! 2. [`cheapest`] compares their costs (`crate::scan_cost`), as a plain, index-only or bitmap scan (which may
-//!    combine several indexes, `crate::bitmap_paths`), with each other, with a look-up by ctid (`crate::tid`) and with
-//!    a sequential scan. A way that is switched off is used for want of another.
-//! 3. A cursor takes the wanted order from the best index that has it. The inner side of a nested loop, whose
-//!    cost per loop nobody computes, takes the index with the best [`Score`].
-//! 4. An index of another method that answers a qual (`crate::bitmap`) is used if no btree bounds the scan.
+//!    every column the scan needs ([`index_only`]), and one that gives the wanted order in either direction.
+//! 2. [`best_way`] compares their costs (`crate::scan_cost`), as a plain, index-only or bitmap scan (which may
+//!    combine several indexes of any method, `crate::bitmap_paths`), with each other, with a look-up by ctid
+//!    (`crate::tid`) and with a sequential scan, each with the sort, grouping and limit above it (`crate::wanted`). A
+//!    way that is switched off is used for want of another.
+//! 3. The inner side of a nested loop ([`Wanted::loops`]) is any of these but a scan of the whole table.
 //!
 //! ## Output node details
 //! `IndexScan.index_cond` lists the consumed conjuncts (EXPLAIN `Index Cond`), `filter` the rest;
@@ -56,7 +55,8 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::predicate::{implied_by, strip_relabel};
 use pgarbor_sql::ir::{
-    ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, ScalarArrayOp, SubLinkKind,
+    ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
+    SubLinkKind,
 };
 use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
@@ -74,10 +74,12 @@ use crate::plan::{
     Estimate, IndexBounds, IndexKeyRef, IndexOnly, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, TidSearch, TidTest, VirtualScan,
 };
+use crate::qual_order::{in_order, may_go_first};
 use crate::relstats::RelEstimate;
-use crate::scan_cost::{self, Cost};
-use crate::simplify::{make_and, split_conjuncts};
+use crate::scan_cost::{self, Cost, SortSize};
+use crate::simplify::{make_and, simplify_expr, split_conjuncts};
 use crate::tid;
+use crate::wanted::{self, Then, Wanted, Ways};
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
 const CPU_TUPLE_COST: f64 = 0.01;
@@ -332,6 +334,37 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
 fn builtin_op(name: &str, ty: Oid) -> Option<OpRef> {
     let op = operators_named(name).find(|o| o.left == ty && o.right == ty)?;
     Some(OpRef { op: op.oid, proc: op.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 })
+}
+
+/// A reference to operator `oid`.
+fn op_ref(env: &CatalogEnv, oid: Oid, collation: Oid) -> Option<OpRef> {
+    let op = env.operator_info(oid)?;
+    let (volatility, strict) = match builtin_proc(op.proc) {
+        Some(p) => (p.volatility, p.strict),
+        None => env.snapshot().function(op.proc).map(|f| (f.volatility.to_types(), f.strict))?,
+    };
+    Some(OpRef { op: op.oid, proc: op.proc, name: op.name, volatility, strict, collation })
+}
+
+/// `<=` for a `<` of the operator class of `key`, `>=` for a `>`. The others already hold for equal values.
+fn or_equal(env: &CatalogEnv, op: &OpRef, cmp: Cmp, key: &IndexKey) -> Option<OpRef> {
+    let strategy = match cmp {
+        Cmp::Lt => 2,
+        Cmp::Gt => 4,
+        _ => return Some(op.clone()),
+    };
+    if op.op >= FIRST_NORMAL_OID {
+        return op_ref(env, index_am::strategy_operator(env, key.opclass, strategy)?, op.collation);
+    }
+    let name = match op.name.as_str() {
+        "<" => "<=",
+        ">" => ">=",
+        "~<~" => "~<=~",
+        "~>~" => "~>=~",
+        _ => return None,
+    };
+    let types = operators_named(&op.name).find(|o| o.oid == op.op).map(|o| (o.left, o.right))?;
+    op_ref(env, operators_named(name).find(|o| (o.left, o.right) == types)?.oid, op.collation)
 }
 
 /// `key OP 'value'`, the derived condition as EXPLAIN shows it in `Index Cond`.
@@ -636,13 +669,6 @@ fn range_value(env: &CatalogEnv, q: &QualInfo) -> Option<BoundExpr> {
     coerce_value(env, &q.value, q.key_ty)
 }
 
-/// Key columns of `idx` usable for matching: the key columns before the first expression key.
-fn plain_key_columns(idx: &Index) -> &[IndexKey] {
-    let keys = idx.key_columns();
-    let n = keys.iter().take_while(|k| k.column.is_some()).count();
-    &keys[..n]
-}
-
 /// What a btree index offers one particular scan.
 struct Usable {
     /// The leading key columns that can be matched: the bound expression for an expression key,
@@ -734,6 +760,90 @@ fn prefix_tests(p: &PrefixBounds, key: &IndexKey) -> Vec<(BoundExpr, Test)> {
 
 /// Match the classified quals against the key columns of `idx` (PG `match_clauses_to_index`). `None` when none
 /// matches.
+/// The side of `e` that is the key: `expr`, or without one the column that `id` names.
+fn key_side(expr: Option<&BoundExpr>, id: KeyIdentity, e: &BoundExpr, rt: u32) -> Option<(KeyIdentity, TypeId)> {
+    match expr {
+        Some(expr) => {
+            let inner = strip_collate(e);
+            (inner == strip_collate(expr)).then_some((id, inner.ty))
+        }
+        None => scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == id),
+    }
+}
+
+/// What a row comparison means for the index column where it starts.
+struct RowRange {
+    pos: usize,
+    /// The index condition says all that the qual says.
+    exact: bool,
+    cond: BoundExpr,
+    test: Test,
+}
+
+/// The row comparison `q` as a condition on an index, starting at key column `k` (PG `expand_indexqual_rowcompare`).
+/// `compare(j, e)` is how `e` compares key column `j`. Pairs that are no such comparison end the condition, which then
+/// also holds for rows that are equal up to there.
+fn row_range(
+    env: &CatalogEnv,
+    keys: &[IndexKey],
+    k: usize,
+    pos: usize,
+    q: &BoundExpr,
+    compare: &dyn Fn(usize, &BoundExpr) -> Option<(Cmp, QualInfo)>,
+) -> Option<RowRange> {
+    let ExprKind::RowCompare(row) = &q.kind else { return None };
+    let pair = |i: usize| {
+        let args = vec![row.left.get(i)?.clone(), row.right.get(i)?.clone()];
+        Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: row.ops.get(i)?.clone(), args })), TypeId::BOOL))
+    };
+    let (cmp, first) = compare(k, &pair(0)?)?;
+    if !matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+        return None;
+    }
+    let mut at = vec![k];
+    for i in 1..row.ops.len() {
+        let pair = pair(i)?;
+        let same = |j: &usize| compare(*j, &pair).is_some_and(|(c, info)| c == cmp && info.commuted == first.commuted);
+        let Some(j) = (0..keys.len()).find(same) else { break };
+        at.push(j);
+    }
+    let exact = at.len() == row.ops.len();
+    let RowCompare { mut kind, left, right, ops, eq_ops } = (**row).clone();
+    let (mut left, mut right) = if first.commuted { (right, left) } else { (left, right) };
+    let turned = |ops: Vec<OpRef>| match first.commuted {
+        true => ops.iter().map(|o| commuted_op(env, o)).collect::<Option<Vec<_>>>(),
+        false => Some(ops),
+    };
+    let (mut ops, mut eq_ops) = (turned(ops)?, turned(eq_ops)?);
+    if first.commuted {
+        kind = match kind {
+            RowCompareKind::Lt => RowCompareKind::Gt,
+            RowCompareKind::Le => RowCompareKind::Ge,
+            RowCompareKind::Gt => RowCompareKind::Lt,
+            RowCompareKind::Ge => RowCompareKind::Le,
+        };
+    }
+    if !exact {
+        [&mut left, &mut right].into_iter().for_each(|side| side.truncate(at.len()));
+        eq_ops.truncate(at.len());
+        ops = ops.iter().zip(&at).map(|(o, &j)| or_equal(env, o, cmp, &keys[j])).collect::<Option<_>>()?;
+        kind = match kind {
+            RowCompareKind::Lt | RowCompareKind::Le => RowCompareKind::Le,
+            RowCompareKind::Gt | RowCompareKind::Ge => RowCompareKind::Ge,
+        };
+    }
+    let cond = match (at.len(), ops.pop()) {
+        (1, Some(op)) => ExprKind::Op(Box::new(OpExpr { op, args: vec![left.pop()?, right.pop()?] })),
+        (_, last) => {
+            ops.extend(last);
+            ExprKind::RowCompare(Box::new(RowCompare { kind, left, right, ops, eq_ops }))
+        }
+    };
+    let end = RangeEnd { value: range_value(env, &first)?, inclusive: true };
+    let test = if matches!(cmp, Cmp::Lt | Cmp::Le) { Test::Upper(end) } else { Test::Lower(end) };
+    Some(RowRange { pos, exact, cond: BoundExpr::new(cond, TypeId::BOOL), test })
+}
+
 fn build_match(
     env: &CatalogEnv,
     idx: &Index,
@@ -759,13 +869,7 @@ fn build_match(
     let mut used = vec![false; quals.len()];
     for (k, (&id, key)) in ids.iter().zip(keys).enumerate() {
         let expr = usable.exprs[k].as_ref();
-        let key_of = |e: &BoundExpr| match expr {
-            Some(expr) => {
-                let inner = strip_collate(e);
-                (inner == strip_collate(expr)).then_some((id, inner.ty))
-            }
-            None => scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == id),
-        };
+        let key_of = |e: &BoundExpr| key_side(expr, id, e, rt);
         let infos: Vec<QualInfo> = match expr {
             Some(_) => quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)).collect(),
             None => column_infos.iter().filter(|q| q.key == id).cloned().collect(),
@@ -775,6 +879,16 @@ fn build_match(
             let test = key_cmp(env, &q, key, column_collation(id)).and_then(|cmp| range_test(env, cmp, &q, key));
             if let Some(test) = test {
                 found.push((q.pos, q.exact, vec![(q.cond, test)]));
+            }
+        }
+        let compare = |j: usize, e: &BoundExpr| {
+            let of = |e: &BoundExpr| key_side(usable.exprs[j].as_ref(), ids[j], e, rt);
+            let info = classify(env, e, rt, 0, allow_other_rels, &of)?;
+            Some((key_cmp(env, &info, &keys[j], column_collation(ids[j]))?, info))
+        };
+        for (pos, q) in quals.iter().enumerate() {
+            if let Some(row) = row_range(env, keys, k, pos, q, &compare) {
+                found.push((row.pos, row.exact, vec![(row.cond, row.test)]));
             }
         }
         for p in prefix_bounds(env, quals, key, &key_of) {
@@ -823,7 +937,8 @@ fn build_match(
                     Test::Upper(end) if bounds.upper.is_none() => bounds.upper = Some(end.clone()),
                     _ => continue,
                 }
-                enforced[i] = true;
+                // The range ends at the first column of a row; the others are compared with the entries.
+                enforced[i] = !matches!(conds[i].kind, ExprKind::RowCompare(_));
                 excludes_null = true;
             }
             if !excludes_null && here().any(|(_, t)| matches!(t, Test::NotNull)) {
@@ -864,48 +979,6 @@ fn build_match(
     })
 }
 
-/// Whether the index keys, read from the start (or fully reversed), satisfy `wanted`. Key columns
-/// fixed by an equality on a constant are ordered trivially and may be skipped.
-fn ordering_match(env: &CatalogEnv, keys: &[IndexKey], eq: &[KeyEq], rt: u32, wanted: &[SortKeySpec], reverse: bool) -> bool {
-    let mut p = 0usize;
-    for w in wanted {
-        let col = match scan_column(&w.expr, rt) {
-            Some((col, _)) => col,
-            None => return false,
-        };
-        let fixed = eq
-            .iter()
-            .zip(keys.iter())
-            .any(|(e, k)| matches!(e, KeyEq::Value(_)) && k.column == Some(col));
-        if fixed {
-            continue;
-        }
-        while p < eq.len() && matches!(eq[p], KeyEq::Value(_)) {
-            p += 1;
-        }
-        let k = match keys.get(p) {
-            Some(k) => k,
-            None => return false,
-        };
-        if k.column != Some(col) {
-            return false;
-        }
-        let (desc, nulls_first) = if reverse {
-            (!k.descending, !k.nulls_first)
-        } else {
-            (k.descending, k.nulls_first)
-        };
-        if w.using_op.as_ref().map(|o| o.op) != sort_operator(env, k, desc).map(|o| o.op) {
-            return false;
-        }
-        if w.descending != desc || w.nulls_first != nulls_first {
-            return false;
-        }
-        p += 1;
-    }
-    true
-}
-
 /// The operator a sort in the order of key `k` names: the `<` (`>` when descending) of a user operator
 /// class with its own order; `None` for the order of the builtin classes.
 fn sort_operator(env: &CatalogEnv, k: &IndexKey, descending: bool) -> Option<OpRef> {
@@ -913,65 +986,52 @@ fn sort_operator(env: &CatalogEnv, k: &IndexKey, descending: bool) -> Option<OpR
         return None;
     }
     let strategy = if descending { 5 } else { 1 };
-    let op = env.operator_info(index_am::strategy_operator(env, k.opclass, strategy)?)?;
-    let (volatility, strict) = match builtin_proc(op.proc) {
-        Some(p) => (p.volatility, p.strict),
-        None => env.snapshot().function(op.proc).map(|f| (f.volatility.to_types(), f.strict))?,
-    };
-    Some(OpRef { op: op.oid, proc: op.proc, name: op.name, volatility, strict, collation: 0 })
-}
-
-/// Scan direction under which the index provides the wanted order (forward preferred).
-fn wanted_direction(
-    env: &CatalogEnv,
-    keys: &[IndexKey],
-    eq: &[KeyEq],
-    rt: u32,
-    wanted: Option<&[SortKeySpec]>,
-) -> Option<ScanDirection> {
-    let wanted = wanted?;
-    if wanted.is_empty() {
-        return None;
-    }
-    if ordering_match(env, keys, eq, rt, wanted, false) {
-        Some(ScanDirection::Forward)
-    } else if ordering_match(env, keys, eq, rt, wanted, true) {
-        Some(ScanDirection::Backward)
-    } else {
-        None
-    }
+    op_ref(env, index_am::strategy_operator(env, k.opclass, strategy)?, 0)
 }
 
 /// The order an index scan in direction `dir` produces: the key columns in index order after the
-/// `skip` leading equality-on-constant columns (constant columns are trivially ordered).
-fn index_ordering(env: &CatalogEnv, keys: &[IndexKey], skip: usize, rt: u32, dir: ScanDirection, table: &TableRef) -> Vec<SortKeySpec> {
+/// `skip` leading equality-on-constant columns (constant columns are trivially ordered). `exprs` are the keys as
+/// [`Usable`] has them. A key expression goes by the name it has in `wanted`, whose expressions `simplified` has in
+/// the form of the keys.
+fn index_ordering(
+    env: &CatalogEnv,
+    keys: &[IndexKey],
+    exprs: &[Option<BoundExpr>],
+    skip: usize,
+    rt: u32,
+    dir: ScanDirection,
+    table: &TableRef,
+    wanted: &[SortKeySpec],
+    simplified: &[BoundExpr],
+) -> Vec<SortKeySpec> {
     let mut out = Vec::with_capacity(keys.len());
-    for k in keys.iter().skip(skip) {
+    for (k, expr) in keys.iter().zip(exprs).skip(skip) {
         if PATTERN_OPCLASSES.contains(&k.opclass) {
             // The order of `~<~`, which no sort asks for.
             break;
         }
-        let attnum = match k.column {
-            Some(a) => a,
-            None => break,
+        let expr = match (k.column, expr) {
+            (Some(attnum), _) => {
+                let idx0 = usize::try_from(attnum - 1).unwrap_or(0);
+                BoundExpr::column(0, rt, attnum, col_type(table, idx0)).collated(k.entry_collation)
+            }
+            (None, Some(expr)) => {
+                let is_key = |s: &BoundExpr| s.ty == expr.ty && s.collation == k.entry_collation && strip_collate(s) == strip_collate(expr);
+                let Some(w) = wanted.iter().zip(simplified).find(|(_, s)| is_key(s)).map(|(w, _)| w) else { break };
+                w.expr.clone()
+            }
+            (None, None) => break,
         };
         let (descending, nulls_first) = match dir {
             ScanDirection::Forward => (k.descending, k.nulls_first),
             ScanDirection::Backward => (!k.descending, !k.nulls_first),
         };
-        let idx0 = usize::try_from(attnum - 1).unwrap_or(0);
         let using_op = sort_operator(env, k, descending);
         if using_op.is_none() && index_am::key_rule(env, k.opclass) == Some(KeyRule::Compared) {
             // A class without the operator orders the rows, but no sort can ask for that order.
             break;
         }
-        out.push(SortKeySpec {
-            expr: BoundExpr::column(0, rt, attnum, col_type(table, idx0)).collated(k.entry_collation),
-            descending,
-            nulls_first,
-            collation: k.collation,
-            using_op,
-        });
+        out.push(SortKeySpec { expr, descending, nulls_first, collation: k.collation, using_op });
     }
     out
 }
@@ -1049,7 +1109,7 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     let pages = (base * f64::from(width) / 8192.0).max(1.0);
     let node = SeqScan {
         table: table.clone(),
-        filter: make_and(scan.quals.clone()),
+        filter: make_and(in_order(st, &scan.policies, scan.quals.clone())),
         with_rowid: scan.with_rowid,
         system: scan.system.clone(),
         needed: vec![true; ncols],
@@ -1090,7 +1150,7 @@ fn tid_scan_node(
         n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..n.est };
     }
     if let NodeKind::SeqScan(s) = &mut n.kind {
-        s.filter = make_and(tid::left(&search, &scan.quals));
+        s.filter = make_and(in_order(st, &scan.policies, tid::left(&search, &scan.quals)));
         s.tid = Some(Box::new(search));
     }
     Ok(n)
@@ -1120,20 +1180,16 @@ fn index_scan_node(
     table: &TableRef,
     idx: &Index,
     m: Option<IndexMatch>,
-    dir: Option<ScanDirection>,
+    direction: ScanDirection,
+    ordering: Vec<SortKeySpec>,
     index_only: Option<IndexOnly>,
     out: Vec<OutCol>,
     vars: Vec<BoundExpr>,
     base: f64,
 ) -> PlanNode {
-    let direction = dir.unwrap_or(ScanDirection::Forward);
     let ncols = out.len();
     let width = cost::output_width(&out);
     let index = index_ref(idx);
-    let leading_const = m
-        .as_ref()
-        .map_or(0, |x| x.bounds.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
-    let ordering = index_ordering(st.ctx.env, plain_key_columns(idx), leading_const, scan.rt_index, direction, table);
     let rows = index_rows(base, m.as_ref()).max(1.0);
     let (bounds, index_cond, tested, remaining) = match m {
         Some(m) => (m.bounds, m.conds, m.tested, m.remaining),
@@ -1146,7 +1202,7 @@ fn index_scan_node(
         index_cond,
         tested,
         recheck_index_cond: false,
-        filter: make_and(remaining),
+        filter: make_and(in_order(st, &scan.policies, remaining)),
         direction,
         with_rowid: scan.with_rowid,
         system: scan.system.clone(),
@@ -1161,40 +1217,16 @@ fn index_scan_node(
     n
 }
 
-/// Bitmap scan over an index of another method (`crate::bitmap`), unless switched off.
-fn bitmap_path(
-    st: &mut PlannerState,
-    scan: &LogicalScan,
-    table: &TableRef,
-    out: &[OutCol],
-    vars: &[BoundExpr],
-    base: f64,
-) -> Result<Option<PlanNode>> {
-    if !st.ctx.options.enable_bitmapscan || scan.quals.is_empty() {
-        return Ok(None);
-    }
-    crate::bitmap::bitmap_scan(st, scan, table, out, vars, base)
-}
-
 /// Pick the access path for a base-table scan (module docs).
-pub fn choose_scan(
-    st: &mut PlannerState,
-    scan: &LogicalScan,
-    wanted_order: Option<&[SortKeySpec]>,
-    want_ordered_scan_for_limit: bool,
-) -> Result<PlanNode> {
-    choose(st, scan, wanted_order, want_ordered_scan_for_limit, false)
+pub fn choose_scan(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<PlanNode> {
+    let plan = choose(st, scan, wanted)?;
+    plan.ok_or_else(|| PgError::internal("a table has no access path"))
 }
 
-/// The path for the inner side of a nested loop, whose conditions name columns of the outer row. It runs
-/// once per outer row, so an index that bounds it is used whatever one scan would cost.
-pub(crate) fn choose_lookup(st: &mut PlannerState, scan: &LogicalScan) -> Result<PlanNode> {
-    choose(st, scan, None, false, true)
+/// The first row in the order `keys`, if an index has it (PG `build_minmax_path`).
+pub(crate) fn first_in_order(st: &mut PlannerState, scan: &LogicalScan, keys: Vec<SortKeySpec>) -> Result<Option<PlanNode>> {
+    choose(st, scan, &Wanted { keys, then: Then::First, loops: None })
 }
-
-/// Ranks indexes without knowing their costs: 3 for a single row, 2 for bounds, 1 for the wanted order
-/// only, 0 for neither; then equality columns, a range, the wanted order, a partial index.
-type Score = (u8, usize, bool, bool, bool);
 
 /// A btree index that can serve one scan.
 #[derive(Clone)]
@@ -1204,19 +1236,16 @@ pub(crate) struct Candidate<'c> {
     pub predicate: Vec<BoundExpr>,
     /// `None` when no condition matches a key.
     pub m: Option<IndexMatch>,
-    /// Direction in which the index gives the wanted order.
-    dir: Option<ScanDirection>,
+    dir: ScanDirection,
+    /// The order in which the entries are read.
+    ordering: Vec<SortKeySpec>,
+    /// The order is the wanted one.
+    ordered: bool,
     /// The index holds everything the scan reads.
     only: Option<IndexOnly>,
-    score: Score,
 }
 
 impl Candidate<'_> {
-    /// The conditions narrow the range of the index that is read.
-    fn bounded(&self) -> bool {
-        self.m.as_ref().is_some_and(IndexMatch::narrows)
-    }
-
     /// The conditions a scan of the index still has to test. The partial predicate guarantees some.
     fn left<'q>(&'q self, quals: &'q [BoundExpr]) -> impl Iterator<Item = &'q BoundExpr> {
         let left = self.m.as_ref().map_or(quals, |m| &m.remaining);
@@ -1229,39 +1258,46 @@ impl Candidate<'_> {
 pub(crate) fn candidates<'c>(
     st: &mut PlannerState<'c>,
     scan: &LogicalScan,
-    table: Oid,
-    wanted_order: Option<&[SortKeySpec]>,
-    order_for_limit: bool,
+    table: &TableRef,
+    wanted: &Wanted,
 ) -> Result<Vec<Candidate<'c>>> {
     let env: &'c CatalogEnv = st.ctx.env;
     let rt = scan.rt_index;
-    let infos = collect_infos(env, &scan.quals, rt, false);
-    let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table).into_iter().collect();
+    let allowed = allowed(env, scan);
+    let infos = collect_infos(env, &allowed, rt, false);
+    let mut simplified = Vec::with_capacity(wanted.keys.len());
+    for k in &wanted.keys {
+        simplified.push(simplify_expr(st, k.expr.clone())?);
+    }
+    let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table.oid).into_iter().collect();
     indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
     let mut out = Vec::new();
     for idx in indexes {
         if idx.key_columns().iter().any(|k| index_am::is_extension_btree(env, k.opclass)) {
             continue;
         }
-        let Some(usable) = index_usable(st, idx, table, rt, &scan.quals)? else { continue };
-        let keys = plain_key_columns(idx);
-        let m = build_match(env, idx, &usable, &scan.quals, &infos, rt, false);
-        let eq: &[KeyEq] = m.as_ref().map_or(&[], |m| &m.bounds.eq);
-        // A pattern operator class does not order rows as the sort operators do.
-        let dir = wanted_direction(env, keys, eq, rt, wanted_order)
-            .filter(|_| !keys.iter().any(|k| PATTERN_OPCLASSES.contains(&k.opclass)));
+        let Some(usable) = index_usable(st, idx, table.oid, rt, &scan.quals)? else { continue };
+        let mut m = build_match(env, idx, &usable, &allowed, &infos, rt, false);
+        if let Some(m) = &mut m {
+            m.remaining.extend(scan.quals.iter().filter(|q| !allowed.contains(q)).cloned());
+        }
+        let fixed = m.as_ref().map_or(0, |m| m.bounds.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
+        let ordering =
+            |dir| index_ordering(env, idx.key_columns(), &usable.exprs, fixed, rt, dir, table, &wanted.keys, &simplified);
         let only = index_only(st, scan, idx, &usable.predicate);
-        let rank = match &m {
-            Some(m) if m.unique_point => 3,
-            Some(m) if m.narrows() => 2,
-            _ if dir.is_some() && order_for_limit && st.ctx.options.enable_indexscan => 1,
-            Some(_) => 0,
-            None if only.is_some() || !usable.predicate.is_empty() => 0,
-            None => continue,
-        };
-        let (eq_cols, ranged) = m.as_ref().map_or((0, false), |m| (m.eq_cols, m.bounds.lower.is_some() || m.bounds.upper.is_some()));
-        let score = (rank, eq_cols, ranged, dir.is_some(), !usable.predicate.is_empty());
-        out.push(Candidate { idx, predicate: usable.predicate, m, dir, only, score });
+        let forward = ordering(ScanDirection::Forward);
+        let mut found = Vec::with_capacity(2);
+        let ordered = wanted.given_by(&forward);
+        if ordered || m.is_some() || only.is_some() || !usable.predicate.is_empty() {
+            found.push((ScanDirection::Forward, forward, ordered));
+        }
+        let backward = ordering(ScanDirection::Backward);
+        if wanted.given_by(&backward) {
+            found.push((ScanDirection::Backward, backward, true));
+        }
+        for (dir, ordering, ordered) in found {
+            out.push(Candidate { idx, predicate: usable.predicate.clone(), m: m.clone(), dir, ordering, ordered, only: only.clone() });
+        }
     }
     Ok(out)
 }
@@ -1338,53 +1374,52 @@ enum Way<'c> {
     Tid(TidSearch),
 }
 
-/// The cheapest way to read the table (PG `add_path`). One that is switched off is the last resort. A scan in index
-/// order saves the sort that `ordered` says the others need.
-fn cheapest<'c>(
+/// The best way to read the table for what is `wanted` of its rows, `None` if there is none.
+fn best_way<'c>(
     options: &PlanOptions,
+    scan: &LogicalScan,
+    wanted: &Wanted,
     rel: &RelEstimate,
     all: &[Candidate],
     bitmap: Option<Path<'c>>,
     tids: Vec<TidSearch>,
-    quals: &[BoundExpr],
-    ordered: bool,
-) -> Way<'c> {
-    let rows = rel.rows(quals);
-    let sort = |c: Cost| if ordered { c.sorted(rows) } else { c };
-    let mut best = (!options.enable_seqscan, sort(scan_cost::sequential(rel, quals)), Way::Seq);
-    let better = |disabled: bool, cost: Cost, best: &(bool, Cost, Way)| {
-        disabled < best.0 || (disabled == best.0 && cost.replaces(best.1))
-    };
+) -> Option<Way<'c>> {
+    let quals = &scan.quals;
+    let mut ways = Ways::new(wanted.share().wants_first_rows());
+    let unordered = |on: bool, cost: Cost, way: Way<'c>| wanted::Way { disabled: u32::from(!on), cost, order: Vec::new(), way };
+    for tid in tids {
+        ways.add(unordered(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), Way::Tid(tid)));
+    }
+    if wanted.loops.is_none() {
+        ways.add(unordered(options.enable_seqscan, scan_cost::sequential(rel, quals), Way::Seq));
+    }
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
-        let index = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
-        let cost = if c.dir.is_some() { index } else { sort(index) };
-        if better(!options.enable_indexscan, cost, &best) {
-            best = (!options.enable_indexscan, cost, Way::Index(i));
+        let cost = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
+        let mut order = Vec::new();
+        if c.ordered {
+            order.extend(c.ordering.iter().take(wanted.keys.len()).cloned());
         }
+        ways.add(wanted::Way { order, ..unordered(options.enable_indexscan, cost, Way::Index(i)) });
     }
     if let Some(path) = bitmap {
-        let cost = sort(path.heap_cost(rel, quals));
-        if better(!options.enable_bitmapscan, cost, &best) {
-            best = (!options.enable_bitmapscan, cost, Way::Bitmap(path));
-        }
+        ways.add(unordered(options.enable_bitmapscan, path.heap_cost(rel, quals), Way::Bitmap(path)));
     }
-    for tid in tids {
-        let cost = sort(scan_cost::tid_scan(rel, &tid, quals));
-        if better(!options.enable_tidscan, cost, &best) {
-            best = (!options.enable_tidscan, cost, Way::Tid(tid));
-        }
-    }
-    best.2
+    let rows = rel.rows(quals);
+    let groups = match &wanted.then {
+        Then::Group(g) => rel.groups(&g.attnums, rows),
+        _ => 1.0,
+    };
+    let size = SortSize { rows, width: rel.width(scan.reads.as_ref().map(|r| r.columns.as_slice())), kept: None, memory: options.work_mem };
+    ways.best(wanted, size, groups, !options.enable_sort)
 }
 
-fn choose(
-    st: &mut PlannerState,
-    scan: &LogicalScan,
-    wanted_order: Option<&[SortKeySpec]>,
-    want_ordered_scan_for_limit: bool,
-    lookup: bool,
-) -> Result<PlanNode> {
+/// The conditions of `scan` that may be evaluated before its row security conditions.
+pub(crate) fn allowed(env: &CatalogEnv, scan: &LogicalScan) -> Vec<BoundExpr> {
+    scan.quals.iter().filter(|q| may_go_first(env, &scan.policies, q)).cloned().collect()
+}
+
+fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<Option<PlanNode>> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
         ScanSource::Sample { table, .. } => (table, false),
@@ -1413,8 +1448,13 @@ fn choose(
     let base = if is_virtual { cost::VIRTUAL_REL_ROWS } else { cost::table_rows(st, scan)? };
     let quals = &scan.quals;
 
+    // Nothing but an index will do.
+    let only_index = wanted.then == Then::First;
+    if only_index && (is_virtual || matches!(scan.source, ScanSource::Sample { .. })) {
+        return Ok(None);
+    }
     if matches!(scan.source, ScanSource::Sample { .. }) {
-        return seq_scan_node(st, scan, table, out, vars, base);
+        return seq_scan_node(st, scan, table, out, vars, base).map(Some);
     }
 
     if is_virtual {
@@ -1423,52 +1463,50 @@ fn choose(
             table: table.clone(),
             system: scan.system.clone(),
             eq_filters: virtual_eq_filters(st.ctx.env, quals, rt),
-            filter: make_and(quals.clone()),
+            filter: crate::qual_order::filter(st, quals.clone()),
         };
         let mut n = st.new_node(NodeKind::VirtualScan(node), out);
         n.vars = vars;
         // Virtual relations retain their fixed cardinality. Applying table
         // selectivity here also changes which side of catalog joins builds.
         n.est = estimate(base, base * CPU_TUPLE_COST, width);
-        return Ok(n);
+        return Ok(Some(n));
     }
 
-    let mut tids = tid::searches(quals, rt);
+    let mut tids = tid::searches(&allowed(st.ctx.env, scan), rt);
     if tids.iter().any(|t| t.tests.contains(&TidTest::Current)) {
-        return tid_scan_node(st, scan, table, out, vars, base, tids.remove(0));
+        return tid_scan_node(st, scan, table, out, vars, base, tids.remove(0)).map(Some);
     }
-    let mut all = candidates(st, scan, table.oid, wanted_order, want_ordered_scan_for_limit)?;
-    // A btree that bounds the scan wins; one that would only provide the order does not.
-    if !all.iter().any(Candidate::bounded) {
-        if let Some(n) = bitmap_path(st, scan, table, &out, &vars, base)? {
-            return Ok(n);
-        }
+    if wanted.loops.is_some() {
+        // PostgreSQL takes nothing but `ctid = value` from another table.
+        tids.retain(|t| matches!(t.tests[..], [TidTest::Equal(_)]));
     }
+    let mut all = candidates(st, scan, table, wanted)?;
     let options = &st.ctx.options;
-    let rel = RelEstimate::of(st, table.oid)?.filter(|_| !lookup);
-    let by_score = (0..all.len()).rev().max_by_key(|&i| all[i].score).filter(|&i| all[i].score.0 > 0);
-    let way = match (&rel, by_score) {
-        // The rows are wanted early.
-        (Some(_), Some(i)) if want_ordered_scan_for_limit && options.enable_indexscan && all[i].dir.is_some() => Way::Index(i),
-        (Some(rel), _) => {
+    let mut rel = RelEstimate::of(st, table.oid)?;
+    if let (Some(rel), Some(loops)) = (&mut rel, wanted.loops) {
+        rel.loops = loops.max(1.0);
+    }
+    let way = match &rel {
+        Some(rel) => {
             let bitmap = bitmap_paths::best(st, scan, table, &vars, rel, &all)?;
-            cheapest(options, rel, &all, bitmap, tids, quals, wanted_order.is_some_and(|w| !w.is_empty()))
+            best_way(options, scan, wanted, rel, &all, bitmap, tids)
         }
-        (None, Some(i)) if options.enable_indexscan => Way::Index(i),
-        _ => Way::Seq,
+        None => Some(Way::Seq),
     };
     let i = match (way, &rel) {
-        (Way::Index(i), _) if i < all.len() => i,
-        (Way::Tid(search), _) => return tid_scan_node(st, scan, table, out, vars, base, search),
-        (Way::Bitmap(path), Some(rel)) => return Ok(path.heap_scan(st, scan, table, out, vars, rel)),
-        _ => return seq_scan_node(st, scan, table, out, vars, base),
+        (Some(Way::Index(i)), _) if i < all.len() => i,
+        (Some(Way::Tid(search)), _) => return tid_scan_node(st, scan, table, out, vars, base, search).map(Some),
+        (Some(Way::Bitmap(path)), Some(rel)) => return Ok(Some(path.heap_scan(st, scan, table, out, vars, rel))),
+        _ if only_index => return Ok(None),
+        _ => return seq_scan_node(st, scan, table, out, vars, base).map(Some),
     };
     let c = all.swap_remove(i);
     let search = rel.as_ref().map(|r| scan_cost::btree_search(r, c.idx, &c.predicate, c.m.as_ref()));
     let cost = rel.as_ref().zip(search.as_ref()).map(|(rel, search)| scan_cost::index_scan(rel, search, c.left(quals), c.only.is_some()));
     // A condition the partial predicate already guarantees needs no filter. Rows that will be locked or
     // changed keep it, since it is rechecked against newer row versions.
-    let Candidate { idx, predicate, mut m, dir, only, .. } = c;
+    let Candidate { idx, predicate, mut m, dir, ordering, only, .. } = c;
     let rows = cost::estimate_scan_rows(st, scan)?;
     let mut scan = scan.clone();
     if !scan.with_rowid && !predicate.is_empty() {
@@ -1477,11 +1515,11 @@ fn choose(
             None => scan.quals.retain(|q| !implied_by(&predicate, q)),
         }
     }
-    let mut n = index_scan_node(st, &scan, table, idx, m, dir, only, out, vars, base);
+    let mut n = index_scan_node(st, &scan, table, idx, m, dir, ordering, only, out, vars, base);
     if let Some(c) = cost {
         n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// A conjunct that an index answers.
@@ -1493,7 +1531,7 @@ pub struct MatchedQual {
 }
 
 /// Result of matching quals against one index (exposed for the join planner's parameterized
-/// inner-index lookups, which calls it with `outer_params` quals pre-bound).
+/// inner-index lookups).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexMatch {
@@ -1559,43 +1597,6 @@ pub fn match_index(
     Ok(build_match(env, idx, &usable, quals, &infos, rt_index, false))
 }
 
-/// Best equality-lookup index for a join inner side: given equi-join conjuncts `inner.col = outer_expr`
-/// (`outer_exprs` are bind-time expressions over the outer relations, to become `OuterRef` parameters),
-/// find a btree index of the inner table whose leading key columns are all covered. Returns the index
-/// match with `eq` values referring to the outer expressions (the join planner rewrites them to
-/// `OuterRef`s).
-pub fn find_param_index(
-    st: &mut PlannerState,
-    table_oid: pgarbor_common::Oid,
-    rt_index: u32,
-    equi_quals: &[BoundExpr],
-) -> Result<Option<IndexMatch>> {
-    let env = st.ctx.env;
-    let infos: Vec<QualInfo> = collect_infos(env, equi_quals, rt_index, true)
-        .into_iter()
-        .filter(|q| q.cmp == Some(Cmp::Eq))
-        .collect();
-    let mut best: Option<IndexMatch> = None;
-    for idx in env.snapshot().indexes_of(table_oid) {
-        if idx.key_columns().iter().any(|k| pgarbor_catalog::index_am::is_extension_btree(env, k.opclass)) {
-            continue;
-        }
-        let Some(usable) = index_usable(st, idx, table_oid, rt_index, equi_quals)? else { continue };
-        let m = match build_match(env, idx, &usable, equi_quals, &infos, rt_index, true) {
-            Some(m) if m.bounds.eq.iter().all(|e| matches!(e, KeyEq::Value(_))) && m.eq_cols > 0 => m,
-            _ => continue,
-        };
-        let better = match &best {
-            None => true,
-            Some(b) => (m.unique_point, m.eq_cols) > (b.unique_point, b.eq_cols),
-        };
-        if better {
-            best = Some(m);
-        }
-    }
-    Ok(best)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1615,6 +1616,7 @@ mod tests {
     use crate::context::PlanContext;
     use crate::context::PlanOptions;
     use crate::plan::SortKeySpec;
+    use crate::wanted::{RowCount, Share};
     use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, IndexKeySpec, IndexSpec};
     use pgarbor_catalog::model::relation::Persistence;
     use pgarbor_catalog::{testing, RelKind};
@@ -1737,7 +1739,7 @@ mod tests {
                 is_virtual: false,
             },
             quals,
-            with_rowid: false, system: Vec::new(), reads: None,
+            with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
         }
     }
 
@@ -1759,7 +1761,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op("=", col(1, TypeId::INT4), int4(5))];
         let scan = table_scan(tbl, quals.clone());
-        let node = choose_scan(&mut st, &scan, None, false)?;
+        let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.index.name, "t_pkey");
         assert_eq!(s.bounds.eq, vec![KeyEq::Value(int4(5))]);
@@ -1777,7 +1779,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op(">", col(2, TypeId::INT4), int4(3)), op("<=", col(2, TypeId::INT4), int4(10))];
         let scan = table_scan(tbl, quals);
-        let node = choose_scan(&mut st, &scan, None, false)?;
+        let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         let s = index_scan_of(&node)?;
         assert!(s.index.name == "t_a" || s.index.name == "t_a_b");
         assert_eq!(s.bounds.lower, Some(RangeEnd { value: int4(3), inclusive: false }));
@@ -1794,7 +1796,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op("=", col(2, TypeId::INT4), int4(1)), op(">", col(3, TypeId::INT4), int4(2))];
         let scan = table_scan(tbl, quals);
-        let node = choose_scan(&mut st, &scan, None, false)?;
+        let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.index.name, "t_a_b");
         assert_eq!(s.bounds.eq, vec![KeyEq::Value(int4(1))]);
@@ -1826,7 +1828,7 @@ mod tests {
         let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let second = op("=", col(3, TypeId::INT4), int4(2));
-        let node = choose_scan(&mut st, &table_scan(tbl, vec![second.clone()]), None, false)?;
+        let node = choose_scan(&mut st, &table_scan(tbl, vec![second.clone()]), &Wanted::default())?;
         let NodeKind::BitmapHeapScan(heap) = &node.kind else { return Err(PgError::internal("expected a bitmap scan")) };
         let NodeKind::BitmapIndexScan(search) = &heap.source.kind else { return Err(PgError::internal("expected an index")) };
         assert_eq!((search.index.name.as_str(), &search.bounds), ("t_a_b", &Some(IndexBounds::default())));
@@ -1835,7 +1837,7 @@ mod tests {
         let ctx = ctx_for(&env, PlanOptions { enable_seqscan: false, enable_bitmapscan: false, ..PlanOptions::default() });
         let mut st = PlannerState::new(&ctx);
         let first = op(">", col(2, TypeId::INT4), int4(1));
-        let node = choose_scan(&mut st, &table_scan(tbl, vec![second.clone(), first.clone()]), None, false)?;
+        let node = choose_scan(&mut st, &table_scan(tbl, vec![second.clone(), first.clone()]), &Wanted::default())?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.bounds.lower, Some(RangeEnd { value: int4(1), inclusive: false }));
         assert_eq!((&s.index_cond, &s.tested, &s.filter), (&vec![first, second], &vec![1], &None));
@@ -1849,7 +1851,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         let int8 = BoundExpr::constant(Datum::Int8(5), TypeId::INT8);
         let scan = table_scan(tbl, vec![op("=", col(2, TypeId::INT4), int8)]);
-        let node = choose_scan(&mut st, &scan, None, false)?;
+        let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         let s = index_scan_of(&node)?;
         match s.bounds.eq.first() {
             Some(KeyEq::Value(v)) => {
@@ -1874,7 +1876,7 @@ mod tests {
             using_op: None,
         }];
         let scan = table_scan(tbl, Vec::new());
-        let node = choose_scan(&mut st, &scan, Some(&wanted), true)?;
+        let node = choose_scan(&mut st, &scan, &Wanted { keys: wanted, ..Wanted::some(Share { limit: Some(RowCount::Known(10.0)), ..Share::default() }) })?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.direction, ScanDirection::Backward);
         assert!(s.filter.is_none());
@@ -1890,7 +1892,7 @@ mod tests {
         let ctx = ctx_for(&env, PlanOptions::default());
         let mut st = PlannerState::new(&ctx);
         let quals = vec![op(">", col(2, TypeId::INT4), int4(3))];
-        let node = choose_scan(&mut st, &table_scan(tbl, quals.clone()), None, false)?;
+        let node = choose_scan(&mut st, &table_scan(tbl, quals.clone()), &Wanted::default())?;
         let NodeKind::BitmapHeapScan(heap) = &node.kind else {
             return Err(PgError::internal("expected a bitmap heap scan"));
         };
@@ -1903,7 +1905,7 @@ mod tests {
         assert_eq!(lower, Some(RangeEnd { value: int4(3), inclusive: false }));
         assert_eq!(search.index_cond, quals);
         let by_key = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
-        assert!(matches!(choose_scan(&mut st, &by_key, None, false)?.kind, NodeKind::IndexScan(_)));
+        assert!(matches!(choose_scan(&mut st, &by_key, &Wanted::default())?.kind, NodeKind::IndexScan(_)));
         Ok(())
     }
 
@@ -1914,22 +1916,8 @@ mod tests {
         let ctx = ctx_for(&env, options);
         let mut st = PlannerState::new(&ctx);
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
-        let node = choose_scan(&mut st, &scan, None, false)?;
+        let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         assert!(matches!(node.kind, NodeKind::SeqScan(_)));
-        Ok(())
-    }
-
-    #[test]
-    fn param_index_lookup_on_outer_column() -> Result<()> {
-        let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
-        let mut st = PlannerState::new(&ctx);
-        let outer = BoundExpr::column(0, 2, 1, TypeId::INT4);
-        let quals = vec![op("=", col(2, TypeId::INT4), outer.clone())];
-        let m = find_param_index(&mut st, tbl, 1, &quals)?.ok_or_else(|| PgError::internal("no param index"))?;
-        assert_eq!(m.eq_cols, 1);
-        assert_eq!(m.bounds.eq, vec![KeyEq::Value(outer)]);
-        assert!(m.bounds.lower.is_none() && m.bounds.upper.is_none());
         Ok(())
     }
 }

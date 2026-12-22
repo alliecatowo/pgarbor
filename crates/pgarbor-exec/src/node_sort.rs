@@ -19,14 +19,16 @@
 use std::cmp::Ordering;
 
 use pgarbor_common::{PgError, Result};
+use pgarbor_plan::explain_fmt::{ScanCounters, SortReport};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
 
 /// Sort operator state (module docs).
@@ -52,6 +54,9 @@ struct SortOp {
     /// Whether the current pass has no parameters (set by `rescan`; true before the first rescan).
     cur_no_params: bool,
     ticks: u32,
+    /// With statistics: the types of a row, and whether the parent reads the result more than once.
+    measured: Option<(Vec<TypeId>, bool)>,
+    report: Option<SortReport>,
 }
 
 impl SortOp {
@@ -70,16 +75,31 @@ impl SortOp {
         }
     }
 
+    /// Count a row in `space`, which is given up where the size of a row is not known.
+    fn measure(&self, ex: &mut Executor, space: &mut Option<SortSpace>, keys: &[Datum], row: &[Datum]) -> Result<()> {
+        if let Some(counted) = space {
+            if !counted.add(ex, &self.keys, keys, row)? {
+                *space = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Drain the input and sort it into `rows`.
     fn fill(&mut self, ex: &mut Executor) -> Result<()> {
         let limit = self.limit;
         let locking = !self.input_locks().is_empty();
         self.locks.clear();
+        let mut space = self
+            .measured
+            .as_ref()
+            .map(|(types, rewinds)| SortSpace::new(ex.cx, types.clone(), limit.map(|n| n as u64), *rewinds));
         let rows: Vec<Row> = match limit {
             None => {
                 let mut all: Vec<Row> = Vec::new();
                 while let Some(mut row) = self.input.next(ex)? {
                     ex.tick(&mut self.ticks)?;
+                    self.measure(ex, &mut space, &[], &row)?;
                     self.note_locks(locking, &mut row);
                     all.push(row);
                 }
@@ -90,13 +110,15 @@ impl SortOp {
                 let mut top = TopN::new(n);
                 while let Some(mut row) = self.input.next(ex)? {
                     ex.tick(&mut self.ticks)?;
-                    self.note_locks(locking, &mut row);
                     let kv = eval_keys(ex, &self.keys, &row)?;
+                    self.measure(ex, &mut space, &kv, &row)?;
+                    self.note_locks(locking, &mut row);
                     top.push(ex, &self.keys, kv, row)?;
                 }
                 top.into_sorted(ex, &self.keys)?
             }
         };
+        self.report = space.map(SortSpace::finish);
         self.rows = rows;
         self.pos = 0;
         self.filled = true;
@@ -150,10 +172,32 @@ impl RowSource for SortOp {
         self.filled = false;
         Ok(())
     }
+
+    fn set_tuple_bound(&mut self, ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        let bound = bound.map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+        // Rows kept from the last pass do for the same bound only, or a smaller one.
+        let too_few = match (self.limit, bound) {
+            (None, _) => false,
+            (Some(kept), Some(needed)) => needed > kept,
+            (Some(_), None) => true,
+        };
+        if self.filled && too_few {
+            self.input.rescan(ex, &[])?;
+            self.rows.clear();
+            self.pos = 0;
+            self.filled = false;
+        }
+        self.limit = bound;
+        Ok(())
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { sort: self.report, ..ScanCounters::default() }
+    }
 }
 
 pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    let _ = node;
+    let measured = b.stats.is_some().then(|| (node.out_types(), b.take_rewinds()));
     let input = b.child(&n.input)?;
     let limit = match n.limit {
         Some(l) => Some(usize::try_from(l).unwrap_or(usize::MAX)),
@@ -172,6 +216,8 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         filled_no_params: true,
         cur_no_params: true,
         ticks: 0,
+        measured,
+        report: None,
     }))
 }
 
@@ -241,7 +287,9 @@ impl LimitOp {
         self.to_skip = skip;
         self.limit = limit;
         self.started = true;
-        Ok(())
+        // PG `compute_tuples_needed`: ties need rows after the last one counted.
+        let needed = limit.filter(|_| !self.with_ties).map(|n| n.saturating_add(skip));
+        self.input.set_tuple_bound(ex, needed)
     }
 }
 

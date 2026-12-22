@@ -143,12 +143,38 @@ pub fn with_rowid(probe: &[u8], rowid: u64) -> Vec<u8> {
     key
 }
 
+/// Set in the rowid of an entry that the index was built with: PostgreSQL keeps those of equal keys in one
+/// posting list, which a backward scan returns in ascending row order.
+const BUILT: u8 = 0x80;
+
+/// Marks the value of an entry written by an index build.
+pub fn mark_built(value: &mut [u8]) {
+    if let Some(first) = value.first_mut() {
+        *first |= BUILT;
+    }
+}
+
+/// Whether the entry `(key, value)` was built into a posting list, and the key without its rowid suffix.
+pub fn posting<'k>(key: &'k [u8], value: &[u8]) -> Option<&'k [u8]> {
+    value.first().filter(|b| *b & BUILT != 0)?;
+    key.len().checked_sub(8).map(|end| &key[..end])
+}
+
+/// Whether PostgreSQL would deduplicate the entries of `idx` as it builds it (`_bt_allequalimage`).
+pub fn deduplicates(env: &dyn TypeEnv, idx: &IndexDesc) -> bool {
+    !idx.unique
+        && idx.include.is_empty()
+        && idx.key_cols.iter().all(|c| {
+            !matches!(c.ty.oid, pgarbor_types::oids::FLOAT4 | pgarbor_types::oids::FLOAT8 | pgarbor_types::oids::NUMERIC | pgarbor_types::oids::JSONB) && keycodec::reproduces(env, c)
+        })
+}
+
 /// The rowid of an entry value; XX001 `invalid index entry value` when it is too short to have one.
 pub fn rowid_of_entry_value(v: &[u8]) -> Result<u64> {
     let (rowid, _) = v
         .split_first_chunk::<8>()
         .ok_or_else(|| PgError::corruption(format!("invalid index entry value of length {}", v.len())))?;
-    Ok(u64::from_be_bytes(*rowid))
+    Ok(u64::from_be_bytes(*rowid) & !(u64::from(BUILT) << 56))
 }
 
 /// Evaluate the key column values of `idx` over a full table row (`row[attnum-1]` for column keys,
@@ -819,8 +845,12 @@ mod tests {
 
     #[test]
     fn entry_value_roundtrips_rowid() -> Result<()> {
-        for n in [0u64, 1, 255, 1 << 40, u64::MAX] {
+        // The top bit is the mark of a built entry, so rowids stay below it.
+        for n in [0u64, 1, 255, 1 << 40, u64::MAX >> 1] {
             assert_eq!(rowid_of_entry_value(&entry_value(n))?, n);
+            let mut built = entry_value(n);
+            mark_built(&mut built);
+            assert_eq!(rowid_of_entry_value(&built)?, n);
         }
         assert!(rowid_of_entry_value(&[1, 2, 3]).is_err());
         Ok(())

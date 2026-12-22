@@ -45,7 +45,7 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 
 use crate::agg;
@@ -56,12 +56,13 @@ use crate::cost;
 use crate::explain;
 use crate::index;
 use crate::join;
-use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, ScanSource};
+use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
-use crate::{setop, setrefs, simplify, sort_limit, subplan, window};
+use crate::wanted::{Share, Then, Wanted};
+use crate::{qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
@@ -103,7 +104,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     let mut st = PlannerState::new(ctx);
     let (mut root, kind, output) = match stmt {
         BoundStatement::Query(q) => {
-            let root = plan_query_node(&mut st, q)?;
+            let root = plan_query_share(&mut st, q, ctx.options.cursor_fraction)?;
             (root, PlanKind::Select, output_columns(q))
         }
         BoundStatement::Insert(_)
@@ -147,8 +148,19 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
 /// Plan a query (SELECT) into its physical root node (steps 3 of the module docs, without
 /// finalization). Also used for sub-plans, CTAS sources and INSERT ... SELECT sources.
 pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode> {
-    let lp = build::build_query(st, q)?;
-    plan_logical(st, &lp)
+    plan_query_share(st, q, 0.0)
+}
+
+/// [`plan_query_node`] for a query of which only the share `fraction` is read (`Share::fraction`).
+pub(crate) fn plan_query_share(st: &mut PlannerState, q: &BoundQuery, fraction: f64) -> Result<PlanNode> {
+    // An expression of a node that has not planned its input yet may hold the query.
+    let outer = st.wanted.take();
+    let planned = build::build_query(st, q).and_then(|lp| {
+        st.wanted = Some(Wanted::some(Share { fraction, ..Share::default() }));
+        plan_logical(st, &lp)
+    });
+    st.wanted = outer;
+    planned
 }
 
 /// Physical conversion of a logical plan (module docs).
@@ -204,7 +216,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n
     } else {
         let mut est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
-        est.total_cost += cost::projection_cost(&exprs, child_est.rows);
+        est.total_cost += cost::projection_cost(st, &exprs, child_est.rows);
         let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), outs);
         n.est = est;
         n
@@ -267,10 +279,25 @@ fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
 // ---------------------------------------------------------------------------------------------
 
 fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
+    let wanted = st.wanted.take();
+    // The first rows of a join with nothing left to sort come sooner from some joins than from others.
+    let share = wanted.as_ref().filter(|w| w.keys.is_empty() && matches!(w.then, Then::Read(_))).map(Wanted::share).unwrap_or_default();
+    let passes_on = match &lp.node {
+        LogicalNode::Project(p) => !p.has_srf,
+        LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
+        LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
+    };
+    if passes_on {
+        st.wanted = wanted;
+    } else if let Some(Wanted { keys, .. }) = wanted.filter(|_| matches!(lp.node, LogicalNode::Project(_))) {
+        // How many rows a set-returning function makes of one is not known.
+        st.wanted = Some(Wanted { keys, ..Wanted::default() });
+    }
     match &lp.node {
         LogicalNode::Scan(scan) => plan_scan(st, lp, scan),
         LogicalNode::Join(j) => {
-            let mut node = join::plan_join(st, j)?;
+            let mut node = join::plan_join(st, j, share)?;
             fill_layout(&mut node, lp);
             Ok(node)
         }
@@ -295,7 +322,8 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::Sort(s) => {
-            let mut node = sort_limit::plan_sort(st, s, None)?;
+            let share = st.wanted.take().map_or_else(Share::default, |w| w.share());
+            let mut node = sort_limit::plan_sort(st, s, share, None)?;
             fill_layout(&mut node, lp);
             Ok(node)
         }
@@ -320,6 +348,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
 
 /// Leaf scans (module docs, `Scan`).
 fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Result<PlanNode> {
+    let wanted = st.wanted.take().unwrap_or_default();
     let processed;
     let source = match &scan.source {
         ScanSource::Sample { table, sample } => {
@@ -348,22 +377,18 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual {
                 st.note_relation(table.oid)?;
             }
-            let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+            let (policies, quals) = scan_conditions(st, scan)?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
                 quals,
                 with_rowid: scan.with_rowid,
                 system: scan.system.clone(),
+                policies,
                 reads: scan.reads.clone(),
             };
             let never = is_const_false(&scan_with_quals.quals);
-            let wanted = st
-                .wanted_order
-                .as_ref()
-                .filter(|(level, rt, _)| (*level, *rt) == (lp.level, scan.rt_index))
-                .map(|(.., keys)| keys.clone());
-            let mut node = index::choose_scan(st, &scan_with_quals, wanted.as_deref(), wanted.is_some())?;
+            let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
@@ -416,7 +441,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let kind = NodeKind::FunctionScan(FunctionScan {
                 funcs: items,
                 with_ordinality: *with_ordinality,
-                filter: simplify::make_and(quals),
+                filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "function", rows)
         }
@@ -427,19 +452,19 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::ValuesScan(ValuesScan { rows: cells, filter: simplify::make_and(quals) });
+            let kind = NodeKind::ValuesScan(ValuesScan { rows: cells, filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "values", est_rows)
         }
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
+            let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: simplify::make_and(quals) });
+            let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::Transition { name, table } => {
@@ -448,13 +473,13 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let kind = NodeKind::TransitionScan(TransitionScan {
                 name: name.clone(),
                 table: table.clone(),
-                filter: simplify::make_and(quals),
+                filter: qual_order::filter(st, quals),
             });
             scan_node(st, lp, kind, "seqscan", rows)
         }
         ScanSource::OneRow => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
-            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: simplify::make_and(quals) });
+            let kind = NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: qual_order::filter(st, quals) });
             scan_node(st, lp, kind, "result", 1.0)
         }
     }
@@ -477,7 +502,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         .collect();
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
     let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
-    est.total_cost += cost::projection_cost(&child_exprs, child_est.rows);
+    est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
     let kind = NodeKind::Project(Box::new(ProjectNode { input: child, exprs: child_exprs }));
     let mut node = st.new_node(kind, lp.out.clone());
     // The projection's expressions are the child's (its own level's) terms.
@@ -500,7 +525,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
             Ok(e)
         })?;
     }
-    let predicate = match simplify::make_and(quals) {
+    let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(node),
     };
@@ -519,7 +544,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
     let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
-    let predicate = match simplify::make_and(quals) {
+    let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),
     };
@@ -543,6 +568,51 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 }
 
 /// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
+/// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
+pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
+    let mut quals = scan.quals.clone();
+    drop_null_tests(st, scan, &mut quals);
+    let mut policies = scan.policies.clone();
+    for p in &mut policies {
+        p.qual = subplan::process_sublinks(st, p.qual.clone())?;
+    }
+    let quals = subplan::process_sublinks_in(st, quals)?;
+    let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
+    all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
+    if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
+        return Ok((Vec::new(), vec![never.clone()]));
+    }
+    Ok((policies, all))
+}
+
+/// Decide the tests for NULL among the conditions of a table scan that ask about a column that cannot be NULL
+/// (PG `restriction_is_always_true`, `restriction_is_always_false`).
+pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut Vec<BoundExpr>) {
+    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return };
+    let Some(rel) = st.ctx.env.snapshot().relation(table.oid) else { return };
+    let never_null = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index => {
+            c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+        }
+        _ => false,
+    };
+    // What the condition is in every row, if that is known.
+    let decided = |q: &BoundExpr| match &q.kind {
+        ExprKind::NullTest(t) if !t.row_semantics && never_null(&t.arg) => Some(!t.is_null),
+        _ => None,
+    };
+    let any = |q: &BoundExpr, value: bool| match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::Or && value => b.args.iter().any(|a| decided(a) == Some(true)),
+        ExprKind::Bool(b) if b.op == BoolOp::Or => b.args.iter().all(|a| decided(a) == Some(false)),
+        _ => decided(q) == Some(value),
+    };
+    if quals.iter().any(|q| any(q, false)) {
+        *quals = vec![BoundExpr::bool_const(false)];
+    } else {
+        quals.retain(|q| !any(q, true));
+    }
+}
+
 fn is_const_false(quals: &[BoundExpr]) -> bool {
     matches!(quals, [q] if q.is_false_const() || q.is_null_const())
 }
@@ -714,6 +784,12 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             }
             find_rowid_slot(children[1], rt).map(|slot| slot + outer.width() as u32)
         }
+        // The `Project` that puts the sides of a swapped join back in order.
+        NodeKind::Project(_) => node
+            .vars
+            .iter()
+            .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == ROWID_ATTNUM))
+            .and_then(|slot| u32::try_from(slot).ok()),
         _ => None,
     }
 }
