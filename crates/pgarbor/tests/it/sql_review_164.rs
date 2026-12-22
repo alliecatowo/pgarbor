@@ -393,3 +393,25 @@ fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
     let builtin = "SELECT percentile_disc(currval('b') / 2.0) WITHIN GROUP (ORDER BY x) FILTER (WHERE nextval('b') > 0) FROM generate_series(1,2) x";
     assert_eq!(rows(&mut s, builtin), vec![vec![Datum::Int4(2)]]);
 }
+
+#[test]
+fn drop_owned_cascades_table_grants_without_cascade() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    let mut run = |sql: &str| s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    for sql in [
+        "CREATE ROLE dox_o; CREATE ROLE dox_a; CREATE ROLE dox_b; CREATE ROLE dox_c; CREATE ROLE dox_k",
+        "CREATE TABLE dox_t (x int); ALTER TABLE dox_t OWNER TO dox_o",
+        "SET ROLE dox_o; GRANT SELECT ON dox_t TO dox_a WITH GRANT OPTION; GRANT SELECT ON dox_t TO dox_k",
+        "SET ROLE dox_a; GRANT SELECT ON dox_t TO dox_b WITH GRANT OPTION",
+        "SET ROLE dox_b; GRANT SELECT ON dox_t TO dox_c",
+        "RESET ROLE",
+        // Two links of the chain in one statement.
+        "DROP OWNED BY dox_a, dox_b",
+    ] {
+        run(sql);
+    }
+    let out = run("SELECT relacl::text FROM pg_class WHERE relname = 'dox_t'");
+    let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
+    assert_eq!(rows, &[[pgarbor_types::Datum::Text("{dox_o=arwdDxtm/dox_o,dox_k=r/dox_o}".into())]]);
+}
