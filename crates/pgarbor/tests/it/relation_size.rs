@@ -67,3 +67,16 @@ fn column_storage_decides_what_is_compressed_or_moved_out() {
         assert_eq!(got[..2], [heap, table], "{storage}");
     }
 }
+
+#[test]
+fn sizes_without_indexes_do_not_evaluate_index_expressions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let function = "CREATE OR REPLACE FUNCTION ix(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS";
+    execute(&mut s, &format!("{function} $$ BEGIN RETURN $1; END $$"));
+    execute(&mut s, "CREATE TABLE h(a int); CREATE INDEX h_ix ON h(ix(a)); CREATE INDEX h_a ON h(a)");
+    execute(&mut s, "INSERT INTO h VALUES (1)");
+    execute(&mut s, &format!("{function} $$ BEGIN RAISE 'boom'; END $$"));
+    let got = rows(&mut s, "SELECT pg_relation_size('h'), pg_table_size('h'), pg_relation_size('h_a')");
+    assert_eq!(got, vec![vec![Datum::Int8(8192), Datum::Int8(8192), Datum::Int8(16384)]]);
+}
