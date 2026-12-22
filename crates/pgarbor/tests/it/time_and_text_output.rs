@@ -38,3 +38,13 @@ fn iso_week_patterns_work_on_intervals() {
     let mut s = session(&db, "main");
     assert_eq!(text(&mut s, "SELECT to_char('1000 hours'::interval, 'YY IW')"), "00 48");
 }
+
+#[test]
+fn to_char_spells_non_finite_floats_like_postgresql() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        text(&mut s, "SELECT concat_ws('|', to_char('infinity'::float8, 'S999'), to_char('infinity'::float4, 'TH999'), to_char('nan'::float8, '999'))"),
+        "+###| ###| NaN"
+    );
+}
