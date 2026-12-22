@@ -319,8 +319,8 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
                 }
             })
         }
-        // `@@`: the query's terms are not split into keys, so every row with a tsvector is rechecked.
-        (KeyRule::TsVector, 1) => match value {
+        // `@@` and `@@@`: the query's terms are not split into keys, so every row with a tsvector is rechecked.
+        (KeyRule::TsVector, 1 | 2) => match value {
             Datum::TsQuery(_) => Ok(Query::Everything { recheck: true }),
             _ => Err(unexpected("a tsquery")),
         },

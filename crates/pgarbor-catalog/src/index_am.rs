@@ -66,7 +66,7 @@ pub enum KeyRule {
     /// One entry per path from the root to a scalar of a jsonb document; always rechecked.
     GinJsonbPath,
     /// One entry per distinct lexeme of a tsvector, for GIN and GiST `tsvector_ops`; always rechecked
-    /// (`@@` only).
+    /// (`@@`, and `@@@` for GIN).
     TsVector,
 }
 
@@ -81,7 +81,7 @@ impl KeyRule {
             // 15 and 16 (`@?`, `@@`) need the jsonpath of the query split into keys.
             KeyRule::GinJsonb => matches!(strategy, 7 | 9 | 10 | 11),
             KeyRule::GinJsonbPath => strategy == 7,
-            KeyRule::TsVector => strategy == 1,
+            KeyRule::TsVector => matches!(strategy, 1 | 2),
         }
     }
     /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
@@ -351,7 +351,8 @@ mod tests {
         assert_eq!(key_rule(3659), Some(KeyRule::TsVector));
         assert_eq!(key_rule(3655), Some(KeyRule::TsVector));
         assert!(KeyRule::TsVector.answers(1));
-        assert!(!KeyRule::TsVector.answers(2));
+        assert!(KeyRule::TsVector.answers(2));
+        assert_eq!(search_strategy(3659, 3636), Some(1)); // tsvector @@ tsquery
         for row in builtin_opclass_rows() {
             let rule = key_rule(row.oid);
             match row.method {
