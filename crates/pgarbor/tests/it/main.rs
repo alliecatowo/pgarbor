@@ -10,6 +10,7 @@ mod amvalidate;
 mod foreign_objects;
 mod object_identity;
 mod routine_hooks;
+mod routine_utility_scope;
 mod user_opclass_index;
 mod view_virtual_columns;
 mod partition_key_collation;
