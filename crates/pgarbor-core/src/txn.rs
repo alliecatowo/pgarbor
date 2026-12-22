@@ -338,9 +338,11 @@ impl Txn {
     // CONTRACT
     pub fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
         if let DatabaseSource::Copy(template) = source {
-            let others = self.other_database_sessions(template);
+            // Closed until this transaction ends, so that the copy holds no later write.
+            let others = self.close_database(template);
             if !others.is_empty() {
                 let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+                self.engine.sessions().reopen(self.id);
                 return Err(database_in_use(
                     format!("source database \"{name}\" is being accessed by other users"),
                     others.len(),
@@ -377,12 +379,6 @@ impl Txn {
 
     fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
         self.engine.sessions().close_database(self.id, self.branch, oid, self.session.id)
-    }
-
-    fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
-        let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
-        sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);
-        sessions
     }
 
     pub fn database(&self) -> Oid {

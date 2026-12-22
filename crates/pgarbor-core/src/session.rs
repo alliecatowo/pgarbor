@@ -202,8 +202,8 @@ pub struct SessionRegistry {
     pub(crate) sessions: RwLock<HashMap<SessionId, Arc<SessionShared>>>,
     /// Next pid candidate.
     pub(crate) next_pid: Mutex<i32>,
-    /// Databases being dropped, which admit no session until the dropping transaction ends (PG's
-    /// exclusive lock on the database object). Locked before `sessions`.
+    /// Databases being dropped or copied from, which admit no session until that transaction ends
+    /// (PG's lock on the database object). Locked before `sessions`.
     closed: Mutex<Vec<(TxnId, BranchId, Oid)>>,
     reopened: Condvar,
 }
@@ -223,7 +223,8 @@ impl SessionRegistry {
     /// - pid: take `next_pid`, skip pids in use, wrap from `i32::MAX` back to `FIRST_PID`;
     /// - cancel key: `key_len` bytes (clamped to 4..=256) from `random_bytes`;
     /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`;
-    /// - waits while the database is closed by a drop. The caller then checks that it still exists.
+    /// - waits while the database is closed by a drop or a copy. The caller then checks that it still
+    ///   exists.
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
@@ -237,7 +238,7 @@ impl SessionRegistry {
         while closed.iter().any(|(_, b, db)| *b == branch && *db == req.database_oid) {
             closed = self.reopened.wait(closed).unwrap_or_else(|e| e.into_inner());
         }
-        // `closed` stays locked until the session is listed, so a drop either sees it or blocks it.
+        // `closed` stays locked until the session is listed, so a drop or copy either sees it or blocks it.
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if sessions.len() >= max_sessions {
             return Err(PgError::new(SqlState::TOO_MANY_CONNECTIONS, "sorry, too many clients already")

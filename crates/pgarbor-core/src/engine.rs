@@ -611,6 +611,34 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_admits_no_new_session_to_its_template_until_it_ends() {
+        use crate::sequence::{state::SequenceParams, store};
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let params = SequenceParams { name: "s".into(), increment: 1, min_value: 1, max_value: 10, start: 1, cache: 1, cycle: false };
+
+        for (oid, relid, commit) in [(16400, 16384, false), (16401, 16385, true)] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.create_database(oid, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+            // The sequence only gives the commit something to write.
+            store::create(&mut txn, relid, &params).unwrap();
+            let (sent, attached) = std::sync::mpsc::channel();
+            let engine = Arc::clone(&e);
+            let thread = std::thread::spawn(move || {
+                sent.send(engine.attach_session(&SessionRequest::embedded("main")).map(drop)).unwrap();
+            });
+            assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the copy");
+            if commit {
+                txn.commit().unwrap();
+            } else {
+                txn.rollback().unwrap();
+            }
+            attached.recv().unwrap().unwrap();
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
     fn attach_unknown_branch() {
         let e = engine();
         let err = e.attach_session(&SessionRequest::embedded("nope")).unwrap_err();
