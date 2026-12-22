@@ -398,7 +398,7 @@ pub fn read_only_violation(q: &BoundQuery) -> Option<&'static str> {
 
 /// Does a single expression call a volatile function or operator? Sub-links are not volatile by
 /// themselves; their sub-queries are checked through [`child_queries`].
-fn expr_volatile(e: &BoundExpr) -> bool {
+pub(crate) fn expr_volatile(e: &BoundExpr) -> bool {
     e.any(&mut |x| match &x.kind {
         ExprKind::FuncCall(f) => f.volatility == Volatility::Volatile,
         ExprKind::Op(o) => o.op.volatility == Volatility::Volatile,

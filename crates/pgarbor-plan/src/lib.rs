@@ -36,6 +36,7 @@ pub mod index;
 pub mod inherit;
 pub mod inline;
 pub mod join;
+mod lock_targets;
 pub mod logical;
 mod minmax;
 pub mod plan;

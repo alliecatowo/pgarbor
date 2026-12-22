@@ -490,6 +490,13 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
 
 /// Sub-query in FROM: the child plan under a pass-through projection (module docs).
 fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, child_lp: &LogicalPlan) -> Result<PlanNode> {
+    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
+    let barrier = st.barriers.contains(&(lp.level, scan.rt_index));
+    let pushed = crate::lock_targets::push_below_lock(st.ctx.env, child_lp, scan.rt_index, &scan.quals, below, barrier)?;
+    let (child_lp, scan_quals) = match &pushed {
+        Some((child, rest)) => (child, rest),
+        None => (child_lp, &scan.quals),
+    };
     let child = plan_logical(st, child_lp)?;
     if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
@@ -516,8 +523,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // The filter carries the sub-query's level, so its outer references count from there.
-    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
-    let mut quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+    let mut quals = subplan::process_sublinks_in(st, scan_quals.clone())?;
     for q in &mut quals {
         *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {
             if let ExprKind::Column(c) = &mut e.kind {

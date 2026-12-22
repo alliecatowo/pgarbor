@@ -128,6 +128,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
         note_columns_only_tested(st, &mut plan, sel)?;
+    } else {
+        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
     }
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
@@ -485,6 +487,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+                if crate::lock_targets::is_barrier(st, view) {
+                    st.barriers.push((st.current_level(), rt_index));
+                }
             }
             ScanSource::Subquery(build_query(st, query)?)
         }
@@ -674,9 +679,13 @@ where
 }
 
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let (changed, covered) = if q.locking.is_empty() { (None, Vec::new()) } else { crate::lock_targets::resolve(st, q)? };
+    let q = changed.as_ref().unwrap_or(q);
+    let sel = changed.as_ref().and_then(BoundQuery::as_select).unwrap_or(sel);
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
         let projected = build_select(st, sel, q)?;
+        crate::lock_targets::check_nullable_sides(&projected, &covered)?;
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
         finish_output(st, plan, q)
     })

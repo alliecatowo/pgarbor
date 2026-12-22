@@ -21,16 +21,6 @@ use crate::syntax_error::token_problem;
 
 const MARKER: &str = "\0pgarbor lock ";
 
-/// `FOR UPDATE` etc., as PostgreSQL writes the clause in messages.
-pub(crate) fn clause_name(strength: LockStrength) -> &'static str {
-    match strength {
-        LockStrength::Update => "FOR UPDATE",
-        LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
-        LockStrength::Share => "FOR SHARE",
-        LockStrength::KeyShare => "FOR KEY SHARE",
-    }
-}
-
 /// The lock strength spelled by `words[at..]` (after `FOR`) and the number of words it takes.
 fn strength_at(words: &[String], at: usize) -> Option<(LockStrength, usize)> {
     let word = |i: usize| words.get(at + i).map(String::as_str).unwrap_or_default();
@@ -66,7 +56,7 @@ fn item_at<'t>(sig: &[&'t TokenWithSpan], words: &[String], at: usize, src: &Sou
             let name = end + 1;
             end = colid(sig, name, src)?;
             if matches!(sig[end].token, Token::Period) {
-                let msg = format!("{} must specify unqualified relation names", clause_name(strength));
+                let msg = format!("{} must specify unqualified relation names", strength.clause());
                 return Err(diag::syntax(msg, src.char_pos(sig[name].span.start)));
             }
             names.push(sig[name]);
@@ -176,7 +166,7 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     LockStrength::Share | LockStrength::KeyShare => word("SHARE", None, Keyword::SHARE, at),
                 });
                 clause.push(word("OF", None, Keyword::OF, at));
-                clause.push(word(&format!("{MARKER}{}", clause_name(item.strength)), Some('"'), Keyword::NoKeyword, at));
+                clause.push(word(&format!("{MARKER}{}", item.strength.clause()), Some('"'), Keyword::NoKeyword, at));
                 let mut listed = item.spelled;
                 for name in &item.names {
                     clause.push(TokenWithSpan::new(Token::Period, name.span));
@@ -241,7 +231,7 @@ pub(crate) fn decode(lock: &LockClause) -> Result<(LockStrength, Vec<&Ident>)> {
     };
     let strength = [LockStrength::Update, LockStrength::NoKeyUpdate, LockStrength::Share, LockStrength::KeyShare]
         .into_iter()
-        .find(|s| clause_name(*s) == marked)
+        .find(|s| s.clause() == marked)
         .ok_or_else(|| PgError::internal("unknown locking clause marker"))?;
     names.remove(0);
     Ok((strength, names))

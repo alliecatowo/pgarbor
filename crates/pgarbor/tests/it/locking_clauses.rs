@@ -48,3 +48,64 @@ fn maintenance_and_locks_are_allowed_in_a_read_only_transaction() {
         ("MERGE INTO t USING t s ON t.id = s.id WHEN MATCHED THEN DELETE", "25006 cannot execute MERGE in a read-only transaction"),
     ]);
 }
+
+#[test]
+fn a_locking_clause_is_refused_where_rows_do_not_come_from_one_table_row() {
+    let setup = "CREATE TABLE p(id int primary key, v int); CREATE TABLE c(id int primary key, p_id int); \
+                 INSERT INTO p VALUES (1,1),(2,2); INSERT INTO c VALUES (1,1); \
+                 CREATE VIEW total AS SELECT count(*) FROM p; CREATE VIEW locked AS SELECT * FROM total FOR UPDATE";
+    let nullable = "0A000 FOR UPDATE cannot be applied to the nullable side of an outer join";
+    check(setup, &[
+        ("SELECT * FROM p LEFT JOIN c ON c.p_id = p.id FOR UPDATE", nullable),
+        ("SELECT * FROM c RIGHT JOIN p ON c.p_id = p.id FOR UPDATE OF c", nullable),
+        ("SELECT * FROM c FULL JOIN p ON c.p_id = p.id FOR UPDATE OF p", nullable),
+        ("SELECT p.id FROM p LEFT JOIN (SELECT p_id FROM c) s ON s.p_id = p.id FOR UPDATE", nullable),
+        ("SELECT p.id FROM p LEFT JOIN c ON c.p_id = p.id ORDER BY 1 FOR UPDATE OF p", "1; 2"),
+        // WHERE, or the condition of a join above, makes the outer join an inner one.
+        ("SELECT p.id FROM p LEFT JOIN c ON c.p_id = p.id WHERE c.id = 1 FOR UPDATE", "1"),
+        ("SELECT q.id FROM p q JOIN (p LEFT JOIN c ON c.p_id = p.id) ON c.id = q.id FOR UPDATE", "1"),
+        // Nothing to lock on the nullable side.
+        ("SELECT p.id FROM p LEFT JOIN (SELECT 1 AS p_id) s ON s.p_id = p.id ORDER BY 1 FOR UPDATE", "1; 2"),
+        ("SELECT * FROM (SELECT count(*) FROM p) s FOR UPDATE", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        ("SELECT * FROM (SELECT DISTINCT v FROM p) s FOR SHARE", "0A000 FOR SHARE is not allowed with DISTINCT clause"),
+        ("SELECT * FROM (SELECT v FROM p UNION SELECT 1) s FOR UPDATE", "0A000 FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT"),
+        ("SELECT * FROM total FOR UPDATE", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        ("SELECT * FROM locked", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        ("SELECT * FROM generate_series(1, 2) g FOR UPDATE OF g", "0A000 FOR UPDATE cannot be applied to a function"),
+        ("SELECT * FROM (p JOIN c ON c.p_id = p.id) j FOR UPDATE OF j", "0A000 FOR UPDATE cannot be applied to a join"),
+    ]);
+}
+
+#[test]
+fn a_locking_clause_locks_the_rows_a_view_or_sub_select_reads() {
+    let db = Database::in_memory().expect("database");
+    let (mut one, mut two) = (session(&db, "main"), session(&db, "main"));
+    one.simple_query(
+        "CREATE TABLE t(id int primary key, v int); CREATE TABLE u(id int primary key, v int); \
+         INSERT INTO t VALUES (1,1),(2,2),(3,3); INSERT INTO u VALUES (1,1),(2,2),(3,3); \
+         CREATE VIEW simple AS SELECT id, v + 1 AS w FROM t WHERE v < 100; \
+         CREATE VIEW joined AS SELECT t.id, u.v FROM t JOIN u ON u.id = t.id; \
+         CREATE VIEW barrier WITH (security_barrier) AS SELECT * FROM t WHERE v < 100; \
+         CREATE VIEW locking AS SELECT * FROM t FOR UPDATE",
+    )
+    .expect("setup");
+    let free = |table: &str| format!("SELECT id FROM {table} ORDER BY id FOR UPDATE SKIP LOCKED");
+    for (sql, free_in_t, free_in_u) in [
+        ("SELECT * FROM simple WHERE id = 1 FOR UPDATE", "2; 3", "1; 2; 3"),
+        ("SELECT * FROM (SELECT * FROM t) s WHERE id = 1 FOR UPDATE OF s", "2; 3", "1; 2; 3"),
+        ("SELECT * FROM joined WHERE id = 1 FOR UPDATE OF joined", "2; 3", "2; 3"),
+        ("SELECT * FROM (SELECT * FROM t ORDER BY id LIMIT 1) s FOR UPDATE OF s", "2; 3", "1; 2; 3"),
+        ("SELECT * FROM (SELECT * FROM t ORDER BY id) s WHERE id = 2 FOR UPDATE", "1; 3", "1; 2; 3"),
+        ("SELECT * FROM barrier WHERE id = 2 FOR UPDATE", "1; 3", "1; 2; 3"),
+        ("SELECT * FROM locking WHERE id = 2", "1; 3", "1; 2; 3"),
+        ("SELECT s.w FROM u LEFT JOIN simple s ON s.id = u.id AND s.w > 1 WHERE s.w = 3 FOR SHARE", "1; 3", "1; 3"),
+        ("SELECT s FROM (SELECT * FROM t WHERE id = 3) s FOR UPDATE", "1; 2", "1; 2; 3"),
+        ("SELECT s.* FROM u, LATERAL (SELECT u.v + t.v FROM t WHERE t.id = u.id) s WHERE u.id = 2 FOR UPDATE OF s", "1; 3", "1; 2; 3"),
+    ] {
+        one.simple_query("BEGIN").expect("begin");
+        one.simple_query(sql).expect(sql);
+        assert_eq!(seen(&mut two, &free("t")), free_in_t, "{sql}");
+        assert_eq!(seen(&mut two, &free("u")), free_in_u, "{sql}");
+        one.simple_query("ROLLBACK").expect("rollback");
+    }
+}

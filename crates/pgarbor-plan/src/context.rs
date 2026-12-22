@@ -132,6 +132,8 @@ pub struct PlannerState<'a> {
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// Scans of views with `security_barrier`, as (level, range entry).
+    pub(crate) barriers: Vec<(u32, u32)>,
     /// See `Plan::depends_on_role`.
     pub depends_on_role: bool,
     pub dep_relations: Vec<Oid>,
@@ -174,6 +176,7 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             unscanned: Vec::new(),
             view_access: Vec::new(),
+            barriers: Vec::new(),
             depends_on_role: false,
             dep_relations: Vec::new(),
             dep_types: Vec::new(),

@@ -252,7 +252,7 @@ fn null_rejected(ctx: &[BoundExpr], rels: &[u32]) -> bool {
 /// Reduce outer joins that are null-rejected by a qual applied above them (module docs). `ctx` holds
 /// the quals that filter every row of `plan` (WHERE conjuncts, quals of enclosing inner joins and of
 /// enclosing filters). Top-down: a join reduced to INNER contributes its own quals to its children.
-fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
+pub(crate) fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
     match &mut plan.node {
         LogicalNode::Filter(f) => {
             let mark = ctx.len();
@@ -293,7 +293,7 @@ fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
 
 /// Push `quals` (WHERE-level: each holds for every output row of `plan`) as deep as legal. Quals that
 /// cannot move are returned as a `Filter` above the node.
-fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
+pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
     let LogicalPlan {
         node,
         vars,
