@@ -249,14 +249,13 @@ impl ColumnNamer for ScopeNamer<'_> {
 
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
-fn make_names(rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
+fn make_names(bases: impl Iterator<Item = String>, enclosing: &[String]) -> Vec<String> {
     let mut taken: HashMap<String, u32> = HashMap::new();
     for name in enclosing {
         taken.insert(name.clone(), 0);
     }
-    let mut out = Vec::with_capacity(rt.len());
-    for entry in rt {
-        let base = entry.alias.clone();
+    let mut out = Vec::new();
+    for base in bases {
         let name = if taken.contains_key(&base) {
             let candidate = loop {
                 let counter = taken.entry(base.clone()).or_insert(0);
@@ -277,16 +276,37 @@ fn make_names(rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
     out
 }
 
+/// The name the relation `oid` has in `env`. A statement bound before a rename and printed after it
+/// (stored rule and routine texts) spells the new name, as ruleutils does by looking names up by OID.
+fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n str) -> &'n str {
+    env.snapshot().relation(oid).map_or(bound, |r| r.name.as_str())
+}
+
+/// The refname of an entry: a relation's own name follows a rename, an alias stays.
+fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
+    match &entry.kind {
+        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
+            current_name(env, *oid, name).to_string()
+        }
+        _ => entry.alias.clone(),
+    }
+}
+
 /// Column names of a range-table entry by attnum (dropped columns become empty strings).
-fn entry_cols(entry: &RangeEntry) -> Vec<String> {
+fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<String> {
+    let relation = match &entry.kind {
+        RangeKind::Relation { oid, .. } => env.snapshot().relation(*oid),
+        _ => None,
+    };
     entry
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             if c.dropped {
                 String::new()
             } else {
-                c.name.clone()
+                relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
             }
         })
         .collect()
@@ -595,8 +615,8 @@ impl<'e> Printer<'e> {
             QueryBody::Values(_) => 1,
             QueryBody::SetOp(_) => 2,
         };
-        let names = make_names(rt, enclosing);
-        let cols: Vec<Vec<String>> = rt.iter().map(entry_cols).collect();
+        let names = make_names(rt.iter().map(|e| entry_alias(self.env, e)), enclosing);
+        let cols: Vec<Vec<String>> = rt.iter().map(|e| entry_cols(self.env, e)).collect();
         let scope = ScopeNamer {
             outer,
             names,
@@ -923,13 +943,14 @@ impl<'e> Printer<'e> {
                 if *only {
                     self.buf.push_str("ONLY ");
                 }
+                let now = current_name(self.env, *oid, name).to_string();
                 let rel = if self.opts.qualify_non_visible {
                     self.env.qualified_class_name(*oid)?
                 } else {
-                    quote_identifier(name)?
+                    quote_identifier(&now)?
                 };
                 self.buf.push_str(&rel);
-                if &refname != name {
+                if refname != now {
                     self.push_alias(&refname)?;
                 }
                 if let Some(s) = sample {
@@ -1965,11 +1986,11 @@ mod tests {
     fn unique_refnames() {
         let rt = vec![rel_entry(1259, "u", &[]), rel_entry(1259, "u", &[])];
         assert_eq!(
-            make_names(&rt, &[]),
+            make_names(rt.iter().map(|e| e.alias.clone()), &[]),
             vec!["u".to_string(), "u_1".to_string()]
         );
         assert_eq!(
-            make_names(&rt[..1], &["u".to_string()]),
+            make_names(rt[..1].iter().map(|e| e.alias.clone()), &["u".to_string()]),
             vec!["u_1".to_string()]
         );
     }

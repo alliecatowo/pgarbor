@@ -477,18 +477,12 @@ impl<'a> CatalogTxn<'a> {
             .functions
             .values()
             .filter(|f| {
-                f.sql_body.as_ref().is_some_and(|e| hit(e)) || f.args.iter().any(|a| a.default.as_ref().is_some_and(|e| hit(e)))
+                f.args.iter().any(|a| a.default.as_ref().is_some_and(|e| hit(e)))
             })
             .map(|f| f.oid)
             .collect();
         for oid in fn_oids {
             self.update_function(oid, |f| {
-                if let Some(e) = f.sql_body.as_mut() {
-                    if hit(&*e) {
-                        let new = rewriter.rewrite(e, change, &env)?;
-                        *e = new;
-                    }
-                }
                 for a in f.args.iter_mut() {
                     if let Some(e) = a.default.as_mut() {
                         if hit(&*e) {
@@ -981,7 +975,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
-                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
+                let before = self.env()?;
                 let ns = t.namespace;
                 let old_array_name =
                     t.array_type_name.clone().unwrap_or_else(|| naming::array_type_name(&t.name));
@@ -1010,7 +1004,8 @@ impl<'a> CatalogTxn<'a> {
                     })?;
                 }
                 let change = NameChange::Type { oid: ty, old: t.name.clone(), new: new_name.to_string() };
-                self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)
+                self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)?;
+                self.rewrite_statement_texts(&before, &t.name, rewriter)
             }
         }
     }
@@ -1035,7 +1030,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
-                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
+                let before = self.env()?;
                 if t.namespace == new_schema {
                     return Ok(());
                 }
@@ -1071,7 +1066,8 @@ impl<'a> CatalogTxn<'a> {
                     })?;
                 }
                 let change = NameChange::Type { oid: ty, old: t.name.clone(), new: t.name.clone() };
-                self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)
+                self.rewrite_dependent_exprs(ObjectAddress::type_(ty), &change, rewriter)?;
+                self.rewrite_statement_texts(&before, &t.name, rewriter)
             }
         }
     }

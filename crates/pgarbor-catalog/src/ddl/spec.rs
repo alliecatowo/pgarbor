@@ -725,6 +725,37 @@ pub trait ExprRewriter {
         change: &NameChange,
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// A SQL-standard body of `function` after the object named `old_name` was renamed or moved: bound
+    /// against `old` (before the change) and printed against `new`.
+    fn rewrite_routine_body(
+        &self,
+        body: &StoredExpr,
+        function: &crate::model::Function,
+        old_name: &str,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// The same for a policy condition of `table` that holds a sublink.
+    fn rewrite_policy_condition(
+        &self,
+        table: Oid,
+        expr: &StoredExpr,
+        old_name: &str,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// The same for a rule of relation `table`.
+    fn rewrite_rule(
+        &self,
+        table: Oid,
+        rule: &crate::model::Rule,
+        old_name: &str,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<crate::model::Rule>;
 }
 
 /// Returns every expression unchanged (tests, and statements that provably affect no expression).
@@ -748,6 +779,39 @@ impl ExprRewriter for NoRewrite {
         _env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr> {
         Ok(expr.clone())
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        body: &StoredExpr,
+        _function: &crate::model::Function,
+        _old_name: &str,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(body.clone())
+    }
+
+    fn rewrite_policy_condition(
+        &self,
+        _table: Oid,
+        expr: &StoredExpr,
+        _old_name: &str,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(expr.clone())
+    }
+
+    fn rewrite_rule(
+        &self,
+        _table: Oid,
+        rule: &crate::model::Rule,
+        _old_name: &str,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<crate::model::Rule> {
+        Ok(rule.clone())
     }
 }
 
