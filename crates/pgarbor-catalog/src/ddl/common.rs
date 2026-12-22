@@ -261,6 +261,9 @@ impl<'a> CatalogTxn<'a> {
     /// attrdefs) check their table.
     // CONTRACT
     pub fn require_owner(&mut self, addr: &ObjectAddress) -> Result<()> {
+        if addr.class == ObjClass::Role {
+            return super::role::check_role_ownership(self.data(), self.current_user(), addr.oid);
+        }
         let owner = self.owner_of(addr)?;
         let cur = self.current_user();
         if self.is_superuser(cur)? {
