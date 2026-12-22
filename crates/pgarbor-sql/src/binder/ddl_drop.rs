@@ -11,7 +11,7 @@
 //!   `ObjectType::Table|View|MaterializedView|Index|Sequence|Type|Schema|Role|User|Database|...` ->
 //!   `DropKind` (`User` -> `Role`; `Database` -> `BoundStatement::DropDatabase`; `Collation|Stage|Stream|
 //!   Warehouse|...` -> 42601/0A000 as appropriate; `PURGE`, `TEMPORARY` 42601). `CASCADE` + `RESTRICT`
-//!   together: 42601. Targets: `DropTarget { schema, name, args: None }` via `Binder::qual`
+//!   together: 42601. Targets: `DropTarget { schema, name, special_role: false, args: None }` via `Binder::qual`
 //!   (3-part names with the wrong database 0A000 `cross-database references are not implemented`).
 //!   `DROP INDEX CONCURRENTLY` flag ignored. `DROP TABLE a, b` -> two targets.
 //! * `DropFunction { if_exists, func_desc: Vec<FunctionDesc>, drop_behavior }`, `DropProcedure`,
@@ -108,7 +108,7 @@ fn plain_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
 /// The DROP target of a schema-qualifiable name without arguments (tables, types, domains, ...).
 fn plain_target(b: &mut Binder, name: &ObjectName) -> Result<DropTarget> {
     let q = name_of(b, name)?;
-    Ok(DropTarget { schema: q.schema, name: q.name, args: None, all_args_lookup: false, arg_spellings: None })
+    Ok(DropTarget { schema: q.schema, name: q.name, special_role: false, args: None, all_args_lookup: false, arg_spellings: None })
 }
 
 /// `ObjectType` -> `DropKind` for the object types that go through `drop_by_names`.
@@ -138,7 +138,10 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
         let target = match kind {
             DropKind::Schema | DropKind::Role => {
                 let q = plain_name(b, name)?;
-                DropTarget { schema: None, name: q.name, args: None, all_args_lookup: false, arg_spellings: None }
+                DropTarget {
+                    schema: None, name: q.name, args: None, all_args_lookup: false, arg_spellings: None,
+                    special_role: kind == DropKind::Role && is_special_role(name),
+                }
             }
             _ => plain_target(b, name)?,
         };
@@ -147,27 +150,16 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
     Ok(out)
 }
 
-/// PG `RoleSpec` of `DROP ROLE`: `public` (any quoting) and unquoted `CURRENT_USER` / `SESSION_USER` /
-/// `CURRENT_ROLE` are special specifiers, not role names (`DropRole`: 22023, even with IF EXISTS).
-/// Names are checked left to right, as PG does: an earlier missing role (without IF EXISTS) wins.
-/// Lists without a specifier are left to execution, which checks permissions before existence.
-fn role_special_specifiers(b: &mut Binder, names: &[ObjectName], if_exists: bool) -> Result<()> {
-    let is_special = |name: &ObjectName| match name.0.as_slice() {
+/// PG RoleSpec spellings, preserved until execution checks statement authorization.
+fn is_special_role(name: &ObjectName) -> bool {
+    match name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => {
             id.value == "public"
                 || (id.quote_style.is_none()
-                    && matches!(id.value.to_ascii_lowercase().as_str(), "current_user" | "session_user" | "current_role"))
+                    && matches!(id.value.to_ascii_lowercase().as_str(), "public" | "current_user" | "session_user" | "current_role"))
         }
         _ => false,
-    };
-    let Some(first) = names.iter().position(is_special) else { return Ok(()) };
-    if !if_exists {
-        for name in names.iter().take(first) {
-            let q = plain_name(b, name)?;
-            b.env.role_oid(&q.name)?;
-        }
     }
-    Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"))
 }
 
 /// The IN-argument types of a routine's written argument list as PG `TypeNameToString` spells them,
@@ -209,7 +201,7 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
-        out.push(DropTarget { schema: q.schema, name: q.name, args, all_args_lookup, arg_spellings });
+        out.push(DropTarget { schema: q.schema, name: q.name, special_role: false, args, all_args_lookup, arg_spellings });
     }
     Ok(out)
 }
@@ -261,9 +253,6 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             }
             // A multi-name `DROP DOMAIN` arrives as `DROP TYPE` (see `parser::drop_domain_list_as_type`).
             let kind = if b.scratch.contains_key(DROP_DOMAIN_KEY) { DropKind::Domain } else { drop_kind_of(object_type)? };
-            if kind == DropKind::Role {
-                role_special_specifiers(b, names, *if_exists)?;
-            }
             let targets = drop_targets(b, kind, names)?;
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }

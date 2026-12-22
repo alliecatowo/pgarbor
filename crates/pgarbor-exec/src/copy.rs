@@ -120,6 +120,9 @@ pub fn execute_copy(
     plan: Option<&Plan>,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    for need in &c.requires {
+        perm::require_relation_privilege_as(&cx.se, need.table, need.mode, &need.columns, need.check_as)?;
+    }
     match c.direction {
         CopyDirection::To => exec_copy_to(cx, c, plan, chan),
         CopyDirection::From => exec_copy_from(cx, c, chan),

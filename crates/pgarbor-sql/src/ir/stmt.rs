@@ -865,6 +865,8 @@ pub enum CopyTarget {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCopy {
+    /// Original DML privileges preserved when a COPY query is rewritten by rules.
+    pub requires: Vec<RulePrivilege>,
     pub direction: CopyDirection,
     pub target: CopyTarget,
     pub endpoint: CopyEndpoint,

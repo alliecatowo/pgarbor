@@ -199,3 +199,26 @@ fn recursive_alter_rejects_pending_child_trigger_events() {
         "cannot ALTER TABLE \"c\" because it has pending trigger events");
     execute(&mut s, "ROLLBACK");
 }
+
+#[test]
+fn drop_role_checks_permission_before_special_specifiers_or_name_lookup() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE caller; CREATE ROLE existing; SET ROLE caller");
+    for name in ["existing", "missing"] {
+        let sql = format!("DROP ROLE {name}, CURRENT_USER");
+        fails(&mut s, &sql, "42501", "permission denied to drop role");
+    }
+    execute(&mut s, "RESET ROLE");
+    fails(&mut s, "DROP ROLE missing, CURRENT_USER", "42704", "role \"missing\" does not exist");
+    fails(&mut s, "DROP ROLE existing, CURRENT_USER", "22023", "cannot use special role specifier in DROP ROLE");
+}
+
+#[test]
+fn routine_replacement_hint_quotes_schema_and_name() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA private; CREATE FUNCTION private.\"has space\"(int, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    let error = s.simple_query("CREATE OR REPLACE FUNCTION private.\"has space\"(int,text) RETURNS text LANGUAGE sql AS 'SELECT ''x'''").expect_err("return type");
+    assert_eq!(error.hint.as_deref(), Some("Use DROP FUNCTION private.\"has space\"(integer,text) first."));
+}

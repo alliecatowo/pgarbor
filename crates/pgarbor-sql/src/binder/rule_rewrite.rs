@@ -185,14 +185,14 @@ type Queries = (Vec<BoundStatement>, Option<usize>);
 
 /// Rewrite the DML of `COPY (query) TO`. COPY runs exactly one query (PG `BeginCopyTo`), so rules that
 /// leave none, add to it or depend on a condition are rejected.
-pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result<BoundStatement> {
+pub(super) fn rewrite_copy_query(b: &mut Binder, stmt: BoundStatement) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
     let rules = target_of(&stmt)
         .and_then(|(target, kind)| b.env.snapshot().relation(target.oid).map(|rel| firing(rel, kind)))
         .unwrap_or_default();
-    let BoundStatement::Rewritten(rewritten) = rewrite(b, stmt.clone())? else { return Ok(stmt) };
+    let BoundStatement::Rewritten(rewritten) = rewrite(b, stmt.clone())? else { return Ok((stmt, Vec::new())) };
     let mut queries = rewritten.queries;
     match (queries.pop(), queries.is_empty()) {
-        (Some(query), true) => Ok(query),
+        (Some(query), true) => Ok((query, rewritten.requires)),
         (None, _) => Err(feature("DO INSTEAD NOTHING rules are not supported for COPY")),
         (Some(_), false) => Err(feature(
             match rules.iter().find(|r| !r.instead || r.qual.is_some()) {

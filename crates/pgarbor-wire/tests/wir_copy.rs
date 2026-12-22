@@ -215,3 +215,18 @@ fn copy_header_match_does_not_apply_force_null() {
     assert_eq!(messages[0].1, b"COPY 1\0".to_vec());
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn copy_query_rule_requires_original_relation_privileges() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table t(a int); create table base(a int);
+        create rule i as on insert to t do instead insert into base values (new.a) returning a;
+        create role caller; grant insert, select on base to caller; set role caller").expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+    client.send_raw(&query_frame("copy (insert into t values(1) returning a) to stdout")).expect("query");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"EZ".to_vec());
+    assert!(messages[0].1.windows(5).any(|w| w == b"42501"));
+    server.shutdown().expect("shutdown");
+}

@@ -812,6 +812,16 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// Check statement-level DROP ROLE authorization before any name lookup.
+    pub(crate) fn check_drop_role_attribute(&self) -> Result<()> {
+        if !has_createrole(&self.data, self.current_user()) {
+            return Err(errors::permission_denied_to("drop role").with_detail(
+                "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.",
+            ));
+        }
+        Ok(())
+    }
+
     /// DROP ROLE `role` (already resolved): checks in PG order - not the current/session user
     /// (55006), not a builtin role, caller has CREATEROLE + admin (or superuser; dropping a
     /// superuser needs superuser), no owned objects / no ACL grants anywhere (2BP01
@@ -822,12 +832,8 @@ impl<'a> CatalogTxn<'a> {
     /// drop with `privileges for <object>` detail lines.
     // CONTRACT
     pub fn drop_role(&mut self, role: Oid) -> Result<()> {
+        self.check_drop_role_attribute()?;
         let cur = self.current_user();
-        if !has_createrole(&self.data, cur) {
-            return Err(errors::permission_denied_to("drop role").with_detail(
-                "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.",
-            ));
-        }
         let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
         if role == cur {
             return Err(errors::cannot_drop_current_user());
