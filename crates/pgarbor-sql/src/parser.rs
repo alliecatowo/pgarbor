@@ -7702,6 +7702,7 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
+    let tokens = cast_collate_as_nested(&tokens).unwrap_or(tokens);
     let mut parser = nesting::parser(&dialect, tokens)?;
     let mut expr = parser.parse_expr().map_err(|e| match e {
         sqlparser::parser::ParserError::RecursionLimitExceeded => pgarbor_common::stack::depth_error(),
@@ -7860,6 +7861,7 @@ mod tests {
         assert!(parse_one("SELECT array_sort('{b,a}'::text[] COLLATE \"C\")").is_ok());
         assert!(parse_one("SELECT lower(x)::varchar(5) COLLATE \"C\", (y)::text COLLATE \"C\" FROM t").is_ok());
         assert!(parse_one("SELECT 1::int::text COLLATE \"C\"").is_ok());
+        assert!(parse_expr_text("(x = ('z'::text COLLATE \"C\"))").is_ok());
         let lex = |sql: &str| {
             Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("test SQL tokenizes")
         };

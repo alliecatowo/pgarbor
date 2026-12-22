@@ -91,3 +91,18 @@ fn distinct_from_a_plain_null_is_a_null_test() {
                 (x IS NOT NULL) AS c\n   FROM t;";
     assert_eq!(texts(&mut s, "SELECT pg_get_viewdef('v')"), [Datum::text(want)]);
 }
+
+#[test]
+fn a_stored_literal_with_a_collation_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(
+        &mut s,
+        "CREATE ROLE r; CREATE TABLE t(x text CHECK (x > 'a' COLLATE \"C\")); INSERT INTO t VALUES ('b'), ('c'); \
+         GRANT SELECT ON t TO r; ALTER TABLE t ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY p ON t USING (x = 'c' COLLATE \"C\")",
+    );
+    assert_eq!(texts(&mut s, "SELECT qual FROM pg_policies"), [Datum::text("(x = ('c'::text COLLATE \"C\"))")]);
+    execute(&mut s, "SET ROLE r");
+    assert_eq!(texts(&mut s, "SELECT x FROM t"), [Datum::text("c")]);
+}
