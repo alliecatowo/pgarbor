@@ -47,3 +47,15 @@ fn copy_query_keeps_the_overriding_clause_of_cte_inserts() {
                            SELECT a.id, b.id FROM a, b) TO STDOUT");
     assert_eq!(written.lock().expect("output").as_slice(), b"42\t1\n");
 }
+
+#[test]
+fn inheritance_marker_precedes_an_alias_spelled_nullif() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(x int); INSERT INTO t VALUES (1)");
+    for sql in ["SELECT x FROM t * nullif(x)", "SELECT x FROM public.t * coalesce(x)"] {
+        assert_eq!(rows(&mut s, sql).len(), 1, "{sql}");
+    }
+    let err = s.simple_query("SELECT 1, x * nullif(x) FROM t").expect_err("one argument");
+    assert_eq!(err.sqlstate.code(), "42601");
+}

@@ -127,7 +127,12 @@ fn names_relation(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<u
     if matches!(sig[before].token, Token::RParen) {
         return !partners[before].is_some_and(|o| o >= 2 && words[o - 1] == "on" && words[o - 2] == "distinct");
     }
-    // Or it follows a table name, itself after a word that introduces a table.
+    // Or it follows a table name, itself after a word that introduces a table. The name may carry
+    // the inheritance marker: `name * alias (columns)`.
+    let starred = matches!(sig[before].token, Token::Mul) && before > 0;
+    if starred {
+        before -= 1;
+    }
     let is_name = |i: usize| matches!(&sig[i].token, Token::Word(w) if w.quote_style.is_some() || !is_reserved(&words[i]));
     if !is_name(before) {
         return false;
@@ -136,8 +141,41 @@ fn names_relation(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<u
         before -= 2;
     }
     before.checked_sub(1).is_some_and(|i| {
+        if starred {
+            return in_from_list(sig, words, partners, i);
+        }
         matches!(words[i].as_str(), "from" | "join" | "only" | "using" | "update") || matches!(sig[i].token, Token::Comma)
     })
+}
+
+/// Does the word or `,` at `i` introduce an item of a query's FROM (or DELETE/MERGE USING) list?
+/// Before `name *` this is what tells an inheritance marker from a multiplication.
+fn in_from_list(sig: &[&TokenWithSpan], words: &[String], partners: &[Option<usize>], i: usize) -> bool {
+    if words[i] == "join" {
+        return true;
+    }
+    if !matches!(words[i].as_str(), "from" | "using") && !matches!(sig[i].token, Token::Comma) {
+        return false;
+    }
+    let mut list = false;
+    let mut at = i + 1;
+    while at > 0 {
+        at -= 1;
+        match (&sig[at].token, words[at].as_str()) {
+            (Token::RParen, _) => match partners[at] {
+                Some(open) => at = open,
+                None => return false,
+            },
+            // A function's own FROM, as in `trim(x FROM y)`, has no query before it.
+            (Token::LParen | Token::SemiColon, _) => return false,
+            (_, "from") if at > 0 && words[at - 1] == "distinct" => {}
+            (_, "from" | "using") => list = true,
+            (_, "select" | "delete" | "update" | "merge") if list => return true,
+            (_, "select" | "where" | "by" | "having" | "returning" | "set" | "values") if !list => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `SELECT DISTINCT [ON (..)]` needs a target list (unlike a plain `SELECT`, whose list may be empty).
@@ -337,6 +375,13 @@ mod tests {
             "SELECT * FROM (VALUES (1)) nullif(x)",
             "SELECT * FROM t nullif(x)",
             "SELECT * FROM s.t nullif(x)",
+            "SELECT * FROM t * nullif(x)",
+            "SELECT * FROM s.t * nullif(x)",
+            "SELECT * FROM u *, t * nullif(x)",
+            "SELECT * FROM u JOIN t * nullif(x) ON true",
+            "SELECT a, b FROM u JOIN v ON u.a = v.a, t * nullif(x)",
+            "UPDATE u SET a = 1 FROM v, t * nullif(x)",
+            "DELETE FROM u USING t * nullif(x)",
             "SELECT * FROM u, ONLY t nullif(x)",
             "SELECT * FROM u JOIN \"T\" nullif(x) ON true",
             "SELECT * FROM generate_series(1, 2) WITH ORDINALITY nullif(n)",
@@ -347,6 +392,17 @@ mod tests {
         stops_at("SELECT DISTINCT ON (a) nullif(x) FROM t", ")", 32);
         stops_at("SELECT a FROM t ORDER BY nullif(x)", ")", 34);
         stops_at("SELECT * FROM nullif(1)", ")", 23);
+        for sql in [
+            "SELECT a * nullif(x)",
+            "SELECT 1, a * nullif(x) FROM t",
+            "SELECT a IS DISTINCT FROM b * nullif(x)",
+            "SELECT 1, a IS DISTINCT FROM b, c * nullif(x)",
+            "SELECT trim(both 'a' FROM b * nullif(x))",
+            "SELECT * FROM t WHERE a IN (1, b * nullif(x))",
+            "SELECT * FROM t ORDER BY a, b * nullif(x)",
+        ] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
         stops_at("WITH c AS (SELECT nullif(x)) SELECT 1", ")", 27);
         stops_at("SELECT * FROM generate_series(1, 2) WITH ORDINALITY coalesce()", ")", 62);
     }
