@@ -414,7 +414,8 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 _ => Ok(None),
             }
         }
-        ExprKind::MinMax(m) if e.collation == 0 => {
+        // A result type without a comparison is left to the executor, which reports it.
+        ExprKind::MinMax(m) if e.collation == 0 && pgarbor_types::compare::has_default_comparison(ctx.env, e.ty.oid) => {
             let vals = match const_values(&m.args) {
                 Some(v) => v,
                 None => return Ok(None),
