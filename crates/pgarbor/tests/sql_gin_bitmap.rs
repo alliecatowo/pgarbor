@@ -223,3 +223,78 @@ fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
         assert_eq!(plan(&mut s, sql), expected, "{sql}");
     }
 }
+
+/// Plans of PostgreSQL 18.6 for the same tables after ANALYZE (PGArbor has no statistics to need it).
+#[test]
+fn joins_look_outer_rows_up_in_a_gin_index() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE t(id int, a int[], d jsonb, c int);
+         CREATE INDEX t_a ON t USING gin (a);
+         CREATE INDEX t_d ON t USING gin (d);
+         CREATE TABLE o(x int, k text, arr int[]);
+         INSERT INTO t SELECT g, ARRAY[g % 9, g % 7], jsonb_build_object('k' || (g % 6), 1), g % 5
+           FROM generate_series(1, 60) g;
+         INSERT INTO t VALUES (61, NULL, NULL, NULL), (62, '{}', '{}', 9);
+         INSERT INTO o SELECT g, 'k' || g, ARRAY[g, g + 1] FROM generate_series(1, 12) g;
+         INSERT INTO o VALUES (13, NULL, NULL), (NULL, 'k1', '{}')",
+    )
+    .expect("setup");
+
+    let queries = [
+        "SELECT t.id, o.x FROM o JOIN t ON t.a @> ARRAY[o.x]",
+        "SELECT t.id, o.x FROM t JOIN o ON t.a @> ARRAY[o.x] AND t.c > o.x",
+        "SELECT t.id, o.x FROM o LEFT JOIN t ON t.d ? o.k AND o.x > 3",
+        "SELECT t.id, o.x FROM t RIGHT JOIN o ON t.d ? o.k AND t.c > o.x",
+        "SELECT o.x FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.a && o.arr)",
+        "SELECT o.x FROM o WHERE NOT EXISTS (SELECT 1 FROM t WHERE o.arr <@ t.a AND t.c > o.x)",
+        "SELECT t.id, o.x, p.x FROM o JOIN t ON t.a && o.arr JOIN o p ON p.x = t.c",
+    ];
+    for sql in queries {
+        let sorted = format!("SELECT * FROM ({sql}) q ORDER BY q::text");
+        s.simple_query("SET enable_bitmapscan = off").expect("set");
+        let expected = rows(&mut s, &sorted);
+        s.simple_query("SET enable_bitmapscan = on").expect("set");
+        assert_eq!(rows(&mut s, &sorted), expected, "{sql}");
+        assert!(!expected.is_empty(), "{sql}");
+    }
+
+    assert_eq!(
+        plan(&mut s, queries[2]),
+        [
+            "Nested Loop Left Join",
+            "  Join Filter: (o.x > 3)",
+            "  ->  Seq Scan on o",
+            "  ->  Bitmap Heap Scan on t",
+            "        Recheck Cond: (d ? o.k)",
+            "        ->  Bitmap Index Scan on t_d",
+            "              Index Cond: (d ? o.k)",
+        ]
+    );
+    assert_eq!(
+        plan(&mut s, queries[5]),
+        [
+            "Nested Loop Anti Join",
+            "  ->  Seq Scan on o",
+            "  ->  Bitmap Heap Scan on t",
+            "        Recheck Cond: (o.arr <@ a)",
+            "        Filter: (c > o.x)",
+            "        ->  Bitmap Index Scan on t_a",
+            "              Index Cond: (a @> o.arr)",
+        ]
+    );
+
+    // The join finds the target row of an UPDATE and of a MERGE through the index too.
+    s.simple_query(
+        "UPDATE t SET c = 100 FROM o WHERE t.a @> ARRAY[o.x] AND o.x = 8;
+         MERGE INTO t USING (SELECT x FROM o WHERE x = 7) m ON t.a @> ARRAY[m.x]
+           WHEN MATCHED THEN UPDATE SET c = 200 WHEN NOT MATCHED THEN DO NOTHING",
+    )
+    .expect("write");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM t WHERE (c = 100) <> (a @> '{8}' AND NOT a @> '{7}')"),
+        [[Datum::Int8(0)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE c = 100"), [[Datum::Int8(6)]]);
+}

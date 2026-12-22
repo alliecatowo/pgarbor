@@ -15,6 +15,8 @@
 //!
 //! Choice among several matching indexes (there are no statistics): entries per value (GIN, hash) beat
 //! range summaries (BRIN), then more conditions beat fewer, then the first index by OID.
+use std::ops::Range;
+
 use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
 use pgarbor_catalog::model::StoredExpr;
 use pgarbor_catalog::{CatalogEnv, Index};
@@ -131,6 +133,33 @@ pub(crate) fn bitmap_scan(
         width,
     };
     Ok(Some(n))
+}
+
+/// Whether a search reads little more than the entries of matching rows. The other methods read an entry of
+/// every row (or range of rows), too much to repeat for each outer row of a join.
+fn reads_matches_only(rule: KeyRule) -> bool {
+    match rule {
+        KeyRule::Hash | KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath => true,
+        KeyRule::Ordered | KeyRule::MinMax | KeyRule::Scan | KeyRule::TsVector => false,
+    }
+}
+
+/// Whether an index worth searching once per outer row answers one of the conditions of `quals` at positions
+/// `wanted`.
+pub(crate) fn answers_any(
+    st: &mut PlannerState,
+    table: &TableRef,
+    rt: u32,
+    quals: &[BoundExpr],
+    wanted: Range<usize>,
+) -> Result<bool> {
+    let mut candidates = candidates(st, table, rt, quals)?;
+    candidates.retain(|c| c.keys.iter().all(|k| reads_matches_only(k.rule)));
+    let env: &CatalogEnv = st.ctx.env;
+    Ok(match best_match(env, &candidates, quals, rt) {
+        Some(m) => m.used.iter().any(|pos| wanted.contains(pos)),
+        None => or_match(env, &candidates, quals, rt).is_some_and(|(pos, ..)| wanted.contains(&pos)),
+    })
 }
 
 fn unused(quals: &[BoundExpr], used: &[usize]) -> Vec<BoundExpr> {
