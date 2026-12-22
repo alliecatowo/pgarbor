@@ -53,6 +53,8 @@ pub struct EpqPolicy {
     pub quals: Option<Vec<BoundExpr>>,
     /// The writer is a MERGE, which names its change differently in 27000 errors.
     pub merge: bool,
+    /// Input slots of the target's system columns, with their `attnum`.
+    pub system: Vec<(u32, i16)>,
 }
 
 /// The row-lock mode an UPDATE of `spec` takes on its target row: `ForUpdate` when a BEFORE ROW trigger
@@ -104,16 +106,12 @@ pub fn update_one(
                         td.name
                     )));
                 }
+                rowstore::mark_locked(ex, td.oid, rowid, mode)?;
+                let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
                 for q in quals.iter() {
-                    if !eval::eval_qual(ex, q, &latest)? {
+                    if !eval::eval_qual(ex, q, &rebuilt)? {
                         return Ok(None);
                     }
-                }
-                // New input row = latest table image ++ the input's rowid and extra FROM slots.
-                let mut rebuilt: Vec<Datum> = Vec::with_capacity(input.len().max(n));
-                rebuilt.extend_from_slice(&latest);
-                if input.len() > n {
-                    rebuilt.extend_from_slice(&input[n..]);
                 }
                 (latest, Some(rebuilt))
             }
@@ -124,6 +122,22 @@ pub fn update_one(
         None => input,
     };
     update_locked(ex, td, target, spec, eval_row, rowid, old_row, change)
+}
+
+/// The input row over again for the version `latest` of its target row: that image, then the input's
+/// rowid, system columns (`system`) and extra FROM slots.
+pub(crate) fn latest_input(
+    ex: &Executor,
+    td: &TableDesc,
+    system: &[(u32, i16)],
+    latest: &[Datum],
+    input: &[Datum],
+    rowid: u64,
+) -> Result<Vec<Datum>> {
+    let mut row = latest.to_vec();
+    row.extend_from_slice(input.get(td.ncols()..).unwrap_or_default());
+    ex.refresh_system_columns(&mut row, td.oid, rowid, system)?;
+    Ok(row)
 }
 
 /// UPDATE of a row this statement has already locked: `old_row` is its current image. Evaluates the
@@ -258,6 +272,7 @@ pub(crate) fn store_update(
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     rowstore::write_row_locked(ex, td, rowid, &new_row, mode)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
+    crate::heap_space::updated(ex, td, rowid, old_row, &new_row)?;
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     Ok(new_row)
 }

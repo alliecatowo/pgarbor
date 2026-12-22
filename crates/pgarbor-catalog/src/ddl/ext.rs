@@ -41,13 +41,17 @@ impl<'a> CatalogTxn<'a> {
 
     /// CREATE privilege of `role` on schema `ns` (42501 `permission denied for schema s`).
     pub fn require_schema_create_for(&mut self, role: Oid, ns: Oid) -> Result<()> {
+        self.ensure_temp_namespace(ns)?;
         if self.is_superuser(role)? {
             return Ok(());
+        }
+        let env = self.env()?;
+        if env.path().temp_namespace == Some(ns) {
+            return env.check_temp_create(role, ns);
         }
         let snap = self.snapshot()?;
         let schema = snap.namespace(ns).ok_or_else(|| errors::cache_lookup_failed("schema", ns))?;
         let eff = acl::effective_acl(AclObject::Schema, schema.owner, schema.acl.as_ref())?;
-        let env = self.env()?;
         let graph = RoleGraph::build(&snap, env.database())?;
         if acl::has_privilege(&graph, role, schema.owner, &eff, acl_mode::CREATE)? {
             Ok(())
@@ -56,16 +60,22 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// USAGE on a type for the current user (42501 `permission denied for type t`). Builtin types and
-    /// rowtypes have no stored ACL, and the default grants USAGE to PUBLIC.
+    /// USAGE on a type for the current user (42501 `permission denied for type t`). Arrays go by their element
+    /// type, which the message then names (PG `aclcheck_error_type`).
     pub(crate) fn require_type_usage(&mut self, oid: Oid) -> Result<()> {
         let snap = self.snapshot()?;
-        let oid = match snap.user_type(oid) {
-            Some(UserTypeRef::TypeArray(elem)) => elem,
+        let Some((owner, acl)) = snap.type_owner_acl(snap.privilege_type(oid)) else { return Ok(()) };
+        // The default ACL lets everyone use the type.
+        if acl.is_none() {
+            return Ok(());
+        }
+        let shown = match snap.user_type(oid) {
+            Some(UserTypeRef::TypeArray(_) | UserTypeRef::RowTypeArray(_)) => snap.privilege_type(oid),
+            None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => snap.privilege_type(oid),
             _ => oid,
         };
-        let Some(t) = snap.type_obj(oid) else { return Ok(()) };
-        self.require_acl(&snap, AclObject::Type, t.owner, t.acl.as_ref(), acl_mode::USAGE, &t.name)
+        let name = pgarbor_types::names::format_type(&self.env()?, shown, -1)?;
+        self.require_acl(&snap, AclObject::Type, owner, acl, acl_mode::USAGE, &name)
     }
 
     /// EXECUTE on a function for the current user (42501 `permission denied for function f`).

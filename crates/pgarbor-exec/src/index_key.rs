@@ -177,6 +177,11 @@ fn include_values(idx: &IndexDesc, row: &[Datum]) -> Result<Vec<Datum>> {
     Ok(out)
 }
 
+/// [`check_tuple_size`] for the entry of `row` with key values `keys`.
+pub(crate) fn check_row_size(ex: &Executor, idx: &IndexDesc, keys: &[Datum], row: &[Datum]) -> Result<()> {
+    check_tuple_size(&ex.cx.se.env, idx, keys, &include_values(idx, row)?)
+}
+
 /// PG's index tuple size limit (`INDEX_SIZE_MASK`, enforced by `index_form_tuple`).
 pub const MAX_INDEX_TUPLE_SIZE: usize = 8191;
 
@@ -608,6 +613,7 @@ mod tests {
             method: pgarbor_catalog::model::IndexMethod::Btree,
             exclusion: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            support: vec![None],
             options: Vec::new(),
         }
     }

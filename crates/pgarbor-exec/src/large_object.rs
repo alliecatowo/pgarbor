@@ -16,6 +16,7 @@ use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
 use pgarbor_catalog::model::common::DescriptionKey;
 use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, Result, SqlState};
+use pgarbor_core::overlay::ReadView;
 use pgarbor_core::FrozenView;
 use pgarbor_sql::ir::LargeObjectChange;
 use pgarbor_types::Datum;
@@ -66,6 +67,60 @@ impl KvRead for AsOf<'_> {
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         Ok(Box::new(self.txn.scan_frozen(self.at, lower, upper)?.into_iter().map(Ok)))
     }
+}
+
+/// The data as the running statement reads it: without the statement's own writes when it keeps a read view
+/// ([`writes`]), as PostgreSQL's active snapshot shows it.
+pub(crate) struct AsOfStatement<'a> {
+    txn: &'a dyn ExecTxn,
+    view: Option<&'a ReadView>,
+}
+
+impl<'a> AsOfStatement<'a> {
+    pub(crate) fn new(cx: &'a ExecContext<'_>) -> AsOfStatement<'a> {
+        AsOfStatement { txn: &*cx.txn, view: cx.stmt.view.as_ref() }
+    }
+    /// The transaction's latest writes, the running statement's included.
+    pub(crate) fn latest(txn: &'a dyn ExecTxn) -> AsOfStatement<'a> {
+        AsOfStatement { txn, view: None }
+    }
+}
+
+impl KvRead for AsOfStatement<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.view {
+            Some(view) => self.txn.view_get(view, key),
+            None => self.txn.get(key),
+        }
+    }
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        match self.view {
+            Some(view) => Ok(Box::new(self.txn.view_scan_vec(view, lower, upper, usize::MAX)?.into_iter().map(Ok))),
+            None => self.txn.scan(lower, upper),
+        }
+    }
+}
+
+/// Does the built-in function `func` create, change or remove large objects? A statement that calls one keeps a
+/// read view, so what it reads through [`AsOfStatement`] stays as it was when the statement started.
+pub(crate) fn writes(func: Oid) -> bool {
+    pgarbor_types::catalog_data::builtin_proc(func).is_some_and(|p| {
+        matches!(
+            p.name,
+            "lo_creat" | "lo_create" | "lo_from_bytea" | "lo_unlink" | "lo_put" | "lowrite" | "lo_truncate" | "lo_truncate64"
+        )
+    })
+}
+
+/// Which state of an object a read sees.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The transaction's latest writes.
+    Latest,
+    /// What the running statement sees ([`AsOfStatement`]).
+    Statement,
+    /// What the read-only descriptor saw when it was opened.
+    Opened(i32),
 }
 
 struct Descriptor {
@@ -205,10 +260,14 @@ fn has_owner_rights(ex: &Executor, owner: Oid) -> Result<bool> {
     Ok(graph.is_superuser(user) || graph.has_privs_of_role(user, owner)?)
 }
 
-/// The caller needs every privilege in `mode` on the object.
+/// The caller needs every privilege in `mode` on the object. Reads alone go by what the statement sees.
 fn require_access(ex: &mut Executor, oid: Oid, mode: u32) -> Result<Meta> {
-    let meta = meta(ex, oid)?;
-    let acl = lo::get_acl(&*ex.cx.txn, oid)?;
+    let (meta, acl) = if mode == acl_mode::SELECT {
+        let seen = AsOfStatement::new(&*ex.cx);
+        (lo::get(&seen, oid)?.ok_or_else(|| lo::does_not_exist(oid))?, lo::get_acl(&seen, oid)?)
+    } else {
+        (meta(ex, oid)?, lo::get_acl(&*ex.cx.txn, oid)?)
+    };
     let acl = effective_acl(AclObject::LargeObject, meta.owner, acl.as_ref())?;
     let env = &ex.cx.se.env;
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
@@ -256,19 +315,19 @@ fn create(ex: &mut Executor, requested: Oid, command: &str) -> Result<Oid> {
     Ok(oid)
 }
 
-/// Where the bytes of an object are read from: the transaction, or a descriptor's snapshot of it.
-fn read_pages(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, first: u64, last: u64) -> Result<Vec<(u64, Vec<u8>)>> {
-    match frozen_fd {
-        Some(fd) => match with_descriptor(ex, fd, |d| Ok(d.frozen.as_ref().and_then(|f| f.at.clone())))? {
+fn read_pages(ex: &mut Executor, oid: Oid, source: Source, first: u64, last: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+    match source {
+        Source::Opened(fd) => match with_descriptor(ex, fd, |d| Ok(d.frozen.as_ref().and_then(|f| f.at.clone())))? {
             Some(at) => lo::pages(&AsOf { txn: &*ex.cx.txn, at: &at }, oid, first, last),
             None => lo::pages(&*ex.cx.txn, oid, first, last),
         },
-        None => lo::pages(&*ex.cx.txn, oid, first, last),
+        Source::Statement => lo::pages(&AsOfStatement::new(&*ex.cx), oid, first, last),
+        Source::Latest => lo::pages(&*ex.cx.txn, oid, first, last),
     }
 }
 
 /// Up to `len` bytes from `offset` of an object `size` bytes long.
-fn read(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, size: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+fn read(ex: &mut Executor, oid: Oid, source: Source, size: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
     let len = len.min(size.saturating_sub(offset));
     if len == 0 {
         return Ok(Vec::new());
@@ -278,7 +337,7 @@ fn read(ex: &mut Executor, oid: Oid, frozen_fd: Option<i32>, size: u64, offset: 
     }
     let mut out = vec![0u8; usize::try_from(len).map_err(|_| PgError::internal("large object read size"))?];
     let end = offset + len;
-    for (page, data) in read_pages(ex, oid, frozen_fd, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE)? {
+    for (page, data) in read_pages(ex, oid, source, offset / PAGE_SIZE, (end - 1) / PAGE_SIZE)? {
         let start = page * PAGE_SIZE;
         let from = offset.max(start);
         let to = end.min(start + data.len() as u64);
@@ -444,10 +503,10 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
     match name {
         "has_largeobject_privilege" => {
             let env = &ex.cx.se.env;
-            let txn = &*ex.cx.txn;
-            privs::has_large_object_privilege(env, args, |oid| {
-                let Some(meta) = lo::get(txn, oid)? else { return Ok(None) };
-                Ok(Some((meta.owner, lo::get_acl(txn, oid)?)))
+            privs::has_large_object_privilege(env, args, |oid, as_of_statement| {
+                let kv = if as_of_statement { AsOfStatement::new(&*ex.cx) } else { AsOfStatement::latest(&*ex.cx.txn) };
+                let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
+                Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
             })
         }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),
@@ -476,7 +535,8 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let len = u64::try_from(int(args, 1)?).unwrap_or(0);
             let (oid, offset, _) = descriptor(ex, fd)?;
             let (size, frozen) = view(ex, fd)?;
-            let out = read(ex, oid, frozen, size, offset, len)?;
+            let source = frozen.map_or(Source::Latest, Source::Opened);
+            let out = read(ex, oid, source, size, offset, len)?;
             with_descriptor(ex, fd, |d| {
                 d.offset += out.len() as u64;
                 Ok(())
@@ -538,7 +598,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 .filter(|o| *o <= MAX_SIZE)
                 .ok_or_else(|| invalid_parameter(format!("invalid large object seek target: {offset}")))?;
             let len = len.unwrap_or(u64::MAX);
-            Ok(Datum::Bytea(read(ex, oid, None, meta.size, offset, len)?.into()))
+            Ok(Datum::Bytea(read(ex, oid, Source::Statement, meta.size, offset, len)?.into()))
         }
         "lo_put" => {
             let oid = oid_arg(args, 0)?;
@@ -610,15 +670,15 @@ pub(crate) fn exec_ddl(cx: &mut ExecContext, oid: Oid, change: &LargeObjectChang
 
 /// Rows of `pg_largeobject_metadata` / `pg_largeobject`; `None` for any other relation.
 pub(crate) fn catalog_rows(
-    txn: &dyn ExecTxn,
+    seen: &AsOfStatement,
     relation: Oid,
 ) -> Result<Option<Vec<Vec<Datum>>>> {
     if relation == relid::PG_LARGEOBJECT_METADATA {
-        let rows = lo::list(txn)?;
+        let rows = lo::list(seen)?;
         return Ok(Some(
             rows.into_iter()
                 .map(|(oid, m)| {
-                    let acl = lo::get_acl(txn, oid)?;
+                    let acl = lo::get_acl(seen, oid)?;
                     Ok(vec![Datum::Oid(oid), Datum::Oid(m.owner), lo::acl_datum(acl.as_ref())])
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -628,9 +688,9 @@ pub(crate) fn catalog_rows(
         return Ok(None);
     }
     let mut out = Vec::new();
-    for (oid, _) in lo::list(txn)? {
-        txn.check_interrupts()?;
-        for (page, data) in lo::pages(txn, oid, 0, u64::MAX - 1)? {
+    for (oid, _) in lo::list(seen)? {
+        seen.txn.check_interrupts()?;
+        for (page, data) in lo::pages(seen, oid, 0, u64::MAX - 1)? {
             let page = i32::try_from(page).map_err(|_| PgError::corruption("large object page number"))?;
             out.push(vec![Datum::Oid(oid), Datum::Int4(page), Datum::Bytea(data.into())]);
         }

@@ -136,6 +136,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("target data type {} is a pseudo-type", target.grammar_text())));
         }
         self.require_cast_owner(s, t)?;
+        self.require_type_usage(s)?;
+        self.require_type_usage(t)?;
         if st == b'd' {
             self.notice(
                 PgError::new(SqlState::WRONG_OBJECT_TYPE, "cast will be ignored because the source data type is a domain")
@@ -754,6 +756,22 @@ impl<'a> CatalogTxn<'a> {
         }
         extension.namespace = target;
         self.put_ext(ExtObject::Extension(extension))
+    }
+
+    /// `new` takes the place of `old` in what extensions own or are followed by.
+    pub(crate) fn replace_dependent(&mut self, old: &ObjectAddress, new: &ObjectAddress) -> Result<()> {
+        let extensions: Vec<Extension> = self
+            .snapshot()?
+            .user_extensions()
+            .filter(|e| e.auto_dependents.contains(old) || e.members.contains(old))
+            .cloned()
+            .collect();
+        for mut extension in extensions {
+            let listed = extension.auto_dependents.iter_mut().chain(&mut extension.members);
+            listed.filter(|m| *m == old).for_each(|m| *m = new.clone());
+            self.put_ext(ExtObject::Extension(extension))?;
+        }
+        Ok(())
     }
 
     /// ALTER ... [NO] DEPENDS ON EXTENSION: dropping the extension then drops the object.

@@ -333,6 +333,9 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_constraint" => class_oid::PG_CONSTRAINT,
         "pg_conversion" => ObjClass::Conversion.classid(),
         "pg_event_trigger" => ObjClass::EventTrigger.classid(),
+        "pg_foreign_data_wrapper" => ObjClass::ForeignDataWrapper.classid(),
+        "pg_foreign_server" => ObjClass::ForeignServer.classid(),
+        "pg_user_mapping" => ObjClass::UserMapping.classid(),
         "pg_policy" => ObjClass::Policy.classid(),
         "pg_statistic_ext" => ObjClass::Statistic.classid(),
         "pg_ts_config" => ObjClass::TsConfig.classid(),
@@ -658,7 +661,7 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
             part.push_str(" COLLATE ");
             part.push_str(&crate::deparse::collation_name(env, item.collation)?);
         }
-        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method, &mut part)?;
+        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method.am_oid(), &mut part)?;
         parts.push(part);
     }
     Ok(Some(format!("{strat} ({})", parts.join(", "))))
@@ -744,6 +747,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Trigger => "trigger",
         ObjClass::Policy => "policy",
         ObjClass::Tablespace => "tablespace",
+        ObjClass::ParameterAcl => "parameter ACL",
         ObjClass::OpClass => "operator class",
         ObjClass::OpFamily => "operator family",
         ObjClass::AmOp => "operator of access method",
@@ -754,6 +758,9 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
+        ObjClass::ForeignDataWrapper => "foreign-data wrapper",
+        ObjClass::ForeignServer => "server",
+        ObjClass::UserMapping => "user mapping",
     }
 }
 
@@ -986,6 +993,29 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::ForeignDataWrapper => match snap.foreign_wrapper(addr.oid) {
+            Some(w) => Ok(Some(simple_ident(None, &w.name)?)),
+            None => Ok(None),
+        },
+        ObjClass::ForeignServer => match snap.foreign_server(addr.oid) {
+            Some(s) => Ok(Some(simple_ident(None, &s.name)?)),
+            None => Ok(None),
+        },
+        ObjClass::UserMapping => Ok(crate::ext::user_mapping_identity(env, addr.oid).map(|(user, server)| Ident {
+            schema: None,
+            name: None,
+            // PostgreSQL quotes neither name here.
+            identity: format!("{user} on server {server}"),
+            names: vec![user],
+            args: vec![server],
+        })),
+        ObjClass::ParameterAcl => Ok(env.snapshot().data().parameter_acls.get(&addr.oid).map(|p| Ident {
+            schema: None,
+            identity: p.name.clone(),
+            name: None,
+            names: vec![p.name.clone()],
+            args: Vec::new(),
+        })),
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator

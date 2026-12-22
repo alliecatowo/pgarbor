@@ -239,6 +239,8 @@ pub enum ExtDdl {
     CreateAccessMethod { name: String, index: bool, handler: QName },
     /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT].
     DropAccessMethod { if_exists: bool, names: Vec<String>, cascade: bool },
+    /// FOREIGN DATA WRAPPER, SERVER and USER MAPPING statements.
+    Foreign(crate::ddl::foreign::ForeignDdl),
     CreateLanguage {
         or_replace: bool,
         trusted: bool,
@@ -343,6 +345,7 @@ impl ExtDdl {
             DropExtensions { .. } => "DROP EXTENSION",
             CreateAccessMethod { .. } => "CREATE ACCESS METHOD",
             DropAccessMethod { .. } => "DROP ACCESS METHOD",
+            Foreign(stmt) => stmt.tag(),
             CreateLanguage { .. } => "CREATE LANGUAGE",
             AlterLanguage { .. } => "ALTER LANGUAGE",
             DropLanguages { .. } => "DROP LANGUAGE",

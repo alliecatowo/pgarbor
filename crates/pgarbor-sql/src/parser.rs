@@ -384,9 +384,14 @@ fn stage_tokens(
     let toks = prefix_qualified_operators(toks, src);
     let toks = mark_tablesample(toks, src)?;
     let toks = at_local(toks);
+    let toks = set_role_as_parameter(toks);
     let toks = legacy_named_arguments(toks);
     let toks = join_composite_compare_ops(toks);
     let toks = values_subqueries(toks);
+
+    let (toks, foreign) = crate::foreign_table::extract(toks, src)?;
+    let toks = crate::foreign_table::without_foreign(&toks, "DROP").unwrap_or(toks);
+    let toks = if is_foreign_table_alter(&toks) { crate::foreign_table::without_foreign(&toks, "ALTER").unwrap_or(toks) } else { toks };
 
     let mut identity_groups = Vec::new();
     let mut fk_set_groups = Vec::new();
@@ -412,6 +417,9 @@ fn stage_tokens(
         }
         let (toks, layout) = table_layout::extract(toks, src)?;
         table_layout = layout;
+        if foreign.is_some() {
+            table_layout.get_or_insert_with(TableLayout::default).foreign = foreign;
+        }
         strict_check::check(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
         if is_query_statement(&toks) {
@@ -432,6 +440,7 @@ fn stage_tokens(
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
+        let toks = toast_storage_parameters(toks);
         reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
         recursive_view_needs_columns(&toks, src)?;
@@ -570,6 +579,66 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
         (Some(s), Some(e)) => Ok((s, e)),
         _ => Err(PgError::internal("token location outside the query text")),
     }
+}
+
+/// The storage parameters `toast.name` of CREATE TABLE's `WITH (..)` and of ALTER TABLE's `SET (..)` and
+/// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression):
+/// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
+fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("CREATE" | "ALTER")) || !(1..sig.len().min(5)).any(|k| word(k).as_deref() == Some("TABLE"))
+    {
+        return toks;
+    }
+    let create = word(0).as_deref() == Some("CREATE");
+    let first_action = crate::foreign_table::first_alter_action(&toks, &sig);
+    let mut merged = Vec::new();
+    let mut list_depth = None;
+    let mut depth = 0usize;
+    for k in 0..sig.len() {
+        match &toks[sig[k]].token {
+            Token::LParen => {
+                let opens_list = depth == 0
+                    && k > 0
+                    && match word(k - 1).as_deref() {
+                        Some("WITH") => create,
+                        Some("SET" | "RESET") => {
+                            !create && (k - 1 == first_action || matches!(toks[sig[k - 2]].token, Token::Comma))
+                        }
+                        _ => false,
+                    };
+                depth += 1;
+                if opens_list {
+                    list_depth = Some(depth);
+                }
+            }
+            // The query of CREATE TABLE AS has no storage parameters.
+            Token::Word(_) if create && depth == 0 && word(k).as_deref() == Some("AS") => break,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if list_depth.is_some_and(|d| depth < d) {
+                    list_depth = None;
+                }
+            }
+            Token::Period if list_depth == Some(depth) && k > 1 && word(k - 1).as_deref() == Some("TOAST") => {
+                let starts_item = matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma);
+                if let (true, Some(&next)) = (starts_item, sig.get(k + 1)) {
+                    if let Token::Word(name) = &toks[next].token {
+                        merged.push((sig[k - 1], next, format!("toast.{}", name.value.to_ascii_lowercase())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = toks;
+    for (first, last, name) in merged.into_iter().rev() {
+        let span = Span::new(out[first].span.start, out[last].span.end);
+        let token = Token::make_word(&name, Some('"'));
+        out.splice(first..=last, [TokenWithSpan::new(token, span)]);
+    }
+    out
 }
 
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
@@ -2038,6 +2107,31 @@ fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
+/// `SET [LOCAL | SESSION] ROLE { TO | = } value` assigns the `role` parameter like any other (PG
+/// `generic_set`), while sqlparser only reads `SET ROLE name | NONE`: the word is quoted so that it parses
+/// as a parameter name.
+fn set_role_as_parameter(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut found = Vec::new();
+    for k in 0..sig.len() {
+        let starts = k == 0 || toks[sig[k - 1]].token == Token::SemiColon;
+        if !starts || word(k).as_deref() != Some("SET") {
+            continue;
+        }
+        let role = k + if matches!(word(k + 1).as_deref(), Some("LOCAL" | "SESSION")) { 2 } else { 1 };
+        let assigns = sig.get(role + 1).is_some_and(|&i| toks[i].token == Token::Eq)
+            || word(role + 1).as_deref() == Some("TO");
+        if word(role).as_deref() == Some("ROLE") && assigns {
+            found.push(sig[role]);
+        }
+    }
+    for i in found {
+        toks[i].token = Token::make_word("role", Some('"'));
+    }
+    toks
+}
+
 /// Spells the operator runs that PostgreSQL's lexer reads as one operator (`===`, `!==`, `=!`).
 ///
 /// sqlparser's tokenizer special-cases `=` and `!`, so a run that starts with them splits into
@@ -2442,6 +2536,19 @@ pub fn is_drop_domain_text(text: &str) -> bool {
     verb_object_text(text, "DROP", "DOMAIN")
 }
 
+/// Is `text` an `<verb> FOREIGN TABLE` statement? The parser takes the FOREIGN out.
+pub fn is_foreign_table_text(text: &str, verb: &str) -> bool {
+    let dialect = PostgreSqlDialect {};
+    Tokenizer::new(&dialect, text)
+        .tokenize_with_location()
+        .is_ok_and(|toks| crate::foreign_table::without_foreign(&toks, verb).is_some())
+}
+
+/// ALTER FOREIGN TABLE without an OPTIONS action, which `parser_extra` reads itself.
+fn is_foreign_table_alter(toks: &[TokenWithSpan]) -> bool {
+    !parser_extra::alters_table_options(toks)
+}
+
 /// Do the first two unquoted words of `text` read `<verb> <object>`?
 fn verb_object_text(text: &str, verb: &str, object: &str) -> bool {
     let dialect = PostgreSqlDialect {};
@@ -2515,6 +2622,9 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     }
     if large_object_privilege_statement(&toks).is_some() {
         return Some("large object");
+    }
+    if let Some((_, kind)) = foreign_privilege_statement(&toks) {
+        return Some(kind);
     }
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
@@ -2716,8 +2826,13 @@ pub const TABLE_AM_MARKER: &str = "\0pgarbor table am ";
 /// `ROLE "<marker>"`, which `binder::ddl_grant::privilege_bits` maps back to the MAINTAIN acl bit.
 pub const MAINTAIN_PRIVILEGE_MARKER: &str = "\0pgarbor maintain";
 
-/// Rewrite the unquoted `MAINTAIN` privilege of a GRANT/REVOKE privilege list (a word at depth zero before
-/// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<MAINTAIN_PRIVILEGE_MARKER>"`.
+/// Like [`MAINTAIN_PRIVILEGE_MARKER`], for the parameter privileges `SET` and `ALTER SYSTEM`. PostgreSQL accepts
+/// the names for every object kind and then reports 0LP01 for the kinds that lack them.
+pub const SET_PRIVILEGE_MARKER: &str = "\0pgarbor set";
+pub const ALTER_SYSTEM_PRIVILEGE_MARKER: &str = "\0pgarbor alter system";
+
+/// Rewrite the unquoted `MAINTAIN`, `SET` and `ALTER SYSTEM` privileges of a GRANT/REVOKE privilege list (a word at depth zero before
+/// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<marker>"`.
 /// Statements without a top-level `ON` (role membership grants) are unchanged, so a role named `maintain`
 /// still works there.
 fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
@@ -2746,27 +2861,40 @@ fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
-            t if depth == 0 && k > 0 && matches!(bare_word(t).as_deref(), Some("MAINTAIN" | "TEMP")) => {
+            t if depth == 0 && k > 0 && matches!(bare_word(t).as_deref(), Some("MAINTAIN" | "TEMP" | "SET" | "ALTER")) => {
                 let prev = &toks[sig[k - 1]].token;
                 let prev_ok = matches!(prev, Token::Comma) || matches!(bare_word(prev).as_deref(), Some("GRANT" | "REVOKE" | "FOR"));
-                let next_ok = sig.get(k + 1).is_some_and(|&j| matches!(toks[j].token, Token::Comma) || bare_word(&toks[j].token).as_deref() == Some("ON"));
+                let ends = |k: usize| sig.get(k).is_some_and(|&j| matches!(toks[j].token, Token::Comma) || bare_word(&toks[j].token).as_deref() == Some("ON"));
+                let word = bare_word(t);
+                let marker = match word.as_deref() {
+                    Some("TEMP") => None,
+                    Some("SET") => Some(SET_PRIVILEGE_MARKER),
+                    Some("ALTER") => Some(ALTER_SYSTEM_PRIVILEGE_MARKER),
+                    _ => Some(MAINTAIN_PRIVILEGE_MARKER),
+                };
+                // `SYSTEM`, the second word of its privilege.
+                let system = sig.get(k + 1).filter(|&&j| bare_word(&toks[j].token).as_deref() == Some("SYSTEM")).copied();
+                let next_ok = if word.as_deref() == Some("ALTER") { system.is_some() && ends(k + 2) } else { ends(k + 1) };
                 if prev_ok && next_ok {
-                    found.push((i, bare_word(t).as_deref() == Some("TEMP")));
+                    found.push((i, marker, system.filter(|_| word.as_deref() == Some("ALTER"))));
                 }
             }
             _ => {}
         }
     }
     // Replace from the back so earlier indexes stay valid.
-    for &(i, is_temp) in found.iter().rev() {
+    for &(i, marker, system) in found.iter().rev() {
         let span = toks[i].span;
-        if is_temp {
+        let Some(marker) = marker else {
             // sqlparser only knows `TEMPORARY`; PG accepts `TEMP` as a synonym privilege name.
             out[i] = TokenWithSpan::new(Token::make_keyword("TEMPORARY"), span);
             continue;
+        };
+        if let Some(j) = system {
+            out.remove(j);
         }
         out[i] = TokenWithSpan::new(Token::make_keyword("ROLE"), span);
-        out.insert(i + 1, marker_word(MAINTAIN_PRIVILEGE_MARKER, span));
+        out.insert(i + 1, marker_word(marker, span));
     }
     out
 }
@@ -5775,24 +5903,6 @@ fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWit
     toks
 }
 
-/// `GRANT` or `REVOKE` of a privilege on a configuration parameter (`ON PARAMETER name TO|FROM role`,
-/// PG 15+). sqlparser has no such object kind, and PGArbor keeps no `pg_parameter_acl` yet (lease
-/// SQL-39). A table named `parameter` (`ON parameter TO role`) does not match: the word after the name
-/// is not an identifier there.
-fn parameter_privilege_statement(toks: &[TokenWithSpan]) -> bool {
-    let words: Vec<String> = toks
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| match &t.token {
-            Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
-            Token::Word(_) => String::from("(quoted)"),
-            _ => String::new(),
-        })
-        .collect();
-    matches!(words.first().map(String::as_str), Some("GRANT" | "REVOKE"))
-        && words.windows(3).any(|w| w[0] == "ON" && w[1] == "PARAMETER" && !matches!(w[2].as_str(), "TO" | "FROM"))
-}
-
 /// `GRANT` or `REVOKE` of a privilege on types or domains (`ON TYPE name`, `ON DOMAIN name`): the token
 /// index of the keyword and `"type"` / `"domain"`. A table named `type` or `domain` (`ON type TO role`,
 /// `ON domain.t`) does not match: no name follows the keyword there.
@@ -5884,6 +5994,31 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
         return Some(Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"0LP01"), format!("invalid privilege type {name} for language"))));
     }
     Some(Ok(()))
+}
+
+/// `GRANT` or `REVOKE ... ON FOREIGN {DATA WRAPPER | SERVER} name [, ...]`: the statement with the object kind
+/// spelled `SCHEMA`, and the kind.
+fn foreign_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, &'static str)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return None;
+    }
+    let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
+    if word(on + 1).as_deref() != Some("FOREIGN") {
+        return None;
+    }
+    let (rest, kind) = match (word(on + 2).as_deref(), word(on + 3).as_deref()) {
+        (Some("DATA"), Some("WRAPPER")) => (2, "foreign-data wrapper"),
+        (Some("SERVER"), _) => (1, "foreign server"),
+        _ => return None,
+    };
+    let mut out = toks.to_vec();
+    out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
+    for k in 0..rest {
+        out[sig[on + 2 + k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    }
+    Some((out, kind))
 }
 
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
@@ -6966,9 +7101,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = create_procedure_as_function(&toks);
     let toks = quoted_language_as_identifier(&toks);
     let toks = unnamed_column_definition_alias(toks);
-    if parameter_privilege_statement(&toks) {
-        return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a configuration parameter"));
-    }
     if let Some(name) = non_column_privilege_with_columns(&toks) {
         return Err(pgarbor_common::PgError::new(
             pgarbor_common::SqlState(*b"0LP01"),
@@ -6981,6 +7113,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
+    let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the
     // kind back from the statement text ([`grant_routine_text`]).
     let toks = match type_privilege_statement(&toks) {
@@ -7710,13 +7843,11 @@ mod tests {
     }
 
     #[test]
-    fn parameter_grant_is_leased_0a000() {
+    fn parameter_grants_parse() {
         assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
-        let grant = parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").err();
-        assert!(grant.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
+        assert!(parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").is_ok());
         // A table named parameter is not a parameter privilege.
-        let table = parse_one("GRANT SELECT ON parameter TO dpd_g").err();
-        assert!(!table.is_some_and(|e| e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED));
+        assert!(parse_one("GRANT SELECT ON parameter TO dpd_g").is_ok());
     }
 
     #[test]

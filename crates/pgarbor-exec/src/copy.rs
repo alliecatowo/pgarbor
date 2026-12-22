@@ -59,7 +59,7 @@
 use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::model::{acl_mode, RelKind};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::{InsertSpec, Plan};
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
@@ -78,6 +78,7 @@ use crate::perm;
 use crate::result::ExecResult;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
+use pgarbor_sql::binder::stored::spell_out_row;
 use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 
 /// Byte channel between COPY and the client (module docs).
@@ -1146,7 +1147,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
 
     let spec = build_spec(table, &td, &attnums)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {
-        Some(w) => Some(columns_to_input_refs(w.clone())?),
+        Some(w) => {
+            let columns = table.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped));
+            Some(columns_to_input_refs(spell_out_row(w.clone(), table.oid, columns)?)?)
+        }
         None => None,
     };
     let mut file_in = match &c.endpoint {
@@ -1161,6 +1165,9 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
             &mut *chan
         }
     };
+    if c.options.freeze {
+        check_freeze(cx, &td)?;
+    }
     let mut marker_defaults = Vec::with_capacity(attnums.len());
     for a in &attnums {
         let default = table.columns.iter().find(|tc| tc.attnum == *a).and_then(|tc| tc.default.clone());
@@ -1192,6 +1199,27 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
 
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.
 /// Columns without a default stay NULL (`dml_insert::assemble_row`).
+/// The conditions of `COPY FROM ... (FREEZE)` (PG `CopyFrom`): nobody may be able to see the table without
+/// the rows. Rows here become visible with the commit either way, so nothing else depends on the option.
+fn check_freeze(cx: &ExecContext, td: &TableDesc) -> Result<()> {
+    if td.kind == RelKind::PartitionedTable {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot perform COPY FREEZE on a partitioned table"));
+    }
+    if !cx.se.services.cursors()?.is_empty() {
+        return Err(PgError::new(
+            SqlState::INVALID_TRANSACTION_STATE,
+            "cannot perform COPY FREEZE because of prior transaction activity",
+        ));
+    }
+    if !cx.txn.has_new_storage(td.oid) {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction",
+        ));
+    }
+    Ok(())
+}
+
 fn build_spec(table: &TargetTable, td: &TableDesc, attnums: &[i16]) -> Result<InsertSpec> {
     let mut defaults = Vec::new();
     for tc in table.columns.iter() {
@@ -1420,6 +1448,7 @@ impl CopyFrom<'_> {
         }
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
+        ex.output_command()?;
         crate::triggers::before_statement(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert, &[])?;
         let mut count = 0u64;
         let mut ticks = 0u32;

@@ -45,6 +45,8 @@
 use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind, IndexKeySpec, SELF_REL};
 use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod};
 use pgarbor_catalog::StoredExpr;
+use pgarbor_catalog::ddl::inherit::reads_whole_row;
+use pgarbor_catalog::ddl::spec::ChildCheck;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConstraintUsingIndex,
     ColumnOption, ConstraintCharacteristics, ExcludeConstraint, ExcludeConstraintOperator, ConstraintReferenceMatchKind, DeferrableInitial, Expr,
@@ -123,26 +125,34 @@ fn using_index_spec(b: &mut Binder, c: &ConstraintUsingIndex, primary: bool) -> 
     Ok(spec)
 }
 
+use super::ddl_index::IndexAm;
+
 fn exclusion_spec(b: &mut Binder, x: &ExcludeConstraint, tctx: &ConstraintTableCtx) -> Result<ConstraintSpec> {
     let name = opt_name(b, x.name.as_ref());
-    let method = match &x.index_method {
-        None => IndexMethod::Btree,
+    let am = match &x.index_method {
+        None => IndexAm::BTREE,
         Some(m) => {
-            let m = b.ident(m);
-            IndexMethod::from_name(&m).ok_or_else(|| {
-                PgError::new(SqlState::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist"))
-            })?
+            let name = b.ident(m);
+            IndexAm::named(b, &name)?
         }
     };
     reject_key_enforced("EXCLUDE", x.characteristics.as_ref())?;
     let (deferrable, initially_deferred) = key_deferrability(x.characteristics.as_ref())?;
-    stored::table_expr_scope(b, &tctx.table_name, &tctx.columns)?;
-    let parts = exclusion_parts(b, x, tctx, method);
+    let row = tctx.table_oid.and_then(|oid| stored::row_type_of(b, oid));
+    stored::table_row_scope(b, &tctx.table_name, &tctx.columns, row)?;
+    let parts = exclusion_parts(b, x, tctx, am);
     b.scopes.pop();
     let (keys, operators, predicate) = parts?;
     let include = ident_list(b, &x.include);
     let mut spec =
-        ConstraintSpec::new(ConstraintSpecKind::Exclusion { method, keys, operators, include, predicate });
+        ConstraintSpec::new(ConstraintSpecKind::Exclusion {
+            method: am.method,
+            user_am: am.user_am,
+            keys,
+            operators,
+            include,
+            predicate,
+        });
     spec.name = name;
     spec.deferrable = deferrable;
     spec.initially_deferred = initially_deferred;
@@ -154,7 +164,7 @@ fn exclusion_parts(
     b: &mut Binder,
     x: &ExcludeConstraint,
     tctx: &ConstraintTableCtx,
-    method: IndexMethod,
+    am: IndexAm,
 ) -> Result<(Vec<IndexKeySpec>, Vec<Oid>, Option<StoredExpr>)> {
     let mut keys = Vec::with_capacity(x.elements.len());
     let mut operators = Vec::with_capacity(x.elements.len());
@@ -168,7 +178,7 @@ fn exclusion_parts(
             return Err(diag::undefined_column(None, &column, None));
         };
         let opclass = match &element.column.operator_class {
-            Some(n) => Some(super::ddl_index::resolve_table_opclass(b, n, ty.oid, method)?),
+            Some(n) => Some(super::ddl_index::resolve_table_opclass(b, n, ty.oid, am)?),
             None => None,
         };
         let op_name = match &element.operator {
@@ -493,19 +503,61 @@ fn check_spec(
     enforced: Option<bool>,
     tctx: &ConstraintTableCtx,
 ) -> Result<ConstraintSpec> {
-    stored::table_expr_scope(b, &tctx.table_name, &tctx.columns)?;
-    let bound = bind_check_body(b, expr, tctx);
-    b.scopes.pop();
-    let (stored_expr, columns) = bound?;
+    let (stored_expr, columns) = bind_check_in(b, expr, tctx)?;
+    let child_checks = match tctx.table_oid {
+        Some(oid) if reads_whole_row(&stored_expr, oid) => bind_check_below(b, expr, oid, tctx),
+        _ => Vec::new(),
+    };
 
     let enforced = enforced.unwrap_or(true);
     let kind = ConstraintSpecKind::Check { expr: stored_expr, columns, no_inherit };
     let mut spec = ConstraintSpec::new(kind);
     spec.name = name;
+    spec.child_checks = child_checks;
     spec.enforced = enforced;
     // PG: NOT ENFORCED constraints are always created NOT VALID.
     spec.not_valid = !enforced;
     Ok(spec)
+}
+
+/// Binds a CHECK expression over the table `tctx` describes.
+fn bind_check_in(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>)> {
+    let row = tctx.table_oid.and_then(|oid| stored::row_type_of(b, oid));
+    stored::table_row_scope(b, &tctx.table_name, &tctx.columns, row)?;
+    let bound = bind_check_body(b, expr, tctx);
+    b.scopes.pop();
+    bound
+}
+
+/// The CHECK as written, bound in every descendant of `table`, as PG `ATAddCheckNNConstraint` parses it again in
+/// each: a column of a child that is named like the parent hides the whole row the parent reads.
+fn bind_check_below(b: &mut Binder, expr: &Expr, table: Oid, tctx: &ConstraintTableCtx) -> Vec<ChildCheck> {
+    let snap = b.ctx.env.snapshot().clone();
+    let mut todo = snap.inheritance_children(table);
+    let mut out: Vec<ChildCheck> = Vec::new();
+    while let Some(oid) = todo.pop() {
+        let Some(rel) = snap.relation(oid) else { continue };
+        if out.iter().any(|(done, _)| *done == oid) {
+            continue;
+        }
+        todo.extend(snap.inheritance_children(oid));
+        let mut columns: Vec<(String, pgarbor_types::TypeId)> = rel.columns.iter().map(|c| (c.name.clone(), c.type_id)).collect();
+        // Columns an earlier action of this statement adds reach the child too.
+        let parent = snap.relation(table);
+        for (name, ty) in &tctx.columns {
+            let added = parent.is_some_and(|p| !p.columns.iter().any(|c| &c.name == name));
+            if added && !columns.iter().any(|(n, _)| n == name) {
+                columns.push((name.clone(), *ty));
+            }
+        }
+        let child = ConstraintTableCtx { table_name: rel.name.clone(), table_oid: Some(oid), columns, schema: None };
+        let bound = bind_check_in(b, expr, &child).map_err(|mut e| {
+            e.position = None;
+            e
+        });
+        out.push((oid, bound));
+    }
+    out
 }
 
 /// Binds the CHECK expression (the caller has pushed the table scope) and returns the stored text and the

@@ -196,7 +196,7 @@ fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> 
     let args = vec![
         cursor,
         BoundExpr::column(0, target_rt, super::scope::TABLEOID_ATTNUM, TypeId::OID),
-        BoundExpr::column(0, target_rt, -1, TypeId::INT8),
+        BoundExpr::column(0, target_rt, super::scope::ROWID_ATTNUM, TypeId::TID),
     ];
     Ok(BoundExpr::new(ExprKind::CurrentOf(args), TypeId::BOOL))
 }
@@ -544,7 +544,7 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
 /// types, because the projection is not rewritten here (a type mismatch is 0A000 until the binder
 /// can coerce the projection of a sub-query in place).
 fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<u32>) -> Result<BoundExpr> {
-    let bq = bind_nested_query(b, q)?;
+    let bq = bind_nested_query(b, q, ExprCtx::update_set())?;
     if bq.output.len() != cols.len() {
         return Err(diag::syntax("number of columns does not match number of values", pos));
     }

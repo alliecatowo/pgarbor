@@ -168,3 +168,19 @@ fn a_superuser_only_setting_stored_for_a_role_does_not_block_its_login() {
     assert_eq!(code(&mut s, "ALTER ROLE low SET log_statement = 'all'"), "42501");
     assert_eq!(code(&mut s, "ALTER ROLE low RESET log_min_duration_statement"), "42501");
 }
+
+/// A setting stored by a role that held SET on the parameter applies at login even after the grant is
+/// gone, for the role alone and for the role in one database. Without the grant it is not stored.
+#[test]
+fn a_setting_stored_under_a_parameter_grant_outlives_the_grant() {
+    let (db, mut admin) = setup();
+    let shown = |db: &Database| text(&mut session(db, "low"), "SELECT current_setting('log_min_messages')");
+    let store = |place: &str, value: &str| format!("ALTER ROLE low {place} SET log_min_messages = '{value}'");
+    assert_eq!(code(&mut session(&db, "low"), &store("IN DATABASE postgres", "error")), "42501");
+    for (place, value) in [("", "fatal"), ("IN DATABASE postgres", "error")] {
+        execute(&mut admin, "GRANT SET ON PARAMETER log_min_messages TO low");
+        execute(&mut session(&db, "low"), &store(place, value));
+        execute(&mut admin, "REVOKE SET ON PARAMETER log_min_messages FROM low");
+        assert_eq!(shown(&db), value, "{place}");
+    }
+}

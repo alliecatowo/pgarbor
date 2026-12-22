@@ -455,7 +455,7 @@ pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMe
             .map(|p| p.proc)
     };
     let Some(proc) = support(opclass) else { return false };
-    PATTERN_COMPARE.contains(&proc) || index_am::default_opclass(env, ty, method).and_then(support) == Some(proc)
+    PATTERN_COMPARE.contains(&proc) || index_am::builtin_default(env, ty, method.am_oid()).and_then(support) == Some(proc)
 }
 
 /// Collations and operator classes of the items of `rel`'s partition key.

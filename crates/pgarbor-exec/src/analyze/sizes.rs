@@ -14,6 +14,7 @@ use pgarbor_types::Datum;
 
 use super::{index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
 use crate::context::ExecContext;
+use crate::heap_space;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
@@ -130,7 +131,8 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
 
 /// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
-    change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))
+    change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
+    built.iter().try_for_each(|b| heap_space::index_built(cx, table, b.index))
 }
 
 /// ALTER TABLE gave `table` new storage, whose rows were not counted, and rebuilt its indexes.
@@ -138,7 +140,8 @@ pub(crate) fn record_rewrite(cx: &mut ExecContext, table: Oid, built: &[BuiltInd
     change(cx, table, |s| {
         forget_table_size(s);
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
-    })
+    })?;
+    heap_space::forget(cx, table, false)
 }
 
 /// REFRESH MATERIALIZED VIEW replaced the storage of `relation`. `built` holds what was counted by
@@ -155,7 +158,7 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid, built: &[Built
             let mut rt = Runtime::default();
             own_rows(&mut Executor::new(&mut rt, cx), &td, Scope::Rebuilt.want(&td))?
         };
-        let mut indexes = index_stats(cx, &td, &own, None, Scope::Rebuilt)?;
+        let mut indexes = index_stats(cx, &td, &own, None, Scope::Rebuilt)?.0;
         as_rebuilt(&td, own.pages, &mut indexes);
         Ok(indexes)
     })?;
@@ -182,6 +185,12 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast).filter(|t| snap.relation_stats(t.table).is_some()) {
+            change(cx, toast.table, |s| {
+                forget_table_size(s);
+                put_index(s, toast.index, 0, -1.0);
+            })?;
+        }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
         if !storage || (snap.relation_stats(table).is_none() && snap.indexes_of(table).is_empty()) {
             continue;
@@ -207,8 +216,12 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         full: true,
         skip_locked: false,
         only_database_stats: false,
+        process_main: true,
+        process_toast: true,
+        truncate: None,
+        index_cleanup: None,
         verbose: None,
         targets: Vec::new(),
     };
-    vacuum_relation(cx, &full, &VacuumWork { relation: table, columns: Vec::new(), inherited: false })
+    vacuum_relation(cx, &full, &VacuumWork { relation: table, columns: Vec::new(), inherited: false, toast: None })
 }

@@ -39,7 +39,7 @@ impl<'a> CatalogTxn<'a> {
     fn policy_table(&mut self, table: Oid) -> Result<crate::model::Relation> {
         let snap = self.snapshot()?;
         let rel = snap.relation(table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
-        if table < FIRST_NORMAL_OID {
+        if self.is_system_class(table) {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
                 format!("permission denied: \"{}\" is a system catalog", rel.name),

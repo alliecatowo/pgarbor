@@ -1,0 +1,314 @@
+//! btree indexes with a key in the order of a user comparison function
+//! (`pgarbor_catalog::index_am::KeyRule::Compared`).
+//!
+//! ## Layout (ON-DISK FORMAT)
+//! ```text
+//! entry key   := [index oid u32 BE] [rowid u64 BE]
+//! entry value := [rowid u64 BE] [tuple::encode_row(key values)]
+//! ```
+//! Byte order cannot stand for the order of an arbitrary function, so the entries are kept in row
+//! order and carry their keys. A search compares every entry with its bounds and puts the entries it
+//! keeps in index order, all with support function 1 of each key's operator class (keys with a builtin
+//! class use the key encoding). The heap is read only for the rows found. A search therefore calls the
+//! function once per entry, where PostgreSQL's tree calls it a logarithmic number of times.
+//!
+//! ## Uniqueness
+//! Keys are equal when the function returns 0. Two such keys can have different bytes, so a key lock on
+//! the bytes cannot keep two writers apart: writers of a unique index are serialized by a lock on the
+//! index prefix, held to the end of the transaction, and the latest committed entries are compared
+//! (the same protocol as `exclusion`).
+use std::cmp::Ordering;
+use std::ops::Bound;
+
+use pgarbor_catalog::index_am::KeyRule;
+use pgarbor_common::kv::prefix_upper_bound;
+use pgarbor_common::{PgError, Result};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::keycodec::{self, KeyColumn};
+use pgarbor_types::{tuple, Datum, TypeId};
+
+use super::{keys_of, query_scan};
+use crate::error;
+use crate::eval_call::call_operator;
+use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};
+use crate::rowstore::{HeapCursor, SCAN_BATCH};
+use crate::runtime::Executor;
+use pgarbor_types::compare::try_sort_by;
+use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::txn::LatestRead;
+
+/// One index entry.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub rowid: u64,
+    pub keys: Vec<Datum>,
+}
+
+/// Bounds of a search, in the terms of an index scan: the values the leading columns may equal (NULL
+/// for `IS NULL`), then a range `(value, inclusive)` on the next column.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Bounds<'a> {
+    pub eq: &'a [Vec<Datum>],
+    pub lower: Option<&'a (Datum, bool)>,
+    pub upper: Option<&'a (Datum, bool)>,
+}
+
+fn entry_key(idx: &IndexDesc, rowid: u64) -> Vec<u8> {
+    [&index_prefix(idx.oid)[..], &rowid.to_be_bytes()].concat()
+}
+
+fn decode(value: &[u8]) -> Result<Entry> {
+    let (rowid, keys) = value
+        .split_at_checked(8)
+        .ok_or_else(|| PgError::corruption(format!("invalid index entry value of length {}", value.len())))?;
+    Ok(Entry { rowid: rowid_of_entry_value(rowid)?, keys: tuple::decode_row(keys)? })
+}
+
+fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
+    index_key::check_row_size(ex, idx, keys, row)?;
+    let value = [&entry_value(rowid)[..], &tuple::encode_row(keys)?].concat();
+    let key = entry_key(idx, rowid);
+    if fresh {
+        ex.txn().put_fresh(&key, &value)
+    } else {
+        ex.txn().put(&key, &value)
+    }
+}
+
+pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    match keys_of(ex, idx, row)? {
+        Some(keys) => store(ex, idx, rowid, row, &keys, true),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum]) -> Result<()> {
+    if index_key::row_in_index(ex, idx, old_row)? {
+        ex.txn().delete_without_existence_read(&entry_key(idx, rowid))?;
+    }
+    Ok(())
+}
+
+pub(super) fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
+    match keys_of(ex, idx, new_row)? {
+        Some(keys) => store(ex, idx, rowid, new_row, &keys, false),
+        None => delete(ex, idx, rowid, old_row),
+    }
+}
+
+/// Whether both images of a row have the same entry.
+pub(crate) fn unchanged(ex: &mut Executor, idx: &IndexDesc, old_row: &[Datum], new_row: &[Datum]) -> Result<bool> {
+    let (old, new) = (keys_of(ex, idx, old_row)?, keys_of(ex, idx, new_row)?);
+    let encoded = |keys: Option<Vec<Datum>>| keys.map(|k| tuple::encode_row(&k)).transpose();
+    Ok(encoded(old)? == encoded(new)?)
+}
+
+/// Fill the index from the rows of the table; 23505 when a unique index would hold equal keys.
+pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    let mut entries = Vec::new();
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if let Some(keys) = keys_of(ex, idx, &row)? {
+            store(ex, idx, rowid, &row, &keys, false)?;
+            entries.push(Entry { rowid, keys });
+        }
+    }
+    let count = entries.len() as u64;
+    // Sorting also calls the comparison function for a plain index, so that its errors are reported
+    // by the statement that builds the index.
+    sort(ex, idx, &mut entries)?;
+    if idx.unique {
+        for pair in entries.windows(2) {
+            let [a, b] = pair else { continue };
+            if can_conflict(idx, &a.keys) && equal(ex, idx, &a.keys, &b.keys)? {
+                let desc = crate::index_maint::key_desc(ex, idx, &b.keys)?;
+                return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
+            }
+        }
+    }
+    Ok(count)
+}
+
+// ------------------------------------------------------------------------------------ comparison
+
+/// Order of two non-NULL values of key column `column` in the operator class, before DESC.
+fn compare_values(ex: &mut Executor, idx: &IndexDesc, column: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
+    let KeyColumn { ty, collation, .. } = idx.key_cols.get(column).copied().ok_or_else(|| {
+        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+    })?;
+    let Some(function) = idx.support.get(column).and_then(Option::as_ref) else {
+        let env: &dyn TypeEnv = &ex.cx.se.env;
+        let encoded = |v: &Datum| {
+            let mut out = Vec::new();
+            keycodec::encode_value(env, &KeyColumn::asc(ty).collated(collation), v, &mut out).map(|()| out)
+        };
+        return Ok(encoded(a)?.cmp(&encoded(b)?));
+    };
+    match call_operator(ex, function, &[a.clone(), b.clone()], &[ty, ty], TypeId::INT4)? {
+        Datum::Int4(n) => Ok(n.cmp(&0)),
+        Datum::Null => Err(PgError::internal(format!("function {} returned NULL", function.proc))),
+        _ => Err(PgError::internal(format!("comparison function {} did not return an integer", function.proc))),
+    }
+}
+
+/// Order of two values of key column `column` in the index: DESC and the place of NULLs applied.
+fn compare_column(ex: &mut Executor, idx: &IndexDesc, column: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
+    let (desc, nulls_first) = idx.key_cols.get(column).map_or((false, false), |k| (k.desc, k.nulls_first));
+    let null_side = if nulls_first { Ordering::Less } else { Ordering::Greater };
+    Ok(match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => null_side,
+        (false, true) => null_side.reverse(),
+        (false, false) => {
+            let order = compare_values(ex, idx, column, a, b)?;
+            if desc { order.reverse() } else { order }
+        }
+    })
+}
+
+fn compare_keys(ex: &mut Executor, idx: &IndexDesc, a: &[Datum], b: &[Datum]) -> Result<Ordering> {
+    for (column, (x, y)) in a.iter().zip(b).enumerate() {
+        let order = compare_column(ex, idx, column, x, y)?;
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+fn equal(ex: &mut Executor, idx: &IndexDesc, a: &[Datum], b: &[Datum]) -> Result<bool> {
+    Ok(compare_keys(ex, idx, a, b)? == Ordering::Equal)
+}
+
+/// Index order; equal keys keep the order of their rows.
+fn sort(ex: &mut Executor, idx: &IndexDesc, entries: &mut Vec<Entry>) -> Result<()> {
+    try_sort_by(entries, |a, b| compare_keys(ex, idx, &a.keys, &b.keys))
+}
+
+// ---------------------------------------------------------------------------------------- search
+
+/// Whether `keys` lies within the bounds.
+fn within(ex: &mut Executor, idx: &IndexDesc, keys: &[Datum], bounds: &Bounds<'_>) -> Result<bool> {
+    for (column, values) in bounds.eq.iter().enumerate() {
+        let Some(key) = keys.get(column) else { return Ok(false) };
+        let mut found = false;
+        for v in values {
+            if compare_column(ex, idx, column, key, v)? == Ordering::Equal {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    let column = bounds.eq.len();
+    for (bound, side) in [(bounds.lower, Ordering::Greater), (bounds.upper, Ordering::Less)] {
+        let Some((value, inclusive)) = bound else { continue };
+        let Some(key) = keys.get(column).filter(|k| !k.is_null()) else { return Ok(false) };
+        let order = compare_values(ex, idx, column, key, value)?;
+        if order != side && !(*inclusive && order == Ordering::Equal) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The entries within `bounds` that the running query sees, in index order.
+pub(crate) fn search(ex: &mut Executor, idx: &IndexDesc, bounds: &Bounds<'_>) -> Result<Vec<Entry>> {
+    let prefix = index_prefix(idx.oid);
+    let upper = prefix_upper_bound(&prefix);
+    let mut last: Option<Vec<u8>> = None;
+    let mut found = Vec::new();
+    let mut ticks = 0u32;
+    loop {
+        let lower = last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded);
+        let batch = query_scan(ex, lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), SCAN_BATCH)?;
+        for (_, value) in &batch {
+            ex.tick(&mut ticks)?;
+            let entry = decode(value)?;
+            if within(ex, idx, &entry.keys, bounds)? {
+                found.push(entry);
+            }
+        }
+        if batch.len() < SCAN_BATCH {
+            break;
+        }
+        last = batch.into_iter().last().map(|(k, _)| k);
+    }
+    sort(ex, idx, &mut found)?;
+    Ok(found)
+}
+
+// ------------------------------------------------------------------------------------ uniqueness
+
+/// Whether another row may not have an equal key: NULLs are distinct unless NULLS NOT DISTINCT.
+fn can_conflict(idx: &IndexDesc, keys: &[Datum]) -> bool {
+    idx.nulls_not_distinct || !keys.iter().any(Datum::is_null)
+}
+
+/// Take the lock [`find_equal`] needs for `row`, unless that means waiting: then its key.
+pub(crate) fn lock_busy(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option<Vec<u8>>> {
+    if !keys_of(ex, idx, row)?.is_some_and(|k| can_conflict(idx, &k)) {
+        return Ok(None);
+    }
+    let prefix = index_prefix(idx.oid);
+    let read = ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::NoWait)?;
+    Ok(matches!(read, LatestRead::NotAvailable).then(|| prefix.to_vec()))
+}
+
+/// Lock the unique index and look for the entry of a row other than `own` with the key of `row`.
+/// Returns it with the key values of `row`.
+pub(crate) fn find_equal(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    row: &[Datum],
+) -> Result<Option<(Entry, Vec<Datum>)>> {
+    let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(None) };
+    let prefix = index_prefix(idx.oid);
+    ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
+    let upper = prefix_upper_bound(&prefix);
+    let mut last: Option<Vec<u8>> = None;
+    let mut ticks = 0u32;
+    loop {
+        let batch = ex.txn().latest_scan_vec(
+            last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded),
+            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            SCAN_BATCH,
+        )?;
+        for (_, value) in &batch {
+            ex.tick(&mut ticks)?;
+            let entry = decode(value)?;
+            if Some(entry.rowid) != own && equal(ex, idx, &entry.keys, &keys)? {
+                return Ok(Some((entry, keys)));
+            }
+        }
+        if batch.len() < SCAN_BATCH {
+            return Ok(None);
+        }
+        last = batch.into_iter().last().map(|(k, _)| k);
+    }
+}
+
+/// 23505 if the stored row `rowid` has the key of another row.
+pub(crate) fn check_unique(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    match find_equal(ex, idx, Some(rowid), row)? {
+        Some((_, keys)) => {
+            let desc = crate::index_maint::key_desc(ex, idx, &keys)?;
+            Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
+        }
+        None => Ok(()),
+    }
+}
+
+impl IndexDesc {
+    /// Whether the index data is that of this module instead of the ordered keys of `index_key`.
+    pub fn is_compared(&self) -> bool {
+        self.rules.contains(&KeyRule::Compared)
+    }
+}

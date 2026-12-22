@@ -75,12 +75,200 @@ fn rows_fill_pages() {
     assert_eq!(got[3], got[1] + got[2]);
 }
 
+const PAGE: i64 = 8192;
+
+fn pages(s: &mut Session) -> (i64, i64) {
+    let got = sizes(s, "sized");
+    (got[0] / PAGE, got[2] / PAGE)
+}
+
+fn fill(s: &mut Session, from: i32, to: i32) {
+    execute(s, &format!("INSERT INTO sized SELECT g, repeat('x', 100) FROM generate_series({from}, {to}) g"));
+}
+
+fn relpages(s: &mut Session) -> i32 {
+    let out = rows(s, "SELECT relpages FROM pg_class WHERE relname = 'sized'");
+    match out.first().and_then(|r| r.first()) {
+        Some(Datum::Int4(n)) => *n,
+        other => panic!("no relpages: {other:?}"),
+    }
+}
+
+#[test]
+fn deleted_rows_keep_their_pages_until_vacuum_truncates() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    fill(&mut s, 1, 1000);
+    execute(&mut s, "DELETE FROM sized WHERE id > 500");
+    assert_eq!(pages(&mut s), (18, 5));
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s), (9, 5), "the index keeps its pages");
+    assert_eq!(relpages(&mut s), 9);
+    fill(&mut s, 501, 600);
+    assert_eq!(pages(&mut s).0, 11);
+}
+
+#[test]
+fn vacuum_frees_space_for_later_rows() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    fill(&mut s, 1, 1000);
+    execute(&mut s, "DELETE FROM sized WHERE id <= 500");
+    // Twice: the second one finds the last page in use as well.
+    for _ in 0..2 {
+        execute(&mut s, "VACUUM sized");
+        assert_eq!(pages(&mut s).0, 18);
+        assert_eq!(relpages(&mut s), 18);
+    }
+    fill(&mut s, 1, 400);
+    assert_eq!(pages(&mut s).0, 18);
+    fill(&mut s, 1001, 1300);
+    assert_eq!(pages(&mut s).0, 21);
+    execute(&mut s, "DELETE FROM sized WHERE id > 1000");
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s).0, 18);
+    execute(&mut s, "VACUUM FULL sized");
+    assert_eq!(pages(&mut s), (16, 5));
+}
+
+#[test]
+fn updated_rows_leave_dead_versions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    fill(&mut s, 1, 1000);
+    execute(&mut s, "UPDATE sized SET t = repeat('y', 100)");
+    assert_eq!(pages(&mut s), (35, 8));
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s), (35, 8));
+    execute(&mut s, "UPDATE sized SET t = repeat('z', 100)");
+    assert_eq!(pages(&mut s), (35, 8));
+    execute(&mut s, "DELETE FROM sized");
+    assert_eq!(pages(&mut s), (35, 8));
+    execute(&mut s, "VACUUM (INDEX_CLEANUP off) sized");
+    assert_eq!(pages(&mut s), (35, 8), "dead line pointers stay on the pages");
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s), (0, 8));
+    execute(&mut s, "REINDEX TABLE sized");
+    assert_eq!(pages(&mut s), (0, 1));
+}
+
+#[test]
+fn updating_one_row_again_and_again_reuses_its_page() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, n int4)");
+    execute(&mut s, "INSERT INTO sized VALUES (1, 0)");
+    for _ in 0..500 {
+        execute(&mut s, "UPDATE sized SET n = n + 1");
+    }
+    assert_eq!(pages(&mut s).0, 1);
+}
+
+#[test]
+fn truncation_follows_option_and_setting() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text) WITH (vacuum_truncate = false)");
+    fill(&mut s, 1, 1000);
+    execute(&mut s, "DELETE FROM sized WHERE id > 10");
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s).0, 18);
+    execute(&mut s, "VACUUM (TRUNCATE) sized");
+    assert_eq!(pages(&mut s).0, 1);
+    execute(&mut s, "ALTER TABLE sized RESET (vacuum_truncate)");
+    fill(&mut s, 11, 1000);
+    execute(&mut s, "DELETE FROM sized WHERE id > 10");
+    execute(&mut s, "SET vacuum_truncate = off");
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s).0, 18);
+    execute(&mut s, "TRUNCATE sized");
+    assert_eq!(pages(&mut s), (0, 1));
+}
+
+#[test]
+fn a_rolled_back_delete_leaves_nothing_dead() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
+    fill(&mut s, 1, 100);
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "DELETE FROM sized");
+    execute(&mut s, "ROLLBACK");
+    execute(&mut s, "VACUUM sized");
+    assert_eq!(pages(&mut s).0, 2);
+}
+
+#[test]
+fn toast_pages_follow_vacuum() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // A value that compresses would stay in its row.
+    execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text STORAGE EXTERNAL)");
+    let toast = |s: &mut Session| {
+        let got = sizes(s, "sized");
+        (got[1] - got[0]) / PAGE
+    };
+    execute(&mut s, "INSERT INTO sized SELECT g, repeat('x', 5000) FROM generate_series(1, 100) g");
+    let full = toast(&mut s);
+    execute(&mut s, "DELETE FROM sized WHERE id > 50");
+    assert_eq!(toast(&mut s), full);
+    execute(&mut s, "VACUUM (PROCESS_TOAST off) sized");
+    assert_eq!(toast(&mut s), full);
+    execute(&mut s, "VACUUM sized");
+    assert!(toast(&mut s) < full);
+}
+
+fn text(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql).into_iter().map(|r| match &r[0] {
+        Datum::Text(t) => t.to_string(),
+        other => panic!("{sql}: {other:?}"),
+    }).collect()
+}
+
+/// The storage of each column decides which values leave the row. Page counts from PostgreSQL 18.6.
+#[test]
+fn toast_pages_follow_the_storage_of_each_column() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let hashes = |n: u32| format!("(SELECT string_agg(md5(g::text || h), '') FROM generate_series(1, {n}) h)");
+    for (columns, values, want) in [
+        ("a text", "repeat('x', 5000)".to_string(), [1, 0]),
+        ("a text STORAGE EXTERNAL", "repeat('x', 3000)".to_string(), [1, 20]),
+        ("a text STORAGE EXTERNAL, b text STORAGE MAIN", format!("repeat('x', 3000), {}", hashes(40)), [7, 20]),
+        ("a text STORAGE MAIN", hashes(100), [20, 0]),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE stored (id int4, {columns})"));
+        execute(&mut s, &format!("INSERT INTO stored SELECT g, {values} FROM generate_series(1, 40) g"));
+        let sql = "SELECT pg_relation_size(oid) || ' ' || pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'stored'";
+        assert_eq!(text(&mut s, sql), [format!("{} {}", want[0] * PAGE, want[1] * PAGE)], "{columns}");
+        execute(&mut s, "DROP TABLE stored");
+    }
+}
+
+/// A table has a TOAST table once a column can be stored out of line, and keeps it.
+#[test]
+fn a_plain_column_needs_no_toast_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let toast = "SELECT (reltoastrelid <> 0)::text FROM pg_class WHERE relname = 'p'";
+    execute(&mut s, "CREATE TABLE p (id int4, t text STORAGE PLAIN)");
+    assert_eq!(text(&mut s, toast), ["false"]);
+    for storage in ["EXTENDED", "PLAIN"] {
+        execute(&mut s, &format!("ALTER TABLE p ALTER t SET STORAGE {storage}"));
+        assert_eq!(text(&mut s, toast), ["true"], "after {storage}");
+    }
+}
+
 #[test]
 fn column_storage_decides_what_is_compressed_or_moved_out() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    // PostgreSQL's heap sizes; its table sizes add the free space and visibility maps, not counted here.
-    for (storage, heap, table) in [("plain", 81920, 81920), ("main", 8192, 16384), ("external", 8192, 106_496)] {
+    // PostgreSQL's heap sizes; its table sizes also hold the free space and visibility maps, not counted here.
+    // plain_t keeps the TOAST table (an empty index page) it was created with.
+    for (storage, heap, table) in [("plain", 81920, 90112), ("main", 8192, 16384), ("external", 8192, 106_496)] {
         execute(&mut s, &format!("CREATE TABLE {storage}_t(a text)"));
         execute(&mut s, &format!("ALTER TABLE {storage}_t ALTER a SET STORAGE {storage}"));
         execute(&mut s, &format!("INSERT INTO {storage}_t SELECT repeat('x', 3000) FROM generate_series(1, 20)"));
@@ -113,4 +301,48 @@ fn a_table_without_indexes_has_no_index_size() {
     execute(&mut s, "CREATE INDEX ON plain(a)");
     let got = rows(&mut s, "SELECT pg_indexes_size('plain') > 0");
     assert_eq!(got, vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let fill = "SELECT g, repeat('x', 19960) FROM generate_series(1, 20) g";
+    for (table, options, vacuum, want) in [
+        ("kept", "", "VACUUM (INDEX_CLEANUP off) kept", 409600),
+        ("own", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM own", 409600),
+        ("owner", "WITH (vacuum_index_cleanup = off)", "VACUUM owner", 0),
+        ("forced", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM (INDEX_CLEANUP on) forced", 0),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, v text) {options}"));
+        execute(&mut s, &format!("ALTER TABLE {table} ALTER v SET STORAGE EXTERNAL"));
+        execute(&mut s, &format!("INSERT INTO {table} {fill}"));
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        let toast = format!("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = '{table}'");
+        for _ in 0..2 {
+            execute(&mut s, vacuum);
+            assert_eq!(rows(&mut s, &toast), [[Datum::Int8(want)]], "{vacuum}");
+        }
+    }
+    // The space of the dead chunks is used again, and a cleanup of the index frees the pages.
+    execute(&mut s, &format!("INSERT INTO kept {fill}"));
+    let toast = "SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'kept'";
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(409600)]]);
+    execute(&mut s, "DELETE FROM kept");
+    execute(&mut s, "VACUUM kept");
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(0)]]);
+}
+
+#[test]
+fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s (id int PRIMARY KEY, v text)");
+    execute(&mut s, "INSERT INTO s SELECT g, repeat('x', 1900) FROM generate_series(1, 8) g");
+    execute(&mut s, "UPDATE s SET v = repeat('y', 1900) WHERE id = 1");
+    let pages = "SELECT relpages || ' ' || relallvisible FROM pg_class WHERE relname = 's'";
+    for (cleanup, want) in [("off", "3 2"), ("off", "3 2"), ("on", "3 3")] {
+        execute(&mut s, &format!("VACUUM (INDEX_CLEANUP {cleanup}) s"));
+        assert_eq!(text(&mut s, pages), [want], "INDEX_CLEANUP {cleanup}");
+    }
 }

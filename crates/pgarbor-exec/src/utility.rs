@@ -26,15 +26,17 @@ use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
-use pgarbor_types::physical::{tuple_size, HeapLayout};
+use pgarbor_types::physical::{stored_row, HeapLayout};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::index_method::compared;
 use crate::index_key;
 use crate::txn::kv_scan_vec;
 use crate::context::ExecContext;
+use crate::heap_space::stored_columns;
 use crate::ddl_driver::run_ddl;
 use crate::error;
 use crate::index_maint;
@@ -322,8 +324,9 @@ pub fn exec_maintenance(
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false),
-        MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
+        MaintenanceKind::Reindex => reindex(cx, targets, false, false),
+        MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
+        MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
     }
 }
@@ -388,8 +391,9 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
 }
 
 /// PG `copy_table_data`: store the rows of `table` in the order of its clustered index. The row ids of
-/// the table are kept and handed out again in index order, then the indexes are rebuilt. A GiST index
-/// has no order of its own here, so its table keeps the order it has.
+/// the table are kept and handed out again in index order, their slots (`ctid`) are numbered from 1, then
+/// the indexes are rebuilt. A GiST index has no order of its own here, so its table keeps the order it
+/// has.
 fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     let Some(index) = snap.indexes_of(table).iter().find(|i| i.clustered).map(|i| i.oid) else {
@@ -433,28 +437,33 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
 /// Move the rows of `td` into the key order of its btree index `index`. Returns the number of rows and
 /// the pages they filled before.
 fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
+    let columns = stored_columns(td);
     let mut layout = HeapLayout::new(100);
-    let mut rows: BTreeMap<u64, Vec<Datum>> = BTreeMap::new();
+    let mut rows: BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)> = BTreeMap::new();
     let mut cursor = rowstore::HeapCursor::new(td.oid);
     let mut ticks = 0u32;
-    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+    while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(tuple_size(&ex.se().env, &types, &row)?);
-        rows.insert(rowid, row);
+        layout.place(stored_row(&ex.se().env, &columns, &row)?.0);
+        rows.insert(rowid, (version, row));
     }
     let found = (rows.len(), layout.pages());
-    let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Btree) else {
-        return Ok(found);
+    let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
+    let interval = match btree {
+        Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
+        None => None,
     };
-    let Some(interval) = index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?
-    else {
+    let (Some(idx), Some(interval)) = (btree, interval) else {
+        rowstore::renumber_rows(ex, td.oid)?;
         return Ok(found);
     };
     let slots: Vec<u64> = rows.keys().copied().collect();
     let mut order = Vec::with_capacity(slots.len());
     let mut after: Option<Vec<u8>> = None;
-    loop {
+    if idx.is_compared() {
+        order.extend(compared::search(ex, idx, &compared::Bounds::default())?.iter().map(|e| e.rowid));
+    }
+    while !idx.is_compared() {
         ex.check_interrupts()?;
         let lower = match &after {
             Some(key) => Bound::Excluded(key.as_slice()),
@@ -477,17 +486,16 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         // An entry without a row is stale.
         let Some(row) = rows.get(&from) else { continue };
         let Some(&to) = taken.next() else { break };
-        if from != to {
-            writes.push((to, row));
-            moved = true;
-        }
+        moved |= from != to;
+        writes.push((to, row));
     }
     if taken.next().is_some() {
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
-    for (to, row) in writes {
+    ex.txn().new_storage(td.oid);
+    for (to, (version, row)) in writes {
         ex.tick(&mut ticks)?;
-        rowstore::write_row(ex, td, to, row)?;
+        rowstore::move_row(ex, td, to, *version, row)?;
     }
     if moved {
         for idx in &td.indexes {
@@ -711,9 +719,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
         }
         return Ok(items);
     }
+    // Long values are stored with their row: a TOAST index has nothing to rebuild.
+    let toast = |table: Oid| snap.relation(table).is_some_and(|r| r.kind == RelKind::Toast);
     for &oid in targets {
         match snap.class(oid) {
             None => return Err(error::relation_vanished(oid)),
+            Some(ClassRef::Relation(table)) if toast(table) => {}
+            Some(ClassRef::Index(index)) if snap.index(index).is_some_and(|i| toast(i.table)) => {}
             Some(ClassRef::Relation(rel_oid)) => {
                 let rel = snap.relation(rel_oid).ok_or_else(|| error::relation_vanished(rel_oid))?;
                 if rel.kind == RelKind::PartitionedTable {
@@ -765,81 +777,163 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 }
 
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
-/// delete its entry data and rebuild it from the heap.
-fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<ExecResult> {
+/// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
+fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
-    let mut rt = Runtime::default();
-    let mut ex = Executor::new(&mut rt, cx);
+    // The one table REINDEX TABLE names; it says when there was nothing to do.
+    let named_table = targets.first().copied().filter(|_| !multiple);
     for item in &items {
-        ex.check_interrupts()?;
-        if !ex.txn().lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
-            return Err(error::relation_lock_not_available(&item.name));
+        cx.txn.check_interrupts()?;
+        let temporary =
+            cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
+        if concurrently && !temporary {
+            if !reindex_concurrently(cx, item, targets)? && named_table == Some(item.table) {
+                nothing_to_reindex(cx, item, "that can be reindexed concurrently")?;
+            }
+            continue;
         }
+        lock_for_reindex(cx, item)?;
         // The new sizes are recorded in the catalog: take its lock before the first write.
-        ex.txn().lock_ddl()?;
+        cx.txn.lock_ddl()?;
         // An index left invalid (failed CREATE INDEX CONCURRENTLY) becomes valid by rebuilding.
-        let mut indexes = item.indexes.clone();
-        let mut revive = Vec::new();
-        indexes.retain(|&index_oid| {
-            let Some(index) = ex.cx.se.env.snapshot().index(index_oid).filter(|i| !i.valid) else { return true };
-            if concurrently && !targets.contains(&index_oid) {
-                let message = format!(
-                    "cannot reindex invalid index \"{}\" concurrently, skipping",
-                    ex.cx.se.env.snapshot().relation(item.table).map_or_else(
-                        || index.name.clone(),
-                        |t| format!(
-                            "{}.{}",
-                            ex.cx.se.env.snapshot().namespace(t.namespace).map(|n| n.name.as_str()).unwrap_or_default(),
-                            index.name
-                        )
-                    )
-                );
-                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
-                return false;
-            }
-            revive.push(index_oid);
-            true
-        });
-        for index_oid in revive {
-            crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.set_index_valid(index_oid, true))?;
+        let invalid = |index: &Oid| cx.se.env.snapshot().index(*index).is_some_and(|i| !i.valid);
+        for index in item.indexes.iter().copied().filter(invalid).collect::<Vec<_>>() {
+            crate::ddl_driver::run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
         }
-        for &index_oid in &indexes {
-            let env = &ex.cx.se.env;
-            let icu = |c| env.collation_info(c).is_some_and(|c| c.provider == b'i');
-            let keys = env.snapshot().index(index_oid).map_or(&[][..], |i| &i.keys);
-            if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && icu(k.collation)) {
-                crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index_oid))?;
-            }
+        let built = build_indexes(cx, item.table, &item.indexes)?;
+        sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
+        if built.is_empty() && named_table == Some(item.table) {
+            nothing_to_reindex(cx, item, "to reindex")?;
         }
-        let td = tabledesc::build_table_desc(ex.se(), item.table)?;
-        let mut built = Vec::with_capacity(item.indexes.len());
-        // PG rebuilds a temporary relation's indexes the ordinary way even under CONCURRENTLY.
-        let snap = ex.se().env.snapshot();
-        let rel = snap.relation(item.table).ok_or_else(|| error::relation_vanished(item.table))?;
-        let concurrently = concurrently && rel.persistence != Persistence::Temp;
-        for &index_oid in &indexes {
-            let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
-            if concurrently && !idx.exclusion.is_empty() {
-                if targets.contains(&index_oid) {
-                    return Err(PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        "concurrent index creation for exclusion constraints is not supported",
-                    ));
-                }
-                let message = format!(
-                    "cannot reindex exclusion constraint index \"{}.{}\" concurrently, skipping",
-                    td.schema, idx.name
-                );
-                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
-                continue;
-            }
-            rowstore::delete_relation_data(&mut ex, index_oid)?;
-            built.push(index_maint::build_index(&mut ex, &td, idx)?);
-        }
-        sizes::record_builds(ex.cx, item.table, &built, Origin::Rebuilt)?;
     }
     Ok(ExecResult::command("REINDEX"))
+}
+
+/// The NOTICE of PG `ReindexTable`. A TOAST table has an index, so a table with one is never without.
+fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> Result<()> {
+    let td = tabledesc::build_table_desc(&cx.se, item.table)?;
+    if !crate::relsize::has_toast_table(&cx.se, &td)? {
+        cx.notice(PgError::notice(format!("table \"{}\" has no indexes {what}", item.name)));
+    }
+    Ok(())
+}
+
+fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
+    if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
+        return Err(error::relation_lock_not_available(&item.name));
+    }
+    Ok(())
+}
+
+/// Fill `indexes` of `table` from its rows, in place of what they hold.
+fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Vec<sizes::BuiltIndex>> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    for &index in indexes {
+        let env = &ex.cx.se.env;
+        let icu = |c| env.collation_info(c).is_some_and(|c| c.provider == b'i');
+        let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
+        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && icu(k.collation)) {
+            crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
+        }
+    }
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    let mut built = Vec::with_capacity(indexes.len());
+    for &index in indexes {
+        let idx = td.index(index).ok_or_else(|| error::relation_vanished(index))?;
+        rowstore::delete_relation_data(&mut ex, index)?;
+        built.push(index_maint::build_index(&mut ex, &td, idx)?);
+    }
+    Ok(built)
+}
+
+/// The indexes of `item` REINDEX CONCURRENTLY can rebuild; the others are skipped with a warning, unless
+/// the command names them.
+fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<Vec<Oid>> {
+    let snap = cx.se.env.snapshot().clone();
+    let mut kept = Vec::with_capacity(item.indexes.len());
+    for &oid in &item.indexes {
+        let index = snap.index(oid).ok_or_else(|| error::relation_vanished(oid))?;
+        let named = targets.contains(&oid);
+        let schema = snap.namespace(index.namespace).map(|n| n.name.as_str()).unwrap_or_default();
+        let warning = if !index.valid && !named {
+            PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("skipping reindex of invalid index \"{schema}.{}\"", index.name),
+            )
+            .with_hint("Use DROP INDEX or REINDEX INDEX.")
+        } else if index.exclusion && named {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "concurrent index creation for exclusion constraints is not supported",
+            ));
+        } else if index.exclusion {
+            PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("cannot reindex exclusion constraint index \"{schema}.{}\" concurrently, skipping", index.name),
+            )
+        } else {
+            kept.push(oid);
+            continue;
+        };
+        cx.notice(warning.with_severity(Severity::Warning));
+    }
+    Ok(kept)
+}
+
+/// REINDEX CONCURRENTLY of one table (PG `ReindexRelationConcurrently`): commit an invalid copy of each
+/// index, build the copies, then let them take the place of the originals. A failed build leaves the
+/// originals as they were, and the invalid copies. Returns whether there was an index to rebuild.
+fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid]) -> Result<bool> {
+    let indexes = concurrent_indexes(cx, item, targets)?;
+    if indexes.is_empty() {
+        return Ok(false);
+    }
+    // ShareUpdateExclusive keeps out DROP, ALTER and a second rebuild. The session holds it too, on the
+    // table and every index, so that nothing can take one away between the commit and the rebuild.
+    crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
+    lock_for_reindex(cx, item)?;
+    let mut held = Vec::with_capacity(1 + 2 * indexes.len());
+    let rebuilt = rebuild_concurrently(cx, item, &indexes, &mut held);
+    let released = held
+        .into_iter()
+        .try_for_each(|oid| cx.txn.unlock_relation_session(oid, CoreLockMode::ShareUpdateExclusive));
+    rebuilt.and(released).map(|()| true)
+}
+
+/// The two transactions of `reindex_concurrently`. `held` collects the session locks taken.
+fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid], held: &mut Vec<Oid>) -> Result<()> {
+    let mut hold = |cx: &mut ExecContext, oid: Oid| -> Result<()> {
+        cx.txn.lock_relation_session(oid, CoreLockMode::ShareUpdateExclusive)?;
+        held.push(oid);
+        Ok(())
+    };
+    for &oid in [item.table].iter().chain(indexes) {
+        hold(cx, oid)?;
+    }
+    let (copies, _) = crate::ddl_driver::run_ddl(cx, |ddl| indexes.iter().map(|i| ddl.copy_index(*i)).collect::<Result<Vec<Oid>>>())?;
+    for &copy in &copies {
+        hold(cx, copy)?;
+    }
+    procedure_txn_control(cx, true, false)?;
+
+    lock_for_reindex(cx, item)?;
+    cx.txn.ensure_rewrite_snapshot()?;
+    crate::ddl_driver::run_ddl(cx, |ddl| copies.iter().try_for_each(|c| ddl.set_index_valid(*c, true)))?;
+    let built = build_indexes(cx, item.table, &copies)?;
+    crate::ddl_driver::run_ddl(cx, |ddl| {
+        indexes.iter().zip(&copies).try_for_each(|(index, copy)| ddl.replace_index(*index, *copy))
+    })?;
+    {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut *cx);
+        for index in indexes {
+            rowstore::delete_relation_data(&mut ex, *index)?;
+        }
+    }
+    sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
+    Ok(())
 }
 
 #[cfg(test)]

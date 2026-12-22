@@ -61,7 +61,11 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
 
     // Reserve a consecutive id block for the materialized CTEs of this list.
     let base = next_cte_id(st)?;
-    st.cte_scopes.push(std::sync::Arc::new(CteScope { ctes: ctes.to_vec(), base }));
+    st.cte_scopes.push(std::sync::Arc::new(CteScope {
+        ctes: ctes.to_vec(),
+        base,
+        parent_level: st.level_stack.last().copied(),
+    }));
     for (cte, dec) in ctes.iter().zip(decs.iter()) {
         if *dec == Decision::Materialize {
             let id = next_cte_id(st)?;
@@ -126,8 +130,11 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
         Decision::Inline => {
             let body = inline_body.ok_or_else(|| PgError::internal("inline CTE without a query body"))?;
             // The body belongs to the defining level: hide the scopes of the levels in between.
+            let around: Vec<u32> = st.cte_scopes[depth].parent_level.into_iter().collect();
             let saved = st.cte_scopes.split_off(depth + 1);
+            let saved_levels = std::mem::replace(&mut st.level_stack, around);
             let planned = build::build_query(st, &body);
+            st.level_stack = saved_levels;
             st.cte_scopes.extend(saved);
             Ok((ScanSource::Subquery(planned?), columns))
         }
@@ -313,6 +320,11 @@ fn push_frame_bound<'a>(b: &'a FrameBound, out: &mut Vec<&'a BoundExpr>) {
         FrameBound::Preceding(e) | FrameBound::Following(e) => out.push(e),
         FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => {}
     }
+}
+
+/// Does `q`, or a query inside it, have a WITH clause?
+pub(crate) fn declares_ctes(q: &BoundQuery) -> bool {
+    !q.ctes.is_empty() || child_queries(q).into_iter().any(declares_ctes)
 }
 
 /// Sub-queries directly nested in one query block: CTE bodies, FROM sub-queries, set-operation

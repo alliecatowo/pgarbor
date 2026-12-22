@@ -21,7 +21,7 @@ use crate::cost;
 use crate::index;
 use crate::logical::{LogicalPlan, LogicalScan, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef, UnscannedRelation};
-use crate::planner::CTID_ATTNUM;
+use crate::planner::rowid_slot;
 use crate::subplan;
 
 /// Parent attnum -> member attnum (by column name), `None` for dropped parent columns.
@@ -63,21 +63,23 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         .clone();
     let rt = scan.rt_index;
     let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
-    let width = lp.vars.len() - usize::from(identity);
+    let shown = lp.vars.len() - usize::from(identity);
+    let width = shown.saturating_sub(scan.system.len());
     let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
     let mut out_vars: Vec<BoundExpr> = lp.vars.clone();
     let mut out_cols: Vec<OutCol> = lp.out.clone();
     if scan.with_rowid {
-        out_vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID));
-        out_cols.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+        let (var, col) = rowid_slot(rt);
+        out_vars.push(var);
+        out_cols.push(col);
     }
     let mut children: Vec<PlanNode> = Vec::new();
     for member in snap.inheritance_tree(parent.oid) {
         let Some(mrel) = snap.relation(member) else { continue };
-        if !mrel.kind.has_storage() {
+        if !mrel.kind.has_storage() && mrel.kind != pgarbor_catalog::model::RelKind::ForeignTable {
             continue;
         }
-        st.note_relation(member);
+        st.note_relation(member)?;
         let map = attribute_map(&prel, mrel);
         let schema = snap.namespace(mrel.namespace).map(|n| n.name.clone()).unwrap_or_default();
         let col_types: Vec<TypeId> = mrel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect();
@@ -104,6 +106,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             },
             quals: mquals,
             with_rowid: scan.with_rowid,
+            system: scan.system.clone(),
         };
         let mut node = index::choose_scan(st, &mscan, None, false)?;
         node.vars = mrel
@@ -117,9 +120,12 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             .map(|c| OutCol { name: c.name.clone(), ty: if c.dropped { TypeId::of(0) } else { c.type_id } })
             .collect();
         if scan.with_rowid {
-            node.vars.push(BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID));
-            node.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+            let (var, col) = rowid_slot(rt);
+            node.vars.push(var);
+            node.out.push(col);
         }
+        node.vars.extend_from_slice(&lp.vars[width..shown]);
+        node.out.extend_from_slice(&lp.out[width..shown]);
         let mut exprs: Vec<BoundExpr> = Vec::with_capacity(out_vars.len());
         for (i, v) in lp.vars[..width].iter().enumerate() {
             match &v.kind {
@@ -132,11 +138,12 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                 }
             }
         }
+        exprs.extend_from_slice(&lp.vars[width..shown]);
         if identity {
             exprs.push(BoundExpr::constant(Datum::Oid(member), TypeId::OID));
         }
         if scan.with_rowid {
-            let rowid = BoundExpr::column(0, rt, CTID_ATTNUM, TypeId::TID);
+            let (rowid, _) = rowid_slot(rt);
             if member == parent.oid {
                 exprs.push(rowid);
             } else {

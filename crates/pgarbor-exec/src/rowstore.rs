@@ -3,7 +3,8 @@
 //! ## Key and value formats (ON-DISK, frozen v1; ARCHITECTURE §4)
 //! * Row key: `[relid u32 BE][rowid u64 BE]` (12 bytes; `pgarbor_core::alloc::row_key`). Row ids are
 //!   allocated by `ExecTxn::alloc_rowids` (start at 1, never reused, gaps allowed).
-//! * Row value: `pgarbor_types::tuple::encode_row(values)` with ONE value per attribute slot of the
+//! * Row value: a version header (`pgarbor_common::rowver`; absent in rows written before it existed)
+//!   and `pgarbor_types::tuple::encode_row(values)` with ONE value per attribute slot of the
 //!   table at write time (`td.ncols()` values, dropped slots `Null`). Rows written before an
 //!   `ADD COLUMN` have fewer values: decoding completes them with [`TableDesc::complete_row`]
 //!   (missing-value fast default, else NULL). Rows are never rewritten by ADD/DROP COLUMN.
@@ -22,7 +23,7 @@
 use std::collections::VecDeque;
 use std::ops::Bound;
 
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::tuple;
@@ -50,7 +51,8 @@ pub fn rowid_of_key(key: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(b))
 }
 
-/// Encode a complete table row (`td.ncols()` values; dropped slots must be `Null`). A row of the
+/// Encode the values of a complete table row (`td.ncols()` values; dropped slots must be `Null`),
+/// without the version header. A row of the
 /// wrong width is XX000 (executor bug), never silently padded.
 pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
     if row.len() != td.ncols() {
@@ -79,6 +81,11 @@ pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
 /// rows shorter than `ncols()` get the column `missing` value for every slot they lack (only for
 /// slots that are needed, when a mask is given). Dropped slots are always `Null`.
 pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+    decode_tuple(td, RowHeader::content(bytes)?, needed)
+}
+
+/// [`decode_row`] of the bytes after the version header.
+fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;
@@ -113,14 +120,25 @@ pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Resu
     Ok(out)
 }
 
+/// A stored value: `header`, then the encoded row.
+fn stored(header: &RowHeader, rowid: u64, tuple: &[u8]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(tuple.len() + 8);
+    header.encode(rowid, &mut value);
+    value.extend_from_slice(tuple);
+    value
+}
+
 /// Insert a NEW row: allocate a rowid, `put_fresh` the key. Returns the rowid. Does NOT touch
 /// indexes, constraints or foreign keys (`dml_insert` orchestrates those).
 pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     // Encode first so that a malformed row burns no row id.
-    let value = encode_row(td, row)?;
-    let rowid = ex.txn().alloc_rowids(td.oid, 1)?.start;
-    let key = row_key(td.oid, rowid);
-    ex.txn().put_fresh(&key, &value)?;
+    let tuple = encode_row(td, row)?;
+    let cid = ex.output_command()?;
+    let (rowids, slots) = ex.txn().alloc_rows(td.oid, 1)?;
+    let (rowid, slot) = (rowids.start, slots.start);
+    let header = RowHeader { xmin: ex.txn().write_xid(), cid, xmax: 0, slot };
+    ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &tuple))?;
+    ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(rowid)
 }
 
@@ -135,7 +153,9 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         values.push(encode_row(td, row)?);
     }
     let n = rows.len() as u64;
-    let range = ex.txn().alloc_rowids(td.oid, n)?;
+    let cid = ex.output_command()?;
+    let (range, slots) = ex.txn().alloc_rows(td.oid, n)?;
+    let xmin = ex.txn().write_xid();
     if range.end.checked_sub(range.start) != Some(n) {
         return Err(PgError::internal(format!(
             "row id allocation for table {} returned {} ids instead of {}",
@@ -150,11 +170,20 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
             ex.check_interrupts()?;
         }
         let rowid = range.start + i as u64;
-        let key = row_key(td.oid, rowid);
-        ex.txn().put_fresh(&key, value)?;
+        let header = RowHeader { xmin, cid, xmax: 0, slot: slots.start + i as u64 };
+        ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, value))?;
         ids.push(rowid);
     }
     Ok(ids)
+}
+
+/// The header of the row's version in the transaction view, `None` for an absent row.
+fn current_version(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<Option<RowHeader>> {
+    if let Some(header) = ex.rt.versions.latest(relid, rowid) {
+        return Ok(Some(header));
+    }
+    let value = ex.txn().get(&row_key(relid, rowid))?;
+    value.map(|v| RowHeader::split(rowid, &v).map(|(header, _)| header)).transpose()
 }
 
 /// Read one row through the transaction view (own writes visible). `None` if absent.
@@ -166,13 +195,16 @@ pub fn get_row(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<V
     }
 }
 
-/// [`get_row`] for a query's scan: through the statement's read view.
-pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<Vec<Datum>>> {
-    let Some(view) = ex.cx.stmt.view.as_ref() else { return get_row(ex, td, rowid) };
-    match ex.cx.txn.view_get(view, &row_key(td.oid, rowid))? {
-        Some(bytes) => Ok(Some(decode_row(td, &bytes, None)?)),
-        None => Ok(None),
-    }
+/// [`get_row`] for a query's scan, with the version's header: through the statement's read view.
+pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<(RowHeader, Vec<Datum>)>> {
+    let key = row_key(td.oid, rowid);
+    let value = match ex.cx.stmt.view.as_ref() {
+        Some(view) => ex.cx.txn.view_get(view, &key)?,
+        None => ex.cx.txn.get(&key)?,
+    };
+    let Some(value) = value else { return Ok(None) };
+    let (header, tuple) = RowHeader::split(rowid, &value)?;
+    Ok(Some((header, decode_tuple(td, tuple, None)?)))
 }
 
 /// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
@@ -191,27 +223,123 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
     Ok(())
 }
 
-/// Overwrite an existing row's value in place (UPDATE keeps the rowid). Plain `put` (takes the key
-/// lock if not yet held).
+/// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
+/// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     write_row_locked(ex, td, rowid, row, LockMode::ForUpdate)
 }
 
 /// Store a row using the mode selected by the current UPDATE.
 pub(crate) fn write_row_locked(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum], mode: LockMode) -> Result<()> {
-    let value = encode_row(td, row)?;
+    let tuple = encode_row(td, row)?;
+    let Some(old) = current_version(ex, td.oid, rowid)? else {
+        return rewrite_row(ex, td, rowid, row);
+    };
+    let cid = ex.output_command()?;
+    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
+    let xmin = ex.txn().write_xid();
     let key = row_key(td.oid, rowid);
-    if mode == LockMode::ForNoKeyUpdate {
-        ex.txn().put_no_key_update(&key, &value)
-    } else {
-        ex.txn().put(&key, &value)
+    // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
+    let put = |ex: &mut Executor, value: &[u8]| match mode {
+        LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
+        _ => ex.txn().put(&key, value),
+    };
+    let mut header = RowHeader { xmin, cid, xmax: 0, slot };
+    put(ex, &stored(&header, rowid, &tuple))?;
+    // Now that this transaction holds the row, tell others that the old version ends.
+    header.xmax = ex.txn().end_version(td.oid, &old, cid);
+    if header.xmax != 0 {
+        put(ex, &stored(&header, rowid, &tuple))?;
     }
+    ex.rt.versions.ended(td.oid, old);
+    ex.rt.versions.wrote(td.oid, rowid, header);
+    Ok(())
+}
+
+/// Store a row of a table that is written again as a whole (ALTER TABLE), after
+/// `ExecTxn::new_storage`: a new row of this transaction, like PG `ATRewriteTable`.
+pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+    let header = RowHeader { xmin: ex.txn().write_xid(), cid: ex.output_command()?, xmax: 0, slot: 0 };
+    move_row(ex, td, rowid, header, row)
+}
+
+/// Store a row of a table whose rows move to a new storage (CLUSTER, VACUUM FULL), after
+/// `ExecTxn::new_storage`: the version stays as it was, except for its slot. An `xmax` left behind is
+/// that of a finished transaction, which PG clears too.
+pub fn move_row(ex: &mut Executor, td: &TableDesc, rowid: u64, version: RowHeader, row: &[Datum]) -> Result<()> {
+    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
+    store_version(ex, td, rowid, &RowHeader { xmax: 0, slot, ..version }, row)
+}
+
+/// Move the rows of a table to a new storage in their physical order (PG `VACUUM FULL`): the versions stay
+/// as they are, without the marks of finished transactions, and get the slots from 1. Row ids do not
+/// change, so neither do the indexes, nor what a branch comparison sees. The caller holds ACCESS
+/// EXCLUSIVE and reads the latest commit.
+pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
+    let (prefix, end) = (row_key(relid, 0), row_key(relid, u64::MAX));
+    let mut order: Vec<(u64, u64)> = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        ex.check_interrupts()?;
+        let lower = last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded);
+        let batch = kv_scan_vec(&*ex.cx.txn, lower, Bound::Included(&end[..]), SCAN_BATCH)?;
+        let n = batch.len();
+        for (key, value) in batch {
+            let rowid = rowid_of_key(&key)?;
+            order.push((RowHeader::split(rowid, &value)?.0.slot, rowid));
+            last = Some(key);
+        }
+        if n < SCAN_BATCH {
+            break;
+        }
+    }
+    order.sort_unstable();
+    ex.txn().new_storage(relid);
+    ex.rt.versions.forget();
+    let slots = ex.txn().alloc_slots(relid, order.len() as u64)?;
+    for (slot, (_, rowid)) in slots.zip(order) {
+        if slot % 1024 == 0 {
+            ex.check_interrupts()?;
+        }
+        let key = row_key(relid, rowid);
+        let Some(value) = ex.txn().get(&key)? else { continue };
+        let (old, tuple) = RowHeader::split(rowid, &value)?;
+        let new = RowHeader { xmax: 0, slot, ..old };
+        if new != old {
+            ex.txn().put(&key, &stored(&new, rowid, tuple))?;
+        }
+    }
+    Ok(())
+}
+
+/// Store a row under a given version header: a change of how a value is stored that PG does not make
+/// (it keeps an enum label's OID in the row), so the version must not change.
+pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &RowHeader, row: &[Datum]) -> Result<()> {
+    let tuple = encode_row(td, row)?;
+    ex.txn().put(&row_key(td.oid, rowid), &stored(version, rowid, &tuple))?;
+    ex.rt.versions.wrote(td.oid, rowid, *version);
+    Ok(())
 }
 
 /// Delete a row's heap key. Returns whether it existed in the transaction view.
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
-    let key = row_key(relid, rowid);
-    ex.txn().delete(&key)
+    let old = current_version(ex, relid, rowid)?;
+    let cid = ex.output_command()?;
+    let existed = ex.txn().delete(&row_key(relid, rowid))?;
+    if let Some(old) = old {
+        ex.txn().end_version(relid, &old, cid);
+        ex.rt.versions.ended(relid, old);
+    }
+    Ok(existed)
+}
+
+/// This transaction locked the row at the request of a statement (`SELECT ... FOR UPDATE`, a foreign
+/// key check, ON CONFLICT): the version just locked by [`lock_row`] shows it.
+pub fn mark_locked(ex: &mut Executor, relid: Oid, rowid: u64, mode: LockMode) -> Result<()> {
+    if let Some(version) = current_version(ex, relid, rowid)? {
+        ex.txn().lock_version(relid, &version, mode);
+    }
+    Ok(())
 }
 
 /// Result of [`lock_row`].
@@ -239,7 +367,9 @@ pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, p
         LatestRead::NotAvailable => Ok(RowLock::NotAvailable),
         LatestRead::Locked { value: None, .. } => Ok(RowLock::Gone),
         LatestRead::Locked { value: Some(bytes), changed } => {
-            let row = decode_row(td, &bytes, None)?;
+            let (header, tuple) = RowHeader::split(rowid, &bytes)?;
+            let row = decode_tuple(td, tuple, None)?;
+            ex.rt.versions.locked(td.oid, rowid, header);
             if changed {
                 Ok(RowLock::Changed(row))
             } else {
@@ -264,7 +394,7 @@ pub fn wait_context(e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgE
 }
 
 /// Delete EVERY key whose first four bytes equal `relid` (a table's heap rows or an index's
-/// entries): DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
+/// entries) and what `heap_space` recorded for it: DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
 /// deletes through the transaction view. Returns the number of keys deleted.
 pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
     delete_keys_of(ex, relid, false)
@@ -278,12 +408,15 @@ pub fn delete_relation_data_latest(ex: &mut Executor, relid: Oid) -> Result<u64>
 }
 
 fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
+    ex.txn().new_storage(relid);
+    ex.rt.versions.forget();
     let prefix = relid.to_be_bytes();
     let next = relid.checked_add(1).map(|r| r.to_be_bytes());
     let upper: Bound<&[u8]> = match &next {
         Some(b) => Bound::Excluded(&b[..]),
         None => Bound::Unbounded,
     };
+    crate::heap_space::forget(ex.cx, relid, latest)?;
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {
@@ -372,6 +505,16 @@ impl HeapCursor {
     /// Next `(rowid, completed row)`; `needed` as in [`decode_row`]. Calls
     /// `ex.check_interrupts()` once per refill.
     pub fn next(&mut self, ex: &mut Executor, td: &TableDesc, needed: Option<&[bool]>) -> Result<Option<(u64, Vec<Datum>)>> {
+        Ok(self.next_version(ex, td, needed)?.map(|(rowid, _, row)| (rowid, row)))
+    }
+
+    /// [`HeapCursor::next`] with the header of the row's version.
+    pub fn next_version(
+        &mut self,
+        ex: &mut Executor,
+        td: &TableDesc,
+        needed: Option<&[bool]>,
+    ) -> Result<Option<(u64, RowHeader, Vec<Datum>)>> {
         if td.oid != self.relid {
             return Err(PgError::internal(format!(
                 "heap cursor over relation {} used with table descriptor of relation {}",
@@ -380,8 +523,9 @@ impl HeapCursor {
         }
         loop {
             if let Some((rowid, bytes)) = self.buf.pop_front() {
-                let row = decode_row(td, &bytes, needed)?;
-                return Ok(Some((rowid, row)));
+                let (header, tuple) = RowHeader::split(rowid, &bytes)?;
+                let row = decode_tuple(td, tuple, needed)?;
+                return Ok(Some((rowid, header, row)));
             }
             if self.exhausted {
                 return Ok(None);

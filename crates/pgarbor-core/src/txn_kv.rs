@@ -132,7 +132,7 @@ impl<'t> TxnKv<'t> {
         self.prepare_write(key, false)?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.put(key, value)?;
-        self.note_write();
+        self.note_write(key);
         Ok(())
     }
 
@@ -145,7 +145,7 @@ impl<'t> TxnKv<'t> {
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
-        self.note_write();
+        self.note_write(key);
         Ok(())
     }
 
@@ -171,7 +171,10 @@ impl<'t> TxnKv<'t> {
     }
 
     /// Bookkeeping after a successful overlay write.
-    fn note_write(&mut self) {
+    fn note_write(&mut self, key: &[u8]) {
+        if key.starts_with(&SpaceId::CATALOG.prefix()) {
+            self.txn.versions.use_command();
+        }
         self.txn.wrote = true;
         self.txn.request_xid();
     }
@@ -213,7 +216,7 @@ impl KvWrite for TxnKv<'_> {
         self.prepare_write(key, true)?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.put(key, value)?;
-        self.note_write();
+        self.note_write(key);
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
@@ -228,7 +231,7 @@ impl KvWrite for TxnKv<'_> {
         }
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
-        self.note_write();
+        self.note_write(key);
         Ok(existed)
     }
 }

@@ -10,15 +10,15 @@
 //! join output (slots found structurally in the planned node's `vars`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{
-    BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
+    Assignment, BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
 };
 use pgarbor_catalog::model::GeneratedKind;
 use pgarbor_types::TypeId;
 
 use crate::build;
 use crate::build_dml::{
-    check_update_targets, column_of, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
-    lower_value, remap_columns, table_ref, target_alias, target_checks, with_ctes,
+    assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
+    lower_value, remap_columns, returning_system, table_ref, target_alias, target_checks, with_ctes,
 };
 use crate::context::PlannerState;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalProject};
@@ -27,6 +27,40 @@ use crate::plan::{
     NodeKind, OutCol, PlanNode, UpdateSpec,
 };
 use crate::{planner, simplify, subplan};
+
+/// The `(a, b) = (SELECT ..)` items that the statement's parameters stand for. PostgreSQL numbers these
+/// items within each action, but keeps one list of output parameters per number for the whole statement
+/// (`multiexpr_params`, set by `build_subplan`, read by `fix_param_node`): the last action with an item of
+/// that number provides them.
+fn last_row_sources(m: &BoundMerge) -> Vec<&Assignment> {
+    let mut last: Vec<&Assignment> = Vec::new();
+    for w in &m.whens {
+        let MergeActionKind::Update { assignments } = &w.action else { continue };
+        for (i, a) in assignments.iter().filter(|a| row_source(a).is_some()).enumerate() {
+            match last.get_mut(i) {
+                Some(slot) => *slot = a,
+                None => last.push(a),
+            }
+        }
+    }
+    last
+}
+
+/// Whether item `number` (from 1) `a` of an action takes its values from `last`, planned as `row`. A
+/// correlated `last` sets its parameters only when its own action runs, and parameters of another type
+/// are not values of the column at all: what PostgreSQL then reads is leftover memory, so the item
+/// keeps its own sub-select.
+fn reads_last_row(a: &Assignment, last: &Assignment, row: &BoundExpr, number: usize) -> Result<bool> {
+    if std::ptr::eq(a, last) {
+        return Ok(true);
+    }
+    if a.targets.len() > last.targets.len() {
+        let id = (number << 16) + last.targets.len() + 1;
+        return Err(PgError::internal(format!("unexpected PARAM_MULTIEXPR ID: {id}")));
+    }
+    let uncorrelated = matches!(&row.kind, ExprKind::SubPlan(p) if p.args.is_empty());
+    Ok(uncorrelated && a.targets.iter().zip(&last.targets).all(|(t, l)| t.ty.oid == l.ty.oid))
+}
 
 /// MERGE.
 pub fn plan_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
@@ -37,28 +71,11 @@ fn same_col(v: &BoundExpr, c: &ColumnRef) -> bool {
     matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == c.attnum)
 }
 
-fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
-    let target = &m.target;
-    let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid);
-
-    let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
-    let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);
-
-    // Target scan (with rowid) and the source with its marker column.
-    let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, true)?;
-    if !m.target_quals.is_empty() {
-        let quals = simplify::simplify_quals(st, m.target_quals.clone())?;
-        scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
-    }
-    let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
-    let mut join_quals: Vec<&BoundExpr> = vec![&m.join_condition];
-    join_quals.extend(&m.target_quals);
-    let ctids = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &join_quals)?;
-    build::check_ctid_scans(st, &target_lp, &ctids)?;
-    // The WHEN conditions, actions and RETURNING read the source's `ctid` from the joined row too. The target's own
-    // there is that of a row version, which the source scan does not provide.
-    let mut read: Vec<&BoundExpr> = join_quals;
+/// System columns that the join, the actions and RETURNING take from the MERGE input. RETURNING reads those
+/// of the target from the changed row.
+fn input_extras(m: &BoundMerge) -> Result<build::ScanExtras> {
+    let mut read: Vec<&BoundExpr> = vec![&m.join_condition];
+    read.extend(&m.target_quals);
     for w in &m.whens {
         read.extend(&w.condition);
         match &w.action {
@@ -67,21 +84,35 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             MergeActionKind::Delete | MergeActionKind::DoNothing => {}
         }
     }
-    read.extend(m.returning.iter().map(|t| &t.expr));
-    let source_ctids: Vec<u32> = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &read)?
-        .into_iter()
-        .filter(|rt| *rt != m.target_rt)
-        .collect();
-    let source_lp = build::build_from_item(st, &m.range_table, &m.source, &source_ctids)?;
-    build::check_ctid_scans(st, &source_lp, &source_ctids)?;
+    let mut extras = build::dml_extras(&m.range_table, std::slice::from_ref(&m.source), &read)?;
+    let returned: Vec<&BoundExpr> = m.returning.iter().map(|t| &t.expr).collect();
+    let returned = build::dml_extras(&[], &[], &returned)?;
+    extras.system.extend(returned.system.into_iter().filter(|(rt, _)| *rt != m.target_rt));
+    extras.rowid.push(m.target_rt);
+    Ok(extras)
+}
+
+fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
+    let target = &m.target;
+    let ncols = target.columns.len() as u32;
+    st.note_relation(target.oid)?;
+
+    let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
+    let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);
+
+    // Target scan (with rowid) and the source with its marker column.
+    let extras = input_extras(m)?;
+    let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
+    if !m.target_quals.is_empty() {
+        let quals = simplify::simplify_quals(st, m.target_quals.clone())?;
+        scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
+    }
+    let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    let source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
     let marker = BoundExpr::bool_const(true);
     let mut src_vars = source_lp.vars.clone();
-    let mut src_out = source_lp.out.clone();
-    for &rt in &source_ctids {
-        src_vars.push(BoundExpr::column(0, rt, planner::CTID_ATTNUM, TypeId::TID));
-        src_out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
-    }
     src_vars.push(marker.clone());
+    let mut src_out = source_lp.out.clone();
     src_out.push(OutCol { name: "?merge_source?".to_string(), ty: TypeId::BOOL });
     let src_rels = source_lp.rels.clone();
     let level = st.current_level();
@@ -131,7 +162,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
     let rowid_slot = in_vars
         .iter()
-        .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == m.target_rt && c.attnum == -1))
+        .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == m.target_rt && c.attnum == planner::ROWID_ATTNUM))
         .ok_or_else(|| PgError::unimplemented("PLN-17", "MERGE with this join shape (target on the nullable side of a swapped join)"))? as u32;
     let marker_slot = in_vars
         .iter()
@@ -145,7 +176,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             Some(p) => Ok(p as u32),
             None => Err(PgError::unimplemented(
                 "PLN-17",
-                "this column reference in a MERGE expression (whole-row or system column)",
+                "this column reference in a MERGE expression (whole-row or tableoid)",
             )),
         }
     };
@@ -163,6 +194,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         let c = subplan::process_sublinks(st, c)?;
         Some(remap_columns(c, &input_map)?)
     };
+    let row_sources = last_row_sources(m);
+    let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
     let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
     for w in &m.whens {
         let condition = match &w.condition {
@@ -179,8 +212,26 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             MergeActionKind::Update { assignments } => {
                 check_update_targets(target, assignments)?;
                 let mut pairs = Vec::new();
+                let mut number = 0;
                 for a in assignments {
-                    pairs.extend(lower_assignment(st, target, a)?);
+                    if row_source(a).is_none() {
+                        pairs.extend(lower_assignment(st, target, a)?);
+                        continue;
+                    }
+                    let last = row_sources.get(number).copied().unwrap_or(a);
+                    let row = match planned_rows.get(number).cloned().flatten() {
+                        Some(row) => row,
+                        None => plan_row_source(st, last)?,
+                    };
+                    if let Some(slot) = planned_rows.get_mut(number) {
+                        *slot = Some(row.clone());
+                    }
+                    number += 1;
+                    if reads_last_row(a, last, &row, number)? {
+                        pairs.extend(assign_fields(a, &row));
+                    } else {
+                        pairs.extend(lower_assignment(st, target, a)?);
+                    }
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
@@ -224,7 +275,20 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
 
     let (target_rt, old_rt, new_rt, action_rt) = (m.target_rt, m.old_rt, m.new_rt, m.action_rt);
-    // RETURNING input: image ++ old ++ new ++ input row ++ [action, old tableoid, new tableoid].
+    let mut system = returning_system(&m.returning, &[target_rt, old_rt, new_rt])?;
+    let reads_tableoid = |e: &BoundExpr| {
+        matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == target_rt && c.attnum == TABLEOID_ATTNUM)
+    };
+    if m.returning.iter().any(|t| t.expr.any(&mut |e| reads_tableoid(e))) {
+        system.push(TABLEOID_ATTNUM);
+    }
+    let system_slot = |c: &ColumnRef| -> Option<u32> {
+        let row = [target_rt, old_rt, new_rt].iter().position(|rt| *rt == c.rt_index)? as u32;
+        let k = system.iter().position(|a| *a == c.attnum)? as u32;
+        Some(3 * ncols + width + 3 + row * system.len() as u32 + k)
+    };
+    // RETURNING input: image ++ old ++ new ++ input row ++ [action, old tableoid, new tableoid] ++
+    // system columns of the image, of old and of new.
     let ret_map = |c: &ColumnRef| -> Result<u32> {
         if c.levels_up != 0 {
             return Err(PgError::internal("unexpected outer column reference in MERGE RETURNING"));
@@ -233,9 +297,12 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         if c.attnum == TABLEOID_ATTNUM && (c.rt_index == old_rt || c.rt_index == new_rt) {
             return Ok(3 * ncols + width + if c.rt_index == old_rt { 1 } else { 2 });
         }
+        if let Some(slot) = system_slot(c) {
+            return Ok(slot);
+        }
         let attslot = |c: &ColumnRef| -> Result<u32> {
             if c.attnum < 1 || c.attnum as u32 > ncols {
-                return Err(PgError::unimplemented("PLN-17", "system column reference in MERGE RETURNING"));
+                return Err(PgError::unimplemented("PLN-17", "whole-row reference in MERGE RETURNING"));
             }
             Ok(c.attnum as u32 - 1)
         };
@@ -264,6 +331,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         update: None,
         returning,
         returning_extra_from: None,
+        target_system: crate::build_dml::target_system(&in_vars, 0, m.target_rt),
+        returning_system: system,
         returning_versions: false,
         merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, on_condition, actions }),
     };

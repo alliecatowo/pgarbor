@@ -34,7 +34,7 @@ use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
 use pgarbor_catalog::errors as catalog_errors;
 use pgarbor_catalog::ext::opclass_does_not_exist;
-use pgarbor_catalog::index_am::{builtin_opclass, builtin_opclass_rows, equivalent_btree_opclass};
+use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::index::IndexMethod;
 use pgarbor_catalog::{CatalogEnv, Column, RelKind, Relation, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -85,18 +85,18 @@ pub fn bind_create_index(b: &mut Binder, ci: &CreateIndex) -> Result<BoundStatem
         None => None,
     };
     let rel = resolve_table(b, &ci.table_name)?;
-    let method = index_method(b, ci.using.as_ref(), ci)?;
+    let am = index_method(b, ci.using.as_ref(), ci)?;
 
     // Expression keys, the predicate and INCLUDE names are bound in a synthetic scope over the table's
     // columns. The scope is removed again whatever happens.
     let depth = b.scopes.len();
-    let result = bind_parts(b, rel, ci, name, method);
+    let result = bind_parts(b, rel, ci, name, am);
     b.scopes.truncate(depth);
     result.map(|spec| BoundStatement::CreateIndex(Box::new(spec)))
 }
 
 /// Keys, INCLUDE, predicate and options, with the table scope already open.
-fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<String>, method: IndexMethod) -> Result<IndexSpec> {
+fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<String>, am: IndexAm) -> Result<IndexSpec> {
     // Dropped columns keep their attnum position as placeholder names that users cannot write, so
     // column references bind to the same attnums as the live table.
     let columns: Vec<(String, TypeId)> = rel
@@ -107,11 +107,11 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
             (n, c.type_id)
         })
         .collect();
-    stored::table_expr_scope(b, &rel.name, &columns)?;
+    stored::table_row_scope(b, &rel.name, &columns, Some(TypeId::of(rel.rowtype)))?;
 
     let mut keys = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
-        keys.push(bind_key(b, rel, ic, method)?);
+        keys.push(bind_key(b, rel, ic, am)?);
     }
     let include = bind_include(b, rel, &ci.include)?;
     let predicate = match &ci.predicate {
@@ -126,7 +126,8 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
         unique: ci.unique,
         // `NULLS NOT DISTINCT` is parsed as `nulls_distinct = Some(false)`.
         nulls_not_distinct: ci.nulls_distinct == Some(false),
-        method,
+        method: am.method,
+        user_am: am.user_am,
         keys,
         include,
         predicate,
@@ -194,7 +195,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
 
 /// Access method from `USING` (module docs). DefineIndex checks the capabilities of the method before
 /// anything is built.
-fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> Result<IndexMethod> {
+fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> Result<IndexAm> {
     let name: String = match using {
         None | Some(IndexType::BTree) => "btree".to_string(),
         Some(IndexType::Hash) => "hash".to_string(),
@@ -205,31 +206,68 @@ fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> 
         Some(IndexType::Bloom) => "bloom".to_string(),
         Some(IndexType::Custom(id)) => b.ident(id),
     };
-    let Some(method) = IndexMethod::from_name(&name) else {
-        // An access method made by CREATE ACCESS METHOD is catalogued but cannot build indexes yet.
-        return Err(match b.env.access_method_oid(&name) {
-            Some(_) => PgError::unimplemented("CAT-13", "indexes using a user-defined access method"),
-            None => catalog_errors::access_method_does_not_exist(&name),
-        });
-    };
+    let am = IndexAm::named(b, &name)?;
+    let method = am.method;
     if ci.unique && !method.can_unique() {
-        return Err(method.unsupported("unique indexes"));
+        return Err(index_am::unsupported(&name, "unique indexes"));
     }
     if !ci.include.is_empty() && !method.can_include() {
-        return Err(method.unsupported("included columns"));
+        return Err(index_am::unsupported(&name, "included columns"));
     }
     if ci.columns.len() > 1 && !method.can_multicol() {
-        return Err(method.unsupported("multicolumn indexes"));
+        return Err(index_am::unsupported(&name, "multicolumn indexes"));
     }
-    Ok(method)
+    Ok(am)
+}
+
+/// The access method of a new index: what it does, and which `pg_am` row names it.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexAm {
+    pub method: IndexMethod,
+    /// OID of a user access method, 0 for a builtin one.
+    pub user_am: Oid,
+}
+
+impl IndexAm {
+    pub(crate) const BTREE: IndexAm = IndexAm::builtin(IndexMethod::Btree);
+
+    pub(crate) const fn builtin(method: IndexMethod) -> IndexAm {
+        IndexAm { method, user_am: 0 }
+    }
+
+    /// The index access method called `name` (folded). A table access method is 42809, as in
+    /// PG `GetIndexAmRoutineByAmId`.
+    pub(crate) fn named(b: &Binder, name: &str) -> Result<IndexAm> {
+        if let Some(method) = IndexMethod::from_name(name) {
+            return Ok(IndexAm { method, user_am: 0 });
+        }
+        let env: &CatalogEnv = b.env;
+        let oid = env.access_method_oid(name).ok_or_else(|| catalog_errors::access_method_does_not_exist(name))?;
+        let user = env.snapshot().user_access_method_by_name(name);
+        if user.is_none_or(|a| !a.index) {
+            let msg = format!("access method \"{name}\" is not of type INDEX");
+            return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, msg));
+        }
+        let method = index_am::method_of(env, oid)
+            .ok_or_else(|| PgError::unimplemented("CAT-13", format!("the handler of access method \"{name}\"")))?;
+        Ok(IndexAm { method, user_am: oid })
+    }
+
+    pub(crate) fn oid(self) -> Oid {
+        if self.user_am != 0 { self.user_am } else { self.method.am_oid() }
+    }
+
+    fn name(self, b: &Binder) -> String {
+        b.env.access_method_display_name(self.oid()).unwrap_or_default()
+    }
 }
 
 /// One key column (module docs): a bare column name or an expression, with opclass, COLLATE and order.
-pub(crate) fn resolve_table_opclass(b: &mut Binder, n: &ObjectName, key_type: Oid, method: IndexMethod) -> Result<Oid> {
-    resolve_opclass(b, n, Some(key_type), method)
+pub(crate) fn resolve_table_opclass(b: &mut Binder, n: &ObjectName, key_type: Oid, am: IndexAm) -> Result<Oid> {
+    resolve_opclass(b, n, Some(key_type), am)
 }
 
-fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMethod) -> Result<IndexKeySpec> {
+fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Result<IndexKeySpec> {
     let (descending, nulls_first) = sort_options(b, &ic.column)?;
     let (base, collation) = match &ic.column.expr {
         Expr::Collate { expr, collation } => (&**expr, Some(collation)),
@@ -247,14 +285,14 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         }
         let key_type: Option<Oid> = col.map(|c| c.type_id.oid);
         let collation_oid = match collation {
-            Some(c) => Some(resolve_collation(b, c, method)?),
+            Some(c) => Some(resolve_collation(b, c, am.method)?),
             None => None,
         };
         let opclass = match &ic.operator_class {
-            Some(n) => Some(resolve_opclass(b, n, key_type, method)?),
+            Some(n) => Some(resolve_opclass(b, n, key_type, am)?),
             None => None,
         };
-        check_sort_options(&ic.column, method)?;
+        check_sort_options(b, &ic.column, am)?;
         return Ok(IndexKeySpec {
             column: Some(name),
             expr: None,
@@ -281,7 +319,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
         stored::bind_ddl_expr(b, base, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?;
     ensure_immutable(b, &bound, "index expression")?;
     let mut key_collation = match collation {
-        Some(c) => Some(resolve_collation(b, c, method)?),
+        Some(c) => Some(resolve_collation(b, c, am.method)?),
         None => None,
     };
     // PG `ComputeIndexAttrs` takes the COLLATE clauses off: `((x COLLATE y))` is the key `x COLLATE y`.
@@ -309,15 +347,15 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
     let expr_collation = super::collation::assign_over_relation(b, rel.oid, &mut bound)?;
     let derived = Some(expr_collation).filter(|c| *c != 0 && *c != oids::INDETERMINATE_COLLATION);
     if let Some(c) = key_collation.or(derived) {
-        check_key_collation(b, c, method, None)?;
+        check_key_collation(b, c, am.method, None)?;
     }
     if let ExprKind::Column(c) = &bound.kind {
         if let Some(name) = column_name_for_attnum(rel, c.attnum).filter(|_| c.levels_up == 0) {
             let opclass = match &ic.operator_class {
-                Some(n) => Some(resolve_opclass(b, n, Some(bound.ty.oid), method)?),
+                Some(n) => Some(resolve_opclass(b, n, Some(bound.ty.oid), am)?),
                 None => None,
             };
-            check_sort_options(&ic.column, method)?;
+            check_sort_options(b, &ic.column, am)?;
             return Ok(IndexKeySpec {
                 column: Some(name),
                 expr: None,
@@ -339,10 +377,10 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, method: IndexMetho
     };
     let expr_type = bound.ty;
     let opclass = match &ic.operator_class {
-        Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), method)?),
+        Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), am)?),
         None => None,
     };
-    check_sort_options(&ic.column, method)?;
+    check_sort_options(b, &ic.column, am)?;
     if key_collation.is_none() && expr_collation == oids::INDETERMINATE_COLLATION {
         let message = "could not determine which collation to use for index expression";
         return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
@@ -376,15 +414,15 @@ fn sort_options(b: &Binder, oe: &OrderByExpr) -> Result<(bool, Option<bool>)> {
 
 /// An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they name
 /// the default (`ComputeIndexAttrs`).
-fn check_sort_options(oe: &OrderByExpr, method: IndexMethod) -> Result<()> {
-    if method.can_order() {
+fn check_sort_options(b: &Binder, oe: &OrderByExpr, am: IndexAm) -> Result<()> {
+    if am.method.can_order() {
         return Ok(());
     }
     if oe.options.sort.is_some() {
-        return Err(method.unsupported("ASC/DESC options"));
+        return Err(index_am::unsupported(&am.name(b), "ASC/DESC options"));
     }
     if oe.options.nulls_first.is_some() {
-        return Err(method.unsupported("NULLS FIRST/LAST options"));
+        return Err(index_am::unsupported(&am.name(b), "NULLS FIRST/LAST options"));
     }
     Ok(())
 }
@@ -408,24 +446,18 @@ fn check_key_collation(b: &Binder, collation: Oid, method: IndexMethod, pos: Opt
     Ok(())
 }
 
-/// Operator class of `method` by name among the builtin opclasses (module docs). `key_type` (when
-/// known) must be binary-coercible to the opclass input type (PG 42804 `operator class "x" does not
-/// accept data type y`).
-fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, method: IndexMethod) -> Result<Oid> {
+/// Operator class of `am` by name (PG `ResolveOpClass`). `key_type` (when known) must be
+/// binary-coercible to the opclass input type (PG 42804 `operator class "x" does not accept data
+/// type y`).
+fn resolve_opclass(b: &mut Binder, n: &ObjectName, key_type: Option<Oid>, am: IndexAm) -> Result<Oid> {
     let qn: QualName = b.qual(n)?;
     let env: &CatalogEnv = b.env;
-    let user = env
-        .lookup_opclass(method.am_oid(), qn.schema_str(), &qn.name)?
-        .filter(|oid| builtin_opclass(*oid).is_none());
-    let Some(oid) = user else {
-        return resolve_builtin_opclass(b, n, key_type, method);
-    };
-    // `require_key_rule` refuses the classes an index cannot be built with.
-    let input_type = match equivalent_btree_opclass(env, oid).and_then(builtin_opclass) {
-        Some(builtin) => builtin.input_type,
-        None => env.opclass_info(oid).map_or(0, |c| c.input_type),
-    };
-    check_opclass_type(b, &qn, key_type, input_type)?;
+    // PG raises these without parser_errposition: no POSITION field.
+    let oid = env
+        .lookup_opclass(am.oid(), qn.schema_str(), &qn.name)?
+        .ok_or_else(|| opclass_does_not_exist(&qn.display(), &am.name(b)))?;
+    let input = index_am::opclass_input_type(env, oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for opclass {oid}")))?;
+    check_opclass_type(b, &qn, key_type, input)?;
     Ok(oid)
 }
 
@@ -438,25 +470,6 @@ fn check_opclass_type(b: &mut Binder, qn: &QualName, key_type: Option<Oid>, inpu
         }
     }
     Ok(())
-}
-
-/// [`resolve_opclass`] among the builtin classes only.
-fn resolve_builtin_opclass(
-    b: &mut Binder,
-    n: &ObjectName,
-    key_type: Option<Oid>,
-    method: IndexMethod,
-) -> Result<Oid> {
-    let qn: QualName = b.qual(n)?;
-    let visible = qn.schema_str().is_none_or(|s| s == "pg_catalog");
-    let am = method.am_oid();
-    let row = builtin_opclass_rows()
-        .iter()
-        .find(|r| visible && r.method == am && r.name == qn.name)
-        // PG raises these without parser_errposition: no POSITION field.
-        .ok_or_else(|| opclass_does_not_exist(&qn.display(), method.name()))?;
-    check_opclass_type(b, &qn, key_type, row.input_type)?;
-    Ok(row.oid)
 }
 
 /// INCLUDE columns: plain existing columns (42703 otherwise).

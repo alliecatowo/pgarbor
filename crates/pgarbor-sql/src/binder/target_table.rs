@@ -156,14 +156,13 @@ pub fn open_target_table(
             ));
         }
         RelKind::ForeignTable => {
-            let msg = match kind {
-                DmlKind::Insert | DmlKind::Copy => format!("cannot insert into foreign table \"{}\"", rel.name),
-                DmlKind::Update => format!("cannot update foreign table \"{}\"", rel.name),
-                DmlKind::Delete => format!("cannot delete from foreign table \"{}\"", rel.name),
-            };
-            return Err(reject(SqlState::FEATURE_NOT_SUPPORTED, msg, pos));
+            // Without the wrapper's callbacks PostgreSQL's planner cannot open the table at all.
+            return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
         }
-        RelKind::Index | RelKind::PartitionedIndex | RelKind::Sequence | RelKind::CompositeType | RelKind::Toast => {
+        RelKind::Toast => {
+            return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), pos));
+        }
+        RelKind::Index | RelKind::PartitionedIndex | RelKind::Sequence | RelKind::CompositeType => {
             return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", rel.name), pos));
         }
     }

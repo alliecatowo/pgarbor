@@ -115,7 +115,9 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::CurrentOf(args) => {
             let at = crate::cursors::current_row(ex, args)?;
             let here = args.get(2).map(|a| eval(ex, a, row)).transpose()?;
-            Ok(Datum::Bool(matches!((at, here), (Some(at), Some(Datum::Int8(id))) if at == id as u64)))
+            // The row identity slot of the scan.
+            let here = here.filter(|d| !matches!(d, Datum::Null)).map(|d| pgarbor_types::tid::to_rowid(&d)).transpose()?;
+            Ok(Datum::Bool(at.is_some() && at == here))
         }
         ExprKind::JsonTable(_) => Err(PgError::internal("JSON_TABLE outside a FROM item")),
     }
@@ -174,10 +176,17 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
     } else {
         match &v {
             Datum::Record(fields) => {
+                // A composite value keeps a slot for each dropped attribute of its type, which the
+                // test skips. The names of those slots are ordinary names, so ask the catalog.
+                let env = &ex.cx.se.env;
+                let ty = pgarbor_types::registry::base_type(env, n.arg.ty.oid);
+                let attrs = pgarbor_types::TypeEnv::composite_fields(env, ty);
+                let dropped = |i: usize| attrs.as_ref().and_then(|a| a.get(i)).is_some_and(|a| a.dropped);
+                let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
                 if n.is_null {
-                    fields.iter().all(|f| f.is_null())
+                    live.all(|f| f.is_null())
                 } else {
-                    fields.iter().all(|f| !f.is_null())
+                    live.all(|f| !f.is_null())
                 }
             }
             Datum::Null => n.is_null,

@@ -627,8 +627,11 @@ impl<'a> CatalogTxn<'a> {
                     }
                     true
                 }
-                ObjClass::AccessMethod => self.drop_ext_object(a)?,
-                ObjClass::Tablespace | ObjClass::Policy => {
+                ObjClass::AccessMethod
+                | ObjClass::ForeignDataWrapper
+                | ObjClass::ForeignServer
+                | ObjClass::UserMapping => self.drop_ext_object(a)?,
+                ObjClass::Tablespace | ObjClass::Policy | ObjClass::ParameterAcl => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };
@@ -646,8 +649,14 @@ impl<'a> CatalogTxn<'a> {
     /// Delete a pg_class entry: relation, index or sequence.
     fn drop_pg_class(&mut self, oid: Oid) -> Result<()> {
         if let Some((kind, rowtype, array)) = self.data.relations.get(&oid).map(|r| (r.kind, r.rowtype, r.array_type)) {
+            let toast = self.data.relations.get(&oid).and_then(|r| r.toast);
             self.remove(ObjKind::Relation, oid)?;
             self.forget_relation_stats(oid)?;
+            if let Some(toast) = toast {
+                self.forget_relation_stats(toast.table)?;
+                self.clear_descriptions(class_oid::PG_CLASS, toast.table)?;
+                self.clear_descriptions(class_oid::PG_CLASS, toast.index)?;
+            }
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
             }
@@ -786,8 +795,10 @@ mod tests {
             replica_identity: ReplicaIdentity::Default,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
+            foreign: None,
             view: None,
             partition_key: None,
             partition_of: None,
@@ -836,6 +847,7 @@ mod tests {
             table: T,
             owner: 10,
             method: IndexMethod::Btree,
+            user_am: 0,
             keys: vec![IndexKey {
                 column: Some(1),
                 expr: None,

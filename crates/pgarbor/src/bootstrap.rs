@@ -21,8 +21,8 @@
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
-//!      role/database settings (`Role::config` / database config entries `name=value`, source
-//!      `Database`/`User`), then startup assignments (`GucSource::Client`): `application_name`, then each
+//!      stored settings (`name=value` entries of every role, the database, the role, and the role in the
+//!      database), then startup assignments (`GucSource::Client`): `application_name`, then each
 //!      `startup_gucs` entry in order (errors fail the connection with the SET error as FATAL), then
 //!      `session_authorization = user`, `is_superuser = on/off` via `force_value`;
 //!   7. PRNG seed from `pgarbor_core::session::random_bytes(8)`;
@@ -40,13 +40,15 @@ use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
+use pgarbor_exec::context::{GucAccess, ParameterRights};
 
 use crate::database::Database;
-use crate::guc::{GucScope, GucSource, GucTable};
+use crate::guc::{GucSource, GucTable};
 use crate::notify::ListenState;
 use crate::portal::PortalStore;
 use crate::prepared::PreparedStore;
 use crate::session::Session;
+use crate::session_utility::{settable_role, settable_session_user};
 use crate::txn_block::BlockState;
 use crate::types::{RoleAuth, SessionOptions};
 
@@ -213,7 +215,8 @@ fn build_session(
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
-    let notices = apply_startup_gucs(&guc, &opts, role, database).map_err(fatal)?;
+    guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
+    let notices = apply_startup_gucs(&guc, &opts, snapshot, role, database).map_err(fatal)?;
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
     let mut session = Session {
@@ -249,40 +252,63 @@ fn build_session(
     Ok(session)
 }
 
-/// A `role` given by startup options or stored settings takes effect like `SET ROLE`; one the login
-/// role may not set is dropped (PG warns and keeps `none`). Returns the current user.
+/// A `role` given by startup options or stored settings takes effect like `SET ROLE`, and is what RESET ROLE
+/// returns to. `apply_startup_gucs` checked it. Returns the current user.
 fn apply_login_role(guc: &GucTable, snapshot: &CatalogSnapshot, role: &CatRole, database: &CatDatabase) -> Result<Oid> {
     let wanted = guc.show("role")?;
     if wanted == "none" {
         return Ok(role.oid);
     }
     let graph = RoleGraph::build(snapshot, database.oid)?;
-    let target = match snapshot.role_by_name(&wanted) {
-        Some(r) if graph.can_set_role(role.oid, r.oid)? => r.oid,
-        _ => {
-            guc.force_value("role", "none")?;
-            return Ok(role.oid);
-        }
-    };
-    guc.set_internal("role_oid", &target.to_string(), GucScope::Session)?;
+    let target = settable_role(snapshot, &graph, role.oid, &wanted)?;
+    guc.set_connection_value("role_oid", &target.to_string(), GucSource::Override)?;
     guc.force_value("is_superuser", if graph.is_superuser(target) { "on" } else { "off" })?;
     Ok(target)
 }
 
-/// Startup GUC assignments from lowest to highest priority: database settings, role settings (PG
-/// `process_settings`: database-only before role-only, so the role wins), `application_name`,
-/// `startup_gucs`, then
+/// Startup GUC assignments from lowest to highest priority: stored settings (PG `process_settings`: every role,
+/// the database, the role, the role in the database), `application_name`, `startup_gucs`, then
 /// `session_authorization` and `is_superuser` forced from the validated role. A stored setting that
 /// cannot be applied is skipped with a WARNING notice (returned), never a failed connection.
-fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, database: &CatDatabase) -> Result<Vec<PgError>> {
-    let mut notices = Vec::new();
-    for entry in &database.config {
-        let (name, value) = split_setting(entry)?;
-        notices.extend(guc.apply_stored(name, value, GucSource::Database, database.superuser_config.contains(entry)));
-    }
-    for entry in &role.config {
-        let (name, value) = split_setting(entry)?;
-        notices.extend(guc.apply_stored(name, value, GucSource::User, role.superuser_config.contains(entry)));
+fn apply_startup_gucs(
+    guc: &GucTable,
+    opts: &SessionOptions,
+    snapshot: &CatalogSnapshot,
+    role: &CatRole,
+    database: &CatDatabase,
+) -> Result<Vec<PgError>> {
+    let graph = RoleGraph::build(snapshot, database.oid)?;
+    // The user who connected outranks a stored or requested `session_authorization`, which is only checked.
+    let check = |name: &str, value: &str| -> Result<()> {
+        if name.eq_ignore_ascii_case("session_authorization") {
+            settable_session_user(snapshot, &graph, role.oid, value)?;
+        } else if name.eq_ignore_ascii_case("role") && value != "none" {
+            settable_role(snapshot, &graph, role.oid, value)?;
+        }
+        Ok(())
+    };
+    let held = |role: Oid, database: Oid| {
+        let settings = snapshot.role_settings().filter(move |s| s.role == role && s.database == database);
+        settings.flat_map(|s| s.config.iter().map(|e| (e, s.superuser_config.contains(e)))).collect::<Vec<_>>()
+    };
+    let levels = [
+        (GucSource::Global, held(0, 0)),
+        (GucSource::Database, database.config.iter().map(|e| (e, database.superuser_config.contains(e))).collect()),
+        (GucSource::User, role.config.iter().map(|e| (e, role.superuser_config.contains(e))).collect()),
+        (GucSource::DatabaseUser, held(role.oid, database.oid)),
+    ];
+    let mut warnings = Vec::new();
+    for (source, entries) in levels {
+        let mut of_level = Vec::new();
+        for (entry, authorized) in entries {
+            let (name, value) = split_setting(entry)?;
+            match check(name, value) {
+                Ok(()) => of_level.extend(guc.apply_stored(name, value, source, authorized)),
+                Err(e) => of_level.push(e.with_severity(Severity::Warning)),
+            }
+        }
+        // PG reads the strongest level first, so its warnings come first.
+        warnings.splice(0..0, of_level);
     }
     // What the client asked for outranks the stored settings (PG `GucSource` order), so it goes on
     // top and becomes the value RESET returns to.
@@ -290,12 +316,13 @@ fn apply_startup_gucs(guc: &GucTable, opts: &SessionOptions, role: &CatRole, dat
         guc.apply_startup("application_name", &opts.application_name, GucSource::Client)?;
     }
     for (name, value) in &opts.startup_gucs {
+        check(name, value)?;
         guc.apply_startup(name, value, GucSource::Client)?;
     }
-    guc.force_value("session_authorization", &opts.user)?;
-    guc.force_value("session_authorization_oid", &role.oid.to_string())?;
+    guc.set_connection_value("session_authorization", &opts.user, GucSource::Override)?;
+    guc.set_connection_value("session_authorization_oid", &role.oid.to_string(), GucSource::Override)?;
     guc.force_value("is_superuser", if role.superuser { "on" } else { "off" })?;
-    Ok(notices)
+    Ok(warnings)
 }
 
 /// Split a stored `name=value` setting at the first `=`.

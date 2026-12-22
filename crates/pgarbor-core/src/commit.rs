@@ -147,11 +147,18 @@ impl Txn {
                 return Err(e);
             }
         };
-        if let Err(e) = flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &mut w) {
-            w.abort();
-            self.abandon_commit();
-            return Err(e);
-        }
+        let applied = self.save_slot_counters().and_then(|saved| {
+            flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &mut w)?;
+            Ok(saved)
+        });
+        let slot_counters = match applied {
+            Ok(saved) => saved,
+            Err(e) => {
+                w.abort();
+                self.abandon_commit();
+                return Err(e);
+            }
+        };
         // Lets a snapshot tell that this id is finished as soon as the head shows the commit.
         let commit_seq = w.commit_seq();
         self.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
@@ -175,6 +182,8 @@ impl Txn {
         } else if !seq_relids.is_empty() {
             engine.sequences().invalidate_keys(&self.branch, self.database, &seq_relids);
         }
+        self.slot_counters_saved(&slot_counters);
+        self.finish_versions(true);
         // The commit is durable; a lock-release failure cannot undo it.
         let _ = self.release_all();
         // 6. Session activity.
@@ -257,6 +266,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
         for oid in dropped {
             ops::remove_database(&mut t, &branch, oid)?;
         }
+        directory::store_next_xid(&mut t, txn.engine.peek_next_txn_id())?;
         t.root()
     };
     w.set_directory_root(new_dir);

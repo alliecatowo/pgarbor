@@ -19,7 +19,7 @@ use crate::index::strip_collate;
 use std::ops::Range;
 
 use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
-use pgarbor_catalog::model::StoredExpr;
+use pgarbor_catalog::model::{IndexMethod, StoredExpr};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
@@ -123,6 +123,7 @@ pub(crate) fn bitmap_scan(
         recheck,
         filter: make_and(rest),
         with_rowid: scan.with_rowid,
+        system: scan.system.clone(),
         needed: vec![true; out.len()],
     };
     let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out.to_vec());
@@ -140,8 +141,8 @@ pub(crate) fn bitmap_scan(
 /// every row (or range of rows), too much to repeat for each outer row of a join.
 fn reads_matches_only(rule: KeyRule) -> bool {
     match rule {
-        KeyRule::Hash | KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath => true,
-        KeyRule::Ordered | KeyRule::MinMax | KeyRule::Scan | KeyRule::TsVector => false,
+        KeyRule::Hash | KeyRule::HashBy | KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath => true,
+        KeyRule::Ordered | KeyRule::Compared | KeyRule::MinMax | KeyRule::Scan | KeyRule::TsVector => false,
     }
 }
 
@@ -206,7 +207,10 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     let env: &'c CatalogEnv = st.ctx.env;
     let mut out = Vec::new();
     'next: for index in env.snapshot().indexes_of(table.oid) {
-        if !index.valid || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered)) {
+        if !index.valid
+            || index.method == IndexMethod::Btree
+            || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
+        {
             continue;
         }
         let mut predicate = Vec::new();
@@ -356,7 +360,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
             let (op, key, value) = if is_key(&o.args[0]) {
                 (o.op.clone(), &o.args[0], &o.args[1])
             } else if is_key(&o.args[1]) {
-                (commuted(&o.op)?, &o.args[1], &o.args[0])
+                (commuted(env, &o.op)?, &o.args[1], &o.args[0])
             } else {
                 return None;
             };
@@ -397,8 +401,8 @@ fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<Pr
 /// Whether a search of key `k` takes operands of type `ty` as they are.
 fn takes_operand(env: &CatalogEnv, k: &Key, ty: Oid) -> bool {
     match k.rule {
-        KeyRule::Ordered => false,
-        KeyRule::Hash | KeyRule::MinMax => same_encoding(env, ty, k.ty.oid),
+        KeyRule::Ordered | KeyRule::Compared => false,
+        KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax => same_encoding(env, ty, k.ty.oid),
         KeyRule::GinArray => {
             let elem = |oid: Oid| env.type_info(registry::base_type(env, oid)).map(|i| i.elem).filter(|e| *e != 0);
             elem(ty).zip(elem(k.ty.oid)).is_some_and(|(v, key)| same_encoding(env, v, key))
@@ -433,7 +437,7 @@ fn same_encoding(env: &dyn TypeEnv, a: Oid, b: Oid) -> bool {
 }
 
 /// The operator with its operands swapped, for operators that have one.
-fn commuted(op: &OpRef) -> Option<OpRef> {
-    let c = builtin_operator(builtin_operator(op.op)?.commutator)?;
-    Some(OpRef { op: c.oid, proc: c.proc, name: c.name.to_string(), volatility: op.volatility, strict: op.strict, collation: op.collation })
+fn commuted(env: &CatalogEnv, op: &OpRef) -> Option<OpRef> {
+    let c = env.operator_info(env.operator_info(op.op)?.commutator)?;
+    Some(OpRef { op: c.oid, proc: c.proc, name: c.name, volatility: op.volatility, strict: op.strict, collation: op.collation })
 }

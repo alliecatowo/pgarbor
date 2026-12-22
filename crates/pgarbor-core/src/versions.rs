@@ -1,0 +1,255 @@
+//! What one transaction records about the row versions it writes, ends and locks (amendment
+//! `pgarbor-common-row-versions`): its command counter, the ids of its subtransactions, and the slot
+//! numbers (`ctid`) of the tables it rewrote.
+use crate::alloc;
+use crate::locks::mode::LockMode;
+use crate::rowmarks::{EndedRun, StorageKey};
+use crate::txn::Txn;
+use crate::types::SubXactId;
+use pgarbor_common::{PgError, RelId, Result, RowHeader, SqlState};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+/// Tables whose rows this transaction moved to a new, empty storage (TRUNCATE, VACUUM FULL, a
+/// rewrite), which numbers its slots from 1.
+pub(crate) type Storages = BTreeMap<RelId, NewStorage>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NewStorage {
+    id: u64,
+    next: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TxnVersions {
+    /// PG `currentCommandId`.
+    command: u32,
+    command_used: bool,
+    /// Ids of the subtransactions that wrote, by subxact.
+    sub_xids: BTreeMap<u32, u64>,
+    /// Every id this transaction stamped or marked rows with, rolled-back subtransactions included.
+    own: BTreeSet<u64>,
+    /// PG combo command ids: (inserting, deleting command) of versions this transaction both wrote and
+    /// ended, which have room for one number only.
+    combos: HashMap<(u32, u32), u32>,
+    ended: Vec<EndedRun>,
+    storages: Storages,
+    /// Tables that hold slots their row ids do not tell.
+    moved: BTreeSet<RelId>,
+}
+
+impl TxnVersions {
+    /// PG `CommandCounterIncrement`: a command id no command used is not consumed.
+    pub(crate) fn end_command(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.command_used) {
+            self.command = self.command.checked_add(1).filter(|c| *c != u32::MAX).ok_or_else(|| {
+                PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "cannot have more than 2^32-2 commands in a transaction",
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The current command changes the catalog.
+    pub(crate) fn use_command(&mut self) {
+        self.command_used = true;
+    }
+
+    pub(crate) fn storages(&self) -> Storages {
+        self.storages.clone()
+    }
+
+    fn combo(&mut self, cmin: u32, cmax: u32) -> u32 {
+        let next = self.combos.len() as u32;
+        *self.combos.entry((cmin, cmax)).or_insert(next)
+    }
+
+    fn note_ended(&mut self, xid: u64, key: StorageKey, slot: u64) {
+        if let Some(run) = self.ended.last_mut().filter(|r| r.xid == xid && r.key == key) {
+            if run.last.checked_add(1) == Some(slot) {
+                run.last = slot;
+                return;
+            }
+        }
+        self.ended.push(EndedRun { xid, key, first: slot, last: slot });
+    }
+}
+
+/// Slots reserved beyond the last one used when the counter is saved, so that a table's updates do not
+/// write it with every commit. None for a table under 1024 slots: there the counter is exact.
+fn reserve(next: u64) -> u64 {
+    next.saturating_add(next / 1024)
+}
+
+impl Txn {
+    /// Id that stamps the rows written now: that of the innermost subtransaction, assigned on first
+    /// use after its parents' (PG `GetCurrentTransactionId`).
+    pub fn write_xid(&mut self) -> u64 {
+        // The id that `txid_current()` reports, so a row's `xmin` and `xmax` compare equal to it.
+        let top = self.request_xid().0;
+        self.versions.own.insert(top);
+        if self.current_subxact() == SubXactId::TOP {
+            return top;
+        }
+        let mut xid = top;
+        for level in &self.savepoints {
+            xid = *self.versions.sub_xids.entry(level.subxact.0).or_insert_with(|| self.engine.next_txn_id().0);
+            self.versions.own.insert(xid);
+        }
+        xid
+    }
+
+    /// Command id for a statement that writes or locks rows. Each caller gets its own: a statement
+    /// nested in another (a trigger's, a function's) comes after it.
+    pub fn next_command(&mut self) -> Result<u32> {
+        self.versions.end_command()?;
+        self.versions.command_used = true;
+        Ok(self.versions.command)
+    }
+
+    fn storage_key(&self, relid: RelId) -> StorageKey {
+        let storage = match self.versions.storages.get(&relid) {
+            Some(new) => new.id,
+            None => self.engine.ids().storage_of(&(self.branch, self.database, relid)),
+        };
+        StorageKey { branch: self.branch, database: self.database, relid, storage }
+    }
+
+    /// Row ids and slots of `n` new rows.
+    pub fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+        if n == 0 {
+            return Ok((0..0, 0..0));
+        }
+        let own_storage = self.versions.storages.contains_key(&relid);
+        let (rowids, slots, saved) = alloc::next_rows(self, relid, n, if own_storage { 0 } else { n })?;
+        let slots = if own_storage { self.alloc_slots(relid, n)? } else { slots };
+        if saved || slots.start != rowids.start {
+            self.versions.moved.insert(relid);
+        }
+        Ok((rowids, slots))
+    }
+
+    /// Slots for the new versions of `n` existing rows.
+    pub fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
+        if let Some(new) = self.versions.storages.get_mut(&relid) {
+            let start = new.next;
+            new.next = start.checked_add(n).ok_or_else(|| alloc::exhausted_rowids(relid))?;
+            return Ok(start..new.next);
+        }
+        self.versions.moved.insert(relid);
+        Ok(alloc::next_rows(self, relid, 0, n)?.1)
+    }
+
+    /// The table gets a new, empty storage: slots start at 1 again if this transaction commits.
+    pub fn new_storage(&mut self, relid: RelId) {
+        let id = self.engine.ids().new_storage_id();
+        self.versions.storages.insert(relid, NewStorage { id, next: 1 });
+    }
+
+    /// This transaction locked the row version `v` (PG `heap_lock_tuple`).
+    pub fn lock_version(&mut self, relid: RelId, v: &RowHeader, mode: LockMode) {
+        let xid = self.write_xid();
+        let key = self.storage_key(relid);
+        let own = |x: u64| self.versions.own.contains(&x);
+        self.engine.row_marks().lock_version(key, v.slot, v.xmax, xid, &own, mode);
+    }
+
+    /// Command `cid` deletes or replaces the row version `v`. Returns the `xmax` a replacement is
+    /// written with.
+    pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
+        let xid = self.write_xid();
+        let key = self.storage_key(relid);
+        let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
+        self.versions.note_ended(xid, key, v.slot);
+        self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid)
+    }
+
+    /// `xmax` and `cmin`/`cmax` of the row version `v` as of now. PostgreSQL stores one command id per
+    /// version, so `cmin` and `cmax` read the same.
+    pub fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
+        match self.engine.row_marks().get(&self.storage_key(relid), v.slot) {
+            Some(mark) => (mark.xmax, mark.cid.unwrap_or(v.cid)),
+            None => (v.xmax, v.cid),
+        }
+    }
+
+    /// `ROLLBACK TO`: the subtransactions from `from` on are over. Commands and slots stay consumed.
+    pub(crate) fn rollback_versions(&mut self, from: SubXactId, storages: Storages) {
+        let aborted: Vec<u64> = self.versions.sub_xids.range(from.0..).map(|(_, x)| *x).collect();
+        let undone = std::mem::replace(&mut self.versions.storages, storages);
+        for (relid, new) in undone {
+            match self.versions.storages.get_mut(&relid) {
+                Some(kept) if kept.id == new.id => kept.next = new.next,
+                _ => {
+                    let key = StorageKey { branch: self.branch, database: self.database, relid, storage: new.id };
+                    self.engine.row_marks().forget_storage(&key);
+                }
+            }
+        }
+        if !aborted.is_empty() {
+            self.versions.ended.retain(|run| !aborted.contains(&run.xid));
+            self.engine.row_marks().finish(&aborted, 0, Vec::new());
+        }
+    }
+
+    /// Add the slot counters this commit must save to its writes. Runs inside the storage writer, so
+    /// that a later commit never saves a smaller counter. Returns what [`Txn::slot_counters_saved`]
+    /// records once the commit is durable.
+    pub(crate) fn save_slot_counters(&mut self) -> Result<Vec<(RelId, u64)>> {
+        let mut saved = Vec::new();
+        for (relid, new) in self.versions.storages() {
+            if new.next == 1 {
+                self.overlay.delete(&pgarbor_common::rowver::slot_counter_key(relid))?;
+            } else {
+                saved.push((relid, reserve(new.next)));
+            }
+        }
+        for relid in &self.versions.moved {
+            if !self.versions.storages.contains_key(relid)
+                && let Some(next) = self.engine.ids().unsaved_slots(&(self.branch, self.database, *relid))
+            {
+                saved.push((*relid, reserve(next)));
+            }
+        }
+        for (relid, next) in &saved {
+            self.overlay.put(&pgarbor_common::rowver::slot_counter_key(*relid), &next.to_be_bytes())?;
+        }
+        Ok(saved)
+    }
+
+    /// The commit that wrote `saved` is durable. The tables' locks are still held.
+    pub(crate) fn slot_counters_saved(&mut self, saved: &[(RelId, u64)]) {
+        let of = |relid: RelId| (self.branch, self.database, relid);
+        for (relid, new) in &self.versions.storages {
+            let old = self.engine.ids().install_storage(&of(*relid), new.id, new.next);
+            let key = StorageKey { branch: self.branch, database: self.database, relid: *relid, storage: old };
+            self.engine.row_marks().forget_storage(&key);
+        }
+        for (relid, next) in saved {
+            self.engine.ids().slots_saved(&of(*relid), *next);
+        }
+    }
+
+    /// The transaction ended: other transactions stop seeing it as a holder of rows. Idempotent.
+    pub(crate) fn finish_versions(&mut self, committed: bool) {
+        let versions = std::mem::take(&mut self.versions);
+        let marks = self.engine.row_marks();
+        if !committed {
+            for (relid, new) in &versions.storages {
+                let key = StorageKey { branch: self.branch, database: self.database, relid: *relid, storage: new.id };
+                marks.forget_storage(&key);
+            }
+        }
+        if !versions.own.is_empty() {
+            let own: Vec<u64> = versions.own.into_iter().collect();
+            marks.finish(&own, self.engine.peek_next_txn_id(), if committed { versions.ended } else { Vec::new() });
+        }
+        marks.prune(|| {
+            let sessions = self.engine.sessions().all();
+            let others = sessions.iter().filter(|s| s.id != self.session.id);
+            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX)
+        });
+    }
+}

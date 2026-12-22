@@ -23,7 +23,7 @@
 //! (`error::relation_vanished`).
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, KeyRule};
+use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -33,9 +33,9 @@ use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, BoundArg, ExprCtx};
-use pgarbor_sql::binder::stored::bind_stored_expr;
+use pgarbor_sql::binder::stored::{bind_stored_expr, spell_out_row};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
-use pgarbor_types::catalog_data::{builtin_operator, Volatility};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::physical::StoredColumn;
@@ -110,6 +110,9 @@ pub struct IndexDesc {
     pub method: IndexMethod,
     /// How entries are made from each key, parallel to `keys` (`pgarbor_catalog::index_am`).
     pub rules: Vec<KeyRule>,
+    /// Support function 1 of the user operator class of each key whose rule calls it (`Compared`,
+    /// `HashBy`), parallel to `keys`.
+    pub support: Vec<Option<OpRef>>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
@@ -269,6 +272,9 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     // so its (partitioned) indexes and outgoing foreign keys are maintained on the partitions.
     // A view has no rows either, but its triggers are handed the view's row shape.
     let triggered_view = rel.kind == RelKind::View && snap.triggers_of(oid).next().is_some();
+    if rel.kind == RelKind::ForeignTable {
+        return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+    }
     if !triggered_view && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
         return Err(relation_vanished(oid));
     }
@@ -520,13 +526,16 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     let mut keys = Vec::with_capacity(i.key_columns().len());
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
     let mut rules = Vec::with_capacity(i.key_columns().len());
+    let mut support = Vec::with_capacity(i.key_columns().len());
     for k in i.key_columns() {
-        rules.push(match i.method {
-            IndexMethod::Btree => KeyRule::Ordered,
-            // CREATE INDEX accepts only operator classes that have a rule.
-            _ => key_rule(&se.env, k.opclass).ok_or_else(|| {
-                PgError::internal(format!("index \"{}\" has unsupported operator class {}", i.name, k.opclass))
-            })?,
+        // CREATE INDEX accepts only operator classes that have a rule.
+        let rule = key_rule(&se.env, k.opclass).ok_or_else(|| {
+            PgError::internal(format!("index \"{}\" has unsupported operator class {}", i.name, k.opclass))
+        })?;
+        rules.push(rule);
+        support.push(match rule {
+            KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, &i.name)?),
+            _ => None,
         });
         keys.push(index_key_desc(se, table, k)?);
         key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
@@ -565,8 +574,17 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         constraint,
         method: i.method,
         rules,
+        support,
         options: i.options.clone(),
     })
+}
+
+/// Support function 1 of a user operator class. Like PostgreSQL, index code calls it without looking
+/// at EXECUTE.
+fn support_function(se: &SessionEnv, opclass: Oid, index: &str) -> Result<OpRef> {
+    let proc = support_proc(&se.env, opclass, 1)
+        .ok_or_else(|| PgError::internal(format!("missing support function 1 for index \"{index}\"")))?;
+    Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation: 0 })
 }
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
@@ -713,6 +731,10 @@ fn bind_stored_text_as(
         // Unimplemented features of a stored expression keep their 0A000 so they are not masked.
         Err(e) if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED => return Err(e),
         Err(_) => return Err(PgError::internal("could not bind stored expression")),
+    };
+    let bound = match env.snapshot().relation(rel_oid) {
+        Some(rel) => spell_out_row(bound, rel_oid, rel.columns.iter().map(|c| (c.name.as_str(), c.type_id, c.dropped)))?,
+        None => bound,
     };
     match target {
         None => Ok(bound),
