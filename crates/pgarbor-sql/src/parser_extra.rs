@@ -2591,37 +2591,65 @@ fn parse_alter_index_rename(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name {ATTACH PARTITION p {FOR VALUES ..|DEFAULT} | DETACH PARTITION p
-/// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX [IF EXISTS] name ATTACH PARTITION p` (PG `partition_cmd`,
-/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). Declarative partitioning is
-/// not implemented, so the statement is 0A000 once its head parses; the bound expressions are not parsed.
+/// [CONCURRENTLY|FINALIZE]}` and `ALTER INDEX name ATTACH PARTITION p` (PG `partition_cmd`,
+/// `AT_AttachPartition` / `AT_DetachPartition` / `AT_AttachPartitionIndex`). DETACH is 0A000.
 fn parse_alter_partition_cmd(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     let is_index = cx.word("INDEX");
     if !is_index {
         cx.expect_word("TABLE")?;
     }
-    parse_if_exists(cx)?;
+    let if_exists = parse_if_exists(cx)?;
+    // PG: `ALTER INDEX IF EXISTS` has no partition command.
+    if is_index && if_exists {
+        while !is_word(&cx.peek(), "ATTACH") && !is_eof(&cx.peek()) {
+            cx.p.next_token();
+        }
+        return Err(cx.fail_here());
+    }
     if !is_index {
         cx.word("ONLY");
     }
-    cx.object_name()?;
+    let name = cx.object_name()?;
     let attach = cx.word("ATTACH");
     if !attach {
         cx.expect_word("DETACH")?;
     }
     cx.expect_word("PARTITION")?;
-    cx.object_name()?;
-    if attach && !is_index && !(cx.word("DEFAULT") || cx.word("FOR")) {
+    let partition = cx.object_name()?;
+    if !attach {
+        while !is_eof(&cx.peek()) {
+            cx.p.next_token();
+        }
+        return Ok(unsupported("ALTER TABLE ... DETACH PARTITION"));
+    }
+    if is_index {
+        return Ok(ExtraStatement::AttachIndexPartition { name, partition });
+    }
+    let for_values = Box::new(partition_for_values(cx)?);
+    Ok(ExtraStatement::AttachPartition { if_exists, name, partition, for_values })
+}
+
+/// The bound of ATTACH PARTITION. sqlparser only parses it as part of `CREATE TABLE ... PARTITION OF`,
+/// so the remaining tokens (with their source spans) are parsed behind such a head.
+fn partition_for_values(cx: &mut Cx<'_>) -> Result<sqlparser::ast::ForValues> {
+    if !(is_word(&cx.peek(), "FOR") || is_word(&cx.peek(), "DEFAULT")) {
         return Err(cx.fail_here());
     }
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let head = sqlparser::tokenizer::Tokenizer::new(&dialect, "CREATE TABLE c PARTITION OF p ")
+        .tokenize_with_location();
+    let mut tokens = head.map_err(|_| cx.fail_here())?;
     while !is_eof(&cx.peek()) {
-        cx.p.next_token();
+        tokens.push(cx.p.next_token());
     }
-    Ok(unsupported(match (is_index, attach) {
-        (true, _) => "ALTER INDEX ... ATTACH PARTITION",
-        (false, true) => "ALTER TABLE ... ATTACH PARTITION",
-        (false, false) => "ALTER TABLE ... DETACH PARTITION",
-    }))
+    let mut parser = sqlparser::parser::Parser::new(&dialect).with_tokens_with_locations(tokens);
+    let parsed = parser.parse_statement();
+    let complete = parser.peek_token().token == Token::EOF;
+    match parsed {
+        Ok(sqlparser::ast::Statement::CreateTable(ct)) if complete => ct.for_values.ok_or_else(|| cx.fail_here()),
+        _ => Err(cx.fail_here()),
+    }
 }
 
 /// One subcommand of ALTER INDEX / ALTER VIEW: `RESET (name, ...)`, `SET (name [= value], ...)`, or
@@ -2801,13 +2829,10 @@ mod tests {
                 action: AlterMatViewAction::SetSchema(ident("s")),
             }
         );
-        assert_eq!(
-            ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"),
-            ExtraStatement::Unsupported { feature: "ALTER TABLE ... ATTACH PARTITION".into() }
-        );
+        assert!(matches!(ok("ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)"), ExtraStatement::AttachPartition { .. }));
         assert_eq!(
             ok("ALTER INDEX p ATTACH PARTITION c"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... ATTACH PARTITION".into() }
+            ExtraStatement::AttachIndexPartition { name: name(&["p"]), partition: name(&["c"]) }
         );
     }
 

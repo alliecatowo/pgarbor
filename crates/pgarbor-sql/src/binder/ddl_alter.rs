@@ -1726,6 +1726,82 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     })))
 }
 
+/// ALTER TABLE ... ATTACH PARTITION.
+pub fn bind_attach_partition(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    partition: &ObjectName,
+    for_values: &sqlparser::ast::ForValues,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+        if if_exists {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER TABLE".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            });
+        }
+        return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
+    };
+    if kind != RelKind::PartitionedTable {
+        return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind)));
+    }
+    let child = qualify(b, partition)?;
+    let Some((child_oid, child_kind)) = lookup_target(b, &child)? else {
+        return Err(b.env.missing_relation(child.schema_str(), &child.name));
+    };
+    match child_kind {
+        RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::Index | RelKind::PartitionedIndex | RelKind::CompositeType => {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", child.name))
+                .with_detail(format!("This operation is not supported for {}.", kind_plural(child_kind))));
+        }
+        other => return Err(errors::alter_action_not_supported("ATTACH PARTITION", &child.name, kind_plural(other))),
+    }
+    let parent = b
+        .env
+        .snapshot()
+        .relation(oid)
+        .cloned()
+        .ok_or_else(|| PgError::internal("partitioned table vanished"))?;
+    let after = super::ddl_partition::after_parent_name(b, partition);
+    let of = super::ddl_partition::bind_partition_bound(b, &parent, for_values, after)?;
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Table,
+        commands: vec![AlterTableCmd::AttachPartition { child: child_oid, of: Box::new(of) }],
+        only: false,
+    })))
+}
+
+/// ALTER INDEX ... ATTACH PARTITION.
+pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition: &ObjectName) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+        return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
+    };
+    match kind {
+        RelKind::PartitionedIndex => {}
+        RelKind::Index => return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind))),
+        _ => return Err(errors::not_a(&qn.name, "index")),
+    }
+    let child = qualify(b, partition)?;
+    let index = match lookup_target(b, &child)? {
+        Some((index, RelKind::Index | RelKind::PartitionedIndex)) => index,
+        Some(_) => {
+            return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("\"{}\" is not an index", child.name)))
+        }
+        None => return Err(b.env.missing_relation(child.schema_str(), &child.name)),
+    };
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
+        relation: oid,
+        keyword: AlterRelKeyword::Index,
+        commands: vec![AlterTableCmd::AttachIndexPartition { index }],
+        only: false,
+    })))
+}
+
 /// ALTER TABLE.
 pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatement> {
     if at.location.is_some() {

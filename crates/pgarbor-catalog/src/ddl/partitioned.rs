@@ -148,7 +148,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         if let Some(p) = &spec.extra.partition_of {
-            self.clone_parent_indexes(p.parent, table)?;
+            self.clone_parent_indexes(p.parent, table, true)?;
         }
         Ok(())
     }
@@ -188,6 +188,158 @@ impl<'a> CatalogTxn<'a> {
         if let (Some(def), false) = (default_part, bound.is_default()) {
             self.follow_up(FollowUp::ValidatePartitionRows { table: def, default_update: true });
         }
+        Ok(())
+    }
+
+    /// ALTER TABLE `parent` ATTACH PARTITION `child` (PG `ATExecAttachPartition`).
+    pub fn attach_partition(&mut self, parent: Oid, child: Oid, of: &PartitionOfSpec) -> Result<()> {
+        let snap = self.snapshot()?;
+        let prel = snap.relation(parent).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
+        let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        self.require_owner(&ObjectAddress::relation(child))?;
+        let wrong = |message: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, message);
+        if crel.partition_of.is_some() {
+            return Err(wrong(format!("\"{}\" is already a partition", crel.name)));
+        }
+        if crel.of_type.is_some() {
+            return Err(wrong("cannot attach a typed table as partition".into()));
+        }
+        if !crel.inherits.is_empty() {
+            return Err(wrong("cannot attach inheritance child as partition".into()));
+        }
+        if child == parent || snap.inheritance_tree(child).contains(&parent) {
+            return Err(PgError::new(SqlState::DUPLICATE_TABLE, "circular inheritance not allowed")
+                .with_detail(format!("\"{}\" is already a child of \"{}\".", prel.name, crel.name)));
+        }
+        if crel.kind == RelKind::Table && !snap.inheritance_children(child).is_empty() {
+            return Err(wrong("cannot attach inheritance parent as partition".into()));
+        }
+        match (prel.persistence == Persistence::Temp, crel.persistence == Persistence::Temp) {
+            (false, true) => {
+                return Err(wrong(format!(
+                    "cannot attach a temporary relation as partition of permanent relation \"{}\"",
+                    prel.name
+                )))
+            }
+            (true, false) => {
+                return Err(wrong(format!(
+                    "cannot attach a permanent relation as partition of temporary relation \"{}\"",
+                    prel.name
+                )))
+            }
+            _ => {}
+        }
+        let mismatch = |message: String| PgError::new(SqlState::DATATYPE_MISMATCH, message);
+        for c in crel.columns.iter().filter(|c| !c.dropped) {
+            if c.identity.is_some() {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("table \"{}\" being attached contains an identity column \"{}\"", crel.name, c.name),
+                )
+                .with_detail("The new partition may not contain an identity column."));
+            }
+            if prel.column_by_name(&c.name).is_none() {
+                return Err(mismatch(format!(
+                    "table \"{}\" contains column \"{}\" not found in parent \"{}\"",
+                    crel.name, c.name, prel.name
+                ))
+                .with_detail("The new partition may contain only the columns present in parent."));
+            }
+        }
+        for p in prel.columns.iter().filter(|c| !c.dropped) {
+            let Some(c) = crel.column_by_name(&p.name) else {
+                return Err(mismatch(format!("child table is missing column \"{}\"", p.name)));
+            };
+            if c.type_id != p.type_id {
+                return Err(mismatch(format!("child table \"{}\" has different type for column \"{}\"", crel.name, p.name)));
+            }
+            if c.collation != p.collation {
+                return Err(PgError::new(
+                    SqlState::COLLATION_MISMATCH,
+                    format!("child table \"{}\" has different collation for column \"{}\"", crel.name, p.name),
+                ));
+            }
+            if p.not_null && !c.not_null {
+                return Err(mismatch(format!(
+                    "column \"{}\" in child table \"{}\" must be marked NOT NULL",
+                    p.name, crel.name
+                )));
+            }
+            match (p.generated.is_some(), c.generated.is_some()) {
+                (true, false) => {
+                    return Err(mismatch(format!("column \"{}\" in child table must be a generated column", p.name)))
+                }
+                (false, true) => {
+                    return Err(mismatch(format!("column \"{}\" in child table must not be a generated column", p.name)))
+                }
+                _ => {}
+            }
+        }
+        // Foreign keys of (or referencing) a partitioned table would have to be cloned or validated.
+        if self.data().constraints.values().any(|c| {
+            c.kind == ConstraintKind::ForeignKey
+                && (c.table == parent || c.fk.as_ref().is_some_and(|f| f.ref_table == parent))
+        }) {
+            return Err(PgError::unimplemented("SQL-14", "ATTACH PARTITION to a table with foreign keys"));
+        }
+        // Every inheritable CHECK and NOT NULL constraint of the parent must exist on the child.
+        let mut merged: Vec<Oid> = Vec::new();
+        let mut parent_cons: Vec<Constraint> = self
+            .data()
+            .constraints
+            .values()
+            .filter(|c| c.table == parent && !c.no_inherit)
+            .filter(|c| matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull))
+            .cloned()
+            .collect();
+        parent_cons.sort_by(|a, b| a.name.cmp(&b.name));
+        for p in parent_cons {
+            let found = if p.kind == ConstraintKind::Check {
+                let Some(c) = self.data().constraints.values().find(|c| c.table == child && c.name == p.name) else {
+                    return Err(mismatch(format!("child table is missing constraint \"{}\"", p.name)));
+                };
+                if c.kind != ConstraintKind::Check || c.check.as_ref().map(|e| &e.sql) != p.check.as_ref().map(|e| &e.sql) {
+                    return Err(mismatch(format!(
+                        "child table \"{}\" has different definition for check constraint \"{}\"",
+                        crel.name, p.name
+                    )));
+                }
+                Some(c.oid)
+            } else {
+                let name = p.columns.first().and_then(|a| prel.column(*a)).map(|c| c.name.as_str()).unwrap_or_default();
+                let attnum = crel.column_by_name(name).map(|c| c.attnum);
+                self.data()
+                    .constraints
+                    .values()
+                    .find(|c| c.table == child && c.kind == ConstraintKind::NotNull && c.columns.first().copied() == attnum)
+                    .map(|c| c.oid)
+            };
+            merged.extend(found);
+        }
+        self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
+        let text = of.bound.to_sql(&partition::key_types(&prel));
+        self.update_relation(child, |r| {
+            for c in r.columns.iter_mut().filter(|c| !c.dropped) {
+                c.is_local = false;
+                c.inh_count = 1;
+                if let Some(p) = prel.column_by_name(&c.name) {
+                    c.identity = p.identity;
+                }
+            }
+            r.inherits = vec![parent];
+            r.partition_of = Some((parent, text.clone()));
+            Ok(())
+        })?;
+        for con in merged {
+            self.update_constraint(con, |c| {
+                c.is_local = false;
+                c.inh_count = 1;
+                Ok(())
+            })?;
+        }
+        self.clone_parent_indexes(parent, child, false)?;
+        self.clone_row_triggers_to_partition(parent, child)?;
+        self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false });
         Ok(())
     }
 }

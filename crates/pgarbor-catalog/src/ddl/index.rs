@@ -51,6 +51,7 @@
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
 use super::common::system_column_attnum;
 use super::spec::*;
+use crate::partition;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -143,7 +144,19 @@ impl<'a> CatalogTxn<'a> {
         };
         let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
         self.record_created(ObjectAddress::relation(oid));
-        if rel.kind == RelKind::PartitionedTable {
+        if rel.kind == RelKind::PartitionedTable && spec.only {
+            let snap = self.snapshot()?;
+            if let Some(idx) = snap.index(oid) {
+                self.check_partitioned_unique(&rel, idx)?;
+            }
+            // The index stays invalid until every partition has an index attached to it.
+            if !partition::partitions_of(&snap, rel.oid)?.is_empty() {
+                self.update_index(oid, |i| {
+                    i.valid = false;
+                    Ok(())
+                })?;
+            }
+        } else if rel.kind == RelKind::PartitionedTable {
             self.propagate_index(oid)?;
         } else {
             self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
@@ -533,6 +546,7 @@ mod tests {
             options: Vec::new(),
             if_not_exists: false,
             concurrently: false,
+            only: false,
         }
     }
 
