@@ -12,12 +12,6 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
     if ctx.json && args.output.is_none() {
         return Err(CliError::usage("--json requires --output for dump"));
     }
-    if args.copy {
-        return Err(CliError::from(PgError::unimplemented(
-            "CLI-26",
-            "dump --copy needs COPY streaming (not implemented yet)",
-        )));
-    }
     let target = crate::paths::resolve_target(args.file.as_deref(), &args.target)?;
     let db = crate::open::open_database(&target.db_path, &crate::open::OpenSpec::read_only())?;
     let branch = crate::paths::bind_branch(&db, &target)?;
@@ -670,7 +664,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     // Rows may name, in a reg* value, a relation that no schema dependency mentions.
     let omitted=if args.data_only || args.schema_only {Vec::new()} else {omitted_relations(s,&relations)?};
-    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,false,&omitted,&mut blockers,&mut data)?;}
+    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,args.copy,&omitted,&mut blockers,&mut data)?;}
         if !blockers.is_empty() {
             let mut seen=std::collections::HashSet::new();
             blockers.retain(|b|seen.insert(b.clone()));

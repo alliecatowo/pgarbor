@@ -509,3 +509,18 @@ fn dump_import_restores_routines_and_triggers() {
     ok(c.run(&["exec",path(&dest),"-c","INSERT INTO u DEFAULT VALUES"]));
     assert_eq!(rows("SELECT a, g FROM u"),json!([[42,84]]));
 }
+
+#[test]
+fn dump_copy_blocks_import_the_same_rows() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE copied(id int, value text, f float8); INSERT INTO copied VALUES (1, E'a\\nb\\t\\\\.', '-0'), (2, NULL, NULL); CREATE TABLE empty(id int)"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--copy","--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("COPY public.copied (id, value, f) FROM stdin;"));
+    assert!(!text.contains("COPY public.empty"));
+    let dest=c.dir.path().join("imported.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
+    let report=json_ok(c.run(&["--json","exec",path(&dest),"-c","SELECT id, value, f::text FROM copied ORDER BY id"]));
+    assert_eq!(report["statements"][0]["rows"],json!([[1,"a\nb\t\\.","-0"],[2,null,null]]));
+}
