@@ -46,6 +46,11 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
     if !toks.iter().any(relevant) {
         return Ok(None);
     }
+    // These take relation and column names only.
+    let first = toks.iter().find(|t| !matches!(t.token, Token::Whitespace(_))).and_then(word);
+    if matches!(first.as_deref(), Some("VACUUM" | "ANALYZE" | "ANALYSE")) {
+        return Ok(None);
+    }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
     Rewriter { src }.expand(&sig, 0).map(Some)
 }
@@ -150,6 +155,62 @@ fn xmltable_from_position(toks: &[TokenWithSpan], mut index: usize) -> bool {
     false
 }
 
+/// The XML keywords are `col_name_keyword`s, so a relation, type or alias may be spelled like one
+/// and be followed by a column list: is `name (..)` at `index` such a name and not a construct?
+fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
+    let at = |back: usize| index.checked_sub(back).and_then(|i| toks.get(i)).and_then(word);
+    // `[WITH] name (columns) AS [[NOT] MATERIALIZED] (query)`.
+    let cte = closing(toks, index + 1).is_some_and(|close| {
+        toks.get(close + 1).and_then(word).as_deref() == Some("AS")
+            && toks.get(close + 2).is_some_and(|t| {
+                t.token == Token::LParen || matches!(word(t).as_deref(), Some("NOT" | "MATERIALIZED"))
+            })
+    });
+    // `FROM item name (columns)`, an alias without `AS`: the item is a relation or function name,
+    // or ends in a parenthesis.
+    let bare_alias = || {
+        let identifier = |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.quote_style.is_some() || w.keyword == Keyword::NoKeyword);
+        let Some(mut i) = index.checked_sub(1) else { return false };
+        if toks[i].token == Token::RParen {
+            let mut depth = 0usize;
+            loop {
+                match toks[i].token {
+                    Token::RParen => depth += 1,
+                    Token::LParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                let Some(k) = i.checked_sub(1) else { return false };
+                i = k;
+            }
+            if i.checked_sub(1).is_some_and(|k| identifier(&toks[k])) {
+                i -= 1;
+            }
+        } else if !identifier(&toks[i]) {
+            return false;
+        }
+        while i >= 2 && toks[i - 1].token == Token::Period {
+            i -= 2;
+        }
+        xmltable_from_position(toks, i)
+    };
+    // `CREATE [UNIQUE] INDEX .. ON [ONLY] relation (..)`; later `ON`s belong to expressions.
+    let indexed = || {
+        let on = index - if at(1).as_deref() == Some("ONLY") { 2 } else { 1 };
+        toks.first().and_then(word).as_deref() == Some("CREATE")
+            && toks[..on].iter().any(|t| word(t).as_deref() == Some("INDEX"))
+            && !toks[..on].iter().any(|t| word(t).as_deref() == Some("ON"))
+    };
+    match at(1).as_deref() {
+        Some("TABLE" | "INTO" | "REFERENCES" | "COPY" | "VIEW" | "TYPE" | "OF" | "AS") => true,
+        Some("EXISTS") => at(2).as_deref() == Some("NOT") && at(3).as_deref() == Some("IF"),
+        Some("ON" | "ONLY") => indexed(),
+        _ => cte || bare_alias(),
+    }
+}
+
 fn split_commas(toks: &[TokenWithSpan]) -> Vec<&[TokenWithSpan]> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -204,7 +265,7 @@ impl Rewriter<'_> {
             let name = w.filter(|w| NAMES.contains(&w.as_str()) && (w != "XMLTABLE" || xmltable_from_position(toks, i)));
             let after_dot = out.last().is_some_and(|t| t.token == Token::Period);
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
-            if let (Some(name), false, true) = (name, after_dot, open) {
+            if let (Some(name), false, true) = (name, after_dot, open && !name_position(toks, i)) {
                 if let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
                     self.construct(&name, t, &toks[close], body, depth, &mut out)?;
