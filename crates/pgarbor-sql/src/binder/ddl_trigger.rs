@@ -431,7 +431,7 @@ impl ColumnNamer for ConditionNamer<'_> {
         };
         let column = match col.attnum {
             0 => "*".to_string(),
-            super::scope::TABLEOID_ATTNUM => "tableoid".to_string(),
+            n if n < 0 => super::scope::system_name(n)?.to_string(),
             n => quote_identifier(self.names.get(usize::try_from(n).ok()?.checked_sub(1)?)?).ok()?,
         };
         Some(format!("{row}.{column}"))

@@ -211,6 +211,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "PG_encoding_to_char" => Some(FuncImpl::Scalar(encoding_to_char_sql)),
         "pg_typeof" => Some(FuncImpl::Scalar(pg_typeof_sql)),
         "pg_column_compression" => Some(FuncImpl::Scalar(column_compression_sql)),
+        // Only a column of a stored row has a chunk identifier; the executor answers for one.
+        "pg_column_toast_chunk_id" => Some(FuncImpl::Scalar(column_compression_sql)),
         "pg_size_pretty" => Some(FuncImpl::Scalar(size_pretty_int8_sql)),
         "pg_size_pretty_numeric" => Some(FuncImpl::Scalar(size_pretty_numeric_sql)),
         "pg_encoding_max_length_sql" => Some(FuncImpl::Scalar(encoding_max_length_sql)),

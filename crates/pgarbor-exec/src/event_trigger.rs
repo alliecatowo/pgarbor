@@ -1,12 +1,13 @@
 //! Firing event triggers around DDL (PG `commands/event_trigger.c`): `ddl_command_start` before the
 //! command, `table_rewrite` before a rewrite, then `sql_drop` and `ddl_command_end` after it.
 //!
-//! While a command runs, `FRAME` collects what it created and dropped (`record_ddl`, called by the
-//! DDL driver with the catalog before and after the statement). While an event fires, `FIRING` holds
-//! that listing so `pg_event_trigger_dropped_objects()` and `pg_event_trigger_ddl_commands()` can
-//! return it (`listing_rows`).
+//! While a command runs, `FRAME` collects what it created, wrote and dropped (`record_ddl`, called by
+//! the DDL driver). When it is done, `event_commands` tells from the statement and its changes which
+//! commands it amounts to. While an event fires, `FIRING` holds both listings so that
+//! `pg_event_trigger_dropped_objects()` and `pg_event_trigger_ddl_commands()` can return them
+//! (`listing_rows`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use pgarbor_catalog::ddl::event_trigger::tag_fires_event_triggers;
 use pgarbor_catalog::ddl::ext_spec::{ExtDdl, ExtObjRef};
@@ -19,7 +20,10 @@ use pgarbor_sql::ir::stmt::BoundStatement;
 use pgarbor_types::array::Array;
 use pgarbor_types::{oids, Datum};
 
+use pgarbor_catalog::builtin::system_rels::relid;
+
 use crate::context::ExecContext;
+use crate::event_commands::{self, Changes, Command};
 use crate::result::ExecResult;
 
 /// The set-returning event trigger helpers (PG `pg_event_trigger_dropped_objects`, `pg_event_trigger_ddl_commands`).
@@ -28,10 +32,9 @@ pub(crate) const LISTING_FNS: &[&str] = pgarbor_types::func::EVENT_TRIGGER_LISTI
 /// SQLSTATE `event_trigger_protocol_violated` (39P03), used by PG for misplaced listing calls.
 const PROTOCOL_VIOLATED: SqlState = SqlState(*b"39P03");
 
-/// One object of a listing: its address and identity, and for `ddl_command_end` its command tag.
+/// One dropped object of a listing: its address and identity.
 struct Listed {
     addr: ObjectAddress,
-    tag: String,
     ident: ObjectIdentity,
     /// The `original` and `normal` columns of a dropped object.
     original: bool,
@@ -40,22 +43,35 @@ struct Listed {
 }
 
 /// What a command or an event exposes through the listing functions.
-#[derive(Default)]
 struct Listing {
-    /// `ddl_command_end`: the objects the command created that PG reports as commands.
-    commands: Vec<Listed>,
-    /// Set when `commands` cannot be listed completely for this command.
-    commands_unsupported: bool,
+    /// The rows of `pg_event_trigger_ddl_commands()`; `None` if they are not known for this command.
+    commands: Option<Vec<Datum>>,
+    /// `table_rewrite`: the table about to be rewritten and PG's `AT_REWRITE_*` reason bits.
+    rewrite: Option<(pgarbor_common::Oid, i32)>,
     /// `sql_drop`: the objects the command dropped, in deletion order.
     dropped: Vec<Listed>,
 }
 
-/// A command running under event triggers: its tag and the listing gathered so far.
+impl Default for Listing {
+    fn default() -> Listing {
+        Listing { commands: Some(Vec::new()), rewrite: None, dropped: Vec::new() }
+    }
+}
+
+/// A command running under event triggers: its tag and what it did so far.
+#[derive(Default)]
 struct Frame {
     tag: String,
     /// Whether the command itself dropped something (nested commands have their own frame).
     dropped_any: bool,
-    listing: Listing,
+    dropped: Vec<Listed>,
+    changes: Changes,
+    /// The commands of the parts that ran as statements of their own; `None` once one is not known.
+    parts: Option<Vec<Command>>,
+    /// An ALTER TABLE, which may rewrite tables while it runs, and the catalog it started from.
+    alter: Option<(BoundStatement, CatalogEnv)>,
+    /// The statement that runs next is a part of this command and fires no event triggers itself.
+    in_part: bool,
 }
 
 thread_local! {
@@ -63,6 +79,30 @@ thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
     /// The event being fired, and its listing, for the listing functions.
     static FIRING: RefCell<Option<(String, Listing)>> = const { RefCell::new(None) };
+    /// The script of an extension is running (PG `creating_extension`).
+    static IN_EXTENSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a statement of an extension's script.
+pub(crate) fn in_extension<T>(run: impl FnOnce() -> T) -> T {
+    let outer = IN_EXTENSION.with(|flag| flag.replace(true));
+    let result = run();
+    IN_EXTENSION.with(|flag| flag.set(outer));
+    result
+}
+
+/// Run a statement as a part of the running command (an element of CREATE SCHEMA): it fires no event
+/// triggers, and its commands are listed with those of the whole.
+pub(crate) fn as_part<T>(run: impl FnOnce() -> T) -> T {
+    let mark = |on: bool| {
+        FRAME.with(|f| f.borrow_mut().as_mut().map(|frame| std::mem::replace(&mut frame.in_part, on)))
+    };
+    let outer = mark(true);
+    let result = run();
+    if let Some(outer) = outer {
+        mark(outer);
+    }
+    result
 }
 
 /// The running command dropped something, so `sql_drop` fires after it.
@@ -103,42 +143,6 @@ fn event_tag(stmt: &BoundStatement) -> Option<String> {
     tag_fires_event_triggers(&tag).then_some(tag)
 }
 
-/// Objects PG reports as commands: relations, types and functions (not their columns or constraints).
-fn is_command(addr: &ObjectAddress) -> bool {
-    addr.sub_id == 0 && matches!(addr.class, ObjClass::Relation | ObjClass::Type | ObjClass::Proc)
-}
-
-/// Command tag of a created object by its `pg_identify_object` type word; the statement's own tag
-/// when the word has no creating command of its own.
-fn command_tag_for(type_word: &str, statement: &str) -> String {
-    let tag = match type_word {
-        "table" => "CREATE TABLE",
-        "index" => "CREATE INDEX",
-        "view" => "CREATE VIEW",
-        "materialized view" => "CREATE MATERIALIZED VIEW",
-        "sequence" => "CREATE SEQUENCE",
-        "foreign table" => "CREATE FOREIGN TABLE",
-        "function" => "CREATE FUNCTION",
-        "procedure" => "CREATE PROCEDURE",
-        "type" => "CREATE TYPE",
-        "domain" => "CREATE DOMAIN",
-        _ => return statement.to_string(),
-    };
-    tag.to_string()
-}
-
-/// Whether the created objects of a `tag` command are all the commands PG reports for it. ALTER,
-/// GRANT, COMMENT and the other object kinds also report what they changed, which is not tracked;
-/// a CREATE OR REPLACE creates nothing yet is still reported. DROP reports no command.
-fn commands_listable(tag: &str, none_created: bool) -> bool {
-    match tag {
-        "CREATE TABLE" | "CREATE TABLE AS" | "SELECT INTO" | "CREATE INDEX" | "CREATE SEQUENCE"
-        | "CREATE MATERIALIZED VIEW" | "CREATE TYPE" | "CREATE DOMAIN" => true,
-        "CREATE VIEW" | "CREATE FUNCTION" | "CREATE PROCEDURE" => !none_created,
-        _ => tag.starts_with("DROP "),
-    }
-}
-
 fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident: &ObjectIdentity) -> bool {
     before.existing_temp_namespace().is_some_and(|temp| {
         ident.schema.as_deref().and_then(|name| before.explicit_namespace(name)) == Some(temp)
@@ -165,9 +169,9 @@ fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress, dropped: bool) -> Res
 }
 
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
-/// catalog the statement started from (dropped objects are described there) and `after` the one it
-/// left (created objects are described there). Does nothing outside a command under event triggers.
-pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlOutcome) -> Result<()> {
+/// catalog the statement started from, where dropped objects are described. Does nothing outside a
+/// command under event triggers.
+pub(crate) fn record_ddl(before: &CatalogEnv, outcome: &DdlOutcome) -> Result<()> {
     if FRAME.with(|f| f.borrow().is_none()) {
         return Ok(());
     }
@@ -177,29 +181,16 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
         if let Some((ident, temporary)) = listed_identity(before, addr, true)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
-            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
-        }
-    }
-    let mut created = Vec::new();
-    for addr in outcome.created.iter().filter(|a| is_command(a)) {
-        if let Some((ident, _)) = listed_identity(after, addr, false)? {
-            created.push((*addr, ident));
+            dropped.push(Listed { addr: *addr, ident, original, normal, temporary });
         }
     }
     FRAME.with(|f| {
         let mut frame = f.borrow_mut();
         let Some(frame) = frame.as_mut() else { return };
-        frame.listing.dropped.extend(dropped);
-        for (addr, ident) in created {
-            // The first command the statement creates carries the statement's tag (CREATE TABLE AS,
-            // CREATE VIEW, ...); the objects it creates on the way carry their own creating command.
-            let tag = if frame.listing.commands.is_empty() {
-                frame.tag.clone()
-            } else {
-                command_tag_for(ident.type_word, &frame.tag)
-            };
-            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false, temporary: false });
-        }
+        frame.dropped.extend(dropped);
+        frame.changes.created.extend(&outcome.created);
+        frame.changes.written.extend(&outcome.written);
+        frame.changes.revoked.extend(&outcome.revoked);
     });
     Ok(())
 }
@@ -256,29 +247,63 @@ pub(crate) fn around(
         return command(cx);
     }
     let Some(tag) = event_tag(stmt) else { return command(cx) };
-    fire(cx, "ddl_command_start", &tag, Listing::default())?;
-    let frame = Frame { tag: tag.clone(), dropped_any: false, listing: Listing::default() };
+    let is_part = FRAME.with(|f| f.borrow().as_ref().is_some_and(|frame| frame.in_part));
+    if !is_part {
+        fire(cx, "ddl_command_start", &tag, Listing::default())?;
+    }
+    let before = cx.se.env.clone();
+    let alter = matches!(stmt, BoundStatement::AlterTable(_)).then(|| (stmt.clone(), before.clone()));
+    let frame = Frame { tag: tag.clone(), parts: Some(Vec::new()), alter, ..Frame::default() };
     let outer = FRAME.with(|f| f.replace(Some(frame)));
     let result = command(cx);
-    let (dropped_any, listing) = FRAME
-        .with(|f| f.replace(outer))
-        .map_or_else(|| (false, Listing::default()), |frame| (frame.dropped_any, frame.listing));
+    let frame = FRAME.with(|f| f.replace(outer)).unwrap_or_default();
     let result = result?;
-    let commands_unsupported = !commands_listable(&tag, listing.commands.is_empty());
-    let Listing { commands, dropped, .. } = listing;
-    if dropped_any {
-        fire(cx, "sql_drop", &tag, Listing { dropped, ..Listing::default() })?;
+    let commands = event_commands::of_statement(stmt, &tag, &frame.changes, &before, &cx.se.env)?;
+    let commands = commands.zip(frame.parts).map(|(mut own, parts)| {
+        own.extend(parts);
+        own
+    });
+    if is_part {
+        FRAME.with(|f| {
+            if let Some(whole) = f.borrow_mut().as_mut() {
+                whole.dropped_any |= frame.dropped_any;
+                whole.dropped.extend(frame.dropped);
+                whole.parts = whole.parts.take().zip(commands).map(|(mut all, more)| {
+                    all.extend(more);
+                    all
+                });
+            }
+        });
+        return Ok(result);
     }
-    fire(cx, "ddl_command_end", &tag, Listing { commands, commands_unsupported, dropped: Vec::new() })?;
+    let rows = |env: &CatalogEnv| commands.as_deref().map(|c| command_rows(env, c)).transpose();
+    if frame.dropped_any {
+        let commands = rows(&cx.se.env)?;
+        fire(cx, "sql_drop", &tag, Listing { dropped: frame.dropped, commands, ..Listing::default() })?;
+    }
+    let commands = rows(&cx.se.env)?;
+    fire(cx, "ddl_command_end", &tag, Listing { commands, ..Listing::default() })?;
     Ok(result)
 }
 
 /// A command is about to rewrite a table.
-pub(crate) fn table_rewrite(cx: &mut ExecContext) -> Result<()> {
-    match FRAME.with(|f| f.borrow().as_ref().map(|frame| frame.tag.clone())) {
-        Some(tag) => fire(cx, "table_rewrite", &tag, Listing::default()),
-        None => Ok(()),
-    }
+pub(crate) fn table_rewrite(cx: &mut ExecContext, table: pgarbor_common::Oid, reason: i32) -> Result<()> {
+    let after = cx.se.env.clone();
+    let running = FRAME.with(|f| -> Result<Option<(String, Option<Vec<Command>>)>> {
+        let frame = f.borrow();
+        let Some(frame) = frame.as_ref() else { return Ok(None) };
+        let commands = match &frame.alter {
+            Some((stmt @ BoundStatement::AlterTable(alter), before)) => {
+                event_commands::of_statement(stmt, &frame.tag, &frame.changes, before, &after)?
+                    .map(|commands| event_commands::before_rewrite(commands, alter))
+            }
+            _ => None,
+        };
+        Ok(Some((frame.tag.clone(), commands)))
+    })?;
+    let Some((tag, commands)) = running else { return Ok(()) };
+    let commands = commands.map(|c| command_rows(&after, &c)).transpose()?;
+    fire(cx, "table_rewrite", &tag, Listing { rewrite: Some((table, reason)), commands, ..Listing::default() })
 }
 
 fn opt_text(s: Option<String>) -> Datum {
@@ -310,20 +335,59 @@ fn dropped_row(l: &Listed) -> Datum {
     ])
 }
 
-/// One `pg_event_trigger_ddl_commands()` row (PG column order). The `command` column (a parse-tree
-/// handle for deparsers) is not representable here and is NULL.
-fn command_row(l: &Listed) -> Datum {
-    Datum::Record(vec![
-        Datum::Oid(l.addr.class.classid()),
-        Datum::Oid(l.addr.oid),
-        Datum::Int4(l.addr.sub_id),
-        Datum::text(l.tag.as_str()),
-        Datum::text(l.ident.type_word),
-        opt_text(l.ident.schema.clone()),
-        Datum::Text(l.ident.identity.clone()),
-        Datum::Bool(false),
-        Datum::Null,
-    ])
+/// The `pg_event_trigger_ddl_commands()` rows of `commands` (PG column order). Objects are described as
+/// they are in `env`; one that is gone by then is left out. The `command` column (a parse-tree handle
+/// for C functions, which has no text form in PG either) is NULL.
+fn command_rows(env: &CatalogEnv, commands: &[Command]) -> Result<Vec<Datum>> {
+    let in_extension = Datum::Bool(IN_EXTENSION.with(Cell::get));
+    let mut rows = Vec::with_capacity(commands.len());
+    for command in commands {
+        let mut row = match command {
+            Command::Object { addr, tag } => {
+                let Some((ident, _)) = listed_identity(env, addr, false)? else { continue };
+                vec![
+                    Datum::Oid(addr.class.classid()),
+                    Datum::Oid(addr.oid),
+                    Datum::Int4(addr.sub_id),
+                    Datum::text(tag.as_str()),
+                    Datum::text(ident.type_word),
+                    opt_text(ident.schema),
+                    Datum::Text(ident.identity),
+                ]
+            }
+            Command::LargeObject { oid, tag } => vec![
+                Datum::Oid(relid::PG_LARGEOBJECT),
+                Datum::Oid(*oid),
+                Datum::Int4(0),
+                Datum::text(tag.as_str()),
+                Datum::text("large object"),
+                Datum::Null,
+                Datum::Text(oid.to_string()),
+            ],
+            Command::Privileges { revoke, objects } => {
+                nameless(if *revoke { "REVOKE" } else { "GRANT" }, objects)
+            }
+            Command::DefaultPrivileges { objects } => nameless("ALTER DEFAULT PRIVILEGES", objects),
+        };
+        row.extend([in_extension.clone(), Datum::Null]);
+        rows.push(Datum::Record(row));
+    }
+    Ok(rows)
+}
+
+/// The leading columns of a command that names no object.
+fn nameless(tag: &str, objects: &str) -> Vec<Datum> {
+    vec![Datum::Null, Datum::Null, Datum::Null, Datum::text(tag), Datum::text(objects), Datum::Null, Datum::Null]
+}
+
+/// `pg_event_trigger_table_rewrite_oid()` and `_reason()`, only inside a `table_rewrite` function.
+pub(crate) fn rewrite_info(name: &str) -> Result<Datum> {
+    let rewrite = FIRING.with(|f| f.borrow().as_ref().and_then(|(_, listing)| listing.rewrite));
+    let Some((table, reason)) = rewrite else {
+        let msg = format!("{name}() can only be called in a table_rewrite event trigger function");
+        return Err(PgError::new(PROTOCOL_VIOLATED, msg));
+    };
+    Ok(if name == "pg_event_trigger_table_rewrite_oid" { Datum::Oid(table) } else { Datum::Int4(reason) })
 }
 
 /// Rows of a listing function called as `name`; errors outside the event that the function reads.
@@ -345,32 +409,13 @@ pub(crate) fn listing_rows(name: &str) -> Result<Vec<Datum>> {
                 format!("{name}() can only be called in an event trigger function"),
             ));
         };
-        if listing.commands_unsupported {
-            return Err(PgError::unimplemented("EXE-35", format!("{name}() for this command")));
-        }
-        Ok(listing.commands.iter().map(command_row).collect())
+        listing.commands.clone().ok_or_else(|| PgError::unimplemented("EXE-35", format!("{name}() for this command")))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn created_objects_carry_their_creating_command_tag() {
-        assert_eq!(command_tag_for("index", "CREATE TABLE"), "CREATE INDEX");
-        assert_eq!(command_tag_for("sequence", "CREATE TABLE"), "CREATE SEQUENCE");
-        assert_eq!(command_tag_for("trigger", "CREATE TABLE"), "CREATE TABLE");
-    }
-
-    #[test]
-    fn only_complete_command_listings_are_returned() {
-        assert!(commands_listable("CREATE TABLE", false));
-        assert!(commands_listable("DROP TABLE", true));
-        assert!(!commands_listable("ALTER TABLE", true));
-        assert!(!commands_listable("GRANT", true));
-        assert!(!commands_listable("CREATE FUNCTION", true));
-    }
 
     #[test]
     fn event_drop_listing_uses_actual_temp_namespace() -> Result<()> {

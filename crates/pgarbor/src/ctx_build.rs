@@ -261,7 +261,11 @@ impl Session {
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
         let done = self.run_exec(command, env, params, param_types, f);
-        // `PREPARE` is not transactional: what a function prepared stays even if it then failed.
+        // `PREPARE` and `DEALLOCATE` are not transactional: what a function did stays even if it then
+        // failed.
+        for name in self.prepared.dropped.take() {
+            self.prepared.remove(&name);
+        }
         let queued = self.prepared.queued.take();
         let mut stored = Ok(());
         for prepare in &queued {

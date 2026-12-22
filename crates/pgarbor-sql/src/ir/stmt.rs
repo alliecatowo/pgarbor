@@ -183,6 +183,17 @@ pub struct Arbiter {
     pub spec: ArbiterSpec,
 }
 
+/// The `COLLATE` and operator class written on one inference element (PG `InferenceElem`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InferenceQual {
+    /// Index into the inference elements.
+    pub element: usize,
+    /// 0 = not written.
+    pub opclass: pgarbor_common::Oid,
+    /// 0 = not written.
+    pub collation: pgarbor_common::Oid,
+}
+
 /// What was written after `ON CONFLICT` (amendment pgarbor-sql-routine-statements).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArbiterSpec {
@@ -191,7 +202,7 @@ pub enum ArbiterSpec {
     /// `ON CONSTRAINT name`.
     Constraint { name: String, oid: Oid },
     /// `(elements) [WHERE predicate]`, over the target's columns, in written order.
-    Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr> },
+    Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr>, quals: Vec<InferenceQual> },
 }
 
 /// Range-table alias of a query source inside the projection that converts its columns to the types of the
@@ -1216,7 +1227,8 @@ pub enum BoundStatement {
     Ext(Box<pgarbor_catalog::ddl::ext_spec::ExtDdl>),
     /// `GRANT privileges ON ...` / `REVOKE` (`revoke = true`). One spec per (object, ...) pair of the
     /// statement: `GRANT SELECT ON a, b TO x, y` is two specs (each listing both grantees).
-    Grant { specs: Vec<GrantSpec>, revoke: bool },
+    /// `objects`: the kind of object as the statement named it (PG `stringify_grant_objtype`).
+    Grant { specs: Vec<GrantSpec>, revoke: bool, objects: &'static str },
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),

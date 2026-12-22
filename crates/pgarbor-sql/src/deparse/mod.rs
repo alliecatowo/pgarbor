@@ -87,6 +87,19 @@ pub struct DeparseCtx<'a> {
     pub opts: DeparseOptions,
 }
 
+/// PG `get_variable`: system columns print by their names.
+pub(crate) fn system_column_name(attnum: i16) -> Option<&'static str> {
+    match attnum {
+        -1 => Some("ctid"),
+        -2 => Some("xmin"),
+        -3 => Some("cmin"),
+        -4 => Some("xmax"),
+        -5 => Some("cmax"),
+        -6 => Some("tableoid"),
+        _ => None,
+    }
+}
+
 /// Namer for expressions over ONE table whose columns are known by position: `Column{attnum}` ->
 /// `names[attnum-1]` quoted when needed, unqualified. `levels_up > 0` or `rt_index != 1` -> `None`.
 // CONTRACT
@@ -99,8 +112,11 @@ pub struct TableColumns {
 
 impl ColumnNamer for TableColumns {
     fn column(&self, col: &ColumnRef) -> Option<String> {
-        if col.levels_up != 0 || col.rt_index != 1 || col.attnum < 0 {
+        if col.levels_up != 0 || col.rt_index != 1 {
             return None;
+        }
+        if col.attnum < 0 {
+            return system_column_name(col.attnum).map(str::to_string);
         }
         if col.attnum == 0 {
             return pgarbor_types::text::format::quote_identifier(&self.table).ok().map(|table| format!("{table}.*"));
@@ -134,10 +150,10 @@ impl ColumnNamer for RangeColumns {
             // The whole row (`old.*` in a rule) is qualified whatever `qualify` says.
             return Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?));
         }
-        if col.attnum < 0 {
-            return None;
-        }
-        let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
+        let name = match system_column_name(col.attnum) {
+            Some(system) => system.to_string(),
+            None => pgarbor_types::text::format::quote_identifier(cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?).ok()?,
+        };
         if self.qualify {
             Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
         } else {

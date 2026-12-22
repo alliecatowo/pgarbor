@@ -45,6 +45,7 @@ pub mod names;
 pub mod numeric;
 pub mod oids;
 pub mod physical;
+pub mod varlena;
 pub mod range;
 pub mod pg_lsn;
 pub mod prng;

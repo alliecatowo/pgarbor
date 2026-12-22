@@ -185,6 +185,10 @@ const RECOVERY_PROCS: &[&str] = &[
     "pg_promote",
 ];
 
+/// The positions of the write-ahead log, which the executor reads from the transaction's database file.
+pub const WAL_POSITION_PROCS: &[&str] =
+    &["pg_current_wal_lsn", "pg_current_wal_insert_lsn", "pg_current_wal_flush_lsn"];
+
 /// The functions over the server's data and log directories; `pgarbor_catalog::sysfuncs::server_files`
 /// implements them.
 pub const SERVER_FILE_PROCS: &[&str] = &[
@@ -244,7 +248,8 @@ pub const XML_MAPPING_PROCS: &[&str] = &[
 
 const LARGE_OBJECT_PROCS: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
-    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
+    "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get", "lo_import",
+    "lo_export",
     "lo_put",
 ];
 
@@ -255,6 +260,10 @@ pub const TRIGGER_PROCS: &[&str] =
 
 /// The event trigger listings read the executor's record of the firing command.
 pub const EVENT_TRIGGER_LISTING_PROCS: &[&str] = &["pg_event_trigger_dropped_objects", "pg_event_trigger_ddl_commands"];
+
+/// What a `table_rewrite` event trigger function reads about the rewrite.
+pub const EVENT_TRIGGER_REWRITE_PROCS: &[&str] =
+    &["pg_event_trigger_table_rewrite_oid", "pg_event_trigger_table_rewrite_reason"];
 
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
@@ -294,11 +303,13 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
         ImplModule::Unsupported => text::encoding::lookup(p)
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| EVENT_TRIGGER_REWRITE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p)),

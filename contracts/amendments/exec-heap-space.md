@@ -7,7 +7,7 @@
   |---|---|
   | nothing, table | where the last VACUUM left the rows: pages, first unseen row id, TOAST pages, `(row id, page)` runs |
   | nothing, index | pages the index has beyond its entries, dead entries it never had |
-  | `[row id u64 BE]` | dead versions of the row since the last VACUUM: transaction, count, bytes, pruned bytes, line pointers, index entries, TOAST chunks |
+  | `[row id u64 BE]` | dead versions of the row since the last VACUUM: transaction, count, bytes, pruned bytes, line pointers, index entries, TOAST chunks, bytes of the chunks |
 
   They are written in the transaction of the DELETE, UPDATE or VACUUM, so they branch and roll back with the
   rows. Files without them read as tables without dead rows. New storage for a relation deletes them.
