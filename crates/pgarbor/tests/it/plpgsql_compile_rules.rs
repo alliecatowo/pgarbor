@@ -80,3 +80,14 @@ fn routine_settings_and_trigger_arguments_print_as_written() {
     let sql = "SELECT strpos(pg_get_functiondef('g'::regproc), $q$SET \"DateStyle\" TO 'iso, mdy'$q$) > 0";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn notices_of_a_statement_that_fails_to_bind_precede_its_error() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    let out = s.simple_query_raw_with("CREATE FUNCTION f(a t.a%TYPE) RETURNS trigger LANGUAGE sql AS 'SELECT 1'", |_, _| Ok(()));
+    assert_eq!(out.error.map(|e| e.message).as_deref(), Some("SQL functions cannot return type trigger"));
+    let notices: Vec<&str> = out.error_notices.iter().map(|n| n.message.as_str()).collect();
+    assert_eq!(notices, ["type reference t.a%TYPE converted to integer"]);
+}
