@@ -1583,13 +1583,8 @@ fn timetz_at_local(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 pub(crate) fn interval_zone(name: &str, ctx: &FuncCtx) -> Result<TimeZoneSetting> {
     Ok(match resolve_zone_name(name, ctx)? {
         NamedZone::Fixed(secs_east) => TimeZoneSetting::Fixed { name: name.to_string(), secs_east },
-        NamedZone::Region(word) if tz::region_is_zone(&word) => TimeZoneSetting::Named(word),
-        NamedZone::Region(_) => {
-            return Err(PgError::unimplemented(
-                "TYP-25",
-                format!("interval arithmetic in history-dependent abbreviation \"{name}\""),
-            ));
-        }
+        // Interval arithmetic follows the zone behind an abbreviation, not the abbreviation.
+        NamedZone::Region(word) => TimeZoneSetting::Named(tz::region_zone_name(&word).to_string()),
     })
 }
 

@@ -172,8 +172,19 @@ fn region(word: &str) -> Result<(&'static Zone, Option<&str>)> {
     Ok((session_zone(word)?, None))
 }
 
-/// Whether a region word names a zone (rather than an abbreviation), so that
-/// `TimeZoneSetting::Named` can carry it.
+/// The zone a region word stands for: the word itself when it names a zone, else the zone whose
+/// history gives the abbreviation its meaning (PG `lookup_timezone`).
+pub fn region_zone_name(word: &str) -> &str {
+    if let Some((zone_name, _)) = word.split_once(ABBREV_SEPARATOR) {
+        return zone_name;
+    }
+    match find_abbrev(word) {
+        Some((_, _, _, reference)) if !reference.is_empty() => reference,
+        _ => word,
+    }
+}
+
+/// Whether a region word names a zone (rather than an abbreviation).
 pub fn region_is_zone(word: &str) -> bool {
     !word.contains(ABBREV_SEPARATOR) && find_abbrev(word).is_none_or(|(_, _, _, reference)| reference.is_empty())
 }
@@ -744,6 +755,12 @@ mod tests {
         assert_eq!(err.message, "invalid value for parameter \"TimeZone\": \"Mars/Base\"");
         let range = parse_timezone_setting("+16").expect_err("out of range");
         assert_eq!(range.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    }
+
+    #[test]
+    fn an_abbreviation_with_history_stands_for_its_zone() {
+        assert_eq!(region_zone_name("MSK"), "Europe/Moscow");
+        assert_eq!(region_zone_name("Asia/Tokyo"), "Asia/Tokyo");
     }
 
     #[test]
