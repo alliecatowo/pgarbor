@@ -224,6 +224,10 @@ impl Engine {
     pub fn next_txn_id(&self) -> TxnId {
         TxnId(self.next_txn.fetch_add(1, Ordering::SeqCst))
     }
+    /// The id `next_txn_id` would hand out next (PG `ReadNextFullTransactionId`); nothing is allocated.
+    pub fn peek_next_txn_id(&self) -> u64 {
+        self.next_txn.load(Ordering::SeqCst)
+    }
 
     /// Latest committed head of one database of a branch (module docs).
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {

@@ -38,6 +38,8 @@ pub struct MemTxn {
     pub lock_reads: u64,
     /// Open internal subtransactions: the key/value state at their start.
     subxacts: Vec<MemKv>,
+    /// `txid_current()` was called (MemTxn does not model writes assigning an id).
+    xid_requested: bool,
 }
 
 impl MemTxn {
@@ -83,6 +85,12 @@ impl KvWrite for MemTxn {
 impl ExecTxn for MemTxn {
     fn txn_id(&self) -> u64 {
         3
+    }
+    fn xid_assigned(&self) -> bool {
+        self.xid_requested
+    }
+    fn request_xid(&mut self) {
+        self.xid_requested = true;
     }
     fn isolation(&self) -> IsolationLevel {
         IsolationLevel::ReadCommitted
