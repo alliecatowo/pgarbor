@@ -119,6 +119,16 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
 
 /// Plan `stmt` when it reads data (plannable statements and `COPY (query) TO`).
 pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> Result<Option<pgarbor_plan::Plan>> {
+    plan_custom(cx, stmt, param_types, None)
+}
+
+/// `plan`, folding the parameters as constants when their values are given (PG's custom plan).
+pub fn plan_custom(
+    cx: &ExecContext,
+    stmt: &BoundStatement,
+    param_types: &[TypeId],
+    param_values: Option<&[Datum]>,
+) -> Result<Option<pgarbor_plan::Plan>> {
     let copy_query: Option<&BoundStatement> = match stmt {
         BoundStatement::Copy(copy) => match &copy.target {
             CopyTarget::Query(q) => Some(q),
@@ -135,7 +145,7 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
     let ctx = PlanContext {
         env: &env,
         param_types: param_types.to_vec(),
-        param_values: None,
+        param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
         table_rows: Default::default(),
         notices: Default::default()

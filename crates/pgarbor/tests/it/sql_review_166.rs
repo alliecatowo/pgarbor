@@ -1040,3 +1040,20 @@ fn is_document_is_a_complete_predicate_for_what_follows_it() {
     execute(&mut s,"CREATE VIEW v AS SELECT (xml '<r/>' IS NOT DOCUMENT)::text AS c");
     assert_eq!(rows(&mut s,"SELECT c FROM v"),vec![vec![t("false")]]);
 }
+
+#[test]
+fn only_folding_an_inlined_sql_body_fails_during_inlining() {
+    let (_db, mut s) = setup();
+    for (name, body) in [
+        ("runtime", "SELECT $1 / (random() * 0)::integer"),
+        ("folded", "SELECT (random() * 0)::integer + 1 / $1"),
+        ("arm", "SELECT CASE WHEN random() < 2 THEN 1 / $1 ELSE 0 END"),
+    ] {
+        execute(&mut s, &format!("CREATE FUNCTION {name}(int) RETURNS int LANGUAGE sql AS '{body}'"));
+    }
+    for (call, inlining) in [("runtime(1)", false), ("folded(0)", true), ("arm(0)", true), ("folded((random() * 0)::integer)", false)] {
+        let e = s.simple_query(&format!("SELECT {call}")).unwrap_err();
+        assert_eq!(e.sqlstate.code(), "22012", "{call}");
+        assert_eq!(e.context.is_some_and(|c| c.contains("during inlining")), inlining, "{call}");
+    }
+}
