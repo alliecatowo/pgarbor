@@ -385,3 +385,11 @@ fn a_language_is_validated_by_its_validator_not_its_handler() {
     execute(&mut s, "SET check_function_bodies = off");
     execute(&mut s, "CREATE FUNCTION j() RETURNS int LANGUAGE l_sqlv AS 'BEGIN RETURN 1; END;'");
 }
+
+#[test]
+fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE SEQUENCE b");
+    let builtin = "SELECT percentile_disc(currval('b') / 2.0) WITHIN GROUP (ORDER BY x) FILTER (WHERE nextval('b') > 0) FROM generate_series(1,2) x";
+    assert_eq!(rows(&mut s, builtin), vec![vec![Datum::Int4(2)]]);
+}
