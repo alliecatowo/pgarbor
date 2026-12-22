@@ -1006,12 +1006,11 @@ impl Vacuumed {
     }
 }
 
-/// `relation` (a table or an index) is getting new storage. `latest`: also forget what other transactions
-/// committed since the statement's snapshot.
-pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Result<()> {
+/// `relation` (a table or an index) is getting new storage.
+pub(crate) fn forget(cx: &mut ExecContext, relation: Oid) -> Result<()> {
     cx.txn.note_new_storage(relation, false);
     let (start, end) = record_range(relation);
-    crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
+    crate::row_order::delete_range(cx, Bound::Included(start), end)
 }
 
 /// `index` was just built from the live rows of `table`: it has no entries of rows that are dead now.

@@ -288,6 +288,22 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     Ok(())
 }
 
+/// Lock `table` for the second part of a statement that has just committed its first one, and the catalog
+/// for its writes. DDL that commits meanwhile cannot start such a statement again: with both locks held
+/// it goes on with the latest rows and catalog.
+pub(crate) fn lock_after_commit(cx: &mut ExecContext, table: Oid, mode: CoreLockMode) -> Result<()> {
+    let settled = |outcome: Result<()>| match outcome {
+        Err(e) if error::is_catalog_retry(&e) => Ok(()),
+        other => other,
+    };
+    settled(crate::rel_locks::lock_relation(cx, table, mode))?;
+    settled(cx.txn.lock_ddl())?;
+    cx.txn.renew_statement_snapshot()?;
+    let snapshot = CatalogSnapshot::load(&*cx.txn)?;
+    cx.set_catalog_snapshot(snapshot);
+    Ok(())
+}
+
 pub fn exec_maintenance(
     cx: &mut ExecContext,
     kind: MaintenanceKind,
@@ -368,6 +384,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
     };
     for table in tables {
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
+        cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
     }
@@ -879,7 +896,7 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
     }
-    Ok(())
+    cx.txn.ensure_rewrite_snapshot(&[item.table])
 }
 
 /// Fill `indexes` of `table` from its rows, in place of what they hold.
@@ -973,8 +990,7 @@ fn rebuild_concurrently(cx: &mut ExecContext, item: &ReindexItem, indexes: &[Oid
     }
     procedure_txn_control(cx, true, false)?;
 
-    lock_for_reindex(cx, item)?;
-    cx.txn.ensure_rewrite_snapshot()?;
+    lock_after_commit(cx, item.table, CoreLockMode::Share)?;
     crate::ddl_driver::run_ddl(cx, |ddl| copies.iter().try_for_each(|c| ddl.set_index_valid(*c, true)))?;
     let built = build_indexes(cx, item.table, &copies)?;
     crate::ddl_driver::run_ddl(cx, |ddl| {

@@ -195,7 +195,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
-    cx.txn.ensure_rewrite_snapshot()?;
+    cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
     crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     let temporary = cx.se.env.snapshot().relation(spec.table).is_some_and(|r| r.persistence == Persistence::Temp);
     if spec.concurrently && !temporary {
@@ -219,14 +219,20 @@ fn create_index_concurrently(cx: &mut ExecContext, spec: &IndexSpec) -> Result<E
     let (build, now): (Vec<_>, Vec<_>) =
         outcome.follow_ups.into_iter().partition(|f| matches!(f, pgarbor_catalog::FollowUp::BuildIndex { .. }));
     run_followups(cx, &now, None, &[])?;
-    crate::utility::procedure_txn_control(cx, true, false)?;
-    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
-        return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
-    }
-    cx.txn.ensure_rewrite_snapshot()?;
-    run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
-    run_followups(cx, &build, None, &[])?;
+    // The session's lock keeps the table and the index from being dropped between the transactions.
+    cx.txn.lock_relation_session(spec.table, LockMode::ShareUpdateExclusive)?;
+    let built = build_committed_index(cx, spec.table, index, &build);
+    let released = cx.txn.unlock_relation_session(spec.table, LockMode::ShareUpdateExclusive);
+    built.and(released)?;
     Ok(ExecResult::command("CREATE INDEX"))
+}
+
+/// The second transaction of `create_index_concurrently`.
+fn build_committed_index(cx: &mut ExecContext, table: Oid, index: Oid, build: &[pgarbor_catalog::FollowUp]) -> Result<()> {
+    crate::utility::procedure_txn_control(cx, true, false)?;
+    crate::utility::lock_after_commit(cx, table, pgarbor_core::locks::LockMode::Share)?;
+    run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
+    run_followups(cx, build, None, &[])
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {

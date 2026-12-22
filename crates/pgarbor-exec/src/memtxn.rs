@@ -169,7 +169,7 @@ impl ExecTxn for MemTxn {
         self.relation_locks += 1;
         Ok(true)
     }
-    fn ensure_rewrite_snapshot(&self) -> Result<()> { Ok(()) }
+    fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> { Ok(()) }
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }

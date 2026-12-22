@@ -627,6 +627,46 @@ impl Txn {
         Ok(true)
     }
 
+    /// Whether the snapshot may move to a later commit within the current statement. In a REPEATABLE
+    /// READ transaction only its first statement has shown nobody the snapshot yet.
+    pub fn may_renew_snapshot(&self) -> bool {
+        self.isolation.uses_statement_snapshot() || (self.isolation == IsolationLevel::RepeatableRead && self.statements <= 1)
+    }
+
+    /// Move the snapshot of a statement that locked a table before reading it to the latest commit, so
+    /// that it sees the rows committed while it waited. The caller has checked that its catalog did
+    /// not change, and [`Txn::may_renew_snapshot`].
+    pub fn renew_statement_snapshot(&mut self) -> Result<()> {
+        if self.snapshot.is_none() {
+            return Ok(());
+        }
+        let head = fresh_head(self)?;
+        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() });
+        self.xid_snapshot = Some(self.current_xids());
+        Ok(())
+    }
+
+    /// Whether the rows of `relid` in this transaction's snapshot are those of the latest commit.
+    pub fn relation_matches_head(&self, relid: RelId) -> Result<bool> {
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
+        let head = fresh_head(self)?;
+        if head.snapshot.commit_seq() == snapshot.commit_seq {
+            return Ok(true);
+        }
+        let lower = relid.to_be_bytes();
+        let next = relid.checked_add(1).map(RelId::to_be_bytes);
+        let upper = || next.as_ref().map_or(Bound::Unbounded, |next| Bound::Excluded(&next[..]));
+        let mut old = snapshot.tree.scan(Bound::Included(&lower[..]), upper())?;
+        let mut new = head.tree.scan(Bound::Included(&lower[..]), upper())?;
+        loop {
+            match (old.next().transpose()?, new.next().transpose()?) {
+                (None, None) => return Ok(true),
+                (a, b) if a == b => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// Point reads and scans at the latest committed data (still merged with this transaction's
     /// writes) until [`Txn::end_latest_read`] gets the returned snapshot back. For referential
     /// integrity queries, which must see rows committed after the statement or transaction

@@ -531,7 +531,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             return Err(crate::error::relation_lock_not_available(&oid.to_string()));
         }
     }
-    cx.txn.ensure_rewrite_snapshot()?;
+    cx.txn.ensure_rewrite_snapshot(&tables.iter().map(|(oid, _)| *oid).collect::<Vec<_>>())?;
     run_plain(cx, |d| d.rename_enum_value(enum_oid, old, new))?;
 
     // Defaults and fast ADD COLUMN values are stored separately from row tuples. Keep their

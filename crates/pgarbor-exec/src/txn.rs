@@ -308,8 +308,13 @@ pub trait ExecTxn: KvWrite {
     fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()>;
     /// Roles of the other sessions connected to database `oid`.
     fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
-    /// Check after locking the entire rewrite set and before any mutation.
-    fn ensure_rewrite_snapshot(&self) -> Result<()>;
+    /// Check after locking the entire rewrite set and before any mutation: the snapshot has the latest
+    /// rows of `tables`. A transaction snapshot that lacks some fails with 40001.
+    fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()>;
+    /// See `pgarbor_core::Txn::renew_statement_snapshot`.
+    fn renew_statement_snapshot(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// See `pgarbor_core::Txn::pin_snapshot`. A transaction without snapshots has nothing to pin.
     fn pin_snapshot(&mut self) {}
     fn exchange_pinned_snapshot(&mut self) -> bool {
@@ -398,6 +403,22 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
+}
+
+/// Move the statement snapshot to the latest commit. If the catalog the statement was bound against
+/// changed since, the statement starts again. False when the snapshot had to stay.
+fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
+    if kv.txn().snapshot_matches_head(None)? {
+        return Ok(true);
+    }
+    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
+    if kv.txn().snapshot_matches_head(Some(&[&local, &shared]))? {
+        kv.txn_mut().renew_statement_snapshot()?;
+        return Ok(true);
+    }
+    // With the lock on this database's catalog the statement may have written rows, which a restart
+    // would not undo. Only the shared catalogs can have changed then.
+    if kv.txn().holds_key(&local) { Ok(false) } else { Err(crate::error::catalog_retry()) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
@@ -669,7 +690,8 @@ impl ExecTxn for TxnKv<'_> {
         // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
         // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
         // Transaction snapshots keep their view.
-        // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
+        // The other modes belong to utility statements. They work on the table as it is once they
+        // have the lock (PG drops and rewrites whole files, and scans with a newer snapshot).
         let stale_reader = waited
             && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
             && self.txn().isolation().uses_statement_snapshot()
@@ -682,7 +704,22 @@ impl ExecTxn for TxnKv<'_> {
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
+        let utility = matches!(
+            mode,
+            LockMode::ShareUpdateExclusive
+                | LockMode::Share
+                | LockMode::ShareRowExclusive
+                | LockMode::Exclusive
+                | LockMode::AccessExclusive
+        );
+        if utility && policy != WaitPolicy::SkipLocked && self.txn().may_renew_snapshot() {
+            renew_snapshot(self)?;
+        }
         Ok(true)
+    }
+
+    fn renew_statement_snapshot(&mut self) -> Result<()> {
+        self.txn_mut().renew_statement_snapshot()
     }
 
     fn pin_snapshot(&mut self) {
@@ -697,8 +734,16 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().unpin_snapshot();
     }
 
-    fn ensure_rewrite_snapshot(&self) -> Result<()> {
-        if self.txn().snapshot_matches_head(None)? { Ok(()) } else { Err(crate::error::catalog_retry()) }
+    fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()> {
+        if self.txn().may_renew_snapshot() && renew_snapshot(self)? {
+            return Ok(());
+        }
+        for table in tables {
+            if !self.txn().relation_matches_head(*table)? {
+                return Err(crate::error::catalog_retry());
+            }
+        }
+        Ok(())
     }
 
     fn lock_ddl(&mut self) -> Result<()> {

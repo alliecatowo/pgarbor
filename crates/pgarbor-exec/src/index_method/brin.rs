@@ -371,7 +371,7 @@ fn exclude_writers(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, policy: W
     if !ex.txn().lock_relation(td.oid, LockMode::Share, policy)? {
         return Ok(false);
     }
-    match ex.txn().ensure_rewrite_snapshot() {
+    match ex.txn().ensure_rewrite_snapshot(&[td.oid]) {
         Err(e) if policy != WaitPolicy::Block && error::is_catalog_retry(&e) => return Ok(false),
         other => other?,
     }
