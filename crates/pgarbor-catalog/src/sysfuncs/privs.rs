@@ -31,7 +31,7 @@
 //! - `pg_has_role(user, role, priv)` with `priv` in `USAGE | MEMBER | SET` (+ `WITH ADMIN OPTION`):
 //!   USAGE = `has_privs_of_role`, MEMBER = `is_member_of_role`, SET = `can_set_role`, superuser true
 //!   for all; unknown word 22023 `unrecognized privilege type: "x"`.
-//! - `row_security_active(table)` -> false (policies unsupported; relrowsecurity without policies
+//! - `row_security_active(table)` -> whether policies apply to the current user (relrowsecurity without policies
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
 //! - `has_foreign_data_wrapper_privilege` and `has_server_privilege` read the object's ACL;
 //!   large object variants answer NULL; `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
@@ -847,26 +847,23 @@ fn pg_has_role(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 // row_security_active
 // ------------------------------------------------------------------------------------------------
 
-/// row_security_active(table): false for an existing relation (no policies in v1), NULL for an
-/// unknown OID, 42P01 for an unknown name.
+/// row_security_active(table): whether policies apply to the table for the current user (PG
+/// `check_enable_rls` without an error when `row_security` is off); false for an unknown OID, 42P01 for
+/// an unknown name.
 fn row_security(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
     let first = args
         .first()
         .ok_or_else(|| PgError::internal("row_security_active requires one argument"))?;
-    match obj_ref(first)? {
-        Ref::Name(s) => {
-            class_by_text(env, s)?;
-            Ok(Datum::Bool(false))
-        }
-        Ref::Id(o) => {
-            if env.snapshot().class(o).is_some() {
-                Ok(Datum::Bool(false))
-            } else {
-                Ok(Datum::Null)
-            }
-        }
-    }
+    let oid = match obj_ref(first)? {
+        Ref::Name(s) => class_by_text(env, s)?,
+        Ref::Id(o) => o,
+    };
+    let active = match env.snapshot().relation(oid) {
+        Some(rel) => crate::row_security::enabled(env, rel, env.current_user())?,
+        None => false,
+    };
+    Ok(Datum::Bool(active))
 }
 
 #[cfg(test)]
@@ -886,6 +883,14 @@ mod tests {
 
     fn t(s: &str) -> Datum {
         Datum::Text(s.to_string())
+    }
+
+    #[test]
+    fn row_security_active_is_false_for_an_unknown_oid() {
+        let (_kv, env) = testing::bootstrapped().unwrap();
+        for oid in [0, 999_999] {
+            assert!(matches!(call_named(&env, "row_security_active", &[Datum::Oid(oid)]), Ok(Datum::Bool(false))));
+        }
     }
 
     #[test]
