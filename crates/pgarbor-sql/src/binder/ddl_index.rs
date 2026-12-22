@@ -422,8 +422,15 @@ fn system_column_index_error() -> PgError {
 }
 
 fn reject_system_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<()> {
-    // Reject before storing/deparsing; the stored-expression namer only accepts user attributes.
-    let bound = super::expr::bind_expr(b, e, ec)?;
+    // Reject before storing/deparsing; the stored-expression namer only accepts user attributes. A system
+    // column the expression binder does not read yet (0A000 "not supported by PGArbor yet") is the same
+    // DefineIndex error PG gives for it, so it is replaced rather than passed through.
+    let bound = super::expr::bind_expr(b, e, ec).map_err(|err| {
+        let unread_system_column = err.sqlstate == SqlState::FEATURE_NOT_SUPPORTED
+            && err.message.starts_with("system column \"")
+            && err.message.ends_with("\" is not supported by PGArbor yet");
+        if unread_system_column { system_column_index_error() } else { err }
+    })?;
     if bound.any(&mut |n| matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < 0)) {
         return Err(system_column_index_error());
     }

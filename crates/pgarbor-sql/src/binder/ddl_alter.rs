@@ -1863,7 +1863,12 @@ pub fn bind_alter_index_rename(
 /// index). Any other name does not exist (42704).
 fn check_index_tablespace(b: &mut Binder, id: &Ident) -> Result<()> {
     let name = b.ident(id);
-    match name.as_str() {
+    check_tablespace_name(&name)
+}
+
+/// The tablespace check of `check_index_tablespace`, for a name already read (also used by REINDEX TABLESPACE).
+pub(super) fn check_tablespace_name(name: &str) -> Result<()> {
+    match name {
         "pg_default" => Ok(()),
         "pg_global" => Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
