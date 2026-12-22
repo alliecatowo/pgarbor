@@ -82,6 +82,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         let schema = snap.namespace(mrel.namespace).map(|n| n.name.clone()).unwrap_or_default();
         let col_types: Vec<TypeId> = mrel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect();
         let mref = TableRef {
+            check_as: parent.check_as,
             oid: member,
             schema,
             name: mrel.name.clone(),
