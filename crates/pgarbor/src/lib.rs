@@ -25,6 +25,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(dead_code)]
 
+pub mod apply;
 pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;

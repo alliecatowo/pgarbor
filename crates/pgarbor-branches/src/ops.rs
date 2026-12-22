@@ -104,11 +104,16 @@ pub fn create(
     if directory::lookup_name(&*dir, name)?.is_some() {
         return Err(error::branch_exists(name));
     }
-    let (src, data_root) = match source {
+    let (src, data_root, databases) = match source {
         CreateSource::Branch(b) => {
             let src = directory::resolve(&*dir, b)?;
-            let root = src.data_root;
-            (src, root)
+            let (root, databases) = (src.data_root, src.extra_databases.clone());
+            (src, root, databases)
+        }
+        CreateSource::ForkPoint(b) => {
+            let src = directory::resolve(&*dir, b)?;
+            let (_, root, databases) = crate::history::retained_fork(&src)?;
+            (src, root, databases)
         }
         CreateSource::Snapshot { branch, label } => {
             let src = directory::resolve(&*dir, branch)?;
@@ -116,7 +121,8 @@ pub fn create(
                 Some(s) => s.root,
                 None => return Err(error::snapshot_not_found(&src.name, label)),
             };
-            (src, root)
+            let databases = src.extra_databases.clone();
+            (src, root, databases)
         }
     };
     let id = opts.id.unwrap_or_else(new_branch_id);
@@ -124,12 +130,12 @@ pub fn create(
         return Err(branch_id_exists(&id));
     }
     let mut rec = BranchRecord::new_active(id, name, Some(src.id), data_root, ctx.commit_seq, ctx.now_unix_ms);
-    rec.extra_databases = src.extra_databases.clone();
+    rec.extra_databases = databases.clone();
     rec.fork = Some(ForkPoint {
         source: src.id,
         seq: ctx.commit_seq,
         unix_ms: ctx.now_unix_ms,
-        base: ForkBase::Retained { root: data_root, databases: src.extra_databases.clone() },
+        base: ForkBase::Retained { root: data_root, databases },
     });
     if opts.copy_snapshots {
         if src.snapshots.len() > MAX_SNAPSHOTS_PER_BRANCH {
