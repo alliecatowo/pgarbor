@@ -55,7 +55,8 @@ use std::collections::HashSet;
 
 use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};
 use pgarbor_catalog::ddl::spec::{
-    ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, LikeComment, SerialKind,
+    ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, LikeClauseParts, LikeComment,
+    SerialKind,
 };
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
@@ -300,8 +301,17 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
             constraints.extend(p.bind(b, &tctx)?);
         }
     }
-    for like in &likes {
-        spec.extra.like_objects.extend(ddl_like::like_objects(b, like, &scope)?);
+    for (i, like) in likes.iter().enumerate() {
+        let objects = ddl_like::like_objects(b, like, &scope)?;
+        let copied = || list.like_of.iter().filter(|(_, clause)| *clause == i).map(|(column, _)| *column);
+        spec.extra.like_clauses.push(LikeClauseParts {
+            columns_end: copied().max().map_or(0, |last| last + 1),
+            objects: objects.len(),
+            expressions: copied()
+                .filter_map(|column| columns.get(column))
+                .any(|c| c.default.is_some() || c.generated.is_some()),
+        });
+        spec.extra.like_objects.extend(objects);
     }
     spec.extra.comments = comments;
     spec.columns = columns;

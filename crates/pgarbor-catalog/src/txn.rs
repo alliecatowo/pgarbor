@@ -49,6 +49,10 @@ pub struct DdlOutcome {
     pub follow_ups: Vec<FollowUp>,
     /// Objects created by the statement.
     pub created: Vec<ObjectAddress>,
+    /// Objects whose row the statement wrote, created ones included, in the order of the writes.
+    pub written: Vec<ObjectAddress>,
+    /// Objects on which DROP OWNED revoked the privileges of a role: one entry per role and object.
+    pub revoked: Vec<ObjectAddress>,
     /// Objects dropped by the statement (including cascades), in deletion order.
     pub dropped: Vec<ObjectAddress>,
     /// The members of `dropped` the statement named (PG `original`).
@@ -184,6 +188,7 @@ impl<'a> CatalogTxn<'a> {
         };
         persist::put_object(&mut *self.store, &obj)?;
         self.note_created_for_default_acl(&obj);
+        self.outcome.written.extend(obj.address());
         let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
         self.changed_shared |= shared;
         let analyzed = match &obj {

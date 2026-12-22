@@ -2303,9 +2303,6 @@ pub fn bind_alter_index_options(
             RelOptionAction::SetTablespace(id) => check_index_tablespace(b, id)?,
         }
     }
-    if set.is_empty() && reset.is_empty() {
-        return Ok(BoundStatement::Noop { tag: "ALTER INDEX".to_string(), notices: Vec::new() });
-    }
     Ok(BoundStatement::Alter(Box::new(AlterAction::IndexOptions { index: oid, set, reset })))
 }
 

@@ -586,7 +586,23 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         }
     }
 
-    Ok(BoundStatement::Grant { specs, revoke: input.revoke })
+    let routine = b.scratch.get(GRANT_ROUTINE_KEY).is_some_and(|k| matches!(k.as_str(), "routine" | "all routines"));
+    let objects = match stmt_kind {
+        ObjType::Table => "TABLE",
+        ObjType::Sequence => "SEQUENCE",
+        ObjType::Database => "DATABASE",
+        ObjType::Schema => "SCHEMA",
+        ObjType::Function if routine => "ROUTINE",
+        ObjType::Function => "FUNCTION",
+        ObjType::Procedure => "PROCEDURE",
+        ObjType::Language => "LANGUAGE",
+        ObjType::Type => "TYPE",
+        ObjType::Domain => "DOMAIN",
+        ObjType::LargeObject => "LARGE OBJECT",
+        ObjType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
+        ObjType::ForeignServer => "FOREIGN SERVER",
+    };
+    Ok(BoundStatement::Grant { specs, revoke: input.revoke, objects })
 }
 
 /// Maps one sqlparser privilege to its acl bit and optional column list. Privileges that PostgreSQL

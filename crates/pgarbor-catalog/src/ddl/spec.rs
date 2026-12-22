@@ -328,6 +328,8 @@ pub struct CreateTableExtra {
     /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
     /// table's own indexes and before its foreign keys.
     pub like_objects: Vec<LikeObject>,
+    /// The LIKE clauses in written order; the catalog does not read them, event triggers do.
+    pub like_clauses: Vec<LikeClauseParts>,
     /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
     pub comments: Vec<LikeComment>,
     /// `SERVER` and `OPTIONS` of CREATE FOREIGN TABLE.
@@ -349,6 +351,17 @@ pub struct LikeObject {
     pub source: LikeObjectSource,
     /// Comment of the source constraint (CHECK) or index (`INCLUDING COMMENTS`).
     pub comment: Option<String>,
+}
+
+/// What one LIKE clause brought into the statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LikeClauseParts {
+    /// The number of columns up to and including those of the clause.
+    pub columns_end: usize,
+    /// Its share of `like_objects`.
+    pub objects: usize,
+    /// Whether it copied a default or generation expression.
+    pub expressions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

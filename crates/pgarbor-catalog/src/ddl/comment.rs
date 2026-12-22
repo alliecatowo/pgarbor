@@ -409,6 +409,7 @@ impl<'a> CatalogTxn<'a> {
             for dep in depend::role_dependencies(env.snapshot(), role)? {
                 if dep.kind == SharedDepKind::Acl {
                     // Column ACLs keep their sub_id: they live in the column row, not the table ACL.
+                    self.outcome.revoked.push(dep.object);
                     acl_addrs.insert(dep.object);
                 }
             }

@@ -181,7 +181,9 @@ fn run_schema_elements(cx: &mut ExecContext, name: &str, owner: Oid, elements: &
         let bound = spi::bind(cx, &element, &[], None)?;
         cx.se.notices.borrow_mut().extend(bound.notices.iter().cloned());
         let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
-        spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])?;
+        crate::event_trigger::as_part(|| {
+            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])
+        })?;
     }
     Ok(())
 }

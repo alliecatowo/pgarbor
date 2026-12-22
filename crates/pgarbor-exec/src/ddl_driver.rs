@@ -94,7 +94,7 @@ pub fn run_ddl<T>(
     if !res.outcome.dropped.is_empty() {
         crate::event_trigger::note_drop();
     }
-    crate::event_trigger::record_ddl(&env, &cx.se.env, &res.outcome)?;
+    crate::event_trigger::record_ddl(&env, &res.outcome)?;
     // The catalog raises the MD5 deprecation warning without seeing settings.
     let md5_warnings = cx.se.guc.get("md5_password_warnings").as_deref() != Some("off");
     for n in &res.outcome.notices {

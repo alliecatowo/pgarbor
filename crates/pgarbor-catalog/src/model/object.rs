@@ -280,6 +280,23 @@ pub enum CatalogObject {
 }
 
 impl CatalogObject {
+    /// The object that the row describes; `None` for rows about another object.
+    pub fn address(&self) -> Option<ObjectAddress> {
+        Some(match self {
+            CatalogObject::Namespace(n) => ObjectAddress::namespace(n.oid),
+            CatalogObject::Relation(r) => ObjectAddress::relation(r.oid),
+            CatalogObject::Index(i) => ObjectAddress::relation(i.oid),
+            CatalogObject::Sequence(s) => ObjectAddress::relation(s.oid),
+            CatalogObject::Type(t) => ObjectAddress::type_(t.oid),
+            CatalogObject::Constraint(c) => ObjectAddress::constraint(c.oid),
+            CatalogObject::Function(f) => ObjectAddress::proc(f.oid),
+            CatalogObject::Role(r) => ObjectAddress::new(ObjClass::Role, r.oid),
+            CatalogObject::Database(d) => ObjectAddress::new(ObjClass::Database, d.oid),
+            CatalogObject::Ext(e) => return e.address(),
+            CatalogObject::Trigger(t) => ObjectAddress::new(ObjClass::Trigger, t.oid),
+            CatalogObject::RoleMembership(_) | CatalogObject::Stats(_) | CatalogObject::ParameterAcl(_) => return None,
+        })
+    }
     pub fn kind(&self) -> ObjKind {
         match self {
             CatalogObject::Namespace(_) => ObjKind::Namespace,

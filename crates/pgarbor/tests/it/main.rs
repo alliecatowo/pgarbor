@@ -26,6 +26,7 @@ mod dml_privileges;
 mod enum_array_hash;
 mod enum_rename_persistence;
 mod enum_uncommitted_label;
+mod event_trigger_commands;
 mod group_by_row;
 mod hash_record_array;
 mod inheritance_not_null;

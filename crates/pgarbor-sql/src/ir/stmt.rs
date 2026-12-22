@@ -1212,7 +1212,8 @@ pub enum BoundStatement {
     Ext(Box<pgarbor_catalog::ddl::ext_spec::ExtDdl>),
     /// `GRANT privileges ON ...` / `REVOKE` (`revoke = true`). One spec per (object, ...) pair of the
     /// statement: `GRANT SELECT ON a, b TO x, y` is two specs (each listing both grantees).
-    Grant { specs: Vec<GrantSpec>, revoke: bool },
+    /// `objects`: the kind of object as the statement named it (PG `stringify_grant_objtype`).
+    Grant { specs: Vec<GrantSpec>, revoke: bool, objects: &'static str },
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),

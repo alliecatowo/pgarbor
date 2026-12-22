@@ -456,6 +456,39 @@ impl ExtObject {
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
         }
     }
+    /// The object that the value describes; `None` for entries that are not objects of their own.
+    pub fn address(&self) -> Option<super::ObjectAddress> {
+        use super::ObjClass;
+        let class = match self {
+            ExtObject::Operator(_) => ObjClass::Operator,
+            // Keyed by the OID of its function.
+            ExtObject::Aggregate(_) => ObjClass::Proc,
+            // Keyed by the OID of the built-in routine whose ACL it replaces.
+            ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
+            ExtObject::BuiltinSchemaAcl(_) => ObjClass::Namespace,
+            ExtObject::TypeAcl(_) => ObjClass::Type,
+            ExtObject::OpFamily(_) => ObjClass::OpFamily,
+            ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,
+            ExtObject::BuiltinNamed(_) => ObjClass::OpClass,
+            ExtObject::OpClass(_) => ObjClass::OpClass,
+            ExtObject::Cast(_) => ObjClass::Cast,
+            ExtObject::Conversion(_) => ObjClass::Conversion,
+            ExtObject::Collation(_) => ObjClass::Collation,
+            ExtObject::Extension(_) => ObjClass::Extension,
+            ExtObject::TsConfig(_) => ObjClass::TsConfig,
+            ExtObject::Statistic(_) => ObjClass::Statistic,
+            ExtObject::TsDict(_) => ObjClass::TsDictionary,
+            ExtObject::Language(_) => ObjClass::Language,
+            ExtObject::Transform(_) => ObjClass::Transform,
+            ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
+            ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+            ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
+            ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
+            ExtObject::UserMapping(_) => ObjClass::UserMapping,
+            ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
+        };
+        Some(super::ObjectAddress::new(class, self.oid()))
+    }
     /// Every OID embedded in the value that came from the OID counter (for `max_oid`).
     pub fn allocated_oids(&self) -> Vec<Oid> {
         match self {
