@@ -1154,7 +1154,9 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
     create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
     create.push(placeholder(Token::make_word("NULL", None)));
     create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
-    create.extend_from_slice(&tokens[end..]);
+    create.extend(tokens[end..].iter().filter(|t| !matches!(t.token, Token::SemiColon)).cloned());
+    // The CREATE half takes the same rewrites as any CREATE TABLE AS (a bare column-name list).
+    let create = crate::parser::parse_ast_tokens(&create, src)?;
     let execute = tokens[at..end].to_vec();
     let one = |part: Vec<TokenWithSpan>| -> Result<sqlparser::ast::Statement> {
         let dialect = PostgreSqlDialect {};
@@ -1168,7 +1170,7 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
         cx.finish()?;
         Ok(statement)
     };
-    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(one(create)?), execute: Box::new(one(execute)?) })
+    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?) })
 }
 
 fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {

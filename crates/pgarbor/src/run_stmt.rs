@@ -641,11 +641,8 @@ mod tests {
             &[],
         )?;
         assert_eq!(empty.rows(), &[vec![Datum::Int8(-1), Datum::Null]]);
-        assert_eq!(
-            session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])
-                .unwrap_err().sqlstate,
-            SqlState::FEATURE_NOT_SUPPORTED,
-        );
+        let window = session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])?;
+        assert_eq!(window.rows(), &[vec![Datum::Int8(7)]]);
         Ok(())
     }
 

@@ -944,7 +944,8 @@ mod tests {
                 )
             };
             assert_eq!(deparse_expr(ctx, &normalize(true))?, "NORMALIZE(raw, NFC)");
-            assert_eq!(deparse_expr(ctx, &normalize(false))?, "normalize(raw, 'NFC'::text)");
+            // `normalize` is a column-name keyword, so a plain call of it is quoted.
+            assert_eq!(deparse_expr(ctx, &normalize(false))?, "\"normalize\"(raw, 'NFC'::text)");
             Ok(())
         })
     }
