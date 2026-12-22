@@ -602,12 +602,7 @@ mod tests {
     use pgarbor_types::TypeId;
 
     fn table(name: &str, kind: RelKind) -> CreateTableSpec {
-        let key = PartitionKeyItemSpec {
-            column: Some("a".into()),
-            expr: None,
-            expr_type: None,
-            collation: None,
-        };
+        let key = PartitionKeyItemSpec::column("a".into());
         CreateTableSpec {
             namespace: 2200,
             name: name.into(),
