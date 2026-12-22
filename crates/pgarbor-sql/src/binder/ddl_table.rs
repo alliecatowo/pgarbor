@@ -167,6 +167,8 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     let (namespace, persistence) = creation_target(b, &qn, written)?;
     remember_identity_table(b, namespace, &qn.name);
     let table = qn.name.clone();
+    let env = b.env;
+    let _pending = env.pending_relation(namespace, &table);
     let mut spec = CreateTableSpec {
         namespace,
         name: table.clone(),
