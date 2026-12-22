@@ -111,6 +111,19 @@ fn invoke(
     arg_types: &[TypeId],
     result_type: TypeId,
 ) -> Result<Datum> {
+    invoke_collated(ex, handle, strict, args, arg_types, result_type, 0)
+}
+
+/// [`invoke`] with the input collation the call resolved to (0 = the database default).
+fn invoke_collated(
+    ex: &mut Executor,
+    handle: &FuncHandle,
+    strict: bool,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    collation: u32,
+) -> Result<Datum> {
     let proc = handle.proc;
     match handle.imp {
         FuncImpl::Scalar(_) | FuncImpl::External => {}
@@ -135,7 +148,7 @@ fn invoke(
             ));
         }
     }
-    with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, ctx))
+    with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, &FuncCtx { collation, ..*ctx }))
 }
 
 /// Evaluate expressions left to right, collecting their values and static types.
@@ -199,7 +212,24 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             None => {}
         }
     }
-    invoke(ex, &handle, f.strict, &args, &arg_types, result_type)
+    let collation = f.args.iter().find_map(explicit_collation).unwrap_or(0);
+    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, collation)
+}
+
+/// The `COLLATE` clause that decides a string expression's collation: its own, or one flowing up
+/// from the operands of the operators and functions that built it. Column collations are not
+/// visible on the expression tree and are not considered.
+fn explicit_collation(e: &BoundExpr) -> Option<u32> {
+    if let ExprKind::Collate(c) = &e.kind {
+        return Some(c.collation);
+    }
+    let ty = e.ty;
+    if ![TypeId::TEXT, TypeId::VARCHAR, TypeId::BPCHAR, TypeId::NAME].contains(&ty) {
+        return None;
+    }
+    let mut found = None;
+    e.for_each_child(&mut |child| found = found.or_else(|| explicit_collation(child)));
+    found
 }
 
 /// Evaluate an `Op` expression node over `row`.

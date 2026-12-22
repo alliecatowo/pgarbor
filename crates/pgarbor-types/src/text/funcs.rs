@@ -660,28 +660,44 @@ fn simple_title(c: char) -> char {
     }
 }
 
-fn lower(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(text_arg(a, 0)?.chars().map(simple_lower).collect()))
+/// Whether the collation classifies and case-maps ASCII only: `C`, `POSIX` and `ucs_basic`.
+pub(super) fn ascii_ctype(collation: u32) -> bool {
+    matches!(collation, 950 | 951 | 962)
 }
 
-fn upper(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(text_arg(a, 0)?.chars().map(simple_upper).collect()))
+fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let s = text_arg(a, 0)?;
+    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
+        s.to_ascii_lowercase()
+    } else {
+        s.chars().map(simple_lower).collect()
+    }))
+}
+
+fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let s = text_arg(a, 0)?;
+    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
+        s.to_ascii_uppercase()
+    } else {
+        s.chars().map(simple_upper).collect()
+    }))
 }
 
 /// Words are maximal runs of alphanumerics: the first character of each word is titlecased, the
 /// rest are lowercased, and everything else is copied unchanged.
-fn initcap(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let ascii = ascii_ctype(ctx.collation);
     let s = text_arg(a, 0)?;
     let mut out = String::with_capacity(s.len());
     let mut prev_alnum = false;
     for c in s.chars() {
-        let alnum = c.is_alphanumeric();
+        let alnum = if ascii { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() };
         if !alnum {
             out.push(c);
         } else if prev_alnum {
-            out.push(simple_lower(c));
+            out.push(if ascii { c.to_ascii_lowercase() } else { simple_lower(c) });
         } else {
-            out.push(simple_title(c));
+            out.push(if ascii { c.to_ascii_uppercase() } else { simple_title(c) });
         }
         prev_alnum = alnum;
     }
