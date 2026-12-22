@@ -16,7 +16,9 @@
 //! Keys are equal when the function returns 0. Two such keys can have different bytes, so a key lock on
 //! the bytes cannot keep two writers apart: writers of a unique index are serialized by a lock on the
 //! index prefix, held to the end of the transaction, and the latest committed entries are compared
-//! (the same protocol as `exclusion`).
+//! (the same protocol as `exclusion`). A writer that deletes a row or changes its key does not take
+//! that lock, but holds the entry's key until it ends: a check that finds an equal entry so held gives
+//! up the index lock it took, waits for the writer and looks again.
 use std::cmp::Ordering;
 use std::ops::Bound;
 
@@ -261,37 +263,82 @@ pub(crate) fn lock_busy(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Re
     Ok(matches!(read, LatestRead::NotAvailable).then(|| prefix.to_vec()))
 }
 
-/// Lock the unique index and look for the entry of a row other than `own` with the key of `row`.
-/// Returns it with the key values of `row`.
+/// What one look for an equal key found.
+pub(crate) enum Look {
+    Clear,
+    /// The entry of another row with an equal key, and the key values looked for.
+    Conflict(Entry, Vec<Datum>),
+    /// The unfinished writer of such an entry decides: wait for this key and look again.
+    Wait(Vec<u8>),
+}
+
+/// Lock the unique index and look for the entry of a row other than `own` with the key of `row`. The
+/// lock is still held on return; before waiting for [`Look::Wait`], give it up unless it was held
+/// before the call ([`index_lock_held`]).
+pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[Datum]) -> Result<Look> {
+    let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(Look::Clear) };
+    let prefix = index_prefix(idx.oid);
+    ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
+    let upper = prefix_upper_bound(&prefix);
+    let mut last: Option<Vec<u8>> = None;
+    let mut ticks = 0u32;
+    'scan: loop {
+        let batch = ex.txn().latest_scan_vec(
+            last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded),
+            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            SCAN_BATCH,
+        )?;
+        for (key, value) in &batch {
+            ex.tick(&mut ticks)?;
+            let entry = decode(value)?;
+            if Some(entry.rowid) == own || !equal(ex, idx, &entry.keys, &keys)? {
+                continue;
+            }
+            if !ex.txn().wait_for_key(key, WaitPolicy::NoWait)? {
+                return Ok(Look::Wait(key.clone()));
+            }
+            // The writer may have committed between the scan and the look at its lock.
+            let range = Bound::Included(key.as_slice());
+            if ex.txn().latest_scan_vec(range, range, 1)?.first().is_some_and(|(_, now)| now == value) {
+                return Ok(Look::Conflict(entry, keys));
+            }
+            // It did: scan again.
+            last = None;
+            continue 'scan;
+        }
+        if batch.len() < SCAN_BATCH {
+            return Ok(Look::Clear);
+        }
+        last = batch.into_iter().last().map(|(k, _)| k);
+    }
+}
+
+/// Whether this transaction holds the lock of the unique index, which then protects what it wrote.
+pub(crate) fn index_lock_held(ex: &mut Executor, idx: &IndexDesc) -> bool {
+    ex.txn().holds_key(&index_prefix(idx.oid))
+}
+
+/// [`look`] until no unfinished writer is in the way.
 pub(crate) fn find_equal(
     ex: &mut Executor,
     idx: &IndexDesc,
     own: Option<u64>,
     row: &[Datum],
 ) -> Result<Option<(Entry, Vec<Datum>)>> {
-    let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(None) };
-    let prefix = index_prefix(idx.oid);
-    ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
-    let upper = prefix_upper_bound(&prefix);
-    let mut last: Option<Vec<u8>> = None;
+    let held = index_lock_held(ex, idx);
     let mut ticks = 0u32;
     loop {
-        let batch = ex.txn().latest_scan_vec(
-            last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded),
-            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            SCAN_BATCH,
-        )?;
-        for (_, value) in &batch {
-            ex.tick(&mut ticks)?;
-            let entry = decode(value)?;
-            if Some(entry.rowid) != own && equal(ex, idx, &entry.keys, &keys)? {
-                return Ok(Some((entry, keys)));
+        ex.tick(&mut ticks)?;
+        match look(ex, idx, own, row)? {
+            Look::Clear => return Ok(None),
+            Look::Conflict(entry, keys) => return Ok(Some((entry, keys))),
+            Look::Wait(writer) => {
+                if !held {
+                    ex.txn().release_key(&index_prefix(idx.oid))?;
+                }
+                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
             }
         }
-        if batch.len() < SCAN_BATCH {
-            return Ok(None);
-        }
-        last = batch.into_iter().last().map(|(k, _)| k);
     }
 }
 

@@ -231,3 +231,37 @@ fn a_default_enum_class_orders_the_index_with_its_own_function() {
     // Range values compare in enum order, which this class does not have.
     assert_eq!(failure(&mut s, "CREATE TYPE mood_range AS RANGE (subtype = mood)").0, "0A000");
 }
+
+/// The bytes of two equal keys differ, so no key lock keeps a writer of the second apart from the
+/// remover of the first: the check waits for the remover. Results from PostgreSQL 18.6.
+#[test]
+fn a_unique_check_waits_for_the_writer_that_removes_the_equal_key() {
+    for (remove, end, taken) in [
+        ("DELETE FROM t", "COMMIT", false),
+        ("DELETE FROM t", "ROLLBACK", true),
+        ("UPDATE t SET v = 7", "COMMIT", false),
+    ] {
+        for arbitrate in ["", " ON CONFLICT DO NOTHING"] {
+            let db = Database::in_memory().expect("database");
+            let mut a = session(&db);
+            run(&mut a, ABS_CLASS);
+            run(&mut a, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+            run(&mut a, &format!("BEGIN; {remove}"));
+            let mut b = session(&db);
+            let insert = format!("INSERT INTO t VALUES (2, -1){arbitrate}");
+            run(&mut b, "SET lock_timeout = '50ms'");
+            assert_eq!(failure(&mut b, &insert).0, "55P03", "{remove} {arbitrate}");
+            // A session stays on its thread, so the writer that is let wait has one of its own.
+            let outcome = std::thread::scope(|threads| {
+                let writer = threads.spawn(|| session(&db).simple_query(&insert).map(drop).map_err(|e| e.sqlstate.code().to_string()));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                run(&mut a, end);
+                writer.join().expect("writer")
+            });
+            let expected = if taken && arbitrate.is_empty() { Err("23505".to_string()) } else { Ok(()) };
+            assert_eq!(outcome, expected, "{remove} {end} {arbitrate}");
+            let rows = column(&mut a, "SELECT id::text FROM t ORDER BY id");
+            assert_eq!(rows.contains('2'), !taken, "{remove} {end} {arbitrate}: {rows}");
+        }
+    }
+}

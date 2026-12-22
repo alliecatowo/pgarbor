@@ -405,12 +405,22 @@ fn blocked_insert<'a>(
                 }
             }
         } else if idx.unique && idx.is_compared() {
+            let held = compared::index_lock_held(ex, idx);
             if let Some(lock) = compared::lock_busy(ex, idx, row)? {
                 return Ok(Some(Blocker::UniqueKey(idx, lock, Vec::new())));
             }
-            if let Some((_, values)) = compared::find_equal(ex, idx, None, row)? {
-                crate::exclusion::release_all(ex, td)?;
-                return Err(taken_key(ex, td, idx, &values)?);
+            match compared::look(ex, idx, None, row)? {
+                compared::Look::Clear => {}
+                compared::Look::Conflict(_, values) => {
+                    crate::exclusion::release_all(ex, td)?;
+                    return Err(taken_key(ex, td, idx, &values)?);
+                }
+                compared::Look::Wait(writer) => {
+                    if !held {
+                        ex.txn().release_key(&index_key::index_prefix(idx.oid))?;
+                    }
+                    return Ok(Some(Blocker::Writer(writer)));
+                }
             }
         } else if idx.unique {
             let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
@@ -466,18 +476,25 @@ fn probe_arbiters(
             }
         }
         if idx.is_compared() {
+            let held = compared::index_lock_held(ex, idx);
             // Do not wait for the index while holding a constraint lock.
             if excluding {
                 if let Some(lock) = compared::lock_busy(ex, idx, row)? {
                     return Ok(Probe::Wait(lock));
                 }
             }
-            match compared::find_equal(ex, idx, None, row)? {
-                Some((entry, _)) => {
+            let found = compared::look(ex, idx, None, row)?;
+            // A lock taken here protects nothing: it goes when the probe has to wait.
+            if !held && !matches!(found, compared::Look::Conflict(..)) {
+                probed.push(index_key::index_prefix(idx.oid).to_vec());
+            }
+            match found {
+                compared::Look::Clear => continue,
+                compared::Look::Conflict(entry, _) => {
                     crate::exclusion::release_all(ex, td)?;
                     return conflicting_row(ex, td, idx, entry.rowid).map(|row| Probe::Done(Some(row)));
                 }
-                None => continue,
+                compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
             }
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
