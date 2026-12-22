@@ -269,3 +269,23 @@ fn a_rule_action_may_be_a_table_command() {
     execute(&mut s, "CREATE TABLE src (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO src DO ALSO TABLE src");
 }
+
+
+#[test]
+fn pretty_rule_text_qualifies_a_shadowed_table() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s1.t (a int)",
+        "CREATE TABLE s2.t (a int)",
+        "CREATE RULE r AS ON INSERT TO s2.t DO INSTEAD NOTHING",
+        "SET search_path = s1, s2",
+    ] {
+        execute(&mut s, sql);
+    }
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r'");
+    let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
+    assert!(def.contains("ON INSERT TO s2.t"), "{def}");
+}
