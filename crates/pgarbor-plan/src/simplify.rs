@@ -910,6 +910,7 @@ mod tests {
                 volatility: Volatility::Stable,
                 strict: true,
                 is_cast_call: false,
+                sql_extract: false,
             })),
             TypeId::of(1184),
         );

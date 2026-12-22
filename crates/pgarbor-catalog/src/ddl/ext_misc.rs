@@ -12,6 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
+use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -80,6 +81,19 @@ fn icu_language_tag(loc: &str) -> String {
         "und".to_string()
     } else {
         tag
+    }
+}
+
+/// `get_collation_actual_version`: the version a collation with these names has now. CREATE
+/// COLLATION records it and `pg_collation_actual_version` reports it for user collations.
+pub fn actual_collation_version(provider: u8, collate: Option<&str>, locale: Option<&str>) -> Option<String> {
+    match provider {
+        b'c' => collate.and_then(libc_version),
+        b'b' => match locale {
+            Some("C") | None => None,
+            Some(_) => Some("1".to_string()),
+        },
+        _ => locale.map(icu_version),
     }
 }
 
@@ -419,7 +433,9 @@ impl<'a> CatalogTxn<'a> {
                         .with_detail("FROM cannot be specified together with any other options."))
                 }
                 other => {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized")))
+                    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized"));
+                    e.position = d.pos;
+                    return Err(e);
                 }
             };
             if slot.is_some() {
@@ -502,7 +518,7 @@ impl<'a> CatalogTxn<'a> {
                         "PG_UNICODE_FAST" => "PG_UNICODE_FAST",
                         _ => {
                             return Err(PgError::new(
-                                SqlState::INVALID_PARAMETER_VALUE,
+                                SqlState::WRONG_OBJECT_TYPE,
                                 format!("invalid locale name \"{l}\" for builtin provider"),
                             ))
                         }
@@ -560,14 +576,7 @@ impl<'a> CatalogTxn<'a> {
             rules = r;
         }
         if version.is_none() {
-            version = match provider {
-                b'c' => collate.as_deref().and_then(libc_version),
-                b'b' => match locale.as_deref() {
-                    Some("C") | None => None,
-                    Some(_) => Some("1".to_string()),
-                },
-                _ => locale.as_deref().map(icu_version),
-            };
+            version = actual_collation_version(provider, collate.as_deref(), locale.as_deref());
         }
         // CollationCreate: name clash (same encoding, then the any-encoding / database-encoding shadow).
         let env = self.env()?;
@@ -591,7 +600,7 @@ impl<'a> CatalogTxn<'a> {
         let other = if encoding == -1 { builtin::UTF8_ENCODING } else { -1 };
         if clash(other) {
             if if_not_exists {
-                self.notice(PgError::notice(format!("collation \"{}\" already exists, skipping", name.name)));
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists, skipping", name.name)).with_severity(Severity::Notice));
                 return Ok(None);
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists", name.name)));
@@ -697,6 +706,49 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::unimplemented("CAT-EXT-06", "DROP EXTENSION of the built-in plpgsql extension"));
         }
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
+    }
+
+    /// ALTER EXTENSION name ADD|DROP object (PG `ExecAlterExtensionContentsStmt`): the caller must own
+    /// the extension; membership is the extension's `members` list (the `pg_depend` deptype `e` rows).
+    /// Only user extensions keep a member list, so a built-in extension has no member changes here.
+    pub fn alter_extension_member(&mut self, name: &str, add: bool, object: &ExtObjRef) -> Result<()> {
+        let env = self.env()?;
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        let ext_addr = ObjectAddress::new(ObjClass::Extension, oid);
+        if self.require_owner(&ext_addr).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
+            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
+        };
+        let addr = match resolve_ext_object(&env, object, false)? {
+            Some(a) => a,
+            None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
+        };
+        let desc = crate::describe::describe_existing(&env, &addr)?;
+        let member = addr.whole();
+        let current = env.snapshot().extension_member_of(&addr);
+        if add {
+            if let Some(other) = current {
+                let other_name = env.extension_name(other).unwrap_or_default();
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{desc} is already a member of extension \"{other_name}\""),
+                ));
+            }
+            ext.members.push(member);
+        } else {
+            if current != Some(oid) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("{desc} is not a member of extension \"{name}\""),
+                ));
+            }
+            ext.members.retain(|m| *m != member);
+        }
+        self.put_ext(ExtObject::Extension(ext))
     }
 
     /// ALTER EXTENSION name UPDATE [TO version] / SET SCHEMA.

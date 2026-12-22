@@ -66,7 +66,8 @@ pub fn bind_exists(b: &mut Binder, q: &Query, negated: bool, ec: ExprCtx) -> Res
 /// `Expr::Subquery(q)` scalar sub-select.
 pub fn bind_scalar_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Result<BoundExpr> {
     let pos = b.pos(q);
-    check_sublinks_allowed(ec, pos)?;
+    // PG reports a scalar sub-link at its opening parenthesis (`SubLink.location`).
+    check_sublinks_allowed(ec, open_paren_pos(b, pos))?;
     let mut sub = bind_nested_query(b, q)?;
     if sub.width() != 1 {
         return Err(diag::subquery_one_column(open_paren_pos(b, pos)));

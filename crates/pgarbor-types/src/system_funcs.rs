@@ -655,7 +655,7 @@ fn to_regtype_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let text = text_at(args, 0)?;
     match names::parse_type_string(ctx.env, text) {
         Ok(tid) => Ok(Datum::Oid(tid.oid)),
-        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(Datum::Null),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(Datum::Null),
         Err(e) => Err(e),
     }
 }
@@ -665,7 +665,7 @@ fn to_regtypemod_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let text = text_at(args, 0)?;
     match names::parse_type_string(ctx.env, text) {
         Ok(tid) => Ok(Datum::Int4(tid.typmod)),
-        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(Datum::Null),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState::INVALID_SCHEMA_NAME => Ok(Datum::Null),
         Err(e) => Err(e),
     }
 }
@@ -1026,6 +1026,11 @@ mod tests {
         assert_eq!(r.expect("ok"), text("character varying(10)"));
         let r = with_ctx(&[], |c| format_type_sql(&[Datum::Null, Datum::Int4(14)], c));
         assert_eq!(r.expect("ok"), Datum::Null);
+        // NULL typmod leaves FORMAT_TYPE_TYPEMOD_GIVEN unset (bpchar prints as "character"); -1 sets it.
+        let r = with_ctx(&[], |c| format_type_sql(&[Datum::Oid(1042), Datum::Null], c));
+        assert_eq!(r.expect("ok"), text("character"));
+        let r = with_ctx(&[], |c| format_type_sql(&[Datum::Oid(1042), Datum::Int4(-1)], c));
+        assert_eq!(r.expect("ok"), text("bpchar"));
     }
 
     #[test]

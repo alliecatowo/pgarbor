@@ -21,7 +21,6 @@ Commands (each maps to library calls; the CLI adds no semantics):
   isolation [--target ...] [--only ...]
   slt run|record PATH...
   wire record --client LABEL --listen-port P | wire replay PATH --target ...
-  generate --generator NAME --seed N [--out tests/cases]
   selftest [--live]               selftest.run; exit 1 when not ok
   manifest freeze|check           oracle.manifest
 
@@ -58,7 +57,6 @@ from .config import PG_IMAGE_DIGEST, PG_SERVER_VERSION, paths
 from .model import Endpoint, Outcome, canonical_json
 
 _TARGET_CHOICES = ("pgarbor", "pg", "dsn")
-_GENERATOR_CHOICES = ("operators", "casts", "io", "ddl-dml")
 _RECORD_FAILURES = ("NONDETERMINISTIC", "INTENT_MISMATCH", "ORACLE_ERROR")
 _CLIENT_LABEL_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 
@@ -224,15 +222,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target_args(p, default=None, required=True)
     _add_out_arg(p)
     p.set_defaults(func=cmd_wire_replay)
-
-    # generate ----------------------------------------------------------------------------
-    p = sub.add_parser("generate", parents=[common], help="generate seed cases")
-    p.add_argument("--generator", required=True, choices=_GENERATOR_CHOICES,
-                   help="generator name")
-    p.add_argument("--seed", required=True, type=int, metavar="N", help="seed")
-    p.add_argument("--out", metavar="DIR", default=None,
-                   help="output corpus root (default tests/cases)")
-    p.set_defaults(func=cmd_generate)
 
     # selftest ----------------------------------------------------------------------------
     p = sub.add_parser("selftest", parents=[common], help="verifier self-test")
@@ -769,24 +758,8 @@ def cmd_wire_replay(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------------------------
-# Handlers: generate / selftest / manifest
+# Handlers: selftest / manifest
 # ---------------------------------------------------------------------------------------------
-
-
-def cmd_generate(args: argparse.Namespace) -> int:
-    from .generate import seeds
-
-    cfg = paths()
-    ref_dir = cfg.root / "contracts" / "reference" / "pg18"
-    cases = seeds.GENERATORS[args.generator](args.seed, ref_dir)
-    out_root = Path(args.out).resolve() if args.out else cfg.cases
-    conflicts = seeds.write_cases(cases, out_root)
-    payload = {"generator": args.generator, "seed": args.seed, "count": len(cases),
-               "out": _rel(out_root), "conflicts": list(conflicts)}
-    lines = [f"{args.generator}@{args.seed}: {len(cases)} case(s) -> {_rel(out_root)}"]
-    lines += [f"CONFLICT (not overwritten): {c}" for c in conflicts]
-    _emit(args, payload, "\n".join(lines))
-    return 1 if conflicts else 0
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:

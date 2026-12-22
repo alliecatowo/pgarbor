@@ -316,7 +316,7 @@ fn on_behavior(
 
 const MAX_TABLE_ROWS: usize = 10_000_000;
 
-/// All rows of a `JSON_TABLE`, each with one value per column in declaration order.
+/// All rows of a `JSON_TABLE`, each with one value per column, in the order of the bound levels.
 pub fn json_table_rows(ex: &mut Executor, t: &JsonTableExpr, row: &[Datum]) -> Result<Vec<Vec<Datum>>> {
     let context = eval(ex, &t.context, row)?;
     let vars = passing(ex, &t.passing, row)?;

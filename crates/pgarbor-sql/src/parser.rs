@@ -283,6 +283,7 @@ pub(crate) fn stage_statement(
         let (toks, layout) = table_layout::extract(toks, src)?;
         table_layout = layout;
         strict_check::check(&toks, src)?;
+        index_if_not_exists_needs_name(&toks, src)?;
         let toks = crate::parser_hier::mark_only_relations(toks);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src)?;
@@ -294,17 +295,24 @@ pub(crate) fn stage_statement(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = copy_on_option_values(toks);
+        let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
+        reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
+        recursive_view_needs_columns(&toks, src)?;
         let recursive = recursive_view(&toks);
         let is_recursive_view = recursive.is_some();
         let toks = recursive.unwrap_or(toks);
-        if is_recursive_view && trailer.as_ref().is_some_and(|t| t.check_option.is_some()) {
-            return Err(PgError::new(
-                pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-                "WITH CHECK OPTION not supported on recursive views",
-            ));
+        if is_recursive_view {
+            if let Some(at) = trailer.as_ref().and_then(|t| t.check_option_at) {
+                let mut e = PgError::new(
+                    pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+                    "WITH CHECK OPTION not supported on recursive views",
+                );
+                e.position = src.char_pos(at);
+                return Err(e);
+            }
         }
         view_trailer = trailer;
         let (ast_toks, groups) = identity_opts::extract(&toks, src)?;
@@ -738,6 +746,61 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
 /// `COPY ... (HEADER on, FREEZE on)`: gram.y `copy_generic_opt_arg` takes `opt_boolean_or_string`,
 /// which includes the reserved word `ON`; sqlparser 0.63 does not, so a bare `ON` option value is
 /// replaced by the equivalent `true` (copy.c `defGetBoolean` treats both alike).
+/// gram.y `OptWith` (`WITH OIDS` / `WITHOUT OIDS`, CREATE TABLE only): the legacy spellings of the storage
+/// options `WITH (oids = true)` / `WITH (oids = false)`. sqlparser has neither, so the clause is rewritten
+/// to the option form; the binder rejects `oids = true` (0A000) and accepts `oids = false`.
+fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("CREATE") {
+        return toks;
+    }
+    // (sig index of WITH/WITHOUT, value of oids)
+    let mut found: Vec<(usize, bool)> = Vec::new();
+    let mut depth = 0usize;
+    for k in 0..sig.len() {
+        match &toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(k + 1).as_deref() == Some("OIDS") => match word(k).as_deref() {
+                Some("WITH") => found.push((k, true)),
+                Some("WITHOUT") => found.push((k, false)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 4 * found.len());
+    let mut next = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        if let Some(&(k, value)) = found.get(next).filter(|(k, _)| sig[*k] == i) {
+            let span = toks[i].span;
+            let word_tok = |s: &str, keyword: Keyword| TokenWithSpan::new(Token::Word(Word { value: s.to_string(), quote_style: None, keyword }), span);
+            out.push(word_tok("WITH", Keyword::WITH));
+            out.push(TokenWithSpan::new(Token::LParen, span));
+            out.push(word_tok("oids", Keyword::NoKeyword));
+            out.push(TokenWithSpan::new(Token::Eq, span));
+            out.push(if value { word_tok("true", Keyword::TRUE) } else { word_tok("false", Keyword::FALSE) });
+            out.push(TokenWithSpan::new(Token::RParen, span));
+            // Skip the OIDS word that follows (the next significant token).
+            let oids_at = sig[k + 1];
+            i += 1;
+            while i <= oids_at {
+                i += 1;
+            }
+            next += 1;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn copy_on_option_values(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COPY") {
@@ -800,6 +863,41 @@ fn is_concurrent_index_drop(tokens: &[TokenWithSpan]) -> bool {
 /// `DROP INDEX CONCURRENTLY [IF EXISTS] name`: sqlparser 0.63 has no `CONCURRENTLY` here. The keyword is
 /// removed (the drop itself is the same operation). PG's `DropCommand` rejects the multi-name and
 /// `CASCADE` forms with 0A000, which is raised here from the tokens.
+/// gram.y `IndexStmt`: the name is optional only without `IF NOT EXISTS`, so `CREATE [UNIQUE] INDEX
+/// [CONCURRENTLY] IF NOT EXISTS ON ...` is a syntax error at `ON`. sqlparser reads `ON` as the index name
+/// in that form and reports a later token, so the error is raised here at the `ON` token.
+fn index_if_not_exists_needs_name(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|t| bare_word(&t.token));
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let mut k = 1;
+    if word(k).as_deref() == Some("UNIQUE") {
+        k += 1;
+    }
+    if word(k).as_deref() != Some("INDEX") {
+        return Ok(());
+    }
+    k += 1;
+    if word(k).as_deref() == Some("CONCURRENTLY") {
+        k += 1;
+    }
+    let if_not_exists = word(k).as_deref() == Some("IF")
+        && word(k + 1).as_deref() == Some("NOT")
+        && word(k + 2).as_deref() == Some("EXISTS");
+    if !if_not_exists {
+        return Ok(());
+    }
+    k += 3;
+    match sig.get(k) {
+        Some(on) if word(k).as_deref() == Some("ON") => {
+            Err(diag::syntax_error_near("ON", src.pos_of_span(on.span.clone())))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn strip_drop_index_concurrently(toks: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>> {
     if !is_concurrent_index_drop(&toks) {
         return Ok(toks);
@@ -1067,6 +1165,38 @@ pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
     }
     out
+}
+
+/// gram.y `CREATE ... RECURSIVE VIEW qualified_name '(' columnList ')' AS`: a recursive view written
+/// without its column list fails with a syntax error at the `AS` that follows the name.
+fn recursive_view_needs_columns(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let kind = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let mut r = 1;
+    while matches!(word(r).as_deref(), Some("OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNLOGGED" | "LOCAL" | "GLOBAL")) {
+        r += 1;
+    }
+    if word(r).as_deref() != Some("RECURSIVE") || word(r + 1).as_deref() != Some("VIEW") {
+        return Ok(());
+    }
+    // qualified_name: word ('.' word)*
+    let mut k = r + 2;
+    if !matches!(kind(k), Some(Token::Word(_))) {
+        return Ok(());
+    }
+    k += 1;
+    while matches!(kind(k), Some(Token::Period)) && matches!(kind(k + 1), Some(Token::Word(_))) {
+        k += 2;
+    }
+    if word(k).as_deref() == Some("AS") {
+        return Err(diag::syntax_error_near("AS", src.char_pos(toks[sig[k]].span.start)));
+    }
+    Ok(())
 }
 
 /// `CREATE [OR REPLACE] [TEMP] RECURSIVE VIEW v (cols) [WITH (..)] AS query` is
@@ -4497,6 +4627,9 @@ pub const DROP_IDENTITY_IF_EXISTS_MARKER: &str = "\0pgarbor drop identity if exi
 /// sqlparser 0.63 has no statistics subcommand; [`expression_alter_at`] rewrites it like the
 /// expression subcommands, and the binder (`ddl_alter`) reads the integer argument.
 pub const SET_STATISTICS_MARKER: &str = "\0pgarbor set statistics";
+/// Marker of the call that stands for `ALTER COLUMN c SET STORAGE {PLAIN|EXTERNAL|EXTENDED|MAIN}`; the
+/// one argument is the storage mode as a string literal (sqlparser 0.63 has no storage subcommand).
+pub const SET_STORAGE_MARKER: &str = "\0pgarbor set storage";
 /// Marker of the call that stands for the identity items of `ALTER COLUMN c SET GENERATED ...`,
 /// `SET <sequence option>` and `RESTART [WITH n]` (PG `alter_identity_column_option_list`). Its
 /// arguments are one call per item, named [`IDENTITY_OPTION_PREFIX`] plus the item key (see
@@ -4571,6 +4704,26 @@ fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<T
         replacement.extend(toks[first..=last].iter().cloned());
         replacement.push(TokenWithSpan::new(Token::RParen, span));
         return Some((last, prefixed(replacement)));
+    }
+    if word(verb, "SET") && word(object, "STORAGE") {
+        // `SET STORAGE mode`: only the four storage words are rewritten; anything else stays a syntax error.
+        let mode = next_significant(toks, object + 1)?;
+        let name = match &toks[mode].token {
+            Token::Word(w) => w.value.to_ascii_lowercase(),
+            _ => return None,
+        };
+        if !matches!(name.as_str(), "plain" | "external" | "extended" | "main") {
+            return None;
+        }
+        let replacement = vec![
+            TokenWithSpan::new(Token::make_keyword("SET"), span),
+            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
+            marker(SET_STORAGE_MARKER),
+            TokenWithSpan::new(Token::LParen, span),
+            TokenWithSpan::new(Token::SingleQuotedString(name), span),
+            TokenWithSpan::new(Token::RParen, span),
+        ];
+        return Some((mode, prefixed(replacement)));
     }
     if word(verb, "SET") && word(object, "EXPRESSION") {
         let as_kw = next_significant(toks, object + 1)?;
@@ -5164,6 +5317,52 @@ fn reject_array_constructor_subscript(toks: &[TokenWithSpan], src: &SourceMap) -
         }
     }
     Ok(())
+}
+
+/// `CREATE [UNIQUE] INDEX .. INCLUDE (elements)`: gram.y accepts an expression as an included element
+/// (`index_elem`), and PG's `DefineIndex` rejects it as 0A000 with no position. sqlparser's `INCLUDE`
+/// takes bare identifiers only, so the statement is rejected here when a group element contains a `(`.
+/// Only that first `INCLUDE (` group of the index statement is examined.
+fn reject_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is_lparen = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::LParen));
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    let Some(index_at) = (1..sig.len().min(4)).find(|&k| word(k).as_deref() == Some("INDEX")) else { return Ok(()) };
+    let Some(inc) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("INCLUDE") && is_lparen(k + 1))
+    else {
+        return Ok(());
+    };
+    let end = after_group(toks, &sig, inc + 1).saturating_sub(1);
+    if (inc + 2..end).any(is_lparen) {
+        return Err(expression_in_include());
+    }
+    Ok(())
+}
+
+fn expression_in_include() -> PgError {
+    PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "expressions are not supported in included columns")
+}
+
+/// Significant index just after the `)` that closes the `(` at significant index `open`; `open` itself
+/// when the parentheses never balance.
+fn after_group(toks: &[TokenWithSpan], sig: &[usize], open: usize) -> usize {
+    let mut depth = 0usize;
+    for k in open..sig.len() {
+        match toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    open
 }
 
 /// Is this the head of `CREATE [OR REPLACE] FUNCTION|PROCEDURE` (the first significant words)?
@@ -5856,6 +6055,14 @@ mod tests {
 
     /// `COLLATION FOR (expr)` becomes the call `pg_collation_for(expr)`; other `COLLATION` uses are untouched.
     #[test]
+    fn index_if_not_exists_requires_name() {
+        let e = parse("CREATE INDEX IF NOT EXISTS ON t (a)").err().expect("syntax error");
+        assert_eq!(e.message, "syntax error at or near \"ON\"");
+        assert_eq!(e.position, Some(28));
+        assert!(parse("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a)").is_ok());
+    }
+
+    #[test]
     fn collation_for_rewrites_to_function_name() {
         let lex = |sql: &str| {
             Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("test SQL tokenizes")
@@ -5900,6 +6107,8 @@ mod tests {
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 'abc'))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv DEFAULT (siglen = 100))").as_deref(), Some("42601"));
         assert!(parse("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").is_ok());
+        assert_eq!(code("CREATE INDEX i ON d (a) INCLUDE (lower(b))").as_deref(), Some("0A000"));
+        assert!(parse("CREATE INDEX i ON d (a) INCLUDE (b, c)").is_ok());
         // Opclasses without an options support procedure reject any parameter list: GIN classes,
         // and the GiST tsquery_ops class.
         assert_eq!(code("CREATE INDEX i ON d USING GIN (tsv tsvector_ops (siglen = 10))").as_deref(), Some("22023"));
@@ -6225,6 +6434,14 @@ mod tests {
     }
 
     #[test]
+    fn alter_column_set_storage_parses_as_marker_call() {
+        let stmt = parse("ALTER TABLE an_st ALTER COLUMN b SET STORAGE external").expect("parse");
+        assert!(matches!(stmt[0].as_ast(), Some(Statement::AlterTable(_))));
+        // Only the four storage modes are rewritten; another word is still a syntax error.
+        assert!(parse("ALTER TABLE an_st ALTER b SET STORAGE bogus").is_err());
+    }
+
+    #[test]
     fn parameter_grant_is_leased_0a000() {
         assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
         let grant = parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").err();
@@ -6415,6 +6632,14 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn index_include_rejects_expressions_but_not_names() {
+        let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
+        assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());
+        assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (lower)").is_ok());
     }
 
     #[test]

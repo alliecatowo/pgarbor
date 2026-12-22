@@ -82,6 +82,13 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         for cmd in &alter.commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             apply_command(ddl, table, cmd, &mut rewrites)?;
+            // PG `renameatt` recurses to every inheritor, each under the same column name.
+            if let (AlterTableCmd::RenameColumn { old, new }, false) = (cmd, alter.only) {
+                let children: Vec<Oid> = ddl.snapshot()?.inheritance_tree(table).into_iter().skip(1).collect();
+                for child in children {
+                    ddl.rename_column(child, old, new, &pgarbor_sql::rewrite::SqlExprRewriter)?;
+                }
+            }
         }
         Ok(())
     })?;
@@ -128,7 +135,6 @@ fn check_inheritance(ddl: &mut CatalogTxn<'_>, table: Oid, cmd: &AlterTableCmd, 
         cmd,
         AlterTableCmd::AddColumn { .. }
             | AlterTableCmd::DropColumn { .. }
-            | AlterTableCmd::RenameColumn { .. }
             | AlterTableCmd::AlterColumnType { .. }
             | AlterTableCmd::SetNotNull { .. }
             | AlterTableCmd::DropNotNull { .. }

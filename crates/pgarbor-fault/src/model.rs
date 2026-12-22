@@ -61,11 +61,11 @@ impl RefModel {
         self.begin();
         self.working.entry(root.to_string()).or_default().insert(key.to_vec(), value.to_vec());
     }
+    /// A missing root is created empty: the executor writes the root's (empty) tree back into
+    /// the directory, as `put` does.
     pub fn delete(&mut self, root: &str, key: &[u8]) {
         self.begin();
-        if let Some(t) = self.working.get_mut(root) {
-            t.remove(key);
-        }
+        self.working.entry(root.to_string()).or_default().remove(key);
     }
     /// New root (empty, or a copy of `from` = O(1) branch). Existing name → replaced.
     pub fn create_root(&mut self, name: &str, from: Option<&str>) {

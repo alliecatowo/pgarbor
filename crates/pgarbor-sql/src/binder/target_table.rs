@@ -135,10 +135,11 @@ pub fn open_target_table(
             }
         }
         RelKind::MatView => {
+            // PG raises this from the executor's result-relation check, so it carries no position.
             return Err(reject(
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("cannot change materialized view \"{}\"", rel.name),
-                pos,
+                None,
             ));
         }
         RelKind::ForeignTable => {
@@ -238,6 +239,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
         columns,
         checks,
         wco: Vec::new(),
+        check_as: b.check_as,
     })
 }
 
@@ -340,6 +342,7 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         volatility: Volatility::Volatile,
         strict: proc.strict,
         is_cast_call: false,
+        sql_extract: false,
     };
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(proc.ret)))
 }

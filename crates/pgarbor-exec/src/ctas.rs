@@ -70,6 +70,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
+    // PG 18 tags `WITH NO DATA` as the utility itself (no rows are produced), `SELECT n` otherwise.
     let plan = match plan {
         Some(p) if bound.with_data => p,
         _ => return Ok(ExecResult::command("CREATE TABLE AS")),
