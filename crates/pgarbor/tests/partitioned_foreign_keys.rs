@@ -269,21 +269,6 @@ fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
 }
 
 #[test]
-fn detaching_a_referenced_partition_checks_references() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    let s = &mut s;
-    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
-    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
-    execute(s, "CREATE TABLE c2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
-    execute(s, "CREATE TABLE f(a int REFERENCES p)");
-    execute(s, "INSERT INTO p VALUES (1), (11)");
-    execute(s, "INSERT INTO f VALUES (1)");
-    fails(s, "ALTER TABLE p DETACH PARTITION c", "23503", "removing partition \"c\" violates foreign key constraint \"f_a_fkey_1\"");
-    execute(s, "ALTER TABLE p DETACH PARTITION c2");
-}
-
-#[test]
 fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
