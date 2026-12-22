@@ -167,6 +167,9 @@ pub struct Plan {
     pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
+    /// Privileges on relations the query names in a part the plan dropped, so that no scan checks
+    /// them.
+    pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Catalog snapshot version the plan was made against.
     pub catalog_version: CatalogVersion,
 }

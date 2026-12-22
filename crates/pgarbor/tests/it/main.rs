@@ -40,6 +40,7 @@ mod sql_deferred_constraints;
 mod sql_detach_export_handles;
 mod sql_domain_literal_checks;
 mod sql_event_triggers;
+mod sql_having_privileges;
 mod sql_fault_recovery;
 mod sql_file_durability;
 mod sql_geometry_subscript_update;

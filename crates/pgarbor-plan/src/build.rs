@@ -103,6 +103,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // whatever the input holds, so FROM and WHERE are never evaluated.
     let one_group;
     let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
+        crate::unscanned::require_from_and_where(st, sel)?;
         one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
         &one_group
     } else {

@@ -131,8 +131,7 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
-/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+/// not the columns the scan decodes.
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)

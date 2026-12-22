@@ -130,6 +130,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     for need in &plan.lock_access {
         crate::perm::require(&cx.se, need)?;
     }
+    for need in &plan.unscanned {
+        crate::perm::require_select(&cx.se, need.table, &need.columns, need.check_as)?;
+    }
     let (root, mut rt) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;

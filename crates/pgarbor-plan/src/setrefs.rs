@@ -1060,6 +1060,7 @@ mod tests {
             view_access: Vec::new(),
             lock_access: Vec::new(),
             deps: PlanDeps::default(),
+            unscanned: Vec::new(),
             catalog_version: CatalogVersion::default(),
         }
     }
