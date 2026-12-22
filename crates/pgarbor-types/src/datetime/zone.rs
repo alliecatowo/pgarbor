@@ -110,6 +110,8 @@ impl<'a> Cursor<'a> {
         }
         Some(if negative { -total } else { total })
     }
+    /// A zone name: `<...>`, or any run of bytes up to a digit, sign or comma. It may be empty
+    /// (`123` is 123 hours west), as in PostgreSQL's copy of the tz code.
     fn name(&mut self) -> Option<String> {
         let start;
         let end;
@@ -122,12 +124,12 @@ impl<'a> Cursor<'a> {
             self.at += 1;
         } else {
             start = self.at;
-            while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+            while self.peek().is_some_and(|c| !(c.is_ascii_digit() || matches!(c, b',' | b'+' | b'-'))) {
                 self.at += 1;
             }
             end = self.at;
         }
-        (end - start >= 3).then(|| String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
+        Some(String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
     }
     fn rule_day(&mut self) -> Option<(RuleDay, i64)> {
         let day = if self.eat(b'J') {
@@ -151,6 +153,10 @@ impl<'a> Cursor<'a> {
 }
 
 fn parse_rule(text: &str) -> Option<PosixRule> {
+    // A leading colon names a file, never a rule.
+    if text.starts_with(':') {
+        return None;
+    }
     let mut c = Cursor { bytes: text.as_bytes(), at: 0 };
     let name = c.name()?;
     let offset = c.hms()?;
@@ -159,6 +165,9 @@ fn parse_rule(text: &str) -> Option<PosixRule> {
         return Some(PosixRule { std, daylight: None });
     }
     let abbrev = c.name()?;
+    if abbrev.is_empty() {
+        return None;
+    }
     let east = if c.peek() == Some(b',') || c.peek().is_none() {
         std.east.checked_add(3600)?
     } else {

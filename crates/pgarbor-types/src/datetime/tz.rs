@@ -99,10 +99,18 @@ pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
     if is_zero_offset_word(name) {
         return Ok(Ok(ZoneSpec::Fixed { secs_east: 0, abbrev: Some("UTC".to_string()) }));
     }
-    if let Some(canon) = zone::canonical_name(name) {
+    // A leading colon asks for a zone file by name.
+    if let Some(canon) = zone::canonical_name(name.strip_prefix(':').unwrap_or(name)) {
         return Ok(Ok(match etc_gmt_offset(canon) {
             Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev_text(i64::from(secs_east))) },
             None => ZoneSpec::Region(canon.to_string()),
+        }));
+    }
+    // Anything else may be a POSIX rule string (`utc+3`, `<+02>-2`, `pst8pdt`, `123`).
+    if let Some(rules) = Zone::posix(name) {
+        return Ok(Ok(match rules.fixed_east() {
+            Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: None },
+            None => ZoneSpec::Region(name.to_string()),
         }));
     }
     Ok(Err(DtErr::BadTimezone(name.to_string())))
@@ -128,7 +136,7 @@ pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::resu
 }
 
 /// Separates the zone and the abbreviation in a [`ZoneSpec::Region`] from [`lookup_zone_in`].
-const ABBREV_SEPARATOR: char = ' ';
+const ABBREV_SEPARATOR: char = '\u{1}';
 
 /// Seconds between the Unix and PostgreSQL (2000-01-01) epochs.
 const PG_EPOCH_UNIX: i64 = 946_684_800;
@@ -703,6 +711,17 @@ mod tests {
     fn utc_family_settings() {
         for w in ["UTC", "utc", "GMT", "Etc/UTC", "Z", "zulu"] {
             assert_eq!(parse_timezone_setting(w).expect("utc"), TimeZoneSetting::Utc);
+        }
+    }
+
+    #[test]
+    fn posix_rule_strings_resolve() {
+        // Accepted and refused like PostgreSQL 18.6 `AT TIME ZONE`.
+        for name in ["<+02>-2", "utc+3", "123", "pst8pdt", "ab+3", "<a>1", "x/y+3", "utc+3 junk"] {
+            assert!(lookup_zone(name).unwrap().is_ok(), "{name}");
+        }
+        for name in ["168", "abc", "<+02>", "foo/bar", "3,x", "gmt+200"] {
+            assert!(lookup_zone(name).unwrap().is_err(), "{name}");
         }
     }
 
