@@ -406,9 +406,9 @@ fn option_value_text(e: &Expr) -> Option<String> {
     match e {
         Expr::Value(v) => match &v.value {
             Value::Boolean(flag) => Some(if *flag { "true".to_string() } else { "false".to_string() }),
-            Value::SingleQuotedString(s) => Some(s.clone()),
             Value::Number(_, _) => Some(v.value.to_string()),
-            _ => None,
+            // Every spelling of a string ('..', E'..', $$..$$) is its contents.
+            other => other.clone().into_string(),
         },
         Expr::Identifier(id) => Some(fold_ident(id)),
         _ => None,
