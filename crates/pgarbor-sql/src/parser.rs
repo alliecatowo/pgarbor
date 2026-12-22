@@ -5228,6 +5228,47 @@ fn reject_constraint_storage_params(toks: &[TokenWithSpan], src: &SourceMap) -> 
     Ok(())
 }
 
+/// `CREATE ... INDEX ... INCLUDE (...)`: the included elements are column names only. An element that
+/// starts with `(` or with a function call `name(` is an expression, which PG's DefineIndex refuses as
+/// 0A000 `expressions are not supported in included columns` (no position: it is not a parse error).
+fn reject_index_include_expressions(toks: &[TokenWithSpan]) -> Result<()> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is_lparen = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::LParen));
+    if word(0).as_deref() != Some("CREATE") {
+        return Ok(());
+    }
+    for k in 0..sig.len() {
+        if word(k).as_deref() != Some("INCLUDE") || !is_lparen(k + 1) {
+            continue;
+        }
+        let end = after_group(toks, &sig, k + 1);
+        if end <= k + 2 {
+            continue;
+        }
+        let mut element_start = true;
+        let mut depth = 0usize;
+        for j in (k + 2)..(end - 1) {
+            if element_start {
+                if is_lparen(j) || (word(j).is_some() && is_lparen(j + 1)) {
+                    return Err(PgError::new(
+                        pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+                        "expressions are not supported in included columns",
+                    ));
+                }
+                element_start = false;
+            }
+            match toks[sig[j]].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::Comma if depth == 0 => element_start = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Significant index just after the `)` that closes the `(` at significant index `open`; `open` itself
 /// when the parentheses never balance.
 fn after_group(toks: &[TokenWithSpan], sig: &[usize], open: usize) -> usize {
@@ -5701,6 +5742,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     reject_alter_constraint(&toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     reject_constraint_storage_params(&toks, src)?;
+    reject_index_include_expressions(&toks)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_quantified_multiply(&toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
@@ -6514,6 +6556,14 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn index_include_rejects_expressions_but_not_names() {
+        let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
+        assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());
+        assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (lower)").is_ok());
     }
 
     #[test]
