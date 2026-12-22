@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_branches::{
-    BranchRecord, BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind, POSTGRES_DATABASE_OID,
+    BranchRecord, BranchRef, CompareOptions, CreateOptions, CreateSource, DeleteOptions, ForkStatus,
+    SpaceKind, POSTGRES_DATABASE_OID,
 };
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
 use pgarbor_catalog::{CatalogSnapshot, model::{ObjClass, RelKind, Persistence}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{BranchId, PgError, Result, SqlState};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_types::keycodec::{self, KeyColumn};
 
@@ -88,14 +89,14 @@ struct TableChanges {
 /// Temporary branches, deleted on drop.
 struct Frozen<'a> {
     db: &'a Database,
-    names: Vec<String>,
+    ids: Vec<BranchId>,
 }
 
 impl Frozen<'_> {
     /// The fork point and the head of the branch `record` describes. Both are taken by id, so a
     /// branch that took over its name is never read, and a reset since `record` was read (which may
     /// have moved the fork point to another parent) is a serialization failure.
-    fn fork_and_head(&mut self, record: &BranchRecord) -> Result<(String, String)> {
+    fn fork_and_head(&mut self, record: &BranchRecord) -> Result<(BranchRef, BranchRef)> {
         let branch = BranchRef::Id(record.id);
         let base = self.create(CreateSource::ForkPoint(branch.clone()))?;
         let head = self.create(CreateSource::Branch(branch.clone()))?;
@@ -105,23 +106,25 @@ impl Frozen<'_> {
         Ok((base, head))
     }
 
-    fn create(&mut self, source: CreateSource) -> Result<String> {
+    /// A new temporary branch. It is known by its id from here on, so renaming it or reusing its
+    /// name redirects nothing.
+    fn create(&mut self, source: CreateSource) -> Result<BranchRef> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("pgarbor_apply_{nanos}_{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-        self.db.inner.engine.create_branch(&name, &source, &CreateOptions::default())?;
-        self.names.push(name.clone());
-        Ok(name)
+        let record = self.db.inner.engine.create_branch(&name, &source, &CreateOptions::default())?;
+        self.ids.push(record.id);
+        Ok(BranchRef::Id(record.id))
     }
 }
 
 impl Drop for Frozen<'_> {
     fn drop(&mut self) {
-        for name in &self.names {
+        for id in &self.ids {
             // A branch left behind holds pages but changes nothing; it can be deleted by hand.
-            let _ = self.db.delete_branch(name, false);
+            let _ = self.db.inner.engine.delete_branch(&BranchRef::Id(*id), &DeleteOptions::default(), &Default::default());
         }
     }
 }
@@ -152,18 +155,18 @@ impl Database {
             return Err(PgError::unimplemented("BR-06", "applying branches with several databases"));
         }
 
-        let mut frozen = Frozen { db: self, names: Vec::new() };
+        let mut frozen = Frozen { db: self, ids: Vec::new() };
         let (base, head) = frozen.fork_and_head(&record)?;
         // From here on the parent is the one with the recorded id, whatever it or others are named.
         let parent_ref = BranchRef::Id(parent.id);
         let mut report =
             ApplyReport { branch: name.to_string(), parent: parent.name.clone(), ..ApplyReport::default() };
 
-        let base_catalog = crate::bootstrap::read_catalog(self, &base)?.1;
-        let head_catalog = crate::bootstrap::read_catalog(self, &head)?.1;
+        let base_catalog = crate::bootstrap::read_catalog_of(self, &base, POSTGRES_DATABASE_OID)?.1;
+        let head_catalog = crate::bootstrap::read_catalog_of(self, &head, POSTGRES_DATABASE_OID)?.1;
         let ours = diff_schemas(&base_catalog, &head_catalog)?;
-        let mut base_session = open(self, &BranchRef::name(&base))?;
-        let mut head_session = open(self, &BranchRef::name(&head))?;
+        let mut base_session = open(self, &base)?;
+        let mut head_session = open(self, &head)?;
         let tables = tables(&mut head_session, "'r'")?;
         let stored = self.stored_changes(&base, &head, &mut head_session, &tables, &mut report.conflicts)?;
 
@@ -325,15 +328,15 @@ impl Database {
     /// table rows, indexes, sequences or branch metadata are added to `conflicts`.
     fn stored_changes(
         &self,
-        base: &str,
-        head: &str,
+        base: &BranchRef,
+        head: &BranchRef,
         session: &mut Session,
         tables: &[Table],
         conflicts: &mut Vec<String>,
     ) -> Result<BTreeSet<u32>> {
         let options = CompareOptions { max_differences: u64::MAX, samples_per_space: 0, include_pages: false };
         let report =
-            self.inner.engine.branches().compare(&BranchRef::name(base), &BranchRef::name(head), &options)?;
+            self.inner.engine.branches().compare(base, head, &options)?;
         let indexes: BTreeSet<u32> = self::tables(session, "'i', 'I'")?.into_iter().map(|t| t.oid).collect();
         let mut changed = BTreeSet::new();
         for space in report.spaces {
@@ -955,7 +958,7 @@ fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::{open, scalar, BranchRef, Frozen, SqlState};
+    use super::{open, scalar, BranchRef, CreateSource, Frozen, SqlState};
     use crate::database::Database;
     use crate::types::OpenOptions;
 
@@ -971,7 +974,7 @@ mod tests {
         db.create_branch("p", "main").expect("branch");
         db.create_branch("other", "main").expect("branch");
         run("other", "INSERT INTO t VALUES (2)");
-        let mut frozen = Frozen { db: &db, names: Vec::new() };
+        let mut frozen = Frozen { db: &db, ids: Vec::new() };
 
         // Deleted and recreated from another parent after its record was read.
         db.create_branch("feat", "p").expect("branch");
@@ -993,6 +996,21 @@ mod tests {
         db.create_branch("p", "other").expect("branch");
         let mut session = open(&db, &BranchRef::Id(parent)).expect("open");
         assert_eq!(scalar(&mut session, "SELECT count(*)::text FROM public.t").expect("count"), "0");
+    }
+
+    #[test]
+    fn temporary_branches_are_cleaned_up_by_id_not_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("temp.pga"), OpenOptions::default()).expect("create");
+        let branches = db.inner.engine.branches();
+        let mut frozen = Frozen { db: &db, ids: Vec::new() };
+        let temporary = frozen.create(CreateSource::Branch(BranchRef::name("main"))).expect("branch");
+        let name = branches.get(&temporary).expect("temporary").name;
+        db.rename_branch(&name, "renamed").expect("rename");
+        db.create_branch(&name, "main").expect("replacement");
+        drop(frozen);
+        assert!(branches.get(&BranchRef::name(&name)).expect("replacement").is_active());
+        assert!(branches.get(&BranchRef::name("renamed")).is_err());
     }
 
     #[test]
