@@ -751,14 +751,14 @@ impl Interp {
     }
 
     /// INTO handling shared by SQL statements and EXECUTE.
-    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool, detail: Option<String>) -> Result<()> {
+    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool, params: &[(String, TypeId, Datum)]) -> Result<()> {
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
         let n = r.rows.len();
         if n == 0 {
             if strict {
                 let e = PgError::new(sqlstate("P0002"), "query returned no rows");
-                return Err(with_optional_detail(e, detail));
+                return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
             }
             return self.assign_nulls(cx, targets, &types, &names);
         }
@@ -768,13 +768,13 @@ impl Interp {
             if !dynamic {
                 e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.");
             }
-            return Err(with_optional_detail(e, detail));
+            return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
     }
 
-    /// `print_strict_params`: the DETAIL of a failed STRICT statement, listing parameter values.
+    /// `print_strict_params`: the DETAIL of a failed INTO (STRICT, or DML returning too many rows), listing parameter values.
     fn strict_params_detail(&self, cx: &ExecContext, params: &[(String, TypeId, Datum)]) -> Result<Option<String>> {
         if self.options.print_strict_params != Some(true) || params.is_empty() {
             return Ok(None);
@@ -812,13 +812,8 @@ impl Interp {
                     return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
                 }
                 let any = !r.rows.is_empty();
-                let detail = if *strict {
-                    let params = self.last_refs.clone();
-                    self.strict_params_detail(cx, &params)?
-                } else {
-                    None
-                };
-                self.store_into(cx, r, *strict, targets, is_dml, false, detail)?;
+                let params = std::mem::take(&mut self.last_refs);
+                self.store_into(cx, r, *strict, targets, is_dml, false, &params)?;
                 self.set_found(any);
             }
             None => {
@@ -852,13 +847,12 @@ impl Interp {
             if !r.returns_rows {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "INTO used with a command that cannot return data"));
             }
-            let detail = if *strict {
-                let params: Vec<(String, TypeId, Datum)> = args.iter().enumerate().map(|(k, (v, t))| (format!("${}", k + 1), *t, v.clone())).collect();
-                self.strict_params_detail(cx, &params)?
+            let params: Vec<(String, TypeId, Datum)> = if *strict {
+                args.into_iter().enumerate().map(|(k, (v, t))| (format!("${}", k + 1), t, v)).collect()
             } else {
-                None
+                Vec::new()
             };
-            self.store_into(cx, r, *strict, targets, false, true, detail)?;
+            self.store_into(cx, r, *strict, targets, false, true, &params)?;
         }
         Ok(Flow::Normal)
     }

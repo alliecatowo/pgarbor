@@ -802,3 +802,17 @@ END$$");
     assert_eq!(error.sqlstate.code(),"P0002");
     assert_eq!(error.detail.as_deref(),Some("parameters: z = '9', y = '5', id = '7', Na = 'q'"));
 }
+
+#[test]
+fn print_strict_params_details_dml_returning_too_many_rows() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(id int, k int)");
+    execute(&mut s,"INSERT INTO t VALUES (1,1),(1,2)");
+    execute(&mut s,"CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$
+#print_strict_params on
+DECLARE x int; y int := 1; r record;
+BEGIN SELECT 1 AS id INTO r; UPDATE t SET k = k WHERE id = y AND id = r.id RETURNING k INTO x; END$$");
+    let error=s.simple_query("SELECT f()").expect_err("two rows");
+    assert_eq!(error.sqlstate.code(),"P0003");
+    assert_eq!(error.detail.as_deref(),Some("parameters: y = '1', id = '1'"));
+}
