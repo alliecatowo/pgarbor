@@ -748,6 +748,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Policy => "policy",
         ObjClass::Tablespace => "tablespace",
         ObjClass::ParameterAcl => "parameter ACL",
+        ObjClass::DefaultAcl => "default acl",
         ObjClass::OpClass => "operator class",
         ObjClass::OpFamily => "operator family",
         ObjClass::AmOp => "operator of access method",
@@ -1016,6 +1017,19 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             names: vec![p.name.clone()],
             args: Vec::new(),
         })),
+        ObjClass::DefaultAcl => {
+            let Some(d) = snap.default_acls().find(|d| d.oid == addr.oid) else { return Ok(None) };
+            let Some(role) = snap.role_name(d.role) else { return Ok(None) };
+            let kind = describe::default_acl_objects(d.objtype);
+            let mut identity = format!("for role {}", qi(role)?);
+            let mut names = vec![role.to_string()];
+            if let Some(ns) = snap.namespace(d.namespace) {
+                identity.push_str(&format!(" in schema {}", qi(&ns.name)?));
+                names.push(ns.name.clone());
+            }
+            identity.push_str(&format!(" on {kind}"));
+            Ok(Some(Ident { schema: None, name: None, identity, names, args: vec![char::from(d.objtype).to_string()] }))
+        }
         // The catalog snapshot keeps no rows for these classes.
         ObjClass::Collation
         | ObjClass::Operator
