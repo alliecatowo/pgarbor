@@ -188,7 +188,7 @@ pub enum ArbiterSpec {
     /// No target.
     Any,
     /// `ON CONSTRAINT name`.
-    Constraint(String),
+    Constraint { name: String, oid: Oid },
     /// `(elements) [WHERE predicate]`, over the target's columns, in written order.
     Inferred { elements: Vec<BoundExpr>, predicate: Option<BoundExpr> },
 }

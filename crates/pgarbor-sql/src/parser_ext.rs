@@ -144,6 +144,16 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         return Ok(stmt);
     }
     if let Some(v) = drop_enum_value_at(&cx.tokens) {
+        cx.expect_word("ALTER")?;
+        cx.expect_word("TYPE")?;
+        cx.object_name()?;
+        cx.expect_word("DROP")?;
+        cx.expect_word("VALUE")?;
+        if cx.string_const().is_none() {
+            return Err(cx.fail_here());
+        }
+        // PostgreSQL raises 0A000 as soon as the DROP VALUE production reduces, even if another
+        // token follows the label. Missing or non-string labels do not reach that production.
         let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
         return Err(match cx.src.pos_of_span(cx.tokens[v].span.clone()) {
             Some(p) => e.with_position(p),

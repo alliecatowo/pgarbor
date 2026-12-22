@@ -101,3 +101,45 @@ fn stored_atomic_body_requires_begin() {
     assert_eq!(error.sqlstate.code(), "42601");
     assert_eq!(error.position, Some(1));
 }
+
+#[test]
+fn field_projection_only_accepts_plain_function_arguments() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TYPE rec AS (x int)");
+    assert_eq!(rows(&mut s, "SELECT x(ALL ROW(2)::rec)"), vec![vec![Datum::Int4(2)]]);
+    for sql in ["SELECT x(DISTINCT ROW(2)::rec)", "SELECT x(ROW(2)::rec ORDER BY 1)"] {
+        assert_eq!(s.simple_query(sql).expect_err("no such aggregate").sqlstate.code(), "42883");
+    }
+}
+
+#[test]
+fn unsupported_update_clause_position_ignores_dollar_quoted_text() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a text)");
+    let sql = "UPDATE t SET a = $$x ORDER y$$ ORDER BY a";
+    let error = s.simple_query(sql).expect_err("unsupported clause");
+    assert_eq!(error.sqlstate.code(), "42601");
+    assert_eq!(error.position, Some(sql.find("ORDER BY").expect("clause") as u32 + 1));
+}
+
+#[test]
+fn stored_conflict_qualifier_stays_excluded_and_constraint_identity_is_retained() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE dst(id int PRIMARY KEY)");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC WITH ins AS (INSERT INTO dst VALUES (1) ON CONFLICT (id) DO UPDATE SET id = excluded.id RETURNING id) SELECT * FROM ins AS excluded; END");
+    assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Int4(1)]]);
+    execute(&mut s, "CREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC INSERT INTO dst VALUES (1) ON CONFLICT ON CONSTRAINT dst_pkey DO UPDATE SET id = excluded.id RETURNING id; END");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend d JOIN pg_constraint c ON d.refobjid=c.oid WHERE d.objid='g'::regproc AND d.refclassid='pg_constraint'::regclass AND c.conname='dst_pkey'"), vec![vec![Datum::Int8(1)]]);
+}
+
+#[test]
+fn drop_enum_value_requires_a_label_before_reporting_feature_error() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TYPE mood AS ENUM ('ok')");
+    for sql in ["ALTER TYPE mood DROP VALUE", "ALTER TYPE mood DROP VALUE ok"] {
+        assert_eq!(s.simple_query(sql).expect_err("missing literal").sqlstate.code(), "42601");
+    }
+    for sql in ["ALTER TYPE mood DROP VALUE 'ok'", "ALTER TYPE mood DROP VALUE 'ok' junk"] {
+        assert_eq!(s.simple_query(sql).expect_err("DROP VALUE unsupported").sqlstate.code(), "0A000");
+    }
+}

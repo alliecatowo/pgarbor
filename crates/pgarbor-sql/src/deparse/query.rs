@@ -143,7 +143,7 @@ use crate::binder::stored::record_casts;
 use crate::ir::{
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
-    LockWait, OpRef, OuterRef, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
+    LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
 
 #[path = "dml.rs"]
@@ -254,8 +254,17 @@ fn make_names(rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
     for name in enclosing {
         taken.insert(name.clone(), 0);
     }
+    let excluded = |entry: &RangeEntry| matches!(entry.kind, RangeKind::Relation { pseudo: Some(PseudoRelation::Excluded), .. });
+    if rt.iter().any(excluded) {
+        taken.insert("excluded".to_string(), 0);
+    }
     let mut out = Vec::with_capacity(rt.len());
     for entry in rt {
+        // ON CONFLICT's undeclared pseudo-relation always has this qualifier.
+        if excluded(entry) {
+            out.push("excluded".to_string());
+            continue;
+        }
         let base = entry.alias.clone();
         let name = if taken.contains_key(&base) {
             let candidate = loop {

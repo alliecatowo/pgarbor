@@ -236,7 +236,7 @@ fn infer_by_constraint(b: &mut Binder, name: &ObjectName, target: &TargetTable, 
         ));
     }
     check_arbiters_immediate(&[idx], target)?;
-    let spec = ArbiterSpec::Constraint(constraint.name.clone());
+    let spec = ArbiterSpec::Constraint { name: constraint.name.clone(), oid: constraint.oid };
     Ok(Arbiter { indexes: vec![idx.oid], any_unique: false, index_predicate: None, spec })
 }
 

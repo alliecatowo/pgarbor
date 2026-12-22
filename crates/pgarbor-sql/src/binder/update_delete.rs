@@ -553,51 +553,25 @@ fn clause_error(b: &Binder, from: Option<u32>, word: &str) -> PgError {
 /// The first bare `word` (case-insensitive) outside parentheses, quotes and comments, from char position
 /// `from` (or the text start) up to the statement's `;`: its position and source spelling.
 fn top_level_keyword(b: &Binder, from: Option<u32>, word: &str) -> Option<(u32, String)> {
-    let text = b.src.text();
-    let bytes = text.as_bytes();
-    let mut i = match from {
-        Some(p) => text.char_indices().nth((p as usize).saturating_sub(1)).map_or(text.len(), |(i, _)| i),
-        None => 0,
-    };
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location().ok()?;
     let mut depth = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\'' | b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != c {
-                    i += 1;
-                }
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b';' if depth == 0 => return None,
-            _ if c.is_ascii_alphabetic() || c == b'_' => {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
-                    i += 1;
-                }
-                let spelled = &text[start..i];
-                if depth == 0 && spelled.eq_ignore_ascii_case(word) {
-                    return Some((b.src.pos_of_byte(start), spelled.to_string()));
-                }
-                continue;
+    for token in tokens {
+        let Some(pos) = b.src.pos_of_span(token.span) else { continue };
+        if from.is_some_and(|start| pos < start) {
+            continue;
+        }
+        match token.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::SemiColon if depth == 0 => return None,
+            Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => {
+                return Some((pos, w.value));
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }

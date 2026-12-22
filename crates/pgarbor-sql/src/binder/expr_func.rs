@@ -1178,6 +1178,11 @@ fn complex_projection(
     if !f.within_group.is_empty() {
         return Ok(None);
     }
+    if let FunctionArguments::List(list) = &f.args {
+        if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
+            return Ok(None);
+        }
+    }
     let composite = matches!(arg.expr.kind, crate::ir::ExprKind::Row(_)) || {
         let base = registry::base_type(b.env, arg.expr.ty.oid);
         b.env.type_info(base).is_some_and(|t| t.is_composite())

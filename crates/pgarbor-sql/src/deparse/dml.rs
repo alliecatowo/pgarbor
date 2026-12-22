@@ -358,7 +358,7 @@ impl<'e> Printer<'e> {
         self.buf.push_str(" ON CONFLICT");
         match &oc.arbiter.spec {
             ArbiterSpec::Any => {}
-            ArbiterSpec::Constraint(name) => {
+            ArbiterSpec::Constraint { name, .. } => {
                 let q = quote_identifier(name)?;
                 self.buf.push_str(&format!(" ON CONSTRAINT {q}"));
             }
@@ -463,15 +463,13 @@ fn collect_dml<'q>(
             }
             if let Some(oc) = &i.on_conflict {
                 match &oc.arbiter.spec {
-                    ArbiterSpec::Any | ArbiterSpec::Constraint(_) => {}
+                    ArbiterSpec::Any => {},
+                    ArbiterSpec::Constraint { oid, .. } => d.add(ObjAddr::new(ObjClass::Constraint, *oid)),
                     ArbiterSpec::Inferred { elements, predicate } => {
                         for e in elements.iter().chain(predicate) {
                             collect_expr(e, stack, d)?;
                         }
                     }
-                }
-                if let (ArbiterSpec::Constraint(_), [index]) = (&oc.arbiter.spec, oc.arbiter.indexes.as_slice()) {
-                    d.add(ObjAddr::new(ObjClass::Relation, *index));
                 }
                 if let ConflictAction::DoUpdate { assignments, where_ } = &oc.action {
                     collect_assignments(&i.target, assignments, stack, d)?;
