@@ -241,3 +241,19 @@ fn exclusion_check_waits_for_an_uncommitted_delete_or_update_of_the_conflicting_
         assert_eq!(result.err().map(|e| e.sqlstate.code().to_string()), conflict.then(|| "23P01".to_string()), "{write} {end}");
     }
 }
+
+#[test]
+fn renaming_an_index_does_not_lock_its_table_but_dropping_it_does() {
+    let (db, mut a) = setup();
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t(a int)");
+    execute(&mut a, "CREATE INDEX i ON t(a)");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE");
+    execute(&mut b, "SET lock_timeout = '100ms'");
+    execute(&mut b, "ALTER INDEX i RENAME TO j");
+    execute(&mut b, "ALTER TABLE j RENAME TO k");
+    assert_eq!(b.simple_query("DROP INDEX k").expect_err("table is locked").sqlstate.code(), "55P03");
+    execute(&mut a, "ROLLBACK");
+    execute(&mut b, "DROP INDEX k");
+}

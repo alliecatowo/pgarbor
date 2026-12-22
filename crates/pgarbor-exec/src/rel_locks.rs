@@ -15,16 +15,11 @@ use pgarbor_sql::ir::stmt::AlterTableCmd;
 use crate::context::ExecContext;
 use crate::error;
 
-/// Lock one relation in `mode`, waiting for conflicting holders. An index also locks its table,
-/// table first (PG `RangeVarCallbackForDropRelation`). OIDs that are not (or no longer) relations
+/// Lock one relation in `mode`, waiting for conflicting holders. An index is locked alone. OIDs that are not (or no longer) relations
 /// are ignored: the catalog statement that follows reports them.
 pub(crate) fn lock_relation(cx: &mut ExecContext, oid: Oid, mode: LockMode) -> Result<()> {
     let env = cx.se.env.clone();
-    let snap = env.snapshot();
-    if let Some(table) = snap.index(oid).map(|i| i.table) {
-        wait_for(cx, snap, table, mode)?;
-    }
-    wait_for(cx, snap, oid, mode)
+    wait_for(cx, env.snapshot(), oid, mode)
 }
 
 fn wait_for(cx: &mut ExecContext, snap: &CatalogSnapshot, oid: Oid, mode: LockMode) -> Result<()> {
@@ -49,6 +44,10 @@ pub(crate) fn lock_drop_targets(cx: &mut ExecContext, kind: DropKind, targets: &
         let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { continue };
         let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(env.snapshot(), kind, class, &target.name)?;
         if !matches!(class, ClassRef::SystemIndex(_)) {
+            // DROP INDEX locks the table first (PG `RangeVarCallbackForDropRelation`).
+            if let Some(table) = env.snapshot().index(oid).map(|i| i.table) {
+                lock_relation(cx, table, LockMode::AccessExclusive)?;
+            }
             lock_relation(cx, oid, LockMode::AccessExclusive)?;
         }
     }
