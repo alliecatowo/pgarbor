@@ -33,6 +33,9 @@ struct Listed {
     addr: ObjectAddress,
     tag: String,
     ident: ObjectIdentity,
+    /// The `original` and `normal` columns of a dropped object.
+    original: bool,
+    normal: bool,
 }
 
 /// What a command or an event exposes through the listing functions.
@@ -40,6 +43,8 @@ struct Listed {
 struct Listing {
     /// `ddl_command_end`: the objects the command created that PG reports as commands.
     commands: Vec<Listed>,
+    /// Set when `commands` cannot be listed completely for this command.
+    commands_unsupported: bool,
     /// `sql_drop`: the objects the command dropped, in deletion order.
     dropped: Vec<Listed>,
 }
@@ -109,6 +114,18 @@ fn command_tag_for(type_word: &str, statement: &str) -> String {
     tag.to_string()
 }
 
+/// Whether the created objects of a `tag` command are all the commands PG reports for it. ALTER,
+/// GRANT, COMMENT and the other object kinds also report what they changed, which is not tracked;
+/// a CREATE OR REPLACE creates nothing yet is still reported. DROP reports no command.
+fn commands_listable(tag: &str, none_created: bool) -> bool {
+    match tag {
+        "CREATE TABLE" | "CREATE TABLE AS" | "SELECT INTO" | "CREATE INDEX" | "CREATE SEQUENCE"
+        | "CREATE MATERIALIZED VIEW" | "CREATE TYPE" | "CREATE DOMAIN" => true,
+        "CREATE VIEW" | "CREATE FUNCTION" | "CREATE PROCEDURE" => !none_created,
+        _ => tag.starts_with("DROP "),
+    }
+}
+
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
 /// catalog the statement started from (dropped objects are described there) and `after` the one it
 /// left (created objects are described there). Does nothing outside a command under event triggers.
@@ -120,7 +137,9 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     for addr in &outcome.dropped {
         // Objects without a PG identity in this catalog are not listed.
         if let Some(ident) = object_identity(before, addr)? {
-            dropped.push((*addr, ident));
+            let original = outcome.dropped_original.contains(addr);
+            let normal = outcome.dropped_normal.contains(addr);
+            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal });
         }
     }
     let mut created = Vec::new();
@@ -132,9 +151,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     FRAME.with(|f| {
         let mut frame = f.borrow_mut();
         let Some(frame) = frame.as_mut() else { return };
-        for (addr, ident) in dropped {
-            frame.listing.dropped.push(Listed { addr, tag: String::new(), ident });
-        }
+        frame.listing.dropped.extend(dropped);
         for (addr, ident) in created {
             // The first command the statement creates carries the statement's tag (CREATE TABLE AS,
             // CREATE VIEW, ...); the objects it creates on the way carry their own creating command.
@@ -143,7 +160,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
             } else {
                 command_tag_for(ident.type_word, &frame.tag)
             };
-            frame.listing.commands.push(Listed { addr, tag, ident });
+            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false });
         }
     });
     Ok(())
@@ -207,11 +224,12 @@ pub(crate) fn around(
     let result = command(cx);
     let listing = FRAME.with(|f| f.replace(outer)).map_or_else(Listing::default, |frame| frame.listing);
     let result = result?;
-    let Listing { commands, dropped } = listing;
+    let commands_unsupported = !commands_listable(&tag, listing.commands.is_empty());
+    let Listing { commands, dropped, .. } = listing;
     if DROPS.with(Cell::get) != drops {
-        fire(cx, "sql_drop", &tag, Listing { commands: Vec::new(), dropped })?;
+        fire(cx, "sql_drop", &tag, Listing { dropped, ..Listing::default() })?;
     }
-    fire(cx, "ddl_command_end", &tag, Listing { commands, dropped: Vec::new() })?;
+    fire(cx, "ddl_command_end", &tag, Listing { commands, commands_unsupported, dropped: Vec::new() })?;
     Ok(result)
 }
 
@@ -235,17 +253,15 @@ fn text_array(items: Vec<String>) -> Datum {
 }
 
 /// One `pg_event_trigger_dropped_objects()` row (PG column order).
-///
-/// `original` is set for the first object the statement dropped, which is the object it named; `normal`
-/// is not tracked by the catalog outcome and is reported as false.
-fn dropped_row(l: &Listed, original: bool) -> Datum {
+fn dropped_row(l: &Listed) -> Datum {
+    let temporary = l.ident.schema.as_deref().is_some_and(|s| s.starts_with("pg_temp"));
     Datum::Record(vec![
         Datum::Oid(l.addr.class.classid()),
         Datum::Oid(l.addr.oid),
         Datum::Int4(l.addr.sub_id),
-        Datum::Bool(original),
-        Datum::Bool(false),
-        Datum::Bool(false),
+        Datum::Bool(l.original),
+        Datum::Bool(l.normal),
+        Datum::Bool(temporary),
         Datum::text(l.ident.type_word),
         opt_text(l.ident.schema.clone()),
         opt_text(l.ident.name.clone()),
@@ -282,7 +298,7 @@ pub(crate) fn listing_rows(name: &str) -> Result<Vec<Datum>> {
                     format!("{name}() can only be called in a sql_drop event trigger function"),
                 ));
             };
-            return Ok(listing.dropped.iter().enumerate().map(|(i, l)| dropped_row(l, i == 0)).collect());
+            return Ok(listing.dropped.iter().map(dropped_row).collect());
         }
         let Some((_, listing)) = firing.as_ref() else {
             return Err(PgError::new(
@@ -290,6 +306,9 @@ pub(crate) fn listing_rows(name: &str) -> Result<Vec<Datum>> {
                 format!("{name}() can only be called in an event trigger function"),
             ));
         };
+        if listing.commands_unsupported {
+            return Err(PgError::unimplemented("EXE-35", format!("{name}() for this command")));
+        }
         Ok(listing.commands.iter().map(command_row).collect())
     })
 }
@@ -303,6 +322,15 @@ mod tests {
         assert_eq!(command_tag_for("index", "CREATE TABLE"), "CREATE INDEX");
         assert_eq!(command_tag_for("sequence", "CREATE TABLE"), "CREATE SEQUENCE");
         assert_eq!(command_tag_for("trigger", "CREATE TABLE"), "CREATE TABLE");
+    }
+
+    #[test]
+    fn only_complete_command_listings_are_returned() {
+        assert!(commands_listable("CREATE TABLE", false));
+        assert!(commands_listable("DROP TABLE", true));
+        assert!(!commands_listable("ALTER TABLE", true));
+        assert!(!commands_listable("GRANT", true));
+        assert!(!commands_listable("CREATE FUNCTION", true));
     }
 
     #[test]
