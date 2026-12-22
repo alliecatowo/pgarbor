@@ -151,6 +151,30 @@ pub enum ExtObjRef {
     Address(crate::model::ObjectAddress),
 }
 
+impl ExtObjRef {
+    /// The kind (if the keyword decides it) and the name that ownership errors of COMMENT and DEPENDS ON EXTENSION
+    /// repeat as written. `None` for the kinds they name by the object found.
+    pub(crate) fn written(&self) -> Option<(Option<&'static str>, String)> {
+        Some(match self {
+            ExtObjRef::Operator(o) => (None, o.name.display()),
+            ExtObjRef::Aggregate(a) => (Some("aggregate"), a.name.display()),
+            ExtObjRef::OpClass { name, method } | ExtObjRef::OpFamily { name, method } => {
+                (None, format!("{method}.{}", name.display()))
+            }
+            ExtObjRef::Conversion(n) | ExtObjRef::Collation(n) | ExtObjRef::Statistic(n) => (None, n.display()),
+            ExtObjRef::Routine { keyword, func } => {
+                let word = match keyword.as_str() {
+                    "PROCEDURE" => "procedure",
+                    "ROUTINE" => "routine",
+                    _ => "function",
+                };
+                (Some(word), func.name.display())
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// CREATE STATISTICS with its table resolved and its expressions bound.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatisticsSpec {

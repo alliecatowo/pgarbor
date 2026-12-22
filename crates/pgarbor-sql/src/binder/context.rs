@@ -226,6 +226,8 @@ pub struct Binder<'a> {
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
     /// (`views being expanded`, detects 42P17 infinite recursion).
     pub expanding_views: Vec<Oid>,
+    /// The tables whose policies are being bound, outermost first.
+    pub expanding_policies: Vec<Oid>,
     /// Position of the first window call seen inside aggregate arguments.
     pub agg_window_pos: Option<u32>,
     /// Binding a definition that is stored as text (a SQL-standard routine body): views stay range entries
@@ -305,6 +307,7 @@ impl<'a> Binder<'a> {
             last_srf_pos: None,
             outer_agg_pos: Vec::new(),
             expanding_views: Vec::new(),
+            expanding_policies: Vec::new(),
             agg_window_pos: None,
             stored_src: None,
             storing_definition: false,

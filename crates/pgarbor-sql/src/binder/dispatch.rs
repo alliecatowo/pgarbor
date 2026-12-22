@@ -70,11 +70,14 @@ const STMT_TEXT_KEY: &str = "statement text";
 pub(super) const EXPLAIN_BODY_POS_KEY: &str = "explain body pos";
 
 /// `Binder::scratch` key set for a GRANT/REVOKE whose object keyword is `ROUTINE` (`"routine"`) or
-/// `ALL ROUTINES IN SCHEMA` (`"all routines"`); the parser rewrites both to the sqlparser FUNCTION forms
+/// `ALL ROUTINES | PROCEDURES IN SCHEMA` (`"all routines"`, `"all procedures"`); the parser rewrites them to the
+/// sqlparser FUNCTION forms
 /// (`parser::routine_grant_as_function`). Read by `ddl_grant::resolve_objects`.
 /// Set for `DROP FOREIGN TABLE`, which arrives as DROP TABLE.
 pub(super) const DROP_FOREIGN_TABLE_KEY: &str = "drop foreign table";
 pub(super) const GRANT_ROUTINE_KEY: &str = "grant routine";
+/// The routines after the first of `GRANT|REVOKE .. ON FUNCTION f, g ..`, each in a GRANT of its own.
+pub(super) const GRANT_FURTHER_ROUTINES_KEY: &str = "grant further routines";
 
 /// `Binder::scratch` key set for `DROP ROUTINE` (the parser turns it into `Statement::DropFunction`, see
 /// `parser::drop_routine_as_function`); the name then resolves to a function or a procedure (PG
@@ -126,6 +129,10 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
         if matches!(&**ast, Statement::Grant(_) | Statement::Revoke(_)) {
             if let Some(kind) = grant_routine_text(&stmt.text) {
                 b.scratch.insert(GRANT_ROUTINE_KEY, kind.to_string());
+            }
+            let further = crate::parser::grant_further_routines(&stmt.text);
+            if !further.is_empty() {
+                b.scratch.insert(GRANT_FURTHER_ROUTINES_KEY, further.join(";"));
             }
         }
     }

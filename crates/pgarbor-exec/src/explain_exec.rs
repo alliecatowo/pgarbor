@@ -137,13 +137,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
 /// plan calls (execution itself checks those on first use).
 fn check_privileges_only(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
     open_plan(plan, cx)?;
-    for &oid in &plan.deps.functions {
-        match cx.se.env.snapshot().function(oid) {
-            Some(f) => crate::perm::require_function_privilege(&cx.se, f)?,
-            None => crate::perm::require_builtin_privilege(&cx.se, oid)?,
-        }
-    }
-    Ok(())
+    crate::perm::require_plan_functions(&cx.se, plan)
 }
 
 /// Step 1: only statements that read or write relation data can be explained (PG: every statement

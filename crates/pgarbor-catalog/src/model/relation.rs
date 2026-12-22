@@ -410,7 +410,7 @@ impl Relation {
             nulls_first: false,
             stat_target: None,
         };
-        let index = Index {
+        let index = Index { filenode: 0,
             oid: toast.index,
             name: format!("pg_toast_{}_index", self.oid),
             namespace: PG_TOAST_NAMESPACE,
@@ -435,7 +435,7 @@ impl Relation {
             persistence: self.persistence,
             parent: 0,
         };
-        let table = Relation {
+        let table = Relation { filenode: 0,
             oid: toast.table,
             name: format!("pg_toast_{}", self.oid),
             namespace: PG_TOAST_NAMESPACE,
@@ -465,6 +465,7 @@ impl Relation {
             rules: Vec::new(),
             foreign: None,
             toast: None,
+            system_acls: Vec::new(),
         };
         Some((table, index))
     }
@@ -488,6 +489,10 @@ pub struct Relation {
     pub on_commit: crate::ddl::spec::OnCommitAction,
     /// Columns in attnum order (see `Column` invariants). `relnatts` = `columns.len()` (dropped included).
     pub columns: Vec<Column>,
+    /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
+    /// first one, which is the OID, remains.
+    #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
+    pub filenode: Oid,
     /// `reltype`: the composite rowtype's pg_type OID (kinds with `has_rowtype()`), else 0.
     pub rowtype: Oid,
     /// The rowtype's array type OID (`_<name>`), else 0.
@@ -547,10 +552,16 @@ pub struct Relation {
     pub had_subclass: bool,
     #[serde(default)]
     pub had_index: bool,
+    /// ACLs of system columns (`pg_attribute.attacl` of their rows), by attribute number.
+    #[serde(default)]
+    pub system_acls: Vec<(i16, Acl)>,
     /// Likewise `relhastriggers`, after the last trigger or foreign key went.
     #[serde(default)]
     pub had_trigger: bool,
 }
+
+/// The system columns of a relation with rows of its own, in the order of their attribute numbers.
+pub const SYSTEM_COLUMNS: [(i16, &str); 6] = [(-6, "tableoid"), (-5, "cmax"), (-4, "xmax"), (-3, "cmin"), (-2, "xmin"), (-1, "ctid")];
 
 /// What a foreign table has beyond a table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -622,6 +633,33 @@ impl Relation {
             return None;
         }
         self.columns.get(attnum as usize - 1)
+    }
+    /// Attribute number of the system column `name`, when the relation has rows of its own.
+    pub fn system_column(&self, name: &str) -> Option<i16> {
+        let (attnum, _) = SYSTEM_COLUMNS.iter().find(|(_, n)| *n == name && self.kind.has_system_columns())?;
+        Some(*attnum)
+    }
+    /// Name and ACL of the visible column `attnum`, system columns included.
+    pub fn column_acl(&self, attnum: i16) -> Option<(&str, Option<&Acl>)> {
+        if attnum > 0 {
+            return self.column(attnum).filter(|c| !c.dropped).map(|c| (c.name.as_str(), c.acl.as_ref()));
+        }
+        let (_, name) = SYSTEM_COLUMNS.iter().find(|(n, _)| *n == attnum && self.kind.has_system_columns())?;
+        Some((name, self.system_acls.iter().find(|(n, _)| *n == attnum).map(|(_, acl)| acl)))
+    }
+    /// Store the ACL of a column, system columns included.
+    pub fn set_column_acl(&mut self, attnum: i16, acl: Option<Acl>) {
+        if attnum < 0 {
+            self.system_acls.retain(|(n, _)| *n != attnum);
+            self.system_acls.extend(acl.map(|acl| (attnum, acl)));
+        } else if let Some(c) = self.columns.iter_mut().find(|c| c.attnum == attnum) {
+            c.acl = acl;
+        }
+    }
+    /// Every column with an ACL of its own, system columns included.
+    pub fn column_acls(&self) -> impl Iterator<Item = (i16, &Acl)> {
+        let user = self.columns.iter().filter(|c| !c.dropped).filter_map(|c| c.acl.as_ref().map(|acl| (c.attnum, acl)));
+        self.system_acls.iter().map(|(n, acl)| (*n, acl)).chain(user)
     }
     /// Visible column by exact (already case-folded) name.
     pub fn column_by_name(&self, name: &str) -> Option<&Column> {

@@ -16,7 +16,7 @@
 //! | `exec_create_database(d)` | `pg_database` row and the new data tree | 42501, 42P04, 3D000 |
 //! | `exec_comment(addr, text)` | `comment_on(&addr, text.as_deref())` (tag `COMMENT`) | - |
 //! | `exec_grant(specs, revoke)` | `grant_object_privileges(spec, revoke)` per spec, ONE run_ddl (tag `GRANT`/`REVOKE`) | - |
-//! | `exec_grant_role(specs)` / `exec_revoke_role(specs, admin_only, cascade)` | `grant_role` / `revoke_role` per spec (tags `GRANT ROLE` / `REVOKE ROLE`) | - |
+//! | `exec_grant_role(specs)` / `exec_revoke_role(specs, option, cascade)` | `grant_role` / `revoke_role` per spec (tags `GRANT ROLE` / `REVOKE ROLE`) | - |
 //! | `exec_refresh_matview(view, with_data, concurrently)` | `refresh_matview(view, with_data)` (+ `check_refresh_concurrently` when `concurrently`) | `PopulateMatView` when `with_data`: delete all rows + indexes data, repopulate, rebuild indexes |
 //! All privilege checks happen inside the catalog calls (42501 `permission denied ...`).
 //!
@@ -29,7 +29,7 @@
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
-    MembershipSpec,
+    MembershipOption, MembershipSpec,
 };
 use pgarbor_catalog::acl::{parameter_acl_name, RoleGraph};
 use pgarbor_catalog::model::{FuncKind, Persistence};
@@ -460,10 +460,10 @@ pub fn exec_grant_role(cx: &mut ExecContext, specs: &[MembershipSpec]) -> Result
     })
 }
 
-pub fn exec_revoke_role(cx: &mut ExecContext, specs: &[MembershipSpec], admin_option_only: bool, cascade: bool) -> Result<ExecResult> {
+pub fn exec_revoke_role(cx: &mut ExecContext, specs: &[MembershipSpec], option: Option<MembershipOption>, cascade: bool) -> Result<ExecResult> {
     ddl_command(cx, "REVOKE ROLE", |ddl| {
         for spec in specs {
-            ddl.revoke_role(spec, admin_option_only, cascade)?;
+            ddl.revoke_role(spec, option, cascade)?;
         }
         Ok(())
     })
@@ -487,6 +487,8 @@ fn lock_for_refresh(cx: &mut ExecContext, view: Oid, with_data: bool, concurrent
 }
 
 pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, concurrently: bool) -> Result<ExecResult> {
+    // MAINTAIN, not ownership, permits a refresh; it is asked for before the lock.
+    crate::perm::require_relation_privilege(&cx.se, view, pgarbor_catalog::model::acl_mode::MAINTAIN, &[])?;
     // The new contents are computed with the snapshot taken before any lock wait.
     cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;

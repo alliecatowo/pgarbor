@@ -27,29 +27,32 @@
 //! validates it like PG and yields `BoundStatement::AlterDefaultPrivileges`.
 //!
 //! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
-//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
+//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN | INHERIT | SET OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
+use std::collections::BTreeMap;
+
 use pgarbor_catalog::acl::AclObject;
-use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
-use pgarbor_catalog::model::acl_mode;
-use pgarbor_catalog::model::TypeDef;
+use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
+use pgarbor_catalog::model::{acl_mode, FuncKind, Function, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
-    Action, CascadeOption, DataType, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
+    Action, CascadeOption, DataType, Grant, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
     ObjectNamePart, Privileges, Statement,
 };
 
+use crate::parser::Parsed;
+
 use super::context::Binder;
-use super::dispatch::GRANT_ROUTINE_KEY;
+use super::dispatch::{GRANT_FURTHER_ROUTINES_KEY, GRANT_ROUTINE_KEY};
 use super::types;
 use crate::diag;
-use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, ParameterGrant};
+use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, GrantedRole, ParameterGrant};
 use crate::ir::{BoundParameterGrant, BoundStatement};
 use crate::names::QualName;
 
@@ -81,6 +84,7 @@ enum ObjType {
     LargeObject,
     ForeignDataWrapper,
     ForeignServer,
+    Tablespace,
 }
 
 impl ObjType {
@@ -95,6 +99,7 @@ impl ObjType {
             ObjType::Language => acl_mode::ALL_LANGUAGE,
             ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
+            ObjType::Tablespace => AclObject::Tablespace.all_privileges(),
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
     }
@@ -111,6 +116,7 @@ impl ObjType {
             ObjType::Language => "language",
             ObjType::ForeignDataWrapper => "foreign-data wrapper",
             ObjType::ForeignServer => "foreign server",
+            ObjType::Tablespace => "tablespace",
             ObjType::Type => "type",
             ObjType::Domain => "domain",
             ObjType::LargeObject => "large object",
@@ -393,7 +399,7 @@ pub fn bind_grant_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
 /// names, grantor, grantees, then the granted roles.
 pub fn bind_grant_role_extra(
     b: &mut Binder,
-    roles: &[Ident],
+    roles: &[GrantedRole],
     grantees: &[Ident],
     options: &[(Ident, bool)],
     grantor: Option<&Ident>,
@@ -417,7 +423,7 @@ pub fn bind_grant_role_extra(
     }
     let mut specs = Vec::with_capacity(roles.len() * members.len());
     for r in roles {
-        let role = role_from_ident(b, r)?;
+        let role = granted_role_oid(b, r)?;
         for &member in &members {
             specs.push(MembershipSpec { role, member, grantor, admin_option, inherit_option, set_option });
         }
@@ -425,26 +431,25 @@ pub fn bind_grant_role_extra(
     Ok(BoundStatement::GrantRole(specs))
 }
 
-/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. Only the
-/// `ADMIN OPTION FOR` form is executed; `INHERIT` / `SET OPTION FOR` are 0A000.
+/// `ExtraStatement::RevokeRole`: `REVOKE [ADMIN OPTION FOR] r FROM m [GRANTED BY g] [CASCADE]`. The
+/// `INHERIT` / `SET OPTION FOR` forms clear that option the same way.
 pub fn bind_revoke_role_extra(
     b: &mut Binder,
     option_for: Option<&Ident>,
-    roles: &[Ident],
+    roles: &[GrantedRole],
     grantees: &[Ident],
     grantor: Option<&Ident>,
     cascade: bool,
 ) -> Result<BoundStatement> {
-    let mut admin_option_only = false;
-    if let Some(name) = option_for {
-        match name.value.to_ascii_lowercase().as_str() {
-            "admin" => admin_option_only = true,
-            "inherit" | "set" => {
-                return Err(diag::unsupported_construct("REVOKE INHERIT/SET OPTION FOR role membership", b.pos_span(name.span)))
-            }
+    let option = match option_for {
+        None => None,
+        Some(name) => Some(match name.value.to_ascii_lowercase().as_str() {
+            "admin" => MembershipOption::Admin,
+            "inherit" => MembershipOption::Inherit,
+            "set" => MembershipOption::Set,
             _ => return Err(unrecognized_role_option(b, name)),
-        }
-    }
+        }),
+    };
     let grantor = match grantor {
         Some(id) => role_from_ident(b, id)?,
         None => 0,
@@ -455,12 +460,22 @@ pub fn bind_revoke_role_extra(
     }
     let mut specs = Vec::with_capacity(roles.len() * members.len());
     for r in roles {
-        let role = role_from_ident(b, r)?;
+        let role = granted_role_oid(b, r)?;
         for &member in &members {
             specs.push(MembershipSpec { role, member, grantor, admin_option: None, inherit_option: None, set_option: None });
         }
     }
-    Ok(BoundStatement::RevokeRole { specs, admin_option_only, cascade })
+    Ok(BoundStatement::RevokeRole { specs, option, cascade })
+}
+
+/// A role that GRANT gives or REVOKE takes away. It is always a name: the keywords for the running role are not
+/// in this position (PG `GrantRole`).
+fn granted_role_oid(b: &mut Binder, role: &GrantedRole) -> Result<Oid> {
+    if role.columns {
+        return Err(PgError::new(INVALID_GRANT_OPERATION, "column names cannot be included in GRANT/REVOKE ROLE"));
+    }
+    let name = b.ident(&role.name);
+    b.env.role_oid(&name)
 }
 
 /// 42601 `unrecognized role option "x"` at the option name.
@@ -571,12 +586,22 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
             // USAGE is the only sequence privilege that a table does not have.
             return Err(PgError::new(INVALID_GRANT_OPERATION, "invalid privilege type USAGE for table"));
         }
-        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::with_capacity(cols_here.len());
+        // PG `expand_col_privileges` collects the privileges of each column, then grants column by column.
+        let mut by_column: BTreeMap<i16, u32> = BTreeMap::new();
         for (bits, names) in &cols_here {
             if *bits == 0 {
                 continue;
             }
-            col_specs.push((*bits, column_attnums(env, obj, names)?));
+            for attnum in column_attnums(env, obj, names)? {
+                *by_column.entry(attnum).or_default() |= bits;
+            }
+        }
+        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::new();
+        for (attnum, bits) in by_column {
+            match col_specs.last_mut() {
+                Some((same, attnums)) if *same == bits => attnums.push(attnum),
+                _ => col_specs.push((bits, vec![attnum])),
+            }
         }
         if whole != 0 {
             specs.push(base.spec(&obj.target, PrivilegeSet::Bits(whole), Vec::new()));
@@ -601,6 +626,7 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         ObjType::LargeObject => "LARGE OBJECT",
         ObjType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
         ObjType::ForeignServer => "FOREIGN SERVER",
+        ObjType::Tablespace => "TABLESPACE",
     };
     Ok(BoundStatement::Grant { specs, revoke: input.revoke, objects })
 }
@@ -770,6 +796,17 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
             }
             if wrapper { ObjType::ForeignDataWrapper } else { ObjType::ForeignServer }
         }
+        GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("tablespace") => {
+            for name in names {
+                let name = single_name(b, name)?;
+                let space = pgarbor_catalog::builtin::TABLESPACES.iter().find(|t| t.name == name).ok_or_else(|| {
+                    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))
+                })?;
+                let target = GrantTarget::Object(ObjectAddress::new(ObjClass::Tablespace, space.oid));
+                out.push(Resolved { target, name, is_sequence: false, relation: None });
+            }
+            ObjType::Tablespace
+        }
         GrantObjects::Schemas(names) if routine_keyword.as_deref() == Some("large object") => {
             for name in names {
                 let text = single_name(b, name)?;
@@ -828,10 +865,12 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         GrantObjects::Function { name, arg_types } => {
             let want = if routine_keyword.as_deref() == Some("routine") { RoutineWant::Any } else { RoutineWant::Function };
             out.push(resolve_routine(b, name, arg_types, want)?);
+            resolve_further_routines(b, want, &mut out)?;
             ObjType::Function
         }
         GrantObjects::Procedure { name, arg_types } => {
             out.push(resolve_routine(b, name, arg_types, RoutineWant::Procedure)?);
+            resolve_further_routines(b, RoutineWant::Procedure, &mut out)?;
             ObjType::Procedure
         }
         GrantObjects::AllTablesInSchema { schemas } => {
@@ -860,8 +899,8 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         }
         GrantObjects::AllFunctionsInSchema { schemas } => {
             for schema in schemas {
-                if routine_keyword.as_deref() == Some("all routines") {
-                    all_routines_in_schema(b, env, schema, &mut out)?;
+                if let Some(keyword @ ("all routines" | "all procedures")) = routine_keyword.as_deref() {
+                    all_routines_in_schema(b, env, schema, keyword == "all procedures", &mut out)?;
                     continue;
                 }
                 let (name, oid) = schema_target(b, env, schema)?;
@@ -872,7 +911,7 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
                     relation: None,
                 });
             }
-            ObjType::Function
+            if routine_keyword.as_deref() == Some("all procedures") { ObjType::Procedure } else { ObjType::Function }
         }
         other => return Err(diag::syntax_error_near(&objects_token(other), None)),
     };
@@ -959,6 +998,18 @@ fn resolve_relation_target(b: &mut Binder, name: &ObjectName, want_sequence: boo
     Ok(resolved)
 }
 
+/// The routines after the first (dispatch::GRANT_FURTHER_ROUTINES_KEY).
+fn resolve_further_routines(b: &mut Binder, want: RoutineWant, out: &mut Vec<Resolved>) -> Result<()> {
+    let Some(further) = b.scratch.get(GRANT_FURTHER_ROUTINES_KEY).cloned() else { return Ok(()) };
+    for statement in crate::parser::parse(&further)? {
+        let Parsed::Ast(ast) = &statement.parsed else { continue };
+        if let Statement::Grant(Grant { objects: Some(GrantObjects::Function { name, arg_types }), .. }) = &**ast {
+            out.push(resolve_routine(b, name, arg_types, want)?);
+        }
+    }
+    Ok(())
+}
+
 /// A function or procedure with optional argument types (PG `LookupFuncWithArgs`).
 /// No argument list: the name must be unique (42725). With arguments: an exact match on the IN
 /// argument types (42883 when none). sqlparser cannot tell `f()` from `f`, so an empty list means
@@ -1020,12 +1071,19 @@ fn routine_signature(b: &Binder, qn: &QualName, arg_oids: &[Oid]) -> String {
     format!("{}({})", qn.display(), names.join(", "))
 }
 
-/// `ALL ROUTINES IN SCHEMA s` (PG `objectsInSchemaToOids`, OBJECT_ROUTINE): one object target per
-/// function, aggregate and procedure of the schema, in OID order. Listed here because the catalog's
-/// schema-wide targets exclude procedures.
-fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName, out: &mut Vec<Resolved>) -> Result<()> {
+/// `ALL ROUTINES | PROCEDURES IN SCHEMA s` (PG `objectsInSchemaToOids`): one object target per function,
+/// aggregate and procedure of the schema, or only per procedure, in OID order. Listed here because the
+/// catalog's schema-wide targets exclude procedures.
+fn all_routines_in_schema(
+    b: &mut Binder,
+    env: &CatalogEnv,
+    schema: &ObjectName,
+    procedures: bool,
+    out: &mut Vec<Resolved>,
+) -> Result<()> {
     let (_, oid) = schema_target(b, env, schema)?;
-    for p in env.snapshot().builtin_routines(oid) {
+    let builtin = env.snapshot().builtin_routines(oid).into_iter();
+    for p in builtin.filter(|p| !procedures || matches!(p.kind, ProcKind::Procedure)) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(p.oid)),
             name: p.name.to_string(),
@@ -1034,7 +1092,8 @@ fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName,
         });
     }
     let data = env.snapshot().data();
-    for f in data.functions.values().filter(|f| f.namespace == oid) {
+    let routine = |f: &&Function| f.namespace == oid && (!procedures || f.kind == FuncKind::Procedure);
+    for f in data.functions.values().filter(routine) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(f.oid)),
             name: f.name.clone(),
@@ -1067,7 +1126,7 @@ fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<
     };
     let mut out: Vec<i16> = Vec::with_capacity(names.len());
     for name in names {
-        let attnum = rel.and_then(|r| r.column_by_name(name)).map(|c| c.attnum);
+        let attnum = rel.and_then(|r| r.column_by_name(name).map(|c| c.attnum).or_else(|| r.system_column(name)));
         match attnum {
             Some(attnum) => out.push(attnum),
             None => return Err(cat_errors::column_of_relation_does_not_exist(name, &obj.name)),

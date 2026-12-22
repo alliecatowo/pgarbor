@@ -300,18 +300,16 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Generic ALTER ... SET SCHEMA for operators, operator classes/families, conversions,
-    /// collations. Same schema: no-op (no checks, like PG).
+    /// collations. CREATE on the new schema comes first (PG `LookupCreationNamespace`); the same schema is a
+    /// no-op after it.
     pub fn set_ext_schema(&mut self, addr: &ObjectAddress, new_ns: Oid) -> Result<()> {
         let (old_ns, _) = self.ext_ns_owner(addr)?;
+        self.require_schema_create_for(self.current_user(), new_ns)?;
         if old_ns == new_ns {
             return Ok(());
         }
         self.check_set_namespace(old_ns, new_ns)?;
-        let cur = self.current_user();
-        if !self.is_superuser(cur)? {
-            self.require_owner(addr)?;
-            self.require_schema_create_for(cur, new_ns)?;
-        }
+        self.require_owner(addr)?;
         let name = match self.data().ext.get(&addr.oid) {
             Some(ExtObject::Operator(o)) => o.name.clone(),
             Some(ExtObject::OpClass(c)) => c.name.clone(),

@@ -243,7 +243,8 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         }
         super::rule_rewrite::read_triggered_view(b, upd.target.oid, DmlKind::Update, &mut upd.range_table, upd.target_rt)?;
     }
-    upd.policies = apply_rls(b, &mut upd.target, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update)?;
+    let policies = apply_rls(b, &mut upd.target, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update)?;
+    upd.policies.splice(0..0, policies);
     Ok(BoundStatement::Update(Box::new(upd)))
 }
 
@@ -271,7 +272,8 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         }
         super::rule_rewrite::read_triggered_view(b, del.target.oid, DmlKind::Delete, &mut del.range_table, del.target_rt)?;
     }
-    del.policies = apply_rls(b, &mut del.target, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete)?;
+    let policies = apply_rls(b, &mut del.target, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete)?;
+    del.policies.splice(0..0, policies);
     Ok(BoundStatement::Delete(Box::new(del)))
 }
 

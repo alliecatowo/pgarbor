@@ -17,6 +17,7 @@ use pgarbor_types::Datum;
 
 use crate::env::CatalogEnv;
 use crate::model::relation::Rule;
+use crate::model::StoredExpr;
 
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT

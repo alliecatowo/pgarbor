@@ -201,7 +201,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// The `DROP ROLE` detail lines for default privileges that own or mention `role`.
-    pub(crate) fn default_acl_role_dependencies(&self, snap: &CatalogSnapshot, role: Oid) -> Vec<String> {
+    pub(crate) fn default_acl_role_dependencies(&self, snap: &CatalogSnapshot, role: Oid) -> Vec<(Oid, String)> {
         let mut entries: Vec<&DefaultAcl> = snap.default_acls().collect();
         entries.sort_by_key(|d| d.oid);
         let mut lines = Vec::new();
@@ -221,7 +221,7 @@ impl<'a> CatalogTxn<'a> {
             if let Some(n) = snap.namespace(d.namespace) {
                 line.push_str(&format!(" in schema {}", n.name));
             }
-            lines.push(line);
+            lines.push((d.oid, line));
         }
         lines
     }

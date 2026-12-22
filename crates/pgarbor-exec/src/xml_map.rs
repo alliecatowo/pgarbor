@@ -401,14 +401,7 @@ fn database_xml(cx: &mut ExecContext, schema: Option<&str>, opts: Options) -> Re
 }
 
 fn existing_namespace(cx: &mut ExecContext, name: &str) -> Result<()> {
-    let found = catalog_rows(
-        cx,
-        &format!("SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = {}", literal(name)),
-    )?;
-    if found.is_empty() {
-        return Err(PgError::new(SqlState(*b"3F000"), format!("schema \"{name}\" does not exist")));
-    }
-    Ok(())
+    cx.se.env.namespace_for_use(name).map(|_| ())
 }
 
 /// Fetch `count` rows from an open cursor (negative fetches backward); `None` fetches nothing.
