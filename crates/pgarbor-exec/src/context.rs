@@ -27,7 +27,9 @@ use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
-use pgarbor_catalog::CatalogEnv;
+use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
@@ -87,12 +89,23 @@ pub trait GucAccess {
     fn release_nest(&self) -> Result<()> {
         Ok(())
     }
+    /// The value `name` got when the connection was made, which RESET returns to. For `session_authorization` it
+    /// is the user who connected.
+    fn connection_value(&self, name: &str) -> Option<String> {
+        self.get(name)
+    }
     /// Validation only (guc.c `ProcessGUCArray` for `ALTER ... SET`): unknown name 42704, a value the
     /// parameter rejects 22023. Nothing is assigned. Every adapter must provide validation.
     fn check_setting(&self, name: &str, value: &str) -> Result<()>;
     /// Validation of removing a stored `ALTER ... RESET` entry: unknown name 42704, a parameter the
     /// current user may not set 42501 / 55P02. Nothing is assigned.
     fn check_reset(&self, name: &str) -> Result<()>;
+    /// Whether privileges can be granted on `name` (guc.c `check_GUC_name_for_parameter_acl`): a parameter that
+    /// exists or a valid custom name; else 42704, or 42602 for a malformed custom name.
+    fn check_parameter_name(&self, name: &str) -> Result<()>;
+    /// What the current user may set beyond the parameters open to everyone. Code that knows the catalog says so
+    /// before [`Self::set`] and the checks here, as the user, its attributes and its grants can change in between.
+    fn set_parameter_rights(&self, _rights: ParameterRights) {}
     /// Defines a custom placeholder parameter (`a.b`) with an empty value when it is not defined yet:
     /// PG's `ALTER DATABASE ... SET` validation creates it in the issuing session. Existing values are
     /// kept. Non-placeholder names are ignored.
@@ -119,6 +132,43 @@ pub trait GucAccess {
     }
 }
 
+/// See [`GucAccess::set_parameter_rights`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParameterRights {
+    pub superuser: bool,
+    /// Lower-case names of the parameters the user holds the `SET` privilege on.
+    pub granted: Vec<String>,
+}
+
+impl ParameterRights {
+    /// The rights of the current user of `env`.
+    pub fn of(env: &CatalogEnv) -> Result<ParameterRights> {
+        Self::of_role(env.snapshot(), env.database(), env.current_user())
+    }
+
+    /// The rights of `user`, connected to `database`.
+    pub fn of_role(snap: &CatalogSnapshot, database: Oid, user: Oid) -> Result<ParameterRights> {
+        if snap.role(user).is_some_and(|r| r.superuser) {
+            return Ok(ParameterRights { superuser: true, granted: Vec::new() });
+        }
+        let mut granted = Vec::new();
+        if !snap.data().parameter_acls.is_empty() {
+            let graph = RoleGraph::build(snap, database)?;
+            for p in snap.data().parameter_acls.values() {
+                if has_parameter_privilege(snap, &graph, user, &p.name, acl_mode::SET)? {
+                    granted.push(p.name.clone());
+                }
+            }
+        }
+        Ok(ParameterRights { superuser: false, granted })
+    }
+
+    /// May the user set the superuser-context parameter `name`?
+    pub fn may_set(&self, name: &str) -> bool {
+        self.superuser || self.granted.iter().any(|g| g.eq_ignore_ascii_case(name))
+    }
+}
+
 /// A [`GucAccess`] with no settings (unit tests).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoGuc;
@@ -134,6 +184,9 @@ impl GucAccess for NoGuc {
         ))
     }
     fn check_reset(&self, name: &str) -> Result<()> {
+        self.check_setting(name, "")
+    }
+    fn check_parameter_name(&self, name: &str) -> Result<()> {
         self.check_setting(name, "")
     }
     fn check_setting(&self, name: &str, _value: &str) -> Result<()> {

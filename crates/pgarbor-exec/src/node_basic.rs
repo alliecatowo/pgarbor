@@ -425,7 +425,7 @@ mod tests {
         with_ex(|ex| {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
-            let predicate = BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::BOOL };
+            let predicate = BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::BOOL, collation: 0 };
             let rows = vec![vec![Datum::Bool(true)], vec![Datum::Null], vec![Datum::Bool(false)]];
             let mut op = FilterOp { input: VecSource::boxed(rows, &pulls, &rescans), predicate, ticks: 0 };
             let out = drain(&mut op, ex)?;
@@ -439,7 +439,7 @@ mod tests {
         with_ex(|ex| {
             let pulls = Rc::new(Cell::new(0usize));
             let rescans = Rc::new(Cell::new(0usize));
-            let exprs = vec![BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4 }];
+            let exprs = vec![BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4, collation: 0 }];
             let rows = vec![int_row(4), int_row(5)];
             let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), exprs };
             let out = drain(&mut op, ex)?;

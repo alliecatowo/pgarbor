@@ -192,6 +192,16 @@ pub fn store_default_branch(dir: &mut dyn KvWrite, id: Option<&BranchId>) -> Res
     }
 }
 
+/// `Mnext_xid` decoded; `None` in files written before row versions.
+pub fn next_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
+    dir.get(&keys::meta_key(meta::META_NEXT_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
+}
+
+/// Write `Mnext_xid`.
+pub fn store_next_xid(dir: &mut dyn KvWrite, next: u64) -> Result<()> {
+    dir.put(&keys::meta_key(meta::META_NEXT_XID), &next.to_le_bytes())
+}
+
 /// Write `Morigin`.
 pub fn store_origin(dir: &mut dyn KvWrite, origin: &ExportOrigin) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_ORIGIN), &origin.to_json())

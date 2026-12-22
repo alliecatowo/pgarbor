@@ -1,0 +1,12 @@
+//! Object lists of the bundled extensions' install scripts, as PostgreSQL 18's catalogs record them.
+//! `versions` counts from the first version in the extension's control data (`contrib::CONTROLS`).
+
+pub(super) mod btree_gin;
+pub(super) mod btree_gist;
+pub(super) mod citext;
+pub(super) mod cube;
+pub(super) mod earthdistance;
+pub(super) mod hstore;
+pub(super) mod ltree;
+pub(super) mod pg_trgm;
+pub(super) mod xml2;

@@ -29,6 +29,8 @@ pub struct MemTxn {
     pub kv: MemKv,
     pub read_only: bool,
     next_rowid: HashMap<RelId, u64>,
+    /// Next slot of tables with updated rows; others number slots like row ids.
+    next_slot: HashMap<RelId, u64>,
     next_oid: Option<Oid>,
     last_val: HashMap<RelId, i64>,
     last_seq: Option<RelId>,
@@ -118,6 +120,22 @@ impl ExecTxn for MemTxn {
         };
         self.next_rowid.insert(relid, start + n);
         Ok(start..start + n)
+    }
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<(Range<u64>, Range<u64>)> {
+        let rowids = self.alloc_rowids(relid, n)?;
+        let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
+        Ok((rowids, slots))
+    }
+    fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
+        let start = match (self.next_slot.get(&relid), self.next_rowid.get(&relid)) {
+            (Some(v), _) | (None, Some(v)) => *v,
+            (None, None) => self.max_rowid(relid)? + 1,
+        };
+        self.next_slot.insert(relid, start + n);
+        Ok(start..start + n)
+    }
+    fn new_storage(&mut self, relid: RelId) {
+        self.next_slot.insert(relid, 1);
     }
     fn put_fresh(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.put(key, value)

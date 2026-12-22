@@ -5,7 +5,7 @@
 
 /// What the rules amount to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RuleCheck {
+pub enum RuleCheck {
     /// Only white space and comments: the locale's own order.
     NoTailoring,
     /// ICU cannot parse them.
@@ -20,11 +20,11 @@ struct Malformed;
 type Parsed<T> = Result<T, Malformed>;
 
 /// Relation strengths, strongest first.
-const PRIMARY: u8 = 0;
-const SECONDARY: u8 = 1;
-const TERTIARY: u8 = 2;
+pub(super) const PRIMARY: u8 = 0;
+pub(super) const SECONDARY: u8 = 1;
+pub(super) const TERTIARY: u8 = 2;
 const QUATERNARY: u8 = 3;
-const IDENTICAL: u8 = 4;
+pub(super) const IDENTICAL: u8 = 4;
 
 const SPECIAL_POSITIONS: &[&str] = &[
     "first tertiary ignorable",
@@ -45,32 +45,39 @@ const SPECIAL_POSITIONS: &[&str] = &[
     "variable top",
 ];
 
+/// `& anchor` and the strings after it, each with its strength.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Chain {
+    pub anchor: String,
+    pub relations: Vec<(u8, String)>,
+}
+
+/// Characters one range of a starred relation may stand for.
+const MAX_RANGE: u32 = 5000;
+
 struct Rules {
     text: Vec<char>,
     pos: usize,
+    chains: Vec<Chain>,
+    /// A construct that [`Chain`] does not describe.
+    beyond: Option<&'static str>,
 }
 
 /// Check `rules`. `standalone` says that the locale has no rules of its own. ICU reads the rules as a continuation
 /// of the locale's, so only then is a relation at the very beginning certainly an error.
-pub(super) fn check(rules: &str, standalone: bool) -> RuleCheck {
-    let mut p = Rules { text: rules.chars().collect(), pos: 0 };
-    let mut result = RuleCheck::NoTailoring;
-    loop {
-        p.skip_space();
-        match p.peek() {
-            None => return result,
-            Some('#') => p.skip_comment(),
-            Some('!') => p.pos += 1,
-            Some('&') => {
-                if p.chain().is_err() {
-                    return RuleCheck::Malformed;
-                }
-                result = RuleCheck::Tailoring;
-            }
-            Some('[' | '@') => return RuleCheck::Tailoring,
-            Some(_) if standalone || result == RuleCheck::Tailoring => return RuleCheck::Malformed,
-            Some(_) => return RuleCheck::Tailoring,
-        }
+pub fn check(rules: &str, standalone: bool) -> RuleCheck {
+    let mut p = Rules { text: rules.chars().collect(), pos: 0, chains: Vec::new(), beyond: None };
+    p.check(standalone)
+}
+
+/// The rules as chains, or the construct that is in the way.
+pub(super) fn chains(rules: &str) -> Result<Vec<Chain>, &'static str> {
+    let mut p = Rules { text: rules.chars().collect(), pos: 0, chains: Vec::new(), beyond: None };
+    let verdict = p.check(true);
+    match p.beyond {
+        _ if verdict == RuleCheck::Malformed => Err("a relation before the first position"),
+        Some(what) => Err(what),
+        None => Ok(p.chains),
     }
 }
 
@@ -80,6 +87,30 @@ fn is_space(c: char) -> bool {
 }
 
 impl Rules {
+    fn check(&mut self, standalone: bool) -> RuleCheck {
+        let mut result = RuleCheck::NoTailoring;
+        loop {
+            self.skip_space();
+            match self.peek() {
+                None => return result,
+                Some('#') => self.skip_comment(),
+                Some('!') => self.pos += 1,
+                Some('&') => {
+                    if self.chain().is_err() {
+                        return RuleCheck::Malformed;
+                    }
+                    result = RuleCheck::Tailoring;
+                }
+                Some('[' | '@') => {
+                    self.beyond = Some("settings");
+                    return RuleCheck::Tailoring;
+                }
+                Some(_) if standalone || result == RuleCheck::Tailoring => return RuleCheck::Malformed,
+                Some(_) => return RuleCheck::Tailoring,
+            }
+        }
+    }
+
     fn peek(&self) -> Option<char> {
         self.text.get(self.pos).copied()
     }
@@ -111,11 +142,17 @@ impl Rules {
         self.pos += 1;
         self.skip_space();
         let before = self.before_strength();
-        if self.peek() == Some('[') {
-            self.special_position()?;
-        } else {
-            self.required_string()?;
+        if before.is_some() {
+            self.beyond = Some("[before n]");
         }
+        let anchor = if self.peek() == Some('[') {
+            self.special_position()?;
+            self.beyond = Some("a special position");
+            String::new()
+        } else {
+            self.required_string()?
+        };
+        self.chains.push(Chain { anchor, relations: Vec::new() });
         let mut first = true;
         loop {
             self.skip_space();
@@ -130,10 +167,9 @@ impl Rules {
             if before.is_some_and(|b| if first { strength != b } else { strength < b }) {
                 return Err(Malformed);
             }
-            if starred {
-                self.starred_strings()?;
-            } else {
-                self.relation_strings()?;
+            let strings = if starred { self.starred_strings()? } else { vec![self.relation_string()?] };
+            if let Some(chain) = self.chains.last_mut() {
+                chain.relations.extend(strings.into_iter().map(|s| (strength, s)));
             }
             first = false;
         }
@@ -199,21 +235,24 @@ impl Rules {
     }
 
     /// `string`, `prefix | string`, each optionally followed by `/ extension`.
-    fn relation_strings(&mut self) -> Parsed<()> {
-        self.required_string()?;
+    fn relation_string(&mut self) -> Parsed<String> {
+        let string = self.required_string()?;
         if self.eat('|') {
             self.required_string()?;
+            self.beyond = Some("a prefix");
         }
         if self.eat('/') {
             self.required_string()?;
+            self.beyond = Some("an expansion");
         }
-        Ok(())
+        Ok(string)
     }
 
     /// The characters and `a-z` ranges after a starred operator.
-    fn starred_strings(&mut self) -> Parsed<()> {
+    fn starred_strings(&mut self) -> Parsed<Vec<String>> {
         self.skip_space();
-        let mut range_start = Some(*self.string()?.last().ok_or(Malformed)?);
+        let mut out = self.string()?;
+        let mut range_start = Some(*out.last().ok_or(Malformed)?);
         while self.eat('-') {
             let start = range_start.ok_or(Malformed)?;
             let next = self.string()?;
@@ -221,20 +260,27 @@ impl Rules {
             if end < start {
                 return Err(Malformed);
             }
+            if u32::from(end) - u32::from(start) > MAX_RANGE {
+                self.beyond = Some("a long range");
+            } else {
+                out.extend((start..=end).skip(1));
+            }
+            out.extend(next.iter().skip(1));
             // The end of a range does not start another one.
             range_start = if next.len() > 1 { next.last().copied() } else { None };
         }
         self.skip_space();
-        Ok(())
+        Ok(out.into_iter().map(String::from).collect())
     }
 
-    fn required_string(&mut self) -> Parsed<()> {
+    fn required_string(&mut self) -> Parsed<String> {
         self.skip_space();
-        if self.string()?.is_empty() {
+        let string: String = self.string()?.into_iter().collect();
+        if string.is_empty() {
             return Err(Malformed);
         }
         self.skip_space();
-        Ok(())
+        Ok(string)
     }
 
     /// Literal text up to white space or an unquoted ASCII symbol. `'...'` quotes text, `''` is an apostrophe and

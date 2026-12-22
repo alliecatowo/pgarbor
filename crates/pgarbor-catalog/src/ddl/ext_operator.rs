@@ -397,7 +397,12 @@ impl<'a> CatalogTxn<'a> {
                 .with_detail("Postfix operators are not supported."));
         }
         let fargs: Vec<Oid> = if left == 0 { vec![right] } else { vec![left, right] };
+        for &t in &fargs {
+            self.require_type_usage(t)?;
+        }
         let proc = lookup_func_exact(&env, &func, &fargs, false)?.unwrap_or(0);
+        self.require_function_execute(proc)?;
+        self.require_type_usage(func_rettype(&env, proc))?;
         let restrict_oid = match &restrict {
             Some(r) => self.restriction_estimator(r)?,
             None => 0,

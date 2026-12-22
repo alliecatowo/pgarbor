@@ -19,6 +19,9 @@ pub const DIRECTORY_FORMAT_VERSION: u32 = 1;
 pub const META_FORMAT: &str = "format";
 pub const META_DEFAULT_BRANCH: &str = "default_branch";
 pub const META_ORIGIN: &str = "origin";
+/// The first transaction id no committed row version can carry (u64 LE). Written with every commit
+/// that writes rows, so ids stay unique across restarts.
+pub const META_NEXT_XID: &str = "next_xid";
 
 pub fn encode_format(version: u32) -> Vec<u8> {
     version.to_le_bytes().to_vec()
@@ -28,6 +31,12 @@ pub fn encode_format(version: u32) -> Vec<u8> {
 pub fn decode_format(value: &[u8]) -> Result<u32> {
     let b: [u8; 4] = value.try_into().map_err(|_| error::directory_corrupt("bad format marker"))?;
     Ok(u32::from_le_bytes(b))
+}
+
+/// Errors: wrong length → XX001 `branch directory is corrupt: bad transaction id marker`.
+pub fn decode_next_xid(value: &[u8]) -> Result<u64> {
+    let b: [u8; 8] = value.try_into().map_err(|_| error::directory_corrupt("bad transaction id marker"))?;
+    Ok(u64::from_le_bytes(b))
 }
 
 pub fn encode_default_branch(id: &BranchId) -> Vec<u8> {

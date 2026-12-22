@@ -275,7 +275,7 @@ fn restore_proconfig(cx: &mut ExecContext, saved: Vec<SavedSetting>, keep_sessio
         let result = if name.eq_ignore_ascii_case("role") {
             spi::switch_role(cx, &v, user, true)
         } else {
-            spi::set_setting(cx, &name, &v, true).map(|_| ())
+            spi::restore_setting(cx, &name, &v)
         };
         restored = restored.and(result);
     }
@@ -420,6 +420,7 @@ pub fn check_domain(cx: &mut ExecContext, value: Datum, to: TypeId) -> Result<Da
             pos: None,
         })),
         ty: to,
+        collation: 0,
     };
     crate::eval::eval_standalone(cx, &e, &[])
 }

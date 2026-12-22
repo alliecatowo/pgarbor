@@ -174,6 +174,7 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
+        ObjClass::ParameterAcl => "parameter ACL",
     }
 }
 
@@ -280,14 +281,9 @@ impl<'a> CatalogTxn<'a> {
         if self.is_superuser(cur)? {
             return Ok(());
         }
-        // PG `pg_namespace_aclmask`: a session holds CREATE on its temporary schema exactly while it
-        // holds TEMPORARY on the database.
-        if self.env()?.path().temp_namespace == Some(ns) {
-            if self.may_create_temp(cur)? {
-                return Ok(());
-            }
-            let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
-            return Err(errors::permission_denied_for("schema", &name));
+        let env = self.env()?;
+        if env.path().temp_namespace == Some(ns) {
+            return env.check_temp_create(cur, ns);
         }
         let snap = self.snapshot()?;
         let schema = snap.namespace(ns).ok_or_else(|| errors::cache_lookup_failed("schema", ns))?;
@@ -368,31 +364,13 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// TEMPORARY on the current database.
-    fn may_create_temp(&mut self, role: Oid) -> Result<bool> {
-        let database = self.env()?.database();
-        let snap = self.snapshot()?;
-        let db = snap.database(database).ok_or_else(|| errors::cache_lookup_failed("database", database))?;
-        let eff = acl::effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
-        let graph = RoleGraph::build(&snap, database)?;
-        acl::has_privilege(&graph, role, db.owner, &eff, acl_mode::CREATE_TEMP)
-    }
-
     /// Creates the session's temporary namespace when `ns` is it and it does not exist yet (PG
     /// `InitTempTableNamespace`, on the first temporary object).
     pub(crate) fn ensure_temp_namespace(&mut self, ns: Oid) -> Result<()> {
         if self.env()?.path().temp_namespace != Some(ns) || self.data().namespaces.contains_key(&ns) {
             return Ok(());
         }
-        let cur = self.current_user();
-        if !self.is_superuser(cur)? && !self.may_create_temp(cur)? {
-            let database = self.env()?.database();
-            let shown = self.snapshot()?.database(database).map(|d| d.name.clone()).unwrap_or_default();
-            return Err(pgarbor_common::PgError::new(
-                pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied to create temporary tables in database \"{shown}\""),
-            ));
-        }
+        self.env()?.check_temp_create(self.current_user(), ns)?;
         let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
         self.put(CatalogObject::Namespace(Namespace { oid: ns, name, owner: BOOTSTRAP_SUPERUSER, acl: None }))
     }

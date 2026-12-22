@@ -197,7 +197,8 @@ fn write_export(
         }
     }
     // 6. Directory tree.
-    let entries = standalone_directory_entries(&new_rec, origin)?;
+    let next_xid = crate::directory::next_xid(&snap.directory())?;
+    let entries = standalone_directory_entries(&new_rec, origin, next_xid)?;
     let dir = b.build_tree(&mut entries.into_iter().map(Ok))?;
     b.finish(dir)?;
     Ok(new_rec)
@@ -208,16 +209,25 @@ fn dest_exists(vfs: &Arc<dyn Vfs>, dest: &Path) -> Result<bool> {
 }
 
 /// Directory entries of a standalone file holding exactly `rec`, in ascending key order:
-/// `B`+id → `rec.encode()`, `Mdefault_branch` → id, `Mformat` → 1, `Morigin` → origin JSON,
-/// `N`+name → id. (Bytes: `B`=0x42 < `M`=0x4D < `N`=0x4E; `default_branch` < `format` < `origin`.)
-pub fn standalone_directory_entries(rec: &BranchRecord, origin: &ExportOrigin) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Ok(vec![
+/// `B`+id → `rec.encode()`, `Mdefault_branch` → id, `Mformat` → 1, `Mnext_xid` → the source's, if it has
+/// one, `Morigin` → origin JSON, `N`+name → id. (Bytes: `B`=0x42 < `M`=0x4D < `N`=0x4E;
+/// `default_branch` < `format` < `next_xid` < `origin`.)
+pub fn standalone_directory_entries(
+    rec: &BranchRecord,
+    origin: &ExportOrigin,
+    next_xid: Option<u64>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut entries = vec![
         (keys::branch_key(&rec.id), rec.encode()?),
         (keys::meta_key(meta::META_DEFAULT_BRANCH), meta::encode_default_branch(&rec.id)),
         (keys::meta_key(meta::META_FORMAT), meta::encode_format(DIRECTORY_FORMAT_VERSION)),
-        (keys::meta_key(meta::META_ORIGIN), origin.to_json()),
-        (keys::name_key(&rec.name), rec.id.as_bytes().to_vec()),
-    ])
+    ];
+    if let Some(next) = next_xid {
+        entries.push((keys::meta_key(meta::META_NEXT_XID), next.to_le_bytes().to_vec()));
+    }
+    entries.push((keys::meta_key(meta::META_ORIGIN), origin.to_json()));
+    entries.push((keys::name_key(&rec.name), rec.id.as_bytes().to_vec()));
+    Ok(entries)
 }
 
 // CONTRACT
@@ -350,10 +360,12 @@ mod tests {
             strategy: "copy".into(),
         };
         // Encoding is another lease; tolerate its absence but check ordering when it works.
-        if let Ok(e) = standalone_directory_entries(&rec, &origin) {
-            assert_eq!(e.len(), 5);
-            assert!(e.windows(2).all(|w| w[0].0 < w[1].0));
-            assert_eq!(e[4].0, b"Nmain".to_vec());
+        for next_xid in [None, Some(77)] {
+            if let Ok(e) = standalone_directory_entries(&rec, &origin, next_xid) {
+                assert_eq!(e.len(), 5 + usize::from(next_xid.is_some()));
+                assert!(e.windows(2).all(|w| w[0].0 < w[1].0));
+                assert_eq!(e.last().map(|(k, _)| k.as_slice()), Some(&b"Nmain"[..]));
+            }
         }
     }
 }

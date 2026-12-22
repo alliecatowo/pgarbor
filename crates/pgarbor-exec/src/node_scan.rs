@@ -12,7 +12,7 @@
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
 //!   `needed` mask (`false` entries stay `Null`). Output row = table row (`ncols` slots; dropped
-//!   columns `Null`) and, if `with_rowid`, one trailing `ctid` (`tid::from_rowid(rowid)`). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
+//!   columns `Null`) and, if `with_rowid`, one trailing row identity (`tid::from_rowid(rowid)`), then the `system` columns. `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
 //! * `ex.check_interrupts()` at least once per 1024 rows examined.
 //!
 //! ## IndexScan (btree; entry layout in `index_key`)
@@ -59,6 +59,7 @@ use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, Rang
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::{tid, Datum, TypeId};
@@ -138,7 +139,7 @@ pub(crate) fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId)
 /// result is in index (byte) order. Values must be non-NULL.
 fn sort_dedup(env: &dyn TypeEnv, col: &KeyColumn, mut vals: Vec<Datum>) -> Result<Vec<Datum>> {
     let mut err: Option<PgError> = None;
-    vals.sort_by(|a, b| match cmp_datums(env, col.ty, a, b) {
+    vals.sort_by(|a, b| match with_collation(env, col.collation, |env| cmp_datums(env, col.ty, a, b)) {
         Ok(ord) => ord,
         Err(e) => {
             if err.is_none() {
@@ -153,7 +154,7 @@ fn sort_dedup(env: &dyn TypeEnv, col: &KeyColumn, mut vals: Vec<Datum>) -> Resul
     let mut out: Vec<Datum> = Vec::with_capacity(vals.len());
     for v in vals {
         let duplicate = match out.last() {
-            Some(last) => cmp_datums(env, col.ty, last, &v)? == Ordering::Equal,
+            Some(last) => with_collation(env, col.collation, |env| cmp_datums(env, col.ty, last, &v))? == Ordering::Equal,
             None => false,
         };
         if !duplicate {
@@ -292,6 +293,8 @@ struct SeqScanSource {
     td: Rc<TableDesc>,
     filter: Option<BoundExpr>,
     with_rowid: bool,
+    /// System columns after the identity slot ([`crate::rowver`]).
+    system: Vec<i16>,
     needed: Option<Vec<bool>>,
     sample: Option<Sampler>,
     cursor: HeapCursor,
@@ -323,13 +326,14 @@ impl RowSource for SeqScanSource {
             // Only the cursor's row can match (PG scans that row id alone).
             self.done = true;
             let Some(rowid) = crate::cursors::current_row(ex, &args)? else { return Ok(None) };
-            let Some(mut row) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
-            row.push(Datum::Int8(rowid as i64));
+            let Some((version, mut row)) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
+            row.push(tid::from_rowid(rowid)?);
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             return Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row));
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let (rowid, mut row) = match self.cursor.next(ex, &self.td, self.needed.as_deref())? {
+            let (rowid, version, mut row) = match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
                 Some(item) => item,
                 None => {
                     self.done = true;
@@ -344,6 +348,7 @@ impl RowSource for SeqScanSource {
             if self.with_rowid {
                 row.push(tid::from_rowid(rowid)?);
             }
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             if eval_opt_qual(ex, &self.filter, &row)? {
                 self.last = Some(rowid);
                 return Ok(Some(row));
@@ -402,6 +407,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         last: None,
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
+        system: n.system.clone(),
         needed,
         sample,
         cursor: HeapCursor::for_query(n.table.oid),
@@ -433,6 +439,8 @@ struct IndexScanSource {
     filter: Option<BoundExpr>,
     backward: bool,
     with_rowid: bool,
+    /// System columns after the identity slot ([`crate::rowver`]).
+    system: Vec<i16>,
     needed: Option<Vec<bool>>,
 
     // ---- state of one pass (reset by `rescan`) ----
@@ -615,13 +623,14 @@ impl RowSource for IndexScanSource {
                 }
             };
             let rowid = rowid_of_entry_value(&value)?;
-            let mut row = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+            let (version, mut row) = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
                 Some(r) => r,
                 None => continue, // stale index entry
             };
             if self.with_rowid {
                 row.push(tid::from_rowid(rowid)?);
             }
+            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             let mut keep = true;
             if self.recheck {
                 for cond in &self.index_cond {
@@ -685,6 +694,7 @@ impl RowidSource {
             filter: None,
             direction: ScanDirection::Forward,
             with_rowid: false,
+            system: Vec::new(),
             needed: vec![false; table.ncols as usize],
         };
         index_scan_source(&scan, b).map(RowidSource)
@@ -735,7 +745,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .index
         .keys
         .iter()
-        .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first })
+        .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first, collation: k.collation })
         .collect();
     Ok(IndexScanSource {
         last: None,
@@ -752,6 +762,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         filter: n.filter.clone(),
         backward: matches!(n.direction, ScanDirection::Backward),
         with_rowid: n.with_rowid,
+        system: n.system.clone(),
         needed: needed_mask(&n.needed),
         started: false,
         locked: false,
@@ -804,7 +815,7 @@ impl VirtualScanSource {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
-        } else if let Some(rows) = crate::large_object::catalog_rows(&*ex.cx.txn, ex.cx.se.env.snapshot(), self.oid)? {
+        } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), ex.cx.se.env.snapshot(), self.oid)? {
             rows
         } else {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
@@ -945,11 +956,11 @@ mod tests {
     use std::cell::Cell;
 
     fn int4_key(desc: bool) -> KeyColumn {
-        KeyColumn { ty: TypeId::INT4, desc, nulls_first: false }
+        KeyColumn { ty: TypeId::INT4, desc, nulls_first: false, collation: 0 }
     }
 
     fn int4_const(v: i32) -> BoundExpr {
-        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4 }
+        BoundExpr { kind: ExprKind::Const(Datum::Int4(v)), ty: TypeId::INT4, collation: 0 }
     }
 
     #[test]
@@ -1025,7 +1036,7 @@ mod tests {
         with_exec(|ex| {
             let mut op = ResultSource {
                 exprs: vec![int4_const(9)],
-                one_time_filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(false)), ty: TypeId::BOOL }),
+                one_time_filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(false)), ty: TypeId::BOOL, collation: 0 }),
                 done: false,
             };
             assert_eq!(op.next(ex)?, None);

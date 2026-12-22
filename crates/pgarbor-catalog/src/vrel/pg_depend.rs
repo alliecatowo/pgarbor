@@ -189,18 +189,16 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
     // (classid, objid, objsubid, refobjid, deptype)
     let mut found: Vec<(Oid, Oid, i32, Oid, u8)> = Vec::new();
     for role in roles {
+        // PostgreSQL records no dependency on the pinned roles that initdb creates.
+        if role < FIRST_NORMAL_OID {
+            continue;
+        }
         for dep in depend::role_dependencies(snapshot, role)? {
             if dep.object.is_pinned() {
                 continue;
             }
             let (objsubid, deptype) = match dep.kind {
-                SharedDepKind::Owner => {
-                    // Pinned (bootstrap / predefined) owners are never recorded.
-                    if role < FIRST_NORMAL_OID {
-                        continue;
-                    }
-                    (0, b'o')
-                }
+                SharedDepKind::Owner => (0, b'o'),
                 SharedDepKind::Acl => (dep.object.sub_id, b'a'),
             };
             found.push((dep.object.class.classid(), dep.object.oid, objsubid, role, deptype));
@@ -211,7 +209,9 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
     let mut rows = Vec::with_capacity(found.len());
     for (classid, objid, objsubid, refobjid, deptype) in found {
         let mut b = RowBuilder::new(schema);
-        b.set("dbid", d::oid(POSTGRES_DATABASE))
+        // Objects of the shared catalogs belong to no database.
+        let shared = pgarbor_common::shared_keys::SHARED_CLASSES.contains(&classid);
+        b.set("dbid", d::oid(if shared { 0 } else { POSTGRES_DATABASE }))
             .set("classid", d::oid(classid))
             .set("objid", d::oid(objid))
             .set("objsubid", d::int4(objsubid))

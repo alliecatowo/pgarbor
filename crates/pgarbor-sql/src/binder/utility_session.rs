@@ -383,9 +383,6 @@ fn bind_reset(b: &mut Binder, reset: &Reset, pos: Option<u32>) -> Result<BoundSt
         Reset::ALL => Ok(BoundStatement::Reset(None)),
         Reset::SessionAuthorization => Ok(BoundStatement::SetSessionAuthorization { user: None, local: false }),
         Reset::ConfigurationParameter(name) => {
-            if is_bare_word(name, "role") {
-                return Ok(BoundStatement::SetRole { role: None, local: false });
-            }
             let name = object_name_text(b, name, pos)?;
             Ok(BoundStatement::Reset(Some(name)))
         }
@@ -585,7 +582,7 @@ mod tests {
     #[test]
     fn reset_role_and_all() {
         let got = run("RESET ROLE", bind_set).expect("binds");
-        assert_eq!(got, BoundStatement::SetRole { role: None, local: false });
+        assert_eq!(got, BoundStatement::Reset(Some("role".to_string())));
         let got = run("RESET ALL", bind_set).expect("binds");
         assert_eq!(got, BoundStatement::Reset(None));
     }

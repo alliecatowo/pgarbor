@@ -2261,8 +2261,7 @@ mod tests {
             all: true,
             left: Box::new(query_of(left, &["relname"])),
             right: Box::new(query_of(right, &["relname"])),
-            types: vec![TypeId::TEXT],
-        });
+            types: vec![TypeId::TEXT], collations: Vec::new() });
         let q = BoundQuery {
             ctes: Vec::new(),
             body,

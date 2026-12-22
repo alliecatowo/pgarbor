@@ -61,6 +61,7 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::range::{range_info, Range};
 use crate::{oids, registry};
+use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::HashSet;
 
@@ -71,16 +72,22 @@ pub struct KeyColumn {
     pub ty: TypeId,
     pub desc: bool,
     pub nulls_first: bool,
+    /// The collation that orders the text in this column, 0 for code point order.
+    pub collation: Oid,
 }
 
 impl KeyColumn {
     /// `ASC NULLS LAST` (PG default for ASC).
     pub fn asc(ty: TypeId) -> KeyColumn {
-        KeyColumn { ty, desc: false, nulls_first: false }
+        KeyColumn { ty, desc: false, nulls_first: false, collation: 0 }
     }
     /// `DESC NULLS FIRST` (PG default for DESC).
     pub fn desc(ty: TypeId) -> KeyColumn {
-        KeyColumn { ty, desc: true, nulls_first: true }
+        KeyColumn { ty, desc: true, nulls_first: true, collation: 0 }
+    }
+    /// This column with its text ordered by `collation`.
+    pub fn collated(self, collation: Oid) -> KeyColumn {
+        KeyColumn { collation, ..self }
     }
 }
 
@@ -111,7 +118,10 @@ pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -
 /// Append the encoding of one column value (tag + body) to `out`.
 // CONTRACT
 pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut Vec<u8>) -> Result<()> {
-    encode_typed_value(env, col, value, false, out)
+    if col.collation == 0 || value.is_null() {
+        return encode_typed_value(env, col, value, false, out);
+    }
+    with_collation(env, col.collation, |env| encode_typed_value(env, col, value, false, out))
 }
 
 fn encode_typed_value(
@@ -245,6 +255,22 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&[0x00, 0x01]);
 }
 
+/// A string in the text order of `env`. Under an ICU collation that is its sort key, followed by the string
+/// itself when the collation is deterministic and so tells apart strings with the same sort key.
+fn put_text(env: &dyn TypeEnv, out: &mut Vec<u8>, s: &str) -> Result<()> {
+    match env.text_order() {
+        TextOrder::CodePoint => put_bytes(out, s.as_bytes()),
+        TextOrder::Icu(c) => {
+            put_bytes(out, &c.sort_key(s));
+            if c.deterministic {
+                put_bytes(out, s.as_bytes());
+            }
+        }
+        TextOrder::Indeterminate => return Err(indeterminate("comparison")),
+    }
+    Ok(())
+}
+
 fn put_numeric(out: &mut Vec<u8>, n: &Numeric) {
     let d = match n {
         Numeric::NegInf => {
@@ -319,6 +345,7 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
             Some(info) if info.is_composite() => env
                 .composite_fields(base)
                 .is_some_and(|fields| fields.iter().filter(|f| !f.dropped).all(|f| can_encode(env, f.type_id.oid))),
+            Some(_) => env.type_order(base).is_some(),
             _ => false,
         },
     }
@@ -372,11 +399,11 @@ fn encode_body(
         },
         oids::TEXT | oids::VARCHAR | oids::NAME | oids::UNKNOWN | oids::CSTRING | oids::PG_NODE_TREE
         | oids::ACLITEM => match d {
-            Datum::Text(s) => put_bytes(out, s.as_bytes()),
+            Datum::Text(s) => put_text(env, out, s)?,
             _ => return Err(type_mismatch("text", d)),
         },
         oids::BPCHAR => match d {
-            Datum::Text(s) => put_bytes(out, s.trim_end_matches(' ').as_bytes()),
+            Datum::Text(s) => put_text(env, out, s.trim_end_matches(' '))?,
             _ => return Err(type_mismatch("bpchar", d)),
         },
         oids::BYTEA => match d {
@@ -497,6 +524,13 @@ fn encode_body(
                         out.push(0x01);
                     }
                     _ => return Err(type_mismatch("range", d)),
+                }
+            } else if let Some(order) = env.type_order(base) {
+                match d {
+                    Datum::Text(value) => {
+                        encode_body(env, oids::BYTEA, &Datum::Bytea(order.key(value)?), declared_elems, out)?;
+                    }
+                    _ => return Err(type_mismatch("text", d)),
                 }
             } else {
                 return Err(PgError::unimplemented(
@@ -703,7 +737,7 @@ mod tests {
     }
 
     fn enc(ty: TypeId, d: &Datum, desc: bool, nf: bool) -> Vec<u8> {
-        let col = KeyColumn { ty, desc, nulls_first: nf };
+        let col = KeyColumn { ty, desc, nulls_first: nf, collation: 0 };
         encode_key_vec(env(), &[col], std::slice::from_ref(d)).unwrap()
     }
 

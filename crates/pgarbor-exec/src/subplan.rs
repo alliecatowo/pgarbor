@@ -95,9 +95,9 @@ fn first_column(r: &[Datum]) -> Result<Datum> {
     r.first().cloned().ok_or_else(|| PgError::internal("sub-plan row has no columns"))
 }
 
-/// Encode one value as a hash key of type `ty` (keycodec: equal SQL values give equal bytes).
-fn encode_one(ex: &Executor, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
-    encode_key_vec(&ex.se().env, &[KeyColumn::asc(ty)], std::slice::from_ref(v))
+/// Encode one value as a hash key (keycodec: equal SQL values give equal bytes).
+fn encode_one(ex: &Executor, col: &KeyColumn, v: &Datum) -> Result<Vec<u8>> {
+    encode_key_vec(&ex.se().env, std::slice::from_ref(col), std::slice::from_ref(v))
 }
 
 /// Run sub-plan `idx` for one probe (`nodeSubplan.c` `ExecScanSubPlan` loop shape). The operator is
@@ -352,12 +352,12 @@ fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec
 
 /// Hashed `x IN (subquery)` (module docs): the distinct encoded rows of the sub-plan, built once per
 /// execution.
-fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datum], tys: &[TypeId]) -> Result<Datum> {
+fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datum], cols: &[KeyColumn]) -> Result<Datum> {
     let n = test.len();
     if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(_))) {
         let mut rows = HashedRows::default();
         drive_subplan(ex, idx, args, |ex, r| {
-            let key = encode_row(ex, tys, r.get(..n).unwrap_or_default())?;
+            let key = encode_row(ex, cols, r.get(..n).unwrap_or_default())?;
             if key.iter().any(Option::is_none) {
                 rows.partial.insert(key);
             } else {
@@ -372,7 +372,7 @@ fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datu
         _ => return Err(PgError::internal("hashed ANY sub-plan cache missing")),
     };
 
-    let key = encode_row(ex, tys, test)?;
+    let key = encode_row(ex, cols, test)?;
     let complete = key.iter().all(Option::is_some);
     if complete && rows.full.contains(&key) {
         return Ok(Datum::Bool(true));
@@ -385,12 +385,12 @@ fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datu
 }
 
 /// Encoded form of one row of a hashed ANY sub-plan (or of its test values).
-fn encode_row(ex: &Executor, tys: &[TypeId], vals: &[Datum]) -> Result<EncodedRow> {
-    if tys.len() < vals.len() || vals.is_empty() {
+fn encode_row(ex: &Executor, cols: &[KeyColumn], vals: &[Datum]) -> Result<EncodedRow> {
+    if cols.len() < vals.len() || vals.is_empty() {
         return Err(PgError::internal("hashed ANY sub-plan row width does not match its test"));
     }
-    let encode = |(ty, v): (&TypeId, &Datum)| if v.is_null() { Ok(None) } else { encode_one(ex, *ty, v).map(Some) };
-    tys.iter().zip(vals).map(encode).collect()
+    let encode = |(col, v): (&KeyColumn, &Datum)| if v.is_null() { Ok(None) } else { encode_one(ex, col, v).map(Some) };
+    cols.iter().zip(vals).map(encode).collect()
 }
 
 /// Whether no column pair of the two rows is known to differ (a NULL never is).
@@ -421,7 +421,9 @@ fn eval_quantified(
     }
 
     if sp.use_hash && cacheable && !is_all {
-        return eval_hashed_any(ex, idx, args, &test, &tys);
+        let cols: Vec<KeyColumn> =
+            tys.iter().zip(&sp.ops).map(|(ty, op)| KeyColumn::asc(*ty).collated(op.collation)).collect();
+        return eval_hashed_any(ex, idx, args, &test, &cols);
     }
 
     let mut st = QState::default();
@@ -697,13 +699,14 @@ mod tests {
         let mk_sp = |plan_id: u32| SubPlanRef {
             plan_id,
             kind: SubLinkKind::Any,
-            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(1)), ty: TypeId::INT4 })),
+            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(1)), ty: TypeId::INT4, collation: 0 })),
             ops: vec![OpRef {
                 op: 96,
                 proc: 65,
                 name: "=".to_string(),
                 volatility: Volatility::Immutable,
                 strict: true,
+                collation: 0,
             }],
             eq_ops: Vec::new(),
             args: Vec::new(),
@@ -738,13 +741,14 @@ mod tests {
         let sp = SubPlanRef {
             plan_id: 0,
             kind: SubLinkKind::All,
-            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(1)), ty: TypeId::INT4 })),
+            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(1)), ty: TypeId::INT4, collation: 0 })),
             ops: vec![OpRef {
                 op: 521,
                 proc: 147,
                 name: ">".to_string(),
                 volatility: Volatility::Immutable,
                 strict: true,
+                collation: 0,
             }],
             eq_ops: Vec::new(),
             args: Vec::new(),
@@ -765,13 +769,14 @@ mod tests {
         let sp = SubPlanRef {
             plan_id: 0,
             kind: SubLinkKind::Any,
-            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(2)), ty: TypeId::INT4 })),
+            test: Some(Box::new(BoundExpr { kind: ExprKind::Const(int(2)), ty: TypeId::INT4, collation: 0 })),
             ops: vec![OpRef {
                 op: 96,
                 proc: 65,
                 name: "=".to_string(),
                 volatility: Volatility::Immutable,
                 strict: true,
+                collation: 0,
             }],
             eq_ops: Vec::new(),
             args: Vec::new(),
