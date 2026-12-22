@@ -1790,6 +1790,21 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
     }
 }
 
+/// [`deparse_expr`] with the line breaks of `PRETTYFLAG_INDENT`, which PostgreSQL's catalog functions always set:
+/// sub-queries and CASE start new lines.
+pub fn deparse_expr_in_lines(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
+    let frame = InlineFrame {
+        pretty: true,
+        level: 0,
+        enclosing: ctx.namer.refnames(),
+        cte_stack: Vec::new(),
+        windows: Vec::new(),
+    };
+    INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
+    let _pop = InlinePop;
+    deparse_expr(ctx, e)
+}
+
 /// Accumulates dependency addresses in first-occurrence order without duplicates.
 struct DepCollector<'a> {
     env: &'a pgarbor_catalog::CatalogEnv,

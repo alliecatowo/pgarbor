@@ -17,6 +17,7 @@ use pgarbor_types::Datum;
 
 use crate::env::CatalogEnv;
 use crate::model::relation::Rule;
+use crate::model::StoredExpr;
 
 /// One `pg_settings` row (PG 18 `pg_show_all_settings()`); `None` = SQL NULL.
 // CONTRACT
@@ -223,6 +224,13 @@ pub trait SessionInfo {
     fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
         let _ = (env, table, rule);
         Err(PgError::unimplemented("SQL-43", "pretty-printed rule definitions in this session"))
+    }
+    /// The stored expression `stored` of relation `table` as `pg_get_expr(.., pretty)` prints it: laid out in lines,
+    /// with the names the current search_path does not find qualified. Like [`Self::pretty_viewdef`] it takes the
+    /// binder; without one the stored text is what there is.
+    fn expression_text(&self, env: &CatalogEnv, table: Oid, stored: &StoredExpr, pretty: bool) -> Result<String> {
+        let _ = (env, table, pretty);
+        Ok(stored.sql.clone())
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {

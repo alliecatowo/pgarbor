@@ -81,10 +81,6 @@ pub const SET_NAMES: &[&str] = &[
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     let env = ctx.env;
-    if proc.name == "pg_get_expr" {
-        // Expression columns hold canonical text already (see `sysfuncs/mod.rs`).
-        return Ok(args.first().cloned().unwrap_or(Datum::Null));
-    }
     // Every function here is strict in PostgreSQL; tolerate callers that did not short-circuit.
     if args.iter().any(Datum::is_null) {
         return Ok(Datum::Null);
@@ -103,6 +99,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 Ok(opt_text(deparse::indexdef(env, oid, None, false)?))
             }
         }
+        "pg_get_expr" => get_expr(ctx, args),
         "pg_get_viewdef" => viewdef_call(ctx, args),
         "pg_get_ruledef" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
@@ -469,6 +466,32 @@ fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         }
     }
     Ok(opt_text(viewdef_checked(env, rel, wrap.is_some())?))
+}
+
+/// `pg_get_expr(node, relation [, pretty])`. Expression columns hold the canonical text of the expression, so the
+/// one of the relation with that text is printed for the current search_path; any other text stays as it is.
+fn get_expr(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(Datum::Text(text)), Some(table)) = (args.first(), arg_oid(args, 1)) else {
+        return Ok(args.first().cloned().unwrap_or(Datum::Null));
+    };
+    let snap = ctx.env.snapshot();
+    if table != 0 && snap.class_identity(table).is_none() {
+        return Ok(Datum::Null);
+    }
+    let Some(rel) = snap.relation(table) else { return Ok(args[0].clone()) };
+    let constraints = snap.constraints_of(table);
+    let indexes = snap.indexes_of(table);
+    let mut found = (rel.columns.iter().filter_map(|c| c.default.as_ref()).map(|d| &d.expr))
+        .chain(rel.policies.iter().flat_map(|p| p.using.iter().chain(&p.with_check)))
+        .chain(constraints.iter().filter_map(|c| c.check.as_ref()))
+        .chain(indexes.iter().filter_map(|i| i.predicate.as_ref()))
+        .filter(|e| e.sql == *text);
+    let Some(stored) = found.next() else { return Ok(args[0].clone()) };
+    // The same text can name different objects in two expressions; the text alone does not tell which one is meant.
+    if found.any(|e| e.depends_on != stored.depends_on) {
+        return Ok(args[0].clone());
+    }
+    Ok(Datum::text(ctx.session.expression_text(ctx.env, table, stored, pretty_arg(args, 2))?))
 }
 
 /// PG returns NULL for unknown OIDs and for relations without a `_RETURN` rule.
@@ -1137,10 +1160,11 @@ mod tests {
     }
 
     #[test]
-    fn get_expr_returns_first_argument() {
-        let d = run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(1)]).unwrap();
+    fn get_expr_without_a_stored_expression() {
+        let d = run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(0)]).unwrap();
         assert_eq!(d, Datum::text("(a > 0)"));
-        assert_eq!(run("pg_get_expr", &[Datum::Null, Datum::Oid(1)]).unwrap(), Datum::Null);
+        assert_eq!(run("pg_get_expr", &[Datum::text("(a > 0)"), Datum::Oid(999_999)]).unwrap(), Datum::Null);
+        assert_eq!(run("pg_get_expr", &[Datum::Null, Datum::Oid(1259)]).unwrap(), Datum::Null);
     }
 
     #[test]

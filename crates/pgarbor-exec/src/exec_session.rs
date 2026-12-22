@@ -178,6 +178,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &pgarbor_catalog::model::relation::Rule) -> Result<pgarbor_catalog::model::relation::Rule> {
         pgarbor_sql::rewrite::pretty_rule(env, table, rule)
     }
+    fn expression_text(&self, env: &CatalogEnv, table: Oid, stored: &pgarbor_catalog::StoredExpr, pretty: bool) -> Result<String> {
+        pgarbor_sql::rewrite::expression_text(env, table, stored, pretty)
+    }
     fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
         pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)
     }

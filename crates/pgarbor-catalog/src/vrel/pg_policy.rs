@@ -4,7 +4,7 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
-use crate::model::{Policy, Relation, Rule};
+use crate::model::{Policy, Relation, Rule, StoredExpr};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;
@@ -84,6 +84,9 @@ impl VirtualRelation for PgPolicies {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
+            let shown = |expr: &Option<StoredExpr>| {
+                expr.as_ref().map(|e| ctx.session.expression_text(ctx.env, rel.oid, e, false)).transpose()
+            };
             for p in &rel.policies {
                 let mut b = RowBuilder::new(schema);
                 b.set("schemaname", d::name(&schemaname))
@@ -92,8 +95,8 @@ impl VirtualRelation for PgPolicies {
                     .set("permissive", d::text(if p.permissive { "PERMISSIVE" } else { "RESTRICTIVE" }))
                     .set("roles", d::name_array(&policy_role_names(snap, p)))
                     .set("cmd", d::text(policy_cmd_name(p.cmd)))
-                    .set("qual", d::opt_text(p.using.as_ref().map(|e| e.sql.as_str())))
-                    .set("with_check", d::opt_text(p.with_check.as_ref().map(|e| e.sql.as_str())));
+                    .set("qual", d::opt_text(shown(&p.using)?.as_deref()))
+                    .set("with_check", d::opt_text(shown(&p.with_check)?.as_deref()));
                 out.push(b.finish()?);
             }
         }

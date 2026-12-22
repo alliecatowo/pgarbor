@@ -48,7 +48,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::bind_expr;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies, xml_name_list, xml_name_record};
+use crate::deparse::query::{deparse_expr_in_lines, node_operators, reg_constant_dependency, sublink_dependencies, xml_name_list, xml_name_record};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind, RowExpr};
 use crate::nesting;
@@ -256,6 +256,20 @@ pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_
     let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
     let row = row.map(|entry| entry.alias.as_str()).or(table_name).map(quote_identifier).transpose()?;
     store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names, row })
+}
+
+/// `bound` over the columns of `table` as `pg_get_expr` prints it.
+pub(crate) fn print_expr(
+    b: &Binder,
+    bound: &BoundExpr,
+    table: Oid,
+    column_names: &dyn Fn(i16) -> Option<String>,
+    opts: DeparseOptions,
+) -> Result<String> {
+    let table_name = b.env.snapshot().relation(table).map(|r| r.name.as_str());
+    let row = table_name.map(quote_identifier).transpose()?;
+    let namer = StoredColumnNamer { table: table_name, names: column_names, row };
+    deparse_expr_in_lines(&DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &namer, opts }, bound)
 }
 
 /// [`store_expr`] with the caller's names for the columns.

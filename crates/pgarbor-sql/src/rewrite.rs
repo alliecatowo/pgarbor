@@ -69,7 +69,7 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
-use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
+use crate::binder::stored::{bind_stored_expr, print_expr, row_type_of, store_expr, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -801,6 +801,21 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
     bind_view_with(sql, old_names, env, deps, DeparseOptions::default())
+}
+
+/// The stored expression `stored` of relation `table` as `pg_get_expr(.., pretty)` prints it.
+pub fn expression_text(env: &CatalogEnv, table: Oid, stored: &StoredExpr, pretty: bool) -> Result<String> {
+    let rel = env
+        .snapshot()
+        .relation(table)
+        .ok_or_else(|| PgError::internal(format!("relation {table} not found while printing its expression")))?;
+    let column = |attnum: i16| rel.columns.iter().find(|c| c.attnum == attnum).map(|c| c.name.clone());
+    let opts = DeparseOptions { pretty_paren: pretty, ..DeparseOptions::default() };
+    with_binder(env, &stored.sql, |b| {
+        b.storing_definition = true;
+        let bound = bind_stored_expr(b, stored, table, policy_ctx())?;
+        print_expr(b, &bound, table, &column, opts)
+    })
 }
 
 /// `rule` of relation `table` with the texts `pg_get_ruledef(oid, true)` prints.
