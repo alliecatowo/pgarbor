@@ -550,6 +550,16 @@ fn run_merge(
     let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
     let mut count: u64 = 0;
+    // A view's rows have no rowid; its INSTEAD OF triggers carry out the changes, however often a row
+    // is matched.
+    let view = td.kind == pgarbor_catalog::model::RelKind::View;
+    let view_row = |input: &[Datum]| -> Result<Vec<Datum>> {
+        spec.target_slots
+            .iter()
+            .map(|slot| slot.and_then(|s| input.get(s as usize)).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| PgError::internal("MERGE input lacks a view column"))
+    };
     let nulls = vec![Datum::Null; ncols];
     let ret_row = |image: &[Datum], old: &[Datum], new: &[Datum], input: &[Datum], action: &str, table: pgarbor_common::Oid| -> Row {
         let mut r: Row = Vec::with_capacity(3 * ncols + input.len() + 3);
@@ -581,6 +591,7 @@ fn run_merge(
             let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
             // A row of an inheritance child is identified by its relation as well as its rowid.
             let identity = match rowid_slot.and_then(|s| input_row.get(s as usize)) {
+                Some(marker) if view => (!marker.is_null()).then_some((td.oid, 0)),
                 Some(Datum::Record(_)) => crate::dml_inherit::row_identity(input_row, rowid_slot, td.oid)?,
                 _ => rowid_of(input_row, rowid_slot)?.map(|rowid| (td.oid, rowid)),
             };
@@ -601,6 +612,28 @@ fn run_merge(
                 }
                 match &a.kind {
                     MergePlanActionKind::DoNothing => {}
+                    MergePlanActionKind::Update(u) if view => {
+                        let old = view_row(input_row)?;
+                        let new = dml_update::build_new_row(ex, td, target, u, &old, input_row)?;
+                        if let Some(image) = crate::triggers::instead_of_row(ex.cx, td, Some(&old), Some(new))? {
+                            crate::constraints::check_rls_wco(ex, td, &image, pgarbor_sql::ir::WcoKind::ViewCheck)?;
+                            count += 1;
+                            ex.cx.stmt.rows_modified += 1;
+                            if want_returning {
+                                kept.push(with_system(ex, ret_row(&image, &old, &image, input_row, "UPDATE", td.oid))?);
+                            }
+                        }
+                    }
+                    MergePlanActionKind::Delete if view => {
+                        let old = view_row(input_row)?;
+                        if crate::triggers::instead_of_row(ex.cx, td, Some(&old), None)?.is_some() {
+                            count += 1;
+                            ex.cx.stmt.rows_modified += 1;
+                            if want_returning {
+                                kept.push(with_system(ex, ret_row(&old, &old, &nulls, input_row, "DELETE", td.oid))?);
+                            }
+                        }
+                    }
                     MergePlanActionKind::Update(u) => {
                         let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
                         // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
