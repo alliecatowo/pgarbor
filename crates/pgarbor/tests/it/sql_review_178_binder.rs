@@ -99,3 +99,26 @@ fn search_and_cycle_ignore_functions_and_types_that_shadow_the_built_ins() {
         ["(0,1)", "(1,2)", "(2,3)", "(3,2)"].iter().map(|o| vec![Datum::Text((*o).into())]).collect();
     assert_eq!(rows(&mut s, &breadth), expected);
 }
+
+#[test]
+fn a_stored_definition_keeps_the_operator_of_its_quantified_sub_query() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE t(x text)",
+        "INSERT INTO t VALUES ('a'), ('b')",
+        "CREATE VIEW v AS SELECT x FROM t WHERE x ~<~ ANY (SELECT 'b') AND x ~<=~ ALL ((SELECT 'b'))",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON t USING (x OPERATOR(pg_catalog.~<~) ANY (VALUES ('b')))",
+        "GRANT SELECT ON t TO u",
+    ] {
+        execute(&mut s, sql);
+    }
+    let a = [[Datum::Text("a".into())]];
+    assert_eq!(rows(&mut s, "SELECT * FROM v"), a);
+    // An array that begins with a sub-query is not a quantified sub-query.
+    assert_eq!(rows(&mut s, "SELECT 'a' ~<~ ANY ((SELECT ARRAY['b']) || (SELECT ARRAY['a']))"), [[Datum::Bool(true)]]);
+    execute(&mut s, "SET ROLE u");
+    assert_eq!(rows(&mut s, "SELECT * FROM t"), a);
+}

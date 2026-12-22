@@ -123,24 +123,12 @@ pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_p
 }
 
 /// `AnyOp`/`AllOp` whose right side is `Expr::Subquery`.
-pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, q: &Query, is_all: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+/// `marked` is the operator the parser carries beside the sub-query, when sqlparser cannot quantify it.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, marked: Option<&str>, q: &Query, is_all: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, op_pos)?;
-    // The parser stands `~` in for operators sqlparser cannot quantify; the source has the real one.
-    let written = match op {
-        BinaryOperator::PGRegexMatch => op_pos.and_then(|pos| {
-            let mut symbol: String = b.src.text().chars().skip((pos as usize).saturating_sub(1))
-                .take_while(|c| "+-*/<>=~!@#%^&|`?".contains(*c))
-                .collect();
-            // An operator ends where a comment starts (scan.l).
-            if let Some(comment) = [symbol.find("/*"), symbol.find("--")].into_iter().flatten().min() {
-                symbol.truncate(comment);
-            }
-            (!symbol.is_empty() && symbol != "~").then_some(symbol)
-        }),
-        _ => None,
-    };
-    let op_name = match written {
-        Some(name) => name,
+    let op_name = match marked {
+        Some(name) => name.to_string(),
         None => operator_name(op, op_pos)?,
     };
     let mut sub = bind_nested_query(b, q)?;

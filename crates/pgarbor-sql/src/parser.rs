@@ -5120,11 +5120,11 @@ fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usi
 
 /// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
-/// the scalar-array binder in a marked tuple.
+/// the binder in a marked tuple, so that stored definitions keep it too.
 fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut marked_paren: Option<(usize, Span, String, bool)> = None;
     let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
         if skip_through.is_some_and(|end| i <= end) {
@@ -5146,17 +5146,10 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
                 while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
                     rhs = next_significant(toks, j + 1);
                 }
-                let subquery = rhs.is_some_and(|j| {
-                    matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                });
-                // A quantified sub-query keeps its shape: the binder reads the operator back from the
-                // source, which only works for a bare symbol.
-                if subquery && !qualified {
-                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                    continue;
-                }
-                if !subquery && rhs.is_some_and(|j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
-                    marked_paren = Some((paren, t.span, name));
+                if let Some(j) = rhs.filter(|&j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
+                    // A sub-query takes parentheses of its own to be an element of the tuple.
+                    let query = matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                    marked_paren = Some((paren, t.span, name, query));
                     skip_through = Some(end);
                     out.push(TokenWithSpan::new(Token::Tilde, t.span));
                     continue;
@@ -5165,18 +5158,21 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         }
         match t.token {
             Token::LParen => {
-                let marker = marked_paren.take_if(|(paren, _, _)| *paren == i);
-                open.push(marker.is_some());
-                if let Some((_, span, name)) = marker {
+                let marker = marked_paren.take_if(|(paren, ..)| *paren == i);
+                open.push(marker.as_ref().map_or(0, |(.., query)| 1 + usize::from(*query)));
+                if let Some((_, span, name, query)) = marker {
                     out.push(t.clone());
                     out.push(TokenWithSpan::new(Token::LParen, t.span));
                     out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
                     out.push(TokenWithSpan::new(Token::Comma, t.span));
+                    if query {
+                        out.push(TokenWithSpan::new(Token::LParen, t.span));
+                    }
                     continue;
                 }
             }
             Token::RParen => {
-                if open.pop() == Some(true) {
+                for _ in 0..open.pop().unwrap_or(0) {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
             }
