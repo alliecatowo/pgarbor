@@ -152,6 +152,17 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
         };
         Ok(Some(seq_state_row(st, start_value)))
     }
+    fn view_updatable_events(&self, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
+        let ctx = pgarbor_sql::binder::BindContext {
+            env: &self.se.env,
+            session: pgarbor_sql::binder::BindSession { database: self.se.services.database_name() },
+            io_config: self.se.io.clone(),
+            statement_timestamp: self.se.txn_ts,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        pgarbor_sql::binder::view_dml::view_updatable_events(&ctx, view, include_triggers, column)
+    }
     fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
         self.se.services.relation_size(oid, kind)
     }

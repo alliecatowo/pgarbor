@@ -391,7 +391,9 @@ pub(crate) fn call_trigger(
         cx.stmt.view = None;
     }
     TRIGGER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let temp_writes = cx.txn.set_temp_writes(false);
     let result = interp.run_block_top(cx, &ast.block);
+    cx.txn.set_temp_writes(temp_writes);
     TRIGGER_DEPTH.with(|depth| depth.set(depth.get() - 1));
     cx.stmt.view = caller_view;
     interp.close_local_cursors();

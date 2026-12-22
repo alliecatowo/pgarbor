@@ -14,12 +14,12 @@
 //!   "cannot insert into view", 0A000 "cannot insert into column"), map view attnums to base attnums,
 //!   add the view quals to UPDATE/DELETE, build the WITH CHECK OPTIONs and replace the target by the base
 //!   table (view column defaults override the base defaults).
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{RelKind, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{Ident, Statement};
 
-use super::context::Binder;
+use super::context::{BindContext, Binder};
 use super::from::relation_range_entry;
 use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
@@ -162,6 +162,82 @@ enum Inner {
 
 /// Analyze the chain of views starting at `rel` (module docs).
 pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
+    let ViewChain { mut levels, raw_exprs, base } = view_chain(b, rel)?;
+    compose_view(rel, &mut levels, &raw_exprs, base)
+}
+
+/// The levels of a view chain before their expressions are composed over the base table.
+struct ViewChain {
+    levels: Vec<ViewLevel>,
+    /// Column expressions of each level over ITS from entry (rt k), plus that rt.
+    raw_exprs: Vec<(u32, Vec<Option<BoundExpr>>)>,
+    base: Option<Oid>,
+}
+
+/// PG `relation_is_updatable` (rewriteHandler.c) for a view: the events it supports, as
+/// `1 << CmdType` bits. `column` restricts the question to one view column.
+pub fn view_updatable_events(ctx: &BindContext, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
+    // System views are virtual relations without a definition to analyze.
+    if view < super::expr_func::FIRST_USER_OID {
+        return Ok(0);
+    }
+    let Some(rel) = ctx.env.snapshot().relation(view).cloned() else {
+        return Ok(0);
+    };
+    let src = crate::source::SourceMap::new("");
+    let mut b = Binder::new(ctx, &src);
+    let chain = view_chain(&mut b, &rel)?;
+    Ok(level_events(ctx, &chain, 0, include_triggers, column.map(Some)))
+}
+
+/// `column`: `None` = no column restriction, `Some(None)` = an empty set of columns.
+fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers: bool, column: Option<Option<i16>>) -> i32 {
+    const UPDATE: i32 = 1 << 2;
+    const INSERT: i32 = 1 << 3;
+    const DELETE: i32 = 1 << 4;
+    let Some(level) = chain.levels.get(i) else { return 0 };
+    let snap = ctx.env.snapshot();
+    let mut events = 0;
+    if let Some(rel) = snap.relation(level.view_oid) {
+        for rule in rel.rules.iter().filter(|r| r.instead && r.qual.is_none()) {
+            events |= match rule.event {
+                b'2' => UPDATE,
+                b'3' => INSERT,
+                b'4' => DELETE,
+                _ => 0,
+            };
+        }
+    }
+    if include_triggers {
+        for t in snap.triggers_of(level.view_oid).filter(|t| t.timing == TriggerTiming::InsteadOf) {
+            for (event, bit) in [(TriggerEvent::Update, UPDATE), (TriggerEvent::Insert, INSERT), (TriggerEvent::Delete, DELETE)] {
+                if t.events.contains(&event) {
+                    events |= bit;
+                }
+            }
+        }
+    }
+    if level.stmt_detail.is_some() {
+        return events;
+    }
+    let (updatable, mapped) = match column {
+        None => (level.has_updatable_col, None),
+        Some(c) => {
+            let idx = c.and_then(|a| usize::try_from(a).ok()).and_then(|a| a.checked_sub(1));
+            let mapped = idx.and_then(|k| level.col_map.get(k).copied().flatten());
+            (mapped.is_some(), Some(mapped))
+        }
+    };
+    let auto = if updatable { UPDATE | INSERT | DELETE } else { DELETE };
+    if i + 1 < chain.levels.len() {
+        events |= auto & level_events(ctx, chain, i + 1, include_triggers, mapped);
+    } else if chain.base.is_some() {
+        events |= auto;
+    }
+    events
+}
+
+fn view_chain(b: &mut Binder, rel: &Relation) -> Result<ViewChain> {
     let mut levels: Vec<ViewLevel> = Vec::new();
     // Column expressions of each level over ITS from entry (rt k), plus that rt.
     let mut raw_exprs: Vec<(u32, Vec<Option<BoundExpr>>)> = Vec::new();
@@ -271,6 +347,15 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
         }
     }
 
+    Ok(ViewChain { levels, raw_exprs, base })
+}
+
+fn compose_view(
+    rel: &Relation,
+    levels: &mut Vec<ViewLevel>,
+    raw_exprs: &[(u32, Vec<Option<BoundExpr>>)],
+    base: Option<Oid>,
+) -> Result<ViewInfo> {
     // Compose expressions from the innermost level outwards: substitute each level's references to
     // its FROM entry by the inner level's column expressions (over the base, rt 1).
     let mut inner_cols: Option<Vec<Option<BoundExpr>>> = None;
@@ -290,7 +375,7 @@ pub fn analyze_view(b: &mut Binder, rel: &Relation) -> Result<ViewInfo> {
         inner_cols = Some(composed);
     }
     let col_exprs = if base.is_some() { inner_cols.unwrap_or_default() } else { vec![None; rel.columns.len()] };
-    Ok(ViewInfo { levels, base, col_exprs })
+    Ok(ViewInfo { levels: std::mem::take(levels), base, col_exprs })
 }
 
 /// Rewrite references to range entry `from_rt` (level 0): to `inner[attnum-1]` when the entry is an

@@ -148,7 +148,9 @@ pub(crate) fn call_checked_function(
     }
     let _guard = DepthGuard::enter()?;
     cx.check_interrupts()?;
-    with_function_context(cx, &f, |cx| {
+    // A function's own statements decide for themselves whether they write a temporary relation.
+    let temp_writes = cx.txn.set_temp_writes(false);
+    let result = with_function_context(cx, &f, |cx| {
         // A volatile function's statements see everything written so far, including by the calling
         // statement; stable and immutable ones read with the caller's view.
         let caller_view = cx.stmt.view.clone();
@@ -170,7 +172,9 @@ pub(crate) fn call_checked_function(
         };
         cx.stmt.view = caller_view;
         out
-    })
+    });
+    cx.txn.set_temp_writes(temp_writes);
+    result
 }
 
 /// Run `body` as routine `f` asks: a `SECURITY DEFINER` routine acts as its owner, and the
