@@ -172,15 +172,24 @@ impl Interp {
         hook: Rc<dyn PlVarHook>,
     ) -> Result<BindOutput> {
         let mut transform = spi::transform_null_equals(cx);
+        let mut first = None;
         // Only a `= NULL` can tell the two settings apart. A DO block is compiled anew each time.
         if self.fn_oid != Oid::default() && text.to_ascii_lowercase().contains("null") {
             let mut body = DefaultHasher::new();
             crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
             let key = PlStatementKey { function: self.fn_oid, body: body.finish(), site, text: text.to_string() };
             let search_path = cx.se.guc.get("search_path").unwrap_or_default();
-            transform = cx.se.services.plpgsql_transform_null_equals(key, &search_path, transform);
+            match cx.se.services.plpgsql_analysis(&key, &search_path) {
+                Some(analyzed) => transform = analyzed,
+                None => first = Some((key, search_path)),
+            }
         }
-        spi::bind_with_null_equals(cx, raw, ptypes, Some(hook), transform)
+        let bound = spi::bind_with_null_equals(cx, raw, ptypes, Some(hook), transform)?;
+        // An analysis that failed is done afresh, under the setting of that time.
+        if let Some((key, search_path)) = first {
+            cx.se.services.plpgsql_analyzed(key, search_path, transform);
+        }
+        Ok(bound)
     }
 
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.

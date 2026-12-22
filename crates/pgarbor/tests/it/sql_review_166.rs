@@ -694,3 +694,12 @@ fn plpgsql_equal_static_statements_are_analysed_each_at_their_own_place() {
     execute(&mut s,"SET transform_null_equals=on");
     assert_eq!(rows(&mut s,"SELECT f(true, NULL), f(false, NULL)"),vec![vec![text("1 t t"),text("0 f f")]]);
 }
+
+#[test]
+fn plpgsql_analysis_that_failed_does_not_keep_its_transform_null_equals() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE TABLE t(x int)");
+    execute(&mut s,"INSERT INTO t VALUES (NULL)");
+    execute(&mut s,"CREATE FUNCTION h() RETURNS text LANGUAGE plpgsql AS $$DECLARE r record; v int; out text := ''; BEGIN FOR i IN 1..2 LOOP BEGIN SELECT count(*) INTO v FROM t WHERE x = NULL AND r.a IS NULL; out := out || v; EXCEPTION WHEN others THEN out := out || SQLSTATE || ' '; SELECT NULL::int AS a INTO r; PERFORM set_config('transform_null_equals','on',true); END; END LOOP; RETURN out; END$$");
+    assert_eq!(rows(&mut s,"SELECT h()"),vec![vec![Datum::Text("55000 1".to_string())]]);
+}

@@ -180,13 +180,19 @@ fn signal_denied_role(terminate: bool) -> PgError {
 }
 
 impl EngineServices for SessionServices<'_> {
-    fn plpgsql_transform_null_equals(&self, key: PlStatementKey, search_path: &str, current: bool) -> bool {
+    fn plpgsql_analysis(&self, key: &PlStatementKey, search_path: &str) -> Option<bool> {
         let mut seen = self.prepared.plpgsql.borrow_mut();
-        let entry = seen.entry(key).or_insert_with(|| (search_path.to_string(), current));
-        if entry.0 != search_path {
-            *entry = (search_path.to_string(), current);
+        match seen.get(key) {
+            Some((path, setting)) if path == search_path => Some(*setting),
+            Some(_) => {
+                seen.remove(key);
+                None
+            }
+            None => None,
         }
-        entry.1
+    }
+    fn plpgsql_analyzed(&self, key: PlStatementKey, search_path: String, transform_null_equals: bool) {
+        self.prepared.plpgsql.borrow_mut().insert(key, (search_path, transform_null_equals));
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0

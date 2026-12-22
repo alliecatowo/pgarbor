@@ -148,12 +148,13 @@ pub struct PlStatementKey {
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
-    /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement. The first
-    /// call for `key`, or one under another `search_path`, remembers and returns `current`
-    /// (amendment pgarbor-exec-plpgsql-analysis).
-    fn plpgsql_transform_null_equals(&self, _key: PlStatementKey, _search_path: &str, current: bool) -> bool {
-        current
+    /// The `transform_null_equals` under which this session analysed a PL/pgSQL statement, `None`
+    /// if it has not under this `search_path` (amendment pgarbor-exec-plpgsql-analysis).
+    fn plpgsql_analysis(&self, _key: &PlStatementKey, _search_path: &str) -> Option<bool> {
+        None
     }
+    /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
+    fn plpgsql_analyzed(&self, _key: PlStatementKey, _search_path: String, _transform_null_equals: bool) {}
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
