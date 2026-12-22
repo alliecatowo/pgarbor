@@ -216,3 +216,22 @@ fn merge_ignores_truncate_statement_triggers() {
     assert!(log(&mut s).is_empty());
     assert_eq!(rows(&mut s, "SELECT a FROM t"), vec![vec![Datum::Int4(1)]]);
 }
+
+#[test]
+fn a_later_writer_of_the_table_replaces_the_after_statement_triggers() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE t(a int, b int, c int);
+        INSERT INTO t VALUES (1,1,0), (2,2,0);
+        CREATE TRIGGER ra AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION note();
+        CREATE TRIGGER sa AFTER UPDATE OF a ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+        CREATE TRIGGER sb AFTER UPDATE OF b ON t FOR EACH STATEMENT EXECUTE FUNCTION note()");
+    let row = "t AFTER ROW UPDATE";
+    // `sa`, queued by the CTE, must not stay ahead of the outer UPDATE's row.
+    execute(&mut s, "WITH w AS (UPDATE t SET a = a WHERE a = 1 RETURNING *)
+        UPDATE t SET b = b FROM (SELECT count(*) FROM w) x WHERE a = 2");
+    assert_eq!(log(&mut s), [row, row, "t AFTER STATEMENT UPDATE"]);
+    // It is cancelled even when the outer UPDATE's columns match no statement trigger.
+    execute(&mut s, "WITH w AS (UPDATE t SET a = a WHERE a = 1 RETURNING *)
+        UPDATE t SET c = 1 FROM (SELECT count(*) FROM w) x WHERE a = 2");
+    assert_eq!(log(&mut s), [row, row]);
+}
