@@ -108,9 +108,6 @@ const ROLE_WORDS: &[(&str, u32)] = &[
     ("SET", acl_mode::SET),
 ];
 
-/// Column names that PG resolves to system attributes (table-level privilege check only).
-const SYSTEM_COLUMNS: &[&str] = &["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"];
-
 /// Dispatch on `proc.name` (module docs).
 // CONTRACT
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
@@ -453,8 +450,8 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         if let Some(col) = rel.columns.iter().find(|c| c.name == name) {
             return Ok(if col.dropped { None } else { Some(col.attnum) });
         }
-        if SYSTEM_COLUMNS.contains(&name) {
-            return Ok(Some(-1));
+        if let Some(attnum) = rel.system_column(name) {
+            return Ok(Some(attnum));
         }
         return Err(errors::column_of_relation_does_not_exist(name, &rel.name));
     }
@@ -491,14 +488,15 @@ fn column_check(
     if attnum == 0 {
         return Ok(None);
     }
-    if attnum > 0 {
-        let Some(rel) = snap.relation(oid) else {
+    let rel = snap.relation(oid);
+    if attnum > 0 && rel.is_none() {
+        return Ok(None);
+    }
+    if let Some(rel) = rel {
+        let Some((_, col_acl)) = rel.column_acl(attnum) else {
             return Ok(None);
         };
-        let Some(col) = rel.columns.iter().find(|c| c.attnum == attnum && !c.dropped) else {
-            return Ok(None);
-        };
-        let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
+        let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col_acl)?;
         if mask_any(graph, user, rel.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }

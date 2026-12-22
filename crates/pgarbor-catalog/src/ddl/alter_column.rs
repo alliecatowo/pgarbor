@@ -1445,13 +1445,10 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
             None => None,
         };
-        let mut col_acls: Vec<Option<Acl>> = Vec::new();
+        let mut col_acls: Vec<(i16, Acl)> = Vec::new();
         if let Some(r) = snap.relation(rel) {
-            for c in &r.columns {
-                col_acls.push(match &c.acl {
-                    Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
-                    None => None,
-                });
+            for (attnum, a) in r.column_acls() {
+                col_acls.push((attnum, acl::aclnewowner(a, old_owner, new_owner)?));
             }
         }
         let mut seq_acls: Vec<(Oid, Option<Acl>)> = Vec::with_capacity(seq_oids.len());
@@ -1466,8 +1463,8 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation(rel, |r| {
             r.owner = new_owner;
             r.acl = rel_acl;
-            for (c, a) in r.columns.iter_mut().zip(col_acls) {
-                c.acl = a;
+            for (attnum, a) in col_acls {
+                r.set_column_acl(attnum, Some(a));
             }
             Ok(())
         })?;

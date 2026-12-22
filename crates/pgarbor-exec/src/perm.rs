@@ -107,17 +107,13 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
-            // No grant names a system column.
-            if attnum < 0 {
-                return Err(permission_denied_for(relation_word(r.kind), &r.name));
-            }
-            let col = r.columns.iter().find(|c| c.attnum == attnum).ok_or_else(|| {
+            let (_, col_acl) = r.column_acl(attnum).ok_or_else(|| {
                 PgError::new(
                     SqlState::UNDEFINED_COLUMN,
                     format!("column number {attnum} of relation \"{}\" does not exist", r.name),
                 )
             })?;
-            let col_acl = effective_acl(AclObject::Column, owner, col.acl.as_ref())?;
+            let col_acl = effective_acl(AclObject::Column, owner, col_acl)?;
             if privilege_mask(&graph, user, owner, &col_acl, col_mask, false)? == 0 {
                 // PG `ExecCheckOneRelPerms`: a column-level miss is still reported as the table-level 42501.
                 return Err(permission_denied_for(relation_word(r.kind), &r.name));
@@ -185,24 +181,21 @@ pub(crate) fn require_catalog_select(
     if privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0 {
         return Ok(());
     }
-    let readable = |c: &pgarbor_catalog::model::Column| -> Result<bool> {
-        let acl = effective_acl(AclObject::Column, r.owner, c.acl.as_ref())?;
-        Ok(c.acl.is_some() && privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
+    let readable = |attnum: i16| -> Result<bool> {
+        let Some((_, Some(granted))) = r.column_acl(attnum) else { return Ok(false) };
+        let acl = effective_acl(AclObject::Column, r.owner, Some(granted))?;
+        Ok(privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
     };
     let allowed = if columns.is_empty() {
         let mut any = false;
         for c in r.columns.iter().filter(|c| !c.dropped) {
-            any = any || readable(c)?;
+            any = any || readable(c.attnum)?;
         }
         any
     } else {
         let mut all = true;
         for attnum in columns {
-            all = all
-                && match r.columns.iter().find(|c| c.attnum == *attnum) {
-                    Some(c) => readable(c)?,
-                    None => false,
-                };
+            all = all && readable(*attnum)?;
         }
         all
     };

@@ -464,11 +464,9 @@ impl<'a> CatalogTxn<'a> {
             }
             if working.as_ref() != Some(&original) {
                 if slot.addr.is_column() {
-                    let attnum = slot.addr.sub_id;
-                    self.update_relation(slot.addr.oid, |r| {
-                        if let Some(c) = r.columns.iter_mut().find(|c| i32::from(c.attnum) == attnum) {
-                            c.acl = working;
-                        }
+                    let attnum = slot.addr.sub_id as i16;
+                    self.update_relation_acl(slot.addr.oid, |r| {
+                        r.set_column_acl(attnum, working);
                         Ok(())
                     })?;
                 } else {
@@ -558,8 +556,8 @@ impl<'a> CatalogTxn<'a> {
     fn column_acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
         let stored = self.data().relations.get(&addr.oid);
         let r = stored.or_else(|| snap.relation(addr.oid))?;
-        let c = r.columns.iter().find(|c| i32::from(c.attnum) == addr.sub_id && !c.dropped)?;
-        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: c.name.clone(), acl: c.acl.clone() })
+        let (name, acl) = r.column_acl(addr.sub_id as i16)?;
+        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: name.to_string(), acl: acl.cloned() })
     }
 
     fn acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {

@@ -2865,6 +2865,32 @@ pub const MAINTAIN_PRIVILEGE_MARKER: &str = "\0pgarbor maintain";
 pub const SET_PRIVILEGE_MARKER: &str = "\0pgarbor set";
 pub const ALTER_SYSTEM_PRIVILEGE_MARKER: &str = "\0pgarbor alter system";
 
+/// `ALL [PRIVILEGES] (columns)`, which sqlparser does not know, as the list of every column privilege. `sig`: the
+/// significant tokens before `ON`; `ALL` is the whole privilege list, after the verb or `GRANT OPTION FOR`.
+fn all_column_privileges(toks: &[TokenWithSpan], sig: &[usize]) -> Option<Vec<TokenWithSpan>> {
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let all = if word(1).as_deref() == Some("GRANT") && word(3).as_deref() == Some("FOR") { 4 } else { 1 };
+    if word(all).as_deref() != Some("ALL") {
+        return None;
+    }
+    let open = if word(all + 1).as_deref() == Some("PRIVILEGES") { all + 2 } else { all + 1 };
+    let (&at, &first, &last) = (sig.get(all)?, sig.get(open)?, sig.last()?);
+    if toks[first].token != Token::LParen || toks[last].token != Token::RParen {
+        return None;
+    }
+    let span = toks[at].span;
+    let mut out = toks[..at].to_vec();
+    for (n, privilege) in ["SELECT", "INSERT", "UPDATE", "REFERENCES"].into_iter().enumerate() {
+        if n > 0 {
+            out.push(TokenWithSpan::new(Token::Comma, span));
+        }
+        out.push(TokenWithSpan::new(Token::make_keyword(privilege), span));
+        out.extend_from_slice(&toks[first..=last]);
+    }
+    out.extend_from_slice(&toks[last + 1..]);
+    Some(out)
+}
+
 /// Rewrite the unquoted `MAINTAIN`, `SET` and `ALTER SYSTEM` privileges of a GRANT/REVOKE privilege list (a word at depth zero before
 /// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<marker>"`.
 /// Statements without a top-level `ON` (role membership grants) are unchanged, so a role named `maintain`
@@ -2888,6 +2914,9 @@ fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     let Some(on_at) = on_at else { return toks.to_vec() };
+    if let Some(expanded) = all_column_privileges(toks, sig.get(..on_at).unwrap_or_default()) {
+        return expanded;
+    }
     let mut out = toks.to_vec();
     let mut depth = 0usize;
     let mut found = Vec::new();

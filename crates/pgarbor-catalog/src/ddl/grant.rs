@@ -542,18 +542,9 @@ impl<'a> CatalogTxn<'a> {
         // A table-level REVOKE also revokes from every column, system columns included, and warns
         // about each one the grantor cannot revoke on (PG `expand_all_col_privileges`).
         if revoke && (bits & acl_mode::ALL_COLUMN) != 0 {
-            let system: &[(i16, &str)] = if rel.kind.has_system_columns() {
-                &[(-6, "tableoid"), (-5, "cmax"), (-4, "xmax"), (-3, "cmin"), (-2, "xmin"), (-1, "ctid")]
-            } else {
-                &[]
-            };
-            let system = system.iter().map(|&(attnum, name)| (attnum, name, None));
-            let user = rel
-                .columns
-                .iter()
-                .filter(|c| c.is_visible() && c.attnum > 0)
-                .map(|c| (c.attnum, c.name.as_str(), c.acl.as_ref()));
-            for (attnum, name, current) in system.chain(user) {
+            let system = crate::model::SYSTEM_COLUMNS.iter().map(|(attnum, _)| *attnum);
+            for attnum in system.chain(rel.columns.iter().map(|c| c.attnum)) {
+                let Some((name, current)) = rel.column_acl(attnum) else { continue };
                 let ch = self.column_acl_change(snap, &rel, name, current, bits & acl_mode::ALL_COLUMN, spec, true)?;
                 let acl = self.take_change(ch);
                 if current.is_some() {
@@ -564,9 +555,7 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation_acl(rel.oid, |r| {
             r.acl = table_acl;
             for (attnum, acl) in col_acls {
-                if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
-                    c.acl = acl;
-                }
+                r.set_column_acl(attnum, acl);
             }
             Ok(())
         })
@@ -587,29 +576,15 @@ impl<'a> CatalogTxn<'a> {
         attnums.dedup();
         let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::with_capacity(attnums.len());
         for attnum in attnums {
-            if attnum == 0 {
-                // PG `expand_col_privileges`: the binder never yields attnum 0.
-                return Err(PgError::internal("column number out of range"));
-            }
-            if attnum < 0 {
-                // System-column ACLs need per-attribute storage for pg_attribute system rows, which
-                // the v1 relation model does not carry.
-                return Err(PgError::unimplemented("CAT-21", "privileges on system columns"));
-            }
             // Dropped columns are invisible to name lookup, so an attnum naming one is unknown here.
-            let col = match rel.columns.iter().find(|c| c.attnum == attnum) {
-                Some(c) if c.is_visible() => c,
-                _ => return Err(missing_column(attnum, &rel.name)),
-            };
-            let change = self.column_acl_change(snap, &rel, &col.name, col.acl.as_ref(), bits, spec, revoke)?;
+            let Some((name, current)) = rel.column_acl(attnum) else { return Err(missing_column(attnum, &rel.name)) };
+            let change = self.column_acl_change(snap, &rel, name, current, bits, spec, revoke)?;
             let acl = self.take_change(change);
             col_acls.push((attnum, acl));
         }
         self.update_relation_acl(rel.oid, |r| {
             for (attnum, acl) in col_acls {
-                if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
-                    c.acl = acl;
-                }
+                r.set_column_acl(attnum, acl);
             }
             Ok(())
         })

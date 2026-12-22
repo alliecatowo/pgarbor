@@ -273,7 +273,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                 let array_type = pgarbor_types::registry::lookup_type(r.rowtype).map(|t| t.array).unwrap_or(0);
                 let kind = if r.kind == b'v' { RelKind::View } else { RelKind::Table };
                 Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, system_acls: Vec::new(),
                     oid: r.oid,
                     name: r.name.to_string(),
                     namespace: r.namespace,

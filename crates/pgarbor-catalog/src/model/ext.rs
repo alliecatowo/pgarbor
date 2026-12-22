@@ -13,6 +13,7 @@
 //!
 //! Plain data. New fields must be `#[serde(default)]`.
 use super::common::{Acl, ObjectAddress};
+use super::relation::Relation;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
 
@@ -350,6 +351,19 @@ pub struct BuiltinRelationAcl {
     pub acl: Option<Acl>,
     /// The columns that have an ACL, by attribute number.
     pub columns: Vec<(i16, Acl)>,
+}
+
+impl BuiltinRelationAcl {
+    /// Replace the ACLs that `relation` has from initdb.
+    pub fn apply_to(&self, relation: &mut Relation) {
+        relation.acl = self.acl.clone();
+        for column in &mut relation.columns {
+            column.acl = None;
+        }
+        for (attnum, acl) in &self.columns {
+            relation.set_column_acl(*attnum, Some(acl.clone()));
+        }
+    }
 }
 
 /// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite

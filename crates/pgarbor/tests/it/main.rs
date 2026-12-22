@@ -148,3 +148,4 @@ mod cursor_execution;
 mod barrier_view_writes;
 mod schema_create_rights;
 mod object_rights;
+mod system_column_rights;
