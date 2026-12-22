@@ -46,3 +46,22 @@ fn empty_array_fallback_becomes_a_sql_array() {
         json!([["{}"]])
     );
 }
+
+#[test]
+fn constructor_edge_forms_bind_and_survive_reopening() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE VIEW v AS SELECT json_array('[' || '1]' FORMAT JSON)::text AS f, \
+         json_array(1 RETURNING bytea)::text AS b, \
+         json_array(SELECT a FROM (VALUES (ARRAY[1]), (ARRAY[2,3])) AS s(a))::text AS q",
+    ));
+    json_ok(c.sql(
+        "main",
+        "CREATE VIEW w AS SELECT * FROM json_table('[1]', '$[*]' COLUMNS (a int PATH '$')) AS json_table(x)",
+    ));
+    assert_eq!(c.rows("main", "SELECT * FROM v"), json!([["[[1]]", "\\x5b315d", "[[1], \n [2,3]]"]]));
+    assert_eq!(c.rows("main", "SELECT x FROM w"), json!([[1]]));
+    sqlstate(c.sql("main", "SELECT * FROM json_table('[]', '$' COLUMNS (x int PATH '$',)) j"), "42601");
+}

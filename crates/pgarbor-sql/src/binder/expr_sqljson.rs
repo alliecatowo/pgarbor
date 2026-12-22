@@ -307,8 +307,25 @@ fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExp
             e
         }
     })?;
-    let returning = match number(&call.spec, "returning") {
-        Some(i) => call.returning(b, Some(i))?,
+    let explicit = match number(&call.spec, "returning") {
+        Some(i) => Some(call.returning(b, Some(i))?),
+        None => None,
+    };
+    // An array or composite column is aggregated without building an array of the rows.
+    let nested = match &array.expr.kind {
+        ExprKind::SubLink(link) => link.subquery.output.first().is_some_and(|c| {
+            c.ty == TypeId::RECORD
+                || pgarbor_types::registry::element_type_of(b.env, c.ty.oid).is_some()
+                || pgarbor_types::registry::type_category(b.env, c.ty.oid) == b'C'
+        }),
+        _ => false,
+    };
+    if nested {
+        let agg = bind_arg(b, call.expr(number(&call.spec, "agg"))?, ec)?;
+        return cast_ctor_result(b, agg.expr, explicit.unwrap_or(TypeId::of(oids::JSON)));
+    }
+    let returning = match explicit {
+        Some(ty) => ty,
         None if registry_is_jsonb_array(b.env, array.ty().oid) => TypeId::of(oids::JSONB),
         None => TypeId::of(oids::JSON),
     };
@@ -329,8 +346,18 @@ fn registry_is_jsonb_array(env: &dyn TypeEnv, oid: u32) -> bool {
 pub(super) fn finish_ctor(b: &mut Binder, ctor: JsonCtorExpr, returning: TypeId) -> Result<BoundExpr> {
     let natural = TypeId::of(if returning.oid == oids::JSONB { oids::JSONB } else { oids::JSON });
     let node = BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), natural);
-    if returning == natural {
+    cast_ctor_result(b, node, returning)
+}
+
+/// Convert a constructor's `json` (or `jsonb`) result to its `RETURNING` type.
+fn cast_ctor_result(b: &mut Binder, node: BoundExpr, returning: TypeId) -> Result<BoundExpr> {
+    if returning == node.ty {
         return Ok(node);
+    }
+    if returning.oid == oids::BYTEA {
+        // `absent_on_null` tells deparse that the encoding is the constructor's own `RETURNING`.
+        let ctor = JsonCtorExpr { kind: JsonCtorKind::Encode, args: vec![node], absent_on_null: true, unique_keys: false };
+        return Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), returning));
     }
     let arg = BoundArg::new(node, None);
     coerce::coerce_strict(b, &arg, returning, CastContext::Explicit, CoercionForm::Explicit)
