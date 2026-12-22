@@ -36,6 +36,7 @@ mod sql_geometry_subscript_update;
 mod sql_matview_contract;
 mod sql_stored_names;
 mod sql_planner_targetlist;
+mod sql_create_table_as_execute;
 mod sql_read_only_temp;
 mod sql_returning_old_new;
 mod sql_role_revert;
