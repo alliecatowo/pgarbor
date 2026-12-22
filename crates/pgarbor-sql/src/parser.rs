@@ -5574,33 +5574,99 @@ fn reject_where_current_of(toks: &[TokenWithSpan]) -> Result<()> {
     Ok(())
 }
 
+/// Prefix of the `FROM` identifier a CTE carries for its `SEARCH` / `CYCLE` clauses (see
+/// [`mark_cte_search_cycle`]; decoded by `binder::cte_search`).
+pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
+
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
-/// [TO v DEFAULT d] [USING path]` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, and
-/// the rewrite into the recursive query is not implemented, so they are 0A000 at the keyword instead of a
-/// syntax error. Both only match directly after the `)` that closes the CTE body.
-fn reject_cte_search_cycle(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+/// [TO v DEFAULT d] USING path` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, so
+/// the clauses become its `AS (...) FROM name` item, the name holding their parts: separated by `\x1f`, a
+/// `search` record is (`S`, position, `B`|`D`, column, columns..) and a `cycle` record is (`C`, position,
+/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Anything else is left for
+/// the parser to reject.
+fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is = |k: usize, w: &str| word(k).as_deref() == Some(w);
+    let name = |k: usize| tok(k).and_then(ident_text);
+    let pos = |k: usize| sig.get(k).and_then(|&i| src.char_pos(toks[i].span.start)).unwrap_or(0);
+    // `a, b, c SET`: the names and the index of `SET`.
+    let names_then_set = |mut k: usize| -> Option<(Vec<String>, usize)> {
+        let mut names = Vec::new();
+        loop {
+            names.push(name(k)?);
+            if matches!(tok(k + 1), Some(Token::Comma)) {
+                k += 2;
+            } else {
+                return is(k + 1, "SET").then_some((names, k + 1));
+            }
+        }
+    };
+    let text = |from: usize, to: usize| -> String { sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect() };
+    let search = |k: usize| -> Option<(String, usize)> {
+        let order = match word(k + 1).as_deref() {
+            Some("BREADTH") => "B",
+            Some("DEPTH") => "D",
+            _ => return None,
+        };
+        if !is(k, "SEARCH") || !is(k + 2, "FIRST") || !is(k + 3, "BY") {
+            return None;
+        }
+        let (cols, set) = names_then_set(k + 4)?;
+        let record = format!("S\x1f{}\x1f{order}\x1f{}\x1f{}", pos(k), name(set + 1)?, cols.join("\x1f"));
+        Some((record, set + 2))
+    };
+    let cycle = |k: usize| -> Option<(String, usize)> {
+        if !is(k, "CYCLE") {
+            return None;
+        }
+        let (cols, set) = names_then_set(k + 1)?;
+        let mark = name(set + 1)?;
+        let mut at = set + 2;
+        let (mut to, mut default) = ("TRUE".to_string(), "FALSE".to_string());
+        if is(at, "TO") {
+            let split = (at + 1..sig.len()).find(|&j| is(j, "DEFAULT"))?;
+            let using = (split + 1..sig.len()).find(|&j| is(j, "USING"))?;
+            to = text(at + 1, split);
+            default = text(split + 1, using);
+            at = using;
+        }
+        if !is(at, "USING") {
+            return None;
+        }
+        let record = format!("C\x1f{}\x1f{mark}\x1f{}\x1f{to}\x1f{default}\x1f{}", pos(k), name(at + 1)?, cols.join("\x1f"));
+        Some((record, at + 2))
+    };
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut copied = 0usize;
     for k in 1..sig.len() {
-        if !matches!(toks[sig[k - 1]].token, Token::RParen) {
+        if sig[k] < copied || !matches!(tok(k - 1), Some(Token::RParen)) {
             continue;
         }
-        let what = match word(k).as_deref() {
-            Some("SEARCH") if matches!(word(k + 1).as_deref(), Some("BREADTH" | "DEPTH")) && word(k + 2).as_deref() == Some("FIRST") => {
-                "SEARCH clause of WITH"
-            }
-            Some("CYCLE") if (k + 1..sig.len()).take_while(|&j| matches!(toks[sig[j]].token, Token::Word(_) | Token::Comma)).any(|j| word(j).as_deref() == Some("SET")) => {
-                "CYCLE clause of WITH"
-            }
-            _ => continue,
-        };
-        let err = PgError::unimplemented("SQL-01", what);
-        return Err(match src.char_pos(toks[sig[k]].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
+        let mut records = Vec::new();
+        let mut end = k;
+        if let Some((record, next)) = search(end) {
+            records.push(record);
+            end = next;
+        }
+        if let Some((record, next)) = cycle(end) {
+            records.push(record);
+            end = next;
+        }
+        if records.is_empty() {
+            continue;
+        }
+        let span = toks[sig[k]].span;
+        let marker = format!("{CTE_SEARCH_CYCLE_MARKER}\x1e{}", records.join("\x1e"));
+        out.extend_from_slice(&toks[copied..sig[k]]);
+        out.push(TokenWithSpan::new(Token::make_keyword("FROM"), span));
+        out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        out.push(TokenWithSpan::new(Token::make_word(&marker, Some('"')), span));
+        copied = sig[end - 1] + 1;
     }
-    Ok(())
+    out.extend_from_slice(&toks[copied..]);
+    out
 }
 
 /// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `ALTER CONSTRAINT`
@@ -6246,7 +6312,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_expression_alters(&toks);
     reject_where_current_of(&toks)?;
     reject_using_alias(&toks, src)?;
-    reject_cte_search_cycle(&toks, src)?;
+    let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
     let toks = mark_set_access_method(toks);
     reject_array_constructor_subscript(&toks, src)?;
@@ -7001,12 +7067,14 @@ mod tests {
 
 
     #[test]
-    fn cte_search_and_cycle_clauses_are_leased_unimplemented() {
-        for sql in [
-            "WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id FROM s) SEARCH BREADTH FIRST BY id SET o SELECT * FROM s",
-            "WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id FROM s) CYCLE id SET is_c USING p SELECT * FROM s",
+    fn cte_search_and_cycle_clauses_parse() {
+        for tail in [
+            "SEARCH BREADTH FIRST BY id SET o",
+            "CYCLE id SET c USING p",
+            "SEARCH DEPTH FIRST BY id, x SET o CYCLE id SET c TO 'Y' DEFAULT 'N' USING p",
         ] {
-            assert!(matches!(parse(sql), Err(ref e) if e.is_unimplemented()), "{sql}");
+            let sql = format!("WITH RECURSIVE s(id, x) AS (SELECT 1, 2 UNION ALL SELECT id, x FROM s) {tail} SELECT * FROM s");
+            assert!(parse(&sql).is_ok(), "{sql}");
         }
     }
 
