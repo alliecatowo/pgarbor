@@ -235,6 +235,7 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, .. } => {
                 self.prevent_in_transaction_block("VACUUM")?
             }
+            BoundStatement::Noop { tag, .. } if tag == "VACUUM" => self.prevent_in_transaction_block("VACUUM")?,
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }

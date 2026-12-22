@@ -47,18 +47,11 @@ pub(crate) fn read(
         )
         .with_hint("Query the table directly."));
     }
-    // A role of the same name created separately is a different role.
-    let theirs = crate::bootstrap::read_catalog(db, branch)?.1.role_by_name(request.role_name).map(|r| r.oid);
-    if theirs != Some(request.role) {
-        return Err(PgError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            format!("role \"{}\" does not exist on branch \"{branch}\"", request.role_name),
-        ));
-    }
+    // The attachment validates the expected role OID against the catalog used to connect.
     let mut startup_gucs = settings;
     startup_gucs.push(("default_transaction_read_only".to_string(), "on".to_string()));
     let opts = SessionOptions { user: request.role_name.to_string(), startup_gucs, ..SessionOptions::default() };
-    let mut reader = crate::bootstrap::connect_internal(db, branch, opts)?;
+    let mut reader = crate::bootstrap::connect_internal(db, branch, opts, request.role)?;
     reader.handle.shared().interrupts.set_parent(caller);
     rows(&mut reader, &|| caller.interrupts.check(), request)
 }

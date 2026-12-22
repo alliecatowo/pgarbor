@@ -115,19 +115,11 @@ fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
         .zip(p.arg_modes)
         .filter(|(_, m)| matches!(m, b'o' | b'b' | b't'))
         .map(|(t, _)| *t);
-    declared_out.map(|a| a.type_oid).eq(builtin_out) && poly.result_fits(env, f.ret, p.ret)
+    declared_out.map(|a| a.type_oid).eq(builtin_out)
+        && ((inputs.as_slice() == p.arg_types && f.ret == p.ret) || poly.result_fits(env, f.ret, p.ret))
 }
 
-/// Run the internal function `f`. Strictness of the declaration is applied by the caller; the
-/// builtin's own strictness applies too.
-pub(crate) fn call(
-    cx: &mut ExecContext,
-    f: &Function,
-    args: &[Datum],
-    arg_types: &[TypeId],
-    result_type: TypeId,
-    want_set: bool,
-) -> Result<CallOutput> {
+fn resolve(cx: &ExecContext, f: &Function) -> Result<func::FuncHandle> {
     let unsupported = || {
         PgError::unimplemented(
             "EXE-06",
@@ -142,7 +134,33 @@ pub(crate) fn call(
     if session_fns::handles(proc) || matches!(handle.imp, FuncImpl::Aggregate | FuncImpl::Window) {
         return Err(unsupported());
     }
-    if proc.retset {
+    Ok(handle)
+}
+
+/// Open a lazy SRF iterator, after applying the alias's call privilege and function context.
+pub(crate) fn open_set(
+    cx: &ExecContext,
+    f: &Function,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+) -> Result<crate::eval_srf::SrfIter> {
+    let handle = resolve(cx, f)?;
+    with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx))
+}
+
+/// Run the internal function `f`. Strictness of the declaration is applied by the caller; the
+/// builtin's own strictness applies too.
+pub(crate) fn call(
+    cx: &mut ExecContext,
+    f: &Function,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    want_set: bool,
+) -> Result<CallOutput> {
+    let handle = resolve(cx, f)?;
+    if handle.proc.retset {
         let rows = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx)?.collect())?;
         return Ok(CallOutput::Set(rows));
     }

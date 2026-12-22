@@ -55,7 +55,7 @@ pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Optio
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not set control socket timeout: {error}")))?;
 
-        let request = serde_json::json!({"op": "listen", "branch": branch, "branch_id": branch_id.map(|id| id.to_hyphenated())});
+        let request = listener_request(branch, branch_id);
         writeln!(stream, "{request}")
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
 
@@ -73,6 +73,15 @@ pub fn request_listener(info: &ServeInfo, branch: Option<&str>, branch_id: Optio
         let _ = (info, branch, branch_id);
         Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
     }
+}
+
+#[cfg(unix)]
+fn listener_request(branch: Option<&str>, branch_id: Option<BranchId>) -> serde_json::Value {
+    let mut request = serde_json::json!({"op": "listen", "branch": branch});
+    if let Some(id) = branch_id {
+        request["branch_id"] = serde_json::json!(id.to_hyphenated());
+    }
+    request
 }
 
 /// Have the serving process run a branch command.
@@ -161,6 +170,15 @@ fn parse_listener_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn older_server_name_request_has_no_unknown_fields() {
+        let request = listener_request(Some("feature"), None);
+        assert_eq!(request, serde_json::json!({"op":"listen", "branch":"feature"}));
+        let id = BranchId::parse("00000000-0000-0000-0000-000000000001").expect("id");
+        assert_eq!(listener_request(None, Some(id))["branch_id"], id.to_hyphenated());
+    }
 
     #[test]
     fn parses_success_response() {

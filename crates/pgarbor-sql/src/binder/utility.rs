@@ -928,16 +928,14 @@ pub fn bind_maintenance_options(
                 // PG ExecVacuum: ONLY has nothing to process for a partitioned table.
                 let msg = format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name);
                 b.notice(PgError::new(SqlState::WARNING, msg).with_severity(Severity::Warning));
-            }
-            if verbose {
-                // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
-                let schema = b.env.snapshot().namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
-                let line = if vacuum {
-                    format!("vacuuming \"{}.{}.{}\"", b.ctx.session.database, schema, rel.name)
-                } else {
-                    format!("analyzing \"{schema}.{}\"", rel.name)
-                };
-                b.notice(PgError::notice(line).with_severity(Severity::Info));
+                if !analyze {
+                    continue;
+                }
+                if verbose {
+                    maintenance_notice(b, &rel, false);
+                }
+            } else if verbose {
+                maintenance_notice(b, &rel, vacuum);
             }
             targets.push(rel.oid);
         } else {
@@ -949,8 +947,40 @@ pub fn bind_maintenance_options(
     if skip_locked {
         return Err(PgError::unimplemented("SQL-41", "SKIP_LOCKED"));
     }
+    // An empty explicit target list means no work; an omitted list means all eligible relations.
+    if only_database_stats || (!tables.is_empty() && targets.is_empty()) {
+        let tag = if vacuum { "VACUUM" } else { "ANALYZE" };
+        return Ok(BoundStatement::Noop { tag: tag.to_string(), notices: Vec::new() });
+    }
+    if tables.is_empty() && verbose {
+        use pgarbor_catalog::acl::{effective_acl, privilege_mask, AclObject, RoleGraph};
+        use pgarbor_catalog::model::acl_mode;
+        let snap = b.env.snapshot();
+        let user = b.env.current_user();
+        let graph = RoleGraph::build(snap, b.env.database())?;
+        let mut eligible: Vec<_> = snap.user_relations()
+            .filter(|r| is_table_like(r.kind) && (!vacuum || r.kind != RelKind::PartitionedTable))
+            .collect();
+        eligible.sort_unstable_by_key(|r| r.oid);
+        for rel in eligible {
+            let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
+            if graph.is_superuser(user) || privilege_mask(&graph, user, rel.owner, &acl, acl_mode::MAINTAIN, false)? != 0 {
+                maintenance_notice(b, rel, vacuum);
+            }
+        }
+    }
     let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
     Ok(BoundStatement::Maintenance { kind, targets })
+}
+
+fn maintenance_notice(b: &mut Binder, rel: &Relation, vacuum: bool) {
+    let schema = b.env.snapshot().namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
+    let line = if vacuum {
+        format!("vacuuming \"{}.{}.{}\"", b.ctx.session.database, schema, rel.name)
+    } else {
+        format!("analyzing \"{schema}.{}\"", rel.name)
+    };
+    b.notice(PgError::notice(line).with_severity(Severity::Info));
 }
 
 /// `PARALLEL n` (PG `ExecVacuum`): a value is required, read as an integer (`defGetInt32`) and must lie in

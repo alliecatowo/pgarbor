@@ -262,6 +262,9 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::Vacuum, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "VACUUM cannot be executed from a function"))
         }
+        S::Noop { tag, .. } if tag == "VACUUM" => {
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "VACUUM cannot be executed from a function"))
+        }
         S::CreateIndex(spec) if spec.concurrently => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE INDEX CONCURRENTLY cannot be executed from a function"))
         }

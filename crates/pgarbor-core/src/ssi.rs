@@ -512,19 +512,26 @@ impl Inner {
         self.cleanup();
     }
 
-    /// Drop committed transactions that every remaining active transaction can see.
+    /// Drop committed writers visible to every remaining active transaction, and completed readers
+    /// that can no longer conflict with a transaction capable of writing. A read-only transaction
+    /// cannot serve as T2 or T3 in a dangerous structure and does not pin other readers.
     fn cleanup(&mut self) {
-        let min_active = self
-            .xacts
-            .values()
-            .filter(|x| x.status != Status::Committed)
-            .map(|x| x.snap_seq)
-            .min()
-            .unwrap_or(NEVER);
-        while let Some(&front) = self.finished.front() {
-            if let Some(x) = self.xacts.get(&front) {
-                if x.read_concurrently_with(min_active) {
-                    break;
+        let mut horizons: HashMap<Scope, (u64, u64)> = HashMap::new();
+        for x in self.xacts.values().filter(|x| x.status != Status::Committed) {
+            let (all, writers) = horizons.entry(x.scope).or_insert((NEVER, NEVER));
+            *all = (*all).min(x.snap_seq);
+            if !x.read_only {
+                *writers = (*writers).min(x.snap_seq);
+            }
+        }
+        let finished = std::mem::take(&mut self.finished);
+        for id in finished {
+            if let Some(x) = self.xacts.get(&id) {
+                let (all, writers) = horizons.get(&x.scope).copied().unwrap_or((NEVER, NEVER));
+                let horizon = if x.writes.is_empty() { writers } else { all };
+                if x.read_concurrently_with(horizon) {
+                    self.finished.push_back(id);
+                    continue;
                 }
                 let summary = (x.order, x.commit_lo);
                 for reader in x.ins.clone() {
@@ -533,10 +540,10 @@ impl Inner {
                     }
                 }
             }
-            self.finished.pop_front();
-            self.remove_xact(front);
+            self.remove_xact(id);
         }
     }
+
 }
 
 // CONTRACT
@@ -684,6 +691,32 @@ mod tests {
             && e.message == MESSAGE
             && e.hint.as_deref() == Some("The transaction might succeed if retried.")
             && e.detail.as_deref().is_some_and(|d| d.starts_with("Reason code: Canceled on "))
+    }
+
+    #[test]
+    fn idle_reader_does_not_retain_completed_readers() {
+        let mut i = Inner::default();
+        reg(&mut i, 1, 1, true);
+        rd(&mut i, 1, b"x", b"x").unwrap();
+        for id in 2..100 {
+            reg(&mut i, id, 1, true);
+            rd(&mut i, id, b"x", b"x").unwrap();
+            i.pre_commit(t(id), 1).unwrap();
+            i.finish(t(id), true, 1);
+            assert_eq!(i.xacts.len(), 1);
+            assert!(i.finished.is_empty());
+        }
+        // A capable writer can conflict with a completed reader, so retain it until the writer finishes.
+        reg(&mut i, 100, 1, false);
+        reg(&mut i, 101, 1, true);
+        rd(&mut i, 101, b"x", b"x").unwrap();
+        i.pre_commit(t(101), 1).unwrap();
+        i.finish(t(101), true, 1);
+        assert!(i.xacts.contains_key(&t(101)));
+        i.write(t(100), b"x").unwrap();
+        assert!(i.xacts[&t(101)].outs.contains(&t(100)));
+        i.finish(t(100), false, 1);
+        assert_eq!(i.xacts.len(), 1);
     }
 
     #[test]

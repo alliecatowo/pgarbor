@@ -64,22 +64,30 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &str) -> Result<bool> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, false)
+    attach(db, branch, opts, None)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
-pub(crate) fn connect_internal(db: &Database, branch: &str, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, true)
+pub(crate) fn connect_internal(db: &Database, branch: &str, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
+    attach(db, branch, opts, Some(expected_role))
 }
 
-fn attach(db: &Database, branch: &str, opts: SessionOptions, internal: bool) -> Result<Session> {
+fn attach(db: &Database, branch: &str, opts: SessionOptions, expected_role: Option<Oid>) -> Result<Session> {
+    let internal = expected_role.is_some();
     let engine = &db.inner.engine;
     // 1 and 2: branch resolution and catalog snapshot (bootstrapping a writable, fresh branch).
     let (branch_id, snapshot) = read_catalog(db, branch)?;
 
     // 3: role.
-    let role: CatRole = match snapshot.role_by_name(&opts.user) {
+    let resolved = snapshot.role_by_name(&opts.user);
+    if expected_role.is_some_and(|expected| resolved.is_none_or(|r| r.oid != expected)) {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("role \"{}\" does not exist on branch \"{branch}\"", opts.user),
+        ));
+    }
+    let role: CatRole = match resolved {
         Some(r) => r.clone(),
         None => {
             return Err(fatal_err(
@@ -359,6 +367,26 @@ mod tests {
     fn in_memory_database_is_already_bootstrapped() {
         let db = Database::in_memory().expect("in-memory database");
         assert!(!bootstrap_branch(&db, "main").expect("bootstrap"));
+    }
+
+    #[test]
+    fn internal_attachment_checks_role_oid_in_its_catalog_snapshot() {
+        let db = Database::in_memory().expect("database");
+        let mut admin = connect_session(&db, "main", SessionOptions::default()).expect("admin");
+        admin.simple_query("CREATE ROLE reader").expect("create role");
+        let (_, old) = read_catalog(&db, "main").expect("catalog");
+        let expected = old.role_by_name("reader").expect("role").oid;
+        admin.simple_query("DROP ROLE reader; CREATE ROLE reader").expect("replace role");
+        let options = SessionOptions { user: "reader".into(), ..SessionOptions::default() };
+        let error = match connect_internal(&db, "main", options.clone(), expected) {
+            Ok(_) => panic!("must refuse replacement role"),
+            Err(error) => error,
+        };
+        assert_eq!(error.sqlstate.code(), "42501");
+        let (_, current) = read_catalog(&db, "main").expect("catalog");
+        let current = current.role_by_name("reader").expect("role").oid;
+        assert_ne!(current, expected);
+        assert!(connect_internal(&db, "main", options, current).is_ok());
     }
 
     #[test]
