@@ -217,6 +217,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::DatabaseConfig { name, guc, value } => {
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
+                cx.se.guc.define_placeholder(guc)?;
             }
             run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
         }

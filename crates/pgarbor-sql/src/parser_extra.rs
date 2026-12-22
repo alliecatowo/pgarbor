@@ -2468,6 +2468,22 @@ mod tests {
     }
 
     #[test]
+    fn alter_database_forms_parse_to_their_actions() {
+        let db = |action| ExtraStatement::AlterDatabase { name: "d".into(), action };
+        assert_eq!(
+            ok("ALTER DATABASE d"),
+            db(AlterDatabaseAction::Options { allow_connections: None, connection_limit: None, is_template: None })
+        );
+        assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::ResetAll));
+        assert_eq!(
+            ok("ALTER DATABASE d SET TABLESPACE pg_default"),
+            db(AlterDatabaseAction::SetTablespace("pg_default".into()))
+        );
+        assert!(run("ALTER DATABASE d SET TABLESPACE").is_err());
+        assert!(run("ALTER DATABASE d SET enable_indexscan").is_err());
+    }
+
+    #[test]
     fn alter_table_cluster_forms() {
         assert_eq!(
             ok("ALTER TABLE IF EXISTS ONLY s.t CLUSTER ON t_idx"),
