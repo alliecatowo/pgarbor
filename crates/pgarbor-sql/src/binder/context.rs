@@ -208,6 +208,9 @@ pub struct Binder<'a> {
     pub scopes: Vec<QueryScope>,
     /// (Scope index, namespace index) pairs hidden solely by a non-LATERAL derived table.
     pub(super) lateral_hint_items: Vec<(usize, usize)>,
+    /// `(scope level, namespace index)` of the left side of a RIGHT or FULL join while its LATERAL
+    /// right side is bound.
+    pub(super) lateral_join_blocked: Vec<(usize, usize)>,
     /// WITH-clause name frames, outermost first (lookup goes innermost -> outermost).
     pub cte_frames: Vec<CteFrame>,
     /// Stack PG would have used at this point of the `bind_expr` / `bind_query` recursion, in bytes
@@ -295,6 +298,7 @@ impl<'a> Binder<'a> {
             params: ParamTable::new(&ctx.declared_params),
             scopes: Vec::new(),
             lateral_hint_items: Vec::new(),
+            lateral_join_blocked: Vec::new(),
             cte_frames: Vec::new(),
             depth: 0,
             agg_depth: 0,
@@ -392,6 +396,7 @@ impl<'a> Binder<'a> {
         let _variables = super::plhook::suspend();
         let scopes = std::mem::take(&mut self.scopes);
         let lateral_hint_items = std::mem::take(&mut self.lateral_hint_items);
+        let lateral_join_blocked = std::mem::take(&mut self.lateral_join_blocked);
         let cte_frames = std::mem::take(&mut self.cte_frames);
         let agg_depth = std::mem::take(&mut self.agg_depth);
         // These name scopes and positions of the statement.
@@ -400,6 +405,7 @@ impl<'a> Binder<'a> {
         let result = f(self);
         self.scopes = scopes;
         self.lateral_hint_items = lateral_hint_items;
+        self.lateral_join_blocked = lateral_join_blocked;
         self.cte_frames = cte_frames;
         self.agg_depth = agg_depth;
         self.outer_agg_pos = outer_agg_pos;

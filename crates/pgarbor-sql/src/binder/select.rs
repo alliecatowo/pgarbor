@@ -367,6 +367,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let child = QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: qctx.keep_unknown_outputs };
             let setop_bq = setop::bind_set_operation(b, op, set_quantifier, &**left, &**right, &child)?;
             let BoundQuery { body, output, .. } = setop_bq;
+            order::check_setop_order_qualifiers(b, order_items)?;
             let order_by = order::bind_order_by_output(b, order_items, &output)?;
             order::check_setop_sort_collations(b, &body, &order_by)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;

@@ -688,6 +688,20 @@ fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()>
 
 /// Last identifier of a (possibly qualified) operator name.
 /// Index of the set-operation output column an ORDER BY name refers to (module docs).
+/// The result of a set operation is no range entry, so `ORDER BY t.col` finds no `t` unless an
+/// enclosing query has one, and then the key is an expression.
+pub fn check_setop_order_qualifiers(b: &mut Binder, order_by: &[OrderByExpr]) -> Result<()> {
+    for item in order_by {
+        let Expr::CompoundIdentifier(parts) = strip_nested(&item.expr) else { continue };
+        let [table, _] = parts.as_slice() else { continue };
+        let name = b.ident(table);
+        let outer = b.scopes.iter().any(|s| s.namespace.iter().any(|n| n.alias.as_deref() == Some(name.as_str())));
+        let pos = b.pos(&item.expr);
+        return Err(if outer { diag::setop_order_by_expression(pos) } else { diag::missing_from_entry(&name, pos) });
+    }
+    Ok(())
+}
+
 fn output_index_for_name(b: &mut Binder, inner: &Expr, output: &[OutputColumn], pos: Option<u32>) -> Result<usize> {
     let (name, qualified) = match inner {
         Expr::Identifier(id) => (b.ident(id), false),
