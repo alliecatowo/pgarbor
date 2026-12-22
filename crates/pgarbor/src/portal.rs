@@ -764,6 +764,11 @@ impl PortalStore {
         rows
     }
 
+    /// Whether the open transaction declared a cursor WITH HOLD.
+    pub(crate) fn has_new_holdable_cursor(&self) -> bool {
+        self.cursors.values().any(|c| c.hold && c.depth.is_some())
+    }
+
     pub(crate) fn end_cursors(&mut self, committed: bool) {
         self.map.clear();
         self.cursor_savepoints.clear();

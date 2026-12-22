@@ -620,6 +620,12 @@ impl SsiTracker {
         }
     }
 
+    /// The transactions a READ ONLY DEFERRABLE one waits for before it takes its snapshot as safe (PG
+    /// `GetSafeSnapshotBlockingPids`); empty when `waiter` does not wait.
+    pub fn safe_snapshot_blockers(&self, waiter: TxnId) -> Vec<TxnId> {
+        self.lock().waiters.get(&waiter).map_or_else(Vec::new, |w| w.pending.iter().copied().collect())
+    }
+
     /// Record a SIREAD range for a SERIALIZABLE txn.
     pub fn on_read(&self, txn: &Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<()> {
         let system = matches!(upper, Bound::Included(k) | Bound::Excluded(k) if k <= FIRST_NORMAL_OID.to_be_bytes().as_slice());

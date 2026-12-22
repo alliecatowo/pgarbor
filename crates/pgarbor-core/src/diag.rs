@@ -256,6 +256,15 @@ pub fn blocking_pids(engine: &Engine, pid: SessionId) -> Result<Vec<i32>> {
     Ok(engine.locks().blocking_sessions(pid)?.into_iter().map(|s| s.0).collect())
 }
 
+/// `pg_safe_snapshot_blocking_pids(pid)`: the sessions whose transactions keep `pid` from taking a safe
+/// snapshot.
+pub fn safe_snapshot_blocking_pids(engine: &Engine, pid: SessionId) -> Vec<i32> {
+    let Some(waiter) = engine.sessions().get(pid).and_then(|s| s.activity().txn) else { return Vec::new() };
+    let blockers = engine.ssi().safe_snapshot_blockers(waiter);
+    let blocks = |s: &SessionShared| s.activity().txn.is_some_and(|t| blockers.contains(&t));
+    engine.sessions().all().into_iter().filter(|s| blocks(s)).map(|s| s.id.0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

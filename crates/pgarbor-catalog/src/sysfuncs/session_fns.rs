@@ -12,6 +12,8 @@
 //! | `current_query()` | `session.current_query()` or NULL |
 //! | `pg_backend_pid()` | `session.backend_pid()` (`Int4`) |
 //! | `pg_blocking_pids(int4)` | `int4[]` from `session.blocking_pids(pid)` |
+//! | `pg_safe_snapshot_blocking_pids(int4)` | `int4[]` from `session.safe_snapshot_blocking_pids(pid)` |
+//! | `pg_isolation_test_session_is_blocked(int4, int4[])` | whether one of the listed sessions, or the wait for a safe snapshot, blocks the first |
 //! | `pg_is_in_recovery()` | false |
 //! | `pg_jit_available()` | false |
 //! | `pg_postmaster_start_time()`, `pg_conf_load_time()` | `TimestampTz` from the session |
@@ -52,6 +54,8 @@ pub const NAMES: &[&str] = &[
     "inet_server_addr",
     "inet_server_port",
     "pg_blocking_pids",
+    "pg_safe_snapshot_blocking_pids",
+    "pg_isolation_test_session_is_blocked",
     "pg_is_in_recovery",
     "pg_last_wal_receive_lsn",
     "pg_last_wal_replay_lsn",
@@ -179,6 +183,24 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             None => Ok(Datum::Null),
             Some(pid) => Ok(int4_array(ctx.session.blocking_pids(pid)?)),
         },
+        "pg_safe_snapshot_blocking_pids" => match arg_int4(args, 0)? {
+            None => Ok(Datum::Null),
+            Some(pid) => Ok(int4_array(ctx.session.safe_snapshot_blocking_pids(pid))),
+        },
+        "pg_isolation_test_session_is_blocked" => {
+            let (Some(pid), Some(Datum::Array(interesting))) = (arg_int4(args, 0)?, args.get(1)) else {
+                return Ok(Datum::Null);
+            };
+            if !ctx.session.activity()?.iter().any(|row| row.pid == pid) {
+                return Ok(Datum::Bool(false));
+            }
+            if interesting.items.iter().any(|d| matches!(d, Datum::Null)) {
+                return Err(PgError::internal("array must not contain nulls"));
+            }
+            let blockers = ctx.session.blocking_pids(pid)?;
+            let listed = |b: &i32| interesting.items.iter().any(|d| matches!(d, Datum::Int4(p) if p == b));
+            Ok(Datum::Bool(blockers.iter().any(listed) || !ctx.session.safe_snapshot_blocking_pids(pid).is_empty()))
+        }
         "pg_is_in_recovery" | "pg_jit_available" => Ok(Datum::Bool(false)),
         "pg_postmaster_start_time" => Ok(Datum::TimestampTz(ctx.session.server_start_time())),
         "pg_conf_load_time" => Ok(Datum::TimestampTz(ctx.session.config_load_time())),

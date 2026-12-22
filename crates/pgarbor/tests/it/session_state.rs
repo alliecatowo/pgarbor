@@ -31,3 +31,45 @@ fn lastval_ends_with_its_sequence_and_needs_a_right_on_it() {
     execute(&mut s, "DROP SEQUENCE q");
     is_error(&mut s, "SELECT lastval()", "55000", "lastval is not yet defined in this session");
 }
+
+/// `max_prepared_transactions` is 0: PREPARE TRANSACTION ends the transaction after its last checks and fails.
+#[test]
+fn a_transaction_cannot_be_prepared() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let disabled = "prepared transactions are disabled";
+    execute(&mut s, "BEGIN");
+    is_error(&mut s, "PREPARE TRANSACTION 'x'", "55000", disabled);
+    // The block is over, unlike after any other error.
+    assert_eq!(rows(&mut s, "SELECT 1"), [[Datum::Int4(1)]]);
+    execute(&mut s, "BEGIN");
+    s.simple_query("SELECT 1/0").expect_err("division");
+    assert_eq!(s.simple_query("PREPARE TRANSACTION 'x'").expect("ends the block")[0].result.tag(), "ROLLBACK");
+
+    execute(&mut s, "CREATE TABLE d (a int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)");
+    for (sql, state, message) in [
+        ("INSERT INTO d VALUES (1), (1)", "23505", "duplicate key value violates unique constraint \"d_pkey\""),
+        ("CREATE TEMP TABLE t (a int)", "0A000", "cannot PREPARE a transaction that has operated on temporary objects"),
+        (
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "0A000",
+            "cannot PREPARE a transaction that has created a cursor WITH HOLD",
+        ),
+        ("SELECT pg_export_snapshot()", "0A000", "cannot PREPARE a transaction that has exported snapshots"),
+        ("LISTEN z", "55000", disabled),
+    ] {
+        execute(&mut s, "BEGIN");
+        execute(&mut s, sql);
+        is_error(&mut s, "PREPARE TRANSACTION 'x'", state, message);
+    }
+    let missing = "prepared transaction with identifier \"x\" does not exist";
+    is_error(&mut s, "COMMIT PREPARED 'x'", "42704", missing);
+    is_error(&mut s, "ROLLBACK PREPARED 'x'", "42704", missing);
+    execute(&mut s, "BEGIN");
+    is_error(&mut s, "COMMIT PREPARED 'x'", "25001", "COMMIT PREPARED cannot run inside a transaction block");
+    execute(&mut s, "ROLLBACK");
+    // `transaction` is also a possible name of a prepared statement.
+    execute(&mut s, "PREPARE transaction AS SELECT 7");
+    assert_eq!(rows(&mut s, "EXECUTE transaction"), [[Datum::Int4(7)]]);
+    is_error(&mut s, "DO $$BEGIN COMMIT PREPARED 'x'; END$$", "42601", "syntax error at or near \"PREPARED\"");
+}

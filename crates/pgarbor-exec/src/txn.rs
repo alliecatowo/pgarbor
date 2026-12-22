@@ -164,6 +164,10 @@ pub trait ExecTxn: KvWrite {
     fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32, _mode: LockMode) -> u64 {
         0
     }
+    /// `pg_export_snapshot()`: the identifier under which other transactions can import the snapshot.
+    fn export_snapshot(&mut self) -> Result<String> {
+        Err(PgError::unimplemented("CORE-SNAPSHOT-EXPORT", "pg_export_snapshot without an engine"))
+    }
     /// How the row version `v` was replaced, `None` if no transaction did.
     fn version_replaced(&self, _relid: RelId, _v: &RowHeader) -> Option<Replaced> {
         None
@@ -534,6 +538,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
         self.txn_mut().end_version(relid, v, cid, mode)
+    }
+    fn export_snapshot(&mut self) -> Result<String> {
+        self.txn_mut().export_snapshot()
     }
     fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
         self.txn().version_replaced(relid, v)

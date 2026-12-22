@@ -389,6 +389,9 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         diag::blocking_pids(engine, SessionId(pid))
     }
+    fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
+        diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
+    }
     fn database_file(&self) -> Option<std::path::PathBuf> {
         self.db.engine().container().host_path()
     }

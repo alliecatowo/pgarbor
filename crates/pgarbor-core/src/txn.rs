@@ -136,6 +136,16 @@ impl XidSnapshot {
         others.retain(|&x| x < xmax);
         XidSnapshot { xmin, xmax, running: others }
     }
+
+    /// The same view for another transaction, which must take `own` for running.
+    pub(crate) fn seen_by_others(&self, own: Option<u64>) -> XidSnapshot {
+        let mut seen = self.clone();
+        if let Some(own) = own.filter(|x| *x < seen.xmax && !seen.running.contains(x)) {
+            seen.running.push(own);
+            seen.running.sort_unstable();
+        }
+        seen
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +238,8 @@ pub struct Txn {
     /// Row versions written, ended and locked so far ([`crate::versions`]).
     pub(crate) versions: TxnVersions,
     pub(crate) started_unix_ms: u64,
+    /// Snapshots exported so far ([`Txn::export_snapshot`]).
+    pub(crate) exported_snapshots: u32,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
 }
@@ -291,6 +303,7 @@ impl Txn {
             xid_snapshot: None,
             versions: TxnVersions::default(),
             started_unix_ms: now,
+            exported_snapshots: 0,
             finished: false,
         })
     }
@@ -816,6 +829,9 @@ impl Txn {
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
+        if self.has_exported_snapshots() {
+            self.engine.exported.forget(self.id);
+        }
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.finished = true;
         res

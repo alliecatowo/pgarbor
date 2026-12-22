@@ -64,7 +64,7 @@
 //! they are bound (`check_statement_allowed`).
 use pgarbor_exec::large_object;
 use pgarbor_common::{PgError, Result, Severity, SqlState};
-use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
+use pgarbor_core::{CommitOutcome, IsolationLevel, SubXactId, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
@@ -164,7 +164,10 @@ pub fn allowed_in_failed_block(stmt: &BoundStatement) -> bool {
     matches!(
         stmt,
         BoundStatement::Transaction(
-            TransactionStmt::Commit { .. } | TransactionStmt::Rollback { .. } | TransactionStmt::RollbackToSavepoint(_)
+            TransactionStmt::Commit { .. }
+                | TransactionStmt::Rollback { .. }
+                | TransactionStmt::RollbackToSavepoint(_)
+                | TransactionStmt::PrepareTransaction(_)
         )
     )
 }
@@ -436,6 +439,73 @@ impl Session {
         }
     }
 
+    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). `max_prepared_transactions`
+    /// is 0, PostgreSQL's default, and cannot be changed: a transaction is never prepared. The statement
+    /// ends it all the same, after the checks that come first at the end of any transaction.
+    fn prepare_transaction(&mut self, gid: &str) -> Result<StatementResult> {
+        if matches!(self.block, BlockState::Started | BlockState::ImplicitBlock) {
+            self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
+        }
+        if matches!(self.block, BlockState::Started | BlockState::Failed) {
+            self.end_transaction(false)?;
+            return Ok(command("ROLLBACK"));
+        }
+        let refused = self.check_preparable(gid);
+        self.end_transaction(false)?;
+        Err(refused)
+    }
+
+    /// Why the open transaction cannot be prepared, in the order PG `PrepareTransaction` finds out.
+    fn check_preparable(&mut self, gid: &str) -> PgError {
+        let refuse = |why: &str| {
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}"))
+        };
+        if let Err(e) = self.run_deferred() {
+            return e;
+        }
+        if self.portals.has_new_holdable_cursor() {
+            return refuse("created a cursor WITH HOLD");
+        }
+        if let Err(e) = self.run_on_commit() {
+            return e;
+        }
+        match self.used_temp_relations() {
+            Ok(true) => return refuse("operated on temporary objects"),
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+        if self.txn.as_ref().is_some_and(Txn::has_exported_snapshots) {
+            return refuse("exported snapshots");
+        }
+        // PG `GIDSIZE`, with the terminating zero.
+        if gid.len() >= 200 {
+            let message = format!("transaction identifier \"{gid}\" is too long");
+            return PgError::new(SqlState::INVALID_PARAMETER_VALUE, message);
+        }
+        PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
+            .with_hint("Set \"max_prepared_transactions\" to a nonzero value.")
+    }
+
+    /// Whether the open transaction created a temporary relation or holds a lock on one (PG
+    /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
+    fn used_temp_relations(&mut self) -> Result<bool> {
+        let session = self.handle.id();
+        let env = self.refresh_env()?;
+        let Some(temp) = env.existing_temp_namespace() else { return Ok(false) };
+        let locks = self.db.engine().locks().snapshot()?;
+        let locked = |oid| locks.iter().any(|l| l.session == session && l.granted && l.tag.relation == Some(oid));
+        let created = |oid| env.committed().is_some_and(|c| c.relation(oid).is_none());
+        let used = env.snapshot().user_relations().any(|r| r.namespace == temp && (created(r.oid) || locked(r.oid)));
+        Ok(used)
+    }
+
+    /// `COMMIT PREPARED` / `ROLLBACK PREPARED`: no transaction is ever prepared.
+    fn finish_prepared(&mut self, what: &str, gid: &str) -> Result<StatementResult> {
+        self.prevent_in_transaction_block(what)?;
+        let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
+        Err(PgError::new(SqlState::UNDEFINED_OBJECT, message))
+    }
+
     /// `ROLLBACK [AND CHAIN]` / `ABORT` (module docs).
     fn rollback_statement(&mut self, chain: bool) -> Result<StatementResult> {
         match self.block {
@@ -504,12 +574,11 @@ impl Session {
         Ok(command("SET"))
     }
 
-    /// `SET TRANSACTION SNAPSHOT` (PG `ImportSnapshot`). `pg_export_snapshot()` is not implemented, so
-    /// no identifier names a snapshot.
+    /// `SET TRANSACTION SNAPSHOT` (PG `ImportSnapshot`).
     fn import_snapshot(&mut self, id: &str) -> Result<StatementResult> {
         self.warn_no_transaction_block("SET TRANSACTION");
         let txn = self.current_txn_mut()?;
-        if txn.snapshot().is_some() {
+        if txn.snapshot().is_some() || txn.xid().is_some() || txn.current_subxact() != SubXactId::TOP {
             return Err(PgError::new(
                 SqlState::ACTIVE_SQL_TRANSACTION,
                 "SET TRANSACTION SNAPSHOT must be called before any query",
@@ -524,7 +593,10 @@ impl Session {
         if !id.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F' | '-')) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\"")));
         }
-        Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("snapshot \"{id}\" does not exist")))
+        txn.import_snapshot(id)?;
+        // What the session cached is the catalog as of now.
+        self.env = None;
+        Ok(command("SET"))
     }
 
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION modes` (module docs).
@@ -611,6 +683,7 @@ impl Session {
                     | TransactionStmt::Commit { .. }
                     | TransactionStmt::Rollback { .. }
                     | TransactionStmt::RollbackToSavepoint(_)
+                    | TransactionStmt::PrepareTransaction(_)
             );
             if !accepted {
                 return Err(failed_block_err());
@@ -625,6 +698,9 @@ impl Session {
             TransactionStmt::RollbackToSavepoint(name) => self.rollback_to_statement(name),
             TransactionStmt::SetTransaction(modes) => self.set_transaction_statement(modes),
             TransactionStmt::ImportSnapshot(id) => self.import_snapshot(id),
+            TransactionStmt::PrepareTransaction(gid) => self.prepare_transaction(gid),
+            TransactionStmt::CommitPrepared(gid) => self.finish_prepared("COMMIT PREPARED", gid),
+            TransactionStmt::RollbackPrepared(gid) => self.finish_prepared("ROLLBACK PREPARED", gid),
             TransactionStmt::SetSessionCharacteristics(modes) => self.set_session_characteristics(modes),
         }
     }
