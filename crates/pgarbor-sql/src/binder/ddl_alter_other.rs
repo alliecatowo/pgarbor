@@ -122,7 +122,7 @@ pub fn bind_alter_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
                 AlterTypeTarget::Composite(rel) => {
                     Ok(alter(AlterAction::RenameRelation { rel, new_name: nn, keyword: AlterRelKeyword::Type }))
                 }
-                AlterTypeTarget::Enum | AlterTypeTarget::Domain => {
+                AlterTypeTarget::Enum | AlterTypeTarget::Domain | AlterTypeTarget::Range | AlterTypeTarget::Multirange(_) => {
                     Ok(alter(AlterAction::RenameType { ty, new_name: nn }))
                 }
             }
@@ -346,7 +346,11 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
     let ty = env
         .lookup_type(qn.schema_str(), &qn.name)?
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
-    classify_alter_type(env, ty, &qn.display())?;
+    if let AlterTypeTarget::Multirange(range) = classify_alter_type(env, ty, &qn.display())? {
+        let range = env.snapshot().type_obj(range).map(|t| t.name.clone()).unwrap_or_default();
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot alter multirange type {}", qn.display()))
+            .with_hint(format!("You can alter type {range}, which will alter the multirange type as well.")));
+    }
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
@@ -754,6 +758,9 @@ enum AlterTypeTarget {
     Domain,
     /// Composite type; payload = the pg_class OID of its relation.
     Composite(Oid),
+    Range,
+    /// Multirange type; payload = its range type.
+    Multirange(Oid),
 }
 
 /// `PgError` for a statement variant the dispatcher routed here by mistake (binder bug, XX000).
@@ -1088,6 +1095,8 @@ fn classify_alter_type(env: &CatalogEnv, ty: Oid, name: &str) -> Result<AlterTyp
             match &obj.def {
                 TypeDef::Enum { .. } => Ok(AlterTypeTarget::Enum),
                 TypeDef::Domain { .. } => Ok(AlterTypeTarget::Domain),
+                TypeDef::Range { .. } => Ok(AlterTypeTarget::Range),
+                TypeDef::Multirange { range, .. } => Ok(AlterTypeTarget::Multirange(*range)),
                 _ => Err(unsupported(&format!("ALTER TYPE on {name}"))),
             }
         }
