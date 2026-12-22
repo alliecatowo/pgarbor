@@ -476,6 +476,13 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
             expr_dep(out, d, &mut has_column_ref);
         }
     }
+    // A constraint's `conkey` lists only key columns, but its INCLUDE columns take it along too
+    // (PG `CreateConstraintEntry` records every index attribute).
+    if let Some(c) = i.constraint {
+        for att in i.include_columns().iter().filter_map(|k| k.column) {
+            push(out, ObjectAddress::constraint(c), ObjectAddress::column(i.table, att), DepType::Auto);
+        }
+    }
     if !has_column_ref {
         push(out, me, ObjectAddress::relation(i.table), DepType::Auto);
     }

@@ -33,3 +33,15 @@ fn view_column_usage_lists_columns_read_from_another_view() {
         json!([["v", "t", "a"], ["w", "v", "a"]])
     );
 }
+
+#[test]
+fn dropping_an_included_column_drops_the_constraint_and_its_index() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE t(a int, g int, CONSTRAINT k UNIQUE (g) INCLUDE (a)); ALTER TABLE t DROP COLUMN a",
+    ));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass"), json!([[0]]));
+    assert_eq!(c.rows("main", "SELECT count(*) FROM pg_indexes WHERE tablename = 't'"), json!([[0]]));
+}
