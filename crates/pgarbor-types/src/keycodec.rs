@@ -171,9 +171,9 @@ fn put_anonymous_record(env: &dyn TypeEnv, types: &[TypeId], fields: &[Datum], o
     Ok(())
 }
 
-/// PG `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
+/// PG `lookup_type_cache` for a comparison function: 42883 when `oid` has none. `record_cmp` looks up a column's comparison before looking at its values, so a NULL column of
 /// a type without one is still 42883.
-fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
+pub fn require_comparison(env: &dyn TypeEnv, oid: Oid) -> Result<()> {
     if has_comparison(env, oid, &mut HashSet::new()) {
         return Ok(());
     }

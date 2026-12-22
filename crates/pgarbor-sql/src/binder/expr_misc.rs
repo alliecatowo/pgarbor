@@ -210,6 +210,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u
     let bound = bind_args(b, args, ec)?;
     let context = if greatest { "GREATEST" } else { "LEAST" };
     let (exprs, ty) = coerce::coerce_to_common(b, bound, context)?;
+    pgarbor_types::keycodec::require_comparison(b.env, ty.oid)?;
     Ok(BoundExpr::new(ExprKind::MinMax(Box::new(MinMaxExpr { greatest, args: exprs })), ty))
 }
 
@@ -239,7 +240,7 @@ pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: 
             }
             _ => {
                 let arg = bind_arg(b, e, ec)?;
-                multidims |= registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                multidims |= registry::stacks_in_array_constructor(b.env as &dyn TypeEnv, arg.ty().oid);
                 arg
             }
         };
@@ -684,7 +685,7 @@ fn matching_dims_error() -> PgError {
 /// Build the array node for `ARRAY[..]` once the elements are coerced to `common`.
 fn build_array(b: &mut Binder, elements: Vec<BoundExpr>, common: TypeId, pos: Option<u32>) -> Result<BoundExpr> {
     let env: &dyn TypeEnv = b.env;
-    if registry::is_array_type(env, common.oid) {
+    if registry::stacks_in_array_constructor(env, common.oid) {
         // Elements are arrays: PG builds a multidimensional array of the common array type
         // (arrays of arrays are the same type as their multidimensional form).
         let elem_type = registry::element_type_of(env, common.oid).ok_or_else(|| {

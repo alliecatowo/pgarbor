@@ -330,8 +330,21 @@ fn array_of(d: &Datum) -> Result<&Array> {
     }
 }
 
-fn vector_output(d: &Datum) -> Result<String> {
+/// PG `check_valid_int2vector` / `check_valid_oidvector`: `array_agg` over vectors, and other array
+/// functions that resolve to the vector type, can build a value that is not one.
+fn check_vector(ty: TypeId, arr: &Array) -> Result<()> {
+    if arr.dims.len() > 1 || arr.items.iter().any(Datum::is_null) {
+        return Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("array is not a valid {}", vector_name(ty.oid)),
+        ));
+    }
+    Ok(())
+}
+
+fn vector_output(ty: TypeId, d: &Datum) -> Result<String> {
     let arr = array_of(d)?;
+    check_vector(ty, arr)?;
     let parts: Result<Vec<String>> = arr
         .items
         .iter()
@@ -711,7 +724,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         oids::OID | oids::XID | oids::CID => Ok(oid_of(d)?.to_string()),
         oids::XID8 => Ok((int8_of(d)? as u64).to_string()),
         oids::PG_LSN => Ok(format_lsn(int8_of(d)? as u64)),
-        oids::INT2VECTOR | oids::OIDVECTOR => vector_output(d),
+        oids::INT2VECTOR | oids::OIDVECTOR => vector_output(ty, d),
         other => match reg_kind_of(other) {
             Some(kind) => reg_output(ctx.env, kind, oid_of(d)?),
             None => Err(PgError::internal(format!("type {other} is not an oid-like type"))),
@@ -772,6 +785,7 @@ fn vector_recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
 /// Binary output for int2vector / oidvector. An empty vector sends PG's `ndim=1, dim=0` header.
 fn vector_send(ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let arr = array_of(d)?;
+    check_vector(ty, arr)?;
     let esz = vector_elem_size(ty.oid);
     let mut out = Vec::with_capacity(20 + arr.items.len() * (4 + esz));
     out.extend_from_slice(&1i32.to_be_bytes());
