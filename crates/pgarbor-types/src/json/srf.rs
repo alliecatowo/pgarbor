@@ -151,7 +151,7 @@ fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
 }
 
 fn into_set(rows: Vec<Datum>) -> Result<SetIter> {
-    Ok(Box::new(rows.into_iter().map(|d| Ok::<Datum, PgError>(d))))
+    Ok(Box::new(rows.into_iter().map(Ok::<Datum, PgError>)))
 }
 
 /// Text of a json/jsonb argument that the scanner can walk.
@@ -543,7 +543,6 @@ fn populate_row(
     fields: &[CompositeField],
     base: Option<&[Datum]>,
     obj: &[(String, Node<'_>)],
-    colname: Option<&str>,
 ) -> Result<Vec<Datum>> {
     if let Some(b) = base {
         if obj.is_empty() {
@@ -596,7 +595,7 @@ fn populate_field(
         if let Some(fields) = env.composite_fields(base_oid) {
             return match node {
                 Node::Object { members, .. } => {
-                    Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), members, colname)?))
+                    Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), members)?))
                 }
                 Node::Array { .. } => Err(bad_arg("cannot call populate_composite on an array")),
                 _ => Err(bad_arg("cannot call populate_composite on a scalar")),
@@ -687,7 +686,7 @@ fn populate_one(
     let text = source_text(json, src)?;
     match parse_root(&text)? {
         Node::Object { members, .. } => {
-            Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), &members, None)?))
+            Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), &members)?))
         }
         Node::Array { .. } => Err(bad_arg("cannot call populate_composite on an array")),
         _ => Err(bad_arg("cannot call populate_composite on a scalar")),
@@ -727,7 +726,7 @@ fn populate_recordset_one(
     for item in &items {
         match item {
             Node::Object { members, .. } => {
-                rows.push(Datum::Record(populate_row(ctx, &fields, record_of(base), members, None)?))
+                rows.push(Datum::Record(populate_row(ctx, &fields, record_of(base), members)?))
             }
             _ => return Err(bad_arg(format!("argument of {name} must be an array of objects"))),
         }

@@ -1219,7 +1219,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         "CONVERSION" => ObjectRef::Conversion(cx.object_name()?),
         "COLLATION" => ObjectRef::Collation(cx.object_name()?),
         "EXTENSION" => ObjectRef::Extension(cx.ident()?),
-        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "EVENT" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
+        "LANGUAGE" | "PROCEDURAL" | "SERVER" | "ACCESS" | "TEXT" | "TRANSFORM" | "STATISTICS"
         | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {

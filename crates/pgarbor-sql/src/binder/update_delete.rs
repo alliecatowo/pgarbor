@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, SelectItem, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -59,12 +59,11 @@ use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
 use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
-use super::target::bind_target_list;
 use super::target_table::{open_target_table, DmlKind};
-use crate::diag::{self, ExprClause};
+use crate::diag;
 use crate::ir::{
     AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, ExprKind,
-    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable,
+    RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetTable,
 };
 
 /// SQLSTATE 428C9 `generated_always` (PG `ERRCODE_GENERATED_ALWAYS`).

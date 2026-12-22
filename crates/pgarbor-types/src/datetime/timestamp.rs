@@ -30,7 +30,7 @@
 //! `interval_pl_timestamptz` (2549); `in_range_timestamp(tz)_interval`.
 use crate::catalog_data::BuiltinProc;
 use crate::compare;
-use crate::context::{FuncCtx, IoConfig, IoCtx, TimeZoneSetting};
+use crate::context::{FuncCtx, IoCtx, TimeZoneSetting};
 use crate::datetime::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp};
 use crate::datetime::{encode, interval};
 use crate::datetime::tz;

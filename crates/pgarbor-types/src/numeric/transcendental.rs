@@ -38,8 +38,10 @@ const MAX_RESULT_SCALE: f64 = 2000.0;
 /// `NUMERIC_WEIGHT_MAX` (base-10000 weight limit).
 const WEIGHT_MAX: i64 = 32767;
 /// log10(e) as used by PG.
+// PG's literal (numeric.c). It is not std's LOG10_E: the two round to different f64 values.
+#[allow(clippy::approx_constant)]
 const LOG10_E: f64 = 0.434294481903252;
-const LOG2_10: f64 = 3.321928094887362;
+use std::f64::consts::LOG2_10;
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -118,7 +120,7 @@ fn to_f64(d: &BigDecimal) -> f64 {
 }
 
 fn clamp_rscale(r: i64) -> i64 {
-    r.max(NUMERIC_MIN_DISPLAY_SCALE).min(NUMERIC_MAX_DISPLAY_SCALE)
+    r.clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE)
 }
 
 /// Base-10000 view of a nonzero value: weight of the first group and the groups (trailing zero
@@ -279,7 +281,7 @@ pub fn exp(x: &Numeric) -> Result<Numeric> {
     if val.is_nan() {
         val = 0.0;
     }
-    let val = val.max(-MAX_RESULT_SCALE).min(MAX_RESULT_SCALE);
+    let val = val.clamp(-MAX_RESULT_SCALE, MAX_RESULT_SCALE);
     let rscale = clamp_rscale((NUMERIC_MIN_SIG_DIGITS - (val as i64)).max(dec_scale(d)));
     Ok(Numeric::from_decimal(exp_dec(d, rscale)?))
 }
@@ -320,7 +322,7 @@ fn estimate_ln_dweight(d: &BigDecimal) -> i64 {
                     digits = digits * 10000 + nb.digits[1];
                     dweight -= 4;
                 }
-                let ln_var = (digits as f64).ln() + (dweight as f64) * 2.302585092994046;
+                let ln_var = (digits as f64).ln() + (dweight as f64) * std::f64::consts::LN_10;
                 let l = ln_var.abs().log10();
                 if l.is_finite() { l as i64 } else { 0 }
             }

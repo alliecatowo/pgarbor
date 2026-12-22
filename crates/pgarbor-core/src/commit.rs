@@ -189,7 +189,7 @@ mod tests {
         k.extend_from_slice(&16400u32.to_be_bytes());
         let other = vec![0u8, 0, 0, 1, 0, 0, 0, 9];
         let short = vec![0u8, 0, 0, 2];
-        let keys = vec![k, other, short];
+        let keys = [k, other, short];
         assert_eq!(sequence_relids(keys.iter()), vec![16400]);
     }
 }
