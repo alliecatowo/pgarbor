@@ -30,7 +30,7 @@ use pgarbor::Datum;
 
 use crate::cli::FormatArg;
 use crate::ctx::{CliError, Ctx};
-use crate::reports::{ErrorJson, ExecColumnJson, ExecStatementJson};
+use crate::reports::{ErrorJson, ExecColumnJson, ExecRowsJson, ExecStatementJson};
 use crate::table::{self, Table};
 use std::io::Write;
 
@@ -56,7 +56,14 @@ pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt
         if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
         if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
     }
-    match &out.result {
+    for result in out.earlier.iter().chain([&out.result]) {
+        print_rows(ctx, session, result, fmt)?;
+    }
+    Ok(())
+}
+
+fn print_rows(ctx: &mut Ctx, session: &Session, result: &StatementResult, fmt: FormatArg) -> Result<(), CliError> {
+    match result {
         StatementResult::Empty => {}
         StatementResult::Command { tag } => ctx.out_line(tag),
         StatementResult::Rows { columns, rows, .. } => match fmt {
@@ -112,21 +119,30 @@ pub fn statement_json(
     outcome: Result<&StatementOutput, &PgError>,
 ) -> Result<ExecStatementJson, CliError> {
     match outcome {
-        Err(e) => Ok(ExecStatementJson { index, sql: sql.to_string(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(e)) }),
+        Err(e) => Ok(ExecStatementJson { index, sql: sql.to_string(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(e)) }),
         Ok(output) => {
+            let mut earlier = Vec::with_capacity(output.earlier.len());
+            for result in &output.earlier {
+                if let StatementResult::Rows { columns, rows, .. } = result { earlier.push(rows_json(session, columns, rows)?); }
+            }
             let (tag, columns, rows) = match &output.result {
                 StatementResult::Empty => (None, None, None),
                 StatementResult::Command { tag } => (Some(tag.clone()), None, None),
                 StatementResult::Rows { columns, rows, tag } => {
-                    let cols = columns.iter().map(|c| ExecColumnJson { name: c.name.clone(), type_oid: c.type_oid }).collect();
-                    let mut json_rows = Vec::with_capacity(rows.len());
-                    for row in rows { let mut values = Vec::with_capacity(row.len()); for (c, v) in columns.iter().zip(row) { values.push(datum_to_json(session, c, v)?); } json_rows.push(values); }
-                    (Some(tag.clone()), Some(cols), Some(json_rows))
+                    let set = rows_json(session, columns, rows)?;
+                    (Some(tag.clone()), Some(set.columns), Some(set.rows))
                 }
             };
-            Ok(ExecStatementJson { index, sql: sql.to_string(), tag, columns, rows, notices: output.notices.iter().map(|n| n.message.clone()).collect(), copy_data: None, error: None })
+            Ok(ExecStatementJson { index, sql: sql.to_string(), tag, earlier, columns, rows, notices: output.notices.iter().map(|n| n.message.clone()).collect(), copy_data: None, error: None })
         }
     }
+}
+
+fn rows_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum>]) -> Result<ExecRowsJson, CliError> {
+    let names = columns.iter().map(|c| ExecColumnJson { name: c.name.clone(), type_oid: c.type_oid }).collect();
+    let mut json_rows = Vec::with_capacity(rows.len());
+    for row in rows { let mut values = Vec::with_capacity(row.len()); for (c, v) in columns.iter().zip(row) { values.push(datum_to_json(session, c, v)?); } json_rows.push(values); }
+    Ok(ExecRowsJson { columns: names, rows: json_rows })
 }
 
 /// One datum as JSON (module docs). `type_oid` is the column's type oid.

@@ -176,7 +176,8 @@ pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, uppe
             kv_scan_vec(&*cx.txn, from, to, SCAN_BATCH)?
         };
         for (key, _) in &batch {
-            cx.txn.delete(key)?;
+            // As of the latest commit means that nobody else can write to the relation.
+            if latest { cx.txn.delete_fresh(key)? } else { cx.txn.delete(key).map(|_| ())? }
         }
         match batch.into_iter().last() {
             Some((key, _)) => lower = Bound::Excluded(key),

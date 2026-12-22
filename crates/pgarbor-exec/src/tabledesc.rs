@@ -29,7 +29,7 @@ use pgarbor_catalog::model::{
     RelKind, StoredExpr,
 };
 use pgarbor_catalog::partition::partitions_of;
-use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, BoundArg, ExprCtx};
@@ -40,7 +40,7 @@ use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::varlena::Compression;
 use pgarbor_types::physical::StoredColumn;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{enum_type, Datum, TypeId};
 
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;
@@ -199,6 +199,34 @@ pub struct TableDesc {
     pub fks_out: Vec<FkDesc>,
     /// FKs where this table is the referenced side.
     pub fks_in: Vec<FkDesc>,
+    /// Set when enum labels were renamed after the transaction's snapshot.
+    pub renamed_labels: Option<Rc<RenamedLabels>>,
+}
+
+/// PG stores the OID of an enum label, so that a renamed one has its new name in every row at once. Rows here store
+/// the name, and those that an older snapshot shows still have the old one.
+#[derive(Debug)]
+pub struct RenamedLabels {
+    env: CatalogEnv,
+    /// (type, old name, new name)
+    labels: Vec<(Oid, String, String)>,
+}
+
+impl RenamedLabels {
+    fn of(env: &CatalogEnv) -> Option<Rc<RenamedLabels>> {
+        let labels = env.renamed_labels();
+        (!labels.is_empty()).then(|| Rc::new(RenamedLabels { env: env.clone(), labels }))
+    }
+
+    /// Give the values of `row`, a decoded row of `td`, the names of now.
+    pub(crate) fn apply(&self, td: &TableDesc, row: &mut [Datum]) -> Result<()> {
+        for (value, col) in row.iter_mut().zip(&td.cols).filter(|(_, col)| !col.dropped) {
+            for (ty, old, new) in &self.labels {
+                enum_type::rename_stored_label(&self.env, col.ty.oid, *ty, old, new, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl TableDesc {
@@ -225,6 +253,19 @@ impl TableDesc {
     pub fn index(&self, oid: Oid) -> Option<&IndexDesc> {
         self.indexes.iter().find(|i| i.oid == oid)
     }
+    /// Whether `new` has another key than `old` for foreign keys and row locks (PG
+    /// `INDEX_ATTR_BITMAP_KEY`): the key columns of every unique index without expressions or predicate.
+    pub(crate) fn key_changed(&self, old: &[Datum], new: &[Datum]) -> bool {
+        self.key_columns().any(|c| usize::try_from(c - 1).is_ok_and(|i| old.get(i) != new.get(i)))
+    }
+
+    /// The columns [`TableDesc::key_changed`] compares.
+    pub(crate) fn key_columns(&self) -> impl Iterator<Item = i16> {
+        self.unique_indexes()
+            .filter(|idx| idx.predicate.is_none() && idx.keys.iter().all(|k| k.expr.is_none()))
+            .flat_map(|idx| idx.keys.iter().filter_map(|k| k.column))
+    }
+
     pub fn unique_indexes(&self) -> impl Iterator<Item = &IndexDesc> {
         self.indexes.iter().filter(|i| i.unique)
     }
@@ -338,6 +379,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         stored_generated,
         fks_out,
         fks_in,
+        renamed_labels: RenamedLabels::of(&se.env),
     })
 }
 

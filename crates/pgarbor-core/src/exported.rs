@@ -1,0 +1,112 @@
+//! `pg_export_snapshot()` and `SET TRANSACTION SNAPSHOT` (PG `ExportSnapshot`, `ImportSnapshot`).
+//! PostgreSQL passes a snapshot on in a file that lives as long as the exporting transaction; here
+//! every session is in this process, so the engine keeps the exported snapshots in memory.
+use crate::txn::{Txn, TxnSnapshot, XidSnapshot};
+use crate::types::IsolationLevel;
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId};
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+#[derive(Clone, Debug)]
+struct Exported {
+    exporter: TxnId,
+    branch: BranchId,
+    /// Branch generation: a snapshot does not outlive a reset of its branch.
+    generation: u64,
+    database: Oid,
+    serializable: bool,
+    read_only: bool,
+    snapshot: TxnSnapshot,
+    xids: XidSnapshot,
+}
+
+/// Snapshots of running transactions, by identifier.
+#[derive(Debug, Default)]
+pub(crate) struct ExportedSnapshots {
+    by_id: Mutex<HashMap<String, Exported>>,
+}
+
+impl ExportedSnapshots {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Exported>> {
+        self.by_id.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The transaction `exporter` ended.
+    pub(crate) fn forget(&self, exporter: TxnId) {
+        self.lock().retain(|_, e| e.exporter != exporter);
+    }
+}
+
+fn unsupported(message: &str) -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)
+}
+
+impl Txn {
+    /// Let other transactions import the current snapshot until this one ends. Returns its identifier.
+    pub fn export_snapshot(&mut self) -> Result<String> {
+        if !self.savepoints.is_empty() {
+            return Err(PgError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                "cannot export a snapshot from a subtransaction",
+            ));
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return Err(crate::error::internal("a snapshot is exported before one was taken"));
+        };
+        self.exported_snapshots += 1;
+        // The virtual transaction id and a number, as in PG.
+        let id = format!("{:08X}-{:08X}-{}", self.session.id.0, self.id.0, self.exported_snapshots);
+        let exported = Exported {
+            exporter: self.id,
+            branch: self.branch,
+            generation: self.generation,
+            database: self.database,
+            serializable: self.isolation == IsolationLevel::Serializable,
+            read_only: self.read_only,
+            snapshot,
+            xids: self.xid_snapshot().seen_by_others(self.xid.map(|x| x.0)),
+        };
+        self.engine.exported.lock().insert(id.clone(), exported);
+        Ok(id)
+    }
+
+    /// Whether this transaction exported a snapshot.
+    pub fn has_exported_snapshots(&self) -> bool {
+        self.exported_snapshots > 0
+    }
+
+    /// Read what the transaction that exported `id` reads. The caller checked that nothing took a
+    /// snapshot yet and that this transaction keeps one snapshot.
+    pub fn import_snapshot(&mut self, id: &str) -> Result<()> {
+        let found = self.engine.exported.lock().get(id).cloned();
+        let Some(found) = found.filter(|e| e.branch == self.branch && e.generation == self.generation) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("snapshot \"{id}\" does not exist")));
+        };
+        let serializable = self.isolation == IsolationLevel::Serializable;
+        if serializable && !found.serializable {
+            return Err(unsupported(
+                "a serializable transaction cannot import a snapshot from a non-serializable transaction",
+            ));
+        }
+        if serializable && found.read_only && !self.read_only {
+            return Err(unsupported(
+                "a non-read-only serializable transaction cannot import a snapshot from a read-only transaction",
+            ));
+        }
+        if found.database != self.database {
+            return Err(unsupported("cannot import a snapshot from a different database"));
+        }
+        let snapshot = if serializable {
+            if self.read_only && self.deferrable {
+                return Err(unsupported("a snapshot-importing transaction must not be READ ONLY DEFERRABLE"));
+            }
+            // The exporter still runs, so the tracker kept every transaction that overlaps it.
+            self.engine.ssi().begin(self, || Ok(found.snapshot.clone()))?
+        } else {
+            found.snapshot
+        };
+        self.snapshot = Some(snapshot);
+        self.xid_snapshot = Some(found.xids);
+        Ok(())
+    }
+}

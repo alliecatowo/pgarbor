@@ -58,22 +58,30 @@ pub fn delete_one(
 
     let change = if policy.merge { "updated or deleted" } else { "deleted" };
     check_before_delete(ex, td, rowid, change)?;
+    ex.txn().write_xid();
     let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)
-        .map_err(|e| rowstore::wait_context(e, td, rowid, "deleting"))?
+        .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "deleting"))?
     {
         // Deleted by a concurrent committed transaction (or by this one): nothing to delete.
-        RowLock::Gone => return Ok(None),
+        RowLock::Gone => return rowstore::check_not_moved(ex, td.oid, rowid).map(|()| None),
         // Cannot happen with WaitPolicy::Block; report it as the PG lock error rather than guessing.
         RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
         RowLock::Current(img) => img,
         RowLock::Changed(latest) => {
             // READ COMMITTED EvalPlanQual: every qual must still hold on the latest version.
-            let quals = epq_quals(policy)?;
-            rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
-            let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
-            for q in quals {
-                if !eval::eval_qual(ex, q, &row)? {
+            if policy.member(td.oid).is_some() {
+                let mode = LockMode::ForUpdate;
+                if crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
                     return Ok(None);
+                }
+            } else {
+                let quals = epq_quals(policy)?;
+                rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+                let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                for q in quals {
+                    if !eval::eval_qual(ex, q, &row)? {
+                        return Ok(None);
+                    }
                 }
             }
             latest

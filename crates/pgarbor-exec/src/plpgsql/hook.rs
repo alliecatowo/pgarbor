@@ -18,7 +18,7 @@ use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
+use super::state::{field_of, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
 use crate::context::{ExecContext, PlAnalysis, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use crate::triggers::TransitionTables;
@@ -151,9 +151,6 @@ impl VarHook {
             match &r {
                 VarRef::Var(i) => {
                     let v = &vars[*i];
-                    if v.is_record() && v.rec_fields.is_none() && v.value.is_null() {
-                        return Err(not_assigned(&v.name));
-                    }
                     (v.value.clone(), v.ty)
                 }
                 VarRef::Field(i, f) => field_of(&vars[*i], f)?,
@@ -272,9 +269,11 @@ impl Interp {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
-    /// Ask the execution that follows for its row positions when it is a cursor's query.
-    fn note_positions(&mut self, cx: &mut ExecContext) {
+    /// Ask the execution that follows for its row positions when it is a cursor's query, and note whether
+    /// its plan can be read backwards.
+    fn note_positions(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
         if std::mem::take(&mut self.opening_cursor) {
+            cx.stmt.cursor_backward = plan.is_some_and(|p| p.root.supports_backward_scan());
             cx.stmt.positions.clear();
             cx.stmt.unfetched = None;
             cx.stmt.for_cursor = true;
@@ -429,7 +428,7 @@ impl Interp {
         // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
         let folded = (!simple).then_some(values.as_slice());
         let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
-        self.note_positions(cx);
+        self.note_positions(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
         let r = r.map_err(|e| decorate(e, false || !simple))?;
@@ -630,14 +629,14 @@ impl Interp {
             {
                 bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
-            // PL/pgSQL refuses the statement itself, outside SPI and its context line.
+            // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
             check(&bound.statement)?;
             self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            self.note_positions(cx);
+            self.note_positions(cx, plan.as_ref());
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
         })();
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));

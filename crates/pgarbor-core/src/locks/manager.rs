@@ -14,6 +14,9 @@
 //! 2. M conflicts with no mode requested by a waiter already queued on T, EXCEPT when S already
 //!    holds a granted lock on T that conflicts with that waiter's mode (then S would deadlock the
 //!    waiter by queueing behind it; PG inserts ahead — we grant immediately if (1) holds).
+//!    A new request for a ROW lock skips this rule: PG `heap_lock_tuple` first looks at the row's
+//!    holders alone, and only a request that conflicts with one of them queues (`LockTuple`). So a
+//!    second FOR SHARE does not wait behind an UPDATE that waits for the first.
 //!    Same-session grants never conflict. Re-requesting an already held (session, scope, mode)
 //!    increments `count` and returns `Acquired{newly:false}` immediately.
 //!    A row mode on a non-Key tag or a table mode on a Key tag → XX000 internal error.
@@ -21,7 +24,8 @@
 //! # acquire (policy Block)
 //! 1. Lock table. Grantable → push/increment `Grant`, update `held_by`, return Acquired.
 //! 2. `NoWait`/`SkipLocked` → return `NotAvailable` (nothing queued).
-//! 3. Enqueue `Waiter{slot: WaitSlot::new(), since: now}` at the queue tail, set `waiting_on[S]`,
+//! 3. Enqueue `Waiter{slot: WaitSlot::new(), since: now}` at the queue tail, or before the first
+//!    waiter that waits for a lock S holds (else S and that waiter would block each other), set `waiting_on[S]`,
 //!    `session_txn[S]` (from scope), unlock table, set session activity
 //!    `wait = Some(WaitEvent{event_type:"Lock", event: tag.wait_event()})`.
 //! 4. Loop: wait on `slot.cv` with timeout = min(100ms interrupt poll, time until deadlock check,
@@ -51,7 +55,7 @@ use crate::error;
 use crate::locks::deadlock;
 use crate::locks::mode::LockMode;
 use crate::locks::table::{
-    Grant, LockEntry, LockInfo, LockScope, LockTable, LockTagInfo, WaitSlot, WaitStatus, Waiter,
+    KeyWait, Grant, LockEntry, LockInfo, LockScope, LockTable, LockTagInfo, WaitSlot, WaitStatus, Waiter,
 };
 use crate::locks::tag::LockTag;
 use crate::session::{SessionShared, WaitEvent};
@@ -121,6 +125,19 @@ fn grantable<'a>(
         }
     }
     Ok(true)
+}
+
+/// Where a new request of `session` goes in the queue: before the first waiter that already waits for a
+/// lock `session` holds (PG `ProcSleep`), else at the end.
+fn place_in_queue(entry: &LockEntry, session: SessionId) -> Result<usize> {
+    for (i, w) in entry.waiters.iter().enumerate() {
+        for g in &entry.granted {
+            if g.session == session && w.session != session && g.mode.conflicts_with(w.mode)? {
+                return Ok(i);
+            }
+        }
+    }
+    Ok(entry.waiters.len())
 }
 
 /// Add one count of (session, scope, mode) on `tag`. Returns true when a new `Grant` was created.
@@ -324,6 +341,8 @@ impl LockManager {
                     return Ok(AcquireResult::Acquired { newly: false });
                 }
             let ok = match t.entries.get(tag) {
+                // Row lock: only the holders count (module docs, conflict rule).
+                Some(e) if mode.is_row_mode() => grantable(&e.granted, std::iter::empty(), sid, mode)?,
                 Some(e) => grantable(&e.granted, e.waiters.iter(), sid, mode)?,
                 None => true,
             };
@@ -345,7 +364,8 @@ impl LockManager {
                 since_unix_ms: unix_ms(),
             };
             let entry: &mut LockEntry = t.entries.entry(tag.clone()).or_default();
-            entry.waiters.push_back(waiter);
+            let place = place_in_queue(entry, sid)?;
+            entry.waiters.insert(place, waiter);
             t.waiting_on.insert(sid, tag.clone());
             if let LockScope::Transaction { txn, .. } = scope {
                 t.session_txn.insert(sid, txn);
@@ -705,6 +725,39 @@ impl LockManager {
             ))
         });
         Ok(rows.into_iter().map(|(_, i)| i).collect())
+    }
+
+    /// Every session that waits for a key, with those it waits for.
+    pub fn key_waits(&self) -> Result<Vec<KeyWait>> {
+        let t = self.lock();
+        let mut waits = Vec::new();
+        for (session, tag) in &t.waiting_on {
+            let (LockTag::Key { key, .. }, Some(entry)) = (tag, t.entries.get(tag)) else { continue };
+            let Some(pos) = entry.waiters.iter().position(|w| w.session == *session) else { continue };
+            let waiter = &entry.waiters[pos];
+            let blocks = |other: SessionId, mode: LockMode| Ok(other != *session && waiter.mode.conflicts_with(mode)?);
+            let mut wait = KeyWait {
+                session: *session,
+                key: key.clone(),
+                mode: waiter.mode,
+                since_unix_ms: waiter.since_unix_ms,
+                holders: Vec::new(),
+                ahead: Vec::new(),
+            };
+            for g in &entry.granted {
+                if blocks(g.session, g.mode)? && !wait.holders.contains(&g.session) {
+                    wait.holders.push(g.session);
+                }
+            }
+            for w in entry.waiters.iter().take(pos) {
+                if blocks(w.session, w.mode)? {
+                    wait.ahead.push(w.session);
+                }
+            }
+            waits.push(wait);
+        }
+        waits.sort_by_key(|w| w.session);
+        Ok(waits)
     }
 
     /// `pg_blocking_pids(pid)`: sessions holding a conflicting grant on the tag `session` waits on,

@@ -257,8 +257,8 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
 
 /// Bind the statement inside PREPARE and finalize its parameter types.
 fn bind_prepared_inner(b: &mut Binder, inner: &Statement) -> Result<(BoundStatement, Vec<TypeId>)> {
-    // The `$n` here are the prepared statement's own, not those of a routine that runs PREPARE.
-    let _outer = super::plhook::suspend();
+    // Its `$n` are its own, not those of the routine that prepares it.
+    let _variables = super::plhook::suspend();
     // PG rewrites a prepared statement by the rules of its target like any other.
     let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
     let bound = super::rule_rewrite::rewrite(b, levels)?;
@@ -656,8 +656,12 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o
         }
     };
-    let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
-    let bound = super::rule_rewrite::rewrite(b, levels)?;
+    let bound = if matches!(inner, Statement::Execute { .. }) {
+        super::plhook::without_variables(b.src, || bind_execute(b, inner))?
+    } else {
+        let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
+        super::rule_rewrite::rewrite(b, levels)?
+    };
     if explain_options.unbound_param.is_some() {
         // GENERIC_PLAN: unbound parameters are what it is for.
         explain_options.unbound_param = None;

@@ -213,6 +213,13 @@ pub struct PurgeReport {
     pub purged: usize,
 }
 
+/// One result set of [`ExecStatementJson::earlier`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecRowsJson {
+    pub columns: Vec<ExecColumnJson>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+}
+
 /// One statement of `exec` / `shell -c`.
 // CONTRACT
 #[derive(Debug, Clone, Serialize)]
@@ -221,6 +228,9 @@ pub struct ExecStatementJson {
     pub sql: String,
     /// Command tag (`SELECT 3`, `INSERT 0 1`, ...); `null` for an empty statement.
     pub tag: Option<String>,
+    /// Result sets before the last one, for a statement to which rules added several SELECTs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<ExecRowsJson>,
     pub columns: Option<Vec<ExecColumnJson>>,
     /// JSON rows: bool -> boolean, int2/4/8 and finite float4/8 -> number, json/jsonb -> embedded
     /// value, numeric and everything else -> string (PG text output), NULL -> null.

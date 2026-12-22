@@ -83,5 +83,6 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     }
 
     let mut io = ctx.io.borrow_mut();
+    crate::notify_out::queue(&mut io, session)?;
     crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)
 }

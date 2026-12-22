@@ -13,8 +13,8 @@
 //!    touch different keys and both commit -> duplicate names (the snapshot builder then reports
 //!    XX001 corruption).
 //! 2. If the lock result is `Changed` (someone committed catalog changes after this statement's
-//!    snapshot): READ COMMITTED -> `begin_statement()` again, reload the catalog snapshot
-//!    (`CatalogCache::snapshot`), re-bind the DDL statement; REPEATABLE READ/SERIALIZABLE -> 40001.
+//!    snapshot): `begin_statement()` again, which renews the catalog at every isolation level, reload
+//!    the catalog snapshot (`CatalogCache::snapshot`), re-bind the DDL statement.
 //! 3. `CatalogTxn::begin(store, &env)` re-verifies `read_version(kv) == env.snapshot().version()`
 //!    and fails with 40001 (`errors::concurrent_catalog_change`) otherwise (defense in depth).
 //! 4. Run the operations; each returns its own result and ALSO records notices and
