@@ -731,7 +731,7 @@ pub fn whole_row(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<
         let ty = whole_row_type(b, entry, pos)?;
         let (expr, origin) = match &entry.kind {
             _ if ty == TypeId::RECORD => {
-                let ty = record_type(item.columns.iter().map(|c| c.expr.ty))?;
+                let ty = record_type(b.env, item.columns.iter().map(|c| c.expr.ty))?;
                 (BoundExpr::column(0, rt, 0, ty), None)
             }
             RangeKind::Relation { oid, .. } if scope.virtual_origins.iter().any(|(_, origin)| origin.table == *oid) => {

@@ -117,7 +117,7 @@ impl Kind {
 /// [`classify`], knowing the field types of an anonymous record when its typmod names them.
 fn classify_type(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
     anon_record::check_shape(ty)?;
-    match anon_record::field_types(ty) {
+    match anon_record::field_types(env, ty) {
         Some(fields) => Ok(Kind::Anonymous(fields)),
         None => classify(env, ty.oid),
     }
@@ -871,16 +871,16 @@ mod tests {
     fn shaped_record_orderability_checks_nested_fields() {
         let env = crate::registry::builtin_env();
         for ty in [TypeId::INT4, TypeId::of(oids::JSON), TypeId::of(oids::JSON_ARRAY)] {
-            let record = anon_record::record_type([ty]).unwrap();
-            let nested = anon_record::record_type([TypeId::INT4, record]).unwrap();
+            let record = anon_record::record_type(crate::registry::builtin_env(), [ty]).unwrap();
+            let nested = anon_record::record_type(crate::registry::builtin_env(), [TypeId::INT4, record]).unwrap();
             assert_eq!(is_orderable(env, nested).unwrap(), ty == TypeId::INT4);
         }
     }
 
     #[test]
     fn shaped_record_hash_agrees_with_equality() {
-        let inner = anon_record::record_type([TypeId::of(oids::BPCHAR), TypeId::INT4]).unwrap();
-        let ty = anon_record::record_type([inner, TypeId::INT4]).unwrap();
+        let inner = anon_record::record_type(crate::registry::builtin_env(), [TypeId::of(oids::BPCHAR), TypeId::INT4]).unwrap();
+        let ty = anon_record::record_type(crate::registry::builtin_env(), [inner, TypeId::INT4]).unwrap();
         let record = |text: &str| {
             Datum::Record(vec![Datum::Record(vec![Datum::text(text), Datum::Null]), Datum::Int4(7)])
         };

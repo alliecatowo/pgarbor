@@ -107,7 +107,7 @@ pub fn bind_row_operand_subquery(b: &mut Binder, q: &Query, ec: ExprCtx) -> Resu
     let whole = sub_link_expr(SubLinkKind::Row, None, Vec::new(), sub, TypeId::of(oids::RECORD));
     let mut args: Vec<BoundExpr> = Vec::with_capacity(width);
     let mut names: Vec<String> = Vec::with_capacity(width);
-    let row_type = record_type(tys.iter().copied())?;
+    let row_type = record_type(b.env, tys.iter().copied())?;
     for (i, ty) in tys.into_iter().enumerate() {
         let number = i16::try_from(i + 1).map_err(|_| PgError::internal("sub-select row has too many columns"))?;
         let name = format!("f{}", i + 1);

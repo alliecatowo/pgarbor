@@ -117,7 +117,8 @@ impl Session {
             let sp = guc_derive::search_path(&self.guc)?;
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_session(self.session_user_oid, self.database_oid)
-                .with_row_security(guc_derive::row_security(&self.guc)?);
+                .with_row_security(guc_derive::row_security(&self.guc)?)
+                .with_record_shapes(self.record_shapes.clone());
             self.env = Some(env.clone());
             return Ok(env);
         }
@@ -175,7 +176,7 @@ impl Session {
                 }
             }
         }
-        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_committed(Some(committed));
+        let env = CatalogEnv::new(snap, &sp, user)?.with_session(session_user, database).with_row_security(row_security).with_committed(Some(committed)).with_record_shapes(self.record_shapes.clone());
         self.env = Some(env.clone());
         Ok(env)
     }

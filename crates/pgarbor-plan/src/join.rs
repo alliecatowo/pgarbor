@@ -297,7 +297,7 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     }
     // Hash and merge joins compare key bytes. A record of unknown column types has none, so it
     // is left to the `=` operator in a nested loop.
-    if !has_key_shape(a.ty) {
+    if !has_key_shape(st.ctx.env, a.ty) {
         return Ok(None);
     }
     if is_volatile(a) || is_volatile(b) {

@@ -212,7 +212,8 @@ impl Session {
         let path = SearchPath::parse(&self.guc.show("search_path")?)?;
         let env = CatalogEnv::new(base.snapshot().clone(), &path, current)?
             .with_session(session, self.database_oid)
-            .with_row_security(crate::guc_derive::row_security(&self.guc)?);
+            .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_record_shapes(self.record_shapes.clone());
         self.env = Some(env);
         Ok(())
     }
@@ -284,6 +285,7 @@ impl Session {
             CatalogEnv::new(snapshot, &path, current)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+                .with_record_shapes(self.record_shapes.clone())
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);

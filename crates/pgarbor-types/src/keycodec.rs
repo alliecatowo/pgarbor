@@ -121,7 +121,7 @@ fn encode_typed_value(
     anon_record::check_shape(col.ty)?;
     let tag_pos = out.len();
     out.push(TAG_VALUE);
-    let body = match (anon_record::field_types(col.ty), value) {
+    let body = match (anon_record::field_types(env, col.ty), value) {
         (Some(types), Datum::Record(fields)) => put_anonymous_record(env, &types, fields, out),
         _ => encode_body(env, col.ty.oid, value, declared_elems, out),
     };
@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn shaped_record_array_key_uses_declared_element_comparison() {
-        let ty = anon_record::record_type([TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
+        let ty = anon_record::record_type(env(), [TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
         let key = |value: &str| {
             let array = Array::from_vec(oids::TEXT, vec![Datum::text(value)]);
             encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn shaped_record_rejects_incompatible_fields_without_appending_a_partial_key() {
-        let ty = anon_record::record_type([TypeId::INT4, TypeId::INT4]).unwrap();
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
         let mut out = vec![42];
         for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int8(2)]] {
             assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());

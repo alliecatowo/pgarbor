@@ -283,3 +283,33 @@ fn record_type_names_carry_no_typmod() {
     let pgarbor::StatementResult::Rows { columns, .. } = &out[0].result else { panic!("no rows") };
     assert_eq!(columns[0].type_mod, -1);
 }
+
+/// Each session names record shapes in its own registry, also inside SQL run by functions.
+#[test]
+fn record_shapes_belong_to_a_session() {
+    let db = Database::in_memory().unwrap();
+    let mut first = session(&db, "main");
+    execute(
+        &mut first,
+        "CREATE FUNCTION n() RETURNS bigint LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN (SELECT count(*) FROM (SELECT DISTINCT row(x) FROM (VALUES (1),(1)) t(x)) u); END $$",
+    );
+    execute(&mut first, "PREPARE p AS SELECT DISTINCT row(1,2)");
+    let mut second = session(&db, "main");
+    for s in [&mut first, &mut second] {
+        assert_eq!(rows(s, "SELECT n()"), vec![vec![Datum::Int8(1)]]);
+    }
+    assert_eq!(rows(&mut first, "EXECUTE p").len(), 1);
+}
+
+/// A shaped record keeps its declared column types against an opaque value that matches them.
+#[test]
+fn shaped_and_opaque_records_use_declared_types() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION p() RETURNS record LANGUAGE sql AS $$ select row(1,'a'::char(3)) $$");
+    assert_eq!(
+        rows(&mut s, "SELECT row(1,'a'::bpchar) = p(), p() = row(1,'a'::bpchar)"),
+        vec![vec![Datum::Bool(true), Datum::Bool(true)]]
+    );
+}

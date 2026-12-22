@@ -480,10 +480,10 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     if let Some((lt, rt)) = differing_shapes(ctx) {
         return Ok(shaped_cmp(ctx.env, &lt, &rt, a, b, true)? == Ordering::Equal);
     }
-    let ty = comparison_type(ctx)?;
+    let ty = comparison_type(ctx, a, b)?;
     // A known column type says how to compare NULLs, so only a shapeless record needs the
     // first-NULL handling below.
-    if ty.oid != oids::RECORD || anon_record::field_types(ty).is_some() {
+    if ty.oid != oids::RECORD || anon_record::field_types(ctx.env, ty).is_some() {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
@@ -513,24 +513,32 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     match differing_shapes(ctx) {
         Some((lt, rt)) => shaped_cmp(ctx.env, &lt, &rt, a, b, false),
-        None => compare::cmp_datums(ctx.env, comparison_type(ctx)?, a, b),
+        None => compare::cmp_datums(ctx.env, comparison_type(ctx, a, b)?, a, b),
     }
 }
 
 type Shape = Arc<[TypeId]>;
 
-/// The type both operands are compared as, when their shapes do not differ column by column. If the
-/// operand types differ and either has no known shape, neither side's shape describes the other, so
-/// both are compared by their runtime values.
-fn comparison_type(ctx: &FuncCtx) -> Result<TypeId> {
+/// The type both operands are compared as, when their shapes do not differ column by column. When
+/// an anonymous operand's type differs from the other's, a known shape still describes both if
+/// their runtime values are alike; otherwise both are compared by those values. Either way the
+/// choice does not depend on the order of the operands.
+fn comparison_type(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<TypeId> {
     for &ty in ctx.arg_types {
         anon_record::check_shape(ty)?;
     }
     let first = rec_type(ctx);
-    match ctx.arg_types.get(1) {
-        Some(&second) if first.oid == oids::RECORD && first != second => Ok(TypeId::RECORD),
-        _ => Ok(first),
-    }
+    let second = match ctx.arg_types.get(1) {
+        Some(&second) if first.oid == oids::RECORD && first != second => second,
+        _ => return Ok(first),
+    };
+    let (x, y) = record_pair(a, b)?;
+    let alike = x.len() == y.len()
+        && x.iter().zip(y).all(|(a, b)| a.is_null() || b.is_null() || std::mem::discriminant(a) == std::mem::discriminant(b));
+    let shaped = [first, second]
+        .into_iter()
+        .find(|&ty| anon_record::field_types(ctx.env, ty).is_some_and(|types| types.len() == x.len()));
+    Ok(shaped.filter(|_| alike).unwrap_or(TypeId::RECORD))
 }
 
 /// The column types of two anonymous operands, when both are known and they are not the same.
@@ -539,7 +547,7 @@ fn differing_shapes(ctx: &FuncCtx) -> Option<(Shape, Shape)> {
     if l == r {
         return None;
     }
-    Some((anon_record::field_types(l)?, anon_record::field_types(r)?))
+    Some((anon_record::field_types(ctx.env, l)?, anon_record::field_types(ctx.env, r)?))
 }
 
 /// PG `record_cmp` / `record_eq` over two anonymous records of different shapes: columns are
@@ -567,7 +575,7 @@ fn shaped_cmp(env: &dyn TypeEnv, lt: &[TypeId], rt: &[TypeId], a: &Datum, b: &Da
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            (false, false) => match (anon_record::field_types(l), anon_record::field_types(r)) {
+            (false, false) => match (anon_record::field_types(env, l), anon_record::field_types(env, r)) {
                 (Some(ln), Some(rn)) if l != r => shaped_cmp(env, &ln, &rn, a, b, eq)?,
                 _ => {
                     let ty = if nested { TypeId::RECORD } else { l };
