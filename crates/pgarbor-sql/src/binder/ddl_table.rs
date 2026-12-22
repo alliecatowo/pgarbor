@@ -607,27 +607,40 @@ fn bind_column_clauses(
         let mut saw_not_null = false;
         let mut saw_identity = false;
         let mut saw_generated = false;
-        let clause_starts = column_clause_starts(b, def);
+        // Source positions are used only when every clause option has its keyword found in order.
+        let clause_count = def.options.iter().filter(|o| clause_kw_of(&o.option).is_some()).count();
+        let clause_starts = match column_clause_starts(b, def) {
+            found if found.len() == clause_count => found,
+            _ => Vec::new(),
+        };
         let mut clause_idx = 0usize;
         for opt in &def.options {
-            // Where PG's `Constraint.location` (the DEFAULT / GENERATED keyword) of this clause is.
-            let clause_pos = if matches!(opt.option, ColumnOption::Default(_) | ColumnOption::Generated { .. }) {
-                let p = clause_starts.get(clause_idx).copied();
-                clause_idx += 1;
-                p
-            } else {
-                None
+            // Where PG's `Constraint.location` (the DEFAULT / GENERATED / NULL / NOT keyword) of this
+            // clause is.
+            let clause_pos = match clause_kw_of(&opt.option) {
+                Some(kw) => {
+                    let p = clause_starts.get(clause_idx).filter(|(found, _)| *found == kw).map(|(_, p)| *p);
+                    clause_idx += 1;
+                    p
+                }
+                None => None,
             };
             match &opt.option {
                 ColumnOption::Null => {
                     if saw_not_null || columns[i].serial.is_some() || saw_identity {
-                        return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
+                        return Err(diag::with_position(
+                            column_error("conflicting NULL/NOT NULL declarations", &col_name, table),
+                            clause_pos,
+                        ));
                     }
                     saw_null = true;
                 }
                 ColumnOption::NotNull => {
                     if saw_null {
-                        return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
+                        return Err(diag::with_position(
+                            column_error("conflicting NULL/NOT NULL declarations", &col_name, table),
+                            clause_pos,
+                        ));
                     }
                     saw_not_null = true;
                     let constraint_name = opt.name.as_ref().map(|n| b.ident(n));
@@ -743,7 +756,16 @@ fn bind_column_clauses(
                         }
                         None => {
                             if saw_identity {
-                                return Err(column_error("multiple identity specifications", &col_name, table));
+                                return Err(diag::with_position(
+                                    column_error("multiple identity specifications", &col_name, table),
+                                    clause_pos,
+                                ));
+                            }
+                            if saw_null {
+                                return Err(diag::with_position(
+                                    column_error("conflicting NULL/NOT NULL declarations", &col_name, table),
+                                    clause_pos,
+                                ));
                             }
                             saw_identity = true;
                             let oid: Oid = columns[i].type_id.oid;
@@ -897,16 +919,40 @@ fn flag_at(flags: &[bool], attnum: i16) -> bool {
     attnum_index(attnum).and_then(|i| flags.get(i)).copied().unwrap_or(false)
 }
 
-/// Positions of the top-level `DEFAULT` / `GENERATED` keywords of a column definition, in
-/// source order (`BY DEFAULT` of an identity clause is not a DEFAULT clause). Scanning starts at the
-/// column name and stops at the comma or parenthesis that ends the definition.
-fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
+/// The column clause keywords whose source position PG reports for a column-definition error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClauseKw {
+    Default,
+    Generated,
+    Null,
+    NotNull,
+}
+
+/// The keyword kind of a column option that starts a clause scanned by [`column_clause_starts`].
+fn clause_kw_of(option: &ColumnOption) -> Option<ClauseKw> {
+    match option {
+        ColumnOption::Default(_) => Some(ClauseKw::Default),
+        ColumnOption::Generated { .. } => Some(ClauseKw::Generated),
+        ColumnOption::Null => Some(ClauseKw::Null),
+        ColumnOption::NotNull => Some(ClauseKw::NotNull),
+        _ => None,
+    }
+}
+
+/// Positions of the top-level `DEFAULT` / `GENERATED` / `NULL` / `NOT NULL` keywords of a column
+/// definition, in source order (`BY DEFAULT` of an identity clause is not a DEFAULT clause, and the
+/// `NULL` of `DEFAULT NULL` or `IS NULL` is not a clause). Scanning starts at the column name and
+/// stops at the comma or parenthesis that ends the definition. The caller uses the list only when
+/// it has one entry per clause option, in the same order.
+fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<(ClauseKw, u32)> {
     let mut out = Vec::new();
     let Some(start) = b.src.byte_offset(def.name.span.start) else { return out };
     let Some(text) = b.src.text().get(start..) else { return out };
     let bytes = text.as_bytes();
     let (mut i, mut depth) = (0usize, 0usize);
     let mut prev = String::new();
+    // Byte offset (within `text`) of the top-level `NOT` that directly precedes the current word.
+    let mut not_at: Option<usize> = None;
     while i < bytes.len() {
         let c = bytes[i];
         match c {
@@ -957,8 +1003,22 @@ fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
                     i += 1;
                 }
                 let word = text[w0..i].to_ascii_uppercase();
-                if depth == 0 && ((word == "DEFAULT" && prev != "BY") || word == "GENERATED") {
-                    out.push(b.src.pos_of_byte(start + w0));
+                if depth == 0 {
+                    let at = |out: &mut Vec<(ClauseKw, u32)>, kw: ClauseKw, off: usize| {
+                        out.push((kw, b.src.pos_of_byte(start + off)));
+                    };
+                    match word.as_str() {
+                        "DEFAULT" if prev != "BY" => at(&mut out, ClauseKw::Default, w0),
+                        "GENERATED" => at(&mut out, ClauseKw::Generated, w0),
+                        "NOT" => not_at = (prev != "IS").then_some(w0),
+                        "NULL" if prev == "NOT" => {
+                            if let Some(off) = not_at {
+                                at(&mut out, ClauseKw::NotNull, off);
+                            }
+                        }
+                        "NULL" if prev != "IS" && prev != "DEFAULT" => at(&mut out, ClauseKw::Null, w0),
+                        _ => {}
+                    }
                 }
                 prev = word;
             }
