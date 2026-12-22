@@ -204,26 +204,27 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str)
             }
             Err(e) => break Err(CliError::usage(format!("could not read from terminal: {e}"))),
         };
-        if !entry.is_empty() {
-            entry.push('\n');
-        }
-        entry.push_str(&line);
         line.push('\n');
-        let items = match splitter.push_line(&line) {
-            Ok(items) => items,
-            Err(e) => { e.render(ctx); break Ok(e.exit); }
-        };
-        if splitter.state() == SplitState::Empty {
-            if !entry.trim().is_empty() {
+        // A paste can return many lines at once, COPY data among them.
+        let mut stop = None;
+        for piece in line.split_inclusive('\n') {
+            let before = splitter.state();
+            let items = match splitter.push_line(piece) {
+                Ok(items) => items,
+                Err(e) => { e.render(ctx); stop = Some(Ok(e.exit)); break; }
+            };
+            if let Some(done) = history_entry(&mut entry, piece, &before, &splitter.state()) {
                 // Losing a history entry must not stop the session.
-                let _ = editor.add_history_entry(entry.as_str());
+                let _ = editor.add_history_entry(done);
             }
-            entry.clear();
+            match process_items(ctx, session, &mut settings, branch, items) {
+                Ok(true) => { stop = Some(Ok(Exit::OK)); break; }
+                Ok(false) => (),
+                Err(e) => { stop = Some(Err(e)); break; }
+            }
         }
-        match process_items(ctx, session, &mut settings, branch, items) {
-            Ok(true) => break Ok(Exit::OK),
-            Ok(false) => (),
-            Err(e) => break Err(e),
+        if let Some(result) = stop {
+            break result;
         }
     };
     if let Some(path) = &history {
@@ -232,6 +233,22 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str)
         }
     }
     result
+}
+
+/// Add an input line, which took the splitter from `before` to `after`, to the pending `entry`,
+/// and return the entry once its command is complete. As in psql, COPY data and its terminator
+/// stay out of history.
+fn history_entry(entry: &mut String, line: &str, before: &SplitState, after: &SplitState) -> Option<String> {
+    if *before == SplitState::InCopyData {
+        return None;
+    }
+    entry.push_str(line);
+    if !matches!(after, SplitState::Empty | SplitState::InCopyData) {
+        return None;
+    }
+    let done = std::mem::take(entry);
+    let done = done.strip_suffix('\n').unwrap_or(&done);
+    (!done.trim().is_empty()).then(|| done.to_string())
 }
 
 fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {
@@ -286,6 +303,19 @@ mod tests {
         assert_eq!(prompt(SplitState::InDollarQuote("tag".into()), "db", "b", TxnStatus::Idle, true), "db[b]...$# ");
         assert_eq!(prompt(SplitState::InBlockComment(1), "db", "b", TxnStatus::Idle, true), "db[b]...*# ");
         assert_eq!(prompt(SplitState::InParen(1), "db", "b", TxnStatus::Idle, true), "db[b]...(# ");
+    }
+
+    #[test]
+    fn history_keeps_commands_and_drops_copy_data() {
+        let mut splitter = ScriptSplitter::new();
+        let mut entry = String::new();
+        let mut history = Vec::new();
+        for line in ["copy t\n", "from stdin;\n", "secret\n", "\\.\n", "select\n", "1;\n"] {
+            let before = splitter.state();
+            splitter.push_line(line).expect("valid script");
+            history.extend(history_entry(&mut entry, line, &before, &splitter.state()));
+        }
+        assert_eq!(history, ["copy t\nfrom stdin;", "select\n1;"]);
     }
 
     #[test]
