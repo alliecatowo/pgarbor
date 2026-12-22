@@ -176,3 +176,17 @@ fn database_owner_resets_only_settings_it_may_change() {
     execute(&mut s, "ALTER DATABASE postgres RESET ALL");
     assert!(rows(&mut s, config).is_empty() || rows(&mut s, config) == vec![vec![Datum::Null]]);
 }
+
+#[test]
+fn set_database_tablespace_resolves_the_destination() {
+    let (_db, mut s) = setup();
+    let code = |s: &mut Session, sql: &str| s.simple_query(sql).expect_err("rejected").sqlstate.code().to_string();
+    assert_eq!(code(&mut s, "ALTER DATABASE template1 SET TABLESPACE nosuch"), "42704");
+    assert_eq!(code(&mut s, "ALTER DATABASE template1 SET TABLESPACE pg_global"), "22023");
+    execute(&mut s, "ALTER DATABASE template1 SET TABLESPACE pg_default");
+    assert_eq!(code(&mut s, "ALTER DATABASE postgres SET TABLESPACE nosuch"), "55006");
+    assert_eq!(code(&mut s, "ALTER DATABASE nosuch SET TABLESPACE nosuch"), "3D000");
+    execute(&mut s, "CREATE ROLE member");
+    execute(&mut s, "SET ROLE member");
+    assert_eq!(code(&mut s, "ALTER DATABASE template1 SET TABLESPACE nosuch"), "42501");
+}

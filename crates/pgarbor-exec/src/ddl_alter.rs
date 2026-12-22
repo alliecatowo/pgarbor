@@ -237,8 +237,8 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let guc = cx.se.guc;
             run_plain(cx, |d| d.reset_database_config_all(name, |setting| guc.check_reset(setting).is_ok()))?;
         }
-        AlterAction::DatabaseTablespace { name, .. } => {
-            run_plain(cx, |d| d.alter_database_tablespace(name))?;
+        AlterAction::DatabaseTablespace { name, tablespace } => {
+            run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
         }
         AlterAction::DatabaseOptions { name, allow_conn, conn_limit, is_template } => {
             let (allow_conn, conn_limit, is_template) = (*allow_conn, *conn_limit, *is_template);

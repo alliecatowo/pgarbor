@@ -300,12 +300,30 @@ impl<'a> CatalogTxn<'a> {
         Ok(db.oid)
     }
 
-    /// `ALTER DATABASE db SET TABLESPACE t`: the database must exist (3D000). Moving the database's files
-    /// is not implemented, so a database that exists is reported as unsupported.
-    pub fn alter_database_tablespace(&mut self, name: &str) -> Result<()> {
+    /// `ALTER DATABASE db SET TABLESPACE t` in PG `movedb` order: the database (3D000), its
+    /// ownership, not the open one (55006), the tablespace (42704), CREATE on it (42501) and not
+    /// `pg_global` (22023). Every database is in `pg_default`, so what remains changes nothing.
+    pub fn alter_database_tablespace(&mut self, name: &str, tablespace: &str) -> Result<()> {
         let snap = self.snapshot()?;
-        snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
-        Err(PgError::unimplemented("CAT-09", "ALTER DATABASE SET TABLESPACE"))
+        let current = self.current_user();
+        let session_db = self.session_database()?;
+        let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
+        let graph = RoleGraph::build(&snap, session_db)?;
+        check_database_owner(&graph, db, current)?;
+        if db.oid == session_db {
+            return Err(PgError::new(SqlState::OBJECT_IN_USE, "cannot change the tablespace of the currently open database"));
+        }
+        let target = crate::builtin::TABLESPACES.iter().find(|t| t.name == tablespace).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{tablespace}\" does not exist"))
+        })?;
+        // GRANT on a tablespace is unsupported, so only its owner and superusers have CREATE.
+        if !graph.is_superuser(current) && !graph.has_privs_of_role(current, target.owner)? {
+            return Err(crate::errors::permission_denied_for("tablespace", tablespace));
+        }
+        if target.name == "pg_global" {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "pg_global cannot be used as default tablespace"));
+        }
+        Ok(())
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.
