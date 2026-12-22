@@ -157,3 +157,27 @@ fn a_built_in_key_beside_a_user_class_keeps_its_collation() {
     assert!(plan.starts_with("Index Scan using u_i on u"), "{plan}");
     assert_eq!(column(&mut s, "SELECT s FROM u WHERE v |=| 1"), "a A b B");
 }
+/// citext has a key encoding of its own, which a class with another equality must not use.
+#[test]
+fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE EXTENSION citext;
+         CREATE FUNCTION ns_eq(citext, citext) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT
+           AS $$ BEGIN RETURN replace($1::text, ' ', '') = replace($2::text, ' ', ''); END $$;
+         CREATE FUNCTION ns_hash(citext) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT
+           AS $$ SELECT hashtext(replace($1::text, ' ', '')) $$;
+         CREATE OPERATOR === (leftarg = citext, rightarg = citext, procedure = ns_eq, commutator = ===);
+         CREATE OPERATOR CLASS ns_ops FOR TYPE citext USING hash AS OPERATOR 1 ===, FUNCTION 1 ns_hash(citext);
+         CREATE TABLE c (v citext);
+         INSERT INTO c VALUES ('a b'), ('ab'), ('AB'), ('c');
+         CREATE INDEX c_ns ON c USING hash (v ns_ops);
+         CREATE INDEX c_default ON c USING hash (v);
+         SET enable_seqscan = off",
+    );
+    // PostgreSQL 18.6: the class compares as text does, the default one of citext without case.
+    assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v === 'ab' ORDER BY v::text COLLATE \"C\""), "a b ab");
+    assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v = 'Ab' ORDER BY v::text COLLATE \"C\""), "AB ab");
+}

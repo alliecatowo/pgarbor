@@ -323,11 +323,8 @@ fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
                 Some(KeyRule::Compared)
             }
         }
-        // Values are equal exactly when their keys are, which holds for the type's own equality only.
-        // Any other class hashes with its own function.
-        IndexMethod::Hash if order.is_some_and(|o| equality_is_own(env, class.family, class.input_type, o)) => {
-            Some(KeyRule::Hash)
-        }
+        // Only the class knows which values its operator calls equal, so its function hashes them, also
+        // for a type whose key encoding has an equality of its own.
         IndexMethod::Hash => Some(KeyRule::HashBy),
         // Every row with a key is read and the operator itself is rechecked.
         IndexMethod::Gist | IndexMethod::SpGist => Some(KeyRule::Scan),
@@ -347,19 +344,6 @@ fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
             matches!(opcinfo, "brin_minmax_opcinfo" | "brin_inclusion_opcinfo").then_some(KeyRule::Scan)
         }
     }
-}
-
-/// Whether the equality of the hash family `family` on `ty` is the one the keys of `order` follow. The
-/// index stores the encoded value, not what the family's hash function returns, so a probe under another
-/// equality would miss rows.
-fn equality_is_own(env: &CatalogEnv, family: Oid, ty: Oid, order: contrib::Order) -> bool {
-    let equality = env.snapshot().user_opfamily(family).and_then(|family| {
-        family.operators.iter().find(|o| o.strategy == 1 && o.lefttype == ty && o.righttype == ty)
-    });
-    let symbol = equality
-        .and_then(|o| env.operator_info(o.operator))
-        .and_then(|o| env.snapshot().function(o.proc));
-    symbol.is_some_and(|f| f.body == order.equality_symbol())
 }
 
 /// Whether `opclass` orders its keys by an extension type's own comparison. Such an index is kept up
