@@ -246,9 +246,9 @@ fn fire_action_on(
                 Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
             }
         }
-        FkAction::Cascade | FkAction::SetNull => change_referencing(ex, fk_td, fk, action, old_key, new_key),
+        FkAction::Cascade | FkAction::SetNull => change_as_owner(ex, fk_td, fk, action, old_key, new_key),
         FkAction::SetDefault => {
-            change_referencing(ex, fk_td, fk, action, old_key, new_key)?;
+            change_as_owner(ex, fk_td, fk, action, old_key, new_key)?;
             check_parent_gone(ex, fk_td, fk, old_key)
         }
     }
@@ -274,6 +274,20 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
         check_row(ex, &fk_td, &fk, &row)?;
     }
     Ok(())
+}
+
+/// After DETACH PARTITION, a referencing row that lost its parent pointed into the departed
+/// partition: report it as PostgreSQL's removal check does. Other errors pass through.
+pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str) -> PgError {
+    if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION {
+        return err;
+    }
+    let referencing = err.table.clone().unwrap_or_default();
+    let key = err.detail.as_deref().and_then(|d| d.rsplit_once(" is not present in table ")).map(|(k, _)| k);
+    err.detail = key.map(|k| format!("{k} is still referenced from table \"{referencing}\"."));
+    err.message = format!("removing partition \"{partition}\" violates foreign key constraint \"{name}\"");
+    err.constraint = Some(name.to_string());
+    err
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -698,6 +712,27 @@ fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datu
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
 /// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
+/// [`change_referencing`] as the owner of the referencing table (PG `ri_PerformCheck`), so the
+/// triggers, defaults and queued events of the changed rows see that role.
+fn change_as_owner(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    action: FkAction,
+    old_key: &[Datum],
+    new_key: Option<&[Datum]>,
+) -> Result<()> {
+    let user = ex.cx.se.env.current_user();
+    let owner = ex.cx.se.env.snapshot().relation(fk_td.oid).map_or(user, |r| r.owner);
+    if owner == user {
+        return change_referencing(ex, fk_td, fk, action, old_key, new_key);
+    }
+    let rt = &mut *ex.rt;
+    crate::plfunc::as_user(ex.cx, owner, |cx| {
+        change_referencing(&mut Executor::new(rt, cx), fk_td, fk, action, old_key, new_key)
+    })
+}
+
 fn change_referencing(
     ex: &mut Executor,
     fk_td: &TableDesc,

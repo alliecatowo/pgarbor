@@ -106,10 +106,11 @@ fn attach(db: &Database, branch: &BranchRef, opts: SessionOptions, internal: boo
             ))
         }
     };
-    if database.oid != POSTGRES_DATABASE_OID {
+    // The compiled-in templates have no tree to connect to.
+    if database.oid != POSTGRES_DATABASE_OID && database.oid < pgarbor_common::FIRST_NORMAL_OID {
         return Err(fatal_err(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("database \"{}\" is not supported: only database \"postgres\" exists", database.name),
+            format!("database \"{}\" is not supported: connecting to a built-in template database", database.name),
         ));
     }
     // PG InitPostgres: superusers may connect to a database that does not allow connections.
@@ -195,9 +196,11 @@ fn build_session(
         record_shapes: Default::default(),
         prepared: PreparedStore::default(),
         portals: PortalStore::default(),
+        cursor_positions: None,
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),
+        signatures: RefCell::default(),
         error_since_sync: false,
         pipelining: false,
         closed: false,

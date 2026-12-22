@@ -186,7 +186,14 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
     let (keys, residual) = extract_equi_keys(st, &j.quals, &j.left.rels, &j.right.rels)?;
     if keys.is_empty() {
         if j.join_type == JoinType::Full {
-            return Err(full_join_error());
+            // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE`
+            // or `ON FALSE` is a join without keys: a hash join with one bucket does it.
+            if !residual.iter().all(|q| matches!(q.kind, ExprKind::Const(_))) {
+                return Err(full_join_error());
+            }
+            let left_node = planner::plan_logical(st, &j.left)?;
+            let right_node = planner::plan_logical(st, &j.right)?;
+            return plan_hash_join(st, j, left_node, right_node, &[], residual);
         }
         if let Some(node) = try_bitmap_nested_loop(st, j, &residual)? {
             return Ok(node);
@@ -648,7 +655,7 @@ fn try_index_nested_loop(
         let marked = mark_outer(k.left.clone())?;
         scan2.quals.push(op_conjunct(k.op.clone(), k.right.clone(), marked));
     }
-    let mut inner = index::choose_scan(st, &scan2, None, false)?;
+    let mut inner = index::choose_lookup(st, &scan2)?;
     if !matches!(inner.kind, NodeKind::IndexScan(_)) {
         return Ok(IndexTry::Skipped(left));
     }
@@ -679,8 +686,8 @@ fn try_index_nested_loop(
     let qual = simplify::make_and(qual_parts);
     // A MERGE target can be the inner side: keep the trailing rowid slot `planner` gives a plain scan.
     if scan.with_rowid {
-        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::INT8));
-        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+        inner.vars.push(BoundExpr::column(0, scan.rt_index, crate::planner::CTID_ATTNUM, TypeId::TID));
+        inner.out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
     }
     let node = build_nested_loop(st, j.join_type, left, inner, qual, params, keys.len(), nother)?;
     Ok(IndexTry::Used(node))
@@ -921,6 +928,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             for k in n.bounds.eq.iter_mut() {
                 match k {
                     KeyEq::Value(e) | KeyEq::AnyOf(e) => map_in_place(e, f)?,
+                    KeyEq::IsNull => {}
                 }
             }
             map_range(&mut n.bounds.lower, f)?;
@@ -933,7 +941,8 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::BitmapIndexScan(n) => {
-            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+            let bounds = n.bounds.iter_mut().flat_map(|b| b.values_mut());
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()).chain(bounds) {
                 map_in_place(value, f)?;
             }
             map_list(&mut n.index_cond, f)?;

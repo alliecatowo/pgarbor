@@ -32,9 +32,8 @@
 //!    `has_srf` from `sel.has_target_srfs`.
 //! 7. **DISTINCT / ORDER BY / LIMIT / locking**: `sort_limit::build_sort_limit_distinct` appends
 //!    `Distinct`/`Sort`/`Limit` and a final projection dropping junk entries (`n_visible`), `LockRows`
-//!    for `q.locking` (applied above step 3, see `wrap_lock_rows`). With locking and ORDER BY, a
-//!    `Sort` sits below `LockRows` and `Limit` pulls from the lock, as in PostgreSQL, so SKIP LOCKED
-//!    skips held rows before LIMIT counts them.
+//!    for `q.locking` (applied above step 3, see `wrap_lock_rows`; LIMIT without ORDER BY then locks
+//!    only the rows pulled; with ORDER BY the rows are sorted below `LockRows`, so the same holds).
 //! `QueryBody::Values` -> a `Values` scan wrapped by sort/limit; `QueryBody::SetOp` ->
 //! `setop::build_setop` then sort/limit. CTEs of the query are registered first with
 //! `cte::register_ctes` (they must be available to every reference, including from sub-queries).
@@ -48,8 +47,10 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::binder::rule_walk::walk_select;
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
+use crate::planner::CTID_ATTNUM;
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
@@ -98,10 +99,25 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
 /// Build the part of a SELECT block below ORDER BY/LIMIT (steps 1-6). Runs inside the query level
 /// opened by [`build_query`] (it does not enter a level itself).
 pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
-    let with_rowid = rowid_range_indexes(sel, q);
+    // PG `is_degenerate_grouping`: HAVING with neither aggregates nor GROUP BY yields one row or none
+    // whatever the input holds, so FROM and WHERE are never evaluated.
+    let one_group;
+    let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
+        one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
+        &one_group
+    } else {
+        sel
+    };
+    let locked = rowid_range_indexes(sel, q);
+    let mut refs = row_identity_refs(sel)?;
+    let mut ctids: Vec<u32> = refs.iter().filter(|r| r.1 == CTID_ATTNUM).map(|r| r.0).collect();
+    refs.retain(|r| r.1 != CTID_ATTNUM);
+    ctids.sort_unstable();
+    ctids.dedup();
+    let with_rowid: Vec<u32> = locked.iter().chain(&ctids).copied().collect();
     let mut plan = build_from_clause(st, sel, &with_rowid)?;
-    let refs = row_identity_refs(sel)?;
-    add_table_identity(&mut plan, sel, &refs, false)?;
+    check_ctid_scans(st, &plan, &ctids)?;
+    add_table_identity(&mut plan, sel, &refs, &locked, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -111,8 +127,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
-    if sort_limit::sorted_below_lock(Some(sel), q) {
-        plan = sort_below_lock(st, plan, sel, q)?;
+    if sort_limit::sorts_below_lock(sel, q) {
+        plan = sort_limit::sort_below_lock(plan, sel, q)?;
     }
     plan = wrap_lock_rows(plan, sel, q)?;
     let grouped = sel.has_aggs || sel.having.is_some() || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
@@ -143,13 +159,55 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<Vec<(u32, i16, bool)>> {
     }
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
+            if c.levels_up == depth && matches!(c.attnum, 0 | -6 | CTID_ATTNUM) {
                 refs.push((c.rt_index, c.attnum, depth > 0));
             }
         }
         Ok(false)
     })?;
     Ok(refs)
+}
+
+/// Range entries whose `ctid` the WHERE clause or the FROM items of an UPDATE, DELETE or MERGE read.
+pub(crate) fn ctid_refs(entries: &[RangeEntry], from: &[FromItem], quals: &[&BoundExpr]) -> Result<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut note = |e: &mut BoundExpr, depth: u32| {
+        if let ExprKind::Column(c) = &e.kind {
+            if c.levels_up == depth && c.attnum == CTID_ATTNUM && !out.contains(&c.rt_index) {
+                out.push(c.rt_index);
+            }
+        }
+        Ok(false)
+    };
+    for q in quals {
+        walk_expr(&mut (*q).clone(), 0, &mut note)?;
+    }
+    for item in from {
+        walk_from(&mut item.clone(), 0, &mut note)?;
+    }
+    walk_range(&mut entries.to_vec(), 0, &mut note)?;
+    Ok(out)
+}
+
+/// The scans of `ctids` must produce one `ctid` per stored row. Virtual relations have no stored rows,
+/// and the identity slot of an inheritance tree also names the member (`inherit::member_rowid`).
+pub(crate) fn check_ctid_scans(st: &PlannerState, plan: &LogicalPlan, ctids: &[u32]) -> Result<()> {
+    match &plan.node {
+        LogicalNode::Scan(scan) if ctids.contains(&scan.rt_index) => {
+            if matches!(scan.source, ScanSource::Table { is_virtual: true, .. }) {
+                return Err(PgError::unimplemented("PLN-01", "ctid of a system catalog or sequence"));
+            }
+            if st.is_inherit_scan(plan.level, scan.rt_index) {
+                return Err(PgError::unimplemented("PLN-01", "ctid of a partitioned table or inheritance parent"));
+            }
+            Ok(())
+        }
+        LogicalNode::Join(j) => {
+            check_ctid_scans(st, &j.left, ctids)?;
+            check_ctid_scans(st, &j.right, ctids)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Carry table identity through joins as a real slot, so outer joins null-extend it too.
@@ -160,6 +218,7 @@ fn add_table_identity(
     plan: &mut LogicalPlan,
     sel: &BoundSelect,
     refs: &[(u32, i16, bool)],
+    locked: &[u32],
     nullable: bool,
 ) -> Result<()> {
     match &mut plan.node {
@@ -172,7 +231,7 @@ fn add_table_identity(
                 return Ok(());
             }
             if refs.iter().any(|&(r, ..)| r == rt) {
-                if scan.with_rowid {
+                if scan.with_rowid && locked.contains(&rt) {
                     // Sub-queries can build the row from its columns; only a direct reference needs
                     // the identity slot.
                     if refs.iter().all(|&(r, _, nested)| r != rt || nested) {
@@ -187,8 +246,8 @@ fn add_table_identity(
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, refs, left_nullable)?;
-            add_table_identity(&mut j.right, sel, refs, right_nullable)?;
+            add_table_identity(&mut j.left, sel, refs, locked, left_nullable)?;
+            add_table_identity(&mut j.right, sel, refs, locked, right_nullable)?;
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }
@@ -295,7 +354,22 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 _ => None,
             })
         }
-        RangeKind::Subquery { query } => ScanSource::Subquery(build_query(st, query)?),
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => {
+            let mut query = query.clone();
+            if let QueryBody::Select(sel) = &mut query.body {
+                if let Some(table) = sel.range_table.first_mut() {
+                    table.access.select_cols = entry.access.select_cols.clone();
+                }
+            }
+            ScanSource::Subquery(build_query(st, &query)?)
+        }
+        RangeKind::Subquery { query } => {
+            if let Some(view) = entry.access.view {
+                let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+            }
+            ScanSource::Subquery(build_query(st, query)?)
+        }
         RangeKind::Function { funcs, with_ordinality } => {
             let mut items: Vec<FunctionItem> = Vec::with_capacity(funcs.len());
             for f in funcs {
@@ -314,6 +388,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 items.push(FunctionItem {
                     expr: f.expr.clone(),
                     columns: f.columns.iter().map(|c| c.ty).collect(),
+                    names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });
             }
             ScanSource::Function {
@@ -617,19 +692,6 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     out.sort_unstable();
     out.dedup();
     out
-}
-
-/// One `LogicalLockRows` per locking clause (PG `create_lockrows_path`), each locking the tables the
-/// clause names (`of` empty = every base table of the block). Only base tables carry a row identity;
-/// a subquery or function in a locking clause is not supported yet.
-/// Sort the FROM/WHERE rows by the ORDER BY target expressions, below LockRows.
-fn sort_below_lock(st: &mut PlannerState, plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
-    let mut targets: Vec<BoundExpr> = Vec::with_capacity(sel.target_list.len());
-    for target in &sel.target_list {
-        targets.push(simplify::simplify_expr(st, target.expr.clone())?);
-    }
-    let keys = sort_limit::sort_key_specs(&q.order_by, &targets)?;
-    Ok(sort_limit::wrap_sort(plan, keys))
 }
 
 fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {

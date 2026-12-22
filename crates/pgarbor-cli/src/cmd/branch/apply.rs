@@ -1,10 +1,12 @@
 //! `pgarbor branch apply`: carry a branch's row changes to the branch it was forked from.
 use serde::Serialize;
 
+use pgarbor::Database;
+
+use crate::branch_ops::{self, BranchOp};
 use crate::cli::BranchApplyArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
-use crate::{open, paths};
 
 #[derive(Serialize)]
 struct Report {
@@ -13,6 +15,7 @@ struct Report {
     applied: bool,
     dry_run: bool,
     conflicts: Vec<String>,
+    changes: Vec<String>,
     inserted: u64,
     updated: u64,
     deleted: u64,
@@ -20,10 +23,11 @@ struct Report {
 }
 
 pub fn apply(ctx: &mut Ctx, args: &BranchApplyArgs) -> CliResult<Exit> {
-    let path = paths::resolve_db(None, args.db.db.as_deref())?;
-    let db = open::open_database(&path, &open::OpenSpec::existing())?;
-    let report = db.apply_branch(&args.name, args.dry_run).map_err(CliError::from)?;
-    db.close().map_err(CliError::from)?;
+    branch_ops::run(ctx, &args.db, BranchOp::Apply { name: args.name.clone(), dry_run: args.dry_run })
+}
+
+pub(crate) fn apply_on(ctx: &mut Ctx, db: &Database, name: &str, dry_run: bool) -> CliResult<Exit> {
+    let report = db.apply_branch(name, dry_run).map_err(CliError::from)?;
     let exit = if report.conflicts.is_empty() { Exit::OK } else { Exit::REFUSED };
 
     if ctx.json {
@@ -31,8 +35,9 @@ pub fn apply(ctx: &mut Ctx, args: &BranchApplyArgs) -> CliResult<Exit> {
             branch: report.branch,
             parent: report.parent,
             applied: report.applied,
-            dry_run: args.dry_run,
+            dry_run,
             conflicts: report.conflicts,
+            changes: report.changes,
             inserted: report.inserted,
             updated: report.updated,
             deleted: report.deleted,
@@ -52,5 +57,10 @@ pub fn apply(ctx: &mut Ctx, args: &BranchApplyArgs) -> CliResult<Exit> {
         "{verb} \"{}\" to \"{}\": {} inserted, {} updated, {} deleted, {} sequences",
         report.branch, report.parent, report.inserted, report.updated, report.deleted, report.sequences
     ));
+    if dry_run {
+        for change in &report.changes {
+            ctx.out_line(&format!("  {change};"));
+        }
+    }
     Ok(exit)
 }

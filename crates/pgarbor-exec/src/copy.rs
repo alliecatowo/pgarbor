@@ -1170,7 +1170,7 @@ fn build_spec(table: &TargetTable, attnums: &[i16]) -> Result<InsertSpec> {
             defaults.push((tc.attnum, columns_to_input_refs(expr.clone())?));
         }
     }
-    Ok(InsertSpec { columns: attnums.to_vec(), defaults, generated, on_conflict: None })
+    Ok(InsertSpec { columns: attnums.to_vec(), defaults, supplied_checks: Vec::new(), generated, on_conflict: None })
 }
 
 /// Is this field NULL (the null string, unless the FORCE options say otherwise)?
@@ -1342,7 +1342,14 @@ impl CopyFrom<'_> {
 
     /// Convert, filter and insert one record; `false` when nothing was inserted.
     fn copy_row(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<bool> {
-        let Some(values) = self.row_values(ex, fields, place)? else { return Ok(false) };
+        let Some(values) = self.row_values(ex, fields, place)? else {
+            // PG `NextCopyFrom` computes the unlisted columns' defaults even for a row that
+            // `ON_ERROR ignore` then skips, so volatile ones (serial) advance.
+            for (_, default) in self.spec.defaults.iter() {
+                eval::eval(ex, default, &[])?;
+            }
+            return Ok(false);
+        };
         let row = dml_insert::assemble_row(ex, self.td, self.spec, &values)?;
         if let Some(w) = self.where_expr {
             if !eval::eval_qual(ex, w, &row)? {

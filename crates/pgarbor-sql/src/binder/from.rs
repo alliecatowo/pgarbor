@@ -191,7 +191,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
-                return bind_derived(b, subquery, true, alias.as_ref());
+                let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
+                let result = bind_derived(b, subquery, true, alias.as_ref());
+                b.scope_mut()?.in_from_subquery = outer;
+                return result;
             }
             let (base, saved) = hide_earlier_items(b)?;
             let hint_base = b.lateral_hint_items.len();
@@ -201,7 +204,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     (!only || ok).then_some((level, base + offset))
                 }));
             }
+            let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
             let result = bind_derived(b, subquery, false, alias.as_ref());
+            b.scope_mut()?.in_from_subquery = outer;
             b.lateral_hint_items.truncate(hint_base);
             for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
                 item.lateral_only = only;
@@ -210,12 +215,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
-            if alias.is_some() {
-                return Err(diag::unsupported_construct("alias on a parenthesized join", None));
-            }
+            let base = b.scope()?.namespace.len();
             let mut item = bind_table_factor(b, &table_with_joins.relation, lateral_ok)?;
             for j in &table_with_joins.joins {
                 item = join::bind_join(b, item, j)?;
+            }
+            if let Some(alias) = alias {
+                join::apply_join_alias(b, base, alias)?;
             }
             Ok(item)
         }
@@ -449,6 +455,16 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             return register_entry(b, entry);
         }
     }
+    // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
+    // was checked when it was defined.
+    if let Some(schema) = qn.schema.as_deref() {
+        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema") {
+            match env.namespace_for_use(schema) {
+                Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
+                _ => {}
+            }
+        }
+    }
     let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
         Ok(rel) => rel,
         Err(e) if qn.schema.is_none() && qn.catalog.is_none() && cte::is_future_cte(b, &qn.name) => {
@@ -500,7 +516,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
-        access: select_access(),
+        access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
@@ -549,7 +565,12 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
         b.views.push(rel.oid);
     }
     b.expanding_views.push(rel.oid);
+    // PG `setRuleCheckAsUser`: the view's relations are checked as its owner, unless it is
+    // `security_invoker`, which checks them as the current user even below another view.
+    let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
+    let outer = std::mem::replace(&mut b.check_as, check_as);
     let bound = select::bind_subselect(b, query, &names).map_err(stored_text_error);
+    b.check_as = outer;
     b.expanding_views.pop();
     let mut bound = bound?;
     // PG reports a view as the owner of its columns: `markTargetListOrigin` takes the view relation
@@ -582,7 +603,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
             if let Some(a) = alias {
                 apply_column_aliases(b, &mut entry, a)?;
             }
-            return register_entry(b, entry);
+            return register_derived(b, entry, alias.is_some());
         }
     }
     let bq = select::bind_subselect(b, subquery, &[])?;
@@ -602,7 +623,22 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
-    register_entry(b, entry)
+    register_derived(b, entry, alias.is_some())
+}
+
+/// Register a sub-select or VALUES item. Without an alias it has no name to refer to or to clash
+/// with (PG `addRangeTableEntryForSubquery`).
+fn register_derived(b: &mut Binder, entry: RangeEntry, named: bool) -> Result<FromItem> {
+    if named {
+        return register_entry(b, entry);
+    }
+    let rt = scope::add_range_entry(b, entry)?;
+    scope::add_namespace_for_range(b, rt, false, true)?;
+    if let Some(ns) = b.scope_mut()?.namespace.last_mut() {
+        ns.lateral_ok = true;
+        ns.lateral_only = false;
+    }
+    Ok(FromItem::Range(rt))
 }
 
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument

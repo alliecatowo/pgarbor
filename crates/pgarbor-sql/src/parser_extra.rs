@@ -137,6 +137,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterDomain => parse_alter_domain(&mut cx),
             Known::AlterDefaultPrivileges => parse_alter_default_privileges(&mut cx),
             Known::AlterDatabase => parse_alter_database(&mut cx),
+            Known::CreateDatabase => parse_create_database(&mut cx),
             Known::AlterMaterializedView => parse_alter_matview(&mut cx),
             Known::AlterIndex => parse_alter_index(&mut cx),
             Known::AlterView => parse_alter_view(&mut cx),
@@ -226,6 +227,7 @@ enum Known {
     /// `COMMENT ON CONSTRAINT`: sqlparser does not parse the object kind.
     CommentConstraint,
     Rule,
+    CreateDatabase,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
 }
@@ -246,6 +248,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["SET", "CONSTRAINTS"], Known::SetConstraints),
     (&["DO"], Known::Do),
     (&["DROP", "OWNED"], Known::DropOwned),
+    (&["CREATE", "DATABASE"], Known::CreateDatabase),
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
     (&["ALTER", "DOMAIN"], Known::AlterDomain),
@@ -1116,10 +1119,11 @@ fn ctas_execute(tokens: &[TokenWithSpan]) -> Option<usize> {
         Some(Token::Word(w)) => w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw),
         _ => false,
     };
-    if !word(0, "CREATE") {
+    let start = if word(0, "EXPLAIN") { (1..sig.len()).find(|&j| word(j, "CREATE"))? } else { 0 };
+    if !word(start, "CREATE") {
         return None;
     }
-    let mut i = 1;
+    let mut i = start + 1;
     while ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|w| word(i, w)) {
         i += 1;
     }
@@ -1154,7 +1158,20 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
     };
     let span = tokens[at].span;
     let placeholder = |token: Token| TokenWithSpan { token, span };
-    let mut create = tokens[..at].to_vec();
+    // `EXPLAIN [options]` in front of CREATE is parsed on its own, around a placeholder query.
+    let is_create = |t: &TokenWithSpan| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CREATE"));
+    let start = tokens[..at].iter().position(is_create).unwrap_or(0);
+    let explain = if tokens[..start].iter().any(|t| !matches!(t.token, Token::Whitespace(_))) {
+        let mut head = tokens[..start].to_vec();
+        head.push(placeholder(Token::make_keyword("SELECT")));
+        head.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
+        head.push(placeholder(Token::make_word("NULL", None)));
+        head.push(placeholder(Token::EOF));
+        Some(Box::new(crate::parser::parse_ast_tokens(&head, src)?))
+    } else {
+        None
+    };
+    let mut create = tokens[start..at].to_vec();
     create.push(placeholder(Token::make_keyword("SELECT")));
     create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
     create.push(placeholder(Token::make_word("NULL", None)));
@@ -1175,7 +1192,7 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
         cx.finish()?;
         Ok(statement)
     };
-    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?) })
+    Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?), explain })
 }
 
 fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
@@ -2021,6 +2038,48 @@ fn database_session_word(cx: &Cx<'_>) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// PG `CreatedbStmt`: any identifier is an option name (the binder rejects unknown ones).
+fn parse_create_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("CREATE")?;
+    cx.expect_word("DATABASE")?;
+    let name = cx.ident()?;
+    cx.word("WITH");
+    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    while !is_eof(&cx.peek()) {
+        let t = cx.peek();
+        let option = if cx.word("CONNECTION") {
+            cx.expect_word("LIMIT")?;
+            "connection_limit".to_string()
+        } else {
+            let id = cx.ident()?;
+            if id.quote_style.is_some() { id.value } else { id.value.to_ascii_lowercase() }
+        };
+        if options.iter().any(|(o, _)| *o == option) {
+            return Err(conflicting(cx, &t));
+        }
+        cx.token(&Token::Eq);
+        let value = if cx.word("DEFAULT") {
+            None
+        } else {
+            let v = cx.peek();
+            match &v.token {
+                Token::Word(w) => {
+                    let text = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+                    cx.p.next_token();
+                    Some(text)
+                }
+                Token::Number(..) | Token::Minus | Token::Plus => Some(cx.signed_int()?.to_string()),
+                _ => match cx.string_const() {
+                    Some(s) => Some(s),
+                    None => return Err(cx.fail_at(&v)),
+                },
+            }
+        };
+        options.push((option, value));
+    }
+    Ok(ExtraStatement::CreateDatabase { name, options })
 }
 
 /// PG `AlterDatabaseStmt` (RENAME TO is `RenameStmt`, OWNER TO is `AlterOwnerStmt`), the

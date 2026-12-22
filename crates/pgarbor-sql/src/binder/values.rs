@@ -94,25 +94,6 @@ fn is_default_keyword(e: &Expr) -> bool {
     matches!(e, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
 }
 
-/// The columns `t.*` stands for in a VALUES row (PG `transformExpressionList` expands it in place);
-/// `None` for any other cell.
-fn star_cells(b: &mut Binder, e: &Expr) -> Result<Option<Vec<BoundArg>>> {
-    let Expr::QualifiedWildcard(name, _) = e else { return Ok(None) };
-    let pos = b.qual(name)?.pos;
-    let kind = SelectItemQualifiedWildcardKind::ObjectName(name.clone());
-    let columns = target::bind_qualified_star(b, &kind, ExprCtx::values(), pos)?;
-    Ok(Some(columns.into_iter().map(|(_, expr)| BoundArg::new(expr, pos)).collect()))
-}
-
-/// How many values a VALUES row has once its `t.*` cells are expanded.
-pub(super) fn row_width(b: &mut Binder, cells: &[Expr]) -> Result<usize> {
-    let mut width = 0;
-    for e in cells {
-        width += star_cells(b, e)?.map_or(1, |columns| columns.len());
-    }
-    Ok(width)
-}
-
 /// Bind one cell where `DEFAULT` is not allowed (standalone VALUES): PG `transformExpressionList`
 /// with `allow_default = false` raises 42601 at the keyword (`parse_expr.c`, `T_SetToDefault`).
 fn bind_plain_cell(b: &mut Binder, e: &Expr) -> Result<BoundArg> {
@@ -120,6 +101,25 @@ fn bind_plain_cell(b: &mut Binder, e: &Expr) -> Result<BoundArg> {
         return Err(diag::syntax("DEFAULT is not allowed in this context", b.pos(e)));
     }
     expr::bind_arg(b, e, ExprCtx::values())
+}
+
+/// The columns a `t.*` cell expands to (PG `transformExpressionList` expands `A_Star` in VALUES
+/// rows, including a PL/pgSQL record such as `NEW.*`). `None` for any other expression.
+fn expand_cell(b: &mut Binder, e: &Expr) -> Result<Option<Vec<BoundArg>>> {
+    let Expr::QualifiedWildcard(name, _) = e else { return Ok(None) };
+    let pos = b.qual(name)?.pos;
+    let kind = SelectItemQualifiedWildcardKind::ObjectName(name.clone());
+    let cols = target::bind_qualified_star(b, &kind, ExprCtx::values(), pos)?;
+    Ok(Some(cols.into_iter().map(|(_, e)| BoundArg::new(e, pos)).collect()))
+}
+
+/// Number of values a VALUES row supplies once its `t.*` cells are expanded.
+pub(super) fn row_width(b: &mut Binder, row: &[Expr]) -> Result<usize> {
+    let mut width = 0;
+    for e in row {
+        width += expand_cell(b, e)?.map_or(1, |cols| cols.len());
+    }
+    Ok(width)
 }
 
 /// Standalone VALUES: bind row by row (each row's cells first, then the length check, as PG's
@@ -130,8 +130,8 @@ fn bind_standalone(b: &mut Binder, values: &Values) -> Result<BoundValues> {
     for row in &values.rows {
         let mut cells: Vec<BoundArg> = Vec::with_capacity(row.content.len());
         for e in &row.content {
-            match star_cells(b, e)? {
-                Some(columns) => cells.extend(columns),
+            match expand_cell(b, e)? {
+                Some(cols) => cells.extend(cols),
                 None => cells.push(bind_plain_cell(b, e)?),
             }
         }
@@ -192,8 +192,10 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
         for e in &row.content {
-            if let Some(columns) = star_cells(b, e)? {
-                cells.extend(columns.into_iter().map(Cell::Value));
+            // The target of this cell, counting the columns earlier `t.*` cells expanded to.
+            let i = cells.len();
+            if let Some(cols) = expand_cell(b, e)? {
+                cells.extend(cols.into_iter().map(Cell::Value));
             } else if is_default_keyword(e) {
                 cells.push(Cell::Default(b.pos(e)));
             } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(cells.len())) {

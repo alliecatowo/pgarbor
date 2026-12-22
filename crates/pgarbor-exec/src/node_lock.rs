@@ -30,7 +30,7 @@ use crate::build::BuildCtx;
 use crate::error::row_lock_not_available;
 use crate::perm;
 use crate::rowstore::{self, RowLock};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::TableDesc;
 
 /// One locked table, resolved at build time.
@@ -46,6 +46,8 @@ struct LockTargetRt {
 
 /// The `LockRows` operator (module docs). Owns copies of everything it needs.
 struct LockRowsOp {
+    /// Row ids of the row returned last, one per target.
+    last: Vec<Option<u64>>,
     tables_locked: bool,
     input: Box<dyn RowSource>,
     strength: LockStrength,
@@ -84,10 +86,16 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         }
         targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols });
     }
-    Ok(Box::new(LockRowsOp { input, strength: n.strength, wait: n.wait, targets, tables_locked: false }))
+    Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, tables_locked: false }))
 }
 
 impl RowSource for LockRowsOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        for (i, t) in self.targets.iter().enumerate() {
+            out.push(RowPosition { table: t.td.oid, rowid: self.last.get(i).copied().flatten(), locked: true });
+        }
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         // The table-level ROW SHARE lock of a locking clause (NOWAIT / SKIP LOCKED cover rows only).
         if !self.tables_locked {
@@ -101,9 +109,13 @@ impl RowSource for LockRowsOp {
         loop {
             let mut row = match self.input.next(ex)? {
                 Some(r) => r,
-                None => return Ok(None),
+                None => {
+                    self.last.clear();
+                    return Ok(None);
+                }
             };
             if lock_row_targets(ex, &self.targets, self.strength, self.wait, &mut row)? {
+                self.last = self.targets.iter().map(|t| rowid_of(&row, t.rowid_slot)).collect::<Result<_>>()?;
                 return Ok(Some(row));
             }
         }
@@ -169,12 +181,12 @@ fn wait_policy(wait: LockWait) -> WaitPolicy {
     }
 }
 
-/// Rowid of the target in `slot`: `Ok(None)` for a NULL slot, the u64 rowid for an `Int8` slot
-/// (scans store the rowid bit-for-bit as `i64`), XX000 for anything else (executor bug).
+/// Rowid of the target in `slot`: `Ok(None)` for a NULL slot, the row id behind the `ctid` the
+/// scan stored there, XX000 for anything else (executor bug).
 fn rowid_of(row: &[Datum], slot: usize) -> Result<Option<u64>> {
     match row.get(slot) {
         Some(Datum::Null) => Ok(None),
-        Some(Datum::Int8(v)) => Ok(Some(*v as u64)),
+        Some(d @ Datum::Int8(_)) => Ok(Some(pgarbor_types::tid::to_rowid(d)?)),
         Some(_) => Err(PgError::internal(format!("LockRows rowid slot {slot} does not hold a rowid"))),
         None => Err(PgError::internal(format!(
             "LockRows rowid slot {slot} is outside the input row of {} slots",
@@ -239,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn int8_rowid_slot_is_read_bit_for_bit() {
-        let row = vec![Datum::Int4(1), Datum::Int8(-1)];
-        assert_eq!(rowid_of(&row, 1).unwrap(), Some(u64::MAX));
+    fn ctid_slot_gives_the_row_id() {
+        let row = vec![Datum::Int4(1), pgarbor_types::tid::from_rowid(1000).unwrap()];
+        assert_eq!(rowid_of(&row, 1).unwrap(), Some(1000));
     }
 
     #[test]

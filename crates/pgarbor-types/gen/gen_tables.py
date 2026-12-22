@@ -217,12 +217,13 @@ EXTERNAL = [
     r'^pg_terminate_backend$', r'^pg_is_in_recovery$', r'^pg_trigger_depth$', r'^pg_listening_channels$', r'^pg_notification_queue_usage$',
     r'^pg_sequence_last_value$', r'^pg_sequence_parameters$', r'^pg_cursor$', r'^pg_prepared_statement$',
     r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$',
-    r'^pg_relation_is_updatable$', r'^pg_column_is_updatable$', r'^pg_partition_', r'^pg_describe_object$',
+    r'^pg_relation_is_updatable$', r'^pg_relation_is_publishable$', r'^pg_column_is_updatable$',r'^pg_partition_', r'^pg_describe_object$',
     r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_index_column_has_property$',
     r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_get_keywords$', r'^pg_timezone_',
     r'^pg_available_extension', r'^pg_options_to_table$', r'^aclexplode$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^(makeaclitem|aclcontains|aclitemeq|hash_aclitem|aclinsert|aclremove)$',
 ]
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
@@ -317,7 +318,7 @@ def classify(p):
         return 'Unsupported'
     # aggregate transition/final helpers: aggregates are implemented natively in crate::agg
     if re.match(r'^(bool_alltrue|bool_anytrue|float8_(corr|covar_\w+|regr_\w+|stddev_\w+|var_\w+)|numeric_poly_\w+|'
-                r'numeric_(stddev|var)_\w+|int8inc\w*|int8dec\w*|enum_(in|out|recv|send))$', src):
+                r'numeric_(stddev|var)_\w+|int8inc_support|enum_(in|out|recv|send))$', src):
         return 'Unsupported'
     if re.match(r'^(gin|gist|spg|brin|bt\w*equalimage|binary_upgrade|pg_stat_|be_lo|lo_|ts_|gts|tsvector|tsquery|'
                 r'xml|pg_replication|pg_wal|pg_create_|pg_drop_|pg_copy_|pg_ls_|pg_read_|pg_logical|pg_backup|'

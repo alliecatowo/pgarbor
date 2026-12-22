@@ -54,7 +54,8 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
+use pgarbor_types::catalog_data::ProcKind;
+use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, UnaryOperator};
 
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
@@ -178,13 +179,23 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Like { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "LIKE ANY"));
+                // gram.y: `x LIKE ANY (..)` is `x ~~ ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
             if *any {
-                return Err(PgError::unimplemented("SQL-10", "ILIKE ANY"));
+                // gram.y: `x ILIKE ANY (..)` is `x ~~* ANY (..)`, and takes no ESCAPE.
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
+                return bind_any_all(b, expr, &op, pattern, false, ec);
             }
             expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
@@ -200,10 +211,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             None => match custom_prefix_operator(b.src, op, expr) {
                 // A user prefix operator spelled by several tokens (`parser::spell_operator_runs`).
                 Some((name, op_pos)) => expr_ops::bind_named_prefix_op(b, &name, expr, op_pos, ec),
-                None => {
-                    let op_pos = unary_op_pos(b.src, expr);
-                    expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
-                }
+                None => match sign_below_exponent(*op, expr) {
+                    Some(rotated) => bind_expr(b, &rotated, ec),
+                    None => {
+                        let op_pos = unary_op_pos(b.src, expr);
+                        expr_ops::bind_unary_op(b, op, expr, op_pos, ec)
+                    }
+                },
             },
         },
         Expr::AtTimeZone { timestamp, time_zone } => expr_ops::bind_at_time_zone(b, timestamp, time_zone, ec),
@@ -329,7 +343,33 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         }
         other => other,
     };
-    resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+    resolved.and_then(|e| reject_stored_ctid(ec, e, pos)).map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// `ctid` is readable in queries. The clauses DDL stores or evaluates apart from a scan have no row
+/// identity, so there it stays the unread-system-column error their callers translate to PG's.
+fn reject_stored_ctid(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<BoundExpr> {
+    let stored = matches!(
+        ec.clause,
+        ExprClause::CheckConstraint
+            | ExprClause::DomainCheck
+            | ExprClause::GeneratedColumn
+            | ExprClause::IndexExpression
+            | ExprClause::IndexPredicate
+            | ExprClause::StatisticsExpression
+            | ExprClause::PolicyExpression
+            | ExprClause::TriggerWhen
+            | ExprClause::CopyWhere
+            | ExprClause::ConflictTarget
+            | ExprClause::AlterColumnType
+    );
+    if stored && matches!(&e.kind, ExprKind::Column(c) if c.attnum == super::scope::CTID_ATTNUM) {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system column \"ctid\" is not supported by PGArbor yet"),
+            pos,
+        ));
+    }
+    Ok(e)
 }
 
 /// PG `ParseFuncOrColumn` on a missing column: `rel.f` is `f(rel.*)` when such a function exists
@@ -387,6 +427,21 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
         Some(found) => Ok(found.expr),
         None => Err(diag::undefined_column(qualifier.last().map(|q| q.as_str()), name, pos)),
     }
+}
+
+/// A sign binds tighter than `^` in PostgreSQL (`-2 ^ 2` is 4), but sqlparser reads `-(2 ^ 2)`.
+/// Move the sign down to the leftmost operand of the `^` chain; written parentheses stay a
+/// `Nested` node and are left alone.
+fn sign_below_exponent(op: UnaryOperator, operand: &Expr) -> Option<Expr> {
+    if !matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) {
+        return None;
+    }
+    let Expr::BinaryOp { left, op: BinaryOperator::PGExp, right } = operand else {
+        return None;
+    };
+    let signed = sign_below_exponent(op, left)
+        .unwrap_or_else(|| Expr::UnaryOp { op, expr: left.clone() });
+    Some(Expr::BinaryOp { left: Box::new(signed), op: BinaryOperator::PGExp, right: right.clone() })
 }
 
 /// `CAST(e AS t)` / `e::t` (module docs). The operand is bound first (as PG `transformTypeCast`

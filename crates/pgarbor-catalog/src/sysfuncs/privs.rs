@@ -383,6 +383,10 @@ struct Owned {
 impl Owned {
     fn check(&self, graph: &RoleGraph, user: Oid, mask: PrivMask) -> Result<bool> {
         let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
+        // Schema `USAGE` is the only bit the data roles add outside relations.
+        if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && acl::data_role_uses_schemas(graph, user)? {
+            return Ok(true);
+        }
         mask_any(graph, user, self.owner, &eff, mask)
     }
 }
@@ -422,7 +426,7 @@ fn owned_function(snap: &CatalogSnapshot, oid: Oid) -> Result<Option<Owned>> {
     if builtin_proc(oid).is_none() {
         return Ok(None);
     }
-    let acl = builtin::proc_acl::builtin_proc_acl(oid);
+    let acl = snap.builtin_routine_acl(oid);
     Ok(Some(Owned { owner: builtin::BOOTSTRAP_SUPERUSER, acl, kind: AclObject::Function }))
 }
 

@@ -102,6 +102,22 @@ fn sql_drop_fires_only_for_the_command_that_dropped() {
 }
 
 #[test]
+fn column_grants_cover_counting_but_not_whole_rows() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int, b int)");
+    execute(&mut s, "INSERT INTO t VALUES (1, 2)");
+    execute(&mut s, "CREATE ROLE col_reader");
+    execute(&mut s, "GRANT SELECT (a) ON t TO col_reader");
+    execute(&mut s, "SET ROLE col_reader");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(1)]]);
+    for sql in ["SELECT t FROM t", "SELECT count(t.*) FROM t", "SELECT b FROM t"] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.code(), "42501", "{sql}");
+    }
+}
+
+#[test]
 fn a_column_grant_lets_the_role_read_that_column_only() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
@@ -122,5 +138,66 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
     ] {
         let error = s.simple_query(sql).expect_err(sql);
         assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn role_settings_forms_are_stored_per_database() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    execute(&mut s, "SET work_mem = '2MB'");
+    execute(&mut s, "ALTER ROLE r SET work_mem FROM CURRENT");
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres SET work_mem = '3MB'");
+    let count = "SELECT count(*) FROM pg_db_role_setting WHERE setrole = 'r'::regrole";
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(2)]]);
+    execute(&mut s, "ALTER ROLE r IN DATABASE postgres RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(1)]]);
+    execute(&mut s, "ALTER ROLE r RESET ALL");
+    assert_eq!(rows(&mut s, count), vec![vec![Datum::Int8(0)]]);
+}
+
+#[test]
+fn a_failed_concurrent_build_leaves_an_invalid_index() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (1)");
+    s.simple_query("CREATE UNIQUE INDEX CONCURRENTLY i ON t(a)").expect_err("duplicates");
+    let valid = "SELECT indisvalid FROM pg_index WHERE indrelid = 't'::regclass";
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(false)]]);
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    execute(&mut s, "DELETE FROM t");
+    execute(&mut s, "REINDEX INDEX i");
+    assert_eq!(rows(&mut s, valid), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn a_record_function_must_return_its_column_definition_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS record LANGUAGE plpgsql AS 'begin return row(1,2); end'");
+    for (columns, ty) in [("a int, b bigint", "bigint"), ("a int, b text", "text")] {
+        let sql = format!("SELECT * FROM f() AS x({columns})");
+        let error = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!(error.message, "returned record type does not match expected record type");
+        let detail = format!("Returned type integer does not match expected type {ty} in column \"b\" (position 2).");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()));
+    }
+    let got = rows(&mut s, "SELECT * FROM f() AS x(a int, b int)");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+#[test]
+fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE q(id int)");
+    execute(&mut a, "INSERT INTO q VALUES (3), (1), (2)");
+    let take = "SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    for (s, id) in [(&mut a, 1), (&mut b, 2)] {
+        execute(s, "BEGIN");
+        assert_eq!(rows(s, take), vec![vec![Datum::Int4(id)]]);
     }
 }

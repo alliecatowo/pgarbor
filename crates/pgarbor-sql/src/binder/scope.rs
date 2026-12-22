@@ -37,19 +37,20 @@
 //! * `t` alone naming a range entry (no column of that name): whole-row reference
 //!   (`attnum 0`, type = rowtype or `record`). `t.*` is handled by [`expand_star`].
 //! * System columns `ctid`, `xmin`, `cmin`, `xmax`, `cmax`, `tableoid` resolve against plain
-//!   relation entries (negative attnums; `ctid` type `tid` is unsupported as a Datum -> 0A000 when
-//!   used; `tableoid` is `oid`).
+//!   relation entries (negative attnums; `ctid` is `tid`, `tableoid` is `oid`, the others are 0A000
+//!   when used).
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
+use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
 use super::context::Binder;
 use super::stored::virtual_generation_exprs;
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
+use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
 use crate::names::QualName;
 
 /// What kind of statement owns the scope (affects which pseudo columns/hidden rules apply).
@@ -148,6 +149,9 @@ pub struct QueryScope {
     pub aggs_allowed_here: bool,
     /// Lateral-visibility generation counter used by `from`/`join` while processing a FROM list.
     pub from_depth: u32,
+    /// A sub-select in this level's FROM clause is being bound: an aggregate of this level met there
+    /// is misplaced.
+    pub in_from_subquery: bool,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -172,6 +176,7 @@ impl QueryScope {
             has_sublinks: false,
             aggs_allowed_here: false,
             from_depth: 0,
+            in_from_subquery: false,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }
@@ -207,7 +212,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     // generation expression (table expression scopes keep the stored slots: that is where the
     // expressions themselves are bound).
     if let Some(rel_oid) = expandable_relation(b, rt_index)? {
-        for (slot, expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+        for (slot, mut expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+            // A generation expression that is just another column would be indistinguishable from
+            // that column, which reports its own attribute number to the client.
+            if matches!(expr.kind, ExprKind::Column(_)) {
+                expr = relabel_to_itself(expr);
+            }
             if let Some(col) = item.columns.get_mut(slot) {
                 if let Ok(attnum) = attnum_of(slot) {
                     b.scope_mut()?.virtual_origins.push((expr.clone(), crate::ir::ColumnOrigin { table: rel_oid, attnum }));
@@ -231,6 +241,14 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     }
     b.scope_mut()?.namespace.push(item);
     Ok(())
+}
+
+/// `expr` under a relabel to its own type (no runtime effect).
+fn relabel_to_itself(expr: BoundExpr) -> BoundExpr {
+    let ty = expr.ty;
+    let plan = CastPlan { from: ty, to: ty, context: CastContext::Implicit, steps: vec![CastStep::Relabel] };
+    let cast = CastExpr { arg: expr, plan, form: CoercionForm::Implicit };
+    BoundExpr { kind: ExprKind::Cast(Box::new(cast)), ty }
 }
 
 /// Whether the bare `name` is a visible range entry at any query level.
@@ -415,6 +433,7 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
 pub(super) const TABLEOID_ATTNUM: i16 = -6;
+pub(super) const CTID_ATTNUM: i16 = -1;
 
 /// Attach a position when one is known.
 fn at(e: PgError, pos: Option<u32>) -> PgError {
@@ -456,7 +475,7 @@ fn lateral_hidden(item: &NsItem) -> bool {
 /// generation expansion (`add_namespace_for_range`). `None` inside a table expression scope.
 fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_common::Oid>> {
     let scope = b.scope()?;
-    if scope.kind == ScopeKind::TableExpr {
+    if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
     Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {
@@ -498,7 +517,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
 /// System column attnum for the names PG resolves through `specialAttNum`.
 pub(super) fn system_attnum(name: &str) -> Option<i16> {
     match name {
-        "ctid" => Some(-1),
+        "ctid" => Some(CTID_ATTNUM),
         "xmin" => Some(-2),
         "cmin" => Some(-3),
         "xmax" => Some(-4),
@@ -590,13 +609,14 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
         let is_relation = entry_at(scope, rt).map(|e| matches!(e.kind, RangeKind::Relation { .. })).unwrap_or(false);
         if is_relation {
-            if attnum != TABLEOID_ATTNUM {
+            if attnum != TABLEOID_ATTNUM && attnum != CTID_ATTNUM {
                 return Err(at(
                     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("system column \"{name}\" is not supported by PGArbor yet")),
                     pos,
                 ));
             }
-            let expr = BoundExpr::column(0, rt, attnum, TypeId::OID);
+            let ty = if attnum == CTID_ATTNUM { TypeId::TID } else { TypeId::OID };
+            let expr = BoundExpr::column(0, rt, attnum, ty);
             let refs = collect_refs(&expr);
             return Ok(Some(Found { level, expr, refs, display: (alias, name.to_string()) }));
         }

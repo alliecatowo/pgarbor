@@ -43,7 +43,7 @@ use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
-use pgarbor_sql::{RawStatement, SourceMap};
+use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::run_stmt::{statement_needs_snapshot, ParamValues};
@@ -163,8 +163,8 @@ fn duplicate_statement(name: &str) -> PgError {
 }
 
 /// Parse the text of a statement to prepare: none = empty query (`None`), one = `Some`, more = 42601.
-fn parse_prepared_text(text: &str) -> Result<Option<RawStatement>> {
-    let mut stmts = pgarbor_sql::parse(text)?;
+fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Option<RawStatement>> {
+    let mut stmts = pgarbor_sql::parse_client(text, lexing, warnings)?;
     if stmts.len() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
     }
@@ -233,7 +233,13 @@ impl Session {
         if !name.is_empty() && self.prepared.get(name).is_some() {
             return Err(duplicate_statement(name));
         }
-        let raw = parse_prepared_text(text)?;
+        let mut warnings = Vec::new();
+        let raw = parse_prepared_text(text, self.lexing(), &mut warnings);
+        // SQL PREPARE's text was already lexed, and warned about, with its query string.
+        if !from_sql {
+            self.pending_notices.append(&mut warnings);
+        }
+        let raw = raw?;
         if self.block == BlockState::Failed {
             // PG checks the failed block before analysis: only the exit statements get through.
             if !self.failed_block_accepts(raw.as_ref(), declared)? {
@@ -347,7 +353,7 @@ impl Session {
     /// are not plannable. Counts the plan kind used and caches the generic plan in the store.
     pub(crate) fn plan_for(&mut self, ps: &PreparedStatement, values: &[Datum]) -> Result<Option<Rc<Plan>>> {
         let stmt = match ps.bound.as_ref() {
-            Some(s) if s.is_plannable() => s,
+            Some(s) if s.starts_query() => s,
             _ => return Ok(None),
         };
         let mode = self.guc.show("plan_cache_mode")?;
@@ -435,7 +441,7 @@ impl Session {
         if self.prepared.get(&p.name).is_some() {
             return Err(duplicate_statement(&p.name));
         }
-        let raw = parse_prepared_text(&p.text)?;
+        let raw = parse_prepared_text(&p.text, self.lexing(), &mut Vec::new())?;
         let env = self.refresh_env()?;
         // The binder already bound the inner statement with the final parameter types: reuse it.
         let columns = self.describe_columns(&env, &p.statement)?;
@@ -444,7 +450,7 @@ impl Session {
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: p.name.clone(),
-            text: p.text.clone(),
+            text: p.query_string.clone(),
             raw,
             declared: p.param_types.clone(),
             param_types: p.param_types.clone(),
@@ -534,11 +540,26 @@ impl Session {
         if let Some(result) = self.exec_session_statement(stmt)? {
             return Ok(result);
         }
-        let plan = self.plan_for(&ps, &params.values)?;
+        // CREATE TABLE AS EXECUTE runs another prepared statement's query, with that one's parameters.
+        let resolved = match (stmt, ps.raw.as_ref()) {
+            (BoundStatement::CreateTableAs(ctas), Some(raw)) if ctas.execute.is_some() => {
+                let mut ctas = ctas.clone();
+                // The other statement's arguments are evaluated and its query planned before execution.
+                self.live_txn()?.begin_statement()?;
+                self.resolve_ctas_execute(&mut ctas, raw)?.map(|run_with| (BoundStatement::CreateTableAs(ctas), run_with))
+            }
+            _ => None,
+        };
+        let (stmt, plan, values, types) = match &resolved {
+            Some((inner, (values, types))) => {
+                (inner, self.plan_statement(inner, types, values)?.map(Rc::new), values.clone(), types.clone())
+            }
+            None => (stmt, self.plan_for(&ps, &params.values)?, params.values.clone(), ps.param_types.clone()),
+        };
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
-        let run = self.with_exec(command, &env, params.values.clone(), ps.param_types.clone(), |cx| {
+        let run = self.with_exec(command, &env, values, types, |cx| {
             match chan.as_deref_mut() {
                 Some(c) => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, c),
                 None => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, &mut NoCopyChannel),
@@ -677,9 +698,9 @@ mod tests {
 
     #[test]
     fn parse_prepared_text_counts_statements() {
-        assert!(parse_prepared_text("").unwrap().is_none());
-        assert!(parse_prepared_text("SELECT 1").unwrap().is_some());
-        let err = parse_prepared_text("SELECT 1; SELECT 2").unwrap_err();
+        assert!(parse_prepared_text("", Lexing::default(), &mut Vec::new()).unwrap().is_none());
+        assert!(parse_prepared_text("SELECT 1", Lexing::default(), &mut Vec::new()).unwrap().is_some());
+        let err = parse_prepared_text("SELECT 1; SELECT 2", Lexing::default(), &mut Vec::new()).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
         assert_eq!(err.message, "cannot insert multiple commands into a prepared statement");
     }

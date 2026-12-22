@@ -28,6 +28,9 @@ pub struct ApplyReport {
     pub parent: String,
     /// Everything that keeps the branch from being applied. Nothing is written unless it is empty.
     pub conflicts: Vec<String>,
+    /// The statements that carry the changes to the parent, in the order they are first tried;
+    /// empty when a conflict is found before anything is written.
+    pub changes: Vec<String>,
     pub inserted: u64,
     pub updated: u64,
     pub deleted: u64,
@@ -291,6 +294,7 @@ impl Database {
             }
         }
         report.sequences = sequences.len() as u64;
+        report.changes.extend(sequences.iter().map(setval));
         if dry_run || !report.conflicts.is_empty() {
             target.simple_query("ROLLBACK")?;
             return Ok(report);
@@ -303,12 +307,7 @@ impl Database {
                 continue;
             }
             target
-                .simple_query(&format!(
-                    "SELECT pg_catalog.setval({}, {}, {})",
-                    literal(&Some(seq.sql.clone())),
-                    seq.target.0,
-                    seq.target.1
-                ))
+                .simple_query(&setval(seq))
                 .map_err(|e| e.with_detail(format!("While setting sequence {}.", seq.name)))?;
         }
         target.simple_query("COMMIT")?;
@@ -520,8 +519,18 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     let (a, b) = (base.data(), side.data());
     let mut changed: Vec<ObjectAddress> =
         differing(&a.triggers, &b.triggers).into_iter().map(|oid| ObjectAddress::new(ObjClass::Trigger, oid)).collect();
+    let mut unaddressed = BTreeSet::new();
     for oid in differing(&a.ext, &b.ext) {
-        changed.extend(b.ext.get(&oid).or_else(|| a.ext.get(&oid)).map(ext_address));
+        let Some(object) = b.ext.get(&oid).or_else(|| a.ext.get(&oid)) else { continue };
+        // These two have no object address of their own, so they are named here.
+        match object {
+            ExtObject::DefaultAcl(_) => unaddressed.insert(format!("default privileges with OID {oid}")),
+            ExtObject::RoleSetting(_) => unaddressed.insert(format!("role setting with OID {oid}")),
+            _ => {
+                changed.extend(ext_address(object));
+                false
+            }
+        };
     }
     for (oid, old) in &a.relations {
         let Some(new) = b.relations.get(oid).filter(|new| *new != old) else { continue };
@@ -536,7 +545,7 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     let path = SearchPath::parse("\"\"")?;
     let old_env = CatalogEnv::new(base.clone(), &path, BOOTSTRAP_SUPERUSER)?;
     let new_env = CatalogEnv::new(side.clone(), &path, BOOTSTRAP_SUPERUSER)?;
-    let mut names = BTreeSet::new();
+    let mut names = unaddressed;
     for address in changed {
         let name = match describe(&new_env, &address)? {
             Some(name) => Some(name),
@@ -553,11 +562,13 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
     Ok(names)
 }
 
-fn ext_address(object: &ExtObject) -> ObjectAddress {
+fn ext_address(object: &ExtObject) -> Option<ObjectAddress> {
     let class = match object {
         ExtObject::Operator(_) => ObjClass::Operator,
         // Keyed by the OID of its function.
         ExtObject::Aggregate(_) => ObjClass::Proc,
+        // Keyed by the OID of the built-in routine whose ACL it replaces.
+        ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
         ExtObject::OpFamily(_) => ObjClass::OpFamily,
         ExtObject::OpClass(_) => ObjClass::OpClass,
         ExtObject::Cast(_) => ObjClass::Cast,
@@ -571,8 +582,9 @@ fn ext_address(object: &ExtObject) -> ObjectAddress {
         ExtObject::Transform(_) => ObjClass::Transform,
         ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
         ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
+        ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) => return None,
     };
-    ObjectAddress::new(class, object.oid())
+    Some(ObjectAddress::new(class, object.oid()))
 }
 
 /// Whether two catalogs define the same objects. What ANALYZE collected is not part of a definition.
@@ -677,6 +689,10 @@ fn statement(t: &TableChanges, change: &RowChange) -> String {
     }
 }
 
+fn setval(seq: &SequenceChange) -> String {
+    format!("SELECT pg_catalog.setval({}, {}, {})", literal(&Some(seq.sql.clone())), seq.target.0, seq.target.1)
+}
+
 /// Run all row changes, deletes last: ON DELETE CASCADE must not reach a row the branch moved to
 /// another parent row before it deleted the old one. A statement that violates a constraint is retried after the
 /// others, so that rows referring to each other can go in any order; the error is reported when a
@@ -688,7 +704,9 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
     for (pass, wanted) in order.iter().enumerate() {
         for t in changed {
             for change in t.changes.iter().filter(|c| wanted(c)) {
-                pending.push(statement(t, change));
+                let sql = statement(t, change);
+                report.changes.push(sql.clone());
+                pending.push(sql);
                 match pass {
                     0 => report.inserted += 1,
                     1 => report.updated += 1,
@@ -747,5 +765,28 @@ mod tests {
         let again = db.apply_branch("feat", false).expect("apply again");
         assert!(!again.applied);
         assert!(!again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn dry_run_lists_changes_and_checks_deferred_constraints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).expect("create");
+        let run = |branch: &str, sql: &str| {
+            db.connect(Some(branch), Default::default()).expect("connect").simple_query(sql).expect("run");
+        };
+        run(
+            "main",
+            "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1); \
+             CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        );
+        db.create_branch("feat", "main").expect("branch");
+        run("feat", "INSERT INTO c VALUES (1, 1)");
+        let report = db.apply_branch("feat", true).expect("dry run");
+        assert!(!report.applied);
+        assert_eq!(report.changes.len(), 1, "{:?}", report.changes);
+        assert!(report.changes[0].starts_with("INSERT INTO "), "{:?}", report.changes);
+        run("main", "DELETE FROM p");
+        let error = db.apply_branch("feat", true).expect_err("foreign key");
+        assert_eq!(error.sqlstate.0, *b"23503");
     }
 }

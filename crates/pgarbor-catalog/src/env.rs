@@ -35,7 +35,39 @@ pub struct CatalogEnv {
     pub(crate) record_shapes: Arc<RecordShapes>,
 }
 
+/// What decides how names in SQL text bind: two environments with the same context give the same
+/// text the same meaning. Holds no catalog alive.
+#[derive(Clone, Debug)]
+pub struct BindingContext {
+    snapshot: std::sync::Weak<crate::snapshot::SnapshotInner>,
+    path: Arc<ResolvedSearchPath>,
+    current_user: Oid,
+    session_user: Oid,
+    row_security: bool,
+}
+
 impl CatalogEnv {
+    /// The [`BindingContext`] of this environment.
+    pub fn binding_context(&self) -> BindingContext {
+        BindingContext {
+            snapshot: Arc::downgrade(&self.snapshot.inner),
+            path: Arc::clone(&self.path),
+            current_user: self.current_user,
+            session_user: self.session_user,
+            row_security: self.row_security,
+        }
+    }
+
+    /// Whether SQL text bound under `context` would bind the same way here. A snapshot is
+    /// immutable, so the same snapshot is the same catalog.
+    pub fn binds_like(&self, context: &BindingContext) -> bool {
+        std::ptr::eq(context.snapshot.as_ptr(), Arc::as_ptr(&self.snapshot.inner))
+            && (Arc::ptr_eq(&context.path, &self.path) || context.path == self.path)
+            && context.current_user == self.current_user
+            && context.session_user == self.session_user
+            && context.row_security == self.row_security
+    }
+
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown
     /// role resolves `$user` to nothing) and build the env. Database = `postgres` (5).
     pub fn new(snapshot: CatalogSnapshot, search_path: &SearchPath, current_user: Oid) -> Result<CatalogEnv> {

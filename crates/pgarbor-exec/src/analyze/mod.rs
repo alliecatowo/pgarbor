@@ -2,6 +2,7 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+pub(crate) mod sizes;
 
 use std::collections::HashSet;
 
@@ -12,7 +13,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, BoundVacuum, VacuumTarget};
-use pgarbor_types::physical::{btree_pages, tuple_size, value_size, HeapLayout};
+use pgarbor_types::physical::{tuple_size, value_size, HeapLayout};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
@@ -355,11 +356,18 @@ fn index_stats(cx: &mut ExecContext, td: &TableDesc, rows: &[Vec<Datum>], target
                 columns.push(column_stats(&cx.se.env, &spec, &values, kept.len() as f64)?);
             }
         }
+        for attnum in idx.include.iter().filter_map(|k| k.column) {
+            let mut widths = 0;
+            for v in kept.iter().map(|r| slot(r, attnum)).filter(|v| !v.is_null()) {
+                let ty = td.col(attnum).map_or(0, |c| c.ty.oid);
+                widths += value_size(&cx.se.env, ty, &v)?;
+            }
+            key_size += widths / kept.len().max(1);
+        }
         let entries = kept.len();
-        let pages = btree_pages(entries as u64, key_size);
         out.push(IndexStats {
             index: idx.oid,
-            pages: i32::try_from(pages).unwrap_or(i32::MAX),
+            pages: index_pages(idx.method, entries as u64, key_size),
             tuples: entries as f32,
             columns,
         });
@@ -383,9 +391,6 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         }
         return Err(error::relation_lock_not_available(&rel.name));
     }
-    if v.vacuum {
-        summarize_brin(cx, oid)?;
-    }
     let partitioned = rel.kind == RelKind::PartitionedTable;
     // VACUUM alone has nothing to do for a partitioned table: its partitions are separate items.
     if partitioned && !v.analyze {
@@ -402,12 +407,32 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
             info(cx, format!("analyzing \"{schema}.{}\"{tree}", rel.name));
         }
     }
+    // PG `do_analyze_rel` / `vacuum_rel`: index expressions, predicates and statistics expressions run as
+    // the table's owner in a security-restricted operation, never with the rights of the caller.
+    let stats = crate::ctas::with_restricted_search_path(cx, rel.owner, true, |cx| {
+        if v.vacuum && !partitioned {
+            summarize_brin(cx, oid)?;
+        }
+        collect(cx, v, work, &snap, partitioned)
+    })?;
+    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats)).map(|_| ())
+}
+
+/// Read the rows of one relation and compute what is recorded for it.
+fn collect(
+    cx: &mut ExecContext,
+    v: &BoundVacuum,
+    work: &Work,
+    snap: &CatalogSnapshot,
+    partitioned: bool,
+) -> Result<RelationStats> {
+    let oid = work.relation;
     let td = tabledesc::build_table_desc(&cx.se, oid)?;
     let (own, tree) = {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
         let own = if partitioned { None } else { Some(own_rows(&mut ex, &td)?) };
-        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, &snap, &td)?) } else { None };
+        let tree = if work.inherited && v.analyze { Some(tree_rows(&mut ex, snap, &td)?) } else { None };
         (own, tree)
     };
 
@@ -417,11 +442,15 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         stats.tuples = own.total as f32;
         stats.pages = i32::try_from(own.pages).unwrap_or(i32::MAX);
         if v.vacuum {
-            stats.all_visible = stats.pages;
+            // The new heap of VACUUM FULL has no visibility map yet.
+            stats.all_visible = if v.full { 0 } else { stats.pages };
         }
         // Expression statistics are collected only when the whole table is analyzed.
         let expression_target = (v.analyze && work.columns.is_empty()).then_some(100);
         let mut indexes = index_stats(cx, &td, &own.rows, expression_target)?;
+        if v.vacuum && v.full && !v.analyze {
+            sizes::as_rebuilt(&td, own.pages, &mut indexes);
+        }
         if expression_target.is_none() {
             for index in &mut indexes {
                 if let Some(old) = stats.index(index.index) {
@@ -447,7 +476,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &Work) -> Result<()> {
         columns.into_iter().for_each(|c| stats.put_column(c));
         built.into_iter().for_each(|e| stats.put_extended(e));
     }
-    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(oid, |s| *s = stats)).map(|_| ())
+    Ok(stats)
 }
 
 /// VACUUM has no dead rows to remove (core reclaims old versions); what is left is

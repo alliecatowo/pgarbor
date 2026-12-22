@@ -97,6 +97,8 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     if let Parsed::Ast(ast) = &stmt.parsed {
         if matches!(&**ast, Statement::Prepare { .. }) {
             b.scratch.insert(STMT_TEXT_KEY, stmt.text.clone());
+            b.scratch.insert(utility::PREPARE_POS_KEY, stmt.pos.to_string());
+            b.scratch.insert(utility::PREPARE_SOURCE_KEY, stmt.source.text().to_string());
         }
         if matches!(&**ast, Statement::Explain { .. }) {
             if let Some(pos) = utility::explain_body_pos(&stmt.text, stmt.pos) {
@@ -216,8 +218,16 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),
-        ExtraStatement::CreateTableAsExecute { create, execute } => {
-            super::ddl_table::bind_create_table_as_execute(b, create, execute)
+        ExtraStatement::CreateTableAsExecute { create, execute, explain } => {
+            let bound = super::ddl_table::bind_create_table_as_execute(b, create, execute)?;
+            let Some(explain) = explain else {
+                return Ok(bound);
+            };
+            let BoundStatement::Explain(mut wrapper) = utility::bind_explain(b, explain)? else {
+                return Err(PgError::internal("EXPLAIN did not bind as EXPLAIN"));
+            };
+            wrapper.statement = Box::new(bound);
+            Ok(BoundStatement::Explain(wrapper))
         }
         ExtraStatement::RefreshMaterializedView { name, concurrently, with_data } => {
             ddl_view::bind_refresh_matview(b, name, *concurrently, *with_data)
@@ -243,6 +253,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::CreateRole { kind, name, options } => ddl_objects::bind_create_role(b, *kind, name, options),
         ExtraStatement::AlterRole { name, options } => ddl_alter_other::bind_alter_role_options(b, name, options),
         ExtraStatement::AlterDomain { name, action } => ddl_alter_other::bind_alter_domain(b, name, action),
+        ExtraStatement::CreateDatabase { name, options } => ddl_objects::bind_create_database_options(b, name, options),
         ExtraStatement::AlterDatabase { name, action } => ddl_alter_other::bind_alter_database(b, name, action),
         ExtraStatement::AlterMaterializedView { if_exists, name, action } => {
             ddl_alter_other::bind_alter_matview(b, *if_exists, name, action)

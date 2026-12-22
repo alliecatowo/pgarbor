@@ -309,7 +309,7 @@ pub enum ExtraStatement {
     Rule(Box<crate::rule_syntax::RuleSyntax>),
     /// `CREATE TABLE name [(cols)] AS EXECUTE prepared [(args)] [WITH [NO] DATA]`. `create` is the
     /// CREATE TABLE AS with a placeholder query in place of `execute`.
-    CreateTableAsExecute { create: Box<sqlparser::ast::Statement>, execute: Box<sqlparser::ast::Statement> },
+    CreateTableAsExecute { create: Box<sqlparser::ast::Statement>, execute: Box<sqlparser::ast::Statement>, explain: Option<Box<sqlparser::ast::Statement>> },
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
     RefreshMaterializedView { name: ObjectName, concurrently: bool, with_data: bool },
     /// `REINDEX [(options)] {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM} [CONCURRENTLY] [name]`. `options` is the
@@ -355,6 +355,8 @@ pub enum ExtraStatement {
     AlterSequence { if_exists: bool, name: ObjectName, action: AlterSequenceAction },
     /// `ALTER DOMAIN name action`.
     AlterDomain { name: ObjectName, action: AlterDomainAction },
+    /// `CREATE DATABASE name [WITH] option ...`; `None` values are `DEFAULT`.
+    CreateDatabase { name: Ident, options: Vec<(String, Option<String>)> },
     /// `ALTER DATABASE name action`.
     AlterDatabase { name: Ident, action: AlterDatabaseAction },
     /// `DROP OWNED BY role, ... [CASCADE|RESTRICT]`.

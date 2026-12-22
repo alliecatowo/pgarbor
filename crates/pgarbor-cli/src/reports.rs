@@ -226,6 +226,9 @@ pub struct ExecStatementJson {
     /// value, numeric and everything else -> string (PG text output), NULL -> null.
     pub rows: Option<Vec<Vec<serde_json::Value>>>,
     pub notices: Vec<String>,
+    /// What `COPY ... TO STDOUT` sent to the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_data: Option<String>,
     pub error: Option<ErrorJson>,
 }
 
@@ -244,6 +247,21 @@ pub struct ErrorJson {
     pub detail: Option<String>,
     pub hint: Option<String>,
     pub position: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+impl From<&pgarbor_common::PgError> for ErrorJson {
+    fn from(e: &pgarbor_common::PgError) -> Self {
+        ErrorJson {
+            sqlstate: e.sqlstate.code().to_string(),
+            message: e.message.clone(),
+            detail: e.detail.clone(),
+            hint: e.hint.clone(),
+            position: e.position,
+            context: e.context.clone(),
+        }
+    }
 }
 
 /// `exec --json`.
@@ -275,6 +293,8 @@ pub struct ScriptErrorJson {
     pub line: u64,
     pub sqlstate: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// One `doctor` check.

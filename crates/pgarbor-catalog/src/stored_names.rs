@@ -347,6 +347,11 @@ impl CatalogEnv {
         StoredCastScope(&self.stored_casts)
     }
 
+    /// Whether stored text is being re-bound.
+    pub(crate) fn binds_stored_text(&self) -> bool {
+        !lock(&self.stored.0).is_empty()
+    }
+
     /// Recorded dependencies of `class` in the innermost stored expression.
     pub(crate) fn stored_deps(&self, class: ObjClass) -> Option<Vec<Oid>> {
         let frames = lock(&self.stored.0);

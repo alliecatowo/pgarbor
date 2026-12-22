@@ -15,6 +15,7 @@
 //!
 //! Choice among several matching indexes (there are no statistics): entries per value (GIN, hash) beat
 //! range summaries (BRIN), then more conditions beat fewer, then the first index by OID.
+use pgarbor_sql::predicate::strip_relabel;
 use std::ops::Range;
 
 use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
@@ -31,8 +32,8 @@ use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
-use crate::predicate::implied_by;
-use crate::index::{coerce_value, index_ref, strip_relabel, value_ok};
+use pgarbor_sql::predicate::implied_by;
+use crate::index::{coerce_value, index_ref, value_ok};
 use crate::logical::LogicalScan;
 use crate::plan::{
     BitmapHeapScan, BitmapIndexScan, Estimate, IndexProbe, NodeKind, OutCol, PlanNode, ProbeTest, TableRef,
@@ -167,7 +168,7 @@ fn unused(quals: &[BoundExpr], used: &[usize]) -> Vec<BoundExpr> {
 }
 
 /// Slots of a bitmap node (`plan::BitmapIndexScan`).
-fn bitmap_out() -> Vec<OutCol> {
+pub(crate) fn bitmap_out() -> Vec<OutCol> {
     [("first", TypeId::INT8), ("last", TypeId::INT8), ("recheck", TypeId::BOOL)]
         .into_iter()
         .map(|(name, ty)| OutCol { name: name.to_string(), ty })
@@ -189,6 +190,7 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
         table: table.clone(),
         index: index_ref(all[m.candidate].index),
         probes: m.probes,
+        bounds: None,
         index_cond: m.conds,
     };
     let mut n = st.new_node(NodeKind::BitmapIndexScan(node), bitmap_out());

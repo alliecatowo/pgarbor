@@ -43,8 +43,8 @@
 //! row (same width, `InputRef(0..n)`). The executor therefore never sees "subquery scan" nodes.
 //!
 //! ## Row identity
-//! Scans with `with_rowid = true` append one trailing slot: the row id (`Datum::Int8`, the u64 rowid
-//! of the storage key `[relid][rowid BE]` stored bit-for-bit). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
+//! Scans with `with_rowid = true` append one trailing slot: the row's `ctid` (`tid::from_rowid` of the storage key's
+//! rowid; amendment plan-ctid-slot). UPDATE/DELETE/SELECT FOR UPDATE rely on it.
 //! Dropped columns appear as `Null` in the table-row part (slot = attnum - 1). `needed[i] == false`
 //! tells the scan it may leave slot `i` as `Null` without decoding.
 use pgarbor_catalog::invalidation::PlanDeps;
@@ -135,6 +135,16 @@ pub struct Prop {
     pub value: PropValue,
 }
 
+/// One view a statement reads: who needs `SELECT` on which of its columns.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewAccess {
+    pub view: Oid,
+    /// Referenced attnums (empty: any one column will do).
+    pub select_cols: Vec<i16>,
+    pub check_as: Option<Oid>,
+}
+
 /// A complete plan.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +161,8 @@ pub struct Plan {
     pub output: Vec<ColumnDesc>,
     /// Parameter types `$1..$n` (final), same as `BindOutput::param_types`.
     pub param_types: Vec<TypeId>,
+    /// `SELECT` checks on the views the statement reads, made before the plan runs.
+    pub view_access: Vec<ViewAccess>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
     /// Catalog snapshot version the plan was made against.
@@ -404,6 +416,8 @@ pub enum KeyEq {
     /// `key = ANY (array)`: the array-valued expression yields values; the scan visits the sorted,
     /// de-duplicated non-NULL elements in key order (reverse for backward scans).
     AnyOf(BoundExpr),
+    /// `key IS NULL`: the NULL entries of the key.
+    IsNull,
 }
 
 /// One end of a range condition on a key column: `(value, inclusive)`.
@@ -450,6 +464,23 @@ pub struct IndexScan {
     pub needed: Vec<bool>,
 }
 
+impl IndexBounds {
+    pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
+        let eq = self.eq.iter().filter_map(|k| match k {
+            KeyEq::Value(e) | KeyEq::AnyOf(e) => Some(e),
+            KeyEq::IsNull => None,
+        });
+        eq.chain(self.lower.iter().map(|r| &r.value)).chain(self.upper.iter().map(|r| &r.value))
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        let eq = self.eq.iter_mut().filter_map(|k| match k {
+            KeyEq::Value(e) | KeyEq::AnyOf(e) => Some(e),
+            KeyEq::IsNull => None,
+        });
+        eq.chain(self.lower.iter_mut().map(|r| &mut r.value)).chain(self.upper.iter_mut().map(|r| &mut r.value))
+    }
+}
+
 /// Heap side of a bitmap scan. Output row: table row [+ rowid], in rowid order, exactly like
 /// `SeqScan`. `recheck` holds the conditions the indexes were searched for; the executor evaluates
 /// it only for rows whose bitmap entry asks for it. `filter` is always evaluated.
@@ -476,8 +507,11 @@ pub struct BitmapHeapScan {
 pub struct BitmapIndexScan {
     pub table: TableRef,
     pub index: IndexRef,
+    /// Conditions of an index of another method than btree.
     pub probes: Vec<IndexProbe>,
-    /// The conditions behind `probes`, for EXPLAIN `Index Cond`.
+    /// Key range of a btree index; it has no `probes`.
+    pub bounds: Option<IndexBounds>,
+    /// The conditions behind `probes` or `bounds`, for EXPLAIN `Index Cond`.
     pub index_cond: Vec<BoundExpr>,
 }
 
@@ -557,6 +591,8 @@ pub struct FunctionItem {
     pub expr: BoundExpr,
     /// Types of the columns this function contributes (1 for scalar SRFs; N for composite/OUT).
     pub columns: Vec<TypeId>,
+    /// Names of those columns (errors about a column definition list name them).
+    pub names: Vec<String>,
 }
 
 /// `FROM f(...)` / `ROWS FROM(f(), g())` / `unnest(...)` / `WITH ORDINALITY`. Several functions are
@@ -918,6 +954,9 @@ pub struct InsertSpec {
     /// the expression evaluated per row over no input (volatile functions such as `nextval` run once per
     /// row). Includes an entry for EVERY live attnum not in `columns` that is not a stored generated column.
     pub defaults: Vec<(i16, BoundExpr)>,
+    /// Domain checks of supplied columns that must run in attnum order with `defaults`: expression over
+    /// the row built so far (`InputRef(attnum-1)`), whose result replaces that column.
+    pub supplied_checks: Vec<(i16, BoundExpr)>,
     /// Stored generated columns: expression over the FULL NEW ROW (`InputRef(attnum-1)`), evaluated
     /// after defaults, in dependency (attnum) order.
     pub generated: Vec<(i16, BoundExpr)>,

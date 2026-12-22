@@ -18,9 +18,10 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow, SizeKind,
+    ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::sequence::SequenceState;
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -171,8 +172,8 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
         };
         pgarbor_sql::binder::view_dml::view_updatable_events(&ctx, view, include_triggers, column)
     }
-    fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        self.se.services.relation_size(oid, kind)
+    fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
+        pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()

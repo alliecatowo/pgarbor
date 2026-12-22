@@ -355,6 +355,7 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
                     if (*t, *table, *e) == (trigger.oid, relation, event))
             });
             let tables = has_transition_tables(&trigger).then(|| change_entry(cx, relation, event));
+            let role = cx.se.env.current_user();
             cx.stmt.after.push(AfterEvent::Trigger {
                 trigger: trigger.oid,
                 table: relation,
@@ -362,6 +363,7 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
                 old: None,
                 new: None,
                 tables,
+                role,
             });
         }
     }
@@ -398,6 +400,7 @@ pub(crate) fn queue_after_row(
                 tables,
                 old: old.map(<[Datum]>::to_vec),
                 new: new.map(<[Datum]>::to_vec),
+                role: cx.se.env.current_user(),
             });
         }
     }

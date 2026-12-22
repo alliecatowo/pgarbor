@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::{open_plan, PlanStream, Row};
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::parse;
+use pgarbor_sql::parse_client;
 use pgarbor_types::io;
 use pgarbor_types::registry;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
@@ -515,7 +515,7 @@ impl Session {
         limit: Option<usize>,
         mut notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let mut parsed = parse(&portal.text)?;
+        let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
         if parsed.is_empty() {
             return Ok((
                 PortalState::Done { tag: String::new() },
@@ -679,11 +679,15 @@ struct SqlCursor {
     position: i64,
     scroll: bool,
     hold: bool,
+    // BINARY: FETCH returns binary-format columns (PG `PerformCursorOpen` sets the portal format).
+    binary: bool,
     // None means WITH HOLD committed in an earlier transaction.
     depth: Option<usize>,
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
     statement: String,
     creation_ms: u64,
+    /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
+    place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
 }
 
 impl PortalStore {
@@ -697,7 +701,7 @@ impl PortalStore {
             name: name.clone(),
             statement: c.statement.clone(),
             is_holdable: c.hold,
-            is_binary: false,
+            is_binary: c.binary,
             is_scrollable: c.scroll,
             creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
         }).collect();
@@ -709,7 +713,10 @@ impl PortalStore {
         self.map.clear();
         self.cursor_savepoints.clear();
         self.cursors.retain(|_, c| {
-            if committed && c.hold { c.depth = None; }
+            if committed && c.hold {
+                c.depth = None;
+                c.place.held.set(true);
+            }
             c.depth.is_none()
         });
     }
@@ -809,21 +816,33 @@ impl Session {
         let missing = |name: &str| PgError::new(
             SqlState::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"),
         );
+        // Formats of the result rows; only a FETCH from a BINARY cursor is not text.
+        let mut result_formats = Vec::new();
         let result = match stmt {
-            SimpleStatement::Declare { name, query, hold, scroll } => {
+            SimpleStatement::Declare { name, query, hold, scroll, binary } => {
                 if !*hold { self.require_transaction_block("DECLARE CURSOR")?; }
                 if self.portals.name_taken(name)
                     || self.txn.as_ref().is_some_and(|t| pgarbor_exec::cursors::exists(self.handle.id().0, t.id().0, name))
                 {
                     return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
                 }
-                let mut output = self.run_statement(query, &ParamValues::default())?;
+                self.cursor_positions = Some(Vec::new());
+                let run = self.run_statement(query, &ParamValues::default());
+                let positions = self.cursor_positions.take().unwrap_or_default();
+                let mut output = run?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
                 let shared = self.handle.shared().activity();
+                let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
+                    positions: pgarbor_exec::cursors::CursorPositions(positions),
+                    cur: std::cell::Cell::new(0),
+                    held: std::cell::Cell::new(false),
+                });
+                pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
-                    columns, rows, position: 0, hold: *hold, scroll: *scroll,
+                    place,
+                    columns, rows, position: 0, hold: *hold, scroll: *scroll, binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
                     creation_ms: shared.query_start_ms.unwrap_or(0),
@@ -833,7 +852,12 @@ impl Session {
             }
             SimpleStatement::Read { name, direction, moving } => {
                 match self.portals.cursors.get_mut(name) {
-                    Some(cursor) => cursor.read(*direction, *moving)?,
+                    Some(cursor) => {
+                        if cursor.binary { result_formats = vec![FormatCode::Binary]; }
+                        let read = cursor.read(*direction, *moving);
+                        cursor.place.cur.set(usize::try_from(cursor.position).unwrap_or(0));
+                        read?
+                    }
                     None => self.read_procedural_cursor(name, *direction, *moving)?,
                 }
             }
@@ -856,7 +880,7 @@ impl Session {
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
         };
         Ok(StatementOutput {
-            result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(),
+            result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(), result_formats,
         })
     }
 }
@@ -870,11 +894,13 @@ mod sql_cursor_rows_tests {
         let mut store = PortalStore::default();
         for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
             store.cursors.insert(name.to_string(), SqlCursor {
+                place: Default::default(),
                 columns: Vec::new(),
                 rows: Vec::new(),
                 position: 0,
                 scroll,
                 hold,
+                binary: false,
                 depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
                 creation_ms: 946_684_800_000,

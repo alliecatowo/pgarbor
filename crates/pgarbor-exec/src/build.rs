@@ -125,6 +125,9 @@ fn nested_writes_possible(plan: &Plan, cx: &ExecContext) -> bool {
 
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
+    for v in &plan.view_access {
+        crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
+    }
     let (root, mut rt, locks_rows) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;

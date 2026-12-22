@@ -314,6 +314,13 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let block = bind_select_block(b, sel, order_items, qctx.keep_unknown_outputs)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !block.order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select))?;
+            let mut block = block;
+            for (i, entry) in block.select.range_table.iter_mut().enumerate() {
+                let index = i as u32 + 1;
+                if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
+                    super::rls::add_locking_quals(b, entry)?;
+                }
+            }
             Ok(BoundQuery {
                 ctes: Vec::new(),
                 body: QueryBody::Select(Box::new(block.select)),

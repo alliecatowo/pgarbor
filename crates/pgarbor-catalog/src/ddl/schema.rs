@@ -16,8 +16,8 @@
 //! - rename to `pg_x` -> 42939 as above. Renaming/altering `pg_catalog`, `pg_toast`,
 //!   `information_schema`: they are builtin (not in the persisted data): 42501
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
-use super::spec::{ExprRewriter, NameChange};
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
+use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -42,6 +42,18 @@ pub(crate) fn check_can_set_role(snap: &CatalogSnapshot, graph: &RoleGraph, memb
 /// The CREATE privilege on the session database for `role` (PG
 /// `object_aclcheck(DatabaseRelationId, MyDatabaseId, role, ACL_CREATE)`), using the database's
 /// effective ACL. Failure: 42501 `permission denied for database <name>`.
+/// The checks `CREATE SCHEMA` makes before it looks at the name: CREATE on the database, the right to
+/// act as `owner`, and the reserved `pg_` prefix.
+pub fn check_new_schema(snap: &CatalogSnapshot, database: Oid, current: Oid, owner: Oid, name: &str) -> Result<()> {
+    let graph = RoleGraph::build(snap, database)?;
+    check_database_create(snap, &graph, database, current)?;
+    check_can_set_role(snap, &graph, current, owner)?;
+    if is_reserved_name(name) {
+        return Err(crate::errors::reserved_schema_name(name));
+    }
+    Ok(())
+}
+
 fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
@@ -66,6 +78,70 @@ fn check_database_owner(graph: &RoleGraph, db: &Database, role: Oid) -> Result<(
 /// PG `have_createdb_privilege` for `role`: superuser or `rolcreatedb`.
 fn have_createdb(snap: &CatalogSnapshot, role: Oid) -> bool {
     snap.role(role).is_some_and(|r| r.superuser || r.create_db)
+}
+
+/// The options of CREATE DATABASE that the catalog needs.
+// CONTRACT
+pub struct NewDatabase<'a> {
+    pub name: &'a str,
+    pub owner: Option<&'a str>,
+    pub template: Option<&'a str>,
+    pub encoding: Option<&'a str>,
+    pub locale: Option<&'a str>,
+    pub lc_collate: Option<&'a str>,
+    pub lc_ctype: Option<&'a str>,
+    pub connection_limit: i32,
+    pub is_template: bool,
+    pub allow_connections: bool,
+    pub tablespace: Option<&'a str>,
+    pub oid: Option<Oid>,
+}
+
+/// Server encodings PostgreSQL accepts, normalized (upper case, letters and digits only).
+const ENCODINGS: &[&str] = &[
+    "SQLASCII", "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "UTF8", "UNICODE", "MULEINTERNAL", "LATIN1",
+    "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258",
+    "WIN866", "WIN874", "KOI8R", "KOI8U", "WIN1251", "WIN1252", "ISO88595", "ISO88596", "ISO88597", "ISO88598",
+    "WIN1250", "WIN1253", "WIN1254", "WIN1255", "WIN1257",
+];
+
+/// A new database keeps its template's encoding and locale. PostgreSQL lets `template0` be
+/// recreated with others, which PGArbor does not implement.
+fn check_database_locale(
+    new: &NewDatabase<'_>,
+    template_name: &str,
+    encoding: i32,
+    collate: &str,
+    ctype: &str,
+) -> Result<()> {
+    let differs = |what: &str, value: &str, current: &str| -> Result<()> {
+        if template_name == "template0" {
+            return Err(PgError::unimplemented("BS-6", &format!("CREATE DATABASE with a different {what}")));
+        }
+        Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("new {what} ({value}) is incompatible with the {what} of the template database ({current})"),
+        )
+        .with_hint(format!("Use the same {what} as in the template database, or use template0 as template.")))
+    };
+    if let Some(e) = new.encoding {
+        let n: String = e.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_uppercase();
+        let numeric = e.parse::<i32>().ok();
+        if numeric.is_none() && !ENCODINGS.contains(&n.as_str()) {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("{e} is not a valid encoding name")));
+        }
+        let same = numeric.map_or((n == "UTF8" || n == "UNICODE") && encoding == 6, |v| v == encoding);
+        if !same {
+            differs("encoding", e, if encoding == 6 { "UTF8" } else { "SQL_ASCII" })?;
+        }
+    }
+    if let Some(v) = new.lc_collate.or(new.locale).filter(|v| *v != collate) {
+        differs("collation", v, collate)?;
+    }
+    if let Some(v) = new.lc_ctype.or(new.locale).filter(|v| *v != ctype) {
+        differs("LC_CTYPE", v, ctype)?;
+    }
+    Ok(())
 }
 
 /// Apply `name=value` / removal to a per-database settings list (PG `AlterSetting`): an existing
@@ -104,13 +180,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let database = self.session_database()?;
-        let graph = RoleGraph::build(&snap, database)?;
-
-        check_database_create(&snap, &graph, database, current)?;
-        check_can_set_role(&snap, &graph, current, owner)?;
-        if is_reserved_name(name) {
-            return Err(crate::errors::reserved_schema_name(name));
-        }
+        check_new_schema(&snap, database, current, owner, name)?;
         if snap.namespace_by_name(name).is_some() {
             if if_not_exists {
                 self.notice(crate::errors::schema_already_exists_skipping(name));
@@ -131,6 +201,12 @@ impl<'a> CatalogTxn<'a> {
     /// etc. are OID-based so nothing else changes. Descriptions are unaffected.
     // CONTRACT
     pub fn rename_schema(&mut self, old_name: &str, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let before = self.env()?;
+        self.rename_schema_entry(old_name, new_name, rewriter)?;
+        self.rewrite_statement_texts(&before, old_name, rewriter)
+    }
+
+    fn rename_schema_entry(&mut self, old_name: &str, new_name: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let database = self.session_database()?;
@@ -152,21 +228,35 @@ impl<'a> CatalogTxn<'a> {
         if is_reserved_name(new_name) {
             return Err(crate::errors::reserved_schema_name(new_name));
         }
-        self.require_no_rule_names(super::rule::Renamed::Schema { name: old_name })?;
         self.update_namespace(oid, |ns| {
             ns.name = new_name.to_string();
             Ok(())
         })?;
-        // Stored query text prints the schema qualifier: rewrite whatever depends on a member.
-        let members: Vec<ObjectAddress> = self
-            .data
+        // Stored expressions are text that may spell the schema name: re-deparse every one that
+        // depends on an object of the schema (PG stores OIDs and gets this for free).
+        let targets = self.schema_members(oid)?;
+        let change = NameChange::Schema { oid, old: old_name.to_string(), new: new_name.to_string() };
+        self.rewrite_dependents(&targets, &change, rewriter)
+    }
+
+    fn schema_members(&mut self, schema: Oid) -> Result<Vec<ObjectAddress>> {
+        let snap = self.snapshot()?;
+        let data = &self.data;
+        let relations = data.relations.values().filter(|r| r.namespace == schema).map(|r| ObjectAddress::relation(r.oid));
+        let sequences =
+            data.sequences.values().filter(|s| s.namespace == schema).map(|s| ObjectAddress::relation(s.oid));
+        let types = data.types.values().filter(|t| t.namespace == schema).map(|t| ObjectAddress::type_(t.oid));
+        let rowtypes = data
             .relations
             .values()
-            .filter(|r| r.namespace == oid)
-            .map(|r| ObjectAddress::relation(r.oid))
-            .collect();
-        let change = NameChange::Schema { oid, old: old_name.to_string(), new: new_name.to_string() };
-        self.rewrite_dependents(&members, &change, rewriter)
+            .filter(|r| r.namespace == schema && r.rowtype != 0 && snap.relation(r.oid).is_some())
+            .map(|r| ObjectAddress::type_(r.rowtype));
+        let functions = data
+            .functions
+            .values()
+            .filter(|f| f.namespace == schema)
+            .map(|f| ObjectAddress::new(ObjClass::Proc, f.oid));
+        Ok(relations.chain(sequences).chain(types).chain(rowtypes).chain(functions).collect())
     }
 
     /// ALTER SCHEMA `name` OWNER TO `new_owner`: must be owner (or superuser) AND member of
@@ -236,6 +326,118 @@ impl<'a> CatalogTxn<'a> {
             d.name = new_name.to_string();
             Ok(())
         })
+    }
+
+    /// CREATE DATABASE: privilege, template and option checks in PG `createdb` order, then the
+    /// `pg_database` row. Returns the new OID and the template's OID, `None` when the template is
+    /// one of the compiled-in pristine databases.
+    // CONTRACT
+    pub fn create_database(&mut self, new: &NewDatabase<'_>) -> Result<(Oid, Option<Oid>)> {
+        let snap = self.snapshot()?;
+        let current = self.current_user();
+        let session_db = self.session_database()?;
+
+        if let Some(t) = new.tablespace.filter(|t| *t != "pg_default") {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{t}\" does not exist")));
+        }
+        let owner = match new.owner {
+            Some(name) => {
+                snap.role_by_name(name)
+                    .ok_or_else(|| {
+                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{name}\" does not exist"))
+                    })?
+                    .oid
+            }
+            None => current,
+        };
+        if !have_createdb(&snap, current) {
+            return Err(crate::errors::permission_denied_to("create database"));
+        }
+        let graph = RoleGraph::build(&snap, session_db)?;
+        check_can_set_role(&snap, &graph, current, owner)?;
+
+        let template_name = new.template.unwrap_or("template1");
+        let template = snap.database_by_name(template_name).ok_or_else(|| {
+            PgError::new(
+                SqlState::INVALID_CATALOG_NAME,
+                format!("template database \"{template_name}\" does not exist"),
+            )
+        })?;
+        if !template.is_template && check_database_owner(&graph, template, current).is_err() {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to copy database \"{template_name}\""),
+            ));
+        }
+        let pristine = !self.data.databases.contains_key(&template.oid);
+        let (encoding, collate, ctype) = (template.encoding, template.collate.clone(), template.ctype.clone());
+        let (provider, locale, template_oid) =
+            (template.locale_provider, template.locale.clone(), template.oid);
+        check_database_locale(new, template_name, encoding, &collate, &ctype)?;
+        if snap.database_by_name(new.name).is_some() {
+            return Err(PgError::new(
+                SqlState::DUPLICATE_DATABASE,
+                format!("database \"{}\" already exists", new.name),
+            ));
+        }
+        let oid = match new.oid {
+            Some(oid) => {
+                if let Some(other) = snap.database(oid) {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("database OID {oid} is already in use by database \"{}\"", other.name),
+                    ));
+                }
+                oid
+            }
+            None => self.new_oid()?,
+        };
+        self.put(CatalogObject::Database(Database {
+            oid,
+            name: new.name.to_string(),
+            owner,
+            encoding,
+            locale_provider: provider,
+            is_template: new.is_template,
+            allow_conn: new.allow_connections,
+            conn_limit: new.connection_limit,
+            collate,
+            ctype,
+            locale,
+            acl: None,
+            config: Vec::new(),
+        }))?;
+        Ok((oid, (!pristine).then_some(template_oid)))
+    }
+
+    /// DROP DATABASE: ownership, template and current-database checks, then the row and its
+    /// comment. `None` when the database does not exist.
+    // CONTRACT
+    pub fn drop_database(&mut self, name: &str) -> Result<Option<Oid>> {
+        let snap = self.snapshot()?;
+        let current = self.current_user();
+        let session_db = self.session_database()?;
+
+        let Some(db) = snap.database_by_name(name) else { return Ok(None) };
+        let graph = RoleGraph::build(&snap, session_db)?;
+        check_database_owner(&graph, db, current)?;
+        if db.is_template {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot drop a template database"));
+        }
+        let oid = db.oid;
+        if oid == session_db {
+            return Err(PgError::new(SqlState(*b"55006"), "cannot drop the currently open database"));
+        }
+        if oid == 5 {
+            return Err(PgError::unimplemented("BS-6", "DROP DATABASE of the branch's primary database"));
+        }
+        let comments: Vec<DescriptionKey> =
+            self.data.descriptions.keys().filter(|k| k.classoid == 1262 && k.objoid == oid).copied().collect();
+        for key in comments {
+            self.set_description(key, None)?;
+        }
+        self.remove(ObjKind::Database, oid)?;
+        Ok(Some(oid))
     }
 
     /// ALTER DATABASE `name` OWNER TO `new_owner` (owner or superuser, member of the new owner,
@@ -375,6 +577,7 @@ impl<'a> CatalogTxn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ddl::spec::NoRewrite;
     use crate::testing;
 
     #[test]
@@ -441,7 +644,7 @@ mod tests {
     #[test]
     fn rename_schema_errors_and_success() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("nosuch", "x", &crate::ddl::spec::NoRewrite))
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("nosuch", "x", &NoRewrite))
             .expect_err("unknown schema");
         assert_eq!(err.sqlstate.code(), "3F000");
         assert_eq!(err.message, "schema \"nosuch\" does not exist");
@@ -451,14 +654,14 @@ mod tests {
             t.create_schema("b", 10, false)?;
             Ok(())
         })?;
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "b", &crate::ddl::spec::NoRewrite)).expect_err("name taken");
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "b", &NoRewrite)).expect_err("name taken");
         assert_eq!(err.sqlstate.code(), "42P06");
         assert_eq!(err.message, "schema \"b\" already exists");
 
-        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "pg_a", &crate::ddl::spec::NoRewrite)).expect_err("reserved");
+        let err = testing::run(&mut kv, &env, |t| t.rename_schema("a", "pg_a", &NoRewrite)).expect_err("reserved");
         assert_eq!(err.sqlstate.code(), "42939");
 
-        let (res, _env) = testing::run(&mut kv, &env, |t| t.rename_schema("a", "c", &crate::ddl::spec::NoRewrite))?;
+        let (res, _env) = testing::run(&mut kv, &env, |t| t.rename_schema("a", "c", &NoRewrite))?;
         assert!(res.snapshot.namespace_by_name("a").is_none());
         assert!(res.snapshot.namespace_by_name("c").is_some());
         Ok(())

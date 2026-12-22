@@ -57,6 +57,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::analyze::sizes::{self, BuiltIndex};
 use crate::error;
 use crate::index_key::{self, EntryKey};
 use crate::index_method;
@@ -373,23 +374,29 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     }
 }
 
-/// Populate a NEW index from the table's rows (module docs, "Building"). Returns the number of
-/// entries written. The build runs under `pg_catalog, pg_temp` (PG `RestrictSearchPath` in
-/// `DefineIndex` and `reindex_index`), so expression index functions see that search_path.
-pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
-    let owner = ex.cx.se.env.current_user();
+/// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
+/// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
+pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
     let rt = &mut *ex.rt;
     let cx = &mut *ex.cx;
-    crate::ctas::with_restricted_search_path(cx, owner, false, |cx| build_index_in(&mut Executor::new(rt, cx), td, idx))
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut ex = Executor::new(rt, cx);
+        let (entries, key_size) = build_index_in(&mut ex, td, idx)?;
+        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
+    })
 }
 
-/// The index build itself, with the search_path already restricted by [].
-fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+/// The index build itself, already running as the owner (see [`build_index`]).
+fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<(u64, usize)> {
     if !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;
     }
     if idx.method != IndexMethod::Btree {
-        return index_method::build(ex, td, idx);
+        let entries = index_method::build(ex, td, idx)?;
+        let key_size = if entries == 0 { 0 } else { sizes::key_size(ex, td, idx)? };
+        return Ok((entries, key_size));
     }
     let prefix = index_key::index_prefix(idx.oid);
     let upper = prefix_upper_bound(&prefix);
@@ -406,12 +413,17 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut written: u64 = 0;
     let mut ticks: u32 = 0;
+    let mut width = sizes::KeyWidth::default();
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
         let e = match index_key::make_entry(ex, idx, rowid, &row)? {
             Some(e) => e,
             None => continue,
         };
+        if !width.full() {
+            let includes = idx.include.iter().map(|k| k.column.and_then(|a| row.get(usize::try_from(a - 1).ok()?)));
+            width.add(ex, idx, e.values.iter().chain(includes.map(|v| v.unwrap_or(&Datum::Null))))?;
+        }
         if let Some(probe) = &e.probe {
             if !seen.insert(probe.clone()) {
                 let desc = key_desc(ex, idx, &e.values)?;
@@ -426,7 +438,7 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
         }
         written += 1;
     }
-    Ok(written)
+    Ok((written, width.average()))
 }
 
 #[cfg(test)]

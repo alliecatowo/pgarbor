@@ -79,9 +79,10 @@ use super::is_columns::describe_type_for_info_schema;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
-use crate::builtin::{self, relid, BuiltinCollation, SystemRel, PG_DATABASE_OWNER};
+use crate::builtin::{self, relid, SystemRel, PG_DATABASE_OWNER};
 use crate::deparse;
 use crate::env::CatalogEnv;
+use crate::ext::CollInfo;
 use crate::model::{acl_mode, Acl, AclItem, RelKind, Relation, TriggerEvent, TriggerTiming, TypeDef};
 use crate::naming;
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
@@ -294,30 +295,34 @@ impl<'a> Session<'a> {
     /// `(schema, name)` of a collation as `attributes` prints it: NULL for the default collation and
     /// for collation 0.
     fn collation_names(&self, oid: Oid) -> Result<Option<(String, String)>> {
-        let Some(c) = builtin::builtin_collation(oid) else {
+        let Some(c) = self.snap.collation_info(oid) else {
             return Ok(None);
         };
         let schema = self.ns_name(c.namespace)?;
         if schema == "pg_catalog" && c.name == "default" {
             return Ok(None);
         }
-        Ok(Some((schema.to_string(), c.name.to_string())))
+        Ok(Some((schema.to_string(), c.name)))
     }
 
-    /// The builtin collation whose `collate`/`ctype` equal the database's, longest name first then
+    /// The collation whose `collate`/`ctype` equal the database's, longest name first then
     /// name (PG `character_sets` ORDER BY char_length DESC, collname ASC LIMIT 1).
-    fn db_default_collation(&self) -> Option<&'static BuiltinCollation> {
-        let mut found: Vec<&'static BuiltinCollation> = builtin::COLLATIONS
-            .iter()
-            .filter(|c| c.collate == Some(self.db_collate.as_str()) && c.ctype == Some(self.db_ctype.as_str()))
+    fn db_default_collation(&self) -> Option<CollInfo> {
+        let mut found: Vec<CollInfo> = self
+            .snap
+            .all_collations()
+            .into_iter()
+            .filter(|c| {
+                c.collate.as_deref() == Some(self.db_collate.as_str()) && c.ctype.as_deref() == Some(self.db_ctype.as_str())
+            })
             .collect();
-        found.sort_by(|a, b| b.name.chars().count().cmp(&a.name.chars().count()).then_with(|| a.name.cmp(b.name)));
-        found.first().copied()
+        found.sort_by(|a, b| b.name.chars().count().cmp(&a.name.chars().count()).then_with(|| a.name.cmp(&b.name)));
+        found.into_iter().next()
     }
 
-    /// Builtin collations usable in the current database (`collencoding IN (-1, db encoding)`).
-    fn usable_collations(&self) -> impl Iterator<Item = &'static BuiltinCollation> + '_ {
-        builtin::COLLATIONS.iter().filter(move |c| c.encoding == -1 || c.encoding == self.db_encoding)
+    /// Collations usable in the current database (`collencoding IN (-1, db encoding)`).
+    fn usable_collations(&self) -> impl Iterator<Item = CollInfo> + '_ {
+        self.snap.all_collations().into_iter().filter(move |c| c.encoding == -1 || c.encoding == self.db_encoding)
     }
 
     /// `schemata`.
@@ -559,7 +564,7 @@ impl<'a> Session<'a> {
             .set("form_of_use", d::text(DB_CHARSET))
             .set("default_collate_catalog", d::text(&self.db_name))
             .set("default_collate_schema", d::opt_text(collate_schema))
-            .set("default_collate_name", d::opt_text(collate_name));
+            .set("default_collate_name", d::opt_text(collate_name.as_deref()));
         Ok(vec![b.finish()?])
     }
 
@@ -570,7 +575,7 @@ impl<'a> Session<'a> {
             let mut b = RowBuilder::new(s);
             b.set("collation_catalog", d::text(&self.db_name))
                 .set("collation_schema", d::text(self.ns_name(c.namespace)?))
-                .set("collation_name", d::text(c.name))
+                .set("collation_name", d::text(&c.name))
                 .set("pad_attribute", d::text("NO PAD"));
             rows.push(b.finish()?);
         }
@@ -584,7 +589,7 @@ impl<'a> Session<'a> {
             let mut b = RowBuilder::new(s);
             b.set("collation_catalog", d::text(&self.db_name))
                 .set("collation_schema", d::text(self.ns_name(c.namespace)?))
-                .set("collation_name", d::text(c.name))
+                .set("collation_name", d::text(&c.name))
                 .set("character_set_catalog", Datum::Null)
                 .set("character_set_schema", Datum::Null)
                 .set("character_set_name", d::text(DB_CHARSET));

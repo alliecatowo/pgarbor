@@ -181,10 +181,10 @@ impl ExprCtx {
     pub const fn window_def(clause: ExprClause) -> ExprCtx {
         ExprCtx { aggs_ok: true, ..ExprCtx::base(clause) }
     }
-    /// The same context with aggregates/windows/SRFs/sublinks switched off (used for the argument of
-    /// an aggregate: no nested aggregates, no windows).
+    /// The context of an aggregate's argument: no nested aggregates. A window call still binds here,
+    /// so that the aggregate can reject it with its own grouping error.
     pub const fn inside_aggregate(self) -> ExprCtx {
-        ExprCtx { aggs_ok: false, windows_ok: false, ..self }
+        ExprCtx { aggs_ok: false, ..self }
     }
 }
 
@@ -216,6 +216,9 @@ pub struct Binder<'a> {
     /// of their own and the rewriting that happens at execution (view DML, row security, arbiter index
     /// lookup) is left out, so the definition prints as it was written.
     pub storing_definition: bool,
+    /// Binding a view query that is only stored: VIRTUAL generated columns stay column references, so
+    /// the text names them. Reading the view binds the text again and expands them.
+    pub keep_virtual_columns: bool,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
     /// The views a DML statement was retargeted through, outermost first, when rules on them or on the
@@ -269,6 +272,7 @@ impl<'a> Binder<'a> {
             agg_depth: 0,
             expanding_views: Vec::new(),
             storing_definition: false,
+            keep_virtual_columns: false,
             views: Vec::new(),
             ruled_views: Vec::new(),
             plain_view: None,

@@ -282,7 +282,8 @@ pub type SqlBound<'a> = Option<(&'a Datum, bool)>;
 
 /// Byte interval of an index scan (module docs, "Interval arithmetic"). `eq` = values of the
 /// leading equality columns, `lower`/`upper` constrain key column `eq.len()`. A NULL equality value
-/// or NULL range bound means the scan matches nothing: return `Ok(None)`.
+/// selects the NULL entries of its column (`IS NULL`; callers drop `=` conditions with a NULL operand).
+/// A NULL range bound means the scan matches nothing: return `Ok(None)`.
 pub fn interval_for_bounds(
     env: &dyn TypeEnv,
     oid: Oid,
@@ -297,9 +298,6 @@ pub fn interval_for_bounds(
             eq.len(),
             cols.len()
         )));
-    }
-    if eq.iter().any(|v| v.is_null()) {
-        return Ok(None);
     }
     if lower.map_or(false, |(v, _)| v.is_null()) || upper.map_or(false, |(v, _)| v.is_null()) {
         return Ok(None);
@@ -557,12 +555,12 @@ mod tests {
     }
 
     #[test]
-    fn null_equality_or_bound_matches_nothing() -> Result<()> {
+    fn null_bound_matches_nothing_and_null_key_selects_null_entries() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let null = Datum::Null;
         let five = Datum::Int4(5);
         let cols = [KeyColumn::asc(TypeId::INT4)];
-        assert!(interval_for_bounds(&env, TEST_OID, &cols, std::slice::from_ref(&null), None, None)?.is_none());
+        assert!(interval_for_bounds(&env, TEST_OID, &cols, std::slice::from_ref(&null), None, None)?.is_some());
         assert!(interval_for_bounds(&env, TEST_OID, &cols, &[], Some((&null, true)), None)?.is_none());
         assert!(interval_for_bounds(&env, TEST_OID, &cols, &[], None, Some((&null, false)))?.is_none());
         assert!(interval_for_bounds(&env, TEST_OID, &cols, &[], Some((&five, true)), None)?.is_some());

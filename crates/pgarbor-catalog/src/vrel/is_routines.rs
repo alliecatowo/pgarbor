@@ -339,14 +339,6 @@ impl<'a> ProcRef<'a> {
         }
     }
 
-    /// `proacl`: None means the default ACL (EXECUTE to PUBLIC).
-    fn acl(self) -> Option<&'a Acl> {
-        match self {
-            ProcRef::Builtin(_) => None,
-            ProcRef::User(f) => f.acl.as_ref(),
-        }
-    }
-
     /// The parameters in `proallargtypes` order (IN, OUT, INOUT, VARIADIC, TABLE as declared).
     fn args(self) -> Vec<ProcArg<'a>> {
         match self {
@@ -543,10 +535,14 @@ impl<'a> Scan<'a> {
 
     /// `has_function_privilege(oid, 'EXECUTE')`.
     fn can_execute(&self, p: ProcRef<'a>) -> Result<bool> {
-        match p.acl() {
+        let acl = match p {
+            ProcRef::Builtin(b) => self.snap.builtin_routine_acl(b.oid),
+            ProcRef::User(f) => f.acl.clone(),
+        };
+        match acl {
             // The default function ACL grants EXECUTE to PUBLIC.
             None => Ok(true),
-            Some(a) => Ok(acl::privilege_mask(&self.graph, self.user, p.owner(), a, acl_mode::EXECUTE, false)? != 0),
+            Some(a) => Ok(acl::privilege_mask(&self.graph, self.user, p.owner(), &a, acl_mode::EXECUTE, false)? != 0),
         }
     }
 

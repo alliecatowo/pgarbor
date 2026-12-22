@@ -93,6 +93,28 @@ fn copy_respects_policies() {
 }
 
 #[test]
+fn a_column_grant_reads_through_policies() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE r",
+        "CREATE TABLE c(a int, b int)",
+        "INSERT INTO c VALUES (1, 1), (2, 0)",
+        "GRANT SELECT (a) ON c TO r",
+        "ALTER TABLE c ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON c USING (b = 1)",
+        "SET ROLE r",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT a FROM c"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(count(&mut s, "SELECT count(*) FROM c"), Datum::Int8(1));
+    for sql in ["SELECT b FROM c", "SELECT * FROM c", "SELECT a FROM c WHERE b = 1"] {
+        assert_eq!(error(&mut s, sql), ("42501".into(), "permission denied for table c".into()), "{sql}");
+    }
+}
+
+#[test]
 fn checks_follow_rows_into_partitions_and_children() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

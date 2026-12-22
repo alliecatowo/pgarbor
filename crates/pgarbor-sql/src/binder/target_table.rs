@@ -77,6 +77,12 @@ pub enum DmlKind {
 /// `nextval(regclass)` in the builtin catalog (`pg_proc.oid` 1574).
 const NEXTVAL_PROC_OID: Oid = 1574;
 
+/// Whether `name` is a view (which `open_target_table` replaces by the table under it).
+pub(super) fn names_view(b: &mut Binder, name: &ObjectName) -> Result<bool> {
+    let qn = b.qual(name)?;
+    Ok(b.env.resolve_relation(qn.schema.as_deref(), &qn.name)?.kind == RelKind::View)
+}
+
 /// Resolve + register the DML target; returns the target description and its 1-based range-table
 /// index (always 1 for INSERT/COPY; UPDATE/DELETE register it before FROM/USING items so also 1).
 pub fn open_target_table(

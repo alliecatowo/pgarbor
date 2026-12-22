@@ -9,7 +9,7 @@
 //!    cx.se.param_types.clone(), param_values: Some(cx.se.params.clone()) when params exist else
 //!    None, options: PlanOptions{for_explain: true, verbose: opts.verbose, ..Default::default()},
 //!    table_rows: Default::default()})`.
-//! 3. `analyze == false`: lines = `pgarbor_plan::explain_plan(&plan, &opts)`.
+//! 3. `analyze == false`: lines = `pgarbor_plan::explain_plan(&plan, &opts, &session)`.
 //!    `analyze == true`: set `cx.se.options.collect_stats = true`, `open_plan`, run to completion
 //!    discarding result rows (DML inside EXPLAIN ANALYZE REALLY modifies data; the session wraps it in
 //!    the caller's transaction), take `PlanStream::actuals()` (pre-order per `build.rs` numbering: main
@@ -24,7 +24,7 @@
 use pgarbor_common::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, NodeActual, Serialization};
+use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, Serialization};
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions, ExplainSerialize};
@@ -95,13 +95,14 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     ensure_plannable(stmt)?;
 
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
+    let planner = crate::spi::plan_options(cx);
     let t_plan = Instant::now();
     let plan = {
         let pctx = PlanContext {
             env: &cx.se.env,
             param_types: cx.se.param_types.clone(),
             param_values: if cx.se.params.is_empty() { None } else { Some(cx.se.params.clone()) },
-            options: PlanOptions { for_explain: true, verbose: opts.verbose, ..Default::default() },
+            options: PlanOptions { for_explain: true, verbose: opts.verbose, ..planner.clone() },
             table_rows: Default::default(),
             notices: Default::default()
         };
@@ -112,10 +113,12 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     let planning_ms = elapsed_ms(t_plan);
 
     // Step 3: render, running the plan first when ANALYZE was requested.
-    if opts.analyze && executes_query(stmt) {
-        analyze_lines(cx, stmt, &plan, opts, planning_ms)
+    let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
+    let session = ExplainSession { planner, settings };
+    if opts.analyze {
+        analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
     } else {
-        pgarbor_plan::explain_plan(&plan, opts)
+        pgarbor_plan::explain_plan(&plan, opts, &session)
     }
 }
 
@@ -129,12 +132,6 @@ fn ensure_plannable(stmt: &BoundStatement) -> Result<()> {
     }
 }
 
-/// Whether ANALYZE runs the statement. `CREATE TABLE AS ... WITH NO DATA` only creates the table, so it
-/// is explained without running anything.
-fn executes_query(stmt: &BoundStatement) -> bool {
-    !matches!(stmt, BoundStatement::CreateTableAs(ctas) if !ctas.with_data)
-}
-
 /// Step 3 with ANALYZE: execute the plan to completion with per-node instrumentation and render the
 /// actual statistics. The instrumentation flag is restored on every path, including errors. An
 /// `IF NOT EXISTS` CREATE TABLE AS that skipped its table renders no lines (PG: dummy group).
@@ -143,6 +140,7 @@ fn analyze_lines(
     stmt: &BoundStatement,
     plan: &Plan,
     opts: &ExplainOptions,
+    session: &ExplainSession,
     planning_ms: f64,
 ) -> Result<Vec<String>> {
     cx.se.options.collect_stats = true;
@@ -153,7 +151,7 @@ fn analyze_lines(
         None => return Ok(Vec::new()),
     };
     let actual = ActualStats { nodes, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
-    render_analyze(plan, opts, &actual)
+    render_analyze(plan, opts, session, &actual)
 }
 
 /// Run `plan` to completion, discarding its rows, and return the per-node actuals with the wall time of

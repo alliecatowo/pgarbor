@@ -13,7 +13,7 @@
 //!   the target's scope and compared with the stored key expressions. A COLLATE element is 0A000 SQL-27.
 //!   `WHERE index_predicate` (not representable in sqlparser 0.63's `ConflictTarget::Columns`) reaches
 //!   this module as a trailing [`CONFLICT_WHERE_MARKER`] identifier; a partial index qualifies only when
-//!   its bound predicate equals the written one (PG uses implication). `ConflictTarget::OnConstraint(name)` ->
+//!   the written predicate implies its predicate. `ConflictTarget::OnConstraint(name)` ->
 //!   the named unique/PK constraint's backing index (42704 `constraint "x" for table "t" does not
 //!   exist`, oracle; a CHECK constraint name: 42809 `constraint in ON CONFLICT clause has no associated
 //!   index`). No target: only legal with `DO NOTHING`
@@ -32,6 +32,7 @@
 //! * Runtime errors the executor raises (documented here for the bind side): 21000 `ON CONFLICT DO
 //!   UPDATE command cannot affect row a second time` HINT `Ensure that no rows proposed for insertion
 //!   within the same command have duplicate constrained values.`
+use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
@@ -44,6 +45,7 @@ use super::scope::{add_namespace_for_range, add_range_entry};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
+use super::scope::{mark_access, AccessKind};
 use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
@@ -60,6 +62,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
         OnConflictAction::DoNothing => {
             // PG transformOnConflictArbiter: arbiter first, then the (absent) action.
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, false)?;
+            select_arbiter_columns(b, &arbiter)?;
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoNothing, excluded_rt: 0 })
         }
         OnConflictAction::DoUpdate(du) => {
@@ -82,6 +85,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, true)?;
+            select_arbiter_columns(b, &arbiter)?;
             let excluded_rt = bind_excluded(b, target)?;
             ensure_target_visible(b)?;
             let assignments = bind_assignments(b, &du.assignments, target, TARGET_RT)?;
@@ -95,6 +99,26 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoUpdate { assignments, where_ }, excluded_rt })
         }
     }
+}
+
+/// PG `transformOnConflictArbiter`: naming an arbiter requires `SELECT` on its columns.
+fn select_arbiter_columns(b: &mut Binder, arbiter: &Arbiter) -> Result<()> {
+    let snap = b.env.snapshot();
+    let columns: Vec<i16> = arbiter
+        .indexes
+        .iter()
+        .filter_map(|oid| snap.index(*oid))
+        .flat_map(|index| index.keys.iter().take(usize::from(index.n_key_columns)).filter_map(|k| k.column))
+        .collect();
+    if arbiter.any_unique {
+        return Ok(());
+    }
+    if let Some(entry) = b.scope_mut()?.range_table.get_mut(TARGET_RT as usize - 1) {
+        for attnum in columns {
+            mark_access(&mut entry.access, AccessKind::Select, attnum);
+        }
+    }
+    Ok(())
 }
 
 /// PG 42P10 raised by `infer_arbiter_indexes` (plancat.c) when no index matches.
@@ -189,10 +213,10 @@ pub(super) fn match_arbiters(
             Some(cols) if cols == attnums => {}
             _ => continue,
         }
-        if let (Some(stored), Some(want)) = (&idx.predicate, predicate) {
-            // A partial index arbitrates only when the written predicate is the index predicate.
+        if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
+            // A partial index arbitrates when the written predicate implies the index predicate.
             let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
-            if &have != want {
+            if !implied_by(std::slice::from_ref(want), &have) {
                 continue;
             }
         }

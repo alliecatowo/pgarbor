@@ -11,22 +11,25 @@
 //!   unnamed statement is not listed): `name`, `statement` text, `prepare_time`, `parameter_types` OIDs,
 //!   `result_types` (None when no result), `from_sql`, plan counters.
 //! * `cursors()`: the session's SQL cursors (`DECLARE`), snapshot taken by `ctx_build` -> `pg_cursors`. `server_start_time()`: the
-//!   database's open time. `config_load_time()`: same.
+//!   database's open time. `config_load_time()`: the same until
+//!   `reload_config()`. The server reads no configuration file (`ALTER SYSTEM` is 0A000), so a reload
+//!   finds the settings it already has and only that time moves.
 //! * `current_query()`: the activity record's query text. `database_name()`: the session's database.
 //! * `cancel_backend(pid, terminate)`: `engine.cancel_backend/terminate_backend(SessionId(pid))`; other
 //!   sessions only (PG requires the same role or `pg_signal_backend` membership; v1: superuser check via
 //!   the session's current role).
 //! * `notify(channel, payload)`: `listen.queue_notify(..)` (delivered at commit).
 //!   `listening_channels()`: `notify.listening(pid)` including channels with pending LISTEN ops.
-//! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
+use std::collections::HashMap;
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
 use pgarbor_exec::EngineServices;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::bootstrap::read_catalog;
@@ -41,6 +44,8 @@ pub struct SessionServices<'a> {
     pub shared: &'a Arc<SessionShared>,
     pub prepared: &'a PreparedStore,
     pub listen: &'a RefCell<ListenState>,
+    /// Names of the functions this session has compiled, by definition version.
+    pub signatures: &'a RefCell<HashMap<u64, String>>,
     pub database_name: String,
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
@@ -188,6 +193,9 @@ impl EngineServices for SessionServices<'_> {
             listen.at_abort();
         }
     }
+    fn compiled_signature(&self, version: u64, current: String) -> String {
+        self.signatures.borrow_mut().entry(version).or_insert(current).clone()
+    }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
     }
@@ -325,17 +333,14 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.start_time_us
     }
     fn config_load_time(&self) -> i64 {
-        self.db.inner.start_time_us
+        self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
+    }
+    fn reload_config(&self) -> Result<()> {
+        self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
+        Ok(())
     }
     fn current_query(&self) -> Option<String> {
         Some(self.shared.activity().query)
-    }
-    #[allow(unused_variables)]
-    fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "relation sizes are not available in this session",
-        ))
     }
     fn cancel_backend(&self, pid: i32, terminate: bool) -> Result<bool> {
         let engine: &Engine = self.db.engine();
@@ -410,6 +415,7 @@ mod tests {
             shared: &shared,
             prepared: &s.prepared,
             listen: &s.listen,
+            signatures: &s.signatures,
             database_name: "postgres".to_string(),
             in_block: false,
             read_only: false,

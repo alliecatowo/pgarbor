@@ -60,7 +60,7 @@ use pgarbor_exec::{execute_with_channel, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -149,6 +149,15 @@ impl Session {
         outcome
     }
 
+    /// The settings a client's query string is lexed under.
+    pub(crate) fn lexing(&self) -> pgarbor_sql::Lexing {
+        let on = |name| self.guc.show(name).map_or(true, |value| value != "off");
+        pgarbor_sql::Lexing {
+            standard_conforming_strings: on("standard_conforming_strings"),
+            escape_string_warning: on("escape_string_warning"),
+        }
+    }
+
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
         let min = self.guc.show("client_min_messages").unwrap_or_default();
@@ -210,6 +219,9 @@ impl Session {
                         && self.read_committed()
                         && !self.mid_statement_commit => continue,
                 Err(e) => {
+                    if let Some(txn) = self.txn.as_mut() {
+                        txn.unpin_snapshot();
+                    }
                     // Notices raised before the failure stay queued for the caller (sent before the error).
                     self.pending_notices.append(&mut notices);
                     // The cached catalog may predate what a procedure committed before failing.
@@ -221,12 +233,16 @@ impl Session {
             }
         };
 
+        if let Some(txn) = self.txn.as_mut() {
+            txn.unpin_snapshot();
+        }
+
         // Notices in wire order: bind and executor notices (already in `notices`), then the notices the
         // transaction-control layer queued while running this statement.
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
         let param_status = self.guc.take_reported_changes();
-        Ok(StatementOutput { result, notices, param_status })
+        Ok(StatementOutput { result, notices, param_status, result_formats: Vec::new() })
     }
 
     /// One bind/plan/execute attempt (steps 2-6). Notices are appended to `notices` as they arise.
@@ -343,15 +359,16 @@ impl Session {
             _ => None,
         };
         // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
-        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
-            if let Some(execute) = ctas.execute.take() {
-                let (exe, aliases) = *execute;
-                let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
-                let BoundStatement::Query(query) = inner else {
-                    return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
-                };
-                ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
-                ctas.query = query;
+        let ctas = match &mut statement {
+            BoundStatement::CreateTableAs(ctas) => Some(ctas),
+            BoundStatement::Explain(explain) => match explain.statement.as_mut() {
+                BoundStatement::CreateTableAs(ctas) => Some(ctas),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(ctas) = ctas {
+            if let Some((vals, ptypes)) = self.resolve_ctas_execute(ctas, raw)? {
                 values = vals;
                 types = ptypes;
             }
@@ -380,13 +397,21 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
+        let for_cursor = self.cursor_positions.is_some();
+        let mut positions = Vec::new();
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
+            cx.stmt.for_cursor = for_cursor;
             cx.se.notices.borrow_mut().append(&mut earlier);
-            match channel.as_deref_mut() {
+            let result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
-            }
+            };
+            positions = std::mem::take(&mut cx.stmt.positions);
+            result
         });
+        if for_cursor {
+            self.cursor_positions = Some(positions);
+        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         notices.append(&mut earlier);
@@ -405,7 +430,7 @@ impl Session {
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
     /// of `COPY (query) TO`. `None` for everything the executor runs without a plan.
-    fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
+    pub(crate) fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
         let copy_query: Option<&BoundStatement> = match statement {
             BoundStatement::Copy(copy) => match &copy.target {
                 CopyTarget::Query(q) => Some(q),
@@ -415,7 +440,7 @@ impl Session {
         };
         let to_plan: &BoundStatement = match copy_query {
             Some(q) => q,
-            None if statement.is_plannable() => statement,
+            None if statement.starts_query() => statement,
             None => return Ok(None),
         };
         let env = self
@@ -428,6 +453,25 @@ impl Session {
         let notices = ctx.notices.take();
         self.pending_notices.extend(notices);
         Ok(Some(plan))
+    }
+
+    /// `CREATE TABLE AS EXECUTE`: give `ctas` the query and columns of its prepared statement and return
+    /// the argument values and parameter types that query runs with. `None` for a plain query.
+    pub(crate) fn resolve_ctas_execute(
+        &mut self,
+        ctas: &mut BoundCreateTableAs,
+        raw: &RawStatement,
+    ) -> Result<Option<(Vec<Datum>, Vec<TypeId>)>> {
+        let Some(execute) = ctas.execute.take() else { return Ok(None) };
+        let (exe, aliases) = *execute;
+        let (inner, values, types, _) = self.explain_execute_parts(&exe, raw)?;
+        let BoundStatement::Query(query) = inner else {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
+        };
+        ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+        ctas.query = query;
+        ctas.from_execute = true;
+        Ok(Some((values, types)))
     }
 
     /// For `EXPLAIN EXECUTE name (args)`: the prepared statement's bound inner statement, the evaluated
@@ -472,7 +516,7 @@ impl Session {
     }
 
     /// The live core transaction (present whenever a statement runs; `ensure_txn` made it).
-    fn live_txn(&mut self) -> Result<&mut Txn> {
+    pub(crate) fn live_txn(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(|| PgError::internal("statement started without a transaction"))
     }
 
@@ -541,6 +585,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Ext(e) => e.tag(),
         S::Grant { revoke: true, .. } | S::RevokeRole { .. } => "REVOKE",
         S::Grant { .. } | S::GrantRole(_) => "GRANT",
+        S::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
         S::ReassignOwned { .. } => "REASSIGN OWNED",
         S::DropOwned { .. } => "DROP OWNED",
         S::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW",

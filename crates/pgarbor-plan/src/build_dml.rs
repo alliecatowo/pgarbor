@@ -119,14 +119,8 @@ pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) ->
     for (out, col) in root.out.iter_mut().zip(ctas.table.columns.iter()) {
         out.name = col.name.clone();
     }
-    if ctas.with_data {
-        return Ok(root);
-    }
-    // WITH NO DATA: the query is planned (for its output shape) but never runs; the root yields no rows.
-    let exprs: Vec<BoundExpr> = root.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
-    let out = root.out.clone();
-    let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)) });
-    Ok(st.new_node(kind, out))
+    // WITH NO DATA has the same plan (EXPLAIN shows it); the executor fetches no rows from it.
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -274,6 +268,9 @@ fn from_slot(c: &ColumnRef, from_vars: &[BoundExpr], from_base: u32) -> Result<u
     }
     match from_vars.iter().position(|v| matches!(&v.kind, ExprKind::Column(vc) if vc == c)) {
         Some(k) => Ok(from_base + k as u32),
+        None if c.attnum == planner::CTID_ATTNUM => {
+            Err(PgError::unimplemented("PLN-17", "ctid of a FROM item in a SET or RETURNING expression"))
+        }
         None => Err(PgError::internal("column reference not found in the DML input")),
     }
 }
@@ -632,7 +629,10 @@ fn dml_input(
     let target_lp = build::scan_to_plan(st, entries, scan)?;
     // A view whose INSTEAD OF triggers do the work: its rows have no rowid, the slot is NULL.
     let from_view = is_triggered_view(entries, target_rt);
-    let rowid = if from_view { BoundExpr::null(TypeId::INT8) } else { BoundExpr::column(0, target_rt, -1, TypeId::INT8) };
+    let rowid = if from_view { BoundExpr::null(TypeId::TID) } else { BoundExpr::column(0, target_rt, planner::CTID_ATTNUM, TypeId::TID) };
+    let where_quals: Vec<&BoundExpr> = where_.into_iter().collect();
+    let ctids = build::ctid_refs(entries, from, &where_quals)?;
+    build::check_ctid_scans(st, &target_lp, &ctids)?;
     let quals = match where_ {
         Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
         None => Vec::new(),
@@ -650,7 +650,9 @@ fn dml_input(
     }
     let mut items = Vec::with_capacity(from.len());
     for item in from {
-        items.push(build::build_from_item(st, entries, item, &[])?);
+        let item = build::build_from_item(st, entries, item, &ctids)?;
+        build::check_ctid_scans(st, &item, &ctids)?;
+        items.push(item);
     }
     let (from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
     let from_vars = from_lp.vars.clone();
@@ -685,7 +687,7 @@ fn dml_input(
     expected.extend(from_vars.iter().cloned());
     if from_view || (node.vars != expected && expected.iter().all(|e| node.vars.contains(e))) {
         let mut out = target_out;
-        out.push(OutCol { name: "ctid".to_string(), ty: TypeId::INT8 });
+        out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
         for v in &from_vars {
             let i = node.vars.iter().position(|x| x == v).unwrap_or(0);
             out.push(node.out.get(i).cloned().unwrap_or(OutCol { name: "?column?".to_string(), ty: v.ty }));
@@ -726,7 +728,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     }
     let kept_attnums: Vec<i16> = kept.iter().map(|&p| ins.columns[p]).collect();
 
-    let input = match &ins.source {
+    let mut input = match &ins.source {
         InsertSource::Values(rows) => values_input(st, ins, rows, &kept)?,
         InsertSource::Query(q) => {
             check_query_insert(target, &ins.columns, ins.overriding)?;
@@ -750,15 +752,13 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
         let e = simplify::simplify_expr(st, e)?;
         defaults.push((col.attnum, e));
     }
+    let supplied_checks = defer_domain_checks(&mut input, &kept_attnums, &defaults);
 
     let generated = generated_exprs(st, target)?;
 
     let on_conflict = match &ins.on_conflict {
         None => None,
         Some(oc) => {
-            if oc.arbiter.index_predicate.is_some() {
-                return Err(PgError::unimplemented("PLN-17", "ON CONFLICT with an arbiter index predicate"));
-            }
             let action = match &oc.action {
                 ConflictAction::DoNothing => ConflictPlanAction::DoNothing,
                 ConflictAction::DoUpdate { assignments, where_ } => {
@@ -808,13 +808,20 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    let mut table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    // An INSERT has no scan of its target: RETURNING and ON CONFLICT reads are checked by the write.
+    if let Some(entry) = ins.range_table.first() {
+        if entry.access.select || !entry.access.select_cols.is_empty() {
+            table.select_cols = entry.access.select_cols.clone();
+            table.select_acl = Some(target.oid);
+        }
+    }
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: None,
-        insert: Some(InsertSpec { columns: kept_attnums, defaults, generated, on_conflict }),
+        insert: Some(InsertSpec { columns: kept_attnums, defaults, supplied_checks, generated, on_conflict }),
         update: None,
         returning,
         returning_extra_from: None,
@@ -852,6 +859,44 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
         return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out));
     }
     Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
+}
+
+/// PostgreSQL computes the new row's columns in attnum order, so a supplied value's domain check runs
+/// after the defaults (`nextval`) of earlier columns: a failing check still consumes their values.
+/// Where that order is observable, take the `CoerceToDomain` off the input column and return it as a
+/// check for the executor to run between the defaults.
+fn defer_domain_checks(input: &mut PlanNode, columns: &[i16], defaults: &[(i16, BoundExpr)]) -> Vec<(i16, BoundExpr)> {
+    let mut checks = Vec::new();
+    for (k, &attnum) in columns.iter().enumerate() {
+        if !defaults.iter().any(|(d, e)| *d < attnum && !matches!(e.kind, ExprKind::Const(_))) {
+            continue;
+        }
+        let rows: Vec<&mut Vec<BoundExpr>> = match &mut input.kind {
+            NodeKind::Result(n) => vec![&mut n.exprs],
+            NodeKind::Project(n) => vec![&mut n.exprs],
+            NodeKind::ValuesScan(n) => n.rows.iter_mut().collect(),
+            _ => break,
+        };
+        let domain_of = |e: &BoundExpr| match &e.kind {
+            ExprKind::CoerceToDomain(c) => Some(c.domain),
+            _ => None,
+        };
+        let Some(first) = rows.first().and_then(|r| r.get(k)).cloned() else { continue };
+        let Some(domain) = domain_of(&first) else { continue };
+        if !rows.iter().all(|r| r.get(k).and_then(domain_of) == Some(domain)) {
+            continue;
+        }
+        for row in rows {
+            if let Some(ExprKind::CoerceToDomain(c)) = row.get(k).map(|e| &e.kind) {
+                row[k] = c.arg.clone();
+            }
+        }
+        if let ExprKind::CoerceToDomain(mut c) = first.kind {
+            c.arg = BoundExpr::input_ref(attnum.max(1) as u32 - 1, c.arg.ty);
+            checks.push((attnum, BoundExpr::new(ExprKind::CoerceToDomain(c), first.ty)));
+        }
+    }
+    checks
 }
 
 /// INSERT ... SELECT: the planned query, projected down to the kept columns when some were overridden.

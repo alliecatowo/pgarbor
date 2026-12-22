@@ -6,7 +6,7 @@ use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::ext_aggregate::lookup_aggregate;
 use pgarbor_catalog::ddl::ext_spec::*;
 use pgarbor_catalog::ddl::statistics::wrong_relation_kind;
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::TypeName;
@@ -194,6 +194,52 @@ fn extension_member_object(b: &mut Binder, o: &ObjectRef) -> Result<Option<pgarb
         return Ok(Some(pgarbor_catalog::model::ObjectAddress::type_(oid)));
     }
     super::ddl_drop::extension_member_address(b, o)
+}
+
+/// The COMMENT ON lookups for object kinds only the binder resolves (PG `get_object_address`).
+fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
+    let undefined = |msg: String| PgError::new(SqlState::UNDEFINED_OBJECT, msg);
+    match o {
+        ObjectRef::Policy { name, table } => {
+            let q = qname(b, table)?;
+            let env = b.env;
+            let schema = q.schema.as_deref();
+            let oid = match env.lookup_class(schema, &q.name)? {
+                Some(ClassRef::Relation(oid)) => Some(oid),
+                Some(_) => None,
+                None => return Err(env.missing_relation(schema, &q.name)),
+            };
+            let name = b.ident(name);
+            oid.and_then(|oid| env.snapshot().relation(oid))
+                .and_then(|r| r.policies.iter().find(|p| p.name == name))
+                .map(|p| ObjectAddress::new(ObjClass::Policy, p.oid))
+                .ok_or_else(|| undefined(format!("policy \"{name}\" for table \"{}\" does not exist", q.name)))
+        }
+        ObjectRef::Named { keyword, name } => {
+            let q = qname(b, name)?;
+            let env = b.env;
+            let shown = q.display();
+            match keyword.as_str() {
+                "ACCESS METHOD" => env
+                    .access_method_oid(&q.name)
+                    .map(|oid| ObjectAddress::new(ObjClass::AccessMethod, oid))
+                    .ok_or_else(|| undefined(format!("access method \"{shown}\" does not exist"))),
+                "TEXT SEARCH DICTIONARY" => env
+                    .lookup_ts_dict(&q)?
+                    .map(|d| ObjectAddress::new(ObjClass::TsDictionary, d.oid))
+                    .ok_or_else(|| undefined(format!("text search dictionary \"{shown}\" does not exist"))),
+                "TEXT SEARCH CONFIGURATION" => env
+                    .lookup_ts_config(&q)?
+                    .map(|c| ObjectAddress::new(ObjClass::TsConfig, c.oid))
+                    .ok_or_else(|| undefined(format!("text search configuration \"{shown}\" does not exist"))),
+                // PGArbor cannot create these, so none exists.
+                "SERVER" => Err(undefined(format!("server \"{shown}\" does not exist"))),
+                "FOREIGN DATA WRAPPER" => Err(undefined(format!("foreign-data wrapper \"{shown}\" does not exist"))),
+                _ => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
+            }
+        }
+        _ => Err(PgError::internal("comment_address: unexpected object kind")),
+    }
 }
 
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
@@ -695,7 +741,14 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 Some(s) if !s.is_empty() => Some(s.clone()),
                 _ => None,
             };
-            match ext_obj_ref(b, object)? {
+            let resolved = match object {
+                ObjectRef::Policy { .. } | ObjectRef::Named { .. } => {
+                    Some(ExtObjRef::Address(comment_address(b, object)?))
+                }
+                // PostgreSQL reports no cursor position for the objects COMMENT ON looks up.
+                _ => ext_obj_ref(b, object).map_err(super::ddl_drop::drop_comment_position)?,
+            };
+            match resolved {
                 Some(o) => Ok(ext(ExtDdl::Comment { object: o, text })),
                 None => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
             }

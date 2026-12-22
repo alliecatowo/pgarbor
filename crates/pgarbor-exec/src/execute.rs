@@ -29,8 +29,13 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 /// Run a planned statement to completion and shape the result: `Rows` for queries and DML with
 /// RETURNING (tag from the stream), `Command` for DML without RETURNING.
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
+    let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
     let mut stream = open_plan(plan, cx)?;
+    stream.positions = for_cursor.then(Vec::new);
     let rows = stream.fetch(cx, None)?;
+    if let Some(positions) = stream.positions.take() {
+        cx.stmt.positions = positions;
+    }
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {
@@ -128,6 +133,7 @@ fn dispatch(
         S::Ext(e) => crate::ddl_ext::exec_ext(cx, e),
         S::Grant { specs, revoke } => ddl_objects::exec_grant(cx, specs, *revoke),
         S::GrantRole(specs) => ddl_objects::exec_grant_role(cx, specs),
+        S::AlterDefaultPrivileges(spec) => ddl_objects::exec_alter_default_privileges(cx, spec),
         S::RevokeRole { specs, admin_option_only, cascade } => {
             ddl_objects::exec_revoke_role(cx, specs, *admin_option_only, *cascade)
         }

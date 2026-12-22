@@ -53,7 +53,7 @@
 //! | [`pg_ext`] | pg_amop, pg_amproc, pg_conversion (+ user rows of the extensibility catalogs) |
 //! | [`pg_builtin`] | pg_collation, pg_am, pg_opclass, pg_opfamily, pg_extension, pg_available_extensions, pg_available_extension_versions |
 //! | [`pg_views`] | pg_tables, pg_views, pg_matviews, pg_indexes, pg_sequences |
-//! | [`runtime`] | pg_settings, pg_stat_activity, pg_locks, pg_prepared_statements, pg_cursors, pg_stat_ssl, pg_stat_gssapi |
+//! | [`runtime`] | pg_settings, pg_stat_activity, pg_locks, pg_prepared_statements, pg_cursors, pg_stat_ssl, pg_stat_gssapi, pg_timezone_names, pg_timezone_abbrevs |
 //! | [`stats`] | pg_stat_*/pg_statio_* per-relation views (zero counters) |
 //! | [`is_core`], [`is_columns`], [`is_constraints`], [`is_routines`], [`is_privileges`] | information_schema |
 //! | [`empty`], [`unsupported`] | the rest |

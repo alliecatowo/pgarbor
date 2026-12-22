@@ -183,7 +183,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     let data = snapshot.data();
 
     let mut note = |addr: ObjectAddress, owner: Option<Oid>, acl: Option<&Acl>| {
-        if addr.is_pinned() {
+        // Built-in objects start out owned and granted by the bootstrap superuser, which pg_shdepend
+        // does not record. A later ALTER OWNER or GRANT naming another role is recorded.
+        if addr.is_pinned() && role == crate::builtin::BOOTSTRAP_SUPERUSER {
             return;
         }
         if owner == Some(role) {
@@ -234,9 +236,16 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::BuiltinRoutineAcl(a) => {
+                note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
+                continue;
+            }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
-            ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_) => continue,
+            ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
+            | ExtObject::RoleSetting(_) => continue,
+            // `drop_role` words these lines itself.
+            ExtObject::DefaultAcl(_) => continue,
         };
         note(ObjectAddress::new(class, oid), Some(owner), acl);
     }
@@ -348,6 +357,13 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         push(out, me, ObjectAddress::new(ObjClass::Type, t), DepType::Normal);
     }
     if let Some(k) = &r.partition_key {
+        // PG `StorePartitionKey`: the key's collations and operator classes; builtin ones are pinned.
+        for c in k.collations.iter().chain(&k.expr_collations).filter(|c| **c != 0) {
+            push(out, me, ObjectAddress::new(ObjClass::Collation, *c), DepType::Normal);
+        }
+        for c in k.opclasses.iter().filter(|c| **c != 0) {
+            push(out, me, ObjectAddress::new(ObjClass::OpClass, *c), DepType::Normal);
+        }
         for e in &k.exprs {
             for d in e.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid)) {
                 push(out, me, *d, DepType::Normal);
@@ -447,6 +463,12 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
         push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
         push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
     }
+    // A derived foreign key lives and dies with the one it comes from.
+    let derived_fk = c.parent != 0 && c.fk.is_some();
+    if derived_fk {
+        push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
+        push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
+    }
     if c.is_domain_constraint() {
         push(out, me, ObjectAddress::type_(c.domain), DepType::Auto);
         if let Some(e) = &c.check {
@@ -471,7 +493,7 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
             }
         }
         ConstraintKind::ForeignKey => {
-            if let Some(fk) = &c.fk {
+            if let Some(fk) = c.fk.as_ref().filter(|_| !derived_fk) {
                 for k in &fk.ref_columns {
                     push(out, me, ObjectAddress::column(fk.ref_table, *k), DepType::Normal);
                 }
@@ -588,6 +610,8 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
     let proc = ObjectAddress::proc;
     let opr = |o: Oid| ObjectAddress::new(ObjClass::Operator, o);
     match e {
+        // Entries of a dropped schema are removed when the statement finishes.
+        ExtObject::DefaultAcl(_) => {}
         ExtObject::Operator(o) => {
             let me = opr(o.oid);
             push(out, me, ObjectAddress::namespace(o.namespace), DepType::Normal);
@@ -666,6 +690,9 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             let me = ObjectAddress::new(ObjClass::EventTrigger, t.oid);
             push(out, me, proc(t.func), DepType::Normal);
         }
+        // A built-in routine depends on nothing that can be dropped.
+        ExtObject::BuiltinRoutineAcl(_) => {}
+        ExtObject::RoleSetting(_) => {}
         ExtObject::AccessMethod(a) => {
             let me = ObjectAddress::new(ObjClass::AccessMethod, a.oid);
             push(out, me, proc(a.handler), DepType::Normal);

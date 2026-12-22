@@ -157,8 +157,11 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         return Err(crate::diag::no_such_parameter(b.params.max_referenced, None));
     }
     match &bound.stmt {
-        BoundStatement::Query(_) | BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_) => {}
-        BoundStatement::Notify { .. } => return Err(PgError::unimplemented("SQL-28", "NOTIFY as a rule action")),
+        BoundStatement::Query(_)
+        | BoundStatement::Insert(_)
+        | BoundStatement::Update(_)
+        | BoundStatement::Delete(_)
+        | BoundStatement::Notify { .. } => {}
         _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
     }
     Ok(BoundPart { bound, rows, notices: b.notices })
@@ -331,6 +334,38 @@ fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr) -> Result<S
     };
     let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
     deparse_expr(&ctx, qual)
+}
+
+/// The stored texts of `rule` on relation `table` after a rename: bound against `old`, where the old
+/// names resolve, and printed against `new`.
+pub(crate) fn reprint_rule(old: &CatalogEnv, new: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+    let missing = || PgError::internal(format!("relation {table} not found while rewriting a rule"));
+    let rel = old.snapshot().relation(table).ok_or_else(missing)?;
+    let row_names: Vec<String> =
+        new.snapshot().relation(table).ok_or_else(missing)?.columns.iter().map(|c| c.name.clone()).collect();
+    let qualified = new.with_current_user(new.current_user(), &SearchPath { items: Vec::new() })?;
+    let ctx = BindContext {
+        env: old,
+        session: crate::binder::context::BindSession { database: String::new() },
+        io_config: pgarbor_types::context::IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let mut out = rule.clone();
+    if let Some(text) = &rule.exec_qual {
+        let part = bind_qual(&ctx, rel, None, text)?;
+        out.qual = Some(deparse_qual(new, &row_names, &part.bound)?);
+        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound)?);
+    }
+    out.actions.clear();
+    out.exec_actions.clear();
+    for text in &rule.exec_actions {
+        let part = bind_action(&ctx, rel, text, true)?;
+        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names)?);
+        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names)?);
+    }
+    Ok(out)
 }
 
 /// Bind one rule command.

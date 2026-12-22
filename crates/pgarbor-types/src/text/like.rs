@@ -64,7 +64,7 @@ enum Matched {
     Abort,
 }
 
-fn escape_end_error() -> PgError {
+pub(super) fn escape_end_error() -> PgError {
     PgError::new(SqlState::INVALID_ESCAPE_SEQUENCE, "LIKE pattern must not end with escape character")
 }
 

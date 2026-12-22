@@ -383,8 +383,11 @@ pub struct BoundCreateTableAs {
     /// `WITH NO DATA` = false.
     pub with_data: bool,
     /// `AS EXECUTE`: the session replaces `query` and the table's columns with those of the prepared
-    /// statement before planning.
+    /// statement before planning, which takes this and sets `from_execute`.
     pub execute: Option<Box<(BoundExecute, Vec<String>)>>,
+    /// `query` came from a prepared statement. PG starts such a query even `WITH NO DATA`
+    /// (`ExecuteQuery` with a zero row count), so it is planned, checked and tagged `SELECT 0`.
+    pub from_execute: bool,
 }
 
 /// CREATE [MATERIALIZED] VIEW.
@@ -599,8 +602,9 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `set_role_config(role, guc, value)` (`None` = RESET).
-    RoleConfig { role: Oid, guc: String, value: Option<String> },
+    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
+    /// `from_current` stores the session's current value.
+    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.
@@ -713,14 +717,19 @@ pub struct BoundDrop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateDatabase {
     pub name: String,
-    pub owner: Oid,
+    /// `OWNER` role name; `None` is the current user.
+    pub owner: Option<String>,
     pub template: Option<String>,
     pub encoding: Option<String>,
+    /// `LOCALE`; `lc_collate` and `lc_ctype` override it.
     pub locale: Option<String>,
+    pub lc_collate: Option<String>,
+    pub lc_ctype: Option<String>,
     pub connection_limit: i32,
     pub is_template: bool,
     pub allow_connections: bool,
-    pub if_not_exists: bool,
+    pub tablespace: Option<String>,
+    pub oid: Option<Oid>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -955,6 +964,8 @@ pub struct BoundPrepare {
     pub statement: Box<BoundStatement>,
     /// Source text of the inner statement (for `pg_prepared_statements.statement`).
     pub text: String,
+    /// The whole submitted string, which `pg_prepared_statements.statement` shows.
+    pub query_string: String,
 }
 
 /// EXECUTE name (args). Arguments are bound in an empty scope; the SESSION coerces them to the
@@ -1140,6 +1151,7 @@ pub enum BoundStatement {
     Grant { specs: Vec<GrantSpec>, revoke: bool },
     /// `GRANT role [, role] TO member [, member]`: one spec per (role, member) pair.
     GrantRole(Vec<MembershipSpec>),
+    AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
     /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
     RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
@@ -1242,6 +1254,7 @@ impl BoundStatement {
             BoundStatement::Ext(e) => e.tag().into(),
             BoundStatement::Grant { revoke, .. } => if *revoke { "REVOKE".into() } else { "GRANT".into() },
             BoundStatement::GrantRole(_) => "GRANT ROLE".into(),
+            BoundStatement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
             BoundStatement::RevokeRole { .. } => "REVOKE ROLE".into(),
             BoundStatement::ReassignOwned { .. } => "REASSIGN OWNED".into(),
             BoundStatement::DropOwned { .. } => "DROP OWNED".into(),
@@ -1333,6 +1346,15 @@ impl BoundStatement {
                 | BoundStatement::Merge(_)
                 | BoundStatement::CreateTableAs(_)
         )
+    }
+
+    /// Plannable statements whose query is started when the statement runs. `CREATE TABLE AS query
+    /// WITH NO DATA` only takes the query's columns: PG neither plans it nor checks its privileges.
+    pub fn starts_query(&self) -> bool {
+        match self {
+            BoundStatement::CreateTableAs(ctas) => ctas.with_data || ctas.from_execute,
+            _ => self.is_plannable(),
+        }
     }
 }
 

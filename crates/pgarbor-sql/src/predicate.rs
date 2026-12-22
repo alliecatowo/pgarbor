@@ -1,14 +1,25 @@
-//! Proof that a scan's conditions imply a partial index predicate (PG `predtest.c`, the common
+//! Proof that a statement's conditions imply a partial index predicate (PG `predtest.c`, the common
 //! forms). The answer is conservative: `false` means "not proven". Only constants take part in the
 //! proof, never parameter values, so the result holds for every execution of a generic plan.
 
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
+use crate::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 
-use crate::index::strip_relabel;
+
+/// Strip relabel-only casts (`CastPlan::is_noop`) around an expression.
+pub fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
+    let mut cur = e;
+    while let ExprKind::Cast(c) = &cur.kind {
+        if !c.plan.is_noop() {
+            break;
+        }
+        cur = &c.arg;
+    }
+    cur
+}
 
 /// Whether every row passing all of `quals` also passes `clause`.
-pub(crate) fn implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+pub fn implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
     if quals.contains(clause) {
         return true;
     }

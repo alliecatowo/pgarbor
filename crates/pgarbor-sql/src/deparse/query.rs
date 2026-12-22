@@ -137,7 +137,7 @@ use pgarbor_types::text::format::quote_identifier;
 
 use pgarbor_types::{TypeEnv, TypeId};
 
-use super::expr::deparse_expr;
+use super::expr::{deparse_expr, sort_key};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{
@@ -249,14 +249,13 @@ impl ColumnNamer for ScopeNamer<'_> {
 
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
-fn make_names(rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
+fn make_names(bases: impl Iterator<Item = String>, enclosing: &[String]) -> Vec<String> {
     let mut taken: HashMap<String, u32> = HashMap::new();
     for name in enclosing {
         taken.insert(name.clone(), 0);
     }
-    let mut out = Vec::with_capacity(rt.len());
-    for entry in rt {
-        let base = entry.alias.clone();
+    let mut out = Vec::new();
+    for base in bases {
         let name = if taken.contains_key(&base) {
             let candidate = loop {
                 let counter = taken.entry(base.clone()).or_insert(0);
@@ -277,16 +276,37 @@ fn make_names(rt: &[RangeEntry], enclosing: &[String]) -> Vec<String> {
     out
 }
 
+/// The name the relation `oid` has in `env`. A statement bound before a rename and printed after it
+/// (stored rule and routine texts) spells the new name, as ruleutils does by looking names up by OID.
+fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n str) -> &'n str {
+    env.snapshot().relation(oid).map_or(bound, |r| r.name.as_str())
+}
+
+/// The refname of an entry: a relation's own name follows a rename, an alias stays.
+fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
+    match &entry.kind {
+        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
+            current_name(env, *oid, name).to_string()
+        }
+        _ => entry.alias.clone(),
+    }
+}
+
 /// Column names of a range-table entry by attnum (dropped columns become empty strings).
-fn entry_cols(entry: &RangeEntry) -> Vec<String> {
+fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<String> {
+    let relation = match &entry.kind {
+        RangeKind::Relation { oid, .. } => env.snapshot().relation(*oid),
+        _ => None,
+    };
     entry
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             if c.dropped {
                 String::new()
             } else {
-                c.name.clone()
+                relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
             }
         })
         .collect()
@@ -363,6 +383,8 @@ struct InlineFrame {
     level: i32,
     enclosing: Vec<String>,
     cte_stack: Vec<Vec<String>>,
+    /// The OVER clause of each window of the SELECT being printed (`BoundSelect::windows` order).
+    windows: Vec<String>,
 }
 
 thread_local! {
@@ -386,6 +408,11 @@ fn reads_columns(e: &BoundExpr) -> bool {
     found
 }
 
+/// The OVER clause of window `index` of the SELECT whose expression is being printed.
+pub(super) fn window_over(index: usize) -> Option<String> {
+    INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.windows.get(index).cloned()))
+}
+
 /// The indent level of the query being printed, `None` for single-line output.
 pub(super) fn layout() -> Option<i32> {
     INLINE_FRAMES.with(|f| f.borrow().last().filter(|frame| frame.pretty).map(|frame| frame.level))
@@ -402,6 +429,7 @@ struct Printer<'e> {
     buf: String,
     /// CTE names of every enclosing query level, innermost last (`RangeKind::Cte::levels_up`).
     cte_stack: Vec<Vec<String>>,
+    cur_windows: Vec<String>,
     /// Enclosing refnames of the current query level (the `enclosing` list of `query_def`).
     cur_enc: Vec<String>,
     /// The next select list belongs to a routine's `RETURN expr` (PG `Query.isReturn`).
@@ -421,6 +449,7 @@ impl<'e> Printer<'e> {
             level: 0,
             buf: String::new(),
             cte_stack: Vec::new(),
+            cur_windows: Vec::new(),
             cur_enc: Vec::new(),
             is_return: false,
         }
@@ -460,11 +489,17 @@ impl<'e> Printer<'e> {
 
     /// Expression text through the expression deparser (SQL-43) with this level's namer.
     fn expr(&self, scope: &dyn ColumnNamer, e: &BoundExpr) -> Result<String> {
+        self.with_ctx(scope, |ctx| deparse_expr(ctx, e))
+    }
+
+    /// Run `f` with an expression-deparse context at this printer's level.
+    fn with_ctx(&self, scope: &dyn ColumnNamer, f: impl FnOnce(&DeparseCtx) -> Result<String>) -> Result<String> {
         let frame = InlineFrame {
             pretty: self.pretty,
             level: self.level,
             enclosing: self.cur_enc.clone(),
             cte_stack: self.cte_stack.clone(),
+            windows: self.cur_windows.clone(),
         };
         INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
         let _pop = InlinePop;
@@ -474,7 +509,7 @@ impl<'e> Printer<'e> {
             namer: scope,
             opts: self.opts,
         };
-        deparse_expr(&ctx, e)
+        f(&ctx)
     }
 
     /// `CASE` in a target list (PG `get_rule_expr`, `T_CaseExpr`, pretty mode): one keyword per line.
@@ -551,12 +586,11 @@ impl<'e> Printer<'e> {
                 return Ok(text);
             }
         }
-        let text = self.expr(scope, e)?;
-        let paren = matches!(
-            e.kind,
-            ExprKind::FuncCall(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_)
-        );
-        Ok(if paren { format!("({})", text) } else { text })
+        self.with_ctx(scope, |ctx| {
+            let mut out = String::new();
+            sort_key(ctx, e, &mut out)?;
+            Ok(out)
+        })
     }
 
     /// Key expression of the target-list entry `idx` (sort / group / distinct-on reference).
@@ -595,8 +629,8 @@ impl<'e> Printer<'e> {
             QueryBody::Values(_) => 1,
             QueryBody::SetOp(_) => 2,
         };
-        let names = make_names(rt, enclosing);
-        let cols: Vec<Vec<String>> = rt.iter().map(entry_cols).collect();
+        let names = make_names(rt.iter().map(|e| entry_alias(self.env, e)), enclosing);
+        let cols: Vec<Vec<String>> = rt.iter().map(|e| entry_cols(self.env, e)).collect();
         let scope = ScopeNamer {
             outer,
             names,
@@ -725,6 +759,27 @@ impl<'e> Printer<'e> {
         result_names: Option<&[String]>,
         col_names_visible: bool,
     ) -> Result<()> {
+        let mut windows = Vec::with_capacity(sel.windows.len());
+        for def in &sel.windows {
+            windows.push(match &def.name {
+                Some(n) => quote_identifier(n)?,
+                None => self.window_spec(def, scope)?,
+            });
+        }
+        let saved = std::mem::replace(&mut self.cur_windows, windows);
+        let printed = self.basic_select_body(sel, scope, enc, result_names, col_names_visible);
+        self.cur_windows = saved;
+        printed
+    }
+
+    fn basic_select_body(
+        &mut self,
+        sel: &BoundSelect,
+        scope: &ScopeNamer<'_>,
+        enc: &[String],
+        result_names: Option<&[String]>,
+        col_names_visible: bool,
+    ) -> Result<()> {
         if self.pretty {
             self.level += PRETTYINDENT_STD;
             self.buf.push(' ');
@@ -748,7 +803,7 @@ impl<'e> Printer<'e> {
         }
         if let (true, [tle]) = (is_return, sel.target_list.as_slice()) {
             // The value of `RETURN expr` has no name, so it never gets an alias.
-            let (text, _) = self.target_text(sel, scope, &tle.expr, col_names_visible)?;
+            let (text, _) = self.target_text(scope, &tle.expr, col_names_visible)?;
             self.buf.push(' ');
             self.buf.push_str(&text);
             return Ok(());
@@ -772,7 +827,6 @@ impl<'e> Printer<'e> {
     /// Target-list entry text and its unqualified attribute name (PG `get_target_list` helper).
     fn target_text(
         &mut self,
-        sel: &BoundSelect,
         scope: &ScopeNamer<'_>,
         e: &BoundExpr,
         col_names_visible: bool,
@@ -791,20 +845,7 @@ impl<'e> Printer<'e> {
             let text = self.case_text(c, e.ty, scope)?;
             return Ok((text, non_var_attname));
         }
-        let mut text = self.expr(scope, e)?;
-        if let ExprKind::WindowFunc(w) = &e.kind {
-            if !text.contains(" OVER ") {
-                let def = sel.windows.get(w.window).ok_or_else(|| {
-                    PgError::internal("window function refers to a missing window definition")
-                })?;
-                let spec = match &def.name {
-                    Some(n) => quote_identifier(n)?,
-                    None => self.window_spec(def, scope)?,
-                };
-                text.push_str(" OVER ");
-                text.push_str(&spec);
-            }
-        }
+        let text = self.expr(scope, e)?;
         Ok((text, non_var_attname))
     }
 
@@ -818,9 +859,10 @@ impl<'e> Printer<'e> {
     ) -> Result<()> {
         let mut sep = " ";
         let mut colno = 0usize;
+        let mut last_multiline = false;
         for tle in sel.target_list.iter().filter(|t| !t.junk) {
             colno += 1;
-            let (text, attname) = self.target_text(sel, scope, &tle.expr, col_names_visible)?;
+            let (text, attname) = self.target_text(scope, &tle.expr, col_names_visible)?;
             let colname = match result_names.and_then(|n| n.get(colno - 1)) {
                 Some(n) => n.clone(),
                 None => tle.name.clone(),
@@ -836,14 +878,21 @@ impl<'e> Printer<'e> {
             if self.pretty && target.starts_with('\n') {
                 self.strip_trailing_spaces();
                 self.buf.push_str(&target);
-            } else if self.pretty && colno > 1 {
-                self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
-                self.buf.push_str(&target);
             } else {
+                if self.pretty && colno > 1 && (last_multiline || self.overflows(&target)) {
+                    self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                }
                 self.buf.push_str(&target);
             }
+            last_multiline = target.contains('\n');
         }
         Ok(())
+    }
+
+    /// Appending `item` to the current line would pass the wrap column.
+    fn overflows(&self, item: &str) -> bool {
+        let line_start = self.buf.rfind('\n').map_or(0, |at| at + 1);
+        self.buf.len() - line_start + item.len() > self.opts.wrap_column
     }
 
     /// `get_from_clause`.
@@ -859,11 +908,19 @@ impl<'e> Printer<'e> {
         }
         self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         for (i, item) in sel.from.iter().enumerate() {
-            if i > 0 {
-                self.buf.push_str(", ");
+            if i == 0 {
+                self.from_item(item, sel, scope, enc)?;
+                continue;
+            }
+            self.buf.push_str(", ");
+            let line = std::mem::take(&mut self.buf);
+            let printed = self.from_item(item, sel, scope, enc);
+            let text = std::mem::replace(&mut self.buf, line);
+            printed?;
+            if self.pretty && self.overflows(&text) {
                 self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
             }
-            self.from_item(item, sel, scope, enc)?;
+            self.buf.push_str(&text);
         }
         Ok(())
     }
@@ -923,13 +980,14 @@ impl<'e> Printer<'e> {
                 if *only {
                     self.buf.push_str("ONLY ");
                 }
+                let now = current_name(self.env, *oid, name).to_string();
                 let rel = if self.opts.qualify_non_visible {
                     self.env.qualified_class_name(*oid)?
                 } else {
-                    quote_identifier(name)?
+                    quote_identifier(&now)?
                 };
                 self.buf.push_str(&rel);
-                if &refname != name {
+                if refname != now {
                     self.push_alias(&refname)?;
                 }
                 if let Some(s) = sample {
@@ -1105,7 +1163,10 @@ impl<'e> Printer<'e> {
         scope: &ScopeNamer<'_>,
         enc: &[String],
     ) -> Result<()> {
-        self.buf.push('(');
+        let bare = self.opts.pretty_paren;
+        if !bare {
+            self.buf.push('(');
+        }
         self.from_item(&j.left, sel, scope, enc)?;
         let keyword = match (j.kind, j.quals.is_some()) {
             (JoinKind::Inner, true) => " JOIN ",
@@ -1120,17 +1181,30 @@ impl<'e> Printer<'e> {
             PRETTYINDENT_STD,
             PRETTYINDENT_JOIN,
         );
+        let right_parens = bare && matches!(j.right, FromItem::Join(_));
+        if right_parens {
+            self.buf.push('(');
+        }
         self.from_item(&j.right, sel, scope, enc)?;
+        if right_parens {
+            self.buf.push(')');
+        }
         if let Some(q) = &j.quals {
             self.buf.push_str(" ON ");
-            self.buf.push('(');
             let t = self.expr(scope, q)?;
-            self.buf.push_str(&t);
-            self.buf.push(')');
+            if bare {
+                self.buf.push_str(&t);
+            } else {
+                self.buf.push('(');
+                self.buf.push_str(&t);
+                self.buf.push(')');
+            }
         } else if j.kind != JoinKind::Inner {
             self.buf.push_str(" ON TRUE");
         }
-        self.buf.push(')');
+        if !bare {
+            self.buf.push(')');
+        }
         Ok(())
     }
 
@@ -2003,11 +2077,11 @@ mod tests {
     fn unique_refnames() {
         let rt = vec![rel_entry(1259, "u", &[]), rel_entry(1259, "u", &[])];
         assert_eq!(
-            make_names(&rt, &[]),
+            make_names(rt.iter().map(|e| e.alias.clone()), &[]),
             vec!["u".to_string(), "u_1".to_string()]
         );
         assert_eq!(
-            make_names(&rt[..1], &["u".to_string()]),
+            make_names(rt[..1].iter().map(|e| e.alias.clone()), &["u".to_string()]),
             vec!["u_1".to_string()]
         );
     }
@@ -2024,10 +2098,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let q = query_of(sel, &["relname"]);
         let text = deparse_viewdef(
             &env,
@@ -2044,10 +2118,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let q = query_of(sel, &["relname"]);
         let namer = TableColumns::default();
         let ctx = DeparseCtx {
@@ -2121,18 +2195,18 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut left = BoundSelect::empty();
         left.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         left.from.push(FromItem::Range(1));
         left.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let mut right = BoundSelect::empty();
         right
             .range_table
-            .push(rel_entry(1247, "pg_type", &["typname"]));
+            .push(rel_entry(1247, "pg_type", &["oid", "typname"]));
         right.from.push(FromItem::Range(1));
         right
             .target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let body = QueryBody::SetOp(SetOpBody {
             op: SetOpKind::Union,
             all: true,
@@ -2172,10 +2246,10 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
         let mut sel = BoundSelect::empty();
         sel.range_table
-            .push(rel_entry(1259, "pg_class", &["relname"]));
+            .push(rel_entry(1259, "pg_class", &["oid", "relname"]));
         sel.from.push(FromItem::Range(1));
         sel.target_list
-            .push(target(BoundExpr::column(0, 1, 1, TypeId::TEXT), "relname"));
+            .push(target(BoundExpr::column(0, 1, 2, TypeId::TEXT), "relname"));
         let mut q = query_of(sel, &["relname"]);
         q.order_by.push(SortKey {
             target_idx: 0,

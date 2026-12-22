@@ -36,7 +36,8 @@ pub mod join;
 pub mod logical;
 pub mod plan;
 pub mod planner;
-mod predicate;
+mod relstats;
+mod scan_cost;
 pub mod pushdown;
 pub mod setop;
 pub mod setrefs;
@@ -60,6 +61,10 @@ pub fn plan(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> {
 
 /// Render a plan as EXPLAIN output lines (text format) or the requested format's lines.
 /// See [`explain::explain_plan`].
-pub fn explain_plan(plan: &Plan, options: &pgarbor_sql::ir::ExplainOptions) -> Result<Vec<String>> {
-    explain::explain_plan(plan, options)
+pub fn explain_plan(
+    plan: &Plan,
+    options: &pgarbor_sql::ir::ExplainOptions,
+    session: &explain_fmt::ExplainSession,
+) -> Result<Vec<String>> {
+    explain::explain_plan(plan, options, session)
 }

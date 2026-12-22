@@ -11,7 +11,7 @@ use super::stored::{bind_relation_expr, store_expr};
 use crate::diag::ExprClause;
 use crate::ir::{BoundStatement, PolicyStmt};
 
-fn policy_ctx() -> ExprCtx {
+pub(crate) fn policy_ctx() -> ExprCtx {
     ExprCtx {
         clause: ExprClause::PolicyExpression,
         aggs_ok: false,

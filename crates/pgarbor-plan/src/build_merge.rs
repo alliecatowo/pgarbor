@@ -51,6 +51,10 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         scan.quals = simplify::simplify_quals(st, m.target_quals.clone())?;
     }
     let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    let mut join_quals: Vec<&BoundExpr> = vec![&m.join_condition];
+    join_quals.extend(&m.target_quals);
+    let ctids = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &join_quals)?;
+    build::check_ctid_scans(st, &target_lp, &ctids)?;
     let source_lp = build::build_from_item(st, &m.range_table, &m.source, &[])?;
     let marker = BoundExpr::bool_const(true);
     let mut src_vars = source_lp.vars.clone();
@@ -190,7 +194,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                 let generated = generated_exprs(st, target)?;
                 MergePlanActionKind::Insert {
                     values: kept_vals,
-                    spec: InsertSpec { columns: kept_cols, defaults, generated, on_conflict: None },
+                    spec: InsertSpec { columns: kept_cols, defaults, supplied_checks: Vec::new(), generated, on_conflict: None },
                 }
             }
         };

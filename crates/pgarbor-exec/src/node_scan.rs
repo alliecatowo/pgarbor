@@ -12,8 +12,7 @@
 //!   LockMode::AccessShare, WaitPolicy::Block)` (conflicts only with DDL's AccessExclusive).
 //! * Rows come from a `rowstore::HeapCursor` (batched; module docs there) decoded with the
 //!   `needed` mask (`false` entries stay `Null`). Output row = table row (`ncols` slots; dropped
-//!   columns `Null`) and, if `with_rowid`, one trailing `Datum::Int8(rowid as i64)` (bit-for-bit
-//!   u64). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
+//!   columns `Null`) and, if `with_rowid`, one trailing `ctid` (`tid::from_rowid(rowid)`). `filter` is evaluated over the produced row (`eval_opt_qual`); non-TRUE rows are skipped.
 //! * `ex.check_interrupts()` at least once per 1024 rows examined.
 //!
 //! ## IndexScan (btree; entry layout in `index_key`)
@@ -55,13 +54,14 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
-use pgarbor_plan::plan::{IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TransitionScan, ValuesScan, VirtualScan};
+use pgarbor_plan::explain_fmt::ScanCounters;
+use pgarbor_plan::plan::{IndexBounds, IndexRef, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TransitionScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::KeyColumn;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tid, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::error;
@@ -70,7 +70,8 @@ use crate::exec_session::ExecSessionInfo;
 use crate::index_key::{interval_for_bounds, rowid_of_entry_value, KeyInterval};
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use pgarbor_sql::ir::{BoolOp, ExprKind as IrKind};
 use crate::tabledesc::TableDesc;
 use crate::txn::kv_scan_vec;
 
@@ -186,6 +187,7 @@ fn cartesian(lists: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
 /// Values of one equality column in index order. `Ok(None)` = no row can match (a NULL value).
 fn eq_column_values(ex: &mut Executor, eq: &KeyEq, col: &KeyColumn) -> Result<Option<Vec<Datum>>> {
     match eq {
+        KeyEq::IsNull => Ok(Some(vec![Datum::Null])),
         KeyEq::Value(e) => {
             let v = eval(ex, e, &[])?;
             if matches!(v, Datum::Null) {
@@ -281,6 +283,10 @@ pub fn build_result(_node: &PlanNode, n: &ResultNode, _b: &mut BuildCtx) -> Resu
 // ---------------------------------------------------------------------------------------------
 
 struct SeqScanSource {
+    /// The arguments of a `CURRENT OF` in `filter`, until this pass has used them.
+    current_of: Option<Vec<BoundExpr>>,
+    /// Row id of the row returned last.
+    last: Option<u64>,
     relid: Oid,
     table_name: String,
     td: Rc<TableDesc>,
@@ -297,6 +303,10 @@ struct SeqScanSource {
 }
 
 impl RowSource for SeqScanSource {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        out.push(RowPosition { table: self.td.oid, rowid: self.last, locked: false });
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.done {
             return Ok(None);
@@ -307,6 +317,15 @@ impl RowSource for SeqScanSource {
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
+        }
+        self.last = None;
+        if let Some(args) = self.current_of.take() {
+            // Only the cursor's row can match (PG scans that row id alone).
+            self.done = true;
+            let Some(rowid) = crate::cursors::current_row(ex, &args)? else { return Ok(None) };
+            let Some(mut row) = rowstore::get_row_for_query(ex, &self.td, rowid)? else { return Ok(None) };
+            row.push(Datum::Int8(rowid as i64));
+            return Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row));
         }
         loop {
             ex.tick(&mut self.counter)?;
@@ -323,9 +342,10 @@ impl RowSource for SeqScanSource {
                 }
             }
             if self.with_rowid {
-                row.push(Datum::Int8(rowid as i64));
+                row.push(tid::from_rowid(rowid)?);
             }
             if eval_opt_qual(ex, &self.filter, &row)? {
+                self.last = Some(rowid);
                 return Ok(Some(row));
             }
             if self.filter.is_some() {
@@ -345,7 +365,18 @@ impl RowSource for SeqScanSource {
         }
         self.locked = false;
         self.done = false;
+        self.last = None;
+        self.current_of = current_of_args(self.filter.as_ref(), self.with_rowid);
         Ok(())
+    }
+}
+
+/// The arguments of the `CURRENT OF` a scan's filter asks for, when the scan knows its row ids.
+fn current_of_args(filter: Option<&BoundExpr>, with_rowid: bool) -> Option<Vec<BoundExpr>> {
+    match &filter.filter(|_| with_rowid)?.kind {
+        IrKind::CurrentOf(args) => Some(args.clone()),
+        IrKind::Bool(b) if b.op == BoolOp::And => b.args.iter().find_map(|p| current_of_args(Some(p), true)),
+        _ => None,
     }
 }
 
@@ -367,6 +398,8 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         relid: n.table.oid,
         table_name: n.table.name.clone(),
         td,
+        current_of: current_of_args(n.filter.as_ref(), n.with_rowid),
+        last: None,
         filter: n.filter.clone(),
         with_rowid: n.with_rowid,
         needed,
@@ -384,6 +417,8 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
 // ---------------------------------------------------------------------------------------------
 
 struct IndexScanSource {
+    /// Row id of the row returned last.
+    last: Option<u64>,
     relid: Oid,
     table_name: String,
     td: Rc<TableDesc>,
@@ -407,6 +442,10 @@ struct IndexScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// Key intervals searched, over all passes (EXPLAIN ANALYZE `Index Searches`).
+    searches: u64,
+    /// Rows rejected by the recheck.
+    rechecked: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
     order: Vec<Vec<Datum>>,
     /// Typed, non-NULL range bounds on key column `eq.len()`.
@@ -516,6 +555,7 @@ impl IndexScanSource {
                     return Ok(None);
                 }
                 let iv = self.interval_at_pos(ex)?;
+                self.searches += u64::from(iv.is_some());
                 self.pos += 1;
                 self.after = None;
                 self.cur = iv;
@@ -549,6 +589,10 @@ impl IndexScanSource {
 }
 
 impl RowSource for IndexScanSource {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        out.push(RowPosition { table: self.td.oid, rowid: self.last, locked: false });
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.done {
             return Ok(None);
@@ -565,6 +609,7 @@ impl RowSource for IndexScanSource {
             let (_key, value) = match self.next_entry(ex)? {
                 Some(entry) => entry,
                 None => {
+                    self.last = None;
                     self.done = true;
                     return Ok(None);
                 }
@@ -575,24 +620,34 @@ impl RowSource for IndexScanSource {
                 None => continue, // stale index entry
             };
             if self.with_rowid {
-                row.push(Datum::Int8(rowid as i64));
+                row.push(tid::from_rowid(rowid)?);
             }
             let mut keep = true;
             if self.recheck {
                 for cond in &self.index_cond {
                     if !eval_qual(ex, cond, &row)? {
+                        self.rechecked += 1;
                         keep = false;
                         break;
                     }
                 }
             }
             if keep && eval_opt_qual(ex, &self.filter, &row)? {
+                self.last = Some(rowid);
                 return Ok(Some(row));
             }
             // Index-condition rechecks are not qual removals; only the scan's own filter counts.
             if keep && self.filter.is_some() {
                 self.removed += 1;
             }
+        }
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters {
+            index_searches: Some(self.searches),
+            removed_by_recheck: (!self.index_cond.is_empty()).then_some(self.rechecked),
+            ..ScanCounters::default()
         }
     }
 
@@ -616,9 +671,56 @@ impl RowSource for IndexScanSource {
     }
 }
 
+/// The rowids a btree range leads to, for a bitmap scan.
+pub(crate) struct RowidSource(IndexScanSource);
+
+impl RowidSource {
+    pub fn new(table: &TableRef, index: &IndexRef, bounds: &IndexBounds, b: &mut BuildCtx) -> Result<RowidSource> {
+        let scan = IndexScan {
+            table: table.clone(),
+            index: index.clone(),
+            bounds: bounds.clone(),
+            index_cond: Vec::new(),
+            recheck_index_cond: false,
+            filter: None,
+            direction: ScanDirection::Forward,
+            with_rowid: false,
+            needed: vec![false; table.ncols as usize],
+        };
+        index_scan_source(&scan, b).map(RowidSource)
+    }
+
+    /// All of them, ascending. The bounds are evaluated anew on every call.
+    pub fn rowids(&mut self, ex: &mut Executor) -> Result<Vec<u64>> {
+        let scan = &mut self.0;
+        if !scan.locked {
+            lock_scan_relation(ex, scan.relid, &scan.table_name)?;
+            scan.locked = true;
+        }
+        scan.start(ex)?;
+        let mut rowids = Vec::new();
+        while let Some((_, value)) = scan.next_entry(ex)? {
+            ex.tick(&mut scan.counter)?;
+            rowids.push(rowid_of_entry_value(&value)?);
+        }
+        rowids.sort_unstable();
+        rowids.dedup();
+        Ok(rowids)
+    }
+
+    /// Searches made by all calls of [`Self::rowids`].
+    pub fn searches(&self) -> u64 {
+        self.0.searches
+    }
+}
+
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
+    Ok(Box::new(index_scan_source(n, b)?))
+}
+
+fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource> {
     let td = b.table_desc(n.table.oid)?;
     let nkeys = n.index.keys.len();
     let nrange = usize::from(n.bounds.lower.is_some() || n.bounds.upper.is_some());
@@ -635,7 +737,8 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         .iter()
         .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first })
         .collect();
-    Ok(Box::new(IndexScanSource {
+    Ok(IndexScanSource {
+        last: None,
         relid: n.table.oid,
         table_name: n.table.name.clone(),
         td,
@@ -655,6 +758,8 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         done: false,
         counter: 0,
         removed: 0,
+        searches: 0,
+        rechecked: 0,
         order: Vec::new(),
         range_lo: None,
         range_hi: None,
@@ -663,7 +768,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         cur_done: false,
         after: None,
         buf: VecDeque::new(),
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

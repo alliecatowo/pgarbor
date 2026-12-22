@@ -197,7 +197,8 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
     if target == oids::RECORD && st == b'c' {
         return Some(CastPathway::Relabel);
     }
-    if source == oids::RECORD && tt == b'c' {
+    // A child table's row converts to its parent's row type, columns matched by name.
+    if (source == oids::RECORD && tt == b'c') || (st == b'c' && tt == b'c' && env.rowtype_inherits(source, target)) {
         return Some(CastPathway::RecordCoerce);
     }
     None
@@ -247,7 +248,11 @@ fn pathway_steps(
         CastPathway::Relabel => steps.push(CastStep::Relabel),
         CastPathway::Func(p) => steps.push(func_step(env, *p)),
         // The typmod (if any) is applied by a separate Typmod step so that explicit casts truncate.
-        CastPathway::ViaIo => steps.push(CastStep::ViaIo { from: TypeId::of(from.oid), to: TypeId::of(to.oid) }),
+        // An anonymous record's typmod names its field types, which its output needs.
+        CastPathway::ViaIo => {
+            let from = if from.oid == oids::RECORD { from } else { TypeId::of(from.oid) };
+            steps.push(CastStep::ViaIo { from, to: TypeId::of(to.oid) })
+        }
         CastPathway::RecordCoerce => steps.push(CastStep::RecordCoerce { to: TypeId::of(to.oid) }),
         CastPathway::ArrayCoerce(inner) => {
             if pathway_is_relabel(inner) {
