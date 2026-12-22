@@ -267,7 +267,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                             }))),
                         ];
                     }
-                    return bind_function_call(b, &rewritten, ec);
+                    return bind_function_call(b, &rewritten, ec).map(mark_sql_normalize);
                 }
             }
         }
@@ -494,6 +494,7 @@ pub fn build_call(
                 strict: info.strict,
                 is_cast_call,
                 sql_extract: false,
+                sql_normalize: false,
                 input_collation: 0,
             })),
             resolved.ret,
@@ -596,6 +597,7 @@ pub fn build_call(
             strict: info.strict,
             is_cast_call,
             sql_extract: false,
+            sql_normalize: false,
             input_collation,
         })),
         resolved.ret,
@@ -638,6 +640,15 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
 fn mark_sql_extract(mut e: BoundExpr) -> BoundExpr {
     if let ExprKind::FuncCall(f) = &mut e.kind {
         f.sql_extract = true;
+    }
+    e
+}
+
+/// Marks the `normalize` call of `NORMALIZE(src, form)` (the unicode_normal_form keyword form) so the
+/// deparser keeps the SQL syntax.
+fn mark_sql_normalize(mut e: BoundExpr) -> BoundExpr {
+    if let ExprKind::FuncCall(f) = &mut e.kind {
+        f.sql_normalize = true;
     }
     e
 }
