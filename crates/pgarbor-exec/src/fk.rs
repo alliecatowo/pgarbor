@@ -434,7 +434,14 @@ fn referenced_row_exists(
     })?;
     let pos = index_order(idx, &fk.ref_cols)?;
     let probe = reorder(probe_ref, &pos)?;
-    Ok(match index_maint::lookup_unique(ex, idx, &probe)? {
+    // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the
+    // statement counts. A transaction snapshot stays as it is.
+    let found = if ex.txn().isolation().uses_statement_snapshot() {
+        with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?
+    } else {
+        index_maint::lookup_unique(ex, idx, &probe)?
+    };
+    Ok(match found {
         None => false,
         Some(rowid) => match rowstore::lock_row(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
             RowLock::Gone => false,
@@ -455,7 +462,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     })?;
     let pos = index_order(idx, &fk.ref_cols)?;
     let probe = reorder(old_key, &pos)?;
-    if index_maint::lookup_unique(ex, idx, &probe)?.is_some() {
+    if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
         return Ok(());
     }
     let fk_types = col_types(fk_td, &fk.cols)?;
@@ -497,8 +504,24 @@ fn referencing_rowids(ex: &mut Executor, idx: &IndexDesc, n: usize, key: &[Datum
     Ok(rowids)
 }
 
+/// Run an RI query over the latest committed rows. PG runs them with a fresh snapshot even in a
+/// REPEATABLE READ transaction (`ri_triggers.c`, `detectNewRows`): a referential action then fails
+/// with 40001 when it locks a row the transaction snapshot lacks. `query` must not lock or write.
+fn with_latest_read<T>(ex: &mut Executor, query: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+    let prior = ex.txn().begin_latest_read()?;
+    let out = query(ex);
+    if let Some(prior) = prior {
+        ex.txn().end_latest_read(prior);
+    }
+    out
+}
+
 /// Rowids of the referencing rows whose FK columns equal `fk_key` (FK-column types), at most `limit`.
 fn find_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &[Datum], limit: usize) -> Result<Vec<u64>> {
+    with_latest_read(ex, |ex| scan_referencing(ex, fk_td, fk, fk_key, limit))
+}
+
+fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &[Datum], limit: usize) -> Result<Vec<u64>> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let mut found: Vec<u64> = Vec::new();
     if let Some(idx) = fk_td.indexes.iter().find(|i| index_leads_with(i, &fk.cols)) {

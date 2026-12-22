@@ -133,13 +133,13 @@ impl<'t> TxnKv<'t> {
     }
 
     /// Steps 1-2 of the write protocol: state/read-only checks and (optionally) the implicit key lock.
-    fn prepare_write(&mut self, key: &[u8], lock: bool, overwrite: bool) -> Result<()> {
+    fn prepare_write(&mut self, key: &[u8], lock: bool, overwrite: bool) -> Result<Option<LockOutcome>> {
         self.txn.check_not_failed()?;
         if self.txn.read_only {
             return Err(error::read_only_transaction(self.command));
         }
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
-            return Ok(());
+            return Ok(None);
         }
         // A caller that already locked the row chose the strength (an UPDATE that leaves the key columns
         // alone holds FOR NO KEY UPDATE, so FOR KEY SHARE holders stay compatible): do not escalate it here.
@@ -153,7 +153,7 @@ impl<'t> TxnKv<'t> {
                 LockOutcome::Unchanged | LockOutcome::NotAvailable => {}
             }
         }
-        Ok(())
+        Ok(Some(outcome))
     }
 
     /// Bookkeeping after a successful overlay write.
@@ -207,8 +207,15 @@ impl KvWrite for TxnKv<'_> {
         Ok(())
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.prepare_write(key, true, false)?;
-        let existed = self.get(key)?.is_some();
+        let outcome = self.prepare_write(key, true, false)?;
+        let mut existed = self.get(key)?.is_some();
+        // A row committed after the statement snapshot (READ COMMITTED, e.g. found by a
+        // referential action) is there to delete although the snapshot does not have it.
+        if let Some(LockOutcome::Changed(latest)) = outcome
+            && self.txn.overlay.get(key).is_none()
+        {
+            existed = latest.is_some();
+        }
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
         self.note_write();
