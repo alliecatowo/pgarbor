@@ -58,6 +58,7 @@
 //! INTO `pending_grouping`. `group::resolve_pending_groupings` (after GROUP BY is bound) rewrites
 //! every `Grouping` node of the query block so `args` index `GroupBy::exprs`, raising the 42P20
 //! error for an argument that is not a grouping expression.
+use pgarbor_types::oids;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, AggKind, CastContext, ProcKind};
 use pgarbor_types::compare::is_orderable;
@@ -274,6 +275,13 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     let owner_scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("aggregate owner scope missing"))?;
     owner_scope.has_aggs = true;
 
+    // `array_agg` over anonymous records keeps the element shape in the array type's typmod.
+    let ret = match agg_out.first() {
+        Some(e) if resolved.ret.oid == oids::RECORD_ARRAY && e.ty.oid == oids::RECORD => {
+            TypeId::new(oids::RECORD_ARRAY, e.ty.typmod)
+        }
+        _ => resolved.ret,
+    };
     let aggref = Aggref {
         agg: resolved.oid,
         name,
@@ -287,7 +295,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         variadic: false,
         levels_up: level,
     };
-    Ok(BoundExpr::new(ExprKind::Aggref(Box::new(aggref)), resolved.ret))
+    Ok(BoundExpr::new(ExprKind::Aggref(Box::new(aggref)), ret))
 }
 
 /// Build a `WindowFunc` for `f(...) OVER window` (module docs).

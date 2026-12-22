@@ -656,6 +656,7 @@ fn bind_function_factor(
             let ty = types::resolve_data_type(b, dt, None)?.id;
             cols.push(RangeColumn { name: col_name, ty, dropped: false });
         }
+        describe_json_record(b, &qn.name, &mut call, &cols)?;
         cols
     } else if composite {
         if any_typed {
@@ -1041,7 +1042,7 @@ fn bind_rows_from(
         if first_name.is_none() {
             first_name = Some(qn.name.clone());
         }
-        let call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
+        let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
         let func_oid = match &call.kind {
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
@@ -1067,6 +1068,7 @@ fn bind_rows_from(
                 let ty = types::resolve_data_type(b, dt, None)?.id;
                 cols.push(RangeColumn { name: col_name, ty, dropped: false });
             }
+            describe_json_record(b, &qn.name, &mut call, &cols)?;
             cols
         } else if composite {
             if !defs.is_empty() {
@@ -1188,6 +1190,17 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
     }
     let columns = rel.columns.iter().filter(|c| !c.dropped);
     Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
+}
+
+/// The JSON record functions read the wanted columns from their result type, so a column definition
+/// list becomes the call's record shape.
+fn describe_json_record(b: &Binder, name: &str, call: &mut BoundExpr, columns: &[RangeColumn]) -> Result<()> {
+    let suffixes = ["_to_record", "_to_recordset", "_populate_record", "_populate_recordset"];
+    if call.ty.oid == oids::RECORD && suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+        let columns = columns.iter().map(|c| (c.name.clone(), c.ty));
+        call.ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+    }
+    Ok(())
 }
 
 fn only_record_error(pos: Option<u32>) -> PgError {
