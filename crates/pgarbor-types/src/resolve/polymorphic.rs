@@ -424,6 +424,16 @@ mod tests {
     }
 
     #[test]
+    fn same_pseudo_type_actuals_pass_through() {
+        // Aggregate transition lookup: state anyarray + input anyelement stay polymorphic.
+        let env = builtin_env();
+        let d = [oids::ANYARRAY, oids::ANYELEMENT];
+        let (args, ret) = enforce_generic_type_consistency(env, &d, &d, oids::ANYARRAY).unwrap();
+        assert_eq!(args, vec![oids::ANYARRAY, oids::ANYELEMENT]);
+        assert_eq!(ret, oids::ANYARRAY);
+    }
+
+    #[test]
     fn anyarray_element_mismatch() {
         let env = builtin_env();
         let d = [oids::ANYARRAY, oids::ANYELEMENT];
