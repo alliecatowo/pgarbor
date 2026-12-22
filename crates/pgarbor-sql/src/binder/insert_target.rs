@@ -410,6 +410,7 @@ mod tests {
         let container = BoundExpr::constant(Datum::Null, TypeId::of(oids::RECORD));
         let (_, env) = pgarbor_catalog::testing::bootstrapped().expect("catalog");
         let ctx = crate::binder::context::BindContext {
+            transform_null_equals: false,
             env: &env, session: crate::binder::context::BindSession { database: "postgres".into() }, io_config: Default::default(), statement_timestamp: 0, declared_params: Vec::new(),
         };
         let source = crate::source::SourceMap::new("");
