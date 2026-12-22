@@ -407,8 +407,7 @@ pub struct SeqScan {
     /// System columns appended after that slot, by `attnum` (module docs).
     pub system: Vec<i16>,
     /// Per attnum-1: the column is read by some ancestor expression (others may stay Null).
-    /// v1: the planner always sets every entry to `true` (column pruning is a later optimization; the
-    /// executor must still honor `false` entries by leaving the slot Null if it wants to).
+    /// Computed by `narrow` (amendment pgarbor-plan-narrow-rows).
     pub needed: Vec<bool>,
     /// `TABLESAMPLE`: the rows are sampled before `filter` is applied.
     pub sample: Option<Box<TableSample>>,

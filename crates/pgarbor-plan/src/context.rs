@@ -158,6 +158,8 @@ pub struct PlannerState<'a> {
     /// `(level, rt_index)` of table scans that include inheritance children / partitions
     /// (`inherit.rs`, amendment pgarbor-plan-05).
     pub inherit_scans: Vec<(u32, u32)>,
+    /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
+    pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -186,6 +188,7 @@ impl<'a> PlannerState<'a> {
             cur_level: 0,
             scratch: HashMap::new(),
             inherit_scans: Vec::new(),
+            named_columns: Default::default(),
         }
     }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.

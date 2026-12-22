@@ -19,6 +19,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use crate::index;
+use crate::narrow;
 use crate::logical::{LogicalPlan, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
 use crate::planner::rowid_slot;
@@ -117,6 +118,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             },
         };
         let mut node = index::choose_scan(st, &mscan, &Wanted::default())?;
+        narrow::set_scan_width(st, &mut node, member, &mscan)?;
         node.vars = mrel
             .columns
             .iter()
@@ -184,7 +186,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         _ => {
             let ests: Vec<_> = children.iter().map(|c| c.est).collect();
             let rows: f64 = ests.iter().map(|e| e.rows).sum();
-            let width_b = (out_cols.len() as u32) * 8;
+            let width_b = ests.iter().map(|e| e.width).max().unwrap_or_default();
             let est = cost::cost_node("append", rows, width_b, &ests)?;
             let mut node = st.new_node(NodeKind::Append(AppendNode { children }), out_cols);
             node.vars = out_vars;
@@ -210,6 +212,7 @@ fn member_reads(reads: &ScanReads, rt: u32, map: &[Option<i16>]) -> Result<ScanR
     Ok(ScanReads {
         columns: of_member(&reads.columns),
         only_tested: of_member(&reads.only_tested),
+        above: of_member(&reads.above),
         tested_by: reads.tested_by.iter().map(|q| map_columns(q.clone(), rt, map)).collect::<Result<_>>()?,
     })
 }

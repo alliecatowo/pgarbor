@@ -19,9 +19,9 @@
 //!
 //! PG reference (read only, not copied): `src/backend/executor/nodeResult.c` (qual handling),
 //! `nodeAppend.c` (child switching and rescan), `nodeMaterial.c` (tuplestore replay and rescan).
-use pgarbor_common::Result;
+use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{AppendNode, FilterNode, MaterializeNode, PlanNode, ProjectNode};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
@@ -69,6 +69,20 @@ pub(crate) fn filter(input: Box<dyn RowSource>, predicate: BoundExpr) -> Box<dyn
 struct ProjectOp {
     input: Box<dyn RowSource>,
     exprs: Vec<BoundExpr>,
+    /// The expressions only pick slots of the input, each at most once: these.
+    picks: Option<Vec<usize>>,
+}
+
+/// The input slots `exprs` consist of, if they are nothing else and no slot comes twice.
+fn picked_slots(exprs: &[BoundExpr]) -> Option<Vec<usize>> {
+    let mut slots = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        match e.kind {
+            ExprKind::InputRef(i) if !slots.contains(&(i as usize)) => slots.push(i as usize),
+            _ => return None,
+        }
+    }
+    Some(slots)
 }
 
 impl RowSource for ProjectOp {
@@ -78,7 +92,15 @@ impl RowSource for ProjectOp {
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         match self.input.next(ex)? {
-            Some(row) => {
+            Some(mut row) => {
+                if let Some(picks) = &self.picks {
+                    let mut out = Vec::with_capacity(picks.len());
+                    for &slot in picks {
+                        let value = row.get_mut(slot).ok_or_else(|| PgError::internal("a projection reads a slot its input does not have"))?;
+                        out.push(std::mem::replace(value, Datum::Null));
+                    }
+                    return Ok(Some(out));
+                }
                 // Each expression is evaluated exactly once for this input row (eval_exprs).
                 let out = eval_exprs(ex, &self.exprs, &row)?;
                 Ok(Some(out))
@@ -222,7 +244,7 @@ pub fn build_filter(_node: &PlanNode, n: &FilterNode, b: &mut BuildCtx) -> Resul
 /// Builds a Project operator (module docs).
 pub fn build_project(_node: &PlanNode, n: &ProjectNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let input = b.child(&n.input)?;
-    Ok(Box::new(ProjectOp { input, exprs: n.exprs.clone() }))
+    Ok(Box::new(ProjectOp { input, picks: picked_slots(&n.exprs), exprs: n.exprs.clone() }))
 }
 
 /// Builds an Append operator (module docs).
@@ -475,7 +497,7 @@ mod tests {
             let rescans = Rc::new(Cell::new(0usize));
             let exprs = vec![BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4, collation: 0 }];
             let rows = vec![int_row(4), int_row(5)];
-            let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), exprs };
+            let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), picks: picked_slots(&exprs), exprs };
             let out = drain(&mut op, ex)?;
             assert_eq!(out, vec![int_row(4), int_row(5)]);
             Ok(())

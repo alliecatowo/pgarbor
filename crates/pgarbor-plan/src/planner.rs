@@ -62,7 +62,7 @@ use crate::plan::{
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
 use crate::wanted::{Share, Then, Wanted};
-use crate::{qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
+use crate::{narrow, qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
@@ -118,6 +118,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         }
         _ => return Err(PgError::internal("statement is not plannable")),
     };
+    narrow::cut_plan(&mut st, &mut root)?;
     if ctx.options.for_explain {
         explain::annotate_plan(&mut st, &mut root)?;
     }
@@ -392,6 +393,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             };
             let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
+            narrow::set_scan_width(st, &mut node, table.oid, &scan_with_quals)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
             let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));

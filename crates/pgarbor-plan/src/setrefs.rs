@@ -16,7 +16,7 @@
 //!   `InputRef(i)`. Scan nodes carry no rt_index: rt indexes restart in every sub-query, CTE and sub-plan
 //!   and self-joins reuse one table OID, so NEVER key anything by rt_index across nodes. Whole-row
 //!   `attnum 0` -> `Row` of the scan's column `InputRef`s; `tableoid` -> constant table OID; other system
-//!   columns 0A000. Scan `needed` masks are NOT computed in v1: leave every entry `true`.
+//!   columns 0A000. `narrow` has set the `needed` masks before.
 //! * **Project/ProjectSet/Filter/Sort/Limit/Distinct/Aggregate(input exprs)/WindowAgg/Materialize/LockRows/
 //!   ModifyTable input exprs**: each `Column` or non-trivial subtree equal (`PartialEq`, ignoring
 //!   `ColumnRef::pos`) to `child.vars[i]` becomes `InputRef(i)` (search the WHOLE subtree first, then
@@ -192,7 +192,7 @@ impl<'a> Ctx<'a> {
 
 /// Which row an expression slot of a node is evaluated over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
     /// The node's own output row (scan quals, HAVING).
     Own,
     /// The child row (or `outer ++ inner` for joins).
@@ -426,7 +426,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 
 /// Visit every expression field of `kind` (exhaustive over `NodeKind`), tagged with the row it is
 /// evaluated over. Children nodes are not entered.
-fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
+pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
@@ -835,7 +835,7 @@ fn frame_bound_ref<'a>(b: &'a FrameBound, out: &mut Vec<&'a BoundExpr>) {
 /// Derive the output slots of a node the planner left without them (PG `set_upper_references` builds
 /// the target list types from the expressions). Idempotent; recurses into the input only where the
 /// output of a WindowAgg is the input row followed by the window results.
-fn ensure_out(node: &mut PlanNode) -> Result<()> {
+pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
     if !node.out.is_empty() {
         return Ok(());
     }

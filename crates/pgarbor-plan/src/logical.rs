@@ -134,6 +134,8 @@ pub struct ScanReads {
     /// these: an index that guarantees a condition makes reading its columns unnecessary.
     pub only_tested: Vec<i16>,
     pub tested_by: Vec<BoundExpr>,
+    /// Those of `columns` that something else than the scan's own conditions reads.
+    pub above: Vec<i16>,
 }
 
 /// A join of two logical inputs.
@@ -148,6 +150,8 @@ pub struct LogicalJoin {
     /// The right side references columns of the left side (LATERAL): must be a nested loop with
     /// parameters.
     pub lateral: bool,
+    /// `(rt_index, attnum)` of the columns read above the join, if the query was searched for them.
+    pub above: Option<Vec<(u32, i16)>>,
 }
 
 /// Residual filter.

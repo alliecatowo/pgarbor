@@ -56,6 +56,7 @@ use crate::join_cost::{hashed, looked_up, merged, nested, Input};
 use crate::scan_cost::{Cost, SortSize};
 use crate::wanted::{Share, Wanted};
 use crate::index;
+use crate::narrow;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, ScanSource};
 use crate::plan::{
     Estimate, HashJoinNode, JoinType, KeyEq, MaterializeNode, MergeJoinNode, MergeKey, NestedLoopNode,
@@ -311,6 +312,9 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     if let Some(rows) = known_rows {
         set_rows(&mut node, rows);
     }
+    if let Some(width) = narrow::join_width(st, j)? {
+        set_width(&mut node, width);
+    }
     Ok(node)
 }
 
@@ -333,6 +337,13 @@ fn set_rows(node: &mut PlanNode, rows: f64) {
     node.est.rows = rows;
     if let NodeKind::Project(p) = &mut node.kind {
         set_rows(&mut p.input, rows);
+    }
+}
+
+fn set_width(node: &mut PlanNode, width: u32) {
+    node.est.width = width;
+    if let NodeKind::Project(p) = &mut node.kind {
+        set_width(&mut p.input, width);
     }
 }
 
@@ -399,7 +410,7 @@ fn make_join(left: LogicalPlan, right: LogicalPlan, quals: Vec<BoundExpr>, later
     rels.dedup();
     let level = left.level;
     LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral })),
+        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral, above: None })),
         vars,
         out,
         rels,
@@ -1180,6 +1191,7 @@ mod tests {
             right: one_row_plan(2),
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 1))],
             lateral: false,
+            above: None,
         };
         let err = match plan_join(&mut st, &j, Share::default()) {
             Ok(_) => return Err(PgError::internal("FULL JOIN without keys must fail")),
@@ -1232,6 +1244,7 @@ mod tests {
             right: table_plan(2, oids[1], 2),
             quals: vec![binop("=", INT4_EQ, col(1, 1), col(2, 1))],
             lateral: false,
+            above: None,
         };
         let node = plan_join(&mut st, &j, Share::default())?;
         match &node.kind {
@@ -1267,6 +1280,7 @@ mod tests {
             right: table_plan(2, oids[1], 4),
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 4))],
             lateral: false,
+            above: None,
         };
         let node = plan_join(&mut st, &j, Share::default())?;
         match &node.kind {

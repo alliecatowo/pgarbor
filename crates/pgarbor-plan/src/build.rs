@@ -55,7 +55,7 @@ use crate::planner::{
     system_column, CTID_ATTNUM, PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM,
 };
 use pgarbor_sql::ir::{
-    BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
+    BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody,
 };
 use pgarbor_types::catalog_data::Volatility;
@@ -65,6 +65,7 @@ use crate::agg;
 use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
+use crate::narrow;
 use crate::logical::{LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
@@ -129,6 +130,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         }
         note_columns_only_tested(st, &mut plan, sel)?;
     }
+    narrow::note_above(&mut plan, extras.columns.get(..extras.outside_conditions).unwrap_or_default().to_vec());
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -167,7 +169,12 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanEx
     if sel.from.is_empty() {
         return Ok((refs, extras));
     }
-    walk_select(&mut sel.clone(), 0, &mut |e, depth| {
+    let mut sel = sel.clone();
+    let mut conditions: Vec<BoundExpr> = sel.where_.take().into_iter().collect();
+    for item in &mut sel.from {
+        take_join_conditions(item, &mut conditions);
+    }
+    let mut note = |extras: &mut ScanExtras, e: &BoundExpr, depth: u32| {
         if let ExprKind::Column(c) = &e.kind {
             if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
                 refs.push((c.rt_index, c.attnum, depth > 0));
@@ -175,8 +182,22 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanEx
         }
         extras.note(e, depth);
         Ok(false)
-    })?;
+    };
+    walk_select(&mut sel, 0, &mut |e, depth| note(&mut extras, e, depth))?;
+    extras.outside_conditions = extras.columns.len();
+    for e in &mut conditions {
+        walk_expr(e, 0, &mut |e, depth| note(&mut extras, e, depth))?;
+    }
     Ok((refs, extras))
+}
+
+/// Move the `ON` conditions below `item` to `out`.
+fn take_join_conditions(item: &mut FromItem, out: &mut Vec<BoundExpr>) {
+    if let FromItem::Join(j) = item {
+        take_join_conditions(&mut j.left, out);
+        take_join_conditions(&mut j.right, out);
+        out.extend(j.quals.take());
+    }
 }
 
 /// For a query of one table, all of whose conditions its scan `plan` tests: note which columns nothing
@@ -205,6 +226,8 @@ pub struct ScanExtras {
     /// All columns the statement reads. Complete if `columns_known`.
     pub columns: Vec<(u32, i16)>,
     pub columns_known: bool,
+    /// How many of `columns`, from the first, were found outside of WHERE and ON.
+    pub outside_conditions: usize,
 }
 
 impl ScanExtras {
@@ -415,6 +438,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         None => (entry, Vec::new()),
     };
     crate::unscanned::require_lock(st, entry);
+    if st.ctx.options.verbose {
+        let named = extras.columns.iter().filter(|c| c.0 == rt_index).map(|c| c.1).collect();
+        st.named_columns.insert((st.current_level(), rt_index), named);
+    }
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;
@@ -486,7 +513,8 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
-            ScanSource::Subquery(build_query(st, query)?)
+            let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
+            ScanSource::Subquery(build_query(st, read.as_ref().unwrap_or(query))?)
         }
         RangeKind::Function { funcs, with_ordinality } => {
             let body = if *with_ordinality { None } else { crate::inline::plan_range_function(st, funcs)? };
@@ -539,6 +567,34 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         },
         policies,
     })
+}
+
+/// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG
+/// `remove_unused_subquery_outputs`). `read` are the attribute numbers it reads. `None` if there are none to replace.
+fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery> {
+    let QueryBody::Select(sel) = &query.body else { return None };
+    if sel.distinct != DistinctSpec::None || read.contains(&0) {
+        return None;
+    }
+    let by_position = |i: usize| query.order_by.iter().any(|k| k.target_idx == i) || sel.group_by.exprs.contains(&i);
+    let visible = sel.target_list.iter().enumerate().filter(|(_, t)| !t.junk);
+    let unread: Vec<usize> = visible
+        .zip(1i16..)
+        .filter(|((i, t), attnum)| {
+            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !pushdown::is_volatile(&t.expr)
+        })
+        .map(|((i, _), _)| i)
+        .collect();
+    if unread.is_empty() {
+        return None;
+    }
+    let mut query = query.clone();
+    if let QueryBody::Select(sel) = &mut query.body {
+        for i in unread {
+            sel.target_list[i].expr = BoundExpr::null(sel.target_list[i].expr.ty);
+        }
+    }
+    Some(query)
 }
 
 /// The table behind the sub-select that stands for a table with row security, and its conditions, one for each
@@ -1024,6 +1080,7 @@ fn make_join(
             right,
             quals,
             lateral,
+            above: None,
         })),
         vars,
         out,

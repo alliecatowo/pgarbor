@@ -38,6 +38,7 @@ pub mod inline;
 pub mod join;
 pub mod logical;
 mod minmax;
+mod narrow;
 pub mod plan;
 pub mod planner;
 mod join_cost;

@@ -84,6 +84,9 @@ fn grouping_sets_and_states_outside_of_the_tuple_count() {
     )
     .expect("setup");
     for (sql, kilobytes) in [
+        ("SELECT k, m, count(*) FROM hu GROUP BY GROUPING SETS ((k), (m))", 48),
+        ("SELECT k, m, count(*) FROM hu GROUP BY ROLLUP (k, m)", 89),
+        ("SELECT k, m, sum(i) FROM hu GROUP BY CUBE (k, m)", 113),
         ("SELECT k, sum(b) FROM hu GROUP BY k", 32),
         ("SELECT i, sum(b) FROM hu GROUP BY i", 1569),
         // Both have one state.
@@ -110,27 +113,12 @@ fn grouping_sets_and_states_outside_of_the_tuple_count() {
         let line = format!("  Batches: 1  Memory Usage: {kilobytes}kB");
         assert!(plan.lines().any(|l| l == line), "{sql}: not {kilobytes}kB\n{plan}");
     }
-    // The table holds the keys alone, since rows are not yet cut down to the columns the query names.
-    for sql in [
-        "CREATE TABLE hn(i int, k int, m int) WITH (autovacuum_enabled = off)",
-        "INSERT INTO hn SELECT g, g % 100, g % 7 FROM generate_series(1, 10000) g",
-    ] {
-        s.simple_query(sql).expect("setup");
-    }
-    for (sql, kilobytes) in [
-        ("SELECT k, m, count(*) FROM hn GROUP BY GROUPING SETS ((k), (m))", 48),
-        ("SELECT k, m, sum(i) FROM hn GROUP BY CUBE (k, m)", 129),
-    ] {
-        let plan = explain(&mut s, "COSTS OFF", sql);
-        let line = format!("  Batches: 1  Memory Usage: {kilobytes}kB");
-        assert!(plan.lines().any(|l| l == line), "{sql}: not {kilobytes}kB\n{plan}");
-    }
-    let plan = explain(&mut s, "COSTS OFF", "SELECT k, m, count(*) FROM hn GROUP BY ROLLUP (k, m)");
+    let plan = explain(&mut s, "COSTS OFF", "SELECT k, m, count(*) FROM hu GROUP BY ROLLUP (k, m)");
     let expected = "MixedAggregate (actual rows=801.00 loops=1)
   Hash Key: k, m
   Hash Key: k
   Group Key: ()
-  Batches: 1  Memory Usage: 105kB
+  Batches: 1  Memory Usage: 89kB
 ";
     assert!(plan.starts_with(expected), "{plan}");
 }

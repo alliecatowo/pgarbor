@@ -151,7 +151,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     rels.sort_unstable();
     rels.dedup();
     let joined = LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false })),
+        node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false, above: None })),
         vars,
         out,
         rels,

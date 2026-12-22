@@ -338,6 +338,11 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
     vars.extend(a.aggrefs.iter().cloned());
     let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
+    // The mask of the grouping set is found by its position. It needs a term all the same, or those of the nodes that
+    // add slots to these rows would name the wrong ones.
+    if let Some(mask) = out.get(vars.len()) {
+        vars.push(BoundExpr::column(0, 0, crate::index::unread_attnum(1), mask.ty));
+    }
 
     let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {
         (AggStrategy::Plain, child, Vec::new())

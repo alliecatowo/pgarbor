@@ -908,7 +908,7 @@ fn ann(
 
 /// Whether `node` only takes the resjunk columns off its query level's result (`sort_limit`). PG leaves that to
 /// the executor, so the nodes below show them.
-fn drops_junk(node: &PlanNode) -> bool {
+pub(crate) fn drops_junk(node: &PlanNode) -> bool {
     let NodeKind::Project(p) = &node.kind else { return false };
     let result = match &p.input.kind {
         NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => true,
@@ -964,6 +964,8 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
     if verbose {
         let in_index: Vec<BoundExpr>;
         let src: Option<(&[BoundExpr], u32)> = match &pend.output {
+            // PG `show_plan_tlist`: "not real helpful".
+            _ if matches!(node.kind, NodeKind::Append(_)) => None,
             Some((exprs, lvl)) => Some((exprs.as_slice(), *lvl)),
             None => match &node.kind {
                 NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
