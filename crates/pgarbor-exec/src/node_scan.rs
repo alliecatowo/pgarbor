@@ -292,6 +292,8 @@ struct SeqScanSource {
     locked: bool,
     done: bool,
     counter: u32,
+    /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
+    removed: u64,
 }
 
 impl RowSource for SeqScanSource {
@@ -326,7 +328,14 @@ impl RowSource for SeqScanSource {
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            if self.filter.is_some() {
+                self.removed += 1;
+            }
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -366,6 +375,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         locked: false,
         done: false,
         counter: 0,
+        removed: 0,
     }))
 }
 
@@ -395,6 +405,8 @@ struct IndexScanSource {
     locked: bool,
     done: bool,
     counter: u32,
+    /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
+    removed: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
     order: Vec<Vec<Datum>>,
     /// Typed, non-NULL range bounds on key column `eq.len()`.
@@ -577,7 +589,15 @@ impl RowSource for IndexScanSource {
             if keep && eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            // Index-condition rechecks are not qual removals; only the scan's own filter counts.
+            if keep && self.filter.is_some() {
+                self.removed += 1;
+            }
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -634,6 +654,7 @@ pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Re
         locked: false,
         done: false,
         counter: 0,
+        removed: 0,
         order: Vec::new(),
         range_lo: None,
         range_hi: None,
