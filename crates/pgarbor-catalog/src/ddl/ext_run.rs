@@ -345,7 +345,10 @@ fn resolve_routine_member(env: &CatalogEnv, keyword: &str, func: &FuncRef) -> Re
         None => None,
     };
     let cands = env.function_candidates(func.name.schema.as_deref(), &func.name.name)?;
-    let mut found = cands.iter().filter(|c| types.as_ref().is_none_or(|t| c.arg_types == *t));
+    let mut found = cands.iter().filter(|c| match &types {
+        Some(t) => c.arg_types == *t,
+        None => !procedure || c.kind == ProcKind::Procedure,
+    });
     match (found.next(), found.next()) {
         (Some(c), None) if procedure && c.kind != ProcKind::Procedure => {
             Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{shown} is not a procedure")))

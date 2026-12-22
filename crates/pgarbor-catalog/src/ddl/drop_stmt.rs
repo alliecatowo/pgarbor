@@ -225,6 +225,22 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
 /// Whether a routine named without an argument list can be the target of a DROP of `kind`: DROP FUNCTION
 /// does not see procedures and DROP PROCEDURE sees only procedures; aggregates stay visible to DROP FUNCTION
 /// (which then reports them as aggregates).
+/// Validate a resolved DROP relation's kind before the executor takes a lock.
+pub fn check_drop_relation_kind(snap: &crate::CatalogSnapshot, kind: DropKind, class: ClassRef, name: &str) -> Result<Oid> {
+    let (oid, actual) = match class {
+        ClassRef::Relation(oid) => {
+            let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            (oid, rel.kind)
+        }
+        ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
+        ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
+    };
+    if !accepts_relation(kind, actual) {
+        return Err(errors::wrong_object_type_for_drop(name, relation_word(kind), actual));
+    }
+    Ok(oid)
+}
+
 fn bare_name_kind_matches(kind: DropKind, cand: &FuncCandidate) -> bool {
     match kind {
         DropKind::Function => !matches!(cand.kind, ProcKind::Procedure),
@@ -339,17 +355,7 @@ impl<'a> CatalogTxn<'a> {
             }
         };
         let snap = env.snapshot();
-        let (oid, actual) = match class {
-            ClassRef::Relation(oid) => {
-                let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-                (oid, rel.kind)
-            }
-            ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, RelKind::Index),
-            ClassRef::Sequence(oid) => (oid, RelKind::Sequence),
-        };
-        if !accepts_relation(kind, actual) {
-            return Err(errors::wrong_object_type_for_drop(&t.name, word, actual));
-        }
+        let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
         self.require_owner(&addr)?;
         let (namespace, _, _) =

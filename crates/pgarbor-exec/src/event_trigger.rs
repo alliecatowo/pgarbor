@@ -36,6 +36,7 @@ struct Listed {
     /// The `original` and `normal` columns of a dropped object.
     original: bool,
     normal: bool,
+    temporary: bool,
 }
 
 /// What a command or an event exposes through the listing functions.
@@ -140,7 +141,13 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
         if let Some(ident) = object_identity(before, addr)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
-            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal });
+            let temporary = before.existing_temp_namespace().is_some_and(|temp| {
+                ident.schema.as_deref().and_then(|name| before.lookup_namespace(name)) == Some(temp)
+                    || (addr.class == ObjClass::Namespace && addr.oid == temp)
+                    || (addr.class == ObjClass::Relation
+                        && before.snapshot().class_identity(addr.oid).is_some_and(|(ns, _, _)| ns == temp))
+            });
+            dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
         }
     }
     let mut created = Vec::new();
@@ -161,7 +168,7 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
             } else {
                 command_tag_for(ident.type_word, &frame.tag)
             };
-            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false });
+            frame.listing.commands.push(Listed { addr, tag, ident, original: false, normal: false, temporary: false });
         }
     });
     Ok(())
@@ -255,14 +262,13 @@ fn text_array(items: Vec<String>) -> Datum {
 
 /// One `pg_event_trigger_dropped_objects()` row (PG column order).
 fn dropped_row(l: &Listed) -> Datum {
-    let temporary = l.ident.schema.as_deref().is_some_and(|s| s.starts_with("pg_temp"));
     Datum::Record(vec![
         Datum::Oid(l.addr.class.classid()),
         Datum::Oid(l.addr.oid),
         Datum::Int4(l.addr.sub_id),
         Datum::Bool(l.original),
         Datum::Bool(l.normal),
-        Datum::Bool(temporary),
+        Datum::Bool(l.temporary),
         Datum::text(l.ident.type_word),
         opt_text(l.ident.schema.clone()),
         opt_text(l.ident.name.clone()),

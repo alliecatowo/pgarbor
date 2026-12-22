@@ -769,7 +769,7 @@ impl<'a> CatalogTxn<'a> {
                 ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Conversion | ObjClass::Collation => {
                     Some(self.ext_ns_owner(&member)?.0)
                 }
-                ObjClass::Cast => None,
+                ObjClass::Cast | ObjClass::Namespace => None,
                 _ => return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA with this member kind")),
             };
             let Some(current) = current else { continue };
