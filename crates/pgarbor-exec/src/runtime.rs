@@ -73,6 +73,20 @@ pub trait RowSource {
     fn removed_by_filter(&self) -> Option<u64> {
         None
     }
+    /// The table rows the row returned last came from, as `WHERE CURRENT OF` can use them (PG
+    /// `search_plan_tree`): scans under nodes that hand on one input row at a time, and locked rows.
+    /// Before the first row it names the tables alone. An operator that says nothing hides its input.
+    fn positions(&self, _out: &mut Vec<RowPosition>) {}
+}
+
+/// Where one table of a query stands (see [`RowSource::positions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowPosition {
+    pub table: pgarbor_common::Oid,
+    /// `None` when the table gave no row to the query's current row.
+    pub rowid: Option<u64>,
+    /// Reported by a locking clause (`FOR UPDATE`, `FOR SHARE`, ...), not by a scan.
+    pub locked: bool,
 }
 
 /// Cached result of an uncorrelated (`is_initplan`) sub-plan, or of a hashed ANY sub-plan.
@@ -323,6 +337,9 @@ impl RowSource for Instrumented {
     fn affected_rows(&self) -> Option<u64> {
         self.inner.affected_rows()
     }
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.inner.positions(out);
+    }
     fn removed_by_filter(&self) -> Option<u64> {
         self.inner.removed_by_filter()
     }
@@ -347,6 +364,8 @@ pub struct PlanStream {
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
+    /// Set for a cursor's query: the positions before the first row, then those of each row.
+    pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
     ran: bool,
 }
@@ -371,7 +390,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, after: Vec::new(), writes: false, ran: false }
+        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), writes: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -417,7 +436,17 @@ impl PlanStream {
         if std::mem::take(&mut self.writes) {
             self.run_to_completion(cx)?;
         }
-        let PlanStream { root, rt, .. } = self;
+        let PlanStream { root, rt, positions, .. } = self;
+        let mut note = |root: &dyn RowSource, first: bool| {
+            if let Some(noted) = positions.as_mut().filter(|n| !first || n.is_empty()) {
+                let mut now = Vec::new();
+                root.positions(&mut now);
+                noted.push(now);
+            }
+        };
+        if !self.ran {
+            note(root.as_ref(), true);
+        }
         let mut ex = Executor::new(rt, cx);
         loop {
             if let Some(m) = max_rows {
@@ -427,6 +456,9 @@ impl PlanStream {
             }
             match root.next(&mut ex)? {
                 Some(r) => {
+                    if !self.ran {
+                        note(root.as_ref(), false);
+                    }
                     out.push(r);
                 }
                 None => {

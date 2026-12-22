@@ -491,6 +491,7 @@ impl Session {
         self.ensure_txn()?;
         self.portals.clear();
         self.prepared.clear();
+        pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         self.guc.reset_all()?;
         self.listen.borrow_mut().queue_op(ListenOp::UnlistenAll);
         {
@@ -594,6 +595,7 @@ impl Session {
             }
             DiscardKind::Plans => {
                 self.prepared.drop_plans();
+                pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
                 "DISCARD PLANS"
             }
             DiscardKind::Sequences => {

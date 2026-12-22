@@ -344,6 +344,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::IsJson(j) => super::json::is_json(ctx, j, out),
         ExprKind::JsonCtor(j) => super::json::constructor(ctx, j, e.ty, out),
         ExprKind::Xml(x) => super::xml::construct(ctx, x, e.ty, out),
+        ExprKind::CurrentOf(args) => {
+            out.push_str("CURRENT OF ");
+            match args.first().map(|a| &a.kind) {
+                Some(ExprKind::Const(pgarbor_types::Datum::Text(name))) => out.push_str(&quote_identifier(name)?),
+                Some(_) => expr(ctx, &args[0], out)?,
+                None => {}
+            }
+            Ok(())
+        }
         ExprKind::JsonTable(j) => super::json::table(ctx, j, super::query::layout(), out),
         ExprKind::Param(n) => {
             match ctx.namer.param(*n, false) {

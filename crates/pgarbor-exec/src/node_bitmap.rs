@@ -19,7 +19,7 @@ use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
 use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable};
 use crate::perm;
 use crate::rowstore::HeapCursor;
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::TableDesc;
 
 fn span_row(s: &Span) -> Row {
@@ -147,6 +147,8 @@ pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn 
 // ------------------------------------------------------------------------------------- heap side
 
 struct BitmapHeapSource {
+    /// Row id of the row fetched last.
+    last: Option<u64>,
     td: Rc<TableDesc>,
     source: Box<dyn RowSource>,
     recheck: Vec<BoundExpr>,
@@ -180,6 +182,7 @@ impl BitmapHeapSource {
                 self.current = None;
                 continue;
             };
+            self.last = Some(rowid);
             if self.with_rowid {
                 row.push(Datum::Int8(rowid as i64));
             }
@@ -200,6 +203,10 @@ fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool>
 }
 
 impl RowSource for BitmapHeapSource {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        out.push(RowPosition { table: self.td.oid, rowid: self.last, locked: false });
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.done {
             return Ok(None);
@@ -215,6 +222,7 @@ impl RowSource for BitmapHeapSource {
             self.removed += 1;
         }
         self.done = true;
+        self.last = None;
         Ok(None)
     }
 
@@ -236,6 +244,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
     Ok(Box::new(BitmapHeapSource {
+        last: None,
         source,
         recheck: n.recheck.clone(),
         filter: n.filter.clone(),

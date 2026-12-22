@@ -299,6 +299,13 @@ fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
 /// A column that is not a var of the context: whole-row and `tableoid` of a scan's own quals, else
 /// the internal error of PG `set_plan_refs` (`variable not found in subplan target list`).
 fn resolve_column(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Result<BoundExpr> {
+    // The row id `CURRENT OF` compares (int8, unlike a `ctid` in the query): the slot after the
+    // table's columns, which the scan of an UPDATE or DELETE target always has.
+    if c.attnum == crate::planner::CTID_ATTNUM && c.levels_up == 0 && ty == TypeId::INT8 {
+        if let Some(info) = ctx.scan {
+            return Ok(BoundExpr::input_ref(info.cols.len() as u32, ty));
+        }
+    }
     if c.attnum < 0 && c.attnum != -6 {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
