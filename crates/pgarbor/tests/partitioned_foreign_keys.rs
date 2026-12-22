@@ -317,6 +317,12 @@ fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
         INSERT INTO p VALUES (1, 2), (2, NULL)");
     fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("c1_fk_1"));
     execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1; DROP TABLE c1, p");
+    // The partition's copy of its parent's key.
+    execute(s, "CREATE TABLE p(id int PRIMARY KEY, ref int REFERENCES p) PARTITION BY LIST (id);
+        CREATE TABLE c1 PARTITION OF p FOR VALUES IN (1, 2);
+        INSERT INTO p VALUES (1, 2), (2, NULL)");
+    fails(s, "ALTER TABLE p DETACH PARTITION c1", "23503", &refused("p_ref_fkey_1"));
+    execute(s, "UPDATE p SET ref = NULL; ALTER TABLE p DETACH PARTITION c1");
 }
 
 #[test]
