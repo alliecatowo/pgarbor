@@ -121,11 +121,10 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let locked = rowid_range_indexes(sel, q);
     let (refs, extras) = row_identity_refs(sel)?;
-    let extras = ScanExtras { rowid: locked.clone(), columns_known: true, ..extras };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
     let mut plan = build_from_clause(st, sel, &extras)?;
-    add_table_identity(&mut plan, sel, &refs, &locked, false)?;
+    add_table_identity(&mut plan, sel, &refs, false)?;
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
         if !quals.is_empty() {
@@ -160,12 +159,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
 }
 
 /// Whole-row (attnum 0) and `tableoid` (-6) references to the range entries of `sel`, as
-/// `(rt_index, attnum, from a sub-query)`, and those to the system columns of a row version, as
+/// `(rt_index, attnum)`, and those to the system columns of a row version, as
 /// `(rt_index, attnum)`. Sublinks and LATERAL items see the same rows as the level itself, so their
 /// outer references count too.
 ///
 /// The second part lists those system columns, and every column `sel` reads.
-fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanExtras)> {
+fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16)>, ScanExtras)> {
     let mut refs = Vec::new();
     let mut extras = ScanExtras::default();
     if sel.from.is_empty() {
@@ -174,7 +173,7 @@ fn row_identity_refs(sel: &BoundSelect) -> Result<(Vec<(u32, i16, bool)>, ScanEx
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
             if c.levels_up == depth && matches!(c.attnum, 0 | -6) {
-                refs.push((c.rt_index, c.attnum, depth > 0));
+                refs.push((c.rt_index, c.attnum));
             }
         }
         extras.note(e, depth);
@@ -337,28 +336,19 @@ pub(crate) fn dml_extras(entries: &[RangeEntry], from: &[FromItem], exprs: &[&Bo
 fn add_table_identity(
     plan: &mut LogicalPlan,
     sel: &BoundSelect,
-    refs: &[(u32, i16, bool)],
-    locked: &[u32],
+    refs: &[(u32, i16)],
     nullable: bool,
 ) -> Result<()> {
     match &mut plan.node {
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             if !matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. }) {
-                if nullable && rt != 0 && refs.iter().any(|&(r, attnum, _)| r == rt && attnum == 0) {
+                if nullable && rt != 0 && refs.iter().any(|&(r, attnum)| r == rt && attnum == 0) {
                     add_presence_marker(plan, rt);
                 }
                 return Ok(());
             }
-            if refs.iter().any(|&(r, ..)| r == rt) {
-                if scan.with_rowid && locked.contains(&rt) {
-                    // Sub-queries can build the row from its columns; only a direct reference needs
-                    // the identity slot.
-                    if refs.iter().all(|&(r, _, nested)| r != rt || nested) {
-                        return Ok(());
-                    }
-                    return Err(PgError::unimplemented("PLN-01", "whole-row/tableoid references with row locking"));
-                }
+            if refs.iter().any(|&(r, _)| r == rt) {
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
                 plan.out.push(OutCol { name: "tableoid".into(), ty: TypeId::OID });
             }
@@ -366,8 +356,8 @@ fn add_table_identity(
         LogicalNode::Join(j) => {
             let left_nullable = nullable || matches!(j.join_type, JoinType::Right | JoinType::Full);
             let right_nullable = nullable || matches!(j.join_type, JoinType::Left | JoinType::Full);
-            add_table_identity(&mut j.left, sel, refs, locked, left_nullable)?;
-            add_table_identity(&mut j.right, sel, refs, locked, right_nullable)?;
+            add_table_identity(&mut j.left, sel, refs, left_nullable)?;
+            add_table_identity(&mut j.right, sel, refs, right_nullable)?;
             plan.vars = j.left.vars.iter().chain(&j.right.vars).cloned().collect();
             plan.out = j.left.out.iter().chain(&j.right.out).cloned().collect();
         }

@@ -142,3 +142,4 @@ mod wal_positions;
 mod large_object_files;
 mod builtin_schema_acl;
 mod outer_with_queries;
+mod lock_partitioned_rows;

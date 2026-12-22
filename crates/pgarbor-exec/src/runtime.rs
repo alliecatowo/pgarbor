@@ -491,8 +491,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
         NodeKind::IndexScan(n) => Some(&n.table),
         NodeKind::BitmapHeapScan(n) => Some(&n.table),
         NodeKind::LockRows(n) => {
-            let names = n.targets.iter().map(|t| t.table_oid);
-            crate::node_lock::lock_target_tables(ex, names)?;
+            crate::node_lock::lock_target_tables(ex, &n.targets)?;
             None
         }
         _ => None,

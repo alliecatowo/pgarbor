@@ -1049,10 +1049,15 @@ pub use pgarbor_sql::ir::{LockStrength, LockWait};
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockTarget {
     pub table_oid: Oid,
-    /// Input slot holding that table's rowid.
+    /// Input slot holding that table's rowid. For a row of another member of the table's inheritance tree it is
+    /// `ROW(member oid, rowid)`, as for UPDATE.
     pub rowid_slot: u32,
+    /// Input slot of its first column.
+    pub start: u32,
     /// Input slots holding system columns of the row, with their `attnum`.
     pub system: Vec<(u32, i16)>,
+    /// The rows can come from any member of the table's inheritance tree.
+    pub inherited: bool,
 }
 
 /// `FOR UPDATE ...`: for each input row take a key lock (`KvWrite` row lock via the txn's lock hook) on

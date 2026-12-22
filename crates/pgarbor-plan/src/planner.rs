@@ -649,7 +649,9 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
         match find_rowid_slot(&child, *rt_index) {
             Some(rowid_slot) => {
                 let system = crate::build_dml::target_system(&child.vars, 0, *rt_index);
-                targets.push(LockTarget { table_oid: *table_oid, rowid_slot, system });
+                let inherited = st.is_inherit_scan(st.cur_level, *rt_index);
+                let start = first_column_slot(st, &child, *table_oid, rowid_slot)?;
+                targets.push(LockTarget { table_oid: *table_oid, rowid_slot, start, system, inherited });
             }
             None => {
                 return Err(PgError::internal(format!(
@@ -673,6 +675,17 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     node.ordering = ordering;
     node.est = est;
     Ok(node)
+}
+
+/// The slot of a locked table's first column: its columns, then perhaps system columns, come before the row identity.
+fn first_column_slot(st: &PlannerState, node: &PlanNode, table: pgarbor_common::Oid, rowid_slot: u32) -> Result<u32> {
+    let columns = st.ctx.env.snapshot().relation(table).map(|r| r.columns.len());
+    let before = node.vars.get(..rowid_slot as usize).unwrap_or_default();
+    let system = |v: &&BoundExpr| matches!(&v.kind, ExprKind::Column(c) if (-6..0).contains(&c.attnum));
+    columns
+        .and_then(|n| before.len().checked_sub(n + before.iter().rev().take_while(system).count()))
+        .and_then(|slot| u32::try_from(slot).ok())
+        .ok_or_else(|| PgError::internal(format!("columns of table {table} are not available for row locking")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -791,8 +804,9 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             }
             find_rowid_slot(children[1], rt).map(|slot| slot + outer.width() as u32)
         }
-        // The `Project` that puts the sides of a swapped join back in order.
-        NodeKind::Project(_) => node
+        // The `Project` that puts the sides of a swapped join back in order, and the members of an inheritance tree
+        // (`Result` if there is none), whose rows are all in the layout of their parent.
+        NodeKind::Project(_) | NodeKind::Append(_) | NodeKind::Result(_) => node
             .vars
             .iter()
             .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == ROWID_ATTNUM))

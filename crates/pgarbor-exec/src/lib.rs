@@ -99,6 +99,7 @@ mod toast;
 pub mod node_window;
 pub mod perm;
 pub mod plfunc;
+mod recheck;
 mod rel_locks;
 mod relsize;
 pub mod plpgsql;
