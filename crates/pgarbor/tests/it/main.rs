@@ -47,6 +47,7 @@ mod index_only_scan;
 mod index_paths;
 mod join_methods;
 mod partition_pruning;
+mod unread_outputs;
 mod pretty_viewdef;
 mod relation_size;
 mod toast_catalog;
