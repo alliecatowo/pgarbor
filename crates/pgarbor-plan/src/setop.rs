@@ -248,7 +248,7 @@ mod tests {
             .zip(types.iter())
             .map(|(n, t)| OutCol { name: n.to_string(), ty: *t })
             .collect();
-        let mut n = PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None }), out);
+        let mut n = PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), out);
         n.vars = types.iter().map(|t| konst(*t)).collect();
         n.est = Estimate { startup_cost: 0.0, total_cost: rows, rows, width: 8 };
         n

@@ -441,7 +441,7 @@ mod tests {
 
     fn result_node(exprs: Vec<BoundExpr>) -> PlanNode {
         let out: Vec<OutCol> = exprs.iter().map(|_| OutCol { name: "c".to_string(), ty: INT4 }).collect();
-        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out)
+        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out)
     }
 
     fn result_exprs(node: &PlanNode) -> Vec<BoundExpr> {

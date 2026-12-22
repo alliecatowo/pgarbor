@@ -356,6 +356,17 @@ pub struct TableRef {
 pub struct ResultNode {
     pub exprs: Vec<BoundExpr>,
     pub one_time_filter: Option<BoundExpr>,
+    /// Relations whose scans this node replaces: never opened, but their `SELECT` privileges are
+    /// still checked (PG `ExecCheckPermissions` covers the whole range table).
+    pub unscanned: Vec<UnscannedRelation>,
+}
+
+/// What the privilege check of a removed scan needs.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnscannedRelation {
+    pub table: TableRef,
+    pub is_virtual: bool,
 }
 
 /// Sequential scan. Output row: table row (`ncols` slots) [+ rowid]. `filter` is evaluated over the

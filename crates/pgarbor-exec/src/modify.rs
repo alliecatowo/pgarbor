@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn epq_join_like_input_has_no_quals() {
-        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None }), vec![]);
+        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None, unscanned: Vec::new() }), vec![]);
         assert!(epq_policy(&res).unwrap().quals.is_none());
     }
 
