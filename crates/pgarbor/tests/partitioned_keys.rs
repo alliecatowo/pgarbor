@@ -111,6 +111,15 @@ fn keys_compare_the_partition_key_under_its_collation() {
         "unique constraint on partitioned table must include all partitioning columns",
     );
     execute(s, "CREATE UNIQUE INDEX ON u (t text_pattern_ops)");
+    // The key's own collation counts, not the column's.
+    execute(s, "CREATE TABLE k(t text) PARTITION BY RANGE (t COLLATE \"C\")");
+    fails(
+        s,
+        "CREATE UNIQUE INDEX ON k (t)",
+        "0A000",
+        "unique constraint on partitioned table must include all partitioning columns",
+    );
+    execute(s, "CREATE UNIQUE INDEX ON k (t COLLATE \"C\")");
     execute(s, "CREATE TABLE r(r int4range) PARTITION BY LIST (r)");
     fails(
         s,
