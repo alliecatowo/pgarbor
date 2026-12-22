@@ -10,6 +10,8 @@ repository.workspace = true
 icu_collator = { workspace = true }
 icu_locale_core = { workspace = true }
 unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
+icu_properties = { workspace = true }
 pgarbor-common = { workspace = true }
 bigdecimal = { workspace = true }
 frostem = { version = "=1.20260821.8", default-features = false, features = ["armenian", "basque", "catalan", "dutch_porter", "estonian", "french", "german", "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "porter", "portuguese", "romanian", "russian", "serbian", "spanish", "turkish", "yiddish"] }

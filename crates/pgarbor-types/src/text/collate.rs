@@ -15,10 +15,14 @@ use std::sync::Arc;
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, MaxVariable, Strength};
 use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+use icu_properties::CodePointMapData;
+use unicode_segmentation::UnicodeSegmentation;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use super::encoding::server_bytes;
 use super::like::escape_end_error;
+use super::locale::push_title;
 use crate::catalog_data::{BuiltinCast, Volatility};
 use crate::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use crate::oids;
@@ -156,6 +160,39 @@ impl TextCollation {
         })
     }
 
+    /// `u_strToTitle`: in every word of UAX #29, the first letter, number or symbol is titlecased and what
+    /// follows it is lowercased.
+    pub fn initcap(&self, s: &str) -> Result<String> {
+        self.check_case_rules(s)?;
+        // The root locale of CLDR, unlike UAX #29, breaks words at colons. The stand-ins have the same length.
+        let words = s.replace(':', "!").replace('\u{fe55}', "\u{fe57}").replace('\u{ff1a}', "\u{ff01}");
+        let mut out = String::with_capacity(s.len());
+        let mut start = 0;
+        for word in words.split_word_bounds() {
+            let word_of_s = &s[start..start + word.len()];
+            start += word.len();
+            let Some((at, first)) = word_of_s.char_indices().find(|&(_, c)| takes_title(c)) else {
+                out.push_str(word_of_s);
+                continue;
+            };
+            out.push_str(&word_of_s[..at]);
+            let from_first = &word_of_s[at..];
+            let mut lowered_first = if self.dotless_i() { 1 } else { first.to_lowercase().count() };
+            let dutch_ij = self.icu.language == "nl" && (from_first.starts_with("ij") || from_first.starts_with("IJ")
+                || from_first.starts_with("iJ") || from_first.starts_with("Ij"));
+            if dutch_ij {
+                out.push_str("IJ");
+                lowered_first += 1;
+            } else if self.dotless_i() && first == 'i' {
+                out.push('\u{130}');
+            } else {
+                push_title(first, &mut out);
+            }
+            out.extend(self.lower(from_first)?.chars().skip(lowered_first));
+        }
+        Ok(out)
+    }
+
     /// `u_strFoldCase`: full case folding, given the simple one.
     pub fn fold(&self, s: &str, simple: fn(char) -> char) -> String {
         if self.dotless_i() && s.contains(['I', '\u{130}']) {
@@ -168,6 +205,17 @@ impl TextCollation {
     pub fn sort_key(&self, s: &str) -> Vec<u8> {
         self.icu.sort_key(s)
     }
+}
+
+/// Whether ICU titlecasing of a word starts at `c`: a letter, number, symbol or private use character, but no
+/// modifier letter without case.
+fn takes_title(c: char) -> bool {
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    if category == GeneralCategory::ModifierLetter {
+        return c.is_lowercase() || c.is_uppercase();
+    }
+    GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number).union(GeneralCategoryGroup::Symbol).contains(category)
+        || category == GeneralCategory::PrivateUse
 }
 
 /// Full case folding, given the simple one.
@@ -568,5 +616,17 @@ mod tests {
         assert!(!ci.like("", "\\").expect("text ends first"));
         assert!(IcuCollator::open("und-u-ks-level9").is_err());
         assert!(IcuCollator::open("und-u-kr-latn-digit").is_err());
+    }
+
+    #[test]
+    fn initcap_titlecases_the_words_of_icu() {
+        // PostgreSQL 18.6: initcap(... COLLATE "und-x-icu").
+        let root = TextCollation::open("und", None, true).expect("opens");
+        for (text, expected) in [
+            ("a:b e.f g_h i'j 1abc 1.a \u{fb02}x", "A:B E.f G_h I'j 1abc 1.A Flx"),
+            ("\u{2bc}ab \u{2c7}ab (cd) +kl \u{a9}x", "\u{2bc}Ab \u{2c7}Ab (Cd) +Kl \u{a9}X"),
+        ] {
+            assert_eq!(root.initcap(text).expect("maps"), expected);
+        }
     }
 }
