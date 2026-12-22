@@ -149,7 +149,7 @@ pub(super) fn bind_path(
     while i < pieces.len() {
         match &pieces[i] {
             Piece::Field(id) => {
-                require_not_nested_domain(b, cur, !path.is_empty())?;
+                require_not_nested_domain(b, cur, update && !path.is_empty())?;
                 let step = field_step(b, cur, id, &col.name, pos)?;
                 cur = step.ty();
                 path.push(step);
@@ -167,7 +167,7 @@ pub(super) fn bind_path(
                         Piece::Field(_) => None,
                     })
                     .collect();
-                require_not_nested_domain(b, cur, !path.is_empty())?;
+                require_not_nested_domain(b, cur, update && !path.is_empty())?;
                 let step = subscript_step(b, cur, &run, pos, update)?;
                 cur = step.ty();
                 path.push(step);
