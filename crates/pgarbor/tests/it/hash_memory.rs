@@ -72,3 +72,53 @@ fn the_memory_stands_between_the_filter_and_its_count() {
 ";
     assert!(json.contains(expected), "{json}");
 }
+
+#[test]
+fn grouping_sets_and_states_outside_of_the_tuple_count() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TABLE hu(i int, k int, m int, b bigint, n numeric, t text, f float8) WITH (autovacuum_enabled = off);
+         INSERT INTO hu SELECT g, g % 100, g % 7, g, g * 1.5, 'v' || g, g FROM generate_series(1, 10000) g;
+         SET enable_sort = off",
+    )
+    .expect("setup");
+    for (sql, kilobytes) in [
+        ("SELECT k, m, count(*) FROM hu GROUP BY GROUPING SETS ((k), (m))", 48),
+        ("SELECT k, m, count(*) FROM hu GROUP BY ROLLUP (k, m)", 89),
+        ("SELECT k, m, sum(i) FROM hu GROUP BY CUBE (k, m)", 113),
+        ("SELECT k, sum(b) FROM hu GROUP BY k", 32),
+        ("SELECT i, sum(b) FROM hu GROUP BY i", 1569),
+        // Both have one state.
+        ("SELECT i, sum(b), avg(b) FROM hu GROUP BY i", 1569),
+        ("SELECT i, max(t) FROM hu GROUP BY i", 1057),
+        ("SELECT i, max(t || 'and more') FROM hu GROUP BY i", 1313),
+        ("SELECT i, max(repeat('x', 400) || t) FROM hu GROUP BY i", 5921),
+        ("SELECT i, max(n) FROM hu GROUP BY i", 1057),
+        ("SELECT i, bit_or(b'1010101') FROM hu GROUP BY i", 1057),
+        ("SELECT k, array_agg(i) FROM hu GROUP BY k", 280),
+        ("SELECT k, array_agg(t) FROM hu GROUP BY k", 536),
+        ("SELECT k, string_agg(t, ', ') FROM hu GROUP BY k", 152),
+        ("SELECT k, sum(n) FROM hu GROUP BY k", 88),
+        ("SELECT i, sum(n) FROM hu GROUP BY i", 3873),
+        ("SELECT i, stddev(n) FROM hu GROUP BY i", 4385),
+        ("SELECT k, stddev(i) FROM hu GROUP BY k", 32),
+        ("SELECT i, sum(n), stddev(n), string_agg(t, ', ') FROM hu WHERE i <= 300 GROUP BY i", 576),
+        (
+            "SELECT i, any_value(t), min(n), bool_and(i > 1), avg(i), sum(interval '1 day') FROM hu WHERE i <= 2000 GROUP BY i",
+            865,
+        ),
+    ] {
+        let plan = explain(&mut s, "COSTS OFF", sql);
+        let line = format!("  Batches: 1  Memory Usage: {kilobytes}kB");
+        assert!(plan.lines().any(|l| l == line), "{sql}: not {kilobytes}kB\n{plan}");
+    }
+    let plan = explain(&mut s, "COSTS OFF", "SELECT k, m, count(*) FROM hu GROUP BY ROLLUP (k, m)");
+    let expected = "MixedAggregate (actual rows=801.00 loops=1)
+  Hash Key: k, m
+  Hash Key: k
+  Group Key: ()
+  Batches: 1  Memory Usage: 89kB
+";
+    assert!(plan.starts_with(expected), "{plan}");
+}

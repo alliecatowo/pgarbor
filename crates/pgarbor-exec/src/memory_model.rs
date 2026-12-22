@@ -53,6 +53,103 @@ fn bytes(shown: &str) -> Option<usize> {
     digits.parse::<usize>().ok()?.checked_mul(unit)
 }
 
+/// The first block of a memory context, and the one after it.
+pub(crate) const FIRST_BLOCK: usize = 8 * 1024;
+/// What an allocation set has in its first block besides chunks (`AllocSetContext` and `AllocBlockData`).
+const SET_HEADER: usize = 240;
+/// `AllocBlockData`.
+const BLOCK_HEADER: usize = 40;
+
+/// A memory context that gives out the chunks freed in it again (PG `aset.c`), and how much it has allocated.
+#[derive(Clone, Debug)]
+pub(crate) struct AllocSet {
+    allocated: usize,
+    /// Room in the block chunks are taken from.
+    room: usize,
+    next_block: usize,
+    largest_block: usize,
+    chunk_limit: usize,
+    /// Free chunks of 8, 16, ... 8192 bytes.
+    free: [usize; 11],
+}
+
+impl AllocSet {
+    pub(crate) fn new(largest_block: usize) -> AllocSet {
+        let mut chunk_limit = CHUNK_LIMIT;
+        while chunk_limit + CHUNK_HEADER > (largest_block - BLOCK_HEADER) / 4 && chunk_limit > 8 {
+            chunk_limit /= 2;
+        }
+        AllocSet {
+            allocated: FIRST_BLOCK,
+            room: FIRST_BLOCK - SET_HEADER,
+            next_block: FIRST_BLOCK,
+            largest_block,
+            chunk_limit,
+            free: [0; 11],
+        }
+    }
+
+    /// Position in `free` of the chunks for `size` bytes, at most `CHUNK_LIMIT`.
+    fn class(size: usize) -> usize {
+        (size.clamp(8, CHUNK_LIMIT).next_power_of_two().trailing_zeros() - 3) as usize
+    }
+
+    pub(crate) fn alloc(&mut self, size: usize) {
+        if size > self.chunk_limit {
+            self.allocated += max_align(size) + BLOCK_HEADER + CHUNK_HEADER;
+            return;
+        }
+        let class = Self::class(size);
+        if self.free[class] > 0 {
+            self.free[class] -= 1;
+            return;
+        }
+        let chunk = (8 << class) + CHUNK_HEADER;
+        if chunk > self.room {
+            // The rest of the block becomes free chunks.
+            while self.room >= 8 + CHUNK_HEADER {
+                let class = (self.room - CHUNK_HEADER).min(CHUNK_LIMIT).ilog2() as usize - 3;
+                self.free[class] += 1;
+                self.room -= (8 << class) + CHUNK_HEADER;
+            }
+            let mut block = self.next_block;
+            self.next_block = (block * 2).min(self.largest_block);
+            while block < chunk + BLOCK_HEADER {
+                block *= 2;
+            }
+            self.allocated += block;
+            self.room = block - BLOCK_HEADER;
+        }
+        self.room -= chunk;
+    }
+
+    pub(crate) fn free(&mut self, size: usize) {
+        if size > self.chunk_limit {
+            self.allocated -= max_align(size) + BLOCK_HEADER + CHUNK_HEADER;
+        } else {
+            self.free[Self::class(size)] += 1;
+        }
+    }
+
+    /// `repalloc` of a chunk for `old` bytes. It keeps its place while it is large enough.
+    pub(crate) fn grow(&mut self, old: usize, new: usize) {
+        let holds = if old > self.chunk_limit { max_align(old) } else { 8 << Self::class(old) };
+        if new > holds {
+            self.alloc(new);
+            self.free(old);
+        }
+    }
+
+    /// Everything is freed, and the first block kept.
+    pub(crate) fn reset(&mut self) {
+        *self = AllocSet::new(self.largest_block);
+    }
+
+    pub(crate) fn allocated(&self) -> usize {
+        self.allocated
+    }
+}
+
 /// The array of pointers or sort entries that grows with the rows held (PG `grow_memtuples`), and the memory accounted
 /// for it and for the rows.
 #[derive(Clone, Debug)]

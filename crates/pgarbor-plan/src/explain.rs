@@ -261,6 +261,8 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         },
         NodeKind::Aggregate(a) => match a.strategy {
             AggStrategy::Plain => "Aggregate".to_string(),
+            // The empty set takes no hash table.
+            AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
@@ -540,7 +542,10 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         };
         for set in sets {
             if set.is_empty() {
-                props.push(prop_text(key, "()".to_string()));
+                // It is no hash table: it comes after them.
+                if a.strategy != AggStrategy::Hashed {
+                    props.push(prop_text(key, "()".to_string()));
+                }
                 continue;
             }
             let mut items: Vec<String> = Vec::with_capacity(set.len());
@@ -552,6 +557,11 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 items.push(render_one(st, e, sc)?);
             }
             props.push(prop_list(key, items));
+        }
+        if a.strategy == AggStrategy::Hashed {
+            for _ in sets.iter().filter(|set| set.is_empty()) {
+                props.push(prop_text("Group Key", "()".to_string()));
+            }
         }
     } else if !a.group_keys.is_empty() {
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());

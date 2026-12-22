@@ -868,7 +868,7 @@ fn random_offset(span: &BigInt, scale: i64, ctx: &FuncCtx) -> BigInt {
 /// NBASE (base-10000) digit groups of |d| exactly as PostgreSQL stores them after stripping
 /// leading and trailing zero groups, plus the weight of the first group. Zero → empty groups.
 /// The representation depends only on the value, never on dscale.
-pub(crate) fn nbase_groups(d: &BigDecimal) -> (Vec<u16>, i64) {
+pub fn nbase_groups(d: &BigDecimal) -> (Vec<u16>, i64) {
     let (int_val, scale) = d.as_bigint_and_exponent();
     if int_val.sign() == Sign::NoSign {
         return (Vec::new(), 0);
