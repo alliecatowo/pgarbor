@@ -31,10 +31,10 @@ use pgarbor_catalog::ddl::spec::{
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
     MembershipSpec,
 };
-use pgarbor_catalog::acl::parameter_acl_name;
+use pgarbor_catalog::acl::{parameter_acl_name, RoleGraph};
 use pgarbor_catalog::model::{FuncKind, Persistence};
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
 use pgarbor_catalog::persist;
 use pgarbor_common::shared_keys::is_shared_key;
@@ -239,6 +239,36 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     ddl_command(cx, function_tag(&function.kind), |ddl| ddl.create_function(&function, f.or_replace))
 }
 
+/// PG `check_role` and `check_session_authorization` for a setting that is only stored: the role may be made or
+/// granted later, so a missing or forbidden one is a notice.
+fn notice_unusable_role(cx: &ExecContext, entry: &str) -> Result<()> {
+    let Some((name, value)) = entry.split_once('=') else { return Ok(()) };
+    let session = name == "session_authorization";
+    if !session && (name != "role" || value == "none") {
+        return Ok(());
+    }
+    let snapshot = cx.se.env.snapshot();
+    let (code, message) = match snapshot.role_by_name(value) {
+        None => (SqlState::UNDEFINED_OBJECT, format!("role \"{value}\" does not exist")),
+        Some(target) => {
+            let graph = RoleGraph::build(snapshot, cx.se.env.database())?;
+            let (allowed, action) = if session {
+                let connected = cx.se.guc.connection_value("session_authorization");
+                let user = connected.and_then(|n| snapshot.role_by_name(&n)).map_or(0, |r| r.oid);
+                (target.oid == user || graph.is_superuser(user), "set session authorization")
+            } else {
+                (graph.can_set_role(cx.se.env.session_user(), target.oid)?, "set role")
+            };
+            if allowed {
+                return Ok(());
+            }
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("permission will be denied to {action} \"{value}\""))
+        }
+    };
+    cx.notice(PgError::new(code, message).with_severity(Severity::Notice));
+    Ok(())
+}
+
 /// The `proconfig` list after applying the `SET` / `RESET` clauses, in order, to `config` (PG
 /// `update_proconfig_value`).
 pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes: &[ConfigChange]) -> Result<Vec<String>> {
@@ -255,7 +285,11 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
     cx.se.guc.set_parameter_rights(ParameterRights::of(&cx.se.env)?);
     for change in changes {
         match change {
-            ConfigChange::Set { name, values } => put(&mut config, cx.se.guc.routine_setting(name, values)?),
+            ConfigChange::Set { name, values } => {
+                let entry = cx.se.guc.routine_setting(name, values)?;
+                notice_unusable_role(cx, &entry)?;
+                put(&mut config, entry);
+            }
             ConfigChange::FromCurrent { name } => {
                 // The current value is already in stored form, so it must not be quoted again.
                 let Some(value) = cx.se.guc.get(name) else {
@@ -266,7 +300,9 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
                 };
                 let checked = cx.se.guc.routine_setting(name, std::slice::from_ref(&value))?;
                 let canonical = checked.split_once('=').map_or(name.as_str(), |(n, _)| n);
-                put(&mut config, format!("{canonical}={value}"));
+                let entry = format!("{canonical}={value}");
+                notice_unusable_role(cx, &entry)?;
+                put(&mut config, entry);
             }
             ConfigChange::Reset { name } => config.retain(|c| !named(c, name)),
             ConfigChange::ResetAll => config.clear(),

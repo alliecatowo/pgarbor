@@ -100,6 +100,9 @@ pub enum GucSource {
     /// `ALTER ROLE/DATABASE ... SET` (`database` / `user`).
     Database,
     User,
+    /// `ALTER ROLE ALL SET` (`global`) and `ALTER ROLE ... IN DATABASE ... SET` (`database user`).
+    Global,
+    DatabaseUser,
     /// `SET` by the session (`session`).
     Session,
     /// Internally forced (`override`).
@@ -117,6 +120,8 @@ impl GucSource {
             GucSource::Client => "client",
             GucSource::Database => "database",
             GucSource::User => "user",
+            GucSource::Global => "global",
+            GucSource::DatabaseUser => "database user",
             GucSource::Session => "session",
             GucSource::Override => "override",
         }
@@ -322,6 +327,27 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         let idx = lookup(inner, name)?;
         assign(inner, idx, value.to_string(), GucSource::Session, scope);
+        Ok(())
+    }
+
+    /// Give `name` its value for the whole connection: the current one and the one RESET returns to.
+    pub(crate) fn set_connection_value(&self, name: &str, value: &str, source: GucSource) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        inner.slots[idx].reset_val = value.to_string();
+        inner.slots[idx].reset_source = source;
+        put(inner, idx, value.to_string(), source);
+        Ok(())
+    }
+
+    /// RESET of a parameter the session keeps itself (no settable-context check).
+    pub(crate) fn reset_internal(&self, name: &str, scope: GucScope) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        let (value, source) = (inner.slots[idx].reset_val.clone(), inner.slots[idx].reset_source);
+        assign(inner, idx, value, source, scope);
         Ok(())
     }
 
@@ -594,6 +620,11 @@ impl pgarbor_exec::GucAccess for GucTable {
         let text = guc_value::join_set_values(def, values)?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(format!("{}={text}", def.name))
+    }
+
+    fn connection_value(&self, name: &str) -> Option<String> {
+        let inner = self.inner.borrow();
+        lookup(&inner, name).ok().map(|idx| inner.slots[idx].reset_val.clone())
     }
 
     fn check_reset(&self, name: &str) -> Result<()> {

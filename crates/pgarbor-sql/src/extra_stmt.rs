@@ -248,10 +248,8 @@ pub enum AlterDatabaseAction {
     OwnerTo(Ident),
     /// `WITH [ALLOW_CONNECTIONS b] [CONNECTION LIMIT n] [IS_TEMPLATE b]` (any subset, any order).
     Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
-    /// `SET guc { TO | = } value | FROM CURRENT` (`value` None) or `RESET guc` (`reset = true`).
-    Set { name: String, value: Option<Vec<String>>, reset: bool },
-    /// `RESET ALL`: drops every database-level setting of the database.
-    ResetAll,
+    /// `SET ...` or `RESET ...`: a setting stored with the database.
+    Setting(RoutineSetting),
     /// `SET TABLESPACE name`: moves the database; parsed so its syntax and transaction checks run first.
     SetTablespace(Ident),
 }
@@ -365,9 +363,10 @@ pub enum ExtraStatement {
     CreateSequence { temporary: bool, unlogged: bool, if_not_exists: bool, name: ObjectName, options: Vec<SequenceOptionAst> },
     /// `CREATE {ROLE|USER|GROUP} name [WITH] [options in any order]`.
     CreateRole { kind: RoleStmtKind, name: Ident, options: Vec<RoleOptionItem> },
-    /// `ALTER {ROLE|USER} name [WITH] [options in any order]` (the option-list form only; RENAME,
-    /// SET, RESET and IN DATABASE stay with sqlparser).
+    /// `ALTER {ROLE|USER} name [WITH] [options in any order]` (RENAME stays with sqlparser).
     AlterRole { name: Ident, options: Vec<RoleOptionItem> },
+    /// `ALTER {ROLE|USER} {name | ALL} [IN DATABASE d] {SET ... | RESET ...}`.
+    AlterRoleSetting { name: Ident, database: Option<Ident>, change: RoutineSetting },
     /// `ALTER SEQUENCE [IF EXISTS] name action`.
     AlterSequence { if_exists: bool, name: ObjectName, action: AlterSequenceAction },
     /// `ALTER DOMAIN name action`.

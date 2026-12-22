@@ -25,7 +25,7 @@
 //! Name resolution of the altered object uses `env.lookup_class` / `lookup_type` / schema lookup with
 //! the exact PG error texts (`relation "s" does not exist` 42P01, `type "t" does not exist` 42704,
 //! `schema "s" does not exist` 3F000, `sequence "s" does not exist`? -> 42P01 `relation`).
-use crate::extra_stmt::LargeObjectAction;
+use crate::extra_stmt::{LargeObjectAction, RoutineSetting};
 use crate::ir::LargeObjectChange;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
@@ -41,7 +41,7 @@ use sqlparser::ast::{
     AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, AlterRoleOperation, AlterSchemaOperation,
     AlterTypeAddValuePosition, AlterTypeOperation, AlterTypeRename, AlterUser, Expr, FunctionBehavior,
     FunctionCalledOnNull, FunctionParallel, FunctionSecurity, FunctionSetValue, Ident, ObjectName, ObjectNamePart,
-    Owner, ResetConfig, SetConfigValue, Statement, UnaryOperator, Value, ValueWithSpan,
+    Owner, Statement, UnaryOperator, Value, ValueWithSpan,
 };
 use sqlparser::ast::{ArgMode as AstArgMode, SequenceOptions as AstSequenceOption};
 use sqlparser::tokenizer::Span;
@@ -157,14 +157,7 @@ pub fn bind_alter_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
 pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     match stmt {
         Statement::AlterRole { name, operation } => {
-            // ALL is only a target of SET / RESET.
-            let settings = matches!(operation, AlterRoleOperation::Set { .. } | AlterRoleOperation::Reset { .. });
-            // A RoleSpec: unquoted CURRENT_USER / CURRENT_ROLE / SESSION_USER name the session roles.
-            let role = if settings && name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") {
-                0
-            } else {
-                super::ddl_drop::owned_role_oid(b, name)?
-            };
+            let role = super::ddl_drop::owned_role_oid(b, name)?;
             match operation {
                 AlterRoleOperation::RenameRole { role_name: new_id } => {
                     let new_name = b.ident(new_id);
@@ -175,33 +168,9 @@ pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
                 }
                 // The option-list form is parsed by `parser_extra` (`ExtraStatement::AlterRole`).
                 AlterRoleOperation::WithOptions { .. } => Err(unsupported("ALTER ROLE ... WITH options")),
-                AlterRoleOperation::Set { config_name, config_value, in_database } => {
-                    let database = match in_database {
-                        Some(n) => Some(object_name_text(b, n)?),
-                        None => None,
-                    };
-                    let guc = Some(object_name_text(b, config_name)?);
-                    let (value, from_current) = match config_value {
-                        SetConfigValue::Default => (None, false),
-                        SetConfigValue::FromCurrent => (None, true),
-                        SetConfigValue::Value(e) => (
-                            Some(value_text(b, e)
-                                .ok_or_else(|| unsupported("ALTER ROLE ... SET with this value expression"))?),
-                            false,
-                        ),
-                    };
-                    Ok(alter(AlterAction::RoleConfig { role, database, guc, value, from_current }))
-                }
-                AlterRoleOperation::Reset { config_name, in_database } => {
-                    let database = match in_database {
-                        Some(n) => Some(object_name_text(b, n)?),
-                        None => None,
-                    };
-                    let guc = match config_name {
-                        ResetConfig::ALL => None,
-                        ResetConfig::ConfigName(n) => Some(object_name_text(b, n)?),
-                    };
-                    Ok(alter(AlterAction::RoleConfig { role, database, guc, value: None, from_current: false }))
+                // Parsed by `parser_extra` (`ExtraStatement::AlterRoleSetting`).
+                AlterRoleOperation::Set { .. } | AlterRoleOperation::Reset { .. } => {
+                    Err(internal_wrong_stmt("bind_alter_role"))
                 }
             }
         }
@@ -561,7 +530,9 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
             let tablespace = b.ident(id);
             Ok(alter(AlterAction::DatabaseTablespace { name: db, tablespace }))
         }
-        AlterDatabaseAction::ResetAll => Ok(alter(AlterAction::DatabaseResetAll { name: db })),
+        AlterDatabaseAction::Setting(change) => {
+            Ok(alter(AlterAction::DatabaseConfig { name: db, change: super::routine::stored_change(change) }))
+        }
         AlterDatabaseAction::RenameTo(id) => {
             let new_name = b.ident(id);
             if db == b.ctx.session.database {
@@ -588,20 +559,6 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
                 conn_limit: *connection_limit,
                 is_template: *is_template,
             }))
-        }
-        AlterDatabaseAction::Set { name: guc_raw, value, reset } => {
-            let guc = guc_raw.to_ascii_lowercase();
-            if *reset {
-                return Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }));
-            }
-            match value {
-                None => Ok(alter(AlterAction::DatabaseConfigFromCurrent { name: db, guc })),
-                // `TO DEFAULT` removes the setting, as RESET does.
-                Some(vals) if vals.len() == 1 && vals[0].eq_ignore_ascii_case("default") => {
-                    Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: None }))
-                }
-                Some(vals) => Ok(alter(AlterAction::DatabaseConfig { name: db, guc, value: Some(vals.join(", ")) })),
-            }
         }
     }
 }
@@ -910,14 +867,6 @@ fn number_text(e: &Expr) -> Option<String> {
     }
 }
 
-/// Text of a SET-style value: a literal, or a bare identifier (folded like PostgreSQL does).
-fn value_text(b: &mut Binder, e: &Expr) -> Option<String> {
-    if let Expr::Identifier(id) = e {
-        return Some(b.ident(id));
-    }
-    literal_text(e)
-}
-
 fn positive_number(e: &Expr, msg: &str) -> Result<f64> {
     let text = number_text(e).ok_or_else(|| diag::syntax_error_near(&e.to_string(), None))?;
     let v: f64 = text.parse().map_err(|_| diag::syntax_error_near(&text, None))?;
@@ -1041,6 +990,23 @@ pub fn bind_alter_role_options(b: &mut Binder, name: &Ident, options: &[RoleOpti
         ident_role(b, name)?
     };
     Ok(alter(AlterAction::Role { role, changes }))
+}
+
+/// `ExtraStatement::AlterRoleSetting`.
+pub fn bind_alter_role_setting(
+    b: &mut Binder,
+    name: &Ident,
+    database: Option<&Ident>,
+    change: &RoutineSetting,
+) -> Result<BoundStatement> {
+    // A RoleSpec, or ALL for every role.
+    let role = if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") {
+        0
+    } else {
+        super::ddl_drop::owned_role_oid(b, name)?
+    };
+    let database = database.map(|d| b.ident(d));
+    Ok(alter(AlterAction::RoleConfig { role, database, change: super::routine::stored_change(change) }))
 }
 
 /// ALTER USER (sqlparser `AlterUser`): the PostgreSQL subset (rename, password) is bound; the

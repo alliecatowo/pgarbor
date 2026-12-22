@@ -604,21 +604,16 @@ pub enum AlterAction {
     Role { role: Oid, changes: RoleChanges },
     /// `rename_role(role, new_name)`.
     RenameRole { role: Oid, new_name: String },
-    /// `alter_role_setting`: `role` 0 = ALL, `guc` None = RESET ALL, `value` None = RESET.
-    /// `from_current` stores the session's current value.
-    RoleConfig { role: Oid, database: Option<String>, guc: Option<String>, value: Option<String>, from_current: bool },
+    /// `alter_role_setting`: `role` 0 = ALL. The executor resolves the change against the session settings.
+    RoleConfig { role: Oid, database: Option<String>, change: ConfigChange },
     /// `rename_database(name, new_name)`.
     RenameDatabase { name: String, new_name: String },
     /// `alter_database_owner(name, new_owner)`.
     DatabaseOwner { name: String, new_owner: Oid },
-    /// `set_database_config(name, guc, value)`.
-    DatabaseConfig { name: String, guc: String, value: Option<String> },
+    /// `set_database_config`, resolved like `RoleConfig`.
+    DatabaseConfig { name: String, change: ConfigChange },
     /// `alter_database_options(name, allow_conn, conn_limit, is_template)`.
     DatabaseOptions { name: String, allow_conn: Option<bool>, conn_limit: Option<i32>, is_template: Option<bool> },
-    /// `ALTER DATABASE name SET guc FROM CURRENT`: stores the session's current value of `guc`.
-    DatabaseConfigFromCurrent { name: String, guc: String },
-    /// `ALTER DATABASE name RESET ALL`: removes every database-level setting.
-    DatabaseResetAll { name: String },
     /// `ALTER DATABASE name SET TABLESPACE tablespace`: the database is looked up and the move is checked
     /// by the executor after the transaction-block check.
     DatabaseTablespace { name: String, tablespace: String },
@@ -672,8 +667,6 @@ impl AlterAction {
             | AlterAction::DatabaseOwner { .. }
             | AlterAction::DatabaseConfig { .. }
             | AlterAction::DatabaseOptions { .. }
-            | AlterAction::DatabaseConfigFromCurrent { .. }
-            | AlterAction::DatabaseResetAll { .. }
             | AlterAction::DatabaseTablespace { .. } => "ALTER DATABASE",
             AlterAction::Owner { .. } => "ALTER OWNER",
             AlterAction::Routine { tag, .. } => tag,
@@ -692,7 +685,7 @@ pub struct BoundCreateFunction {
     pub config: Vec<ConfigChange>,
 }
 
-/// One `SET` / `RESET` clause of a routine. Applying it needs the session settings (current values,
+/// One `SET` / `RESET` clause of a routine, or one stored for a role or a database. Applying it needs the session settings (current values,
 /// canonical names, validation), so the executor turns the list into `proconfig` entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigChange {

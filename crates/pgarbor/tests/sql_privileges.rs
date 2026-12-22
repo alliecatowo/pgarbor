@@ -175,3 +175,55 @@ fn the_temporary_schema_follows_temporary_on_the_database() {
     execute(&mut s, "CREATE AGGREGATE pg_temp.total(int) (SFUNC = int4pl, STYPE = int)");
     assert_eq!(text(&mut s, held), ["t,t"]);
 }
+
+fn login(db: &Database, user: &str, options: &[(&str, &str)]) -> pgarbor_common::Result<Session> {
+    let startup_gucs = options.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    db.connect(None, SessionOptions { user: user.to_string(), startup_gucs, ..SessionOptions::default() })
+}
+
+#[test]
+fn stored_settings_apply_at_login_and_role_is_what_reset_returns_to() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE a LOGIN; CREATE ROLE b LOGIN; CREATE ROLE c; GRANT c TO a");
+    execute(&mut s, "ALTER DATABASE postgres SET ROLE c");
+    execute(&mut s, "ALTER ROLE ALL SET work_mem = '1MB'; ALTER DATABASE postgres SET work_mem = '2MB'");
+    execute(&mut s, "ALTER ROLE b SET work_mem = '3MB'; ALTER ROLE b IN DATABASE postgres SET work_mem = '4MB'");
+    execute(&mut s, "ALTER ROLE b SET search_path = x, \"Y z\"; ALTER ROLE b SET TIME ZONE 'UTC'");
+    let stored = "SELECT rolconfig::text FROM pg_roles WHERE rolname = 'b'";
+    assert_eq!(text(&mut s, stored), ["{work_mem=3MB,\"search_path=x, \\\"Y z\\\"\",TimeZone=UTC}"]);
+
+    let mut a = login(&db, "a", &[]).expect("login");
+    let current = "SELECT current_user || ' ' || current_setting('role')";
+    assert_eq!(text(&mut a, current), ["c c"]);
+    for (sql, want) in [
+        ("SET ROLE NONE", "a none"),
+        ("RESET ALL", "a none"),
+        ("RESET ROLE", "c c"),
+        ("SET ROLE NONE; SET SESSION AUTHORIZATION DEFAULT", "c c"),
+        ("SET SESSION AUTHORIZATION a", "a none"),
+        ("SET ROLE TO DEFAULT", "c c"),
+        ("BEGIN; SET LOCAL ROLE NONE; RESET ROLE; SET ROLE NONE; ROLLBACK", "c c"),
+        ("SET ROLE NONE; DISCARD ALL", "c c"),
+    ] {
+        for part in sql.split("; ") {
+            execute(&mut a, part);
+        }
+        assert_eq!(text(&mut a, current), [want], "{sql}");
+    }
+
+    // A role the user may not set is a warning when it is stored and fatal when the client asks for it.
+    let mut b = login(&db, "b", &[]).expect("login");
+    assert_eq!(text(&mut b, current), ["b none"]);
+    assert_eq!(text(&mut b, "SHOW work_mem"), ["4MB"]);
+    let e = login(&db, "b", &[("role", "a")]).err().expect("not a member");
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42501", "permission denied to set role \"a\""));
+
+    // Who may store a setting is checked before the setting.
+    let owner = ("42501".to_string(), "must be owner of database postgres".to_string());
+    assert_eq!(error(&mut b, "ALTER DATABASE postgres SET nosuch = 1"), owner);
+    execute(&mut s, "ALTER DATABASE postgres SET role = nosuch");
+    execute(&mut s, "ALTER DATABASE postgres RESET ROLE");
+    let mut a = login(&db, "a", &[]).expect("login");
+    assert_eq!(text(&mut a, current), ["a none"]);
+}

@@ -147,7 +147,7 @@ fn check_database_locale(
 /// Apply `name=value` / removal to a per-database settings list (PG `AlterSetting`): an existing
 /// entry for `guc` is replaced in place, otherwise the entry is appended; `None` removes it.
 fn apply_guc(config: &mut Vec<String>, guc: &str, value: Option<&str>) {
-    let same = |entry: &str| entry.split_once('=').map_or(entry, |(n, _)| n) == guc;
+    let same = |entry: &str| entry.split_once('=').map_or(entry, |(n, _)| n).eq_ignore_ascii_case(guc);
     match value {
         Some(v) => {
             let entry = format!("{guc}={v}");
@@ -497,7 +497,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
     /// 3D000, builtin template 0A000, not owner 42501. Returns the database oid.
-    fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {
+    pub fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;

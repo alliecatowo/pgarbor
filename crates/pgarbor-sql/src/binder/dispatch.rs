@@ -252,6 +252,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::CreateRole { kind, name, options } => ddl_objects::bind_create_role(b, *kind, name, options),
         ExtraStatement::AlterRole { name, options } => ddl_alter_other::bind_alter_role_options(b, name, options),
+        ExtraStatement::AlterRoleSetting { name, database, change } => {
+            ddl_alter_other::bind_alter_role_setting(b, name, database.as_ref(), change)
+        }
         ExtraStatement::AlterDomain { name, action } => ddl_alter_other::bind_alter_domain(b, name, action),
         ExtraStatement::CreateDatabase { name, options } => ddl_objects::bind_create_database_options(b, name, options),
         ExtraStatement::AlterDatabase { name, action } => ddl_alter_other::bind_alter_database(b, name, action),
