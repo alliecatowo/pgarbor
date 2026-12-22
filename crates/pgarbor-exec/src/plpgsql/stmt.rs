@@ -1368,7 +1368,7 @@ pub fn resolve_type_name(cx: &mut ExecContext, text: &str) -> Result<TypeId> {
     }
     // Bind `NULL::<type>` to reuse the binder's type-name resolution.
     let sql = format!("SELECT NULL::{text}");
-    let raws = super::hook::parse_cached(&sql)?;
+    let raws = super::hook::parse_cached(cx, &sql)?;
     let raw = raws.first().ok_or_else(|| PgError::internal("type name parse produced no statement"))?;
     let out = crate::spi::bind(cx, raw, &[], None).map_err(|mut e| {
         if e.position.is_some() {

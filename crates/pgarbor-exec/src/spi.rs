@@ -45,6 +45,34 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
     pgarbor_sql::parse(text)
 }
 
+/// The settings SQL text inside a routine (embedded or dynamic) is lexed under: the session's,
+/// as for a client's query string.
+pub fn lexing(cx: &ExecContext) -> pgarbor_sql::Lexing {
+    let on = |name| cx.se.guc.get(name).is_none_or(|value| value != "off");
+    pgarbor_sql::Lexing {
+        standard_conforming_strings: on("standard_conforming_strings"),
+        escape_string_warning: on("escape_string_warning"),
+    }
+}
+
+/// [`parse`] under the session's string settings, raising the lexer's warnings.
+pub fn parse_in_session(cx: &ExecContext, text: &str) -> Result<Vec<RawStatement>> {
+    let lexing = lexing(cx);
+    if lexing.standard_conforming_strings {
+        return parse(text);
+    }
+    let mut warnings = Vec::new();
+    let parsed = pgarbor_sql::parse_client(text, lexing, &mut warnings);
+    cx.se.notices.borrow_mut().extend(warnings.into_iter().map(|mut w| {
+        if let Some(at) = w.position.take() {
+            w.internal_position = Some(at);
+            w.internal_query = Some(text.to_string());
+        }
+        w
+    }));
+    parsed
+}
+
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
     let ctx = bind_context(cx, &cx.se.env, declared);
