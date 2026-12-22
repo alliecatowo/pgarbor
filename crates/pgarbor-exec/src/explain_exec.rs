@@ -8,7 +8,7 @@
 //! 2. Plan it with `pgarbor_plan::plan(stmt, &PlanContext{env: &cx.se.env, param_types:
 //!    cx.se.param_types.clone(), param_values: Some(cx.se.params.clone()) when params exist else
 //!    None, options: PlanOptions{for_explain: true, verbose: opts.verbose, ..Default::default()},
-//!    table_rows: Default::default()})`.
+//!    rows_written: the counters of the transaction, or the sizes a kept generic plan was made with})`.
 //! 3. `analyze == false`: lines = `pgarbor_plan::explain_plan(&plan, &opts, &session)`.
 //!    `analyze == true`: set `cx.se.options.collect_stats = true`, `open_plan`, run to completion
 //!    discarding result rows (DML inside EXPLAIN ANALYZE REALLY modifies data; the session wraps it in
@@ -100,9 +100,12 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         let pctx = PlanContext {
             env: &cx.se.env,
             param_types: cx.se.param_types.clone(),
-            param_values: if cx.se.params.is_empty() || cx.stmt.generic_plan { None } else { Some(cx.se.params.clone()) },
+            param_values: if cx.se.params.is_empty() || cx.stmt.generic_plan.is_some() { None } else { Some(cx.se.params.clone()) },
             options: PlanOptions { for_explain: true, verbose: opts.verbose, ..planner.clone() },
-            table_rows: Default::default(),
+            rows_written: Some(Box::new(|table| match &cx.stmt.generic_plan {
+                Some(sizes) => sizes.of(table, || cx.txn.rows_written(table)),
+                None => cx.txn.rows_written(table),
+            })),
             notices: Default::default()
         };
         let plan = pgarbor_plan::plan(stmt, &pctx)?;

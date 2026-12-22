@@ -225,8 +225,12 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
-    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^(makeaclitem|aclcontains|aclitemeq|hash_aclitem|aclinsert|aclremove)$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$',
 ]
+# External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
+# crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.
+EXTERNAL_NAMES = {'aclexplode', 'makeaclitem', 'acldefault', 'aclcontains', 'aclitemeq', 'hash_aclitem', 'aclinsert',
+                  'aclremove', 'txid_current_snapshot', 'pg_current_snapshot'}
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
 
@@ -282,7 +286,7 @@ def classify(p):
     src = p['prosrc']
     name = p['proname']
     arg_t = [tname.get(a, a) for a in p['proargtypes'].split()]
-    if name in TEXT_SEARCH_NAMES or name == 'aclexplode':
+    if name in TEXT_SEARCH_NAMES or name in EXTERNAL_NAMES:
         return 'External'
     if any(a in GEO for a in arg_t) or tname.get(p['prorettype']) in GEO:
         return 'Unsupported'

@@ -419,6 +419,8 @@ impl CatalogTxn<'_> {
                 s.pages = 0;
                 s.tuples = -1.0;
                 s.all_visible = 0;
+                s.visible_below = 0;
+                s.counted_at = None;
             }
         })
     }

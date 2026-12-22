@@ -474,7 +474,7 @@ pub struct IndexBounds {
 /// Index scan (btree). Output row: table row [+ rowid], exactly like `SeqScan`. The executor walks the
 /// index KV range described by `bounds`, fetches each row by rowid, evaluates `recheck`
 /// (if any) and `filter`, and emits matching rows in index order (reversed for `Backward`).
-/// Index-only scans do not exist in v1: index keys are memcomparable and not decodable.
+/// With `index_only` the row comes from the index entry: its columns, and NULL in every other slot.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexScan {
@@ -492,6 +492,16 @@ pub struct IndexScan {
     /// System columns appended after that slot, by `attnum` (module docs).
     pub system: Vec<i16>,
     pub needed: Vec<bool>,
+    /// `Index Only Scan`: nothing above the scan or in its quals reads a column outside the index.
+    pub index_only: Option<IndexOnly>,
+}
+
+/// What an index-only scan reads.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexOnly {
+    /// Table columns the entries hold, in index order: key columns, then INCLUDE columns.
+    pub columns: Vec<i16>,
 }
 
 impl IndexBounds {

@@ -4,10 +4,16 @@
 //! ## Entry layout (btree indexes; frozen v1)
 //! ```text
 //! entry key   := [index oid u32 BE] [keycodec::encode_key(key columns)] [rowid u64 BE]?   -- suffix rules below
-//! entry value := rowid u64 BE (8 bytes)           -- ALWAYS present; scans read the rowid from the VALUE
+//! entry value := rowid u64 BE (8 bytes) [tuple::encode_row(stored columns)]?
 //! ```
 //! * The key columns are encoded with `pgarbor_types::keycodec` using `IndexDesc::key_cols`
-//!   (type, DESC, NULLS FIRST/LAST). INCLUDE columns are not stored.
+//!   (type, DESC, NULLS FIRST/LAST).
+//! * The rowid is always present, and scans read it from the VALUE.
+//! * **Stored columns** (amendment `exec-index-stored-columns`) let an index-only scan answer without the
+//!   table: the key columns from the first one on that the key bytes do not lead back to
+//!   (`keycodec::reproduces`), then the INCLUDE columns. An expression key is stored as NULL, since no
+//!   scan reads it. Without any such column the value ends after the rowid. So does an entry written
+//!   before the amendment, whose row has to be fetched.
 //! * **Non-unique index**: the rowid SUFFIX is always appended (distinct entries per row).
 //! * **Unique index, no NULL among the key columns, or `nulls_not_distinct`**: NO suffix. The key
 //!   itself is unique: a point `get` on `[oid][encoded key]` is the uniqueness probe.
@@ -47,7 +53,7 @@ use pgarbor_types::compare::not_distinct;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::registry::type_info;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tuple, Datum, TypeId};
 
 use crate::eval;
 use crate::runtime::Executor;
@@ -64,6 +70,8 @@ pub struct EntryKey {
     pub probe: Option<Vec<u8>>,
     /// The evaluated key column values (for `Key (a)=(1)` details).
     pub values: Vec<Datum>,
+    /// The entry value: the rowid and the stored columns (module docs).
+    pub value: Vec<u8>,
 }
 
 /// `[oid]` prefix of every key of index `oid`.
@@ -71,9 +79,59 @@ pub fn index_prefix(oid: Oid) -> [u8; 4] {
     oid.to_be_bytes()
 }
 
-/// Entry value for `rowid`.
+/// Entry value for `rowid`, without stored columns.
 pub fn entry_value(rowid: u64) -> [u8; 8] {
     rowid.to_be_bytes()
+}
+
+/// How many leading key columns of an index an entry's key bytes lead back to.
+fn reproduced(env: &dyn TypeEnv, key_cols: &[KeyColumn]) -> usize {
+    key_cols.iter().take_while(|c| keycodec::reproduces(env, c)).count()
+}
+
+/// The value of the entry of row `rowid` with these key and INCLUDE values (module docs).
+fn entry_value_of(env: &dyn TypeEnv, idx: &IndexDesc, rowid: u64, keys: &[Datum], includes: Vec<Datum>) -> Result<Vec<u8>> {
+    let mut value = entry_value(rowid).to_vec();
+    let from = reproduced(env, &idx.key_cols);
+    let later = idx.keys.iter().zip(keys).skip(from);
+    if includes.is_empty() && later.clone().all(|(k, _)| k.column.is_none()) {
+        return Ok(value);
+    }
+    let mut stored: Vec<Datum> = later.map(|(k, v)| if k.column.is_some() { v.clone() } else { Datum::Null }).collect();
+    stored.extend(includes);
+    value.extend(tuple::encode_row(&stored)?);
+    Ok(value)
+}
+
+/// The columns of a table row of `width` values that the entry `(key, value)` of `idx` holds, with NULL for
+/// the others. `None` when the entry was written without its stored columns.
+pub fn entry_row(env: &dyn TypeEnv, idx: &IndexDesc, key: &[u8], value: &[u8], width: usize) -> Result<Option<Vec<Datum>>> {
+    let mut row = vec![Datum::Null; width];
+    let mut set = |column: Option<i16>, v: Datum| -> Result<()> {
+        let Some(attnum) = column else { return Ok(()) };
+        let slot = usize::try_from(attnum - 1).ok().and_then(|i| row.get_mut(i));
+        *slot.ok_or_else(|| PgError::internal(format!("index column {attnum} is outside a table row of {width} values")))? = v;
+        Ok(())
+    };
+    let from = reproduced(env, &idx.key_cols);
+    let mut rest = key.get(4..).ok_or_else(|| PgError::corruption("invalid key of an index entry"))?;
+    for (k, col) in idx.keys.iter().zip(&idx.key_cols).take(from) {
+        set(k.column, keycodec::decode_value(env, col, &mut rest)?)?;
+    }
+    if idx.include.is_empty() && idx.keys.iter().skip(from).all(|k| k.column.is_none()) {
+        return Ok(Some(row));
+    }
+    let values = match value.get(8..) {
+        Some(bytes) if !bytes.is_empty() => tuple::decode_row(bytes)?,
+        _ => return Ok(None),
+    };
+    if values.len() != idx.keys.len() - from + idx.include.len() {
+        return Err(PgError::corruption(format!("an entry of index \"{}\" does not have its stored columns", idx.name)));
+    }
+    for (k, v) in idx.keys.iter().skip(from).chain(&idx.include).zip(values) {
+        set(k.column, v)?;
+    }
+    Ok(Some(row))
 }
 
 /// `probe` with the suffix of row `rowid`: the entry of a row that does not own its key in a deferrable
@@ -85,14 +143,12 @@ pub fn with_rowid(probe: &[u8], rowid: u64) -> Vec<u8> {
     key
 }
 
-/// Parse an entry value; wrong length -> XX001 `invalid index entry value`.
+/// The rowid of an entry value; XX001 `invalid index entry value` when it is too short to have one.
 pub fn rowid_of_entry_value(v: &[u8]) -> Result<u64> {
-    if v.len() != 8 {
-        return Err(PgError::corruption(format!("invalid index entry value of length {}", v.len())));
-    }
-    let mut b = [0u8; 8];
-    b.copy_from_slice(v);
-    Ok(u64::from_be_bytes(b))
+    let (rowid, _) = v
+        .split_first_chunk::<8>()
+        .ok_or_else(|| PgError::corruption(format!("invalid index entry value of length {}", v.len())))?;
+    Ok(u64::from_be_bytes(*rowid))
 }
 
 /// Evaluate the key column values of `idx` over a full table row (`row[attnum-1]` for column keys,
@@ -162,10 +218,11 @@ pub fn make_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum])
     if !own_key {
         key.extend_from_slice(&rowid.to_be_bytes());
     }
-    Ok(Some(EntryKey { key, probe, values }))
+    let value = entry_value_of(env, idx, rowid, &values, includes)?;
+    Ok(Some(EntryKey { key, probe, values, value }))
 }
 
-/// Values of the INCLUDE columns of `idx` over a full table row. They are not stored in the entry.
+/// Values of the INCLUDE columns of `idx` over a full table row.
 fn include_values(idx: &IndexDesc, row: &[Datum]) -> Result<Vec<Datum>> {
     let mut out = Vec::with_capacity(idx.include.len());
     for k in &idx.include {
@@ -186,7 +243,7 @@ pub(crate) fn check_row_size(ex: &Executor, idx: &IndexDesc, keys: &[Datum], row
 pub const MAX_INDEX_TUPLE_SIZE: usize = 8191;
 
 /// Enforce PG's index tuple size limit for the entry of a row. PG forms the index tuple over EVERY
-/// index column, INCLUDE columns too, so their payload counts even though it is not stored here.
+/// index column, INCLUDE columns too.
 /// Size: 8-byte header (plus the null bitmap when a value is NULL), then each non-NULL datum aligned
 /// per `typalign`, with a 4-byte varlena header or the 1-byte short header when packable (payload
 /// of at most 126 bytes, storage other than PLAIN); the total is MAXALIGNed. Over the limit:
@@ -670,7 +727,7 @@ mod tests {
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, &mut cx);
 
-        // INCLUDE (b) text: its payload counts toward the index tuple size, the entry does not store it.
+        // INCLUDE (b) text: its payload counts toward the index tuple size.
         let mut idx = int4_index(false, false);
         idx.include.push(IdxKeyDesc {
             column: Some(2),
@@ -685,6 +742,61 @@ mod tests {
         let big = Datum::Text("x".repeat(12800));
         let err = make_entry(&mut ex, &idx, 2, &[Datum::Int4(2), big]).err().expect("oversized tuple must fail");
         assert_eq!(err.sqlstate.code(), "54000");
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_gives_back_the_columns_of_its_row() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let cell = Cell::new(1);
+        let guc = NoGuc;
+        let services = NoServices;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &cell, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+
+        // (a int4, b numeric, c int4) INCLUDE (d text) over a table (a, b, c, d, e).
+        let mut idx = int4_index(false, false);
+        let column = |attnum: i16, ty: TypeId| IdxKeyDesc {
+            column: Some(attnum),
+            expr: None,
+            ty,
+            descending: false,
+            nulls_first: false,
+            label: format!("c{attnum}"),
+        };
+        let numeric = TypeId::of(pgarbor_types::oids::NUMERIC);
+        for (attnum, ty) in [(2, numeric), (3, TypeId::INT4)] {
+            idx.keys.push(column(attnum, ty));
+            idx.key_cols.push(KeyColumn::asc(ty));
+        }
+        idx.include.push(column(4, TypeId::TEXT));
+        let amount = |digits: &str| pgarbor_types::numeric::io::parse_numeric(digits).map(Datum::Numeric);
+        let row = [Datum::Int4(7), amount("1.50")?, Datum::Null, Datum::Text("x".into()), Datum::Int4(9)];
+        let e = make_entry(&mut ex, &idx, 5, &row)?.expect("entry");
+        assert_eq!(rowid_of_entry_value(&e.value)?, 5);
+        let env = &ex.cx.se.env;
+        let mut covered = row.to_vec();
+        covered[4] = Datum::Null;
+        assert_eq!(entry_row(env, &idx, &e.key, &e.value, 5)?, Some(covered));
+        // An entry of an older file has no stored columns.
+        assert_eq!(entry_row(env, &idx, &e.key, &entry_value(5), 5)?, None);
+
+        // Equal keys, but the value keeps the digits apart.
+        let mut other = row.clone();
+        other[1] = amount("1.5")?;
+        let o = make_entry(&mut ex, &idx, 5, &other)?.expect("entry");
+        assert_eq!(o.key, e.key);
+        assert_ne!(o.value, e.value);
+
+        // Keys that lead back to their values need nothing stored.
+        let plain = int4_index(false, false);
+        let p = make_entry(&mut ex, &plain, 6, &row)?.expect("entry");
+        assert_eq!(p.value, entry_value(6));
+        let only_a = vec![Datum::Int4(7), Datum::Null, Datum::Null, Datum::Null, Datum::Null];
+        assert_eq!(entry_row(&ex.cx.se.env, &plain, &p.key, &p.value, 5)?, Some(only_a));
         Ok(())
     }
 

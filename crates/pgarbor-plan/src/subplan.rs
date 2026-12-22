@@ -453,7 +453,6 @@ mod tests {
     use pgarbor_common::{PgError, Result as PgResult};
     use pgarbor_sql::ir::{BoundQuery, BoundStatement};
     use pgarbor_types::context::IoConfig;
-    use std::collections::HashMap;
 
     const INT4: TypeId = TypeId::of(23);
 
@@ -585,7 +584,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         }
     }

@@ -14,7 +14,7 @@ const PAGE_CPU: f64 = 50.0;
 /// Paths whose costs differ by less than this factor count as equal (`STD_FUZZ_FACTOR`).
 const FUZZ: f64 = 1.01;
 /// Pages of a small index: the metapage and one leaf.
-const SMALL_INDEX_PAGES: f64 = 2.0;
+pub(crate) const SMALL_INDEX_PAGES: f64 = 2.0;
 /// Tuples assumed on an inner btree page, for the height of the tree.
 const FANOUT: f64 = 250.0;
 
@@ -25,14 +25,22 @@ pub(crate) struct Cost {
 }
 
 impl Cost {
-    /// Whether this path replaces `other`: clearly cheaper, or as cheap and sooner with the first row.
-    pub fn beats(self, other: Cost) -> bool {
-        if other.total > self.total * FUZZ {
-            true
-        } else if self.total > other.total * FUZZ {
-            false
-        } else {
-            other.startup > self.startup * FUZZ
+    /// Whether this path replaces `old`, which was found first (`add_path`): it is clearly cheaper, or as
+    /// cheap and clearly sooner with the first row, or no worse in both by any margin.
+    pub fn replaces(self, old: Cost) -> bool {
+        // PostgreSQL's second look at paths that count as equal.
+        const EXACT: f64 = 1.000_000_000_1;
+        let clearly = |a: f64, b: f64, by: f64| b > a * by;
+        if clearly(self.total, old.total, FUZZ) || clearly(old.total, self.total, FUZZ) {
+            return self.total < old.total;
+        }
+        if clearly(self.startup, old.startup, FUZZ) || clearly(old.startup, self.startup, FUZZ) {
+            return self.startup < old.startup;
+        }
+        match (clearly(self.total, old.total, EXACT), clearly(old.total, self.total, EXACT)) {
+            (true, _) => !clearly(old.startup, self.startup, EXACT),
+            (_, true) => false,
+            _ => clearly(self.startup, old.startup, EXACT),
         }
     }
 
@@ -83,8 +91,8 @@ fn array_length(e: &BoundExpr) -> f64 {
     }
 }
 
-fn row_cost(quals: &[BoundExpr]) -> f64 {
-    CPU_TUPLE_COST + quals.iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST
+fn row_cost<'q>(quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
+    CPU_TUPLE_COST + quals.into_iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST
 }
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
@@ -94,8 +102,7 @@ pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
 /// `btcostestimate`. `m` is `None` for a scan of the whole index.
 pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: Option<&IndexMatch>) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
-    let (pages, tuples) =
-        rel.index_size(idx.oid).unwrap_or((SMALL_INDEX_PAGES, clamp_rows(rel.tuples * predicate_sel)));
+    let (pages, tuples) = rel.index_size(idx, predicate_sel);
     let consumed: &[BoundExpr] = m.map_or(&[], |m| &m.consumed);
     let searches: f64 = m.map_or(1.0, |m| {
         m.eq.iter().map(|k| if let KeyEq::AnyOf(a) = k { array_length(a).max(1.0) } else { 1.0 }).product()
@@ -135,12 +142,20 @@ fn fetched(tuples: f64, pages: f64) -> f64 {
 }
 
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.
-pub(crate) fn index_scan(rel: &RelEstimate, search: &IndexSearch, filter: &[BoundExpr]) -> Cost {
-    let scattered = fetched(search.rows, rel.pages) * RANDOM_PAGE_COST;
+/// An index-only scan (`only`) skips the pages VACUUM found to hold nothing but visible rows.
+pub(crate) fn index_scan<'q>(
+    rel: &RelEstimate,
+    search: &IndexSearch,
+    filter: impl IntoIterator<Item = &'q BoundExpr>,
+    only: bool,
+) -> Cost {
+    let visited = |pages: f64| if only { (pages * (1.0 - rel.visible)).ceil() } else { pages };
+    let scattered = visited(fetched(search.rows, rel.pages)) * RANDOM_PAGE_COST;
     let share = if rel.tuples > 0.0 { search.rows / rel.tuples } else { 1.0 };
-    let clustered = match (share * rel.pages).ceil() {
+    let clustered = match visited((share * rel.pages).ceil()) {
         p if p > 1.0 => RANDOM_PAGE_COST + (p - 1.0) * SEQ_PAGE_COST,
-        _ => RANDOM_PAGE_COST,
+        p if p > 0.0 => RANDOM_PAGE_COST,
+        _ => 0.0,
     };
     let io = scattered + search.correlation * search.correlation * (clustered - scattered);
     Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(filter) }
