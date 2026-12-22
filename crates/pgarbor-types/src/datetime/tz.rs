@@ -759,8 +759,8 @@ mod tests {
 
     #[test]
     fn an_abbreviation_with_history_stands_for_its_zone() {
-        assert_eq!(region_zone_name("MSK"), "Europe/Moscow");
-        assert_eq!(region_zone_name("Asia/Tokyo"), "Asia/Tokyo");
+        assert_eq!(super::region_zone_name("MSK"), "Europe/Moscow");
+        assert_eq!(super::region_zone_name("Asia/Tokyo"), "Asia/Tokyo");
     }
 
     #[test]
