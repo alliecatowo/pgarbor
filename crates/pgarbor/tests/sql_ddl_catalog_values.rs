@@ -30,3 +30,20 @@ fn like_copies_statistics_and_exclusion_constraints_and_replace_view_resets_opti
         Datum::Bool(true)
     ]]);
 }
+
+#[test]
+fn pretty_constraint_and_index_definitions_drop_redundant_parentheses() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (f int, CONSTRAINT c CHECK (NOT (f IS NULL AND true)))");
+    execute(&mut s, "CREATE INDEX i ON t ((f + 1)) WHERE f > 0 AND f IS NOT NULL");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conname = 'c'"),
+        vec![vec![text("CHECK (NOT (f IS NULL AND true))")]]
+    );
+    assert_eq!(rows(&mut s, "SELECT pg_get_indexdef('i'::regclass, 1, true)"), vec![vec![text("(f + 1)")]]);
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_indexdef('i'::regclass, 0, true)"),
+        vec![vec![text("CREATE INDEX i ON t USING btree ((f + 1)) WHERE f > 0 AND f IS NOT NULL")]]
+    );
+}

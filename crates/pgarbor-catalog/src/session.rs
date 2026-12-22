@@ -224,6 +224,12 @@ pub trait SessionInfo {
         let _ = (env, table, rule);
         Err(PgError::unimplemented("SQL-43", "pretty-printed rule definitions in this session"))
     }
+    /// The stored expression `expr` of relation `table` printed pretty, for `pg_get_constraintdef(oid, true)`
+    /// and `pg_get_indexdef(oid, n, true)`. Like [`Self::pretty_viewdef`] it takes the binder.
+    fn pretty_expr(&self, env: &CatalogEnv, table: Oid, expr: &crate::StoredExpr) -> Result<String> {
+        let _ = (env, table, expr);
+        Err(PgError::unimplemented("SQL-43", "pretty-printed expressions in this session"))
+    }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())
