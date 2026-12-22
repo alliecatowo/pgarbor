@@ -557,6 +557,16 @@ impl pgarbor_exec::GucAccess for GucTable {
         Ok(format!("{}={text}", def.name))
     }
 
+    fn define_placeholder(&self, name: &str) -> Result<()> {
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            let mut guard = self.inner.borrow_mut();
+            let inner: &mut GucInner = &mut guard;
+            inner.placeholders.entry(name.to_ascii_lowercase()).or_default();
+        }
+        Ok(())
+    }
+
     fn check_setting(&self, name: &str, value: &str) -> Result<()> {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;

@@ -272,6 +272,9 @@ impl Session {
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
+            BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
+                self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
+            }
             _ => {}
         }
 
