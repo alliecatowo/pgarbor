@@ -339,6 +339,20 @@ impl Session {
             },
             _ => None,
         };
+        // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
+        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
+            if let Some(execute) = ctas.execute.take() {
+                let (exe, aliases) = *execute;
+                let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
+                let BoundStatement::Query(query) = inner else {
+                    return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
+                };
+                ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+                ctas.query = query;
+                values = vals;
+                types = ptypes;
+            }
+        }
         let mut generic_explain = false;
         if let Some((explain_stmt, vals, ptypes, generic)) = substituted {
             statement = explain_stmt;

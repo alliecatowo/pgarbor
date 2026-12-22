@@ -25,7 +25,7 @@
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -37,7 +37,7 @@ use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::build::open_plan;
 use crate::context::ExecContext;
@@ -82,7 +82,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
-    let (n, _) = insert_query_rows(&mut *cx, plan, &td)?;
+    let (n, _) = insert_query_rows(&mut *cx, plan, &td, None)?;
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
@@ -106,7 +106,7 @@ pub fn analyze_create_table_as(
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
-    match insert_query_rows(&mut *cx, plan, &td)? {
+    match insert_query_rows(&mut *cx, plan, &td, None)? {
         (_, Some(actuals)) => Ok(Some(actuals)),
         (_, None) => Err(PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")),
     }
@@ -115,6 +115,16 @@ pub fn analyze_create_table_as(
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
+    populate(cx, relation, false)
+}
+
+/// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
+/// rows without null columns (PG `refresh_by_match_merge`).
+pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
+    populate(cx, relation, true)
+}
+
+fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u64> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -188,7 +198,8 @@ pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
             }
         }
 
-        let (n, _) = insert_query_rows(cx, &plan, &td)?;
+        let distinct = concurrently.then(HashSet::new);
+        let (n, _) = insert_query_rows(cx, &plan, &td, distinct)?;
         // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
         for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
             let mut rt = Runtime::default();
@@ -262,7 +273,12 @@ impl Drop for RestrictedPath<'_, '_> {
 
 /// Run `plan` in batches and insert every output row into `td` (through `dml_insert::insert_row`, so
 /// constraints, indexes and foreign keys are all applied). Returns the number of rows inserted.
-fn insert_query_rows(cx: &mut ExecContext, plan: &Plan, td: &TableDesc) -> Result<(u64, Option<Vec<NodeActual>>)> {
+fn insert_query_rows(
+    cx: &mut ExecContext,
+    plan: &Plan,
+    td: &TableDesc,
+    mut distinct: Option<HashSet<String>>,
+) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
@@ -275,6 +291,20 @@ fn insert_query_rows(cx: &mut ExecContext, plan: &Plan, td: &TableDesc) -> Resul
         for row in batch {
             if inserted % INTERRUPT_EVERY == 0 {
                 cx.check_interrupts()?;
+            }
+            // Checked before the insert, so it wins over the unique index's own violation. The text
+            // output tells apart values that are equal but differ in image, as PG's `*=` does.
+            if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
+                let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
+                let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
+                if seen.contains(&text) {
+                    return Err(PgError::new(
+                        SqlState::CARDINALITY_VIOLATION,
+                        format!("new data for materialized view \"{}\" contains duplicate rows without any null columns", td.name),
+                    )
+                    .with_detail(format!("Row: {text}")));
+                }
+                seen.insert(text);
             }
             let full = expand_row(&dropped, &td.name, row)?;
             let mut ex = Executor::new(&mut rt, &mut *cx);
