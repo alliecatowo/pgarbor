@@ -23,7 +23,7 @@ use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::text::collate::TextCollation;
 use pgarbor_types::text::encoding::is_supported_server_encoding;
 use pgarbor_types::text::icu_rules::{self, RuleCheck};
@@ -223,6 +223,33 @@ impl DatabaseLocale {
             }
             _ => Ok(()),
         }
+    }
+}
+
+impl Database {
+    /// What a new session is told when the collation library's version of the database's default collation is
+    /// not the one the database was created with (PG `CheckMyDatabase`).
+    pub fn collation_version_warning(&self) -> Result<Option<PgError>> {
+        let Some(recorded) = self.coll_version.as_deref() else { return Ok(None) };
+        let actual = locale::actual_collation_version(self.locale_provider, Some(&self.collate), self.locale.as_deref());
+        let Some(actual) = actual else {
+            let e = format!("database \"{}\" has a collation version, but no actual collation version could be determined", self.name);
+            return Err(PgError::new(SqlState::INTERNAL_ERROR, e));
+        };
+        if actual == recorded {
+            return Ok(None);
+        }
+        let quoted = pgarbor_types::text::format::quote_identifier(&self.name)?;
+        let e = format!("database \"{}\" has a collation version mismatch", self.name);
+        let warning = PgError::new(SqlState::WARNING, e)
+            .with_severity(Severity::Warning)
+            .with_detail(format!(
+                "The database was created using collation version {recorded}, but the operating system provides version {actual}."
+            ))
+            .with_hint(format!(
+                "Rebuild all objects in this database that use the default collation and run ALTER DATABASE {quoted} REFRESH COLLATION VERSION, or build PostgreSQL with the right library version."
+            ));
+        Ok(Some(warning))
     }
 }
 
