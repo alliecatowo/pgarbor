@@ -103,6 +103,11 @@ fn a_row_limit_does_not_cut_the_statement_short() {
     s.bind("", "bad", &[], &[], &[]).unwrap();
     assert_eq!(s.execute("", 1).unwrap_err().sqlstate.code(), "23503");
     s.sync().unwrap();
+    // The same holds without a CTE: RETURNING rows wait for the whole statement and its checks.
+    s.parse("plain", "INSERT INTO c VALUES (8,1),(7,77) RETURNING *", &[]).unwrap();
+    s.bind("", "plain", &[], &[], &[]).unwrap();
+    assert_eq!(s.execute("", 1).unwrap_err().sqlstate.code(), "23503");
+    s.sync().unwrap();
     assert_eq!(ints(&mut s, "SELECT id FROM c"), [1]);
 }
 
