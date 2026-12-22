@@ -230,6 +230,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Collation(c) => (ObjClass::Collation, c.oid, c.owner, None),
             ExtObject::Extension(e) => (ObjClass::Extension, e.oid, e.owner, None),
             ExtObject::TsConfig(c) => (ObjClass::TsConfig, c.oid, c.owner, None),
+            ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
@@ -649,6 +650,21 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         ExtObject::TsDict(d) => {
             let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
             push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
+        }
+        ExtObject::Statistic(s) => {
+            let me = ObjectAddress::new(ObjClass::Statistic, s.oid);
+            for key in &s.keys {
+                push(out, me, ObjectAddress::column(s.relation, *key), DepType::Auto);
+            }
+            // PG `CreateStatistics`: with expressions only, the object also hangs off the table itself.
+            if s.keys.is_empty() {
+                push(out, me, ObjectAddress::relation(s.relation), DepType::Auto);
+            }
+            for d in s.exprs.iter().flat_map(|e| &e.depends_on) {
+                let own = d.class == ObjClass::Relation && d.oid == s.relation;
+                push(out, me, *d, if own { DepType::Auto } else { DepType::Normal });
+            }
+            push(out, me, ObjectAddress::namespace(s.namespace), DepType::Normal);
         }
         // `derive_language` covers the builtin languages too.
         ExtObject::Language(_) => {}
