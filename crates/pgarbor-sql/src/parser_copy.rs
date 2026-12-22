@@ -193,19 +193,34 @@ impl CopyParser<'_> {
         e
     }
 
+    /// `ColId`.
     fn name_part(&mut self) -> Result<sqlparser::ast::Ident> {
         let Some(t) = self.token_at(self.at) else { return Err(self.error()) };
         strict_check::colid(&[t], 0, self.src)?;
+        self.ident()
+    }
+
+    /// `attr_name`, a `ColLabel`: after a dot every keyword is a name, reserved ones included.
+    fn attr_name(&mut self) -> Result<sqlparser::ast::Ident> {
+        if !matches!(self.peek(), Some(Token::Word(w)) if !w.value.is_empty()) {
+            return Err(self.error());
+        }
+        self.ident()
+    }
+
+    fn ident(&mut self) -> Result<sqlparser::ast::Ident> {
+        let Some(t) = self.token_at(self.at) else { return Err(self.error()) };
         let Token::Word(w) = &t.token else { return Err(self.error()) };
         let ident = sqlparser::ast::Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span };
         self.at += 1;
         Ok(ident)
     }
 
+    /// `ColId ('.' ColLabel)*`.
     fn qualified_name(&mut self) -> Result<sqlparser::ast::ObjectName> {
         let mut parts = vec![self.name_part()?];
         while self.eat_token(&Token::Period) {
-            parts.push(self.name_part()?);
+            parts.push(self.attr_name()?);
         }
         Ok(sqlparser::ast::ObjectName(parts.into_iter().map(sqlparser::ast::ObjectNamePart::Identifier).collect()))
     }
@@ -473,5 +488,16 @@ mod tests {
         assert_eq!(fail("COPY t TO STDOUT (format csv"), ("syntax error at end of input".into(), Some(29)));
         assert_eq!(fail("COPY t TO STDOUT ()"), ("syntax error at or near \")\"".into(), Some(19)));
         assert_eq!(fail("COPY t TO STDOUT CSV bogus"), ("syntax error at or near \"bogus\"".into(), Some(22)));
+    }
+
+    #[test]
+    fn reserved_words_are_names_only_after_a_dot() {
+        for sql in ["COPY public.select TO STDOUT", "COPY public . user (a) FROM STDIN", "COPY db.where.table TO STDOUT"] {
+            super::super::parse(sql).expect(sql);
+            copy(sql);
+        }
+        assert_eq!(fail("COPY select TO STDOUT"), ("syntax error at or near \"select\"".into(), Some(6)));
+        assert_eq!(fail("COPY public.t (user) TO STDOUT"), ("syntax error at or near \"user\"".into(), Some(16)));
+        assert_eq!(fail("COPY public.\"\" TO STDOUT").0, "zero-length delimited identifier at or near \"\"\"\"");
     }
 }
