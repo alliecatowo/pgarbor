@@ -148,7 +148,7 @@ fn state_chunk(cx: &ExecContext, aggregate: Oid) -> Option<usize> {
 }
 
 /// A memory setting as SHOW prints it.
-fn bytes(shown: &str) -> Option<usize> {
+pub(crate) fn bytes(shown: &str) -> Option<usize> {
     let digits = shown.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit = match &shown[digits.len()..] {
         "B" => 1,

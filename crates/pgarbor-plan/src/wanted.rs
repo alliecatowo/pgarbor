@@ -98,6 +98,8 @@ pub struct Wanted {
     /// The order they are put in if the scan does not give it.
     pub keys: Vec<SortKeySpec>,
     pub then: Then,
+    /// The scan is a look-up that is repeated so often, with the values of an outer row in its conditions.
+    pub loops: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +138,7 @@ pub struct Grouping {
 impl Wanted {
     /// Rows are wanted in no order, `share` of them.
     pub fn some(share: Share) -> Wanted {
-        Wanted { keys: Vec::new(), then: Then::Read(share) }
+        Wanted { keys: Vec::new(), then: Then::Read(share), loops: None }
     }
 
     pub fn share(&self) -> Share {
@@ -304,7 +306,7 @@ impl<W> Ways<W> {
             Then::Read(share) => self.read(wanted, *share, size, sort_disabled),
             Then::Group(g) => {
                 let grouped = self.grouped(wanted, g, size, groups, sort_disabled);
-                let above = Wanted { keys: g.order.clone(), then: Then::Read(g.share) };
+                let above = Wanted { keys: g.order.clone(), then: Then::Read(g.share), loops: None };
                 let of_groups = SortSize { rows: groups, ..size };
                 grouped.read(&above, g.share, of_groups, sort_disabled).and_then(|i| grouped.list.get(i)).map(|w| w.way)
             }

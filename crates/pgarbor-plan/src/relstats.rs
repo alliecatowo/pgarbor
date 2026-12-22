@@ -31,6 +31,8 @@ const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
+    /// How often the scan is repeated, each time for other values of an outer row.
+    pub loops: f64,
     env: &'a CatalogEnv,
     params: Option<&'a [Datum]>,
     table: Oid,
@@ -104,7 +106,7 @@ impl<'a> RelEstimate<'a> {
         };
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
-        Ok(Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        Ok(Some(RelEstimate { loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.

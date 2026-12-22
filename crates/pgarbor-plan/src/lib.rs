@@ -40,6 +40,7 @@ pub mod logical;
 mod minmax;
 pub mod plan;
 pub mod planner;
+mod join_cost;
 mod qual_order;
 mod relstats;
 mod scan_cost;

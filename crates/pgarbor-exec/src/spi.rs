@@ -169,6 +169,7 @@ pub(crate) fn lock_views(cx: &mut ExecContext, bound: &BindOutput) -> Result<()>
 pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     let g = cx.se.guc;
     let on = |name: &str| g.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")).unwrap_or(true);
+    let standard = PlanOptions::default();
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
@@ -181,7 +182,8 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_hashagg: on("enable_hashagg"),
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
-        ..PlanOptions::default()
+        work_mem: g.get("work_mem").and_then(|v| crate::hash_memory::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
+        ..standard
     }
 }
 

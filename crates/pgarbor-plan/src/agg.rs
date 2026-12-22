@@ -328,7 +328,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Conditions on the groups leave an unknown part of them.
             share: if having.is_none() { wanted.share() } else { Share::default() },
         };
-        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping) });
+        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None });
     }
     let child = plan_logical(st, &a.input)?;
     if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {

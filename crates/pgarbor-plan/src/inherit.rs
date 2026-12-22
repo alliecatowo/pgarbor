@@ -22,7 +22,6 @@ use crate::index;
 use crate::logical::{LogicalPlan, LogicalScan, Policy, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef};
 use crate::planner::rowid_slot;
-use crate::subplan;
 use crate::wanted::Wanted;
 
 /// Parent attnum -> member attnum (by column name), `None` for dropped parent columns.

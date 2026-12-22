@@ -202,7 +202,7 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     let entries = if unique { 1.0 } else { clamp_rows(rel.tuples * share(&conds[..bounding]) / searches).min(tuples.max(1.0)) };
     let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };
     // Repeated searches find some of their pages in the cache.
-    let read = if searches > 1.0 { fetched(read * searches, pages) } else { read };
+    let read = cached(read * searches, pages, searches, rel.loops);
     let conditions = conds.len() as f64;
     let height = if pages > SMALL_INDEX_PAGES { (pages.ln() / FANOUT.ln()).ceil() } else { 0.0 };
     let comparisons = if tuples > 1.0 { tuples.log2().ceil() } else { 0.0 };
@@ -260,20 +260,22 @@ pub(crate) fn method_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundEx
             let page_cpu = PAGE_CPU * CPU_OPERATOR_COST;
             let descent = entries.log2().ceil() * CPU_OPERATOR_COST * searched;
             let read = (searched * entry_pages.powf(0.15).round_ties_even()).ceil();
-            let startup = descent + read * (RANDOM_PAGE_COST + page_cpu);
+            let from_disk = cached(read, entry_pages, 1.0, rel.loops);
+            let startup = descent + from_disk * RANDOM_PAGE_COST + read * page_cpu;
             let by_entries = (data_pages * searched / entries).ceil();
             let by_rows = (selectivity * (tuples / (8192.0 / 3.0))).ceil();
             let total = startup
                 + descent
                 + (searched + read) * page_cpu
-                + by_entries.max(by_rows) * (RANDOM_PAGE_COST + page_cpu)
+                + cached(by_entries.max(by_rows), data_pages, 1.0, rel.loops) * RANDOM_PAGE_COST
+                + by_entries.max(by_rows) * page_cpu
                 + tuples * selectivity * CPU_INDEX_TUPLE_COST;
             of(Cost { startup, total: total * searches }, selectivity)
         }
         _ => {
             let entries = clamp_rows(rel.tuples * selectivity / searches).min(tuples.max(1.0));
             let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };
-            let read = if searches > 1.0 { fetched(read * searches, pages) } else { read };
+            let read = cached(read * searches, pages, searches, rel.loops);
             let descent = if idx.method == IndexMethod::Hash {
                 0.0
             } else {
@@ -298,6 +300,12 @@ fn fetched(tuples: f64, pages: f64) -> f64 {
     (2.0 * pages * tuples / (2.0 * pages + tuples)).min(pages).ceil()
 }
 
+/// The share of one of `loops` equal rounds in the pages they all read. A round makes `searches` searches, which read
+/// `read` of the `pages` pages; repeated searches find some of them in the cache.
+fn cached(read: f64, pages: f64, searches: f64, loops: f64) -> f64 {
+    if searches * loops > 1.0 { fetched(read * loops, pages) / loops } else { read }
+}
+
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.
 /// An index-only scan (`only`) skips the pages VACUUM found to hold nothing but visible rows.
 pub(crate) fn index_scan<'q>(
@@ -307,9 +315,11 @@ pub(crate) fn index_scan<'q>(
     only: bool,
 ) -> Cost {
     let visited = |pages: f64| if only { (pages * (1.0 - rel.visible)).ceil() } else { pages };
-    let scattered = visited(fetched(search.rows, rel.pages)) * RANDOM_PAGE_COST;
+    let loops = rel.loops;
+    let scattered = visited(fetched(search.rows * loops, rel.pages)) * RANDOM_PAGE_COST / loops;
     let share = if rel.tuples > 0.0 { search.rows / rel.tuples } else { 1.0 };
     let clustered = match visited((share * rel.pages).ceil()) {
+        p if loops > 1.0 => visited(fetched(p * loops, rel.pages)) * RANDOM_PAGE_COST / loops,
         p if p > 1.0 => RANDOM_PAGE_COST + (p - 1.0) * SEQ_PAGE_COST,
         p if p > 0.0 => RANDOM_PAGE_COST,
         _ => 0.0,
@@ -323,7 +333,7 @@ pub(crate) fn index_scan<'q>(
 pub(crate) fn bitmap_scan(rel: &RelEstimate, startup: f64, selectivity: f64, quals: &[BoundExpr]) -> Cost {
     let pages = rel.pages.max(1.0);
     let rows = clamp_rows(rel.tuples * selectivity);
-    let read = fetched(rows, pages);
+    let read = fetched(rows * rel.loops, pages) / rel.loops;
     let per_page = if read >= 2.0 {
         RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * (read / pages).sqrt()
     } else {

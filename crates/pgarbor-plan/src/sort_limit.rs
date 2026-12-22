@@ -167,7 +167,7 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
 /// Physical `Sort` (or the child itself when already ordered). `share` of the sorted rows is read.
 pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, share: Share, top_n: Option<u64>) -> Result<PlanNode> {
     let keys = Equal::in_rows_of(&s.input).needed(&s.keys);
-    st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Read(share) });
+    st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Read(share), loops: None });
     let child = plan_logical(st, &s.input)?;
     if ordering_satisfies(&child.ordering, &keys)? {
         return Ok(child);
@@ -233,7 +233,7 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
             order: Vec::new(),
             share,
         };
-        st.wanted = Some(Wanted { keys, then: Then::Group(grouping) });
+        st.wanted = Some(Wanted { keys, then: Then::Group(grouping), loops: None });
     } else {
         st.wanted = Some(Wanted::some(Share { fraction: share.fraction, ..Share::default() }));
     }

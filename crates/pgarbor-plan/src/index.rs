@@ -43,7 +43,7 @@
 //!    combine several indexes of any method, `crate::bitmap_paths`), with each other, with a look-up by ctid
 //!    (`crate::tid`) and with a sequential scan, each with the sort, grouping and limit above it (`crate::wanted`). A
 //!    way that is switched off is used for want of another.
-//! 3. The inner side of a nested loop takes the index with the best [`Score`].
+//! 3. The inner side of a nested loop ([`Wanted::loops`]) is any of these but a scan of the whole table.
 //!
 //! ## Output node details
 //! `IndexScan.index_cond` lists the consumed conjuncts (EXPLAIN `Index Cond`), `filter` the rest;
@@ -1219,25 +1219,14 @@ fn index_scan_node(
 
 /// Pick the access path for a base-table scan (module docs).
 pub fn choose_scan(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<PlanNode> {
-    let plan = choose(st, scan, wanted, false)?;
+    let plan = choose(st, scan, wanted)?;
     plan.ok_or_else(|| PgError::internal("a table has no access path"))
 }
 
 /// The first row in the order `keys`, if an index has it (PG `build_minmax_path`).
 pub(crate) fn first_in_order(st: &mut PlannerState, scan: &LogicalScan, keys: Vec<SortKeySpec>) -> Result<Option<PlanNode>> {
-    choose(st, scan, &Wanted { keys, then: Then::First }, false)
+    choose(st, scan, &Wanted { keys, then: Then::First, loops: None })
 }
-
-/// The path for the inner side of a nested loop, whose conditions name columns of the outer row. It runs
-/// once per outer row, so an index that bounds it is used whatever one scan would cost.
-pub(crate) fn choose_lookup(st: &mut PlannerState, scan: &LogicalScan) -> Result<PlanNode> {
-    let plan = choose(st, scan, &Wanted::default(), true)?;
-    plan.ok_or_else(|| PgError::internal("a table has no access path"))
-}
-
-/// Ranks indexes without knowing their costs: 2 for a single row, 1 for bounds, 0 for neither; then equality
-/// columns, a range, a partial index.
-type Score = (u8, usize, bool, bool);
 
 /// A btree index that can serve one scan.
 #[derive(Clone)]
@@ -1254,7 +1243,6 @@ pub(crate) struct Candidate<'c> {
     ordered: bool,
     /// The index holds everything the scan reads.
     only: Option<IndexOnly>,
-    score: Score,
 }
 
 impl Candidate<'_> {
@@ -1307,11 +1295,8 @@ pub(crate) fn candidates<'c>(
         if wanted.given_by(&backward) {
             found.push((ScanDirection::Backward, backward, true));
         }
-        let rank = m.as_ref().map_or(0, |m| if m.unique_point { 2 } else { u8::from(m.narrows()) });
-        let (eq_cols, ranged) = m.as_ref().map_or((0, false), |m| (m.eq_cols, m.bounds.lower.is_some() || m.bounds.upper.is_some()));
-        let score = (rank, eq_cols, ranged, !usable.predicate.is_empty());
         for (dir, ordering, ordered) in found {
-            out.push(Candidate { idx, predicate: usable.predicate.clone(), m: m.clone(), dir, ordering, ordered, only: only.clone(), score });
+            out.push(Candidate { idx, predicate: usable.predicate.clone(), m: m.clone(), dir, ordering, ordered, only: only.clone() });
         }
     }
     Ok(out)
@@ -1405,7 +1390,9 @@ fn best_way<'c>(
     for tid in tids {
         ways.add(unordered(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), Way::Tid(tid)));
     }
-    ways.add(unordered(options.enable_seqscan, scan_cost::sequential(rel, quals), Way::Seq));
+    if wanted.loops.is_none() {
+        ways.add(unordered(options.enable_seqscan, scan_cost::sequential(rel, quals), Way::Seq));
+    }
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
         let cost = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
@@ -1432,7 +1419,7 @@ pub(crate) fn allowed(env: &CatalogEnv, scan: &LogicalScan) -> Vec<BoundExpr> {
     scan.quals.iter().filter(|q| may_go_first(env, &scan.policies, q)).cloned().collect()
 }
 
-fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted, lookup: bool) -> Result<Option<PlanNode>> {
+fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<Option<PlanNode>> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
         ScanSource::Sample { table, .. } => (table, false),
@@ -1489,18 +1476,22 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted, lookup: bo
     if tids.iter().any(|t| t.tests.contains(&TidTest::Current)) {
         return tid_scan_node(st, scan, table, out, vars, base, tids.remove(0)).map(Some);
     }
+    if wanted.loops.is_some() {
+        // PostgreSQL takes nothing but `ctid = value` from another table.
+        tids.retain(|t| matches!(t.tests[..], [TidTest::Equal(_)]));
+    }
     let mut all = candidates(st, scan, table, wanted)?;
     let options = &st.ctx.options;
-    let rel = RelEstimate::of(st, table.oid)?.filter(|_| !lookup);
+    let mut rel = RelEstimate::of(st, table.oid)?;
+    if let (Some(rel), Some(loops)) = (&mut rel, wanted.loops) {
+        rel.loops = loops.max(1.0);
+    }
     let way = match &rel {
         Some(rel) => {
             let bitmap = bitmap_paths::best(st, scan, table, &vars, rel, &all)?;
             best_way(options, scan, wanted, rel, &all, bitmap, tids)
         }
-        None => {
-            let by_score = (0..all.len()).rev().max_by_key(|&i| all[i].score).filter(|&i| all[i].score.0 > 0);
-            Some(by_score.filter(|_| options.enable_indexscan).map_or(Way::Seq, Way::Index))
-        }
+        None => Some(Way::Seq),
     };
     let i = match (way, &rel) {
         (Some(Way::Index(i)), _) if i < all.len() => i,
@@ -1540,7 +1531,7 @@ pub struct MatchedQual {
 }
 
 /// Result of matching quals against one index (exposed for the join planner's parameterized
-/// inner-index lookups, which calls it with `outer_params` quals pre-bound).
+/// inner-index lookups).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexMatch {
@@ -1604,43 +1595,6 @@ pub fn match_index(
     };
     let infos = collect_infos(env, quals, rt_index, false);
     Ok(build_match(env, idx, &usable, quals, &infos, rt_index, false))
-}
-
-/// Best equality-lookup index for a join inner side: given equi-join conjuncts `inner.col = outer_expr`
-/// (`outer_exprs` are bind-time expressions over the outer relations, to become `OuterRef` parameters),
-/// find a btree index of the inner table whose leading key columns are all covered. Returns the index
-/// match with `eq` values referring to the outer expressions (the join planner rewrites them to
-/// `OuterRef`s).
-pub fn find_param_index(
-    st: &mut PlannerState,
-    table_oid: pgarbor_common::Oid,
-    rt_index: u32,
-    equi_quals: &[BoundExpr],
-) -> Result<Option<IndexMatch>> {
-    let env = st.ctx.env;
-    let infos: Vec<QualInfo> = collect_infos(env, equi_quals, rt_index, true)
-        .into_iter()
-        .filter(|q| q.cmp == Some(Cmp::Eq))
-        .collect();
-    let mut best: Option<IndexMatch> = None;
-    for idx in env.snapshot().indexes_of(table_oid) {
-        if idx.key_columns().iter().any(|k| pgarbor_catalog::index_am::is_extension_btree(env, k.opclass)) {
-            continue;
-        }
-        let Some(usable) = index_usable(st, idx, table_oid, rt_index, equi_quals)? else { continue };
-        let m = match build_match(env, idx, &usable, equi_quals, &infos, rt_index, true) {
-            Some(m) if m.bounds.eq.iter().all(|e| matches!(e, KeyEq::Value(_))) && m.eq_cols > 0 => m,
-            _ => continue,
-        };
-        let better = match &best {
-            None => true,
-            Some(b) => (m.unique_point, m.eq_cols) > (b.unique_point, b.eq_cols),
-        };
-        if better {
-            best = Some(m);
-        }
-    }
-    Ok(best)
 }
 
 #[cfg(test)]
@@ -1921,7 +1875,7 @@ mod tests {
             using_op: None,
         }];
         let scan = table_scan(tbl, Vec::new());
-        let node = choose_scan(&mut st, &scan, &Wanted { keys: wanted, ..Wanted::default() })?;
+        let node = choose_scan(&mut st, &scan, &Wanted { keys: wanted, ..Wanted::some(Share { limit: Some(RowCount::Known(10.0)), ..Share::default() }) })?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.direction, ScanDirection::Backward);
         assert!(s.filter.is_none());
@@ -1963,20 +1917,6 @@ mod tests {
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
         let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         assert!(matches!(node.kind, NodeKind::SeqScan(_)));
-        Ok(())
-    }
-
-    #[test]
-    fn param_index_lookup_on_outer_column() -> Result<()> {
-        let (_kv, env, tbl) = fixture()?;
-        let ctx = ctx_for(&env, PlanOptions::default());
-        let mut st = PlannerState::new(&ctx);
-        let outer = BoundExpr::column(0, 2, 1, TypeId::INT4);
-        let quals = vec![op("=", col(2, TypeId::INT4), outer.clone())];
-        let m = find_param_index(&mut st, tbl, 1, &quals)?.ok_or_else(|| PgError::internal("no param index"))?;
-        assert_eq!(m.eq_cols, 1);
-        assert_eq!(m.bounds.eq, vec![KeyEq::Value(outer)]);
-        assert!(m.bounds.lower.is_none() && m.bounds.upper.is_none());
         Ok(())
     }
 }

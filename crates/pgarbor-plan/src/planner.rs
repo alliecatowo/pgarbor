@@ -61,7 +61,7 @@ use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TransitionScan, ValuesScan, WorkTableScan,
 };
-use crate::wanted::{Share, Wanted};
+use crate::wanted::{Share, Then, Wanted};
 use crate::{qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
@@ -270,6 +270,8 @@ fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
 
 fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
     let wanted = st.wanted.take();
+    // The first rows of a join with nothing left to sort come sooner from some joins than from others.
+    let share = wanted.as_ref().filter(|w| w.keys.is_empty() && matches!(w.then, Then::Read(_))).map(Wanted::share).unwrap_or_default();
     let passes_on = match &lp.node {
         LogicalNode::Project(p) => !p.has_srf,
         LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
@@ -285,7 +287,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
     match &lp.node {
         LogicalNode::Scan(scan) => plan_scan(st, lp, scan),
         LogicalNode::Join(j) => {
-            let mut node = join::plan_join(st, j)?;
+            let mut node = join::plan_join(st, j, share)?;
             fill_layout(&mut node, lp);
             Ok(node)
         }

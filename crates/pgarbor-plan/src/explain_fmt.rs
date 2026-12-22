@@ -703,7 +703,7 @@ impl<'a> Builder<'a> {
 }
 
 /// Whether nodes of this kind are switched off by an `enable_*` parameter.
-fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
+pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
     match kind {
         NodeKind::SeqScan(s) => match &s.tid {
             Some(tid) => !tid.tests.contains(&TidTest::Current) && !on.enable_tidscan,

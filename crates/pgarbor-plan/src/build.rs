@@ -47,7 +47,6 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
-use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rls::security_levels;
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};

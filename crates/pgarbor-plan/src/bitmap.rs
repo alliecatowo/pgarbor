@@ -14,7 +14,6 @@
 //! `crate::bitmap_paths` compares the costs of the searches found here, and combines them with each other and with
 //! those of btree indexes.
 use crate::index::strip_collate;
-use std::ops::Range;
 
 use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
 use pgarbor_catalog::model::{IndexMethod, StoredExpr};
@@ -101,33 +100,6 @@ pub(crate) fn searches<'c>(
         out.push(Searched { index: c.index, node, conds, predicate: c.predicate, matched, recheck });
     }
     Ok(out)
-}
-
-/// Whether a search reads little more than the entries of matching rows. The other methods read an entry of
-/// every row (or range of rows), too much to repeat for each outer row of a join.
-fn reads_matches_only(rule: KeyRule) -> bool {
-    match rule {
-        KeyRule::Hash | KeyRule::HashBy | KeyRule::GinArray | KeyRule::GinJsonb | KeyRule::GinJsonbPath => true,
-        KeyRule::Ordered | KeyRule::Compared | KeyRule::MinMax | KeyRule::Scan | KeyRule::TsVector => false,
-    }
-}
-
-/// Whether an index worth searching once per outer row answers one of the conditions of `quals` at positions
-/// `wanted`.
-pub(crate) fn answers_any(
-    st: &mut PlannerState,
-    table: &TableRef,
-    rt: u32,
-    quals: &[BoundExpr],
-    wanted: Range<usize>,
-) -> Result<bool> {
-    let mut candidates = candidates(st, table, rt, quals)?;
-    candidates.retain(|c| c.keys.iter().all(|k| reads_matches_only(k.rule)));
-    let env: &CatalogEnv = st.ctx.env;
-    Ok(match best_match(env, &candidates, quals, rt) {
-        Some(m) => m.used.iter().any(|pos| wanted.contains(pos)),
-        None => or_match(env, &candidates, quals, rt).is_some_and(|(pos, ..)| wanted.contains(&pos)),
-    })
 }
 
 /// Slots of a bitmap node (`plan::BitmapIndexScan`).
@@ -269,26 +241,6 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
         best = Some((score, m));
     }
     best.map(|(_, m)| m)
-}
-
-/// First OR conjunct every arm of which has an index: its position, one match per arm, and whether
-/// the matches cover the arms completely.
-fn or_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32) -> Option<(usize, Vec<Match>, bool)> {
-    quals.iter().enumerate().find_map(|(pos, q)| {
-        let ExprKind::Bool(b) = &q.kind else { return None };
-        if b.op != BoolOp::Or {
-            return None;
-        }
-        let mut exact = true;
-        let mut arms = Vec::with_capacity(b.args.len());
-        for arm in &b.args {
-            let conds = split_conjuncts(arm.clone());
-            let m = best_match(env, all, &conds, rt)?;
-            exact &= m.used.len() == conds.len();
-            arms.push(m);
-        }
-        Some((pos, arms, exact))
-    })
 }
 
 /// A condition an index key answers.
