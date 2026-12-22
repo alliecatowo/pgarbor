@@ -97,13 +97,19 @@ fn literal(
                 warnings.push(warning(body.as_bytes().get(slash + 1).copied(), position));
                 first = false;
             }
-            for k in quote + 1..body_end {
-                if b[k] == b'\\' {
-                    out[k] = b'a';
-                    if b.get(k + 1) == Some(&b'\'') {
-                        out[k + 1] = b'a';
-                    }
+            // Mask escape pairs, so an escaped backslash never takes the closing quote with it.
+            let mut k = quote + 1;
+            while k < body_end {
+                if b[k] != b'\\' {
+                    k += 1;
+                    continue;
                 }
+                out[k] = b'a';
+                if matches!(b.get(k + 1), Some(b'\'' | b'\\')) {
+                    out[k + 1] = b'a';
+                    k += 1;
+                }
+                k += 1;
             }
             if closed {
                 let at = Some(src.pos_of_byte(quote + 1 + slash));
