@@ -146,6 +146,31 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
     Ok(out)
 }
 
+/// PG `RoleSpec` of `DROP ROLE`: `public` (any quoting) and unquoted `CURRENT_USER` / `SESSION_USER` /
+/// `CURRENT_ROLE` are special specifiers, not role names (`DropRole`: 22023, even with IF EXISTS).
+/// Names are checked left to right, as PG does: an earlier missing role (without IF EXISTS) wins.
+fn role_special_specifiers(b: &mut Binder, names: &[ObjectName], if_exists: bool) -> Result<()> {
+    for name in names {
+        if let [ObjectNamePart::Identifier(id)] = name.0.as_slice() {
+            let special = if id.value == "public" {
+                true
+            } else if id.quote_style.is_none() {
+                matches!(id.value.to_ascii_lowercase().as_str(), "current_user" | "session_user" | "current_role")
+            } else {
+                false
+            };
+            if special {
+                return Err(PgError::new(SqlState(*b"22023"), "cannot use special role specifier in DROP ROLE"));
+            }
+        }
+        let q = plain_name(b, name)?;
+        if !if_exists {
+            b.env.role_oid(&q.name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Argument type OIDs of a routine's written argument list. OUT arguments are not part of the
 /// identity (PG `LookupFuncWithArgs`); INOUT and VARIADIC are.
 fn arg_type_oids(b: &mut Binder, list: &[OperateFunctionArg], pos: Option<u32>) -> Result<Vec<Oid>> {
@@ -224,6 +249,9 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             }
             // A multi-name `DROP DOMAIN` arrives as `DROP TYPE` (see `parser::drop_domain_list_as_type`).
             let kind = if b.scratch.contains_key(DROP_DOMAIN_KEY) { DropKind::Domain } else { drop_kind_of(object_type)? };
+            if kind == DropKind::Role {
+                role_special_specifiers(b, names, *if_exists)?;
+            }
             let targets = drop_targets(b, kind, names)?;
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
