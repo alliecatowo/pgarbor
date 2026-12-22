@@ -1,9 +1,9 @@
 //! `pgarbor branch ...` dispatch and shared helpers. Frozen index, not leased (fully implemented).
 //!
-//! Every branch subcommand opens the database through `open::open_database`, which fails with exit 4
-//! when another process (a running `pgarbor serve`) holds the file; only `branch exec` (via the control
-//! socket) and `branch list/resolve` (read-only fallbacks are NOT provided in v1) cope with a served
-//! database. `--json` output types are in `reports.rs`.
+//! While `pgarbor serve` holds the file, create, list, rename, set-default, delete, restore, purge and
+//! the snapshot commands run inside the serving process ([`crate::branch_ops`]), and `branch exec`
+//! gets a listener from it. The other subcommands still need the file and fail with exit 4.
+//! `--json` output types are in `reports.rs`.
 use pgarbor::BranchInfo;
 use pgarbor_branches::BranchSpace;
 
@@ -38,6 +38,7 @@ pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
         BranchCommand::Delete(a) => basic::delete(ctx, a),
         BranchCommand::Reset(a) => reset_compare::reset(ctx, a),
         BranchCommand::Compare(a) => reset_compare::compare(ctx, a),
+        BranchCommand::ReleaseFork(a) => reset_compare::release_fork(ctx, a),
         BranchCommand::Detach(a) => detach_export::detach(ctx, a),
         BranchCommand::Export(a) => detach_export::export(ctx, a),
         BranchCommand::Snapshot(s) => match s {

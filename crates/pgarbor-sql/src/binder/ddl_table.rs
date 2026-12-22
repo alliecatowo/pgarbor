@@ -73,6 +73,7 @@ use super::select::{self, QueryCtx};
 use super::stored;
 use super::types;
 use crate::diag;
+use super::ddl_like;
 use crate::ir::{BoundCreateTableAs, BoundQuery, BoundStatement};
 use crate::names::{fold_ident, QualName};
 
@@ -140,13 +141,25 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
     let namespace = creation_namespace(b, &qn)?;
+    remember_identity_table(b, namespace, &qn.name);
     let options = bind_table_options(&ct.table_options)?;
     if ct.columns.len() > MAX_TABLE_COLUMNS {
         return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
     }
     let table = qn.name.clone();
     let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
-    let mut columns = bind_column_defs(b, &ct.columns, hierarchy.partition_parent)?;
+    let skip = ct.if_not_exists && b.env.snapshot().class_in_namespace(namespace, &table).is_some();
+    let partition_parent = hierarchy.partition_parent;
+    let expanded = ddl_like::expand(b, ct, skip, |b, def| {
+        bind_column_defs(b, std::slice::from_ref(def), partition_parent)?
+            .pop()
+            .ok_or_else(|| PgError::internal("column definition bound to nothing"))
+    })?;
+    let (mut columns, like, copied) = (expanded.columns, expanded.extras, expanded.constraints);
+    if columns.len() > MAX_TABLE_COLUMNS {
+        return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
+    }
+    let ct: &CreateTable = &expanded.stmt;
     let scope: Vec<(String, TypeId)> = hierarchy.scope(&columns);
     let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone() };
     // Every column is declared before any clause is bound (generated expressions may reference later
@@ -158,7 +171,11 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         _ => None,
     };
     b.scopes.pop();
-    let constraints = outcome?;
+    let mut constraints = outcome?;
+    if !copied.is_empty() {
+        constraints.extend(copied);
+        check_single_primary_key(&table, &constraints)?;
+    }
     let partition_key = key.transpose()?;
     let temporary = is_temporary(ct);
     let persistence = if temporary {
@@ -189,7 +206,7 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         options,
         if_not_exists: ct.if_not_exists,
         inherits: hierarchy.parent_oids(),
-        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { partition_key, partition_of, on_commit },
+        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { partition_key, partition_of, on_commit, like },
     };
     Ok(BoundStatement::CreateTable(Box::new(spec)))
 }
@@ -210,8 +227,17 @@ pub(super) fn identity_option_list(
 ) -> Result<(Vec<AstSequenceOption>, Option<String>)> {
     match b.identity_groups.pop_front() {
         Some(g) => {
-            if g.sequence_name_qualified {
-                return Err(PgError::unimplemented("SQL-30", "SEQUENCE NAME with a schema-qualified name"));
+            if g.sequence_name_multipart {
+                return Err(PgError::unimplemented("SQL-30", "SEQUENCE NAME with a catalog-qualified name"));
+            }
+            // PG 18 resolves the table by its name in the sequence's schema, so a schema that is not
+            // the table's own fails as an unknown relation (42P01), not as a schema mismatch.
+            if let Some(schema) = &g.sequence_schema {
+                let table_schema = b.scratch.get("identity_schema").map(String::as_str);
+                if table_schema != Some(schema.as_str()) {
+                    let table = b.scratch.get("identity_relname").cloned().unwrap_or_default();
+                    return Err(pgarbor_catalog::errors::relation_does_not_exist(Some(schema), &table));
+                }
             }
             Ok((g.options, g.sequence_name))
         }
@@ -375,6 +401,7 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
         (ct.volatile, "VOLATILE TABLE"),
         (ct.iceberg, "ICEBERG TABLE"),
         (ct.snapshot, "SNAPSHOT TABLE"),
+        // Only a form the parser did not rewrite (not PostgreSQL syntax) reaches this.
         (ct.like.is_some(), "CREATE TABLE ... LIKE"),
         (ct.clone.is_some(), "CREATE TABLE ... CLONE"),
         (ct.for_values.is_some() && ct.partition_of.is_none(), "FOR VALUES"),
@@ -455,6 +482,15 @@ fn creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
     let ns = b.env.creation_namespace_for(qn.schema.as_deref(), &qn.name).map_err(|e| diag::with_position(e, qn.pos))?;
     b.env.check_schema_create(ns).map_err(|e| diag::with_position(e, qn.pos))?;
     Ok(ns)
+}
+
+/// The table whose identity `SEQUENCE NAME` options are about to bind (`identity_option_list`).
+pub(super) fn remember_identity_table(b: &mut Binder, namespace: Oid, relname: &str) {
+    if let Some(ns) = b.env.snapshot().namespace(namespace) {
+        let schema = ns.name.clone();
+        b.scratch.insert("identity_schema", schema);
+    }
+    b.scratch.insert("identity_relname", relname.to_string());
 }
 
 fn ctas_creation_namespace(b: &Binder, qn: &QualName) -> Result<Oid> {
@@ -547,7 +583,12 @@ fn bind_column_clauses(
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let generated_flags: Vec<bool> = defs
         .iter()
-        .map(|d| d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. })))
+        .zip(columns.iter())
+        .map(|(d, c)| {
+            // A column copied by LIKE INCLUDING GENERATED has no written clause.
+            c.generated.is_some()
+                || d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. }))
+        })
         .collect();
     // Dependencies use binder positions in the table scope (inherited columns follow the local ones).
     let scope_names: Vec<String> = tctx.columns.iter().map(|(n, _)| n.clone()).collect();

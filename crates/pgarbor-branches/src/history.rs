@@ -10,7 +10,7 @@ use crate::name;
 use crate::options::{BranchRef, ResetOptions, ResetTarget};
 use crate::ops::OpCtx;
 use crate::record::{
-    BranchRecord, DatabaseRoot, ForkBase, ForkPoint, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
+    BranchRecord, DatabaseRoot, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
 };
 use pgarbor_common::{BranchId, KvRead, KvWrite, PageId, PgError, Result, SqlState};
 
@@ -78,7 +78,7 @@ pub fn drop_snapshot(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, lab
 ///
 /// Fork point (only for a branch with a parent): "since the fork" must keep meaning "changed by this
 /// branch", so it moves whenever the branch takes over someone else's state. `Branch` and `Parent`
-/// set it to the state taken over; `Snapshot` brings back the one the snapshot was taken under, and
+/// set it to the state taken over; `ForkPoint` keeps it; `Snapshot` brings back the one the snapshot was taken under, and
 /// an `Inherited` snapshot (the source's state, not this branch's) is itself the new fork point.
 /// Active-session checks and in-memory cache invalidation (sequences, id allocators) are done by
 /// pgarbor-core's `Engine::reset_branch` around this call.
@@ -184,6 +184,10 @@ fn resolve_target(
             }
             Ok(from_branch(src))
         }
+        ResetTarget::ForkPoint => {
+            let (fork, root, databases) = retained_fork(rec)?;
+            Ok((root, Some(databases), Some(fork)))
+        }
         ResetTarget::Parent => {
             let Some(parent_id) = rec.parent.as_ref() else {
                 return Err(PgError::new(
@@ -199,6 +203,22 @@ fn resolve_target(
                 )),
             }
         }
+    }
+}
+
+/// The fork point of `rec` with the roots it keeps, or 55000 saying why there is none to read.
+pub(crate) fn retained_fork(rec: &BranchRecord) -> Result<(ForkPoint, PageId, Vec<DatabaseRoot>)> {
+    let fork = match rec.fork_status() {
+        ForkStatus::Recorded(fork) => fork,
+        ForkStatus::NoParent => return Err(error::no_fork_point(&rec.name)),
+        ForkStatus::NotRecorded => return Err(error::fork_not_recorded(&rec.name)),
+    };
+    match &fork.base {
+        ForkBase::Retained { root, databases } => {
+            let (root, databases) = (*root, databases.clone());
+            Ok((fork, root, databases))
+        }
+        ForkBase::Released { .. } => Err(error::fork_released(&rec.name)),
     }
 }
 
