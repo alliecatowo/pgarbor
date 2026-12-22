@@ -1359,6 +1359,45 @@ fn bare_word(t: &Token) -> Option<String> {
     }
 }
 
+/// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
+/// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
+/// negative length becomes 0, which the type rejects with the same error.
+fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = toks.to_vec();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
+            continue;
+        }
+        let mut previous = i;
+        let is_bit = loop {
+            if bare_word(&toks[i].token).as_deref() != Some("VARYING") {
+                break true;
+            }
+            let Some(j) = previous.checked_sub(1) else { break false };
+            previous = j;
+            if !matches!(toks[j].token, Token::Whitespace(_)) {
+                break bare_word(&toks[j].token).as_deref() == Some("BIT");
+            }
+        };
+        let Some(open) = next_significant(toks, i + 1).filter(|&j| is_bit && toks[j].token == Token::LParen) else {
+            continue;
+        };
+        let Some(minus) = next_significant(toks, open + 1).filter(|&j| toks[j].token == Token::Minus) else {
+            continue;
+        };
+        let Some(number) = next_significant(toks, minus + 1)
+            .filter(|&j| matches!(&toks[j].token, Token::Number(n, _) if n.parse::<i32>().is_ok()))
+        else {
+            continue;
+        };
+        if next_significant(toks, number + 1).is_some_and(|j| toks[j].token == Token::RParen) {
+            out[minus].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            out[number].token = Token::Number("0".to_string(), false);
+        }
+    }
+    out
+}
+
 /// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
 /// after `VARIADIC`). sqlparser 0.63 has no `VARIADIC expr` argument form, so [`mark_variadic_args`]
 /// rewrites the keyword into a synthetic named argument: a synthetic identifier containing a NUL,
@@ -5754,6 +5793,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
         Some(Ok(())) => return Err(PgError::unimplemented("SQL-01", "GRANT or REVOKE on a language")),
         None => {}
     }
+    let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
