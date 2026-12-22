@@ -3,7 +3,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::expr::{expr, simple_quote_literal, type_display_name};
+use super::expr::{expr, operand, own_paren, simple_quote_literal, type_display_name, Parent};
 use super::DeparseCtx;
 use crate::ir::{
     BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr,
@@ -109,8 +109,12 @@ pub(super) fn sql_json(ctx: &DeparseCtx, e: &SqlJsonExpr, ty: TypeId, out: &mut 
 }
 
 pub(super) fn is_json(ctx: &DeparseCtx, e: &IsJsonExpr, out: &mut String) -> Result<()> {
-    out.push_str(if e.negated { "(NOT (" } else { "(" });
-    expr(ctx, &e.arg, out)?;
+    own_paren(ctx, '(', out);
+    if e.negated {
+        out.push_str("NOT ");
+        own_paren(ctx, '(', out);
+    }
+    operand(ctx, &e.arg, Parent::Other, true, out)?;
     out.push_str(" IS JSON");
     out.push_str(match e.kind {
         IsJsonKind::Value => "",
@@ -121,7 +125,10 @@ pub(super) fn is_json(ctx: &DeparseCtx, e: &IsJsonExpr, out: &mut String) -> Res
     if e.unique_keys {
         out.push_str(" WITH UNIQUE KEYS");
     }
-    out.push_str(if e.negated { "))" } else { ")" });
+    if e.negated {
+        own_paren(ctx, ')', out);
+    }
+    own_paren(ctx, ')', out);
     Ok(())
 }
 

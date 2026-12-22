@@ -2,6 +2,7 @@
 use pgarbor::{render_diff, Database, DiffBase};
 use pgarbor_branches::BranchRef;
 
+use crate::cmd::branch::hints::explain_branch_error;
 use crate::cli::BranchDiffArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -24,7 +25,7 @@ pub(crate) fn diff_on(ctx: &mut Ctx, db: &Database, args: &BranchDiffArgs) -> Cl
         if no_fork {
             cli.hint = Some("pass --against BRANCH or --snapshot LABEL to choose what to compare with".to_string());
         }
-        cli
+        explain_branch_error(cli, &db, false)
     })?;
 
     if ctx.json {

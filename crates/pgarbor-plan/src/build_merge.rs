@@ -191,7 +191,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                 let generated = generated_exprs(st, target)?;
                 MergePlanActionKind::Insert {
                     values: kept_vals,
-                    spec: InsertSpec { columns: kept_cols, defaults, generated, on_conflict: None },
+                    spec: InsertSpec { columns: kept_cols, defaults, supplied_checks: Vec::new(), generated, on_conflict: None },
                 }
             }
         };

@@ -14,6 +14,7 @@
 //! lines.
 pub mod cursor;
 pub mod hook;
+mod rowmatch;
 pub mod state;
 pub mod stmt;
 
@@ -155,6 +156,8 @@ pub fn call_function(
     arg_types: Vec<TypeId>,
     result_type: TypeId,
 ) -> Result<CallOutput> {
+    // Taken before any statement of the body runs, which may call other functions.
+    let record_desc = cx.stmt.record_desc.take();
     let ast = compile(&f.body, &f.name, None)?;
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     let is_procedure = f.kind == FuncKind::Procedure;
@@ -166,6 +169,7 @@ pub fn call_function(
     interp.retset = f.retset;
     interp.is_procedure = f.kind == FuncKind::Procedure;
     interp.ret_type = result_type;
+    interp.record_desc = record_desc;
     interp.atomic = true;
     if result_type.oid == oids::TRIGGER || result_type.oid == oids::EVENT_TRIGGER {
         return Err(PgError::new(
@@ -422,7 +426,8 @@ fn run_trigger_function(
         // A statement-level trigger's result is ignored, whatever its shape.
         Some(_) if !trigger.row => Ok(None),
         Some((Datum::Record(values), ty)) => {
-            returned_trigger_row(cx, td, rowtype, values, ty)
+            let var_fields = interp.retval_fields.take();
+            returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref())
                 .map(Some)
                 .map_err(|e| e.with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)))
         }
@@ -434,54 +439,26 @@ fn run_trigger_function(
 /// The row a trigger returned as the table's live columns. A row of another type is matched by
 /// position and must have exactly the table's column types (PG `convert_tuples_by_position`).
 fn returned_trigger_row(
-    cx: &ExecContext,
+    cx: &mut ExecContext,
     td: &TableDesc,
     rowtype: TypeId,
     mut values: Vec<Datum>,
     ty: TypeId,
+    var_fields: Option<&[(String, TypeId)]>,
 ) -> Result<Vec<Datum>> {
     let expected: Vec<&crate::tabledesc::ColDesc> = td.live_cols().collect();
     if ty == rowtype && values.len() == expected.len() {
         return Ok(values);
     }
-    let types: Vec<TypeId> = if let Some(fields) = cx.se.env.composite_fields(ty.oid) {
+    if let Some(fields) = cx.se.env.composite_fields(ty.oid) {
         // Named composites can carry slots for dropped attributes.
         if values.len() == fields.len() {
             values = values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect();
         }
-        fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect()
-    } else if let Some(types) = pgarbor_types::anon_record::field_types(&cx.se.env, ty) {
-        types.to_vec()
-    } else {
-        values.iter().map(|v| TypeId::of(state::datum_type(v))).collect()
-    };
-    let mismatch = |detail: String| {
-        PgError::new(
-            SqlState::DATATYPE_MISMATCH,
-            "returned row structure does not match the structure of the triggering table",
-        )
-        .with_detail(detail)
-    };
-    for (i, (got, want)) in types.iter().zip(&expected).enumerate() {
-        if got.oid != want.ty.oid || (got.typmod != want.ty.typmod && want.ty.typmod >= 0) {
-            let name = |t: TypeId| pgarbor_types::names::format_type(&cx.se.env, t.oid, t.typmod);
-            return Err(mismatch(format!(
-                "Returned type {} does not match expected type {} in column \"{}\" (position {}).",
-                name(*got)?,
-                name(want.ty)?,
-                want.name,
-                i + 1
-            )));
-        }
     }
-    if types.len() != expected.len() || values.len() != expected.len() {
-        return Err(mismatch(format!(
-            "Number of returned columns ({}) does not match expected column count ({}).",
-            types.len(),
-            expected.len()
-        )));
-    }
-    Ok(values)
+    let want: Vec<(String, TypeId)> = expected.iter().map(|c| (c.name.clone(), c.ty)).collect();
+    let got = rowmatch::RowColumns::of(cx, ty, var_fields);
+    rowmatch::convert_by_position(cx, values, &got, &want, "returned row structure does not match the structure of the triggering table")
 }
 
 /// Run one event trigger function with `tg_event` and `tg_tag`; it returns no value.

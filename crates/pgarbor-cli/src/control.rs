@@ -95,6 +95,20 @@ fn error_response(message: &str, exit: u8) -> serde_json::Value {
     serde_json::json!({"ok":false,"error":message,"exit":exit})
 }
 
+/// `error_response` carrying everything the client prints: hint, detail and SQLSTATE.
+#[cfg(unix)]
+fn failure_response(error: &CliError) -> serde_json::Value {
+    let mut response = error_response(&error.message, error.exit.code());
+    if let Some(object) = response.as_object_mut() {
+        for (key, value) in [("hint", &error.hint), ("detail", &error.detail), ("sqlstate", &error.sqlstate)] {
+            if let Some(value) = value {
+                object.insert(key.into(), value.as_str().into());
+            }
+        }
+    }
+    response
+}
+
 #[cfg(unix)]
 fn parse_request(line: &str) -> Option<Request> {
     serde_json::from_str(line).ok()
@@ -128,7 +142,7 @@ fn resolve_listen_branch(db: &Database, req: &Request) -> Result<BoundBranch, Cl
     let branches = db.list_branches(false)?;
     let hint = req.branch_hint.as_deref().or(id).unwrap_or_default();
     let branch = crate::paths::select_branch(&branches, name, id.map(|id| (id, hint)))?;
-    crate::paths::find_active(&branches, &branch)
+    crate::paths::find_active(&branches, &branch).map_err(|e| crate::cmd::branch::hints::explain_branch_error(e, db, false))
 }
 
 /// The running listeners, primary first, each with its branch's current name.
@@ -393,6 +407,9 @@ fn run_branch_op(
             );
         }
     }
+    // Apply changes rows, not branches, and may wait for a client's table locks: do not keep
+    // listeners waiting on it.
+    let entries = (!matches!(forwarded.op, crate::branch_ops::BranchOp::Apply { .. })).then_some(entries);
     let response = crate::branch_ops::serve(&state.db, forwarded);
     drop(entries);
     response
@@ -488,7 +505,7 @@ fn serve_connection(
             let bound = match resolve_listen_branch(&state.db, &req) {
                 Ok(bound) => bound,
                 Err(e) => {
-                    let _ = writeln!(stream, "{}", error_response(&e.message, e.exit.code()));
+                    let _ = writeln!(stream, "{}", failure_response(&e));
                     let _ = stream.flush();
                     return;
                 }
@@ -525,7 +542,7 @@ fn serve_connection(
                             error_response("listener did not bind TCP", 1)
                         }
                     },
-                    Err(e) => error_response(&e.message, crate::exit::classify(&e).code()),
+                    Err(e) => failure_response(&CliError::from(e)),
                 }
             }
         }

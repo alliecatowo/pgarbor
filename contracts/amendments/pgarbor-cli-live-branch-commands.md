@@ -1,7 +1,7 @@
 # pgarbor-cli: branch commands on a served database
 
 While `pgarbor serve` holds the database file, these commands run inside the serving process:
-`branch create | list | rename | set-default | delete | restore | purge` and
+`branch create | list | rename | set-default | delete | restore | purge | apply` and
 `branch snapshot create | list | drop`. Output, errors (message, detail, hint, SQLSTATE) and exit
 status are the same as when the command opens the file itself. Confirmation is asked by the caller.
 

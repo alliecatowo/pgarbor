@@ -654,7 +654,7 @@ fn try_index_nested_loop(
         let marked = mark_outer(k.left.clone())?;
         scan2.quals.push(op_conjunct(k.op.clone(), k.right.clone(), marked));
     }
-    let mut inner = index::choose_scan(st, &scan2, None, false)?;
+    let mut inner = index::choose_lookup(st, &scan2)?;
     if !matches!(inner.kind, NodeKind::IndexScan(_)) {
         return Ok(IndexTry::Skipped(left));
     }
@@ -939,7 +939,8 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::BitmapIndexScan(n) => {
-            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()) {
+            let bounds = n.bounds.iter_mut().flat_map(|b| b.values_mut());
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()).chain(bounds) {
                 map_in_place(value, f)?;
             }
             map_list(&mut n.index_cond, f)?;

@@ -823,7 +823,8 @@ fn column_default(ex: &mut Executor, declared: &TableDesc, fk_td: &TableDesc, at
 }
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
-/// change as a statement of its own, as the owner of the referencing table (`ri_PerformCheck`).
+/// change as a statement of its own on the table that declares the key, as that table's owner
+/// (`ri_PerformCheck`): an update through a partitioned table can move a row to another partition.
 fn change_referencing(
     ex: &mut Executor,
     fk_td: &TableDesc,

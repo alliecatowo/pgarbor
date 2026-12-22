@@ -609,12 +609,38 @@ fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool) -> Result<
         if !ex.txn().lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
             return Err(error::relation_lock_not_available(&item.name));
         }
+        // An index left invalid (failed CREATE INDEX CONCURRENTLY) becomes valid by rebuilding.
+        let mut indexes = item.indexes.clone();
+        let mut revive = Vec::new();
+        indexes.retain(|&index_oid| {
+            let Some(index) = ex.cx.se.env.snapshot().index(index_oid).filter(|i| !i.valid) else { return true };
+            if concurrently && !targets.contains(&index_oid) {
+                let message = format!(
+                    "cannot reindex invalid index \"{}\" concurrently, skipping",
+                    ex.cx.se.env.snapshot().relation(item.table).map_or_else(
+                        || index.name.clone(),
+                        |t| format!(
+                            "{}.{}",
+                            ex.cx.se.env.snapshot().namespace(t.namespace).map(|n| n.name.as_str()).unwrap_or_default(),
+                            index.name
+                        )
+                    )
+                );
+                ex.cx.notice(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message).with_severity(Severity::Warning));
+                return false;
+            }
+            revive.push(index_oid);
+            true
+        });
+        for index_oid in revive {
+            crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.set_index_valid(index_oid, true))?;
+        }
         let td = tabledesc::build_table_desc(ex.se(), item.table)?;
         // PG rebuilds a temporary relation's indexes the ordinary way even under CONCURRENTLY.
         let snap = ex.se().env.snapshot();
         let rel = snap.relation(item.table).ok_or_else(|| error::relation_vanished(item.table))?;
         let concurrently = concurrently && rel.persistence != Persistence::Temp;
-        for &index_oid in &item.indexes {
+        for &index_oid in &indexes {
             let idx = td.index(index_oid).ok_or_else(|| error::relation_vanished(index_oid))?;
             if concurrently && !idx.exclusion.is_empty() {
                 if targets.contains(&index_oid) {

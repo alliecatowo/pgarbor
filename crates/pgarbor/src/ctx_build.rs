@@ -60,7 +60,7 @@ pub struct ExecSideEffects {
 }
 
 /// Wall clock as timestamptz microseconds since 2000-01-01 UTC (`statement_timestamp()` source).
-fn now_pg_us() -> Result<i64> {
+pub(crate) fn now_pg_us() -> Result<i64> {
     let since_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| PgError::internal("system clock is set before 1970-01-01"))?;
@@ -271,7 +271,7 @@ impl Session {
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -284,6 +284,7 @@ impl Session {
                 shared: handle.shared(),
                 prepared: &*prepared,
                 listen: &*listen,
+                signatures: &*signatures,
                 database_name,
                 in_block,
                 read_only,

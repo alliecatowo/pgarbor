@@ -97,3 +97,48 @@ fn branch_commands_run_inside_the_serving_process() {
     let text = String::from_utf8_lossy(&listed.stdout);
     assert!(text.contains("two") && text.contains("main") && !text.contains("gone"), "{text}");
 }
+
+#[test]
+fn apply_runs_inside_the_serving_process() {
+    let c = Cli::new();
+    c.init();
+    let db = path(&c.db).to_owned();
+    json_ok(c.sql("main", "CREATE TABLE t(id int PRIMARY KEY)"));
+    ok(c.run(&["branch", "create", "feature", "--db", &db]));
+    json_ok(c.sql("feature", "INSERT INTO t VALUES (1)"));
+    let _server = Serve::start(&c);
+
+    let dry = ok(c.run(&["branch", "apply", "feature", "--dry-run", "--db", &db]));
+    let text = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(text.contains("would apply") && text.contains(r#"INSERT INTO "public"."t" ("id") VALUES ('1');"#), "{text}");
+    let applied = ok(c.run(&["branch", "apply", "feature", "--db", &db]));
+    assert!(String::from_utf8_lossy(&applied.stdout).starts_with("applied "), "{applied:?}");
+    // The rows are on the parent now, so they count as changed on both sides.
+    code(&c.run(&["branch", "apply", "feature", "--db", &db]), 7);
+}
+
+#[test]
+fn a_served_file_reports_the_same_next_steps() {
+    let c = Cli::new();
+    c.init();
+    let db = path(&c.db).to_owned();
+    let _server = Serve::start(&c);
+    let failed = |args: &[&str]| {
+        let out = c.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let value: serde_json::Value = serde_json::from_str(stderr.trim()).expect("JSON error");
+        (out.status.code(), value["error"].clone())
+    };
+
+    let (exit, error) = failed(&["--json", "branch", "exec", "mian", "--db", &db, "--", "true"]);
+    assert_eq!((exit, &error["hint"]), (Some(5), &serde_json::json!("did you mean \"main\"?")), "{error}");
+    assert_eq!(error["sqlstate"], "42704");
+
+    // The serving process answers `branch diff` itself.
+    let (exit, error) = failed(&["--json", "branch", "diff", "main", "--db", &db]);
+    assert_eq!((exit, &error["sqlstate"]), (Some(1), &serde_json::json!("55000")), "{error}");
+
+    let (exit, error) = failed(&["--json", "branch", "compare", "main", "main", "--db", &db]);
+    assert_eq!(exit, Some(4), "{error}");
+    assert_eq!(error["hint"], "stop the process that has the file open, then run this command again");
+}

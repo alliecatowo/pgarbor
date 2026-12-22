@@ -225,6 +225,9 @@ pub struct Binder<'a> {
     /// references to the outermost level. A bare name in a nested query, or in ORDER BY where an output column
     /// has the same name, is then a column of the outermost level; `Some(true)` once one was found.
     pub bare_outer: Option<bool>,
+    /// Binding a view query that is only stored: VIRTUAL generated columns stay column references, so
+    /// the text names them. Reading the view binds the text again and expands them.
+    pub keep_virtual_columns: bool,
     /// See [`BindOutput::views`].
     pub views: Vec<Oid>,
     /// See [`BindOutput::depends_on_role`].
@@ -286,6 +289,7 @@ impl<'a> Binder<'a> {
             expanding_views: Vec::new(),
             storing_definition: false,
             bare_outer: None,
+            keep_virtual_columns: false,
             views: Vec::new(),
             depends_on_role: std::cell::Cell::new(false),
             inherited: Vec::new(),
