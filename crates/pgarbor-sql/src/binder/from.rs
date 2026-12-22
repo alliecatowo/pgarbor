@@ -187,7 +187,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
-                return bind_derived(b, subquery, true, alias.as_ref());
+                let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
+                let result = bind_derived(b, subquery, true, alias.as_ref());
+                b.scope_mut()?.in_from_subquery = outer;
+                return result;
             }
             let (base, saved) = hide_earlier_items(b)?;
             let hint_base = b.lateral_hint_items.len();
@@ -197,7 +200,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                     (!only || ok).then_some((level, base + offset))
                 }));
             }
+            let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
             let result = bind_derived(b, subquery, false, alias.as_ref());
+            b.scope_mut()?.in_from_subquery = outer;
             b.lateral_hint_items.truncate(hint_base);
             for (item, (only, ok)) in b.scope_mut()?.namespace.iter_mut().skip(base).zip(saved) {
                 item.lateral_only = only;

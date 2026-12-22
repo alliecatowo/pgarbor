@@ -148,6 +148,9 @@ pub struct QueryScope {
     pub aggs_allowed_here: bool,
     /// Lateral-visibility generation counter used by `from`/`join` while processing a FROM list.
     pub from_depth: u32,
+    /// A sub-select in this level's FROM clause is being bound: an aggregate of this level met there
+    /// is misplaced.
+    pub in_from_subquery: bool,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -172,6 +175,7 @@ impl QueryScope {
             has_sublinks: false,
             aggs_allowed_here: false,
             from_depth: 0,
+            in_from_subquery: false,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }

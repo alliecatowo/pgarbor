@@ -264,6 +264,16 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     }
 
     if level > 0 {
+        let owner = b.scopes.len().checked_sub(1 + level as usize).and_then(|i| b.scopes.get(i));
+        if owner.is_some_and(|scope| scope.in_from_subquery) {
+            return Err(at(
+                PgError::new(
+                    SqlState::GROUPING_ERROR,
+                    "aggregate functions are not allowed in FROM clause of their own query level",
+                ),
+                pos,
+            ));
+        }
         return Err(PgError::unimplemented("SQL-13", "aggregate evaluated by an enclosing query level"));
     }
     let owner = b
