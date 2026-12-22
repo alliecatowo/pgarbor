@@ -352,6 +352,26 @@ pub fn can_encode(env: &dyn TypeEnv, oid: Oid) -> bool {
     }
 }
 
+/// Whether the keys of type `oid` sort as its values do, so an index can be searched by key range. Keys of
+/// a type that can be encoded but has no such order (a cube, or an array, composite or range holding one)
+/// only tell equal values apart.
+pub fn keys_sort(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order.has_sort_key();
+    }
+    match env.type_info(base) {
+        Some(info) if info.is_array() => keys_sort(env, info.elem),
+        Some(info) if info.is_composite() => env
+            .composite_fields(base)
+            .is_none_or(|fields| fields.iter().filter(|f| !f.dropped).all(|f| keys_sort(env, f.type_id.oid))),
+        Some(info) if info.is_range() || info.is_multirange() => {
+            crate::range::range_subtype_of(env, base).is_none_or(|subtype| keys_sort(env, subtype))
+        }
+        _ => true,
+    }
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(
     env: &dyn TypeEnv,

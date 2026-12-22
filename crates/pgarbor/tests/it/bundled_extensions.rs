@@ -469,3 +469,26 @@ fn no_extension_update_path_leads_backwards() {
         )],
     );
 }
+
+#[test]
+fn no_btree_index_on_values_holding_a_cube() {
+    check(
+        &[
+            "CREATE EXTENSION cube",
+            "CREATE TYPE one AS (c cube)",
+            "CREATE TYPE cubes AS RANGE (subtype = cube)",
+            "CREATE TABLE held (a cube[], r one, g cubes)",
+            "INSERT INTO held VALUES (array['(1)'::cube], row('(1)'), cubes('(1)', '(1)', '[]'))",
+            "INSERT INTO held VALUES (array['(-1)'::cube], row('(-1)'), cubes('(-1)', '(-1)', '[]'))",
+        ],
+        &[
+            ("SELECT string_agg(a::text, ' ' ORDER BY a) FROM held", "{(-1)} {(1)}"),
+            ("SELECT a::text FROM held WHERE a > array['(0)'::cube]", "{(1)}"),
+        ],
+        &[
+            ("CREATE INDEX ON held (a)", "0A000 btree index on type cube[] is not supported by PGArbor yet"),
+            ("CREATE INDEX ON held (r)", "0A000 btree index on type one is not supported by PGArbor yet"),
+            ("CREATE INDEX ON held (g)", "0A000 btree index on type cubes is not supported by PGArbor yet"),
+        ],
+    );
+}

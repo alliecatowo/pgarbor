@@ -294,6 +294,11 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
             let base = pgarbor_types::registry::base_type(env, ty.oid);
             env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
         }
+        // An ordered index is searched by key range.
+        KeyRule::Ordered if !keycodec::keys_sort(env, ty.oid) => {
+            let what = format!("btree index on type {}", pgarbor_types::names::display_name(env, ty.oid));
+            return Err(PgError::unimplemented("CAT-13", what));
+        }
         KeyRule::Ordered | KeyRule::Scan | KeyRule::GinJsonb | KeyRule::GinJsonbPath => return Ok(rule),
         // The key is the tsvector itself; a text column has no default class here, and an explicit
         // class on any other type is refused.
