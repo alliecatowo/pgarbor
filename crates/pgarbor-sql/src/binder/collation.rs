@@ -28,7 +28,8 @@ enum State {
     /// Collatable, but its own inputs conflicted: it adds nothing to a merge, and is an error to compare.
     Unset,
     Implicit(Oid),
-    Conflict,
+    /// Two implicit collations that differ, kept for the error of whoever needs one.
+    Conflict(Oid, Oid),
     Explicit(Oid),
 }
 
@@ -45,7 +46,7 @@ impl State {
     fn collation(self) -> Oid {
         match self {
             State::None => 0,
-            State::Unset | State::Conflict => oids::INDETERMINATE_COLLATION,
+            State::Unset | State::Conflict(..) => oids::INDETERMINATE_COLLATION,
             State::Implicit(c) | State::Explicit(c) => c,
         }
     }
@@ -113,11 +114,11 @@ impl Assign<'_, '_> {
             (State::Unset, x) | (x, State::Unset) => x,
             (State::Explicit(x), State::Explicit(y)) if x != y => return Err(self.mismatch("explicit", x, y)?),
             (State::Explicit(x), _) | (_, State::Explicit(x)) => State::Explicit(x),
-            (State::Conflict, _) | (_, State::Conflict) => State::Conflict,
+            (c @ State::Conflict(..), _) | (_, c @ State::Conflict(..)) => c,
             (State::Implicit(x), State::Implicit(y)) => match (x, y) {
                 _ if x == y || y == oids::DEFAULT_COLLATION => State::Implicit(x),
                 (oids::DEFAULT_COLLATION, _) => State::Implicit(y),
-                _ => State::Conflict,
+                _ => State::Conflict(x, y),
             },
         })
     }
@@ -498,9 +499,9 @@ impl Assign<'_, '_> {
                 let mut columns = Vec::with_capacity(left.len());
                 for (l, r) in left.into_iter().zip(right) {
                     let common = self.merge(l, r)?;
-                    if common == State::Conflict && !(s.op == SetOpKind::Union && s.all) {
+                    if let (State::Conflict(x, y), false) = (common, s.op == SetOpKind::Union && s.all) {
                         let hint = "You can choose the collation by applying the COLLATE clause to one or both expressions.";
-                        return Err(self.mismatch("implicit", l.collation(), r.collation())?.with_hint(hint));
+                        return Err(self.mismatch("implicit", x, y)?.with_hint(hint));
                     }
                     columns.push(State::implicit(common.collation()));
                 }

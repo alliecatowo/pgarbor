@@ -326,3 +326,19 @@ fn returning_lists_of_cte_statements_keep_their_collations() {
         assert_eq!(lines(&mut s, &sql), ["true"], "{sql}");
     }
 }
+
+#[test]
+fn set_operations_name_the_collations_that_conflicted_inside_an_arm() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, r#"CREATE TABLE ab(a text COLLATE "C", b text COLLATE "POSIX")"#);
+    for sql in [
+        "SELECT coalesce(a, b) FROM ab UNION SELECT ''::text",
+        "SELECT ''::text UNION SELECT coalesce(a, b) FROM ab",
+        "SELECT coalesce(a, b) FROM ab INTERSECT ALL SELECT ''::text",
+    ] {
+        let e = s.simple_query(sql).unwrap_err();
+        let message = r#"collation mismatch between implicit collations "C" and "POSIX""#;
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P21", message), "{sql}");
+    }
+}
