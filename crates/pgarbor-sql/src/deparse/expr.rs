@@ -898,11 +898,12 @@ mod tests {
                 )
             };
             assert_eq!(deparse_expr(ctx, &extract(true))?, "EXTRACT(year FROM logdate)");
-            assert_eq!(deparse_expr(ctx, &extract(false))?, "extract('year'::text, logdate)");
+            assert_eq!(deparse_expr(ctx, &extract(false))?, "\"extract\"('year'::text, logdate)");
             Ok(())
         })
     }
 
+    #[test]
     fn functions_and_aggregates() -> Result<()> {
         with_ctx(&["b"], |ctx| {
             let lower = BoundExpr::new(
