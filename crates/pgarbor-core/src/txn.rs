@@ -195,6 +195,8 @@ pub struct Txn {
     pub(crate) kind: TxnKind,
     pub(crate) isolation: IsolationLevel,
     pub(crate) read_only: bool,
+    /// What the transaction started with, before any `SET TRANSACTION`.
+    pub(crate) initial: TxnOptions,
     /// Set while a statement writes a temporary relation, which a read-only transaction allows.
     pub(crate) temp_writes: bool,
     pub(crate) deferrable: bool,
@@ -270,6 +272,7 @@ impl Txn {
             generation: head.record.generation,
             kind: opts.kind,
             isolation: opts.isolation,
+            initial: opts.clone(),
             read_only,
             temp_writes: false,
             deferrable: opts.deferrable,
@@ -317,6 +320,7 @@ impl Txn {
         let opts = after_end(commit && ended.is_ok());
         ended?;
         if let Some(opts) = opts? {
+            self.initial = opts.clone();
             self.isolation = opts.isolation;
             self.read_only = opts.read_only || self.engine.is_read_only();
             self.deferrable = opts.deferrable;
@@ -396,6 +400,10 @@ impl Txn {
     }
     pub fn isolation(&self) -> IsolationLevel {
         self.isolation
+    }
+    /// The characteristics the transaction started with, before any `SET TRANSACTION`.
+    pub fn initial_options(&self) -> TxnOptions {
+        self.initial.clone()
     }
     pub fn is_read_only(&self) -> bool {
         self.read_only

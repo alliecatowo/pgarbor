@@ -41,6 +41,8 @@ pub struct Savepoint {
     pub subxact: SubXactId,
     /// Tables this transaction gave a new storage before the savepoint ([`crate::versions`]).
     pub(crate) storages: Storages,
+    /// The enclosing level's read-only setting, which holds again once this one ends (PG `prevXactReadOnly`).
+    pub(crate) read_only: bool,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
@@ -90,7 +92,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -115,6 +117,7 @@ impl Txn {
                 h.subxact = parent;
             }
         }
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -141,6 +144,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.read_only = self.savepoints[idx].read_only;
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
         self.savepoints.truncate(idx + 1);
         self.last_subxact += 1;
@@ -149,6 +153,11 @@ impl Txn {
             self.state = TxnState::InProgress;
         }
         Ok(())
+    }
+
+    /// The read-only setting of the transaction itself, whatever its open savepoints changed.
+    pub fn is_read_only_outside_savepoints(&self) -> bool {
+        self.savepoints.first().map_or(self.read_only, |s| s.read_only)
     }
 
     /// Number of active savepoints.
@@ -163,7 +172,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages() };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -180,6 +189,7 @@ impl Txn {
                 h.subxact = parent;
             }
         }
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -200,6 +210,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;

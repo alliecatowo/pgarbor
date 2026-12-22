@@ -199,6 +199,16 @@ impl EngineServices for SessionServices<'_> {
             listen.at_abort();
         }
     }
+    fn subtransaction_started(&self) {
+        self.listen.borrow_mut().begin_level(None);
+    }
+    fn subtransaction_ended(&self, rolled_back: bool) {
+        let mut listen = self.listen.borrow_mut();
+        if rolled_back {
+            listen.rollback_level(None);
+        }
+        listen.release_level(None);
+    }
     fn compiled_signature(&self, version: u64, current: String) -> String {
         self.signatures.borrow_mut().entry(version).or_insert(current).clone()
     }

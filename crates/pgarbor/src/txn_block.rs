@@ -330,12 +330,18 @@ impl Session {
         unwound
     }
 
-    /// Characteristics of a block chained from a failed one: the abort already reverted the
-    /// transaction-scoped `transaction_isolation` / `transaction_read_only` settings, so xact.c
-    /// `RestoreTransactionCharacteristics` restores the session defaults.
-    fn chain_defaults(&self) -> Result<TxnOptions> {
-        let defaults = guc_derive::txn_defaults(&self.guc)?;
-        Ok(TxnOptions { kind: TxnKind::Explicit, ..defaults })
+    /// Characteristics of the block `AND CHAIN` starts after the current one, which is rolled back when
+    /// `aborts`. PG saves them once the block's subtransactions are gone: an aborted one takes its
+    /// read-only setting along. A statement that failed outside any savepoint has aborted the
+    /// transaction itself, and with it the modes of its BEGIN and SET TRANSACTION: what it started with
+    /// is left, the session defaults or the modes of the block it was chained to.
+    fn chain_characteristics(&self, aborts: bool) -> Result<TxnOptions> {
+        let txn = self.txn.as_ref().ok_or_else(no_txn_err)?;
+        if self.block == BlockState::Failed && txn.savepoint_depth() == 0 {
+            return Ok(TxnOptions { kind: TxnKind::Explicit, ..txn.initial_options() });
+        }
+        let read_only = if aborts { txn.is_read_only_outside_savepoints() } else { txn.is_read_only() };
+        Ok(TxnOptions { read_only, ..characteristics(txn) })
     }
 
     /// Start a new explicit block with the given characteristics (`AND CHAIN`).
@@ -414,11 +420,10 @@ impl Session {
     fn commit_statement(&mut self, chain: bool) -> Result<StatementResult> {
         match self.block {
             BlockState::InBlock | BlockState::Failed => {
-                let failed = self.block == BlockState::Failed;
-                let chars = characteristics(self.txn.as_ref().ok_or_else(no_txn_err)?);
+                let kept = self.chain_characteristics(self.block == BlockState::Failed)?;
                 let outcome = self.end_transaction(true)?;
                 if chain {
-                    self.start_chained(if failed { self.chain_defaults()? } else { chars })?;
+                    self.start_chained(kept)?;
                 }
                 Ok(command(tag_for(outcome)))
             }
@@ -440,11 +445,10 @@ impl Session {
     fn rollback_statement(&mut self, chain: bool) -> Result<StatementResult> {
         match self.block {
             BlockState::InBlock | BlockState::Failed => {
-                let failed = self.block == BlockState::Failed;
-                let chars = characteristics(self.txn.as_ref().ok_or_else(no_txn_err)?);
+                let kept = self.chain_characteristics(true)?;
                 self.end_transaction(false)?;
                 if chain {
-                    self.start_chained(if failed { self.chain_defaults()? } else { chars })?;
+                    self.start_chained(kept)?;
                 }
                 Ok(command("ROLLBACK"))
             }
@@ -470,6 +474,7 @@ impl Session {
         self.deferred.savepoint(name);
         self.portals.cursor_savepoints.push(name.to_owned());
         large_object::savepoint(self.pid(), name);
+        self.listen.borrow_mut().begin_level(Some(name));
         Ok(command("SAVEPOINT"))
     }
 
@@ -480,6 +485,7 @@ impl Session {
         self.portals.unwind_cursors(name, false);
         self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
+        self.listen.borrow_mut().release_level(Some(name));
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
     }
@@ -492,6 +498,7 @@ impl Session {
         self.portals.unwind_cursors(name, true);
         self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
+        self.listen.borrow_mut().rollback_level(Some(name));
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
@@ -579,13 +586,9 @@ impl Session {
             BlockState::InBlock => {
                 self.current_txn_mut()?.mark_failed();
                 self.block = BlockState::Failed;
-                self.listen.borrow_mut().at_abort();
                 Ok(())
             }
-            BlockState::Failed => {
-                self.listen.borrow_mut().at_abort();
-                Ok(())
-            }
+            BlockState::Failed => Ok(()),
         }
     }
 

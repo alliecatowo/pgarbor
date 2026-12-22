@@ -94,10 +94,12 @@ impl Interp {
         let level = cx.stmt.deferred.begin_level();
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
+        cx.se.services.subtransaction_started();
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
+        cx.se.services.subtransaction_ended(body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;

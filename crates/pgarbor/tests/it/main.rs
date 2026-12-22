@@ -134,6 +134,7 @@ mod sql_review_165;
 mod sql_review_166;
 mod sql_review_178_binder;
 mod sql_xml_mapping;
+mod subtransaction_state;
 mod bundled_extensions;
 mod sql_aclitem_roles;
 mod sql_privilege_checks;
