@@ -426,18 +426,38 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
 fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
     match opts {
         CreateTableOptions::None => Ok(Vec::new()),
-        CreateTableOptions::With(list) => list.iter().map(storage_option).collect(),
+        CreateTableOptions::With(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for opt in list {
+                out.extend(storage_option(opt)?);
+            }
+            Ok(out)
+        }
         _ => Err(diag::unsupported_construct("table options other than WITH (...)", None)),
     }
 }
 
 /// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
 /// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
-fn storage_option(opt: &SqlOption) -> Result<String> {
+fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
     let SqlOption::KeyValue { key, value } = opt else {
         return Err(syntax_near(&opt.to_string(), None));
     };
     let name = fold_ident(key);
+    if name == "oids" {
+        // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
+        // rejected. The value is a Boolean (defGetBoolean: 42601 `oids requires a Boolean value`).
+        let text = value.to_string();
+        let on = match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "on" | "yes" | "y" | "1" => true,
+            "false" | "f" | "off" | "no" | "n" | "0" => false,
+            _ => return Err(diag::syntax("\"oids\" requires a Boolean value", None)),
+        };
+        if on {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
+        }
+        return Ok(None);
+    }
     if name != "fillfactor" {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\"")));
     }
@@ -458,7 +478,7 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
         )
         .with_detail("Valid values are between \"10\" and \"100\"."));
     }
-    Ok(format!("fillfactor={n}"))
+    Ok(Some(format!("fillfactor={n}")))
 }
 
 // ---------------------------------------------------------------------------------------------

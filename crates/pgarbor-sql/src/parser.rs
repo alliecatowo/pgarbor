@@ -278,6 +278,7 @@ fn stage_statement(
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(toks);
         let toks = copy_on_option_values(toks);
+        let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
@@ -673,6 +674,61 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
 /// `COPY ... (HEADER on, FREEZE on)`: gram.y `copy_generic_opt_arg` takes `opt_boolean_or_string`,
 /// which includes the reserved word `ON`; sqlparser 0.63 does not, so a bare `ON` option value is
 /// replaced by the equivalent `true` (copy.c `defGetBoolean` treats both alike).
+/// gram.y `OptWith` (`WITH OIDS` / `WITHOUT OIDS`, CREATE TABLE only): the legacy spellings of the storage
+/// options `WITH (oids = true)` / `WITH (oids = false)`. sqlparser has neither, so the clause is rewritten
+/// to the option form; the binder rejects `oids = true` (0A000) and accepts `oids = false`.
+fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("CREATE") {
+        return toks;
+    }
+    // (sig index of WITH/WITHOUT, value of oids)
+    let mut found: Vec<(usize, bool)> = Vec::new();
+    let mut depth = 0usize;
+    for k in 0..sig.len() {
+        match &toks[sig[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(k + 1).as_deref() == Some("OIDS") => match word(k).as_deref() {
+                Some("WITH") => found.push((k, true)),
+                Some("WITHOUT") => found.push((k, false)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 4 * found.len());
+    let mut next = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        if let Some(&(k, value)) = found.get(next).filter(|(k, _)| sig[*k] == i) {
+            let span = toks[i].span;
+            let word_tok = |s: &str, keyword: Keyword| TokenWithSpan::new(Token::Word(Word { value: s.to_string(), quote_style: None, keyword }), span);
+            out.push(word_tok("WITH", Keyword::WITH));
+            out.push(TokenWithSpan::new(Token::LParen, span));
+            out.push(word_tok("oids", Keyword::NoKeyword));
+            out.push(TokenWithSpan::new(Token::Eq, span));
+            out.push(if value { word_tok("true", Keyword::TRUE) } else { word_tok("false", Keyword::FALSE) });
+            out.push(TokenWithSpan::new(Token::RParen, span));
+            // Skip the OIDS word that follows (the next significant token).
+            let oids_at = sig[k + 1];
+            i += 1;
+            while i <= oids_at {
+                i += 1;
+            }
+            next += 1;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn copy_on_option_values(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     if sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref() != Some("COPY") {
