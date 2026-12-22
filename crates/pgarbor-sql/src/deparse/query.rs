@@ -144,7 +144,7 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp,
+use crate::ir::{GroupingNode, XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -1610,7 +1610,7 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
-    /// `GROUP BY` clause (grouping sets are printed as `GROUPING SETS`).
+    /// `GROUP BY` clause (grouping sets are printed as written).
     fn group_clause(&mut self, sel: &BoundSelect, scope: &ScopeNamer<'_>) -> Result<()> {
         let gb = &sel.group_by;
         if gb.exprs.is_empty() && gb.sets.is_none() {
@@ -1624,6 +1624,15 @@ impl<'e> Printer<'e> {
                         self.buf.push_str(", ");
                     }
                     let t = self.target_ref_text(sel, scope, *idx)?;
+                    self.buf.push_str(&t);
+                }
+            }
+            Some(_) if !gb.written.is_empty() => {
+                for (i, node) in gb.written.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    let t = self.grouping_node(sel, scope, node, true)?;
                     self.buf.push_str(&t);
                 }
             }
@@ -1654,6 +1663,35 @@ impl<'e> Printer<'e> {
             }
         }
         Ok(())
+    }
+
+    /// PG `get_rule_groupingset`.
+    fn grouping_node(&self, sel: &BoundSelect, scope: &ScopeNamer<'_>, node: &GroupingNode, omit_parens: bool) -> Result<String> {
+        let list = |members: &[usize], omit_parens: bool| -> Result<String> {
+            let mut parts = Vec::with_capacity(members.len());
+            for &idx in members {
+                let key = *sel.group_by.exprs.get(idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
+                parts.push(self.target_ref_text(sel, scope, key)?);
+            }
+            let text = parts.join(", ");
+            Ok(if omit_parens && parts.len() == 1 { text } else { format!("({text})") })
+        };
+        let units = |units: &[Vec<usize>]| -> Result<String> {
+            Ok(units.iter().map(|u| list(u, true)).collect::<Result<Vec<_>>>()?.join(", "))
+        };
+        Ok(match node {
+            GroupingNode::Simple(members) => list(members, omit_parens)?,
+            GroupingNode::Rollup(u) => format!("ROLLUP({})", units(u)?),
+            GroupingNode::Cube(u) => format!("CUBE({})", units(u)?),
+            GroupingNode::Sets(nodes) => {
+                let mut parts = Vec::with_capacity(nodes.len());
+                for n in nodes {
+                    pgarbor_common::stack::check()?;
+                    parts.push(self.grouping_node(sel, scope, n, false)?);
+                }
+                format!("GROUPING SETS ({})", parts.join(", "))
+            }
+        })
     }
 
     /// `WINDOW name AS (...)` clause for the named window definitions.

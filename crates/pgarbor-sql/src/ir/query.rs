@@ -309,6 +309,19 @@ pub struct GroupBy {
     /// CUBE expanded to explicit sets; each set lists indexes into `exprs`. `GROUP BY ()` is
     /// `Some(vec![vec![]])`.
     pub sets: Option<Vec<Vec<usize>>>,
+    /// With `sets`: the items as written, which the deparser prints. Empty otherwise.
+    pub written: Vec<GroupingNode>,
+}
+
+/// One item of a GROUP BY that has grouping sets. Members index into `GroupBy::exprs`.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupingNode {
+    /// One expression or a parenthesized list; `()` when empty.
+    Simple(Vec<usize>),
+    Rollup(Vec<Vec<usize>>),
+    Cube(Vec<Vec<usize>>),
+    Sets(Vec<GroupingNode>),
 }
 
 /// SELECT DISTINCT forms.
