@@ -85,6 +85,8 @@ pub struct AccessNeeded {
     /// Set on the sub-select that stands for a table under row-level security: the `SELECT` needs
     /// recorded here are those of the wrapped table (its own list only names what it outputs).
     pub rls_wrapper: bool,
+    /// The rows of this entry are locked (`FOR UPDATE`/`SHARE`), which needs `UPDATE` on its relation or view.
+    pub lock: bool,
 }
 
 /// A column visible through a range entry (after any column-alias list).

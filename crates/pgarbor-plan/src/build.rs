@@ -47,10 +47,11 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
+use pgarbor_catalog::model::acl_mode;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
-    SetOpBody,
+    SetOpBody, RulePrivilege,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -226,6 +227,7 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, with_rowid: bool) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
+    require_lock(st, entry);
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;
@@ -607,6 +609,18 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Record `UPDATE` on the relation or view of `entry` if its rows are locked (PG `ACL_SELECT_FOR_UPDATE`).
+fn require_lock(st: &mut PlannerState, entry: &RangeEntry) {
+    let table = match &entry.kind {
+        RangeKind::Relation { oid, .. } => Some(*oid),
+        _ => entry.access.view,
+    };
+    if let Some(table) = table.filter(|_| entry.access.lock) {
+        let (mode, check_as) = (acl_mode::UPDATE, entry.access.check_as);
+        st.lock_access.push(RulePrivilege { table, mode, columns: Vec::new(), check_as });
+    }
+}
 
 /// Range-table indexes that must carry a row-id slot: the scans named by the locking clauses
 /// (`of` empty = every base table of the block).

@@ -206,6 +206,7 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
         param_types,
         statement: Box::new(bound_inner),
         text: stmt_text.to_string(),
+        depends_on_role: b.depends_on_role.get(),
     })))
 }
 

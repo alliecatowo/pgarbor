@@ -163,6 +163,8 @@ pub struct Plan {
     pub param_types: Vec<TypeId>,
     /// `SELECT` checks on the views the statement reads, made before the plan runs.
     pub view_access: Vec<ViewAccess>,
+    /// `UPDATE` on the relations and views whose rows are locked, checked before the plan runs.
+    pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
     /// Catalog snapshot version the plan was made against.

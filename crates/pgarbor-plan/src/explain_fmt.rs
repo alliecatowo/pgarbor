@@ -999,6 +999,7 @@ mod tests {
             output: Vec::new(),
             param_types: Vec::new(),
             view_access: Vec::new(),
+            lock_access: Vec::new(),
             deps: PlanDeps::default(),
             catalog_version: CatalogVersion::default(),
         }
