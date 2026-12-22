@@ -2,6 +2,7 @@
 needed); ``@pytest.mark.oracle`` tests need the PG18 oracle container and psycopg."""
 
 import os
+import socket
 import time
 
 import pytest
@@ -122,6 +123,50 @@ def test_unconnected_session():
     with pytest.raises(HarnessSessionError):
         s.start("bogus", {})
     s.cancel()
+
+
+def test_socket_above_fd_setsize(monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    resource = pytest.importorskip("resource")
+    pq = pytest.importorskip("psycopg").pq
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 2048:
+        if hard != resource.RLIM_INFINITY and hard < 2048:
+            pytest.skip("descriptor limit too low")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    ours, peer = socket.socketpair()
+    high = fcntl.fcntl(ours.fileno(), fcntl.F_DUPFD, 1100)
+
+    class Conn:
+        status = pq.ConnStatus.STARTED
+        socket = high
+        consumed = False
+
+        @classmethod
+        def connect_start(cls, info):
+            return cls()
+
+        def connect_poll(self):
+            return pq.PollingStatus.OK
+
+        def consume_input(self):
+            self.consumed = True
+
+        def finish(self):
+            pass
+
+    monkeypatch.setattr(pq, "PGconn", Conn)
+    try:
+        s = Session(Endpoint("127.0.0.1", 1, "x"), "a")
+        s.connect()
+        peer.send(b"x")
+        assert s._wait(time.monotonic() + 5.0, write=True)
+        assert s._conn.consumed
+    finally:
+        os.close(high)
+        ours.close()
+        peer.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 # -- live ------------------------------------------------------------------------------------
