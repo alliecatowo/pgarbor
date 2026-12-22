@@ -108,6 +108,7 @@ mod sql_user_casts;
 mod column_size_compressed;
 mod long_value_file_format;
 mod rule_action_rows;
+mod rule_select_rows;
 mod ruledef_pretty;
 mod ctas_execute_variable;
 mod deallocate_in_function;

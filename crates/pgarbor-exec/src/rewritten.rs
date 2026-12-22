@@ -2,10 +2,19 @@
 //! the ones before it, so it sees what they changed (PG `ProcessQuery` over the rewritten list with a
 //! command counter increment between queries).
 use pgarbor_common::Result;
-use pgarbor_sql::ir::BoundRewritten;
+use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_sql::ir::{BoundRewritten, BoundStatement};
+use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
 use crate::result::ExecResult;
+
+/// The rows of a SELECT that a rule added.
+#[derive(Clone, Debug)]
+pub struct RuleRows {
+    pub desc: Vec<ColumnDesc>,
+    pub rows: Vec<Vec<Datum>>,
+}
 
 /// Check what the statement as written needs on the relations its rules replaced.
 pub fn check_privileges(cx: &ExecContext, rewritten: &BoundRewritten) -> Result<()> {
@@ -14,6 +23,9 @@ pub fn check_privileges(cx: &ExecContext, rewritten: &BoundRewritten) -> Result<
 
 pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecResult> {
     check_privileges(cx, rewritten)?;
+    // Statements that run inside this one keep their rows to themselves.
+    let mut shown = cx.stmt.rule_rows.take();
+    let returning = rewritten.tag_query.and_then(|i| rewritten.queries.get(i)).is_some_and(|q| q.result_columns().is_some());
     let mut tagged = None;
     let types = cx.se.param_types.clone();
     let values = cx.se.params.clone();
@@ -22,8 +34,12 @@ pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecR
         let result = crate::spi::execute_bound(cx, stmt, plan.as_ref(), &types, &values)?;
         if rewritten.tag_query == Some(i) {
             tagged = Some(result);
+        } else if let Some(shown) = shown.as_mut().filter(|_| !returning && matches!(stmt, BoundStatement::Query(_))) {
+            // PG sends them unless the statement returns rows itself (`PORTAL_ONE_RETURNING`).
+            shown.push(RuleRows { desc: result.columns, rows: result.rows });
         }
     }
+    cx.stmt.rule_rows = shown;
     Ok(match tagged {
         Some(r) if r.returns_rows => {
             // A rule's RETURNING answers for the original relation's columns, not for the columns of

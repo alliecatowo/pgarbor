@@ -108,7 +108,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     if ctx.json {
                         report.statements.push(ExecStatementJson {
                             index: report.statements.len() + 1,
-                            sql: item.text.clone(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
                             error: Some(ErrorJson::from(&error)),
                         });
                     } else {
@@ -127,7 +127,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
             if let Some(error) = output.error {
                 failed = true;
                 if ctx.json {
-                    report.statements.push(ExecStatementJson { index: report.statements.len() + 1, sql: "COMMIT".into(), tag: None, columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(&error)) });
+                    report.statements.push(ExecStatementJson { index: report.statements.len() + 1, sql: "COMMIT".into(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(&error)) });
                 } else { crate::render::print_error(ctx, "COMMIT", &error)?; }
             } else if !ctx.json {
                 for output in &output.statements { crate::render::print_result(ctx, session, output, args.format)?; }

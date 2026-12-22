@@ -501,6 +501,9 @@ pub struct StmtState {
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
+    /// Set for a statement whose client takes the rows of the SELECTs that rules add to it (a simple
+    /// Query message): `crate::rewritten` puts them here.
+    pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE

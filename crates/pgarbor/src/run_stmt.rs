@@ -254,7 +254,7 @@ impl Session {
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
         let param_status = self.guc.take_reported_changes();
-        Ok(StatementOutput { result, notices, param_status, result_formats: Vec::new() })
+        Ok(StatementOutput { earlier: Vec::new(), result, notices, param_status, result_formats: Vec::new() })
     }
 
     /// One bind/plan/execute attempt (steps 2-6). Notices are appended to `notices` as they arise.
@@ -440,8 +440,11 @@ impl Session {
             self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         }
         let (mut positions, mut unfetched) = (Vec::new(), None);
+        let takes_rows = self.rule_results.is_some() && matches!(statement, BoundStatement::Rewritten(_));
+        let mut rule_rows = takes_rows.then(Vec::new);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
+            cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
             let result = match channel.as_deref_mut() {
@@ -450,6 +453,7 @@ impl Session {
             };
             positions = std::mem::take(&mut cx.stmt.positions);
             unfetched = cx.stmt.unfetched.take();
+            rule_rows = cx.stmt.rule_rows.take();
             result
         });
         if for_cursor {
@@ -461,6 +465,7 @@ impl Session {
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
+        self.set_rule_results(&env, rule_rows)?;
 
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
@@ -470,6 +475,21 @@ impl Session {
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
+    }
+
+    /// Keep the rows of the SELECTs that rules added to the statement that just ran.
+    pub(crate) fn set_rule_results(
+        &mut self,
+        env: &pgarbor_catalog::CatalogEnv,
+        rows: Option<Vec<pgarbor_exec::rewritten::RuleRows>>,
+    ) -> Result<()> {
+        let Some(rows) = rows else { return Ok(()) };
+        let results = rows
+            .into_iter()
+            .map(|r| Ok(StatementResult::Rows { columns: self.column_infos(env, &r.desc)?, rows: r.rows, tag: String::new() }))
+            .collect::<Result<_>>()?;
+        self.rule_results = Some(results);
+        Ok(())
     }
 
     /// VACUUM / ANALYZE that is not part of a transaction block: with several relations, the

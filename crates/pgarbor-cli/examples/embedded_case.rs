@@ -95,7 +95,7 @@ fn observation(client: &mut Client, index: usize, name: &str, kind: &str, sql: &
     });
     if let Some(error)=bridge_error {return Err(error);}
     // Command completion can still fail at commit after the encoder ran.
-    results.truncate(out.statements.len());
+    results.truncate(out.statements.iter().map(|s| s.earlier.len()+1).sum());
     let mut notices=Vec::new();
     for statement in &out.statements {for n in &statement.notices {notices.push(error(n));}}
     for n in &out.error_notices {notices.push(error(n));}

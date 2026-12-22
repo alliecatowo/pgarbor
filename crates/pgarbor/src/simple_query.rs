@@ -100,6 +100,20 @@ fn param_type_oid(value: &Datum) -> Result<Oid> {
     })
 }
 
+fn each_result(output: &StatementOutput, check: impl FnMut(&StatementResult) -> Result<()>) -> Result<()> {
+    output.earlier.iter().chain([&output.result]).try_for_each(check)
+}
+
+/// Put the rows of the SELECTs that rules added before the end of the statement: the last of them
+/// carries its command tag, as only one CommandComplete follows (PG `PortalRunMulti`).
+fn with_rule_results(mut output: StatementOutput, mut added: Vec<StatementResult>) -> StatementOutput {
+    if let (StatementResult::Command { tag }, Some(StatementResult::Rows { columns, rows, .. })) = (&output.result, added.pop()) {
+        output.result = StatementResult::Rows { columns, rows, tag: tag.clone() };
+        output.earlier = added;
+    }
+    output
+}
+
 impl Session {
     /// Simple Query message (module docs).
     pub fn simple_query_raw(&mut self, sql: &str) -> SimpleQueryOutput {
@@ -107,12 +121,13 @@ impl Session {
     }
 
     /// Run a result-output check before advancing to the next statement or committing this one.
-    /// Output errors become the statement ErrorResponse, matching wire query behavior.
+    /// Output errors become the statement ErrorResponse, matching wire query behavior. The check runs for
+    /// each result set (`StatementOutput::earlier`, then `result`).
     pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
     where F: FnMut(&Session, &StatementResult) -> Result<()> {
         stack::deep(|| {
             let mut statements = Vec::new();
-            let mut out = self.run_simple_string(sql, &mut |session, output| check_output(session, &output.result), &mut |_, output| {
+            let mut out = self.run_simple_string(sql, &mut |session, output| each_result(output, |r| check_output(session, r)), &mut |_, output| {
                 statements.push(output);
                 Ok(())
             });
@@ -144,7 +159,7 @@ impl Session {
     pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
     where C: FnMut(&Session, &StatementResult) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
         stack::deep(|| {
-            self.run_simple_string(sql, &mut |session, output| check(session, &output.result), &mut emit)
+            self.run_simple_string(sql, &mut |session, output| each_result(output, |r| check(session, r)), &mut emit)
         })
     }
 
@@ -181,6 +196,7 @@ impl Session {
             // Step 3: no statements -> one EmptyQueryResponse.
             Ok(statements) if statements.is_empty() => {
                 let output = StatementOutput {
+                    earlier: Vec::new(),
                     result: StatementResult::Empty,
                     notices: self.take_notices(),
                     param_status: self.guc.take_reported_changes(),
@@ -251,7 +267,12 @@ impl Session {
         }
         // 4d.
         let result = match raw {
-            SimpleStatement::Ordinary(stmt) => self.run_statement_started(stmt, &ParamValues::default(), started),
+            SimpleStatement::Ordinary(stmt) => {
+                self.rule_results = Some(Vec::new());
+                let result = self.run_statement_started(stmt, &ParamValues::default(), started);
+                let added = self.rule_results.take().unwrap_or_default();
+                result.map(|output| with_rule_results(output, added))
+            }
             _ => self.run_cursor(raw),
         };
         let mut output = match result {
