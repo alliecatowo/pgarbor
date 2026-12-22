@@ -67,6 +67,19 @@ pub enum Node {
 }
 
 impl Node {
+    /// The operands of a binary operator. Unparenthesized operators build a left-deep tree as long
+    /// as the input, so walkers follow the left operands with a loop instead of recursing.
+    pub(super) fn operands(&self) -> Option<(&Node, &Node)> {
+        match self {
+            Node::And(a, b)
+            | Node::Or(a, b)
+            | Node::Compare(_, a, b)
+            | Node::StartsWith(a, b)
+            | Node::Arith(_, a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
     pub fn is_predicate(&self) -> bool {
         matches!(
             self,

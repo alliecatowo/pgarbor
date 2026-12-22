@@ -27,17 +27,47 @@ fn priority(n: &Node) -> u8 {
     }
 }
 
-fn binary(out: &mut String, me: &Node, left: &Node, op: &str, right: &Node, brackets: bool) -> Result<()> {
-    if brackets {
-        out.push('(');
+fn operator(n: &Node) -> &'static str {
+    match n {
+        Node::And(..) => "&&",
+        Node::Or(..) => "||",
+        Node::StartsWith(..) => "starts with",
+        Node::Compare(Cmp::Eq, ..) => "==",
+        Node::Compare(Cmp::Ne, ..) => "!=",
+        Node::Compare(Cmp::Lt, ..) => "<",
+        Node::Compare(Cmp::Le, ..) => "<=",
+        Node::Compare(Cmp::Gt, ..) => ">",
+        Node::Compare(Cmp::Ge, ..) => ">=",
+        Node::Arith(Arith::Add, ..) => "+",
+        Node::Arith(Arith::Sub, ..) => "-",
+        Node::Arith(Arith::Mul, ..) => "*",
+        Node::Arith(Arith::Div, ..) => "/",
+        Node::Arith(Arith::Mod, ..) => "%",
+        _ => "",
     }
-    node(out, left, priority(left) <= priority(me))?;
-    out.push(' ');
-    out.push_str(op);
-    out.push(' ');
-    node(out, right, priority(right) <= priority(me))?;
-    if brackets {
-        out.push(')');
+}
+
+/// A binary operator and the chain of binary operators on its left, without recursing down it.
+fn binary(out: &mut String, top: &Node, brackets: bool) -> Result<()> {
+    let mut spine = Vec::new();
+    let (mut left, mut brackets) = (top, brackets);
+    while let Some((a, b)) = left.operands() {
+        if brackets {
+            out.push('(');
+        }
+        spine.push((left, b, brackets));
+        brackets = priority(a) <= priority(left);
+        left = a;
+    }
+    node(out, left, brackets)?;
+    for (me, right, brackets) in spine.into_iter().rev() {
+        out.push(' ');
+        out.push_str(operator(me));
+        out.push(' ');
+        node(out, right, priority(right) <= priority(me))?;
+        if brackets {
+            out.push(')');
+        }
     }
     Ok(())
 }
@@ -55,29 +85,8 @@ fn node(out: &mut String, n: &Node, brackets: bool) -> Result<()> {
         Node::Root => out.push('$'),
         Node::Current => out.push('@'),
         Node::Last => out.push_str("last"),
-        Node::And(a, b) => binary(out, n, a, "&&", b, brackets)?,
-        Node::Or(a, b) => binary(out, n, a, "||", b, brackets)?,
-        Node::StartsWith(a, b) => binary(out, n, a, "starts with", b, brackets)?,
-        Node::Compare(op, a, b) => {
-            let op = match op {
-                Cmp::Eq => "==",
-                Cmp::Ne => "!=",
-                Cmp::Lt => "<",
-                Cmp::Le => "<=",
-                Cmp::Gt => ">",
-                Cmp::Ge => ">=",
-            };
-            binary(out, n, a, op, b, brackets)?;
-        }
-        Node::Arith(op, a, b) => {
-            let op = match op {
-                Arith::Add => "+",
-                Arith::Sub => "-",
-                Arith::Mul => "*",
-                Arith::Div => "/",
-                Arith::Mod => "%",
-            };
-            binary(out, n, a, op, b, brackets)?;
+        Node::And(..) | Node::Or(..) | Node::StartsWith(..) | Node::Compare(..) | Node::Arith(..) => {
+            binary(out, n, brackets)?;
         }
         Node::Not(a) => {
             out.push_str("!(");
