@@ -48,25 +48,6 @@ struct StepFailure {
 }
 
 /// Wall-clock time in unix milliseconds for `pg_stat_activity` (0 if the clock is before 1970).
-/// True when a simple Query string has several statements and one of them is `COPY`. A wire server
-/// cannot order COPY data against the results of earlier statements yet (amendment
-/// `pgarbor-wire-01`), so it refuses such strings before anything runs. A string that does not parse
-/// reports `false`; `simple_query_raw` then reports the syntax error as usual.
-pub fn copy_in_multi_statement(sql: &str) -> bool {
-    let Ok(statements) = parse_simple(sql) else {
-        return false;
-    };
-    statements.len() > 1
-        && statements.iter().any(|statement| match statement {
-            SimpleStatement::Ordinary(raw) => raw
-                .text
-                .split(|c: char| c.is_whitespace() || c == '(')
-                .next()
-                .is_some_and(|word| word.eq_ignore_ascii_case("copy")),
-            _ => false,
-        })
-}
-
 fn now_unix_ms() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
@@ -126,6 +107,30 @@ impl Session {
     /// Output errors become the statement ErrorResponse, matching wire query behavior.
     pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
     where F: FnMut(&Session, &StatementResult) -> Result<()> {
+        let mut statements = Vec::new();
+        let mut out = self.run_simple_string(sql, &mut check_output, &mut |_, output| {
+            statements.push(output);
+            Ok(())
+        });
+        out.statements = statements;
+        out
+    }
+
+    /// Like [`Session::simple_query_raw`], but hand each statement's output to `emit` as soon as that
+    /// statement has finished and before the next one runs, so output can be ordered against data
+    /// that moves during execution (COPY). An `emit` error is that statement's error. The returned
+    /// `statements` is empty.
+    pub fn simple_query_streaming<F>(&mut self, sql: &str, mut emit: F) -> SimpleQueryOutput
+    where F: FnMut(&Session, StatementOutput) -> Result<()> {
+        self.run_simple_string(sql, &mut |_, _| Ok(()), &mut emit)
+    }
+
+    fn run_simple_string(
+        &mut self,
+        sql: &str,
+        check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
+        emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
+    ) -> SimpleQueryOutput {
         self.set_activity(BackendState::Active, Some(sql));
         let mut out = SimpleQueryOutput {
             statements: Vec::new(),
@@ -142,9 +147,10 @@ impl Session {
             Ok(statements) if statements.is_empty() => {
                 let notices = self.take_notices();
                 let param_status = self.guc.take_reported_changes();
-                match check_output(self, &StatementResult::Empty) {
-                    Ok(()) => out.statements.push(StatementOutput { result: StatementResult::Empty, notices, param_status }),
-                    Err(error) => self.fail_query(&mut out, StepFailure { error, notices }),
+                if let Err(error) = check_output(self, &StatementResult::Empty) {
+                    self.fail_query(&mut out, StepFailure { error, notices });
+                } else if let Err(error) = emit(self, StatementOutput { result: StatementResult::Empty, notices, param_status }) {
+                    self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
                 }
             }
             // Step 4: one implicit block when the string has several statements.
@@ -152,13 +158,15 @@ impl Session {
                 let implicit = statements.len() > 1;
                 let count = statements.len();
                 for (index, raw) in statements.iter().enumerate() {
-                    match self.run_query_statement(raw, implicit, index + 1 == count, &mut check_output) {
-                        Ok(output) => out.statements.push(output),
-                        Err(failure) => {
-                            // Step 4f: the remaining statements are skipped.
-                            self.fail_query(&mut out, failure);
-                            break;
-                        }
+                    let step = self
+                        .run_query_statement(raw, implicit, index + 1 == count, check_output)
+                        .and_then(|output| {
+                            emit(self, output).map_err(|error| StepFailure { error, notices: Vec::new() })
+                        });
+                    if let Err(failure) = step {
+                        // Step 4f: the remaining statements are skipped.
+                        self.fail_query(&mut out, failure);
+                        break;
                     }
                 }
             }
