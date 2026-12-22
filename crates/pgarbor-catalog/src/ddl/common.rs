@@ -6,6 +6,7 @@
 //! `SystemAttributeByName`), `commands/tablecmds.c` (`DefineRelation` checks), `catalog/pg_type.c`
 //! (`TypeCreate` name clash), `catalog/heap.c` (`heap_create_with_catalog` clash -> 42P07).
 use crate::acl::{self, AclObject, RoleGraph};
+use super::role::{has_createrole, is_admin_of_role};
 use crate::builtin::{BOOTSTRAP_SUPERUSER, INFORMATION_SCHEMA_NAMESPACE, PG_CATALOG_NAMESPACE, PG_TOAST_NAMESPACE};
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -133,12 +134,12 @@ fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()
 /// Word used in `must be owner of <word> <name>` for a pg_class kind.
 fn relkind_word(kind: RelKind) -> &'static str {
     match kind {
-        RelKind::Table | RelKind::PartitionedTable => "table",
+        // PG `get_relkind_objtype` has no word of its own for a composite type.
+        RelKind::Table | RelKind::PartitionedTable | RelKind::CompositeType => "table",
         RelKind::Index | RelKind::PartitionedIndex => "index",
         RelKind::Sequence => "sequence",
         RelKind::View => "view",
         RelKind::MatView => "materialized view",
-        RelKind::CompositeType => "type",
         RelKind::ForeignTable => "foreign table",
         RelKind::Toast => "TOAST table",
     }
@@ -271,12 +272,63 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
         }
         let snap = self.snapshot()?;
+        if addr.class == ObjClass::Role {
+            return self.require_role_admin(&snap, addr.oid);
+        }
         let graph = RoleGraph::build(&snap, self.env.database())?;
         if graph.has_privs_of_role(cur, owner)? {
             return Ok(());
         }
         let (word, name) = self.object_word_and_name(&snap, addr)?;
         Err(errors::must_be_owner(word, &name))
+    }
+
+    /// PG `check_object_ownership`: a role belongs to those with CREATEROLE and its ADMIN option, a superuser
+    /// to superusers.
+    fn require_role_admin(&mut self, snap: &CatalogSnapshot, role: Oid) -> Result<()> {
+        let missing = if self.is_superuser(role)? {
+            "SUPERUSER attribute".to_string()
+        } else if !has_createrole(&self.data, self.current_user()) {
+            "CREATEROLE attribute".to_string()
+        } else if !is_admin_of_role(&self.data, self.current_user(), role) {
+            format!("ADMIN option on role \"{}\"", name_or_oid(snap.role_name(role), role))
+        } else {
+            return Ok(());
+        };
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied")
+            .with_detail(format!("The current user must have the {missing}.")))
+    }
+
+    /// Ownership for DROP: the owner of the schema an object is in may drop it like the object's own
+    /// owner (PG `RemoveObjects`, `RangeVarCallbackForDropRelation`). The error of an object that is not a
+    /// relation names it by its kind and as the statement does (`shown`).
+    pub(crate) fn require_drop_owner(&mut self, addr: &ObjectAddress, shown: Option<(&str, &str)>) -> Result<()> {
+        if let Some(ns) = self.namespace_of(addr)? {
+            let schema_owner = self.owner_of(&ObjectAddress::namespace(ns))?;
+            let snap = self.snapshot()?;
+            if RoleGraph::build(&snap, self.env.database())?.has_privs_of_role(self.current_user(), schema_owner)? {
+                return Ok(());
+            }
+        }
+        self.require_owner(addr).map_err(|e| match shown {
+            Some((word, name)) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => errors::must_be_owner(word, name),
+            _ => e,
+        })
+    }
+
+    /// The schema of an object that is in one (PG `get_object_namespace`).
+    fn namespace_of(&mut self, addr: &ObjectAddress) -> Result<Option<Oid>> {
+        let snap = self.snapshot()?;
+        Ok(match addr.class {
+            ObjClass::Relation => snap.class_identity(addr.oid).map(|(ns, _, _)| ns),
+            ObjClass::Type => snap.type_obj(addr.oid).map(|t| t.namespace),
+            ObjClass::Proc => snap.function(addr.oid).map(|f| f.namespace),
+            ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Collation | ObjClass::Conversion
+            | ObjClass::Statistic | ObjClass::TsConfig | ObjClass::TsDictionary => {
+                self.ext_ns_owner(addr).ok().map(|(ns, _)| ns)
+            }
+            _ => None,
+        })
     }
 
     /// CREATE privilege on schema `ns` for the current user (owner of the schema or superuser or an
@@ -499,7 +551,7 @@ impl<'a> CatalogTxn<'a> {
                 None => return Err(errors::cache_lookup_failed("relation", oid)),
             },
             ObjClass::Policy => match crate::describe::user_policy(snap, oid) {
-                Some((r, _)) => (relkind_word(r.kind), r.name.clone()),
+                Some((r, _)) => ("relation", r.name.clone()),
                 None => return Err(errors::cache_lookup_failed("policy", oid)),
             },
             ObjClass::Rewrite => match snap.user_relations().into_iter().find(|r| r.rules.iter().any(|x| x.oid == oid)) {
@@ -516,7 +568,7 @@ impl<'a> CatalogTxn<'a> {
             }
             ObjClass::Namespace => ("schema", name_or_oid(snap.namespace(oid).map(|n| n.name.as_str()), oid)),
             ObjClass::Constraint => match snap.constraint(oid) {
-                Some(c) if c.table != 0 => ("table", relation_name(snap, c.table)),
+                Some(c) if c.table != 0 => ("relation", relation_name(snap, c.table)),
                 Some(c) => {
                     let env = self.env()?;
                     ("type", display_name(&env as &dyn TypeEnv, c.domain))
@@ -529,13 +581,8 @@ impl<'a> CatalogTxn<'a> {
             },
             ObjClass::Proc => match snap.function(oid) {
                 Some(f) => {
-                    let word = match f.kind {
-                        FuncKind::Procedure => "procedure",
-                        // PG reports every pg_proc row that is not a procedure as OBJECT_FUNCTION
-                        // in ownership errors, aggregates included (`ALTER AGGREGATE ... RENAME`).
-                        FuncKind::Aggregate | FuncKind::Function | FuncKind::Window => "function",
-                    };
-                    (word, f.name.clone())
+                    // PG reports every pg_proc row as OBJECT_FUNCTION unless the statement names its kind.
+                    ("function", f.name.clone())
                 }
                 None => ("function", oid.to_string()),
             },

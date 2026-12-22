@@ -209,7 +209,7 @@ pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
         Some(r) => r,
         None => return Ok(None),
     };
-    match &rte.kind {
+    match &rte.table().kind {
         // Views are expanded to subqueries by the binder, so a relation is a table (or matview).
         RangeKind::Relation { oid, .. } => Ok(Some(ColumnOrigin { table: *oid, attnum: cr.attnum })),
         // Copy up from the sub-select's output column (PG: markTargetListOrigin RTE_SUBQUERY).

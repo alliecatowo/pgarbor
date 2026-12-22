@@ -95,7 +95,8 @@ pub struct Portal {
 pub struct PortalStore {
     pub(crate) map: HashMap<String, Portal>,
     cursors: HashMap<String, SqlCursor>,
-    pub(crate) cursor_savepoints: Vec<String>,
+    /// Savepoints by name, with the last cursor procedural code had opened before each.
+    pub(crate) cursor_savepoints: Vec<(String, u64)>,
 }
 
 impl PortalStore {
@@ -741,7 +742,7 @@ struct SqlCursor {
     creation_ms: u64,
     /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
     place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
-    /// What the cursor has still to read, when its query locks rows.
+    /// What the cursor has still to read.
     rest: std::rc::Rc<std::cell::RefCell<pgarbor_exec::cursors::Rest>>,
 }
 
@@ -764,11 +765,19 @@ impl PortalStore {
         rows
     }
 
+    /// Close what does not outlive the commit that is about to happen.
+    pub(crate) fn close_for_commit(&mut self) {
+        self.map.clear();
+        self.cursors.retain(|_, c| c.hold || c.depth.is_none());
+    }
+
     pub(crate) fn end_cursors(&mut self, committed: bool) {
         self.map.clear();
         self.cursor_savepoints.clear();
         self.cursors.retain(|_, c| {
-            if committed && c.hold {
+            // A cursor whose query failed is not held.
+            let failed = matches!(&*c.rest.borrow(), pgarbor_exec::cursors::Rest::Unusable);
+            if committed && c.hold && !(failed && c.depth.is_some()) {
                 c.depth = None;
                 c.place.held.set(true);
             }
@@ -776,8 +785,11 @@ impl PortalStore {
         });
     }
 
-    pub(crate) fn unwind_cursors(&mut self, name: &str, rollback: bool) {
-        if let Some(i) = self.cursor_savepoints.iter().rposition(|s| s == name) {
+    pub(crate) fn unwind_cursors(&mut self, pid: i32, name: &str, rollback: bool) {
+        if let Some(i) = self.cursor_savepoints.iter().rposition(|(s, _)| s == name) {
+            if rollback {
+                pgarbor_exec::cursors::unwind(pid, self.cursor_savepoints[i].1);
+            }
             self.cursor_savepoints.truncate(i + usize::from(rollback));
             self.map.retain(|_, p| {
                 if p.depth > i {
@@ -875,19 +887,50 @@ impl Session {
         self.with_exec("FETCH", &env, Vec::new(), Vec::new(), f)
     }
 
-    /// Run the query of a cursor that locks rows as far as this FETCH or MOVE reads it.
+    /// Before a commit: read the rest of the cursors WITH HOLD it leaves open, as nothing can run their
+    /// queries afterwards (PG `PreCommit_Portals`, `PersistHoldablePortal`). Returns whether any ran.
+    pub(crate) fn hold_cursors(&mut self) -> Result<bool> {
+        use pgarbor_exec::cursors::Rest;
+        let mut open: Vec<_> = self.portals.cursors.iter()
+            .filter(|(_, c)| c.hold && matches!(&*c.rest.borrow(), Rest::Query(_)))
+            .map(|(name, c)| (name.clone(), std::rc::Rc::clone(&c.rest)))
+            .collect();
+        if open.is_empty() {
+            return Ok(false);
+        }
+        open.sort_by(|a, b| a.0.cmp(&b.0));
+        self.current_txn_mut()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        let (read, side) = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), |cx| {
+            open.into_iter().map(|(name, rest)| Rest::read(&rest, cx, &name, usize::MAX).map(|f| (name, f))).collect::<Result<Vec<_>>>()
+        })?;
+        self.pending_notices.extend(side.notices);
+        for (name, fetched) in read {
+            self.keep_fetched(&name, fetched);
+            if let Some(cursor) = self.portals.cursors.get(&name) {
+                cursor.rest.replace(Rest::Nothing);
+            }
+        }
+        Ok(true)
+    }
+
+    fn keep_fetched(&mut self, name: &str, fetched: pgarbor_exec::cursors::Fetched) {
+        if let Some(cursor) = self.portals.cursors.get_mut(name) {
+            cursor.rows.extend(fetched.rows);
+            cursor.place.positions.borrow_mut().0.extend(fetched.positions);
+        }
+    }
+
+    /// Run the query of a cursor as far as this FETCH or MOVE reads it.
     fn advance_cursor(&mut self, name: &str, direction: Direction) -> Result<()> {
         let Some(cursor) = self.portals.cursors.get(name) else { return Ok(()) };
-        if matches!(&*cursor.rest.borrow(), pgarbor_exec::cursors::Rest::Nothing) {
+        if cursor.rest.borrow().has_ended() {
             return Ok(());
         }
         let rest = std::rc::Rc::clone(&cursor.rest);
         let n = cursor.reach(direction).saturating_sub(cursor.rows.len());
         let fetched = self.read_on(|cx| pgarbor_exec::cursors::Rest::read(&rest, cx, name, n))?;
-        if let Some(cursor) = self.portals.cursors.get_mut(name) {
-            cursor.rows.extend(fetched.rows);
-            cursor.place.positions.borrow_mut().0.extend(fetched.positions);
-        }
+        self.keep_fetched(name, fetched);
         Ok(())
     }
 
@@ -902,7 +945,7 @@ impl Session {
             Direction::Absolute(n) => (cursors::Direction::Absolute, n),
         };
         let count = count.max(-cursors::ALL);
-        let runs = |portal: &mut cursors::Portal| Ok(!matches!(&*portal.rest.borrow(), cursors::Rest::Nothing));
+        let runs = |portal: &mut cursors::Portal| Ok(!portal.rest.borrow().has_ended());
         if cursors::with_portal(self.handle.id().0, txn_id, name, runs)? {
             self.read_on(|cx| cursors::advance(cx, name, direction, count))?;
         }

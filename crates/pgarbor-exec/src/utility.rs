@@ -274,8 +274,14 @@ pub(crate) fn restart_transaction(
             "cannot perform transaction commands inside a cursor loop that is not read-only",
         ));
     }
+    crate::cursors::hold_pinned(cx)?;
     if commit {
         crate::after::fire_deferred(cx, true)?;
+    }
+    crate::cursors::end_transaction(cx.se.services.backend_pid());
+    // The rows of the loops around this have all been read.
+    cx.stmt.loops.iter_mut().for_each(|used| *used = None);
+    if commit {
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
@@ -320,8 +326,12 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
-            let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
-            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
+            let snap = cx.se.env.snapshot();
+            let (what, name) = match schema {
+                Some(schema) => ("schema", snap.namespace(schema).map(|n| n.name.clone())),
+                None => ("database", snap.database(cx.se.env.database()).map(|d| d.name.clone())),
+            };
+            Err(pgarbor_catalog::errors::must_be_owner(what, &name.unwrap_or_default()))
         }
     }
 }
@@ -333,7 +343,7 @@ pub fn exec_maintenance(
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
-        crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
+        crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     if let &[table, index] = targets {
         // A partitioned table keeps no flag of its own: each leaf partition marks its part of `index`.

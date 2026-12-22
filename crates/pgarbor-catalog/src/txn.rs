@@ -332,13 +332,10 @@ impl<'a> CatalogTxn<'a> {
         let Some(builtin) = crate::builtin::builtin_relation(oid) else { return self.update_relation(oid, apply) };
         let mut r = builtin.clone();
         if let Some(crate::model::ExtObject::BuiltinRelationAcl(a)) = self.data.ext.get(&oid) {
-            r.acl = a.acl.clone();
-            for column in &mut r.columns {
-                column.acl = a.columns.iter().find(|(n, _)| *n == column.attnum).map(|(_, acl)| acl.clone());
-            }
+            a.apply_to(&mut r);
         }
         apply(&mut r)?;
-        let columns = r.columns.iter().filter_map(|c| c.acl.clone().map(|acl| (c.attnum, acl))).collect();
+        let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
         let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
         self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
     }

@@ -486,10 +486,10 @@ pub fn currval(txn: &Txn, relid: RelId, name: &str) -> Result<i64> {
     }
 }
 
-/// `lastval()`: session memory; absent → `state::lastval_undefined()`.
-pub fn lastval(txn: &Txn) -> Result<i64> {
+/// `lastval()` and its sequence: session memory; absent → `state::lastval_undefined()`.
+pub fn lastval(txn: &Txn) -> Result<(RelId, i64)> {
     let s = lock_session(txn);
-    match s.lastval.and_then(|k| s.last.get(&k).copied()) {
+    match s.lastval.and_then(|k| s.last.get(&k).map(|v| (k.1, *v))) {
         Some(v) => Ok(v),
         None => Err(state::lastval_undefined()),
     }
@@ -616,7 +616,7 @@ mod tests {
         t.begin_statement().unwrap();
         assert_eq!(read_state(&t, REL).unwrap(), SequenceState { last_value: 3, log_cnt: 30, is_called: true });
         assert_eq!(currval(&t, REL, "s").unwrap(), 3);
-        assert_eq!(lastval(&t).unwrap(), 3);
+        assert_eq!(lastval(&t).unwrap().1, 3);
     }
 
     #[test]

@@ -32,7 +32,7 @@
 //! materialized view.`) — checked by the executor; `WITH NO DATA` + CONCURRENTLY 0A000.
 use std::collections::HashSet;
 
-use pgarbor_catalog::model::Persistence;
+use pgarbor_catalog::model::{acl_mode, Persistence};
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ViewSpec};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{ObjClass, ObjectAddress, RelKind, StoredExpr};
@@ -272,6 +272,9 @@ pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: boo
         .snapshot()
         .relation(oid)
         .ok_or_else(|| PgError::internal("ddl_view: relation missing from catalog snapshot"))?;
+    if matches!(rel.kind, RelKind::MatView | RelKind::Table | RelKind::PartitionedTable) {
+        b.env.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
+    }
     match rel.kind {
         RelKind::MatView => {}
         // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).

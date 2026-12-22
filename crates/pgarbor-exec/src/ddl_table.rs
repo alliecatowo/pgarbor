@@ -48,7 +48,7 @@ use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
 
-use crate::after::check_no_pending_events;
+use crate::after::check_not_in_use;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::{run_followups, run_followups_by_table, ColumnRewrite};
@@ -122,7 +122,15 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     if !alter.commands.iter().all(renames) {
         let snap = cx.se.env.snapshot();
         for &table in &tables {
-            check_no_pending_events(cx, snap, table, "ALTER TABLE")?;
+            check_not_in_use(cx, snap, table, "ALTER TABLE")?;
+            // Dropping a foreign key takes its triggers off the referenced table too.
+            for cmd in &alter.commands {
+                let AlterTableCmd::DropConstraint { name, .. } = cmd else { continue };
+                let key = snap.constraints_of(table).into_iter().find(|c| c.name == *name).and_then(|c| c.fk.as_ref());
+                if let Some(referenced) = key.map(|k| k.ref_table).filter(|&r| r != table) {
+                    check_not_in_use(cx, snap, referenced, "ALTER TABLE")?;
+                }
+            }
             if !alter.only && alter.commands.iter().any(|cmd| matches!(cmd,
                 AlterTableCmd::AlterColumnType { .. } | AlterTableCmd::AddColumn { .. } |
                 AlterTableCmd::DropColumn { .. } | AlterTableCmd::SetDefault { .. } |
@@ -131,7 +139,7 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
                 AlterTableCmd::ValidateConstraint { .. } | AlterTableCmd::EnableTrigger { .. }
             )) {
                 for child in snap.inheritance_tree(table).into_iter().skip(1) {
-                    check_no_pending_events(cx, snap, child, "ALTER TABLE")?;
+                    check_not_in_use(cx, snap, child, "ALTER TABLE")?;
                 }
             }
         }
@@ -139,6 +147,8 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
     let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
     let ((), outcome) = run_ddl(cx, |ddl| {
+        // PG `RangeVarCallbackForAlterRelation`, whatever the sub-commands do.
+        ddl.require_owner(&pgarbor_catalog::ObjectAddress::relation(table))?;
         for &(table, cmd) in &commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {

@@ -1075,7 +1075,10 @@ impl<'a> CatalogTxn<'a> {
         if kind == RelKind::Toast {
             return Err(errors::alter_action_not_supported("RENAME", &old_name, kind_plural(kind)));
         }
-        self.require_schema_create(ns)?;
+        // PG `RenameType` asks for the ownership of the type alone.
+        if kind != RelKind::CompositeType {
+            self.require_schema_create(ns)?;
+        }
         if kind.has_rowtype() {
             // pg_class clash (42P07) and the rowtype name in pg_type (an auto array type is moved aside).
             self.check_new_relation_name(ns, new_name, false)?;
@@ -1442,13 +1445,10 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
             None => None,
         };
-        let mut col_acls: Vec<Option<Acl>> = Vec::new();
+        let mut col_acls: Vec<(i16, Acl)> = Vec::new();
         if let Some(r) = snap.relation(rel) {
-            for c in &r.columns {
-                col_acls.push(match &c.acl {
-                    Some(a) => Some(acl::aclnewowner(a, old_owner, new_owner)?),
-                    None => None,
-                });
+            for (attnum, a) in r.column_acls() {
+                col_acls.push((attnum, acl::aclnewowner(a, old_owner, new_owner)?));
             }
         }
         let mut seq_acls: Vec<(Oid, Option<Acl>)> = Vec::with_capacity(seq_oids.len());
@@ -1463,8 +1463,8 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation(rel, |r| {
             r.owner = new_owner;
             r.acl = rel_acl;
-            for (c, a) in r.columns.iter_mut().zip(col_acls) {
-                c.acl = a;
+            for (attnum, a) in col_acls {
+                r.set_column_acl(attnum, Some(a));
             }
             Ok(())
         })?;

@@ -45,7 +45,7 @@ impl RlsCmd {
 /// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     let env = b.env;
-    if secured(rel) {
+    if CatalogEnv::has_row_security(rel) {
         b.depends_on_role.set(true);
     }
     let user = b.check_as.unwrap_or_else(|| env.current_user());
@@ -66,22 +66,9 @@ pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     Ok(true)
 }
 
-/// `rel` has row-level security, for the roles it applies to.
-fn secured(rel: &Relation) -> bool {
-    rel.oid >= FIRST_NORMAL_OID && rel.row_security && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable)
-}
-
 /// Whether policies apply to `rel` for role `user`, whatever `row_security` says.
 pub fn enabled(env: &CatalogEnv, rel: &Relation, user: Oid) -> Result<bool> {
-    if !secured(rel) {
-        return Ok(false);
-    }
-    let snap = env.snapshot();
-    if snap.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
-        return Ok(false);
-    }
-    let owner = RoleGraph::build(snap, env.database())?.has_privs_of_role(user, rel.owner)?;
-    Ok(!owner || rel.force_row_security)
+    env.row_security_applies(rel, user)
 }
 
 /// Policies of `rel` for `cmd` that apply to the current user, split (permissive, restrictive), each
@@ -125,8 +112,26 @@ fn policy_ctx() -> ExprCtx {
 }
 
 /// Bind a stored policy expression over the table (`Column{0, 1, attnum}`). A VIRTUAL generated column is its expression.
+/// PG `fireRIRrules`: the sub-selects of a policy may read the table itself only while the policies that then apply
+/// have none.
 fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Result<BoundExpr> {
-    let mut e = bind_stored_expr(b, stored, rel.oid, policy_ctx())?;
+    let recursion = || {
+        PgError::new(
+            SqlState::INVALID_OBJECT_DEFINITION,
+            format!("infinite recursion detected in policy for relation \"{}\"", rel.name),
+        )
+    };
+    let open = b.expanding_policies.iter().filter(|oid| **oid == rel.oid).count();
+    if open > 1 {
+        return Err(recursion());
+    }
+    b.expanding_policies.push(rel.oid);
+    let bound = bind_stored_expr(b, stored, rel.oid, policy_ctx());
+    b.expanding_policies.pop();
+    let mut e = bound?;
+    if open > 0 && e.contains_sublink() {
+        return Err(recursion());
+    }
     let generated = virtual_generation_exprs(b, rel.oid, 1)?;
     if !generated.is_empty() {
         rule_walk::walk_expr(&mut e, 0, &mut |x, depth| {

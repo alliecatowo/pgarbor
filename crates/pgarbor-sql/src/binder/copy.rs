@@ -171,7 +171,10 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
             .with_hint("Use INSERT statements instead."));
     }
     let resolved = resolve_options(&stmt.options, is_from)?;
-    check_copy_relation_kind(rel, is_from)?;
+    // Under RLS a query is copied, which takes a partitioned table too.
+    if !rls {
+        check_copy_relation_kind(rel, is_from)?;
+    }
     let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
     let specs: Vec<ColSpec<'_>> = table
         .columns

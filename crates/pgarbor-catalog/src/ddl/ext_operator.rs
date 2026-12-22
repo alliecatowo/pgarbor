@@ -748,7 +748,7 @@ impl<'a> CatalogTxn<'a> {
                     let info = env.operator_info(oid).ok_or_else(|| errors::cache_lookup_failed("operator", oid))?;
                     let addr = ObjectAddress::new(ObjClass::Operator, oid);
                     if !addr.is_pinned() {
-                        self.require_operator_owner(oid, &info.name)?;
+                        self.require_drop_owner(&addr, Some(("operator", &op.name.display())))?;
                     }
                     if !targets.contains(&addr) {
                         targets.push(addr);

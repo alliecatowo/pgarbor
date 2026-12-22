@@ -49,7 +49,7 @@ use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
 use crate::errors;
-use crate::model::{Column, Index, Relation};
+use crate::model::{Acl, Column, Index, Relation};
 use crate::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::registry::TypeInfo;
@@ -249,7 +249,7 @@ fn push_attribute_rows(ctx: &ScanContext, schema: &'static SystemRel, oid: Oid, 
 fn push_relation_rows(ctx: &ScanContext, schema: &'static SystemRel, rel: &Relation, out: &mut Vec<Row>) -> Result<()> {
     if rel.kind.has_system_columns() {
         for def in SYSTEM_COLUMN_DEFS.iter().rev() {
-            out.push(attr_row(schema, system_column_fields(rel.oid, *def))?);
+            out.push(attr_row(schema, system_column_fields(rel.oid, rel.column_acl(def.0).and_then(|(_, acl)| acl), *def))?);
         }
     }
     for col in &rel.columns {
@@ -330,7 +330,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
 }
 
 /// The six system columns of a relation (module docs table): all `attnotnull`, storage 'p'.
-fn system_column_fields(relid: Oid, def: (i16, &'static str, Oid, i16, bool, u8)) -> AttrFields<'static> {
+fn system_column_fields(relid: Oid, acl: Option<&Acl>, def: (i16, &'static str, Oid, i16, bool, u8)) -> AttrFields<'static> {
     let (attnum, name, type_oid, len, byval, align) = def;
     AttrFields {
         relid,
@@ -355,7 +355,7 @@ fn system_column_fields(relid: Oid, def: (i16, &'static str, Oid, i16, bool, u8)
         inh_count: 0,
         collation: 0,
         stat_target: None,
-        acl: Datum::Null,
+        acl: d::acl_array(acl),
         options: Datum::Null,
         fdw_options: Datum::Null,
     }

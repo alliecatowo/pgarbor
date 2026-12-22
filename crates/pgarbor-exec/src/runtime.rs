@@ -436,10 +436,12 @@ pub struct PlanStream {
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
-    /// The plan has a `LockRows` node: a cursor runs it as its rows are fetched.
+    /// The plan has a `LockRows` node.
     pub(crate) locks_rows: bool,
     /// Set for a cursor's query: the positions before the first row, then those of each row.
     pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
+    /// Keeps other commands from changing the relations of the plan.
+    pub(crate) in_use: Option<crate::in_use::InUse>,
     /// The triggers it fires; `None` unless statistics are collected.
     pub(crate) trigger_stats: Option<TriggerStats>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
@@ -485,7 +487,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { root, rt, in_use: None, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -526,12 +528,14 @@ impl PlanStream {
         Ok(())
     }
 
-    /// Get the query of a cursor that locks rows ready to run later, row by row: it keeps its snapshot,
-    /// its command id and its table locks from now on. Returns the tables a `CURRENT OF` can name.
+    /// Get the query of a cursor ready to run later, row by row: it keeps its snapshot, its command id if
+    /// it locks rows, and its table locks from now on. Returns the tables a `CURRENT OF` can name.
     pub(crate) fn suspend(&mut self, plan: &pgarbor_plan::plan::Plan, cx: &mut ExecContext) -> Result<Vec<RowPosition>> {
         self.pin_snapshot(cx)?;
         let mut ex = Executor::new(&mut self.rt, cx);
-        ex.output_command()?;
+        if self.locks_rows {
+            ex.output_command()?;
+        }
         let subplans = plan.subplans.iter().map(|s| &s.plan);
         for node in std::iter::once(&plan.root).chain(subplans) {
             lock_tables(&mut ex, node)?;

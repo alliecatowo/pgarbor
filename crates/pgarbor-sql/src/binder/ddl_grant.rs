@@ -31,6 +31,8 @@
 //! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
 //! privilege list, so no `Statement` value represents the role form. See the function's body.
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
+use std::collections::BTreeMap;
+
 use pgarbor_catalog::acl::AclObject;
 use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipSpec, PrivilegeSet};
 use pgarbor_catalog::model::acl_mode;
@@ -41,12 +43,14 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{
-    Action, CascadeOption, DataType, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
+    Action, CascadeOption, DataType, Grant, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
     ObjectNamePart, Privileges, Statement,
 };
 
+use crate::parser::Parsed;
+
 use super::context::Binder;
-use super::dispatch::GRANT_ROUTINE_KEY;
+use super::dispatch::{GRANT_FURTHER_ROUTINES_KEY, GRANT_ROUTINE_KEY};
 use super::types;
 use crate::diag;
 use crate::extra_stmt::{AlterDefaultPrivileges, DefaultAclObject, ParameterGrant};
@@ -571,12 +575,22 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
             // USAGE is the only sequence privilege that a table does not have.
             return Err(PgError::new(INVALID_GRANT_OPERATION, "invalid privilege type USAGE for table"));
         }
-        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::with_capacity(cols_here.len());
+        // PG `expand_col_privileges` collects the privileges of each column, then grants column by column.
+        let mut by_column: BTreeMap<i16, u32> = BTreeMap::new();
         for (bits, names) in &cols_here {
             if *bits == 0 {
                 continue;
             }
-            col_specs.push((*bits, column_attnums(env, obj, names)?));
+            for attnum in column_attnums(env, obj, names)? {
+                *by_column.entry(attnum).or_default() |= bits;
+            }
+        }
+        let mut col_specs: Vec<(u32, Vec<i16>)> = Vec::new();
+        for (attnum, bits) in by_column {
+            match col_specs.last_mut() {
+                Some((same, attnums)) if *same == bits => attnums.push(attnum),
+                _ => col_specs.push((bits, vec![attnum])),
+            }
         }
         if whole != 0 {
             specs.push(base.spec(&obj.target, PrivilegeSet::Bits(whole), Vec::new()));
@@ -828,10 +842,12 @@ fn resolve_objects(b: &mut Binder, objects: &GrantObjects) -> Result<(ObjType, V
         GrantObjects::Function { name, arg_types } => {
             let want = if routine_keyword.as_deref() == Some("routine") { RoutineWant::Any } else { RoutineWant::Function };
             out.push(resolve_routine(b, name, arg_types, want)?);
+            resolve_further_routines(b, want, &mut out)?;
             ObjType::Function
         }
         GrantObjects::Procedure { name, arg_types } => {
             out.push(resolve_routine(b, name, arg_types, RoutineWant::Procedure)?);
+            resolve_further_routines(b, RoutineWant::Procedure, &mut out)?;
             ObjType::Procedure
         }
         GrantObjects::AllTablesInSchema { schemas } => {
@@ -959,6 +975,18 @@ fn resolve_relation_target(b: &mut Binder, name: &ObjectName, want_sequence: boo
     Ok(resolved)
 }
 
+/// The routines after the first (dispatch::GRANT_FURTHER_ROUTINES_KEY).
+fn resolve_further_routines(b: &mut Binder, want: RoutineWant, out: &mut Vec<Resolved>) -> Result<()> {
+    let Some(further) = b.scratch.get(GRANT_FURTHER_ROUTINES_KEY).cloned() else { return Ok(()) };
+    for statement in crate::parser::parse(&further)? {
+        let Parsed::Ast(ast) = &statement.parsed else { continue };
+        if let Statement::Grant(Grant { objects: Some(GrantObjects::Function { name, arg_types }), .. }) = &**ast {
+            out.push(resolve_routine(b, name, arg_types, want)?);
+        }
+    }
+    Ok(())
+}
+
 /// A function or procedure with optional argument types (PG `LookupFuncWithArgs`).
 /// No argument list: the name must be unique (42725). With arguments: an exact match on the IN
 /// argument types (42883 when none). sqlparser cannot tell `f()` from `f`, so an empty list means
@@ -1062,7 +1090,7 @@ fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<
     };
     let mut out: Vec<i16> = Vec::with_capacity(names.len());
     for name in names {
-        let attnum = rel.and_then(|r| r.column_by_name(name)).map(|c| c.attnum);
+        let attnum = rel.and_then(|r| r.column_by_name(name).map(|c| c.attnum).or_else(|| r.system_column(name)));
         match attnum {
             Some(attnum) => out.push(attnum),
             None => return Err(cat_errors::column_of_relation_does_not_exist(name, &obj.name)),

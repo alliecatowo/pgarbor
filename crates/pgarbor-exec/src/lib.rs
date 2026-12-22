@@ -29,6 +29,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod analyze;
+mod in_use;
 pub mod after;
 mod trigger_stats;
 mod triggers;

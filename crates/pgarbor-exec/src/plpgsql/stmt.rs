@@ -14,7 +14,7 @@ use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
-use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
+use super::state::{CursorDecl, ErrSite, Flow, Interp, Opening, VarRef};
 use crate::context::ExecContext;
 use crate::plfunc::{self, CallOutput};
 use crate::spi::SpiResult;
@@ -94,6 +94,7 @@ impl Interp {
         let level = cx.stmt.deferred.begin_level();
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
+        let cursors = crate::cursors::mark();
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
@@ -109,6 +110,7 @@ impl Interp {
             Err(err) => {
                 self.flush_notices(cx);
                 cx.txn.subxact_rollback(token)?;
+                crate::cursors::unwind(pid, cursors);
                 cx.se.guc.pop_nest()?;
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
@@ -314,7 +316,10 @@ impl Interp {
                 // The loop's portal cannot be carried across a commit unless it is a SELECT that
                 // changes nothing (PG `PORTAL_ONE_SELECT`).
                 let writes = Cell::new(false);
-                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)))?;
+                self.opening = Opening::Loop;
+                let rows = self.open_query_observed(cx, query, &|stmt| writes.set(modifies(stmt)));
+                self.opening = Opening::Nothing;
+                let rows = rows?;
                 self.flush_notices(cx);
                 self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
             }
@@ -520,7 +525,10 @@ impl Interp {
     /// [`Self::loop_over_rows`] over a loop's portal. One that `writes` refuses COMMIT and ROLLBACK.
     pub(super) fn loop_over_portal(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, writes: bool, body: &[PlStmt]) -> Result<Flow> {
         cx.stmt.writable_loops += u32::from(writes);
+        let used = cx.stmt.opened_loop.take();
+        cx.stmt.loops.push(used);
         let flow = self.loop_over_rows(cx, label, targets, rows, body);
+        cx.stmt.loops.pop();
         cx.stmt.writable_loops -= u32::from(writes);
         flow
     }
@@ -695,11 +703,11 @@ impl Interp {
                 Ok(())
             }),
             PlQuery::Execute { query, using } => {
-                // The query string and the arguments are not the cursor's query.
-                let opening = std::mem::take(&mut self.opening_cursor);
+                // The query string and the arguments are not the query to open.
+                let opening = std::mem::take(&mut self.opening);
                 let text = self.eval_query_string(cx, query)?;
                 let args = self.eval_using(cx, using)?;
-                self.opening_cursor = opening;
+                self.opening = opening;
                 self.run_dynamic(cx, &text, &args, &|stmt| {
                     observe(stmt);
                     Ok(())

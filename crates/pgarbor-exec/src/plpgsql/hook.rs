@@ -18,7 +18,7 @@ use pgarbor_sql::plpgsql::{PlSql, VarConflict};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Scope, Var, VarRef};
+use super::state::{field_of, not_assigned, resolve_parts, ErrSite, Interp, Opening, Scope, Var, VarRef};
 use crate::context::{ExecContext, PlAnalysis, PlSearchPath, PlStatementKey};
 use crate::spi::{self, SpiResult};
 use crate::triggers::TransitionTables;
@@ -272,12 +272,16 @@ impl Interp {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
     }
 
-    /// Ask the execution that follows for its row positions when it is a cursor's query.
-    fn note_positions(&mut self, cx: &mut ExecContext) {
-        if std::mem::take(&mut self.opening_cursor) {
-            cx.stmt.positions.clear();
-            cx.stmt.unfetched = None;
-            cx.stmt.for_cursor = true;
+    /// Tell the execution that follows whether its query is that of a cursor or of a loop.
+    fn announce_opening(&mut self, cx: &mut ExecContext) {
+        match std::mem::take(&mut self.opening) {
+            Opening::Nothing => {}
+            Opening::Cursor => {
+                cx.stmt.positions.clear();
+                cx.stmt.unfetched = None;
+                cx.stmt.for_cursor = true;
+            }
+            Opening::Loop => cx.stmt.for_loop = true,
         }
     }
 
@@ -426,9 +430,9 @@ impl Interp {
             values.push(v.clone());
         }
         let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
-        self.note_positions(cx);
+        self.announce_opening(cx);
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
-        cx.stmt.for_cursor = false;
+        (cx.stmt.for_cursor, cx.stmt.for_loop) = (false, false);
         let r = r.map_err(|e| decorate(e, false || !simple))?;
         Ok((r, simple))
     }
@@ -633,8 +637,10 @@ impl Interp {
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            self.note_positions(cx);
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
+            self.announce_opening(cx);
+            let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
+            (cx.stmt.for_cursor, cx.stmt.for_loop) = (false, false);
+            r.map_err(decorate)
         })();
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         r

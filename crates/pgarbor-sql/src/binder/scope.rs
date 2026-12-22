@@ -492,17 +492,8 @@ fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_commo
     if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
-    let Some(entry) = entry_at(scope, rt_index) else { return Ok(None) };
-    Ok(match &entry.kind {
-        RangeKind::Relation { oid, .. } => Some(*oid),
-        // The sub-select in the place of a table with row security has the table's columns.
-        RangeKind::Subquery { query } if entry.access.rls_wrapper => match &query.body {
-            crate::ir::QueryBody::Select(sel) => sel.range_table.first().and_then(|table| match &table.kind {
-                RangeKind::Relation { oid, .. } => Some(*oid),
-                _ => None,
-            }),
-            _ => None,
-        },
+    Ok(match entry_at(scope, rt_index).map(|e| &e.table().kind) {
+        Some(RangeKind::Relation { oid, .. }) => Some(*oid),
         _ => None,
     })
 }
@@ -511,7 +502,7 @@ fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_commo
 fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visible: bool) -> Result<NsItem> {
     let entry = entry_at(scope, rt_index)
         .ok_or_else(|| PgError::internal("binder: namespace registration for unknown range table index"))?;
-    let schema = match &entry.kind {
+    let schema = match &entry.table().kind {
         RangeKind::Relation { schema, .. } => Some(schema.clone()),
         _ => None,
     };
@@ -725,7 +716,7 @@ fn item_in_schema(scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -
         return false;
     }
     match item.rt_index.and_then(|rt| entry_at(scope, rt)) {
-        Some(entry) => match &entry.kind {
+        Some(entry) => match &entry.table().kind {
             RangeKind::Relation { name: rel, .. } => rel.as_str() == name,
             _ => false,
         },
@@ -802,7 +793,7 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
             return Ok(TypeId::of(view.rowtype));
         }
     }
-    match &entry.kind {
+    match &entry.table().kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.
         RangeKind::Relation { oid: 0, .. } if b.scratch.contains_key(INHERITED_USING) => Err(
@@ -878,7 +869,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             Some(view) => TypeId::of(view.rowtype),
             None => whole_row_type(b, scope, entry, pos)?,
         };
-        let (expr, origin) = match &entry.kind {
+        let (expr, origin) = match &entry.table().kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
             // A function in FROM that returns a base type: its whole row is that one value (PG
             // `makeWholeRowVar` with `allowScalar`).
@@ -917,7 +908,7 @@ fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u
         .scopes
         .iter()
         .flat_map(|scope| scope.range_table.iter())
-        .find(|entry| matches!(&entry.kind, RangeKind::Relation { name: rel, .. } if rel.as_str() == name) && entry.alias != name);
+        .find(|entry| matches!(&entry.table().kind, RangeKind::Relation { name: rel, .. } if rel.as_str() == name) && entry.alias != name);
     if let Some(entry) = aliased {
         let alias_visible = b
             .scopes

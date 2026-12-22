@@ -87,7 +87,7 @@ pub(super) fn assign_in_scope(b: &Binder, e: &mut BoundExpr) -> Result<()> {
     let entries = b.scopes.last().map_or(&[][..], |s| &s.range_table);
     let ranges = entries
         .iter()
-        .map(|entry| match &entry.kind {
+        .map(|entry| match &entry.table().kind {
             RangeKind::Relation { oid, .. } => assign.relation_columns(*oid),
             _ => Vec::new(),
         })

@@ -464,11 +464,9 @@ impl<'a> CatalogTxn<'a> {
             }
             if working.as_ref() != Some(&original) {
                 if slot.addr.is_column() {
-                    let attnum = slot.addr.sub_id;
-                    self.update_relation(slot.addr.oid, |r| {
-                        if let Some(c) = r.columns.iter_mut().find(|c| i32::from(c.attnum) == attnum) {
-                            c.acl = working;
-                        }
+                    let attnum = slot.addr.sub_id as i16;
+                    self.update_relation_acl(slot.addr.oid, |r| {
+                        r.set_column_acl(attnum, working);
                         Ok(())
                     })?;
                 } else {
@@ -519,17 +517,19 @@ impl<'a> CatalogTxn<'a> {
         if graph.is_superuser(cur) {
             return Ok(());
         }
+        let verb = if new_owner.is_some() { "reassign" } else { "drop" };
         for &old in old_roles {
             if !graph.has_privs_of_role(cur, old)? {
                 let name = role_name(snap, old)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects owned by it.")));
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects"))
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it.")));
             }
         }
         if let Some(new) = new_owner {
-            if !graph.is_member_of_role(cur, new)? {
+            if !graph.has_privs_of_role(cur, new)? {
                 let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be member of role \"{name}\"")));
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
+                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects to it.")));
             }
         }
         Ok(())
@@ -556,8 +556,8 @@ impl<'a> CatalogTxn<'a> {
     fn column_acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
         let stored = self.data().relations.get(&addr.oid);
         let r = stored.or_else(|| snap.relation(addr.oid))?;
-        let c = r.columns.iter().find(|c| i32::from(c.attnum) == addr.sub_id && !c.dropped)?;
-        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: c.name.clone(), acl: c.acl.clone() })
+        let (name, acl) = r.column_acl(addr.sub_id as i16)?;
+        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: name.to_string(), acl: acl.cloned() })
     }
 
     fn acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {

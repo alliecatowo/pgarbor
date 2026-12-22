@@ -2712,6 +2712,46 @@ pub fn grant_routine_text(text: &str) -> Option<&'static str> {
     routine_object_keywords(&toks).first().map(|(_, keyword)| if *keyword == "ROUTINE" { "routine" } else { "all routines" })
 }
 
+/// `GRANT|REVOKE .. ON FUNCTION|PROCEDURE|ROUTINE f(..), g(..) ..`: the token ranges of the routines after the
+/// first, each with the comma before it. sqlparser knows only one.
+fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let mut found = Vec::new();
+    if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
+        return found;
+    }
+    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return found };
+    if !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
+        return found;
+    }
+    let mut depth = 0usize;
+    let mut comma = None;
+    for &i in sig.iter().skip(on + 2) {
+        match &toks[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                found.extend(comma.replace(i).map(|from| from..i));
+            }
+            t if depth == 0 && matches!(bare_word(t).as_deref(), Some("TO" | "FROM")) => {
+                found.extend(comma.map(|from| from..i));
+                return found;
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// The routines after the first that a GRANT/REVOKE statement names, each as a GRANT of its own for the
+/// binder to look up.
+pub fn grant_further_routines(text: &str) -> Vec<String> {
+    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
+    let entry = |range: std::ops::Range<usize>| toks[range].iter().skip(1).map(|t| t.token.to_string()).collect::<String>();
+    further_routines(&toks).into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
+}
+
 /// `SET LOCAL|SESSION SESSION AUTHORIZATION ..` (gram.y `SET set_scope SESSION AUTHORIZATION`): sqlparser
 /// reads `AUTHORIZATION` right after the scope keyword, so the second `SESSION` is dropped.
 fn set_scoped_session_authorization(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
@@ -2914,6 +2954,32 @@ pub const MAINTAIN_PRIVILEGE_MARKER: &str = "\0pgarbor maintain";
 pub const SET_PRIVILEGE_MARKER: &str = "\0pgarbor set";
 pub const ALTER_SYSTEM_PRIVILEGE_MARKER: &str = "\0pgarbor alter system";
 
+/// `ALL [PRIVILEGES] (columns)`, which sqlparser does not know, as the list of every column privilege. `sig`: the
+/// significant tokens before `ON`; `ALL` is the whole privilege list, after the verb or `GRANT OPTION FOR`.
+fn all_column_privileges(toks: &[TokenWithSpan], sig: &[usize]) -> Option<Vec<TokenWithSpan>> {
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let all = if word(1).as_deref() == Some("GRANT") && word(3).as_deref() == Some("FOR") { 4 } else { 1 };
+    if word(all).as_deref() != Some("ALL") {
+        return None;
+    }
+    let open = if word(all + 1).as_deref() == Some("PRIVILEGES") { all + 2 } else { all + 1 };
+    let (&at, &first, &last) = (sig.get(all)?, sig.get(open)?, sig.last()?);
+    if toks[first].token != Token::LParen || toks[last].token != Token::RParen {
+        return None;
+    }
+    let span = toks[at].span;
+    let mut out = toks[..at].to_vec();
+    for (n, privilege) in ["SELECT", "INSERT", "UPDATE", "REFERENCES"].into_iter().enumerate() {
+        if n > 0 {
+            out.push(TokenWithSpan::new(Token::Comma, span));
+        }
+        out.push(TokenWithSpan::new(Token::make_keyword(privilege), span));
+        out.extend_from_slice(&toks[first..=last]);
+    }
+    out.extend_from_slice(&toks[last + 1..]);
+    Some(out)
+}
+
 /// Rewrite the unquoted `MAINTAIN`, `SET` and `ALTER SYSTEM` privileges of a GRANT/REVOKE privilege list (a word at depth zero before
 /// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<marker>"`.
 /// Statements without a top-level `ON` (role membership grants) are unchanged, so a role named `maintain`
@@ -2937,6 +3003,9 @@ fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         }
     }
     let Some(on_at) = on_at else { return toks.to_vec() };
+    if let Some(expanded) = all_column_privileges(toks, sig.get(..on_at).unwrap_or_default()) {
+        return expanded;
+    }
     let mut out = toks.to_vec();
     let mut depth = 0usize;
     let mut found = Vec::new();
@@ -7567,6 +7636,10 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some(Ok(())) => language_grant_as_schema(toks),
         None => toks,
     };
+    let mut toks = toks;
+    for range in further_routines(&toks).into_iter().rev() {
+        toks.drain(range);
+    }
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
     let toks = foreign_privilege_statement(&toks).map_or(toks, |(rewritten, _)| rewritten);
     // sqlparser has no TYPE / DOMAIN object kinds: parse them as schema names; the binder reads the

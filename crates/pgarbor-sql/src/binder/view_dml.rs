@@ -48,6 +48,8 @@ pub struct ViewLevel {
     pub col_names: Vec<String>,
     pub col_details: Vec<Option<&'static str>>,
     pub col_map: Vec<Option<i16>>,
+    /// What the view's query calls the next level.
+    pub from_alias: String,
     /// Attnums of the next level that the view's query reads (PG `selectedCols`).
     pub read_cols: Vec<i16>,
     /// The role whose privileges apply to the relation the view selects from: its owner, or `None` (the
@@ -55,6 +57,8 @@ pub struct ViewLevel {
     pub runs_as: Option<Oid>,
     /// The view's WHERE, over the BASE table (`Column{0, 1, attnum}`).
     pub qual: Option<BoundExpr>,
+    /// `security_barrier`: nothing outside the view may see a row before `qual` has passed it.
+    pub barrier: bool,
     /// Attnums of the view's columns that have a default of their own.
     pub default_cols: Vec<i16>,
 }
@@ -273,9 +277,11 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             col_names,
             col_details: vec![Some("View columns that are not columns of their base relation are not updatable."); ncols],
             col_map: vec![None; ncols],
+            from_alias: String::new(),
             read_cols: Vec::new(),
             runs_as: (!super::ddl_view::is_security_invoker(&cur)).then_some(cur.owner),
             qual: None,
+            barrier: super::ddl_view::is_security_barrier(&cur),
             default_cols: cur.columns.iter().filter(|c| !c.dropped && c.default.is_some()).map(|c| c.attnum).collect(),
         };
         if level.stmt_detail.is_some() {
@@ -333,6 +339,7 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             raw_exprs.push((1, vec![None; ncols]));
             break;
         };
+        level.from_alias = entry.alias.clone();
         level.read_cols = entry.access.select_cols.clone();
         // Columns: the non-junk target entries map to the non-dropped view columns in order.
         let mut exprs: Vec<Option<BoundExpr>> = vec![None; ncols];
@@ -628,12 +635,25 @@ pub fn view_wcos(info: &ViewInfo) -> Vec<TargetWco> {
     out
 }
 
-/// AND of the view quals (outermost first), over rt `rt`.
-fn view_quals(info: &ViewInfo, rt: u32) -> Result<Vec<BoundExpr>> {
-    let mut out = Vec::new();
+/// The conditions of the views, over rt `rt`.
+#[derive(Default)]
+struct ViewQuals {
+    /// Those of `security_barrier` views, one for each security level: that of an outer view comes after
+    /// those of the views underneath.
+    barrier: Vec<BoundExpr>,
+    /// Those of the other views, outermost first. They belong to the WHERE clause of the statement.
+    plain: Vec<BoundExpr>,
+}
+
+fn view_quals(info: &ViewInfo, rt: u32) -> Result<ViewQuals> {
+    let mut out = ViewQuals::default();
     for level in &info.levels {
-        if let Some(q) = &level.qual {
-            out.push(shift_rt(q.clone(), rt)?);
+        let Some(q) = &level.qual else { continue };
+        let q = shift_rt(q.clone(), rt)?;
+        if level.barrier {
+            out.barrier.insert(0, q);
+        } else {
+            out.plain.push(q);
         }
     }
     Ok(out)
@@ -705,6 +725,10 @@ fn require_levels(info: &ViewInfo, tt: &mut TargetTable, entry: Option<&mut Rang
             };
         }
         check_as = level.runs_as;
+    }
+    // The target is now the relation of the innermost view's query, under the name it has there.
+    if let Some(level) = info.levels.last() {
+        entry.alias.clone_from(&level.from_alias);
     }
     entry.access.check_as = check_as;
     entry.access.select_cols = writes.pop().filter(|_| entry.access.select).map(|(_, read)| read).unwrap_or_default();
@@ -916,9 +940,9 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     require_levels(&info, &mut tt, entry, vec![(acl_mode::UPDATE, modified)])?;
     resolve_update_defaults(&upd.target, &mut upd.assignments)?;
     map_assignments(&info, &mut upd.assignments)?;
-    let mut parts: Vec<BoundExpr> = upd.where_.take().into_iter().collect();
-    parts.extend(view_quals(&info, upd.target_rt)?);
-    upd.where_ = and_all(parts);
+    let quals = view_quals(&info, upd.target_rt)?;
+    upd.where_ = and_all(upd.where_.take().into_iter().chain(quals.plain).collect());
+    upd.policies = quals.barrier;
     upd.target = tt;
     Ok(())
 }
@@ -932,9 +956,9 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let mut tt = base_target(b, &info, &del.target, false)?;
     let entry = range_entry(&mut del.range_table, del.target_rt);
     require_levels(&info, &mut tt, entry, vec![(acl_mode::DELETE, Vec::new())])?;
-    let mut parts: Vec<BoundExpr> = del.where_.take().into_iter().collect();
-    parts.extend(view_quals(&info, del.target_rt)?);
-    del.where_ = and_all(parts);
+    let quals = view_quals(&info, del.target_rt)?;
+    del.where_ = and_all(del.where_.take().into_iter().chain(quals.plain).collect());
+    del.policies = quals.barrier;
     del.target = tt;
     Ok(())
 }
@@ -1013,7 +1037,9 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
             _ => {}
         }
     }
-    m.target_quals = view_quals(&info, m.target_rt)?;
+    let mut quals = view_quals(&info, m.target_rt)?;
+    quals.barrier.append(&mut quals.plain);
+    m.target_quals = quals.barrier;
     // The pseudo `old`/`new` entries keep the VIEW's column numbering; RETURNING through them is not
     // remapped yet.
     m.target = tt;
