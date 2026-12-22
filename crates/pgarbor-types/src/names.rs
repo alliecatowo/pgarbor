@@ -295,12 +295,15 @@ fn tok_text(t: &Tok) -> String {
     }
 }
 
-fn tokenize(s: &str) -> Result<Vec<Tok>> {
+/// Tokens of a type string, each with the character offset where it starts (for error positions).
+fn tokenize(s: &str) -> Result<(Vec<Tok>, Vec<usize>)> {
     let b: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut starts = Vec::new();
     while i < b.len() {
         let c = b[i];
+        let (start, before) = (i, out.len());
         if c.is_whitespace() {
             i += 1;
         } else if c == '(' {
@@ -367,12 +370,17 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
         } else {
             return Err(syntax_err(format!("syntax error at or near \"{c}\"")));
         }
+        if out.len() > before {
+            starts.push(start);
+        }
     }
-    Ok(out)
+    Ok((out, starts))
 }
 
 struct Parser {
     toks: Vec<Tok>,
+    /// Character offset of each token in the type string.
+    starts: Vec<usize>,
     pos: usize,
 }
 
@@ -396,7 +404,13 @@ impl Parser {
     }
     fn err_here(&self) -> PgError {
         match self.peek() {
-            Some(t) => syntax_err(format!("syntax error at or near \"{}\"", tok_text(t))),
+            Some(t) => {
+                let err = syntax_err(format!("syntax error at or near \"{}\"", tok_text(t)));
+                match self.starts.get(self.pos) {
+                    Some(start) => err.with_position(u32::try_from(start + 1).unwrap_or(u32::MAX)),
+                    None => err,
+                }
+            }
             None => syntax_err("syntax error at end of input"),
         }
     }
@@ -459,7 +473,8 @@ impl Parser {
 }
 
 fn parse_type_name(s: &str) -> Result<TypeName> {
-    let mut p = Parser { toks: tokenize(s)?, pos: 0 };
+    let (toks, starts) = tokenize(s)?;
+    let mut p = Parser { toks, starts, pos: 0 };
     let mut parts: Vec<(String, bool)> = Vec::new();
     loop {
         match p.peek().cloned() {
@@ -588,7 +603,14 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
 /// e.g. `"character varying(10)[]"`, `"timestamp(3) with time zone"`, `"public.mood"`, `"\"char\""`.
 // CONTRACT
 pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
-    let tn = parse_type_name(s)?;
+    // PG reports a syntax error in the type string with the string as context.
+    let tn = parse_type_name(s).map_err(|e| {
+        if e.sqlstate == SqlState::SYNTAX_ERROR {
+            e.with_context_line(format!("invalid type name \"{s}\""))
+        } else {
+            e
+        }
+    })?;
     resolve_type_name(env, &tn)
 }
 
@@ -738,6 +760,15 @@ pub fn display_name(env: &dyn TypeEnv, oid: Oid) -> String {
 mod tests {
     use super::*;
     use crate::registry::builtin_env;
+
+    #[test]
+    fn type_string_syntax_error_reports_token_offset_and_context() {
+        let env = builtin_env();
+        let e = parse_type_string(env, "syntax error ((").expect_err("syntax error expected");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.position, Some(8));
+        assert_eq!(e.context.as_deref(), Some("invalid type name \"syntax error ((\""));
+    }
 
     fn tn(name: &str, mods: &[i32]) -> TypeName {
         TypeName { name: name.to_string(), typmods: mods.to_vec(), ..Default::default() }

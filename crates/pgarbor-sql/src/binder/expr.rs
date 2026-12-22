@@ -59,7 +59,7 @@ use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
 use crate::diag::{self, ExprClause};
-use crate::ir::{BoundExpr, CoercionForm, ExprKind};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
@@ -76,6 +76,18 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     match e {
         Expr::Identifier(id) => {
             let p = b.pos_span(id.span);
+            // `CURRENT_ROLE` and `CURRENT_SCHEMA` are bare SQL value functions (the parser only knows the
+            // other value keywords), so an unquoted use is never a column reference.
+            if id.quote_style.is_none() {
+                let op = match id.value.to_ascii_lowercase().as_str() {
+                    "current_role" => Some(SqlValueOp::CurrentRole),
+                    "current_schema" => Some(SqlValueOp::CurrentSchema),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    return expr_func::bind_sql_value_function(b, op, None, p);
+                }
+            }
             bind_column_ref(b, std::slice::from_ref(id), p, ec)
         }
         Expr::CompoundIdentifier(parts) => {
