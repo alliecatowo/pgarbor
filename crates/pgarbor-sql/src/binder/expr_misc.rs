@@ -54,6 +54,7 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
+use sqlparser::tokenizer::Token;
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
@@ -198,7 +199,7 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[Expr], pos: Option<u3
 /// `Expr::Array`.
 pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if elems.is_empty() {
-        return Err(empty_array_error(pos));
+        return Err(empty_array_error(pos.or_else(|| only_empty_array_pos(b.src))));
     }
     let bound = bind_array_elems(b, elems, ec)?;
     // PG transformArrayExpr: the element type is the common type of the elements (context ARRAY).
@@ -550,14 +551,29 @@ fn empty_array_error(pos: Option<u32>) -> PgError {
     diag::with_position(e, pos)
 }
 
+/// The AST of `ARRAY[]` carries no span. When the statement spells exactly one, that is the one.
+fn only_empty_array_pos(src: &crate::source::SourceMap) -> Option<u32> {
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&dialect, src.text()).tokenize_with_location().ok()?;
+    let significant: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let mut found = significant.windows(3).filter(|w| {
+        matches!(&w[0].token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("array"))
+            && w[1].token == Token::LBracket
+            && w[2].token == Token::RBracket
+    });
+    let first = found.next()?;
+    match found.next() {
+        None => src.char_pos(first[0].span.start),
+        Some(_) => None,
+    }
+}
+
 /// 2202E `multidimensional arrays must have array expressions with matching dimensions`.
-fn matching_dims_error(pos: Option<u32>) -> PgError {
-    diag::with_position(
-        PgError::new(
-            SqlState::ARRAY_SUBSCRIPT_ERROR,
-            "multidimensional arrays must have array expressions with matching dimensions",
-        ),
-        pos,
+fn matching_dims_error() -> PgError {
+    // PostgreSQL finds this while building the value, so there is no position.
+    PgError::new(
+        SqlState::ARRAY_SUBSCRIPT_ERROR,
+        "multidimensional arrays must have array expressions with matching dimensions",
     )
 }
 
@@ -614,7 +630,7 @@ fn sibling_dims(elements: &[BoundExpr], pos: Option<u32>) -> Result<Option<Vec<u
                 None => false,
             };
             if mismatch {
-                return Err(matching_dims_error(pos));
+                return Err(matching_dims_error());
             }
             if common.is_none() {
                 common = Some(d);
