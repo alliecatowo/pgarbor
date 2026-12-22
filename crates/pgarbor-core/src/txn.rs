@@ -338,6 +338,10 @@ impl Txn {
     pub fn set_temp_relations(&mut self, relations: impl IntoIterator<Item = Oid>) {
         self.temp_relations = relations.into_iter().collect();
     }
+    /// Add to the set named by [`Txn::set_temp_relations`].
+    pub fn extend_temp_relations(&mut self, relations: impl IntoIterator<Item = Oid>) {
+        self.temp_relations.extend(relations);
+    }
     /// Whether `relid` was named by [`Txn::set_temp_relations`].
     pub fn is_temp_relation(&self, relid: Oid) -> bool {
         self.temp_relations.contains(&relid)

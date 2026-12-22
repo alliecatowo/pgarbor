@@ -202,9 +202,13 @@ pub struct CompletionsArgs {
 // CONTRACT (amendment: contracts/amendments/cli-completions-man.md)
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellName {
+    /// Bourne Again shell.
     Bash,
+    /// Z shell.
     Zsh,
+    /// Friendly interactive shell.
     Fish,
+    /// PowerShell.
     #[value(name = "powershell")]
     PowerShell,
 }

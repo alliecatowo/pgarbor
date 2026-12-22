@@ -57,7 +57,7 @@ use pgarbor_types::catalog_data::CastContext;
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types};
+use super::{coerce, expr_func, expr_misc, expr_ops, expr_sublink, literal, scope, types, values};
 use crate::diag::{self, ExprClause};
 use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
@@ -389,7 +389,19 @@ pub fn bind_cast(
             }
         }
     }
-    let operand_expr = bind_expr(b, operand, ec)?;
+    // A row constructor cast to a composite type keeps its unknown literals unknown, so each is read
+    // as its field's type.
+    let operand_expr = match expr_misc::row_literal_fields(operand) {
+        Some(fields) => {
+            let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
+            if values::is_composite_type(b, target) {
+                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+            } else {
+                bind_expr(b, operand, ec)?
+            }
+        }
+        None => bind_expr(b, operand, ec)?,
+    };
     let arg = BoundArg::new(operand_expr, arg_pos(b, operand));
     let separator = cast_separator_after(b.src, operand);
     let type_pos = separator.map(|i| cast_target_position(b.src, i)).or(pos);

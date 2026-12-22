@@ -75,6 +75,10 @@ pub trait ExecTxn: KvWrite {
     fn check_interrupts(&self) -> Result<()>;
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     fn check_writable(&self, command: &str) -> Result<()>;
+    /// Whether `relid` is a temporary relation whose contents a read-only transaction may change.
+    fn is_temp_relation(&self, _relid: pgarbor_common::Oid) -> bool {
+        false
+    }
 
     // ---- heap rows ---------------------------------------------------------------------------
     /// `n` consecutive fresh row ids for table `relid` (core `alloc::next_rowids`; non-transactional,
@@ -278,6 +282,9 @@ impl ExecTxn for TxnKv<'_> {
     fn check_writable(&self, command: &str) -> Result<()> {
         self.txn().check_not_failed()?;
         self.txn().check_writable(command)
+    }
+    fn is_temp_relation(&self, relid: pgarbor_common::Oid) -> bool {
+        self.txn().is_temp_relation(relid)
     }
 
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {

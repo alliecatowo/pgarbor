@@ -151,7 +151,10 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
             }
         }
     }
-    b.cx.txn.check_writable(command)?;
+    // PostgreSQL lets a read-only transaction change the contents of temporary relations.
+    if !b.cx.txn.is_temp_relation(oid) {
+        b.cx.txn.check_writable(command)?;
+    }
     let input = b.child(&n.input)?;
     let policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),

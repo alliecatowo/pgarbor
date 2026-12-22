@@ -53,7 +53,10 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::registry;
 use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
-use sqlparser::ast::{AccessExpr, DataType, DateTimeField, Expr, Ident, IntervalFields, Subscript};
+use sqlparser::ast::{
+    AccessExpr, DataType, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, IntervalFields,
+    Subscript,
+};
 
 use pgarbor_catalog::ObjectAddress;
 use pgarbor_common::Oid;
@@ -254,15 +257,36 @@ pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), TypeId::of(oids::RECORD))
 }
 
-/// A `ROW` literal assigned to a composite column (PG `transformRowExpr` as used by INSERT). Unknown
+/// The fields of a row constructor written `(a, b)` or `ROW(a, b)` with plain expressions only.
+pub fn row_literal_fields(e: &Expr) -> Option<Vec<&Expr>> {
+    match e {
+        Expr::Tuple(items) => Some(items.iter().collect()),
+        Expr::Function(f) if super::expr_func::is_row_keyword(f) && f.within_group.is_empty() => {
+            let FunctionArguments::List(list) = &f.args else { return None };
+            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+                return None;
+            }
+            list.args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// A `ROW` literal assigned or cast to a composite type (PG `transformRowExpr`). Unknown
 /// fields stay unknown, and nested `ROW` fields are bound the same way, so `coerce_record_to_complex`
 /// can coerce each literal to its declared field type.
-pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_composite_row_literal(b: &mut Binder, elems: &[&Expr], ec: ExprCtx) -> Result<BoundExpr> {
     let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
     for e in elems {
-        let arg = match e {
-            Expr::Tuple(inner) => bind_composite_row_literal(b, inner, ec)?,
-            _ => bind_arg(b, e, ec)?.expr,
+        let arg = match row_literal_fields(e) {
+            Some(inner) => bind_composite_row_literal(b, &inner, ec)?,
+            None => bind_arg(b, e, ec)?.expr,
         };
         args.push(arg);
     }

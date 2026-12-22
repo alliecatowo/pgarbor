@@ -165,6 +165,9 @@ impl CatalogSnapshot {
     pub fn index(&self, oid: Oid) -> Option<&Index> {
         self.inner.data.indexes.get(&oid)
     }
+    pub fn user_sequences(&self) -> impl Iterator<Item = &Sequence> {
+        self.inner.data.sequences.values()
+    }
     pub fn sequence(&self, oid: Oid) -> Option<&Sequence> {
         self.inner.data.sequences.get(&oid)
     }

@@ -287,6 +287,9 @@ impl Session {
                     txn.set_temp_relations(relations.flat_map(|r| {
                         std::iter::once(r.oid).chain(snap.indexes_of(r.oid).into_iter().map(|i| i.oid))
                     }));
+                    // Serial, identity and standalone temporary sequences are cataloged apart from relations.
+                    let sequences = snap.user_sequences().filter(|s| s.namespace == temp).map(|s| s.oid);
+                    txn.extend_temp_relations(sequences);
                 }
             }
             let mut kv = txn.kv(command);
