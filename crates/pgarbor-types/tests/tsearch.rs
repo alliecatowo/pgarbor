@@ -158,3 +158,19 @@ fn a_long_first_part_of_a_hyphenated_word_is_scanned_once() {
     assert_eq!(tokens.len(), 1 + (parts + 1) + parts);
     assert_eq!(tokens[0].text, input);
 }
+
+#[test]
+fn rejected_email_and_host_chains_are_scanned_once() {
+    assert_eq!(tokens("a_a@ 1.1_1.1"), "1:[a] 12:[_] 1:[a] 12:[@ ] 20:[1.1] 12:[_] 20:[1.1]");
+    // A chain that does end in an address is still found from the word that reaches it.
+    assert_eq!(tokens("a_b@x.com"), "4:[a_b@x.com]");
+    assert_eq!(tokens("x_a.b_c.de"), "6:[x_a.b_c.de]");
+    // Rescanning the rest of the chain from each word takes billions of steps.
+    let words = 200_000;
+    for (unit, per_unit) in [("a_", 2), ("1.1_", 2), ("a-1-", 3)] {
+        assert_eq!(parse(&unit.repeat(words)).len(), per_unit * words, "{unit}");
+    }
+    // The same for a long domain after an `@` that every word of the local part reaches.
+    let input = format!("{}a@{}a", "a_".repeat(words), "b_".repeat(words));
+    assert_eq!(parse(&input).len(), 4 * words + 3);
+}
