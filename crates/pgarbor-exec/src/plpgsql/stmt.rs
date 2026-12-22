@@ -1398,9 +1398,9 @@ fn with_optional_detail(e: PgError, detail: Option<String>) -> PgError {
 }
 
 /// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
-/// type for type. An anonymous record does not carry its field types, so they are read from the
-/// values; a value that only reads as text may be of any string-like type and is compared only with
-/// types that are never text.
+/// type for type. The fields of an anonymous record are those registered for its type. Where none are,
+/// they are read from the values; a value that only reads as text may be of any string-like type and
+/// is compared only with types that are never text.
 fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
     let mismatch = |detail: String| {
         Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
@@ -1413,11 +1413,13 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
             desc.len()
         ));
     }
-    let named = plfunc::composite_fields(cx, from.oid);
+    let named = plfunc::composite_fields(cx, from.oid)
+        .map(|f| f.into_iter().map(|(_, t)| t).collect::<Vec<_>>())
+        .or_else(|| anon_record::field_types(&cx.se.env, from).map(|t| t.to_vec()));
     let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
     for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
         let got = match named.as_ref().and_then(|f| f.get(k)) {
-            Some((_, ty)) => *ty,
+            Some(ty) => *ty,
             None if matches!(value, Datum::Null) => continue,
             None => {
                 let guess = super::state::datum_type(value);
