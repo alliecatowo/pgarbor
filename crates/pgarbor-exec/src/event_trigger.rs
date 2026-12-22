@@ -137,6 +137,17 @@ fn dropped_object_is_temporary(before: &CatalogEnv, addr: &ObjectAddress, ident:
     })
 }
 
+/// The identity of `addr` as a listing reports it, and whether it is the session's temporary object.
+/// PG names the session's temporary schema by its `pg_temp` alias in `schema_name`.
+fn listed_identity(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<(ObjectIdentity, bool)>> {
+    let Some(mut ident) = object_identity(env, addr)? else { return Ok(None) };
+    let temporary = dropped_object_is_temporary(env, addr, &ident);
+    if temporary && ident.schema.is_some() {
+        ident.schema = Some("pg_temp".to_string());
+    }
+    Ok(Some((ident, temporary)))
+}
+
 /// Record what a DDL statement changed for the command running under event triggers. `before` is the
 /// catalog the statement started from (dropped objects are described there) and `after` the one it
 /// left (created objects are described there). Does nothing outside a command under event triggers.
@@ -147,16 +158,15 @@ pub(crate) fn record_ddl(before: &CatalogEnv, after: &CatalogEnv, outcome: &DdlO
     let mut dropped = Vec::new();
     for addr in &outcome.dropped {
         // Objects without a PG identity in this catalog are not listed.
-        if let Some(ident) = object_identity(before, addr)? {
+        if let Some((ident, temporary)) = listed_identity(before, addr)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
-            let temporary = dropped_object_is_temporary(before, addr, &ident);
             dropped.push(Listed { addr: *addr, tag: String::new(), ident, original, normal, temporary });
         }
     }
     let mut created = Vec::new();
     for addr in outcome.created.iter().filter(|a| is_command(a)) {
-        if let Some(ident) = object_identity(after, addr)? {
+        if let Some((ident, _)) = listed_identity(after, addr)? {
             created.push((*addr, ident));
         }
     }
@@ -365,6 +375,13 @@ mod tests {
             let addr = ObjectAddress::relation(oid);
             let ident = object_identity(&env, &addr)?.expect("identity");
             assert_eq!(dropped_object_is_temporary(&env, &addr, &ident), expected);
+            let (listed, temporary) = listed_identity(&env, &addr)?.expect("identity");
+            assert_eq!(temporary, expected);
+            let (schema, qualified) =
+                if expected { ("pg_temp", "pg_temp.temporary") } else { ("pg_template", "pg_template.ordinary") };
+            assert_eq!(listed.schema.as_deref(), Some(schema));
+            assert_eq!(listed.identity, qualified);
+            assert_eq!(listed.names.first().map(String::as_str), Some(schema));
         }
         Ok(())
     }

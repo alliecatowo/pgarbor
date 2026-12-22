@@ -102,3 +102,27 @@ fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
         assert_eq!(e.sqlstate.code(), "P0001", "{sql}");
     }
 }
+
+#[test]
+fn object_identities_name_the_sessions_temporary_schema_pg_temp() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE t(a int)");
+    execute(&mut s, "CREATE FUNCTION pg_temp.f(pg_temp.t) RETURNS int LANGUAGE sql AS 'select 1'");
+    let table = "'pg_class'::regclass, 't'::regclass, 0";
+    let function = "'pg_proc'::regclass, (SELECT oid FROM pg_proc WHERE proname = 'f'), 0";
+    let schema = "'pg_namespace'::regclass, pg_my_temp_schema(), 0";
+    // Only the schema and name columns, and a function's identity, keep the physical name.
+    for (object, expected) in [
+        (table, "schema LIKE 'pg\\_temp\\_%' AND identity = 'pg_temp.t'"),
+        (function, "schema LIKE 'pg\\_temp\\_%' AND identity = schema || '.f(pg_temp.t)'"),
+        (schema, "name LIKE 'pg\\_temp\\_%' AND identity = 'pg_temp'"),
+    ] {
+        let got = rows(&mut s, &format!("SELECT {expected} FROM pg_identify_object({object})"));
+        assert_eq!(format!("{got:?}"), "[[Bool(true)]]", "{object}");
+    }
+    for (object, names) in [(table, "{pg_temp,t}"), (function, "{pg_temp,f}"), (schema, "{pg_temp}")] {
+        let got = rows(&mut s, &format!("SELECT object_names::text FROM pg_identify_object_as_address({object})"));
+        assert_eq!(format!("{got:?}"), format!("[[Text({names:?})]]"), "{object}");
+    }
+}
